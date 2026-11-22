@@ -73,6 +73,10 @@ message DataHeaderProto {
 
 message DeleteBlockCmdProto {
     repeated int64 blocks = 3;
+    // Guarded releases use these fields instead of blocks. A legacy Worker
+    // sees an empty ordinary delete command and does not remove any replica.
+    optional int64 drain_block = 4;
+    optional string drain_delete_id = 5;
 }
 
 message WorkerCommandProto {
@@ -108,6 +112,8 @@ message WorkerHeartbeatRequest {
     optional bool transfer_task_types_explicit = 20;
     // Supports optional results on transfer task reports and queries.
     optional bool transfer_task_result = 39 [default = false];
+    // Understands guarded delete commands and echoes the operation id.
+    optional bool drain_delete_supported = 21;
 
     // Structured version/protocol metadata reported by the worker on the
     // reserved 1000+ cross-cutting range. Legacy workers omit this field and
@@ -138,6 +144,8 @@ message BlockReportInfoProto {
     // data failed checksum verification. A master that does not know the
     // field treats the report as a plain deletion.
     optional bool corrupted = 5;
+    // Echoed from a guarded release; unchanged on retry.
+    optional string drain_delete_id = 6;
 }
 
 // Report the block information to the master。
