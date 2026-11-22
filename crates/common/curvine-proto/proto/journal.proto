@@ -43,6 +43,7 @@ message JournalEntryProto {
         CacheInvalidationEntryProto cache_invalidation = 18;
         TrashPurgeEntryProto trash_purge = 20;
         ReleaseWriterEntryProto release_writer = 22;
+        DecommissionEntryProto decommission = 23;
     }
 }
 
@@ -200,4 +201,20 @@ message ReleaseWriterEntryProto {
     required int64 rpc_id = 2;
     required int64 ino = 3;
     required string client = 4;
+}
+
+enum DecommissionOpProto {
+    DECOMMISSION_OP_ADD = 0;
+    DECOMMISSION_OP_REMOVE = 1;
+    DECOMMISSION_OP_PAUSE = 2;
+    DECOMMISSION_OP_RESUME = 3;
+}
+
+// Commit-first Worker decommission intent change (#2432).
+message DecommissionEntryProto {
+    required uint64 op_id = 1;
+    required int64 rpc_id = 2;
+    required DecommissionOpProto op = 3;
+    repeated string hosts = 4;
+    required uint64 op_ms = 5;
 }
