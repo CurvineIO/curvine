@@ -23,6 +23,7 @@ pub(crate) mod metadata_codec;
 pub(crate) use self::metadata_codec::MetadataCodec;
 
 pub mod capacity_balance;
+mod capacity_balancer;
 pub mod meta;
 
 pub mod replication;
