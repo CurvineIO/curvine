@@ -33,7 +33,7 @@ use curvine_core_error::CommonResult;
 use curvine_fs_api::{StateReader, StateWriter};
 use curvine_io::IOResult;
 use curvine_runtime::common::CommonUtils;
-use curvine_runtime::common::{ByteUnit, TimeSpent};
+use curvine_runtime::common::{ByteUnit, TimeSpent, Utils};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_sys as sys;
 use curvine_sys::version::GIT_VERSION;
@@ -190,9 +190,10 @@ impl<T: FileSystem> FuseSession<T> {
         Ok(session)
     }
 
+    /// Returns a unique, unpredictable path for a new hot-restart state file
+    /// so it cannot be guessed and pre-planted in a shared `state_dir`.
     pub fn state_file(&self) -> String {
-        let pid = std::process::id();
-        format!("{}/curvine_fuse_state_{}.data", self.conf.state_dir, pid)
+        build_state_file_path(&self.conf.state_dir)
     }
 
     pub async fn run(&mut self) -> CommonResult<()> {
@@ -418,7 +419,7 @@ impl<T: FileSystem> FuseSession<T> {
     }
 
     async fn persist_inner(&self, mnts: Vec<FuseMnt>, enabled: bool) -> CommonResult<()> {
-        let mut writer = StateWriter::new(self.state_file())?;
+        let mut writer = StateWriter::new_private(self.state_file())?;
         let ts = TimeSpent::new();
         info!("persist: task started, path={}", writer.path());
 
@@ -500,7 +501,8 @@ impl<T: FileSystem> FuseSession<T> {
     ) -> FuseResult<Vec<FuseMnt>> {
         // If environment variable exists, restore state information from state file
         let mut mnts = vec![];
-        let mut reader = StateReader::new(file).map_err(FuseError::from_startup_io_error)?;
+        let mut reader =
+            StateReader::open_private(file).map_err(FuseError::from_startup_io_error)?;
         let ts = TimeSpent::new();
         info!("restore: task started, path={}", reader.path());
 
@@ -691,5 +693,36 @@ mod run_all_shutdown_result_tests {
         let err = flatten_run_all_result(handle.await).expect_err("join error must be returned");
 
         assert!(err.to_string().contains("cancelled"));
+    }
+}
+
+fn build_state_file_path(state_dir: &str) -> String {
+    let pid = std::process::id();
+    format!(
+        "{}/curvine_fuse_state_{}_{}.data",
+        state_dir,
+        pid,
+        Utils::rand_str(16)
+    )
+}
+
+#[cfg(test)]
+mod state_file_path_tests {
+    use super::build_state_file_path;
+
+    #[test]
+    fn state_file_path_includes_random_suffix_and_differs_across_calls() {
+        let p1 = build_state_file_path("/tmp");
+        let p2 = build_state_file_path("/tmp");
+
+        assert_ne!(p1, p2, "consecutive state file paths must not repeat");
+
+        let prefix = format!("/tmp/curvine_fuse_state_{}_", std::process::id());
+        assert!(p1.starts_with(&prefix), "unexpected path: {p1}");
+        assert!(p1.ends_with(".data"), "unexpected path: {p1}");
+
+        let suffix = &p1[prefix.len()..p1.len() - ".data".len()];
+        assert_eq!(suffix.len(), 16, "unexpected random suffix: {suffix}");
+        assert!(suffix.chars().all(|c| c.is_ascii_lowercase()));
     }
 }

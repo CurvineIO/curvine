@@ -20,8 +20,10 @@ use std::fs::read_to_string;
 /// Validates configuration by loading and initializing cluster settings without mounting.
 ///
 /// Beyond `get_conf`'s hard load/parse checks, surfaces three runtime-only problems:
-///   - `fuse.state_dir` must be a writable (or creatable) directory — hard error,
-///     since a bad value fails the SIGUSR1 persist/restore path, often mid-upgrade;
+///   - `fuse.state_dir` must be a writable (or creatable) directory owned by
+///     the effective user or `root` with no group/other write access unless
+///     sticky (e.g. `/tmp`) — hard error, since a bad value fails the SIGUSR1
+///     persist/restore path, often mid-upgrade;
 ///   - `fuse.meta_cache_timeout` longer than `fuse.attr_timeout` — warning only:
 ///     there is no master-to-client invalidation push, so the userspace window may
 ///     serve metadata the kernel has already dropped;

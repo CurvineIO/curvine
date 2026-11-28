@@ -245,6 +245,13 @@ pub struct FuseConf {
     #[client_cli]
     pub check_permission: bool,
 
+    /// Directory where `curvine-fuse` writes hot-restart state files on
+    /// `SIGUSR1`.
+    ///
+    /// For safety, the directory must be owned by the `curvine-fuse` effective
+    /// user or `root`, and must not grant group or other write access unless
+    /// the sticky bit is set (for example `1777` on `/tmp`, or a `0700`
+    /// operator-owned directory).
     pub state_dir: String,
 
     /// Override for the FUSE mount BDI `read_ahead_kb` (in KB).
@@ -425,37 +432,84 @@ impl FuseConf {
         }
     }
 
-    /// Validates that `state_dir` is — or can be made — a writable directory.
+    /// Validates that `state_dir` is — or can be made — a safe, writable
+    /// directory for hot-restart state files.
     ///
     /// The SIGUSR1 persist/restore state file lives under `state_dir`
     /// (`FuseSession::state_file`). Runtime `init()` stays lenient and never
-    /// touches it, so a bad `state_dir` (missing, not a directory, or
-    /// non-writable) would otherwise only fail at persist/restore time —
-    /// potentially during a graceful upgrade. `validate-config` calls this to
-    /// surface the problem before mount.
+    /// touches it, so a bad `state_dir` (missing, not a directory, unsafe
+    /// owner/permissions, or non-writable) would otherwise only fail at
+    /// persist/restore time — potentially during a graceful upgrade.
+    /// `validate-config` calls this to surface the problem before mount.
+    ///
+    /// On Unix, `state_dir` must be owned by the effective uid or `root`, and
+    /// must not be group- or world-writable unless the sticky bit is set
+    /// (e.g. `/tmp`).
     pub fn validate_state_dir(&self) -> CommonResult<()> {
         let path = std::path::Path::new(&self.state_dir);
 
-        if path.exists() {
-            if !path.is_dir() {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                if !path.is_dir() {
+                    return err_box!(
+                        "fuse.state_dir '{}' exists but is not a directory",
+                        self.state_dir
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                if let Err(create_err) = builder.create(path) {
+                    return err_box!(
+                        "fuse.state_dir '{}' does not exist and could not be created: {}",
+                        self.state_dir,
+                        create_err
+                    );
+                }
+            }
+            Err(e) => {
                 return err_box!(
-                    "fuse.state_dir '{}' exists but is not a directory",
-                    self.state_dir
+                    "fuse.state_dir '{}' cannot be accessed: {}",
+                    self.state_dir,
+                    e
                 );
             }
-        } else if let Err(e) = std::fs::create_dir_all(path) {
+        }
+
+        // Apply the same ownership and mode checks that `StateWriter::new_private`
+        // enforces so `validate-config` fails early on unsafe directories.
+        #[cfg(unix)]
+        if let Err(e) = curvine_fs_api::check_state_dir(path) {
             return err_box!(
-                "fuse.state_dir '{}' does not exist and could not be created: {}",
+                "fuse.state_dir '{}' cannot be used for state files: {}",
                 self.state_dir,
                 e
             );
         }
 
-        // Probe writability by creating (then removing) a temp file. Directory
-        // permission bits alone can be misleading (e.g. read-only mounts), so a
-        // real create is the reliable check.
-        let probe = path.join(format!(".curvine_fuse_state_probe_{}", std::process::id()));
-        match std::fs::File::create(&probe) {
+        // Probe writability by creating (then removing) a randomized temp file
+        // with exclusive no-follow semantics. Directory permission bits alone
+        // can be misleading (e.g. read-only mounts), so a real create is the
+        // reliable check.
+        let probe = path.join(format!(
+            ".curvine_fuse_state_probe_{}_{}",
+            std::process::id(),
+            Utils::rand_str(12)
+        ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&probe) {
             Ok(_) => {
                 let _ = std::fs::remove_file(&probe);
                 Ok(())
@@ -1495,12 +1549,77 @@ mnt_per_task = 7
     fn validate_state_dir_accepts_writable_dir() {
         let dir = std::env::temp_dir().join(format!("cv_state_ok_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let conf = FuseConf {
             state_dir: dir.to_string_lossy().to_string(),
             ..Default::default()
         };
         conf.validate_state_dir()
             .expect("writable directory must pass");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_state_dir_rejects_shared_dir_without_sticky_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("cv_state_shared_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = FuseConf {
+            state_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+
+        for mode in [0o775, 0o777] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            let err = conf
+                .validate_state_dir()
+                .expect_err("a directory writable by others without sticky bit must fail");
+            assert!(
+                err.to_string().contains("sticky"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        // The sticky bit, as on /tmp, makes a shared directory acceptable.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        conf.validate_state_dir()
+            .expect("a sticky shared directory must pass");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_state_dir_rejects_foreign_owned_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Changing ownership requires root; run inside privileged/root test envs.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("cv_state_foreign_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        std::os::unix::fs::chown(&dir, Some(12345), None).unwrap();
+
+        let conf = FuseConf {
+            state_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let err = conf
+            .validate_state_dir()
+            .expect_err("foreign-owned state_dir must fail");
+        assert!(
+            err.to_string().contains("owned by uid"),
+            "unexpected error: {}",
+            err
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

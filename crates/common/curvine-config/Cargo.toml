@@ -28,3 +28,6 @@ regex = { workspace = true }
 
 [features]
 default = []
+
+[dev-dependencies]
+libc = { workspace = true }
