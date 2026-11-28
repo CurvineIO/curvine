@@ -34,6 +34,7 @@ use futures::future::BoxFuture;
 
 use crate::master::fs::{MasterFilesystem, SessionSummary};
 use crate::master::meta::parse_glob_pattern;
+use crate::master::mount::MountManager;
 use crate::master::MasterMetrics;
 
 /// Small seam around the one RPC the standby overview needs, so the fallback
@@ -51,6 +52,7 @@ impl OverviewInfoSource for FsClient {
 #[derive(Clone)]
 pub struct MasterRouterHandler {
     fs: MasterFilesystem,
+    mount_manager: Arc<MountManager>,
     conf: ClusterConf,
     start_time: String,
     /// The same moment as `start_time` in milliseconds since the Unix epoch.
@@ -72,6 +74,7 @@ impl MasterRouterHandler {
     pub(crate) fn new(
         conf: ClusterConf,
         fs: MasterFilesystem,
+        mount_manager: Arc<MountManager>,
         metrics: &'static MasterMetrics,
         fault_http: FaultHttpControl,
         journal_store: RocksLogStorage,
@@ -100,6 +103,7 @@ impl MasterRouterHandler {
         };
         Self {
             fs,
+            mount_manager,
             conf,
             start_time: LocalTime::now_datetime(),
             start_time_ms: LocalTime::mills() as i64,
@@ -452,6 +456,28 @@ impl RouterHandler for MasterRouterHandler {
             .route("/metrics", get(metrics))
             .route("/report", get(report))
             .route("/api/overview", get(overview))
+            .route(
+                "/api/mounts",
+                get(
+                    |Extension(instance): Extension<Arc<MasterRouterHandler>>| async move {
+                        crate::master::mount_http::mounts(&instance.mount_manager).await
+                    },
+                ),
+            )
+            .route(
+                "/api/fs/list",
+                get(
+                    |Extension(instance): Extension<Arc<MasterRouterHandler>>,
+                     Query(params): Query<HashMap<String, String>>| async move {
+                        crate::master::mount_http::fs_list(
+                            &instance.fs,
+                            &instance.mount_manager,
+                            &params,
+                        )
+                        .await
+                    },
+                ),
+            )
             .route("/api/config", get(|| async { Json(conf) }))
             .route("/api/browse", get(browse))
             .route("/api/block_locations", get(block_locations))

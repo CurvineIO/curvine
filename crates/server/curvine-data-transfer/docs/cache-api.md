@@ -97,3 +97,57 @@ transfer-store or upstream failures return `500`/`502`.
 
 The API has no authentication of its own; do not expose the transfer port
 directly to the public internet.
+
+## Mount-space reads (master)
+
+The master web API exposes the mount table and one unified directory view. Both
+are served by the master at its web port (default `9000`).
+
+| Method | Path | Purpose | Success |
+| --- | --- | --- | --- |
+| GET | `/api/mounts` | List UFS mounts without credentials | `200` |
+| GET | `/api/fs/list` | List one Curvine mount-space directory | `200` |
+
+`/api/mounts` returns an array sorted by `cv_path`. Each entry carries
+`mount_id`, `cv_path`, `ufs_path`, `write_type`, `access_mode`, `provider`,
+`auto_cache`, `read_verify_ufs`, and `ttl_ms`; a mount's `properties`
+(UFS credentials) are never returned.
+
+### `GET /api/fs/list?path=<Curvine path>`
+
+`path` is a Curvine path (default `/`), not a UFS URL. The response is one
+directory level of the unified mount space: cached Curvine entries, UFS children
+behind the most specific mount, and directories implied by mounts that have not
+been materialized yet all appear under the same Curvine path. UFS is not
+exposed as a separate tree.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `path` | string | Listed Curvine path |
+| `parent` | string or null | Parent Curvine path |
+| `mount` | object or null | The most specific mount covering `path`, as in `/api/mounts` |
+| `total` | integer | Entries before the cap |
+| `truncated` | boolean | `entries` was capped at 5000 |
+| `errors` | object | Per-source errors (`curvine`, `ufs`); a partial tree still returns `200` |
+| `entries[]` | array | Directories first, then names |
+
+One entry:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `name` | string | Entry name |
+| `path` | string | Curvine path |
+| `is_dir` | boolean | Directory |
+| `len` | integer | Bytes, `0` for directories |
+| `mtime` | integer | Modification time, milliseconds since epoch |
+| `source` | string | `curvine` (cached inode), `ufs` (UFS listing), or `mount` (mount-table directory) |
+| `mount_id` | integer or null | Mount that owns the entry |
+| `cached` | boolean | True for a `curvine` inode |
+
+```bash
+curl 'http://master:9000/api/fs/list?path=/data/s3'
+```
+
+A path with no Curvine inode and no covering/descendant mount returns `404`.
+A failure to list one UFS mount adds an `errors.ufs` message but leaves the
+Curvine and mount-table entries in the response.

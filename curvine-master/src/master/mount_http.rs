@@ -1,0 +1,460 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Mount-table reads exposed by the master web API.
+//!
+//! `/api/mounts` is the sanitized mount table. `/api/fs/list` is the unified
+//! view of the Curvine mount space: a caller passes a Curvine path, not a UFS
+//! URL, and sees both cached Curvine entries and the UFS children that a mount
+//! below it would serve. UFS is an implementation detail of the mount; the
+//! tree is rooted at Curvine paths.
+
+use std::collections::{BTreeMap, HashMap};
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::{json, Value};
+
+use curvine_error::FsError;
+use curvine_fs_api::{FileSystem, Path as UfsPath};
+use curvine_model::{FileStatus, MountInfo};
+use curvine_unified_fs::UfsFileSystem;
+
+use crate::master::fs::MasterFilesystem;
+use crate::master::mount::MountManager;
+
+/// One listing page. A tree UI does not need a million keys in one response.
+const FS_LIST_MAX_ENTRIES: usize = 5000;
+
+/// `GET /api/mounts` — the mount table without credentials.
+pub async fn mounts(mount_manager: &MountManager) -> Response {
+    match mount_manager.get_mount_table() {
+        Ok(table) => {
+            let mut items: Vec<Value> = table.iter().map(mount_json).collect();
+            items.sort_by(|a, b| json_str(a, "cv_path").cmp(json_str(b, "cv_path")));
+            Json(Value::Array(items)).into_response()
+        }
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+/// `GET /api/fs/list?path=<Curvine path>` — one directory level of the unified
+/// Curvine mount space.
+///
+/// The response is always rooted at `path` (a Curvine path). Entries merge:
+/// * entries that exist in the Curvine namespace (`source: "curvine"`);
+/// * direct children of mounted UFS directories (`source: "ufs"`);
+/// * mount roots that exist only in the mount table (`source: "mount"`).
+///
+/// A Curvine entry wins over a synthesized mount entry for the same path.
+pub async fn fs_list(
+    fs: &MasterFilesystem,
+    mount_manager: &MountManager,
+    params: &HashMap<String, String>,
+) -> Response {
+    let raw = params.get("path").map(String::as_str).unwrap_or("/");
+    let path = match normalize_cv_path(raw) {
+        Ok(path) => path,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
+
+    let table = match mount_manager.get_mount_table() {
+        Ok(table) => table,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+
+    let mut entries = BTreeMap::<String, FsEntry>::new();
+    let mut errors = serde_json::Map::new();
+
+    // Existing Curvine entries. A mount root may not have been materialized in
+    // the metadata tree yet, so FileNotFound is not an API error.
+    match fs.list_status(&path) {
+        Ok(statuses) => {
+            for status in statuses {
+                insert_entry(&mut entries, entry_from_status(&path, &status, "curvine"));
+            }
+        }
+        Err(FsError::FileNotFound(_)) => {}
+        Err(err) => {
+            errors.insert("curvine".to_string(), Value::String(err.to_string()));
+        }
+    }
+
+    // Directories implied by mounts below `path`, even before anything has
+    // been cached there. This is what makes `/`, `/data`, `/data/s3` a tree.
+    for mount in &table {
+        if let Some(child) = mount_child(&mount.cv_path, &path) {
+            insert_entry(
+                &mut entries,
+                FsEntry {
+                    path: child,
+                    is_dir: true,
+                    len: 0,
+                    mtime: 0,
+                    source: "mount",
+                    mount_id: Some(mount.mount_id),
+                    cached: false,
+                },
+            );
+        }
+    }
+
+    // The UFS directory behind the most specific mount covering `path`: list
+    // it and map every child back to its Curvine path.
+    let covering = mount_covering(&table, &path).cloned();
+    if let Some(mount) = &covering {
+        match ufs_children(mount, &path).await {
+            Ok(statuses) => {
+                for status in statuses {
+                    insert_entry(&mut entries, entry_from_status(&path, &status, "ufs"));
+                }
+            }
+            Err(message) => {
+                errors.insert("ufs".to_string(), Value::String(message));
+            }
+        }
+    }
+
+    // A mount root that is also a real Curvine directory keeps the mount id.
+    for mount in &table {
+        if let Some(entry) = entries.get_mut(&mount.cv_path) {
+            if entry.mount_id.is_none() {
+                entry.mount_id = Some(mount.mount_id);
+            }
+        }
+    }
+
+    let exists = fs.exists(&path).unwrap_or(false);
+    let has_mount_below = table
+        .iter()
+        .any(|mount| mount_child(&mount.cv_path, &path).is_some());
+    if path != "/" && !exists && covering.is_none() && !has_mount_below {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("no such Curvine path: {path}"),
+        );
+    }
+
+    let total = entries.len();
+    let truncated = total > FS_LIST_MAX_ENTRIES;
+    let mut entries: Vec<&FsEntry> = entries.values().collect();
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name().to_lowercase().cmp(&b.name().to_lowercase()))
+    });
+    let entries: Vec<Value> = entries
+        .into_iter()
+        .take(FS_LIST_MAX_ENTRIES)
+        .map(FsEntry::json)
+        .collect();
+
+    Json(json!({
+        "path": path,
+        "parent": cv_parent(&path),
+        "mount": covering.as_ref().map(mount_json),
+        "total": total,
+        "truncated": truncated,
+        "entries": entries,
+        "errors": errors,
+    }))
+    .into_response()
+}
+
+#[derive(Clone, Debug)]
+struct FsEntry {
+    path: String,
+    is_dir: bool,
+    len: i64,
+    mtime: i64,
+    source: &'static str,
+    mount_id: Option<u32>,
+    cached: bool,
+}
+
+impl FsEntry {
+    fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or_default()
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "name": self.name(),
+            "path": self.path,
+            "is_dir": self.is_dir,
+            "len": self.len,
+            "mtime": self.mtime,
+            "source": self.source,
+            "mount_id": self.mount_id,
+            "cached": self.cached,
+        })
+    }
+}
+
+fn entry_from_status(parent: &str, status: &FileStatus, source: &'static str) -> FsEntry {
+    FsEntry {
+        path: cv_join(parent, &status.name),
+        is_dir: status.is_dir,
+        len: status.len,
+        mtime: status.mtime,
+        source,
+        mount_id: None,
+        cached: source == "curvine",
+    }
+}
+
+/// Keep the strongest view of one path: a real Curvine inode beats a UFS
+/// listing, and both beat a directory synthesized from the mount table.
+fn insert_entry(entries: &mut BTreeMap<String, FsEntry>, entry: FsEntry) {
+    match entries.get(&entry.path) {
+        None => {
+            entries.insert(entry.path.clone(), entry);
+        }
+        Some(existing) => {
+            if rank(existing.source) < rank(entry.source) {
+                let mount_id = existing.mount_id.or(entry.mount_id);
+                let mut entry = entry;
+                entry.mount_id = mount_id;
+                entries.insert(entry.path.clone(), entry);
+            }
+        }
+    }
+}
+
+fn rank(source: &str) -> u8 {
+    match source {
+        "curvine" => 2,
+        "ufs" => 1,
+        _ => 0,
+    }
+}
+
+fn mount_json(mount: &MountInfo) -> Value {
+    json!({
+        "mount_id": mount.mount_id,
+        "cv_path": mount.cv_path,
+        "ufs_path": mount.ufs_path,
+        "write_type": mount.write_type,
+        "access_mode": mount.access_mode,
+        "provider": mount.provider,
+        "auto_cache": mount.auto_cache,
+        "read_verify_ufs": mount.read_verify_ufs,
+        "ttl_ms": mount.ttl_ms,
+    })
+}
+
+fn json_str<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({"message": message.into()}))).into_response()
+}
+
+fn normalize_cv_path(raw: &str) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for part in raw.trim().split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Err("path must not contain '..'".to_string()),
+            part => parts.push(part),
+        }
+    }
+    if !raw.trim().starts_with('/') && !raw.trim().is_empty() {
+        return Err(format!("Curvine path must be absolute: {raw}"));
+    }
+    if parts.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", parts.join("/")))
+    }
+}
+
+fn cv_join(parent: &str, name: &str) -> String {
+    if parent == "/" {
+        format!("/{name}")
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn cv_parent(path: &str) -> Option<String> {
+    if path == "/" {
+        return None;
+    }
+    path.rfind('/').map(|idx| {
+        if idx == 0 {
+            "/".to_string()
+        } else {
+            path[..idx].to_string()
+        }
+    })
+}
+
+fn path_covers(root: &str, path: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    root == "/"
+        || path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn mount_covering<'a>(table: &'a [MountInfo], path: &str) -> Option<&'a MountInfo> {
+    table
+        .iter()
+        .filter(|mount| path_covers(mount.cv_path.trim_end_matches('/'), path))
+        .max_by_key(|mount| mount.cv_path.trim_end_matches('/').len())
+}
+
+/// The immediate child of `path` that contains a mount, if the mount is below
+/// (not at) `path`.
+fn mount_child(mount_cv: &str, path: &str) -> Option<String> {
+    let mount_cv = mount_cv.trim_end_matches('/');
+    if mount_cv == path || !path_covers(path, mount_cv) {
+        return None;
+    }
+    let rest = mount_cv.strip_prefix(path)?;
+    let rest = rest.trim_start_matches('/');
+    let first = rest.split('/').next()?;
+    if first.is_empty() {
+        None
+    } else {
+        Some(cv_join(path, first))
+    }
+}
+
+async fn ufs_children(mount: &MountInfo, cv_path: &str) -> Result<Vec<FileStatus>, String> {
+    let root = UfsPath::new(mount.ufs_path.clone())
+        .map_err(|err| format!("invalid mount path {}: {err}", mount.ufs_path))?;
+    let ufs = UfsFileSystem::new(&root, mount.properties.clone(), mount.provider)
+        .map_err(|err| format!("UFS unavailable for {}: {err}", mount.ufs_path))?;
+    let relative = cv_path
+        .strip_prefix(mount.cv_path.trim_end_matches('/'))
+        .unwrap_or_default()
+        .trim_matches('/');
+    let ufs_path = if relative.is_empty() {
+        mount.ufs_path.clone()
+    } else {
+        format!("{}/{}", mount.ufs_path.trim_end_matches('/'), relative)
+    };
+    let ufs_path = UfsPath::new(ufs_path)
+        .map_err(|err| format!("invalid UFS path under {}: {err}", mount.ufs_path))?;
+    ufs.list_status(&ufs_path)
+        .await
+        .map_err(|err| format!("listing {} failed: {err}", mount.ufs_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mount(cv_path: &str, ufs_path: &str) -> MountInfo {
+        MountInfo {
+            cv_path: cv_path.to_string(),
+            ufs_path: ufs_path.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mounts_hide_credentials() {
+        let mut info = mount("/data/s3/datasets", "s3://datasets");
+        info.properties
+            .insert("s3.secret_key".to_string(), "secret".to_string());
+
+        let value = mount_json(&info);
+
+        assert!(value.get("properties").is_none());
+        assert_eq!(value["cv_path"], "/data/s3/datasets");
+        assert_eq!(value["ufs_path"], "s3://datasets");
+    }
+
+    #[test]
+    fn normalizes_curvine_paths() {
+        assert_eq!(normalize_cv_path("").unwrap(), "/");
+        assert_eq!(normalize_cv_path("/").unwrap(), "/");
+        assert_eq!(normalize_cv_path("/data//s3/").unwrap(), "/data/s3");
+        assert!(normalize_cv_path("data").is_err());
+        assert!(normalize_cv_path("/data/../s3").is_err());
+    }
+
+    #[test]
+    fn mounts_form_a_unified_tree() {
+        let table = vec![
+            mount("/data/s3/meshy-datasets", "s3://meshy-datasets"),
+            mount("/data/s3/meshy-datasets-v2", "s3://meshy-datasets-v2"),
+            mount("/data/oss/meshy-learning", "oss://meshy-learning"),
+        ];
+
+        assert_eq!(
+            mount_child("/data/s3/meshy-datasets", "/"),
+            Some("/data".to_string())
+        );
+        assert_eq!(
+            mount_child("/data/oss/meshy-learning", "/data"),
+            Some("/data/oss".to_string())
+        );
+        assert_eq!(
+            mount_child("/data/s3/meshy-datasets-v2", "/data/s3"),
+            Some("/data/s3/meshy-datasets-v2".to_string())
+        );
+        assert_eq!(
+            mount_child("/data/s3/meshy-datasets", "/data/s3/meshy-datasets"),
+            None
+        );
+        assert_eq!(
+            mount_covering(&table, "/data/s3/meshy-datasets/x")
+                .unwrap()
+                .cv_path,
+            "/data/s3/meshy-datasets"
+        );
+        assert!(mount_covering(&table, "/data/s3/meshy-datasetsX").is_none());
+    }
+
+    #[test]
+    fn real_entries_beat_synthesized_mounts() {
+        let mut entries = BTreeMap::new();
+        insert_entry(
+            &mut entries,
+            FsEntry {
+                path: "/data".into(),
+                is_dir: true,
+                len: 0,
+                mtime: 0,
+                source: "mount",
+                mount_id: Some(1),
+                cached: false,
+            },
+        );
+        insert_entry(
+            &mut entries,
+            FsEntry {
+                path: "/data".into(),
+                is_dir: true,
+                len: 7,
+                mtime: 9,
+                source: "curvine",
+                mount_id: None,
+                cached: true,
+            },
+        );
+
+        let entry = entries.get("/data").unwrap();
+        assert_eq!(entry.source, "curvine");
+        assert_eq!(entry.mount_id, Some(1));
+        assert_eq!(entry.len, 7);
+    }
+}
