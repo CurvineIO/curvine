@@ -1401,6 +1401,29 @@ impl MasterFilesystem {
         }
     }
 
+    /// List a directory by its literal path. Unlike [`Self::list_status`], glob
+    /// metacharacters in `path` are file-name characters, not a pattern.
+    pub fn list_options_literal<T: AsRef<str>>(
+        &self,
+        path: T,
+        opts: ListOptions,
+    ) -> FsResult<Vec<FileStatus>> {
+        let fs_dir = self.fs_dir.read();
+        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        let statuses = match opts.limit {
+            Some(limit) if inp.path() == trash::TRASH_ROOT => {
+                let mut fetch_opts = opts.clone();
+                fetch_opts.limit = Some(limit + 2);
+                let mut visible =
+                    Self::hide_pending(inp.path(), fs_dir.list_options(&inp, &fetch_opts)?);
+                visible.truncate(limit);
+                visible
+            }
+            _ => Self::hide_pending(inp.path(), fs_dir.list_options(&inp, &opts)?),
+        };
+        Ok(statuses)
+    }
+
     pub fn list_options<T: AsRef<str>>(
         &self,
         path: T,
@@ -6463,6 +6486,19 @@ mod tests {
         assert_eq!(fs.list_trash().unwrap().len(), 250);
     }
 
+    #[test]
+    fn list_options_literal_does_not_expand_glob() {
+        let fs = test_fs("literal-list");
+        fs.mkdir("/data/run[1]", true).unwrap();
+        fs.create("/data/run1/child.log", true).unwrap();
+
+        assert!(fs
+            .list_options_literal("/data/run[1]", ListOptions::default())
+            .unwrap()
+            .is_empty());
+        assert_eq!(fs.list_status("/data/run[1]").unwrap().len(), 1);
+    }
+
     // A full `/.Trash` page must still return `limit` visible entries even though
     // the master-owned `.pending`/`.purging` staging dirs are filtered out after
     // the limit is applied; otherwise the web browser disables Load more early.
@@ -8281,6 +8317,17 @@ mod tests {
             .unwrap();
         assert!(applied.is_some_and(|(inodes, _)| inodes > 0));
         assert!(fs.scan_pending_trash(16, None).unwrap().paths.is_empty());
+    }
+    #[tokio::test]
+    async fn fs_list_rejects_file_paths() {
+        let fs = test_fs("fs-list-file");
+        fs.create("/data/report", true).unwrap();
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let params = HashMap::from([("path".to_string(), "/data/report".to_string())]);
+
+        let response = crate::master::mount_http::fs_list(&fs, &mount_manager, &params).await;
+
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 }
 

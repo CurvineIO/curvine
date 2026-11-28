@@ -115,19 +115,19 @@ are served by the master at its web port (default `9000`).
 
 ### `GET /api/fs/list?path=<Curvine path>`
 
-`path` is a Curvine path (default `/`), not a UFS URL. The response is one
-directory level of the unified mount space: cached Curvine entries, UFS children
-behind the most specific mount, and directories implied by mounts that have not
-been materialized yet all appear under the same Curvine path. UFS is not
-exposed as a separate tree.
+`path` is a literal Curvine path (default `/`), not a UFS URL or glob. The
+response is one directory level of the unified mount space: cached Curvine
+entries, UFS children behind the most specific mount, and directories implied by
+mounts that have not been materialized yet all appear under the same Curvine
+path. UFS is not exposed as a separate tree. A regular-file path returns `400`.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `path` | string | Listed Curvine path |
 | `parent` | string or null | Parent Curvine path |
 | `mount` | object or null | The most specific mount covering `path`, as in `/api/mounts` |
-| `total` | integer | Entries before the cap |
-| `truncated` | boolean | `entries` was capped at 5000 |
+| `total` | integer | Entries observed before the cap; a lower bound when `truncated` is true |
+| `truncated` | boolean | At least one source hit the 5001-entry read limit |
 | `errors` | object | Per-source errors (`curvine`, `ufs`); a partial tree still returns `200` |
 | `entries[]` | array | Directories first, then names |
 

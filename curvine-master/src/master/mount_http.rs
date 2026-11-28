@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 
 use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path as UfsPath};
-use curvine_model::{FileStatus, MountInfo};
+use curvine_model::{FileStatus, ListOptions, MountInfo};
 use curvine_unified_fs::UfsFileSystem;
 
 use crate::master::fs::MasterFilesystem;
@@ -77,11 +77,31 @@ pub async fn fs_list(
 
     let mut entries = BTreeMap::<String, FsEntry>::new();
     let mut errors = serde_json::Map::new();
+    let mut source_truncated = false;
+    let list_limit = FS_LIST_MAX_ENTRIES + 1;
 
-    // Existing Curvine entries. A mount root may not have been materialized in
-    // the metadata tree yet, so FileNotFound is not an API error.
-    match fs.list_status(&path) {
+    // A regular file is not listable. A mount root may not have been
+    // materialized in the metadata tree yet, so FileNotFound is not an API
+    // error.
+    let exists = match fs.file_status(&path) {
+        Ok(status) => {
+            if !status.is_dir {
+                return json_error(StatusCode::BAD_REQUEST, format!("not a directory: {path}"));
+            }
+            true
+        }
+        Err(FsError::FileNotFound(_)) => false,
+        Err(err) => {
+            errors.insert("curvine".to_string(), Value::String(err.to_string()));
+            false
+        }
+    };
+
+    // Existing Curvine entries. List the literal path: `[` and `*` are legal
+    // Curvine file-name characters, not glob syntax.
+    match fs.list_options_literal(&path, ListOptions::with_limit(list_limit)) {
         Ok(statuses) => {
+            source_truncated |= statuses.len() > FS_LIST_MAX_ENTRIES;
             for status in statuses {
                 insert_entry(&mut entries, entry_from_status(&path, &status, "curvine"));
             }
@@ -116,7 +136,8 @@ pub async fn fs_list(
     let covering = mount_covering(&table, &path).cloned();
     if let Some(mount) = &covering {
         match ufs_children(mount, &path).await {
-            Ok(statuses) => {
+            Ok((statuses, truncated)) => {
+                source_truncated |= truncated;
                 for status in statuses {
                     insert_entry(&mut entries, entry_from_status(&path, &status, "ufs"));
                 }
@@ -131,7 +152,6 @@ pub async fn fs_list(
     // came from the UFS listing rather than from a Curvine inode.
     assign_mount_ids(&table, &mut entries);
 
-    let exists = fs.exists(&path).unwrap_or(false);
     let has_mount_below = table
         .iter()
         .any(|mount| mount_child(mount_cv_path(mount), &path).is_some());
@@ -143,7 +163,7 @@ pub async fn fs_list(
     }
 
     let total = entries.len();
-    let truncated = total > FS_LIST_MAX_ENTRIES;
+    let truncated = source_truncated || total > FS_LIST_MAX_ENTRIES;
     let mut entries: Vec<&FsEntry> = entries.values().collect();
     entries.sort_by(|a, b| {
         b.is_dir
@@ -202,7 +222,9 @@ fn entry_from_status(parent: &str, status: &FileStatus, source: &'static str) ->
     FsEntry {
         path: cv_join(parent, &status.name),
         is_dir: status.is_dir,
-        len: status.len,
+        // Curvine stores a child count in a directory's `len`; the API reports
+        // bytes only for files so a directory is always `0`.
+        len: if status.is_dir { 0 } else { status.len },
         mtime: status.mtime,
         source,
         mount_id: None,
@@ -259,16 +281,16 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
 }
 
 fn normalize_cv_path(raw: &str) -> Result<String, String> {
+    if !raw.starts_with('/') && !raw.is_empty() {
+        return Err(format!("Curvine path must be absolute: {raw}"));
+    }
     let mut parts = Vec::new();
-    for part in raw.trim().split('/') {
+    for part in raw.split('/') {
         match part {
             "" | "." => {}
             ".." => return Err("path must not contain '..'".to_string()),
             part => parts.push(part),
         }
-    }
-    if !raw.trim().starts_with('/') && !raw.trim().is_empty() {
-        return Err(format!("Curvine path must be absolute: {raw}"));
     }
     if parts.is_empty() {
         Ok("/".to_string())
@@ -349,7 +371,7 @@ fn mount_child(mount_cv: &str, path: &str) -> Option<String> {
     }
 }
 
-async fn ufs_children(mount: &MountInfo, cv_path: &str) -> Result<Vec<FileStatus>, String> {
+async fn ufs_children(mount: &MountInfo, cv_path: &str) -> Result<(Vec<FileStatus>, bool), String> {
     let root = UfsPath::new(mount.ufs_path.clone())
         .map_err(|err| format!("invalid mount path {}: {err}", mount.ufs_path))?;
     let ufs = UfsFileSystem::new(&root, mount.properties.clone(), mount.provider)
@@ -365,9 +387,21 @@ async fn ufs_children(mount: &MountInfo, cv_path: &str) -> Result<Vec<FileStatus
     };
     let ufs_path = UfsPath::new(ufs_path)
         .map_err(|err| format!("invalid UFS path under {}: {err}", mount.ufs_path))?;
-    ufs.list_status(&ufs_path)
+    let limit = FS_LIST_MAX_ENTRIES + 1;
+    let statuses = match ufs
+        .list_options(&ufs_path, ListOptions::with_limit(limit))
         .await
-        .map_err(|err| format!("listing {} failed: {err}", mount.ufs_path))
+    {
+        Ok(statuses) => statuses,
+        // Providers that do not implement bounded listing yet still need to
+        // work; they pay the full scan, but the API result stays correct.
+        Err(_) => ufs
+            .list_status(&ufs_path)
+            .await
+            .map_err(|err| format!("listing {} failed: {err}", mount.ufs_path))?,
+    };
+    let truncated = statuses.len() > FS_LIST_MAX_ENTRIES;
+    Ok((statuses, truncated))
 }
 
 #[cfg(test)]
@@ -400,8 +434,25 @@ mod tests {
         assert_eq!(normalize_cv_path("").unwrap(), "/");
         assert_eq!(normalize_cv_path("/").unwrap(), "/");
         assert_eq!(normalize_cv_path("/data//s3/").unwrap(), "/data/s3");
+        assert_eq!(
+            normalize_cv_path("/data/reports ").unwrap(),
+            "/data/reports "
+        );
         assert!(normalize_cv_path("data").is_err());
         assert!(normalize_cv_path("/data/../s3").is_err());
+    }
+
+    #[test]
+    fn directory_length_is_zero() {
+        let mut status = FileStatus::default();
+        status.name = "dir".into();
+        status.is_dir = true;
+        status.len = 42;
+        assert_eq!(entry_from_status("/data", &status, "curvine").len, 0);
+
+        status.is_dir = false;
+        status.len = 7;
+        assert_eq!(entry_from_status("/data", &status, "curvine").len, 7);
     }
 
     #[test]
