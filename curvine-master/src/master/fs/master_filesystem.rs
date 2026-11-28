@@ -1403,7 +1403,7 @@ impl MasterFilesystem {
 
     /// List a directory by its literal path. Unlike [`Self::list_status`], glob
     /// metacharacters in `path` are file-name characters, not a pattern.
-    pub fn list_options_literal<T: AsRef<str>>(
+    pub(crate) fn list_options_literal<T: AsRef<str>>(
         &self,
         path: T,
         opts: ListOptions,
