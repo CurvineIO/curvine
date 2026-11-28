@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures::{StreamExt, TryStreamExt};
 use serde_json::{json, Value};
 
 use curvine_error::FsError;
@@ -388,13 +389,14 @@ async fn ufs_children(mount: &MountInfo, cv_path: &str) -> Result<(Vec<FileStatu
     let ufs_path = UfsPath::new(ufs_path)
         .map_err(|err| format!("invalid UFS path under {}: {err}", mount.ufs_path))?;
     let limit = FS_LIST_MAX_ENTRIES + 1;
-    let statuses = match ufs
-        .list_options(&ufs_path, ListOptions::with_limit(limit))
-        .await
-    {
-        Ok(statuses) => statuses,
-        // Providers that do not implement bounded listing yet still need to
-        // work; they pay the full scan, but the API result stays correct.
+    let statuses = match ufs.list_stream(&ufs_path, ListOptions::default()).await {
+        Ok(stream) => stream
+            .take(limit)
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(|err| format!("listing {} failed: {err}", mount.ufs_path))?,
+        // OSS-HDFS has no list_stream; it pays the full scan, but the API
+        // result stays correct.
         Err(_) => ufs
             .list_status(&ufs_path)
             .await
