@@ -2336,6 +2336,7 @@ dependencies = [
  "curvine-runtime",
  "futures",
  "hyper 1.13.0",
+ "libc",
  "num_enum",
  "once_cell",
  "prost 0.11.9",
