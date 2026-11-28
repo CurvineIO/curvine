@@ -3,6 +3,7 @@ use curvine_model::{
     BlockReportInfo, BlockReportList, BlockReportStatus, ClientAddress, StorageType, WorkerInfo,
 };
 use curvine_raft::conf::JournalConf;
+use curvine_raft::raft::RoleState;
 use curvine_runtime::common::Utils;
 use curvine_server::master::fs::MasterFilesystem;
 use curvine_server::master::journal::JournalSystem;
@@ -34,6 +35,9 @@ fn new_fs(name: &str) -> (MasterFilesystem, JournalSystem) {
 
     let js = JournalSystem::from_conf(&conf).unwrap();
     let fs = MasterFilesystem::with_js(&conf, &js);
+    // Namespace mutations are gated on serving readiness (#2297); stand in for
+    // raft leader election like `JournalSystem::fs_only_for_test` does.
+    fs.master_monitor.set_role_for_test(RoleState::Leader);
     fs.add_test_worker(WorkerInfo::default());
     (fs, js)
 }
