@@ -95,7 +95,7 @@ pub async fn fs_list(
     // Directories implied by mounts below `path`, even before anything has
     // been cached there. This is what makes `/`, `/data`, `/data/s3` a tree.
     for mount in &table {
-        if let Some(child) = mount_child(&mount.cv_path, &path) {
+        if let Some(child) = mount_child(mount_cv_path(mount), &path) {
             insert_entry(
                 &mut entries,
                 FsEntry {
@@ -127,19 +127,14 @@ pub async fn fs_list(
         }
     }
 
-    // A mount root that is also a real Curvine directory keeps the mount id.
-    for mount in &table {
-        if let Some(entry) = entries.get_mut(&mount.cv_path) {
-            if entry.mount_id.is_none() {
-                entry.mount_id = Some(mount.mount_id);
-            }
-        }
-    }
+    // Entries inside a mount carry that mount's id, including children that
+    // came from the UFS listing rather than from a Curvine inode.
+    assign_mount_ids(&table, &mut entries);
 
     let exists = fs.exists(&path).unwrap_or(false);
     let has_mount_below = table
         .iter()
-        .any(|mount| mount_child(&mount.cv_path, &path).is_some());
+        .any(|mount| mount_child(mount_cv_path(mount), &path).is_some());
     if path != "/" && !exists && covering.is_none() && !has_mount_below {
         return json_error(
             StatusCode::NOT_FOUND,
@@ -315,14 +310,32 @@ fn path_covers(root: &str, path: &str) -> bool {
 fn mount_covering<'a>(table: &'a [MountInfo], path: &str) -> Option<&'a MountInfo> {
     table
         .iter()
-        .filter(|mount| path_covers(mount.cv_path.trim_end_matches('/'), path))
-        .max_by_key(|mount| mount.cv_path.trim_end_matches('/').len())
+        .filter(|mount| path_covers(mount_cv_path(mount), path))
+        .max_by_key(|mount| mount_cv_path(mount).len())
+}
+
+fn assign_mount_ids(table: &[MountInfo], entries: &mut BTreeMap<String, FsEntry>) {
+    for entry in entries.values_mut() {
+        if entry.mount_id.is_none() {
+            entry.mount_id = mount_covering(table, &entry.path).map(|mount| mount.mount_id);
+        }
+    }
+}
+
+/// A mount's Curvine root, with the single `/` represented as `/` rather than
+/// the empty string produced by trimming its trailing separator.
+fn mount_cv_path(mount: &MountInfo) -> &str {
+    let trimmed = mount.cv_path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
 }
 
 /// The immediate child of `path` that contains a mount, if the mount is below
 /// (not at) `path`.
 fn mount_child(mount_cv: &str, path: &str) -> Option<String> {
-    let mount_cv = mount_cv.trim_end_matches('/');
     if mount_cv == path || !path_covers(path, mount_cv) {
         return None;
     }
@@ -342,7 +355,7 @@ async fn ufs_children(mount: &MountInfo, cv_path: &str) -> Result<Vec<FileStatus
     let ufs = UfsFileSystem::new(&root, mount.properties.clone(), mount.provider)
         .map_err(|err| format!("UFS unavailable for {}: {err}", mount.ufs_path))?;
     let relative = cv_path
-        .strip_prefix(mount.cv_path.trim_end_matches('/'))
+        .strip_prefix(mount_cv_path(mount))
         .unwrap_or_default()
         .trim_matches('/');
     let ufs_path = if relative.is_empty() {
@@ -422,6 +435,47 @@ mod tests {
             "/data/s3/meshy-datasets"
         );
         assert!(mount_covering(&table, "/data/s3/meshy-datasetsX").is_none());
+
+        let root = vec![mount("/", "s3://bucket")];
+        assert_eq!(mount_covering(&root, "/data").unwrap().cv_path, "/");
+        assert_eq!(mount_child("/", "/data"), None);
+    }
+
+    #[test]
+    fn entries_inherit_owning_mount_id() {
+        let mut info = mount("/data/s3/datasets", "s3://datasets");
+        info.mount_id = 7;
+        let table = vec![info];
+        let mut entries = BTreeMap::new();
+        insert_entry(
+            &mut entries,
+            FsEntry {
+                path: "/data/s3/datasets/file".into(),
+                is_dir: false,
+                len: 1,
+                mtime: 0,
+                source: "ufs",
+                mount_id: None,
+                cached: false,
+            },
+        );
+        insert_entry(
+            &mut entries,
+            FsEntry {
+                path: "/data/s3".into(),
+                is_dir: true,
+                len: 0,
+                mtime: 0,
+                source: "curvine",
+                mount_id: None,
+                cached: true,
+            },
+        );
+
+        assign_mount_ids(&table, &mut entries);
+
+        assert_eq!(entries["/data/s3/datasets/file"].mount_id, Some(7));
+        assert_eq!(entries["/data/s3"].mount_id, None);
     }
 
     #[test]
