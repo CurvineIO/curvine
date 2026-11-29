@@ -888,7 +888,8 @@ mod tests {
     mod dispatch_meta_integration {
         use crate::err_fuse;
         use crate::fs::operator::{
-            FSync, Flush, GetAttr, Init, Lookup, Open, Read, Release, StatFs, Write,
+            BatchForget, FSync, Flush, Forget, GetAttr, Init, Lookup, Open, Read, Release, StatFs,
+            Write,
         };
         use crate::fs::TestFileSystem;
         use crate::fuse_metrics::{
@@ -1019,6 +1020,14 @@ mod tests {
         }
 
         impl FileSystem for InterruptTrackingFileSystem {
+            async fn forget(&self, _op: Forget<'_>) -> FuseResult<()> {
+                Ok(())
+            }
+
+            async fn batch_forget(&self, _op: BatchForget<'_>) -> FuseResult<()> {
+                Ok(())
+            }
+
             async fn init(&self, op: Init<'_>) -> FuseResult<fuse_init_out> {
                 err_fuse!(libc::ENOSYS, "{:?}", op)
             }
@@ -1170,7 +1179,7 @@ mod tests {
         // finish_no_reply) and enqueues no reply task.
         #[tokio::test]
         async fn forget_no_reply_records_operation_and_enqueues_nothing() {
-            let before = op_dur_count("Forget", "error");
+            let before = op_dur_count("Forget", "success");
             let pending = FastDashMap::default();
             let (reply, mut rx) = metrics_reply(1003, "Forget");
             super::super::FuseReceiver::dispatch_meta(
@@ -1182,7 +1191,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(
-                op_dur_count("Forget", "error"),
+                op_dur_count("Forget", "success"),
                 before + 1,
                 "no-reply Forget still records an operation sample, status from finish_no_reply"
             );
@@ -1351,6 +1360,14 @@ mod tests {
             polled: Arc<AtomicBool>,
         }
         impl FileSystem for BlockingSetlkwFs {
+            async fn forget(&self, _op: Forget<'_>) -> FuseResult<()> {
+                Ok(())
+            }
+
+            async fn batch_forget(&self, _op: BatchForget<'_>) -> FuseResult<()> {
+                Ok(())
+            }
+
             async fn init(&self, op: Init<'_>) -> FuseResult<fuse_init_out> {
                 err_fuse!(libc::ENOSYS, "{:?}", op)
             }
@@ -1993,7 +2010,8 @@ mod tests {
     mod stream_error_coverage {
         use crate::err_fuse;
         use crate::fs::operator::{
-            FSync, Flush, GetAttr, Init, Lookup, Open, Read, Release, StatFs, Write,
+            BatchForget, FSync, Flush, Forget, GetAttr, Init, Lookup, Open, Read, Release, StatFs,
+            Write,
         };
         use crate::fs::FileSystem;
         use crate::fuse_metrics::{
@@ -2025,6 +2043,14 @@ mod tests {
         // error. A dedicated mock lets the assertions pin EBADF on the wire.
         struct PreDispatchErrFs;
         impl FileSystem for PreDispatchErrFs {
+            async fn forget(&self, _op: Forget<'_>) -> FuseResult<()> {
+                Ok(())
+            }
+
+            async fn batch_forget(&self, _op: BatchForget<'_>) -> FuseResult<()> {
+                Ok(())
+            }
+
             async fn init(&self, op: Init<'_>) -> FuseResult<fuse_init_out> {
                 err_fuse!(libc::ENOSYS, "{:?}", op)
             }
@@ -2069,6 +2095,14 @@ mod tests {
         struct ReplyThenErrFs;
         #[cfg(not(debug_assertions))]
         impl FileSystem for ReplyThenErrFs {
+            async fn forget(&self, _op: Forget<'_>) -> FuseResult<()> {
+                Ok(())
+            }
+
+            async fn batch_forget(&self, _op: BatchForget<'_>) -> FuseResult<()> {
+                Ok(())
+            }
+
             async fn init(&self, op: Init<'_>) -> FuseResult<fuse_init_out> {
                 err_fuse!(libc::ENOSYS, "{:?}", op)
             }

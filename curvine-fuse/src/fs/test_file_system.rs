@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use crate::fs::operator::{
-    FSync, Flush, GetAttr, Init, Lookup, Open, OpenDir, Read, Release, StatFs, Write,
+    BatchForget, FSync, Flush, Forget, GetAttr, Init, Lookup, Open, OpenDir, Read, Release, StatFs,
+    Write,
 };
 use crate::fs::FileSystem;
 use crate::raw::fuse_abi::*;
@@ -54,6 +55,14 @@ impl TestFileSystem {
 }
 
 impl FileSystem for TestFileSystem {
+    async fn forget(&self, _op: Forget<'_>) -> FuseResult<()> {
+        Ok(())
+    }
+
+    async fn batch_forget(&self, _op: BatchForget<'_>) -> FuseResult<()> {
+        Ok(())
+    }
+
     async fn open(&self, op: Open<'_>) -> FuseResult<fuse_open_out> {
         err_fuse!(libc::ENOSYS, "{:?}", op)
     }

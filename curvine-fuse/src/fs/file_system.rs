@@ -122,13 +122,9 @@ pub trait FileSystem: Send + Sync + 'static {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
     }
 
-    fn forget(&self, op: Forget<'_>) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn forget(&self, op: Forget<'_>) -> impl Future<Output = FuseResult<()>> + Send;
 
-    fn batch_forget(&self, op: BatchForget<'_>) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn batch_forget(&self, op: BatchForget<'_>) -> impl Future<Output = FuseResult<()>> + Send;
 
     fn unlink(&self, op: Unlink<'_>) -> impl Future<Output = FuseResult<()>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
