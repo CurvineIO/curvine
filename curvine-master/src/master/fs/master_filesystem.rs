@@ -8384,6 +8384,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fs_free_validates_path_and_directory_mode() {
+        let fs = test_fs("fs-free-validate");
+        fs.create("/data/file", true).unwrap();
+        fs.mkdir("/data/dir", true).unwrap();
+        let free = |path: &str, recursive: bool| {
+            let fs = fs.clone();
+            let path = path.to_string();
+            async move {
+                crate::master::mount_http::fs_free(
+                    &fs,
+                    crate::master::mount_http::FreeBody { path, recursive },
+                )
+                .await
+                .status()
+            }
+        };
+
+        assert_eq!(free("/data/file", false).await, axum::http::StatusCode::OK);
+        assert_eq!(
+            free("/data/dir", false).await,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            free("/data/missing", false).await,
+            axum::http::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            free("data/file", false).await,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
     async fn fs_list_shared_ancestor_has_no_mount_id() {
         let fs = test_fs("fs-list-ancestor");
         let root_a = std::env::temp_dir().join(format!("curvine-fs-list-a-{}", Utils::rand_str(8)));

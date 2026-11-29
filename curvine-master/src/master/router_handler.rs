@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::Query;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
 
@@ -475,6 +475,15 @@ impl RouterHandler for MasterRouterHandler {
                             &params,
                         )
                         .await
+                    },
+                ),
+            )
+            .route(
+                "/api/fs/free",
+                post(
+                    |Extension(instance): Extension<Arc<MasterRouterHandler>>,
+                     Json(body): Json<crate::master::mount_http::FreeBody>| async move {
+                        crate::master::mount_http::fs_free(&instance.fs, body).await
                     },
                 ),
             )

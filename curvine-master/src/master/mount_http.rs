@@ -51,6 +51,61 @@ pub async fn mounts(mount_manager: &MountManager) -> Response {
     }
 }
 
+/// The body of `POST /api/fs/free`: which Curvine path to release, and whether
+/// its whole subtree goes with it.
+#[derive(Debug, serde::Deserialize)]
+pub struct FreeBody {
+    pub path: String,
+    #[serde(default)]
+    pub recursive: bool,
+}
+
+/// `POST /api/fs/free` — release the cached copies under one Curvine path.
+///
+/// The data is not deleted: a freed file stays readable from its UFS, it just
+/// stops occupying cache capacity (the same operation as `cv fs free`). The
+/// path is a Curvine path, like `/api/fs/list`'s. A directory requires
+/// `recursive=true`; a non-recursive directory free would be a no-op.
+pub async fn fs_free(fs: &MasterFilesystem, body: FreeBody) -> Response {
+    let path = match normalize_cv_path(&body.path) {
+        Ok(path) => path,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
+    if path == "/" {
+        return json_error(StatusCode::BAD_REQUEST, "refusing to free /");
+    }
+    let status = match fs.file_status(&path) {
+        Ok(status) => status,
+        Err(FsError::FileNotFound(_)) => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                format!("no such Curvine path: {path}"),
+            )
+        }
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    if status.is_dir && !body.recursive {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("directory requires recursive=true: {path}"),
+        );
+    }
+    match fs.free(&path, body.recursive) {
+        Ok(res) => Json(json!({
+            "path": path,
+            "recursive": body.recursive,
+            "freed_inodes": res.inodes,
+            "freed_bytes": res.bytes,
+        }))
+        .into_response(),
+        Err(FsError::FileNotFound(_)) => json_error(
+            StatusCode::NOT_FOUND,
+            format!("no such Curvine path: {path}"),
+        ),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
 /// `GET /api/fs/list?path=<Curvine path>` — one directory level of the unified
 /// Curvine mount space.
 ///
