@@ -1561,12 +1561,24 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_restore_dst_supported, AsyncCacheAdmission, AsyncCachePending, MountValue,
-        UnifiedFileSystem,
+        ensure_restore_dst_supported, wait_transfer_complete0, AsyncCacheAdmission,
+        AsyncCachePending, MountValue, UnifiedFileSystem,
     };
+    use curvine_config::{ClientConf, ClusterConf};
     use curvine_error::{ErrorKind, FsError};
     use curvine_fs_api::{Path, RpcCode};
     use curvine_model::{AccessMode, MountInfo, WriteType};
+    use curvine_net::net::{ConnState, NetUtils};
+    use curvine_proto::{
+        GetTransferStatusRequest, GetTransferStatusResponse, TransferProgressProto,
+        TransferStateProto,
+    };
+    use curvine_rpc::handler::{HandlerService, MessageHandler};
+    use curvine_rpc::message::{Message, MessageBuilder};
+    use curvine_rpc::server::{RpcServer, ServerConf};
+    use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+    use curvine_transfer_client::TransferClient;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1700,5 +1712,104 @@ mod tests {
         let cache_mode = MountValue::new(MountInfo::default()).unwrap();
         let err = ensure_restore_dst_supported(&dst, Some(&cache_mode)).unwrap_err();
         assert!(matches!(err, FsError::Unsupported(_)), "got {err:?}");
+    }
+
+    /// Stub transfer master: records `GetTransferStatus` requests and answers
+    /// them from a prepared queue.
+    #[derive(Clone, Default)]
+    struct SummaryOnlyTransferMaster {
+        requests: Arc<Mutex<Vec<GetTransferStatusRequest>>>,
+        responses: Arc<Mutex<VecDeque<GetTransferStatusResponse>>>,
+    }
+
+    impl HandlerService for SummaryOnlyTransferMaster {
+        type Item = Self;
+
+        fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
+            self.clone()
+        }
+    }
+
+    impl MessageHandler for SummaryOnlyTransferMaster {
+        type Error = FsError;
+
+        fn handle(&self, msg: &Message) -> Result<Message, FsError> {
+            assert_eq!(msg.code(), RpcCode::GetTransferStatus as i8);
+            self.requests.lock().unwrap().push(msg.parse_header()?);
+            let response = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the waiter polled more often than the stub was fed");
+            Ok(MessageBuilder::success_with_header(msg, response).build())
+        }
+    }
+
+    fn summary_status(job_id: &str, state: TransferStateProto) -> GetTransferStatusResponse {
+        GetTransferStatusResponse {
+            job_id: job_id.to_string(),
+            run_id: 1,
+            state: state as i32,
+            progress: TransferProgressProto::default(),
+            tasks: Vec::new(),
+            task_summary: None,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wait_transfer_complete_polls_the_job_summary_only() {
+        let master = SummaryOnlyTransferMaster::default();
+        master.responses.lock().unwrap().extend([
+            summary_status("job-1", TransferStateProto::TransferRunning),
+            summary_status("job-1", TransferStateProto::TransferCompleted),
+        ]);
+
+        let server = RpcServer::new(
+            ServerConf::with_hostname("127.0.0.1", NetUtils::hold_available_port()),
+            master.clone(),
+        );
+        let endpoint = format!("127.0.0.1:{}", server.bind_addr().port);
+        let server_rt = server.clone_rt();
+        let mut listener = server.start();
+        server_rt
+            .block_on(listener.wait_startup())
+            .expect("the stub transfer master must start");
+
+        let mut conf = ClusterConf::default();
+        conf.transfer.endpoints = vec![endpoint];
+        let client_rt = Arc::new(AsyncRuntime::single());
+        let client = TransferClient::with_rt(&conf, client_rt.clone()).expect("transfer client");
+
+        let mut client_conf = ClientConf::default();
+        client_conf.sync_check_interval_min_ms = 1;
+        client_conf.sync_check_interval_max_ms = 1;
+        // Keep the periodic "still waiting" log out of the test output.
+        client_conf.sync_check_log_tick = u32::MAX;
+
+        client_rt
+            .block_on(wait_transfer_complete0(
+                &client,
+                "job-1",
+                &client_conf,
+                true,
+            ))
+            .expect("summary-only responses must complete the wait");
+
+        let requests = master.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "Running then Completed is polled once each"
+        );
+        for request in requests.iter() {
+            assert_eq!(request.job_id, "job-1");
+            assert_eq!(
+                request.include_tasks,
+                Some(false),
+                "the waiter must not enumerate task rows"
+            );
+        }
     }
 }
