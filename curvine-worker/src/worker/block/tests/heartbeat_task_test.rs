@@ -285,3 +285,87 @@ fn quarantined_block_delete_is_parked_not_rescheduled() -> CommonResult<()> {
     std::mem::forget(executor);
     Ok(())
 }
+
+/// The heartbeat tick itself must retry remembered quarantines: after a
+/// failed lease-drop retry it is the only path left without a client.
+/// Drives `HeartbeatTask::run` against an unreachable master; the RPC
+/// failure after the retry is tolerated by `run`.
+#[test]
+fn heartbeat_tick_retries_remembered_uncertain_blocks() -> CommonResult<()> {
+    use crate::worker::block::{BlockActor, BlockActorConfig};
+    use curvine_model::WorkerAddress;
+    use curvine_rpc::server::ServerState;
+    use curvine_runtime::runtime::{LoopTask, Runtime};
+    use curvine_runtime::sync::StateCtl;
+
+    let dataset = curvine_storage_local::BlockDataset::new_spdk_test_dataset(1, 1 << 30)?;
+    let store = BlockStore::from_dataset_for_test(dataset);
+    let block = ExtendedBlock::new(11, 4096, StorageType::SpdkDisk, FileType::File);
+    store.open_block(&block)?;
+
+    // Eager quarantine fails; the store remembers the block.
+    store.set_force_transient_abort_failure_for_test(true);
+    assert!(store.abort_block_uncertain(&block).is_err());
+    store.note_uncertain_unquarantined(block.id);
+    assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+
+    let mut conf = ClusterConf::default();
+    conf.master.rpc_port = 1; // nothing listens: the heartbeat RPC fails fast
+    conf.client.conn_timeout_ms = 200;
+    conf.client.conn_retry_max_duration_ms = 1;
+    conf.client.rpc_timeout_ms = 200;
+    conf.client.rpc_retry_max_duration_ms = 1;
+    let rt = Arc::new(Runtime::new("heartbeat-retry-test", 1, 1));
+    let report_blocks = Arc::new(DashMap::new());
+    let worker_ctl = StateCtl::new(ServerState::Running as i8);
+    let actor = BlockActor::new(
+        rt,
+        &conf,
+        store.clone(),
+        BlockActorConfig {
+            worker_addr: WorkerAddress {
+                worker_id: store.worker_id()?,
+                hostname: "localhost".into(),
+                ip_addr: "127.0.0.1".into(),
+                rpc_port: 0,
+                web_port: 0,
+            },
+            worker_session_id: "heartbeat-retry-test".into(),
+            worker_ctl: worker_ctl.clone(),
+            startup_time_ms: 0,
+            transfer_task_types: vec![],
+            report_blocks: report_blocks.clone(),
+        },
+    )?;
+    let task = HeartbeatTask {
+        capacity_proof: Default::default(),
+        registration: actor.clone(),
+        executor: Arc::new(GroupExecutor::new("heartbeat-retry-test", 1, 2)),
+        worker_ctl,
+        client: actor.client.clone(),
+        store: store.clone(),
+        report_blocks,
+        pending_deletes: Arc::new(DashSet::new()),
+        block_report_limit: conf.master.block_report_limit,
+    };
+
+    // Tick 1: the store is still failing; the entry must survive.
+    store.set_force_transient_abort_failure_for_test(true);
+    task.run()?;
+    assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+    assert_eq!(
+        store.get_raw_block_opt(block.id)?.map(|m| *m.state()),
+        Some(curvine_storage_local::BlockState::Writing)
+    );
+
+    // Tick 2: the attempt lands; the block is pinned and the set drained.
+    task.run()?;
+    assert_eq!(
+        store.get_raw_block_opt(block.id)?.map(|m| *m.state()),
+        Some(curvine_storage_local::BlockState::Quarantined),
+        "a heartbeat tick must retry remembered quarantines"
+    );
+    assert!(store.uncertain_unquarantined_for_test().is_empty());
+    std::mem::forget(task);
+    Ok(())
+}
