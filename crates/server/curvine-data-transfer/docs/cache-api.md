@@ -1,8 +1,9 @@
 # Transfer HTTP API
 
 The transfer service owns load/export jobs. The master no longer exposes a
-separate load-job API. All paths below are served by the transfer process
-(`transfer.web_port`, default `9011`).
+separate load-job API. Transfer paths below are served by the transfer process
+(`transfer.web_port`, default `9011`); the master-owned mount reads are called
+out separately.
 
 ## Endpoint inventory
 
@@ -101,7 +102,7 @@ directly to the public internet.
 ## Mount-space reads (master)
 
 The master web API exposes the mount table and one unified directory view. Both
-are served by the master at its web port (default `9000`).
+are served by the master at its configured `[master] web_port` (default `9001`).
 
 | Method | Path | Purpose | Success |
 | --- | --- | --- | --- |
@@ -127,7 +128,7 @@ path. UFS is not exposed as a separate tree. A regular-file path returns `400`.
 | `parent` | string or null | Parent Curvine path |
 | `mount` | object or null | The most specific mount covering `path`, as in `/api/mounts` |
 | `total` | integer | Entries observed before the cap; a lower bound when `truncated` is true |
-| `truncated` | boolean | At least one source hit the 5001-entry read limit |
+| `truncated` | boolean | A source hit the 5001-entry read limit, or the merged result exceeded 5000 entries |
 | `errors` | object | Per-source errors (`curvine`, `ufs`); a partial tree still returns `200` |
 | `entries[]` | array | Directories first, then names |
 
@@ -145,7 +146,7 @@ One entry:
 | `cached` | boolean | True for a `curvine` inode |
 
 ```bash
-curl 'http://master:9000/api/fs/list?path=/data/s3'
+curl 'http://master:9001/api/fs/list?path=/data/s3'
 ```
 
 A path with no Curvine inode and no covering/descendant mount returns `404`.

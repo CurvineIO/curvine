@@ -125,7 +125,10 @@ pub async fn fs_list(
                     len: 0,
                     mtime: 0,
                     source: "mount",
-                    mount_id: Some(mount.mount_id),
+                    // This is an ancestor shared by one or more mounts, not a
+                    // directory owned by the mount below it. `assign_mount_ids`
+                    // fills the id only when a mount actually covers it.
+                    mount_id: None,
                     cached: false,
                 },
             );
@@ -446,15 +449,21 @@ mod tests {
 
     #[test]
     fn directory_length_is_zero() {
-        let mut status = FileStatus::default();
-        status.name = "dir".into();
-        status.is_dir = true;
-        status.len = 42;
-        assert_eq!(entry_from_status("/data", &status, "curvine").len, 0);
+        let dir = FileStatus {
+            name: "dir".into(),
+            is_dir: true,
+            len: 42,
+            ..Default::default()
+        };
+        assert_eq!(entry_from_status("/data", &dir, "curvine").len, 0);
 
-        status.is_dir = false;
-        status.len = 7;
-        assert_eq!(entry_from_status("/data", &status, "curvine").len, 7);
+        let file = FileStatus {
+            name: "file".into(),
+            is_dir: false,
+            len: 7,
+            ..Default::default()
+        };
+        assert_eq!(entry_from_status("/data", &file, "curvine").len, 7);
     }
 
     #[test]

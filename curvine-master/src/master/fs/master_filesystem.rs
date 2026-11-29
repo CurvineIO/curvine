@@ -1401,6 +1401,30 @@ impl MasterFilesystem {
         }
     }
 
+    fn list_options_at(
+        fs_dir: &FsDir,
+        inp: &InodePath,
+        opts: &ListOptions,
+    ) -> FsResult<Vec<FileStatus>> {
+        // `hide_pending` strips the `.pending`/`.purging` staging entries from
+        // a `/.Trash` page after the limit is applied, so a full raw page can
+        // come back short and callers mistake it for exhaustion. Over-fetch by
+        // the staging count and trim back so a full page still yields `limit`
+        // visible entries.
+        let statuses = match opts.limit {
+            Some(limit) if inp.path() == trash::TRASH_ROOT => {
+                let mut fetch_opts = opts.clone();
+                fetch_opts.limit = Some(limit + 2);
+                let mut visible =
+                    Self::hide_pending(inp.path(), fs_dir.list_options(inp, &fetch_opts)?);
+                visible.truncate(limit);
+                visible
+            }
+            _ => Self::hide_pending(inp.path(), fs_dir.list_options(inp, opts)?),
+        };
+        Ok(statuses)
+    }
+
     /// List a directory by its literal path. Unlike [`Self::list_status`], glob
     /// metacharacters in `path` are file-name characters, not a pattern.
     pub(crate) fn list_options_literal<T: AsRef<str>>(
@@ -1410,18 +1434,7 @@ impl MasterFilesystem {
     ) -> FsResult<Vec<FileStatus>> {
         let fs_dir = self.fs_dir.read();
         let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
-        let statuses = match opts.limit {
-            Some(limit) if inp.path() == trash::TRASH_ROOT => {
-                let mut fetch_opts = opts.clone();
-                fetch_opts.limit = Some(limit + 2);
-                let mut visible =
-                    Self::hide_pending(inp.path(), fs_dir.list_options(&inp, &fetch_opts)?);
-                visible.truncate(limit);
-                visible
-            }
-            _ => Self::hide_pending(inp.path(), fs_dir.list_options(&inp, &opts)?),
-        };
-        Ok(statuses)
+        Self::list_options_at(&fs_dir, &inp, &opts)
     }
 
     pub fn list_options<T: AsRef<str>>(
@@ -1436,23 +1449,7 @@ impl MasterFilesystem {
             err_box!("list_options does not support glob pattern, path {}", path)
         } else {
             let inp = Self::resolve_path(&fs_dir, path)?;
-            // `hide_pending` strips the `.pending`/`.purging` staging entries from
-            // a `/.Trash` page after the limit is applied, so a full raw page can
-            // come back short and callers mistake it for exhaustion. Over-fetch by
-            // the staging count and trim back so a full page still yields `limit`
-            // visible entries.
-            let statuses = match opts.limit {
-                Some(limit) if inp.path() == trash::TRASH_ROOT => {
-                    let mut fetch_opts = opts.clone();
-                    fetch_opts.limit = Some(limit + 2);
-                    let mut visible =
-                        Self::hide_pending(inp.path(), fs_dir.list_options(&inp, &fetch_opts)?);
-                    visible.truncate(limit);
-                    visible
-                }
-                _ => Self::hide_pending(inp.path(), fs_dir.list_options(&inp, &opts)?),
-            };
-            Ok(statuses)
+            Self::list_options_at(&fs_dir, &inp, &opts)
         }
     }
 
@@ -8328,6 +8325,109 @@ mod tests {
         let response = crate::master::mount_http::fs_list(&fs, &mount_manager, &params).await;
 
         assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    fn local_mount(root: &std::path::Path, cv_path: &str, mount_id: u32) -> MountInfo {
+        MountInfo {
+            cv_path: cv_path.to_string(),
+            ufs_path: format!("file://{}", root.display()),
+            mount_id,
+            ..Default::default()
+        }
+    }
+
+    async fn list_response(
+        fs: &MasterFilesystem,
+        mount_manager: &crate::master::mount::MountManager,
+        path: &str,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let params = HashMap::from([("path".to_string(), path.to_string())]);
+        let response = crate::master::mount_http::fs_list(fs, mount_manager, &params).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn fs_list_merges_local_ufs_and_cached_entries() {
+        let fs = test_fs("fs-list-merge");
+        let root = std::env::temp_dir().join(format!("curvine-fs-list-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("local.txt"), b"abc").unwrap();
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        mount_manager
+            .unprotected_add_mount(local_mount(&root, "/mnt", 7))
+            .unwrap();
+        fs.create("/mnt/cached.txt", true).unwrap();
+
+        let (status, body) = list_response(&fs, &mount_manager, "/mnt").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let entries = body["entries"].as_array().unwrap();
+        let local = entries
+            .iter()
+            .find(|entry| entry["name"] == "local.txt")
+            .unwrap();
+        let cached = entries
+            .iter()
+            .find(|entry| entry["name"] == "cached.txt")
+            .unwrap();
+        assert_eq!(local["source"], "ufs");
+        assert_eq!(local["mount_id"], 7);
+        assert_eq!(local["len"], 3);
+        assert_eq!(cached["source"], "curvine");
+        assert_eq!(cached["mount_id"], 7);
+
+        let (status, _) = list_response(&fs, &mount_manager, "/missing").await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn fs_list_shared_ancestor_has_no_mount_id() {
+        let fs = test_fs("fs-list-ancestor");
+        let root_a = std::env::temp_dir().join(format!("curvine-fs-list-a-{}", Utils::rand_str(8)));
+        let root_b = std::env::temp_dir().join(format!("curvine-fs-list-b-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        mount_manager
+            .unprotected_add_mount(local_mount(&root_a, "/data/a", 1))
+            .unwrap();
+        mount_manager
+            .unprotected_add_mount(local_mount(&root_b, "/data/b", 2))
+            .unwrap();
+
+        let (status, body) = list_response(&fs, &mount_manager, "/").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let data = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == "/data")
+            .unwrap();
+        assert_eq!(data["source"], "mount");
+        assert!(data["mount_id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn fs_list_caps_a_large_mount_page() {
+        let fs = test_fs("fs-list-cap");
+        let root = std::env::temp_dir().join(format!("curvine-fs-list-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        for id in 0..5001 {
+            std::fs::write(root.join(format!("file-{id}")), b"").unwrap();
+        }
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        mount_manager
+            .unprotected_add_mount(local_mount(&root, "/mnt", 8))
+            .unwrap();
+
+        let (status, body) = list_response(&fs, &mount_manager, "/mnt").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["entries"].as_array().unwrap().len(), 5000);
+        assert_eq!(body["total"], 5001);
+        assert_eq!(body["truncated"], true);
     }
 }
 
