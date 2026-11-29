@@ -8415,6 +8415,7 @@ mod tests {
             free("data/file", false).await,
             axum::http::StatusCode::BAD_REQUEST
         );
+        assert_eq!(free("", false).await, axum::http::StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

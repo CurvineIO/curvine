@@ -102,6 +102,9 @@ pub async fn fs_free(fs: &MasterFilesystem, body: FreeBody) -> Response {
             StatusCode::NOT_FOUND,
             format!("no such Curvine path: {path}"),
         ),
+        Err(err @ FsError::InvalidArgument(_)) => {
+            json_error(StatusCode::BAD_REQUEST, err.to_string())
+        }
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
