@@ -8406,6 +8406,7 @@ mod tests {
             free("/data/dir", false).await,
             axum::http::StatusCode::BAD_REQUEST
         );
+        assert_eq!(free("/data/dir", true).await, axum::http::StatusCode::OK);
         assert_eq!(
             free("/data/missing", false).await,
             axum::http::StatusCode::NOT_FOUND
