@@ -574,9 +574,9 @@ impl BlockStore {
                 state.abort_block(block)
             }
         });
-        // Decide by the meta, not `result`: a persist error can still leave
-        // the in-memory state Quarantined.
-        if uncertain && self.is_quarantined_raw(block.id) {
+        // Leave the set only once the quarantine is durable: a persist error
+        // leaves the in-memory state Quarantined but the record not.
+        if uncertain && result.is_ok() && self.is_quarantined_raw(block.id) {
             self.uncertain_unquarantined.remove(&block.id);
         }
         result
@@ -589,12 +589,10 @@ impl BlockStore {
             .is_some_and(|m| m.is_quarantined())
     }
 
-    /// Remember an uncertain write whose quarantine did not land; retried by
+    /// Remember an uncertain write whose quarantine is not durable yet (the
+    /// attempt failed before or after the in-memory flip); retried by
     /// [`Self::retry_uncertain_unquarantined`]. Non-SPDK blocks never get here.
     pub(crate) fn note_uncertain_unquarantined(&self, block_id: i64) {
-        if self.is_quarantined_raw(block_id) {
-            return;
-        }
         if self.uncertain_unquarantined.insert(block_id) {
             log::warn!(
                 "block {} write is uncertain and not yet quarantined; will retry",

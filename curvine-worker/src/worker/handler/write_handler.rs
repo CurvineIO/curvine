@@ -3781,4 +3781,33 @@ mod tests {
         assert!(store.uncertain_unquarantined_for_test().is_empty());
         Ok(())
     }
+
+    /// The quarantine flipped the memory but its put failed: the block is
+    /// remembered anyway, and leaves the set once an attempt succeeds.
+    #[test]
+    fn in_memory_quarantined_block_is_remembered_until_durable() -> FsResult<()> {
+        let block = ExtendedBlock::new(68, 4096, StorageType::SpdkDisk, FileType::File);
+        let (store, _handler) = spdk_handler(
+            "write-handler-remember-durable",
+            &block,
+            UncertainWriteBlockIO,
+        )?;
+        store.abort_block_uncertain(&block).map_err(FsError::from)?;
+        assert_eq!(
+            raw_state(&store, block.id),
+            Some(curvine_storage_local::BlockState::Quarantined)
+        );
+
+        // The caller saw Err from the put: remember despite the in-memory state.
+        store.note_uncertain_unquarantined(block.id);
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+
+        // A failing retry keeps it; a successful one (re-persist) releases it.
+        store.set_force_transient_abort_failure_for_test(true);
+        store.retry_uncertain_unquarantined();
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+        store.retry_uncertain_unquarantined();
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
+        Ok(())
+    }
 }

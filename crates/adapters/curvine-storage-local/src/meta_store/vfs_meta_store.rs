@@ -96,6 +96,20 @@ impl VfsMetaStore {
         Ok(())
     }
 
+    /// Whether the persisted SPDK record already says quarantined. Without a
+    /// store there is nothing to persist, so `true`; an unreadable record
+    /// reads as not durable, so the caller re-persists.
+    pub fn quarantine_is_durable(&self, block_id: i64) -> bool {
+        match self.spdk.as_ref() {
+            None => true,
+            Some(store) => store
+                .get(block_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.quarantined),
+        }
+    }
+
     fn persist_spdk_remove(&self, meta: &BlockMeta) {
         if meta.storage_type() != StorageType::SpdkDisk {
             return;

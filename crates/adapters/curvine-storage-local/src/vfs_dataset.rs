@@ -856,7 +856,10 @@ impl Dataset for VfsDataset {
             return Ok(());
         };
 
-        if meta.is_quarantined() {
+        if meta.is_quarantined()
+            && (meta.storage_type() != StorageType::SpdkDisk
+                || self.meta.quarantine_is_durable(block.id))
+        {
             return Ok(());
         }
 
@@ -865,6 +868,8 @@ impl Dataset for VfsDataset {
         }
 
         // Keep the extent reserved; only flip state, don't deallocate/release.
+        // Quarantined in memory but not on the record (an earlier put failed):
+        // this re-persists it, so a restart reloads it as quarantined.
         let mut quarantined = meta;
         quarantined.state = BlockState::Quarantined;
         self.meta.put_checked(quarantined)?;
@@ -2428,6 +2433,46 @@ mod test {
         );
 
         drop(ds);
+        drop(store);
+        let _ = std::fs::remove_dir_all(path);
+        Ok(())
+    }
+
+    /// The put failed once: the memory says Quarantined, the record does not.
+    /// A second attempt re-persists, and a reload then pins the extent.
+    #[test]
+    fn abort_block_uncertain_repersists_after_a_failed_put() -> CommonResult<()> {
+        let path = "../testing/spdk_quarantine_repersist";
+        let _ = std::fs::remove_dir_all(path);
+        let store = Arc::new(SpdkMetaStore::open(path, true)?);
+        let dir = spdk_dir(1, spdk_state());
+        let available = dir.available();
+        let mut ds = VfsDataset::new("t", DirList::new(vec![dir])?, Some(store.clone()))?;
+        let block = ExtendedBlock::new(1, 4096, StorageType::SpdkDisk, FileType::File);
+        ds.open_block(&block)?;
+
+        store.set_force_put_failure_for_test(true);
+        assert!(ds.abort_block_uncertain(&block).is_err());
+        store.set_force_put_failure_for_test(false);
+        assert_eq!(ds.get_block(1).unwrap().state(), &BlockState::Quarantined);
+        assert!(
+            !store.get(1)?.unwrap().quarantined,
+            "record not durable yet"
+        );
+
+        ds.abort_block_uncertain(&block)?;
+        assert!(store.get(1)?.unwrap().quarantined, "retry re-persisted it");
+        drop(ds);
+
+        let ds2 = VfsDataset::new(
+            "t",
+            DirList::new(vec![spdk_dir(1, spdk_state())])?,
+            Some(store.clone()),
+        )?;
+        assert_eq!(ds2.get_block(1).unwrap().state(), &BlockState::Quarantined);
+        assert_eq!(ds2.available(), available - 4096);
+
+        drop(ds2);
         drop(store);
         let _ = std::fs::remove_dir_all(path);
         Ok(())
