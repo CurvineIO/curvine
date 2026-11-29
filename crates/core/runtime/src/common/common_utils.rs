@@ -18,7 +18,7 @@ use log::info;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub struct CommonUtils;
@@ -66,10 +66,20 @@ impl CommonUtils {
     /// process was started from is replaced, as an upgrade does, the kernel
     /// reports it as `<path> (deleted)`, which does not exist. The successor
     /// must be the binary now at `<path>`.
+    ///
+    /// A live binary can also be named `... (deleted)`, so the suffix alone
+    /// does not tell the two apart: a path that still exists is used as is,
+    /// and the suffix is dropped only when that path is gone and the stripped
+    /// path is a file.
     fn reload_exe_path(exe: PathBuf) -> PathBuf {
+        if exe.exists() {
+            return exe;
+        }
         match exe.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
-            Some(path) => PathBuf::from(OsStr::from_bytes(path)),
-            None => exe,
+            Some(path) if Path::new(OsStr::from_bytes(path)).is_file() => {
+                PathBuf::from(OsStr::from_bytes(path))
+            }
+            _ => exe,
         }
     }
 }
@@ -77,14 +87,52 @@ impl CommonUtils {
 #[cfg(test)]
 mod tests {
     use super::CommonUtils;
+    use std::fs;
     use std::path::PathBuf;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("reload-exe-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn reload_exe_path_drops_the_deleted_suffix() {
+        let dir = test_dir("replaced");
+        let exe = dir.join("curvine-fuse");
+        fs::write(&exe, b"").unwrap();
+
         assert_eq!(
-            CommonUtils::reload_exe_path(PathBuf::from("/opt/curvine/lib/curvine-fuse (deleted)")),
-            PathBuf::from("/opt/curvine/lib/curvine-fuse")
+            CommonUtils::reload_exe_path(dir.join("curvine-fuse (deleted)")),
+            exe
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_exe_path_keeps_a_live_binary_named_deleted() {
+        let dir = test_dir("live-suffix");
+        let live = dir.join("curvine-fuse (deleted)");
+        fs::write(&live, b"").unwrap();
+        assert_eq!(CommonUtils::reload_exe_path(live.clone()), live);
+
+        // Not even when a different binary sits at the stripped path.
+        fs::write(dir.join("curvine-fuse"), b"").unwrap();
+        assert_eq!(CommonUtils::reload_exe_path(live.clone()), live);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_exe_path_keeps_a_path_with_no_replacement() {
+        let dir = test_dir("gone");
+        let exe = dir.join("curvine-fuse (deleted)");
+        assert_eq!(CommonUtils::reload_exe_path(exe.clone()), exe);
+
+        // A directory at the stripped path is not a binary to start.
+        fs::create_dir(dir.join("curvine-fuse")).unwrap();
+        assert_eq!(CommonUtils::reload_exe_path(exe.clone()), exe);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -118,7 +166,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn replaced_binary_resolves_to_the_new_file() {
-        use std::fs;
         use std::process::{Command, Stdio};
 
         let test_bin = std::env::current_exe().unwrap();
