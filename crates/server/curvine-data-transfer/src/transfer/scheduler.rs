@@ -342,9 +342,27 @@ where
         // while planning (same owner/epoch for the whole plan), otherwise the
         // job is re-acquired with a new epoch and the plan is discarded,
         // restarting the listing from scratch.
+        // Persist discovery progress on a separate task: a SQL store call must
+        // not block `plan_fut`, whose select loop also renews the planning lease.
+        // The channel coalesces bursts so the store only sees the latest update.
+        let (progress_tx, mut progress_rx) =
+            tokio::sync::mpsc::unbounded_channel::<TransferPlanningProgress>();
         let progress_store = self.store.clone();
         let progress_owner = lease.owner.clone();
         let progress_lease = lease.clone();
+        let progress_task = tokio::spawn(async move {
+            while let Some(mut update) = progress_rx.recv().await {
+                while let Ok(next) = progress_rx.try_recv() {
+                    update = next;
+                }
+                if let Err(err) = progress_store.update_planning_progress(update.clone()) {
+                    warn!(
+                        "planning transfer {} could not persist discovery progress: {}",
+                        update.job_id, err
+                    );
+                }
+            }
+        });
         let progress: PlanningProgressSink = Arc::new(move |progress: PlanningProgress| {
             let update = TransferPlanningProgress {
                 job_id: progress_lease.job_id.clone(),
@@ -355,12 +373,7 @@ where
                 discovered_size: progress.discovered_size,
                 now_ms: now_ms(),
             };
-            if let Err(err) = progress_store.update_planning_progress(update) {
-                warn!(
-                    "planning transfer {} could not persist discovery progress: {}",
-                    progress_lease.job_id, err
-                );
-            }
+            let _ = progress_tx.send(update);
         });
         let mut plan_fut = Box::pin(self.planner.plan(&job, Some(&progress)));
         let renew_every = planning_renew_interval(self.conf.lease_timeout);
@@ -424,6 +437,8 @@ where
             }
         };
         drop(plan_fut);
+        drop(progress);
+        let _ = progress_task.await;
         let planned = match planned {
             Ok(planned) => planned,
             Err(err @ FsError::InProgress(_)) => {

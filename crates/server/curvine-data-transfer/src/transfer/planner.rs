@@ -22,7 +22,7 @@ use curvine_config::{ClientConf, LoadTransferDefaults};
 use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
-use curvine_fs_api::{FileSystem, Path};
+use curvine_fs_api::{FileSystem, ListStream, Path};
 use curvine_model::ListOptions;
 use curvine_model::{
     encode_task_envelope, FileStatus, MountInfo, TransferCommand, TransferJobInfo,
@@ -31,6 +31,7 @@ use curvine_model::{
 };
 use curvine_proto::{SubmitTaskRequest, TaskEnvelopeProto};
 use curvine_runtime::common::LocalTime;
+use futures::StreamExt;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -46,6 +47,27 @@ pub struct PlanningProgress {
 }
 
 pub type PlanningProgressSink = Arc<dyn Fn(PlanningProgress) + Send + Sync>;
+
+fn report_planning_progress(
+    progress: Option<&PlanningProgressSink>,
+    discovered_files: u64,
+    discovered_size: i64,
+    last_progress: &mut Instant,
+    force: bool,
+) {
+    if force
+        || discovered_files.is_multiple_of(1024)
+        || last_progress.elapsed() >= std::time::Duration::from_secs(1)
+    {
+        if let Some(sink) = progress {
+            sink(PlanningProgress {
+                discovered_files,
+                discovered_size,
+            });
+        }
+        *last_progress = Instant::now();
+    }
+}
 
 pub struct PlannedTransfer {
     pub tasks: Vec<TransferTaskRecord>,
@@ -243,48 +265,43 @@ impl PlannerContext {
                 let target_children = if incremental_load && target_status.is_some() {
                     let target_path = append_relative_path(&source, &target, &path)?;
                     let mut children = HashMap::new();
-                    for (index, status) in self
-                        .list_status(&target_path, &mount)
-                        .await?
-                        .into_iter()
-                        .enumerate()
-                    {
+                    let mut stream = self.list_stream(&target_path, &mount).await?;
+                    let mut index = 0usize;
+                    while let Some(status) = stream.next().await {
+                        let status = status?;
                         if index > 0 && index.is_multiple_of(256) {
                             tokio::task::yield_now().await;
                         }
                         children.insert(status.name.clone(), status);
+                        index += 1;
                     }
                     children
                 } else {
                     HashMap::new()
                 };
-                for (index, child) in self
-                    .list_status(&path, &mount)
-                    .await?
-                    .into_iter()
-                    .enumerate()
-                {
+                let mut stream = self.list_stream(&path, &mount).await?;
+                let mut index = 0usize;
+                while let Some(child) = stream.next().await {
+                    let child = child?;
                     if index > 0 && index.is_multiple_of(256) {
                         tokio::task::yield_now().await;
                     }
+                    if !child.is_dir {
+                        discovered_files = discovered_files.saturating_add(1);
+                        discovered_size = discovered_size.saturating_add(child.len);
+                        report_planning_progress(
+                            progress,
+                            discovered_files,
+                            discovered_size,
+                            &mut last_progress,
+                            false,
+                        );
+                    }
                     let target_status = target_children.get(&child.name).cloned();
                     stack.push_back((child, target_status));
+                    index += 1;
                 }
                 continue;
-            }
-
-            discovered_files = discovered_files.saturating_add(1);
-            discovered_size = discovered_size.saturating_add(status.len);
-            if discovered_files.is_multiple_of(1024)
-                || last_progress.elapsed() >= std::time::Duration::from_secs(1)
-            {
-                if let Some(sink) = progress {
-                    sink(PlanningProgress {
-                        discovered_files,
-                        discovered_size,
-                    });
-                }
-                last_progress = Instant::now();
             }
 
             let task_target = append_relative_path(&source, &target, &path)?;
@@ -339,12 +356,13 @@ impl PlannerContext {
             }
         }
 
-        if let Some(sink) = progress {
-            sink(PlanningProgress {
-                discovered_files,
-                discovered_size,
-            });
-        }
+        report_planning_progress(
+            progress,
+            discovered_files,
+            discovered_size,
+            &mut last_progress,
+            true,
+        );
 
         Ok(PlannedTransfer {
             tasks,
@@ -379,6 +397,9 @@ impl PlannerContext {
         let mut total_size = 0;
         let mut skipped_files = 0;
         let mut skipped_size = 0;
+        let mut discovered_files = 0u64;
+        let mut discovered_size = 0i64;
+        let mut last_progress = Instant::now();
 
         let mut seen = HashSet::new();
         for raw in &command.files {
@@ -395,6 +416,15 @@ impl PlannerContext {
                     path.full_path()
                 );
             }
+            discovered_files = discovered_files.saturating_add(1);
+            discovered_size = discovered_size.saturating_add(status.len);
+            report_planning_progress(
+                progress,
+                discovered_files,
+                discovered_size,
+                &mut last_progress,
+                false,
+            );
             let target_status = if incremental_load {
                 self.get_optional_status(&task_target, &mount).await?
             } else {
@@ -450,12 +480,13 @@ impl PlannerContext {
             }
         }
 
-        if let Some(sink) = progress {
-            sink(PlanningProgress {
-                discovered_files: (tasks.len() + skipped_files) as u64,
-                discovered_size: total_size.saturating_add(skipped_size),
-            });
-        }
+        report_planning_progress(
+            progress,
+            discovered_files,
+            discovered_size,
+            &mut last_progress,
+            true,
+        );
 
         Ok(PlannedTransfer {
             tasks,
@@ -519,43 +550,29 @@ impl PlannerContext {
         }
     }
 
-    async fn list_status(&self, path: &Path, mount: &MountInfo) -> FsResult<Vec<FileStatus>> {
+    async fn list_stream(&self, path: &Path, mount: &MountInfo) -> FsResult<ListStream> {
         let start = Instant::now();
         if path.is_cv() {
-            let result = self.list_cv_status(path).await;
-            record_metadata_operation("cv", "list_status", result.is_ok(), start);
+            let result = self
+                .master_fs
+                .list_stream(
+                    path,
+                    ListOptions {
+                        limit: Some(CV_LIST_PAGE_SIZE),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            record_metadata_operation("cv", "list_stream", result.is_ok(), start);
             result
         } else {
             let _permit = self.ufs_limiter.acquire(mount).await?;
             let result = match self.factory.get_ufs(mount) {
-                Ok(ufs) => ufs.list_status(path).await,
+                Ok(ufs) => ufs.list_stream(path, ListOptions::default()).await,
                 Err(err) => Err(err),
             };
-            record_metadata_operation("ufs", "list_status", result.is_ok(), start);
+            record_metadata_operation("ufs", "list_stream", result.is_ok(), start);
             result
-        }
-    }
-
-    async fn list_cv_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
-        let mut statuses = Vec::new();
-        let mut start_after = None;
-        loop {
-            let page = self
-                .master_fs
-                .list_options(
-                    path,
-                    ListOptions {
-                        limit: Some(CV_LIST_PAGE_SIZE),
-                        start_after: start_after.take(),
-                    },
-                )
-                .await?;
-            let count = page.len();
-            start_after = page.last().map(|status| status.name.clone());
-            statuses.extend(page);
-            if count < CV_LIST_PAGE_SIZE {
-                return Ok(statuses);
-            }
         }
     }
 
