@@ -39,6 +39,14 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const CV_LIST_PAGE_SIZE: usize = 1_000;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanningProgress {
+    pub discovered_files: u64,
+    pub discovered_size: i64,
+}
+
+pub type PlanningProgressSink = Arc<dyn Fn(PlanningProgress) + Send + Sync>;
+
 pub struct PlannedTransfer {
     pub tasks: Vec<TransferTaskRecord>,
     pub total_size: i64,
@@ -100,6 +108,7 @@ pub trait TransferPlannerPlugin: Send + Sync {
         &self,
         job: &TransferJobRecord,
         context: &PlannerContext,
+        progress: Option<&PlanningProgressSink>,
     ) -> FsResult<PlannedTransfer>;
 
     /// Prepare a payload encoder once per batch. New kinds use the job's spec
@@ -174,15 +183,20 @@ impl PlannerContext {
         &self.cache
     }
 
-    async fn plan_load_export(&self, job: &TransferJobRecord) -> FsResult<PlannedTransfer> {
+    async fn plan_load_export(
+        &self,
+        job: &TransferJobRecord,
+        progress: Option<&PlanningProgressSink>,
+    ) -> FsResult<PlannedTransfer> {
         let mount = job_mount_snapshot(job, &self.cache)?;
-        self.plan_once(job, mount).await
+        self.plan_once(job, mount, progress).await
     }
 
     async fn plan_once(
         &self,
         job: &TransferJobRecord,
         mut mount: MountInfo,
+        progress: Option<&PlanningProgressSink>,
     ) -> FsResult<PlannedTransfer> {
         // Transfer-service jobs are planned here, not by the master load planner,
         // so the `[job]` transfer tuning has to be injected before the mount is
@@ -190,7 +204,7 @@ impl PlannerContext {
         self.transfer_defaults.apply(&mut mount.properties);
         let command = transfer_command(job)?;
         if job.kind == TransferKind::Load && !command.files.is_empty() {
-            return self.plan_file_list(job, mount, &command).await;
+            return self.plan_file_list(job, mount, &command, progress).await;
         }
         let source = Path::from_str(&job.source_path)?;
         let target = Path::from_str(&job.target_path)?;
@@ -210,6 +224,9 @@ impl PlannerContext {
         let mut total_size = 0;
         let mut skipped_files = 0;
         let mut skipped_size = 0;
+        let mut discovered_files = 0u64;
+        let mut discovered_size = 0i64;
+        let mut last_progress = Instant::now();
         let mut stack = VecDeque::new();
         stack.push_back((source_status, target_status));
 
@@ -254,6 +271,20 @@ impl PlannerContext {
                     stack.push_back((child, target_status));
                 }
                 continue;
+            }
+
+            discovered_files = discovered_files.saturating_add(1);
+            discovered_size = discovered_size.saturating_add(status.len);
+            if discovered_files.is_multiple_of(1024)
+                || last_progress.elapsed() >= std::time::Duration::from_secs(1)
+            {
+                if let Some(sink) = progress {
+                    sink(PlanningProgress {
+                        discovered_files,
+                        discovered_size,
+                    });
+                }
+                last_progress = Instant::now();
             }
 
             let task_target = append_relative_path(&source, &target, &path)?;
@@ -308,6 +339,13 @@ impl PlannerContext {
             }
         }
 
+        if let Some(sink) = progress {
+            sink(PlanningProgress {
+                discovered_files,
+                discovered_size,
+            });
+        }
+
         Ok(PlannedTransfer {
             tasks,
             total_size,
@@ -324,6 +362,7 @@ impl PlannerContext {
         job: &TransferJobRecord,
         mount: MountInfo,
         command: &TransferCommand,
+        progress: Option<&PlanningProgressSink>,
     ) -> FsResult<PlannedTransfer> {
         let source = Path::from_str(&job.source_path)?;
         let target = Path::from_str(&job.target_path)?;
@@ -409,6 +448,13 @@ impl PlannerContext {
                     self.max_tasks_per_transfer
                 );
             }
+        }
+
+        if let Some(sink) = progress {
+            sink(PlanningProgress {
+                discovered_files: (tasks.len() + skipped_files) as u64,
+                discovered_size: total_size.saturating_add(skipped_size),
+            });
         }
 
         Ok(PlannedTransfer {
@@ -565,8 +611,15 @@ impl TransferPlanner {
         self
     }
 
-    pub async fn plan(&self, job: &TransferJobRecord) -> FsResult<PlannedTransfer> {
-        self.registry.get(job.kind)?.plan(job, &self.context).await
+    pub async fn plan(
+        &self,
+        job: &TransferJobRecord,
+        progress: Option<&PlanningProgressSink>,
+    ) -> FsResult<PlannedTransfer> {
+        self.registry
+            .get(job.kind)?
+            .plan(job, &self.context, progress)
+            .await
     }
 
     pub(crate) fn prepare_task_payload(
@@ -668,8 +721,9 @@ impl TransferPlannerPlugin for LoadExportPlanner {
         &self,
         job: &TransferJobRecord,
         context: &PlannerContext,
+        progress: Option<&PlanningProgressSink>,
     ) -> FsResult<PlannedTransfer> {
-        context.plan_load_export(job).await
+        context.plan_load_export(job, progress).await
     }
 
     fn prepare_task_payload(

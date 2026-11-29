@@ -15,17 +15,17 @@
 use super::SchedulingPriority;
 use crate::common::UfsFactory;
 use crate::transfer::{
-    is_store_unavailable_error, transfer_failure_message, TaskDispatchContext, TaskPayloadBuilder,
-    TransferPlannedTasks, TransferPlanner, TransferRequeueUpdate, TransferStore,
-    TransferTaskStateUpdate,
+    is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
+    TaskDispatchContext, TaskPayloadBuilder, TransferPlannedTasks, TransferPlanner,
+    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 use curvine_config::TransferConf;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     summarize_transfer_tasks, TaskAttemptStart, TransferJobRecord, TransferKind, TransferLease,
-    TransferProgress, TransferState, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
-    TransferTaskState, WorkerInfo,
+    TransferPlanningProgress, TransferProgress, TransferState, TransferStateUpdate,
+    TransferTaskRecord, TransferTaskReport, TransferTaskState, WorkerInfo,
 };
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::RpcRuntime;
@@ -342,7 +342,27 @@ where
         // while planning (same owner/epoch for the whole plan), otherwise the
         // job is re-acquired with a new epoch and the plan is discarded,
         // restarting the listing from scratch.
-        let mut plan_fut = Box::pin(self.planner.plan(&job));
+        let progress_store = self.store.clone();
+        let progress_owner = lease.owner.clone();
+        let progress_lease = lease.clone();
+        let progress: PlanningProgressSink = Arc::new(move |progress: PlanningProgress| {
+            let update = TransferPlanningProgress {
+                job_id: progress_lease.job_id.clone(),
+                run_id: progress_lease.run_id,
+                owner: progress_owner.clone(),
+                lease_epoch: progress_lease.lease_epoch,
+                discovered_files: progress.discovered_files,
+                discovered_size: progress.discovered_size,
+                now_ms: now_ms(),
+            };
+            if let Err(err) = progress_store.update_planning_progress(update) {
+                warn!(
+                    "planning transfer {} could not persist discovery progress: {}",
+                    progress_lease.job_id, err
+                );
+            }
+        });
+        let mut plan_fut = Box::pin(self.planner.plan(&job, Some(&progress)));
         let renew_every = planning_renew_interval(self.conf.lease_timeout);
         let mut renew = tokio::time::interval(renew_every);
         renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
