@@ -103,6 +103,9 @@ pub trait FileSystem: Send + Sync + 'static {
         reply: FuseResponse,
     ) -> impl Future<Output = FuseResult<()>> + Send;
 
+    /// Do not return `ENOSYS`: Linux treats it as success and stops sending
+    /// `FLUSH` requests for this mount. A close can then appear successful
+    /// even though pending writes were not flushed.
     fn flush(
         &self,
         op: Flush<'_>,
@@ -168,6 +171,9 @@ pub trait FileSystem: Send + Sync + 'static {
         async move { Ok(()) }
     }
 
+    /// Do not return `ENOSYS`: Linux treats it as success and stops sending
+    /// `FSYNC` requests for this mount. Applications can then see a successful
+    /// `fsync(2)` or `fdatasync(2)` without the filesystem making the writes durable.
     fn fsync(
         &self,
         op: FSync<'_>,
