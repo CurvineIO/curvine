@@ -107,6 +107,8 @@ are served by the master at its configured `[master] web_port` (default `9001`).
 | Method | Path | Purpose | Success |
 | --- | --- | --- | --- |
 | GET | `/api/mounts` | List UFS mounts without credentials | `200` |
+| POST | `/api/mounts` | Mount a UFS directory at a Curvine path | `200` |
+| DELETE | `/api/mounts/{mount_id}` | Unmount by id | `200` |
 | GET | `/api/fs/list` | List one Curvine mount-space directory | `200` |
 | POST | `/api/fs/free` | Release the cached copies under a Curvine path | `200` |
 
@@ -114,6 +116,31 @@ are served by the master at its configured `[master] web_port` (default `9001`).
 `mount_id`, `cv_path`, `ufs_path`, `write_type`, `access_mode`, `provider`,
 `auto_cache`, `read_verify_ufs`, and `ttl_ms`; a mount's `properties`
 (UFS credentials) are never returned.
+
+### `POST /api/mounts`
+
+The same operation as `cv mount`, with the option names the mount table
+reports. The UFS reachability probe `cv mount` performs is skipped: a mount
+identity that only exists cluster-side (a `role` S3 mount) would otherwise fail
+here, and the first data access reports it instead.
+
+| Field | Type | Required | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `cv_path` | string | Yes | — | Curvine mount point; `/` is refused |
+| `ufs_path` | string | Yes | — | UFS directory with its scheme |
+| `write_type` | string | No | `cache_mode` | `cache_mode` or `fs_mode` |
+| `access_mode` | string | No | `read_write` | `read_write` or `read_only` |
+| `write_cache` | boolean | No | `true` for `cache_mode` + `read_write`, otherwise `false` | Mirror sequential cache-mode writes to Curvine |
+| `auto_cache` | boolean | No | `true` | Submit a cache job on a miss |
+| `ttl_ms` | integer | No | service default | Cache lifetime; `0` = no expiry |
+
+Answers `{"cv_path", "ufs_path"}`; a duplicate UFS mount or an invalid option is
+`400` with the master's message.
+
+### `DELETE /api/mounts/{mount_id}`
+
+Unmounts by `mount_id` (the id `/api/mounts` reports), answering
+`{"mount_id": N}`; an unknown id is `400`.
 
 ### `GET /api/fs/list?path=<Curvine path>`
 

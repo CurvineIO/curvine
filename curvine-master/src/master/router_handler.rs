@@ -15,8 +15,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use axum::extract::Path;
 use axum::extract::Query;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
 
@@ -461,6 +462,22 @@ impl RouterHandler for MasterRouterHandler {
                 get(
                     |Extension(instance): Extension<Arc<MasterRouterHandler>>| async move {
                         crate::master::mount_http::mounts(&instance.mount_manager).await
+                    },
+                )
+                .post(
+                    |Extension(instance): Extension<Arc<MasterRouterHandler>>,
+                     Json(body): Json<crate::master::mount_http::MountBody>| async move {
+                        crate::master::mount_http::mount_add(&instance.mount_manager, body).await
+                    },
+                ),
+            )
+            .route(
+                "/api/mounts/:mount_id",
+                delete(
+                    |Extension(instance): Extension<Arc<MasterRouterHandler>>,
+                     Path(mount_id): Path<u32>| async move {
+                        crate::master::mount_http::mount_remove(&instance.mount_manager, mount_id)
+                            .await
                     },
                 ),
             )

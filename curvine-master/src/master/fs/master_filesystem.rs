@@ -8384,6 +8384,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mount_api_defaults_write_cache_by_mode() {
+        let fs = test_fs("mount-api-defaults");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-mount-api-{}", Utils::rand_str(8)));
+        let cache_root =
+            std::env::temp_dir().join(format!("curvine-mount-api-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&cache_root).unwrap();
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/staging/fs".to_string(),
+            ufs_path: format!("file://{}", root.display()),
+            write_type: Some("fs_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/staging/cache".to_string(),
+            ufs_path: format!("file://{}", cache_root.display()),
+            write_type: Some("cache_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let table = mount_manager.get_mount_table().unwrap();
+        let fs_mode = table.iter().find(|m| m.cv_path == "/staging/fs").unwrap();
+        let cache_mode = table
+            .iter()
+            .find(|m| m.cv_path == "/staging/cache")
+            .unwrap();
+        assert!(!fs_mode.write_cache);
+        assert!(cache_mode.write_cache);
+    }
+
+    #[tokio::test]
     async fn fs_free_validates_path_and_directory_mode() {
         let fs = test_fs("fs-free-validate");
         fs.create("/data/file", true).unwrap();

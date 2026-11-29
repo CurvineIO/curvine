@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 
 use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path as UfsPath};
-use curvine_model::{FileStatus, ListOptions, MountInfo};
+use curvine_model::{AccessMode, FileStatus, ListOptions, MountInfo, MountOptions, WriteType};
 use curvine_unified_fs::UfsFileSystem;
 
 use crate::master::fs::MasterFilesystem;
@@ -48,6 +48,93 @@ pub async fn mounts(mount_manager: &MountManager) -> Response {
             Json(Value::Array(items)).into_response()
         }
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+/// The body of `POST /api/mounts`: a UFS source, its Curvine mount point, and
+/// the cache knobs a staging mount sets.
+#[derive(Debug, serde::Deserialize)]
+pub struct MountBody {
+    /// The Curvine path the mount appears at (`/staging/<name>` from the board).
+    pub cv_path: String,
+    /// The UFS directory behind it, with its scheme.
+    pub ufs_path: String,
+    /// `cache_mode` (default) or `fs_mode`.
+    pub write_type: Option<String>,
+    /// `read_write` (default) or `read_only`.
+    pub access_mode: Option<String>,
+    /// Mirror sequential cache-mode writes to Curvine (default true only for
+    /// cache_mode + read_write; false otherwise).
+    pub write_cache: Option<bool>,
+    /// Submit a cache job on a miss (default true).
+    pub auto_cache: Option<bool>,
+    /// Cache lifetime in milliseconds; 0 means no expiry (service default).
+    pub ttl_ms: Option<i64>,
+}
+
+/// `POST /api/mounts` — mount a UFS directory at a Curvine path.
+///
+/// The same operation as `cv mount`, with the option names spelled the way the
+/// mount table reports them. The UFS reachability probe `cv mount` performs is
+/// skipped: an identity that only exists cluster-side (a `role` S3 mount) would
+/// otherwise fail here, and the first data access reports it instead.
+pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Response {
+    let cv_path = match normalize_cv_path(&body.cv_path) {
+        Ok(path) => path,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
+    if cv_path == "/" {
+        return json_error(StatusCode::BAD_REQUEST, "refusing to mount at /");
+    }
+    let ufs_path = body.ufs_path.trim();
+    if ufs_path.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "ufs_path is required");
+    }
+    let write_type = match body.write_type.as_deref().unwrap_or("cache_mode") {
+        "cache_mode" => WriteType::CacheMode,
+        "fs_mode" => WriteType::FsMode,
+        other => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid write_type '{other}': expected cache_mode or fs_mode"),
+            )
+        }
+    };
+    let access_mode = match body.access_mode.as_deref().unwrap_or("read_write") {
+        "read_write" => AccessMode::ReadWrite,
+        "read_only" => AccessMode::ReadOnly,
+        other => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid access_mode '{other}': expected read_write or read_only"),
+            )
+        }
+    };
+    // `write_cache` is only valid for cache_mode + read_write; defaulting it
+    // to true unconditionally would make the documented fs_mode form fail
+    // validation.
+    let write_cache = body
+        .write_cache
+        .unwrap_or(write_type == WriteType::CacheMode && access_mode == AccessMode::ReadWrite);
+    let mut options = MountOptions::builder()
+        .write_type(write_type)
+        .access_mode(access_mode)
+        .write_cache(write_cache)
+        .auto_cache(body.auto_cache.unwrap_or(true));
+    if let Some(ttl_ms) = body.ttl_ms {
+        options = options.ttl_ms(ttl_ms);
+    }
+    match mount_manager.mount(None, &cv_path, ufs_path, &options.build()) {
+        Ok(()) => Json(json!({"cv_path": cv_path, "ufs_path": ufs_path})).into_response(),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    }
+}
+
+/// `DELETE /api/mounts/:mount_id` — unmount by id, the way the table reports it.
+pub async fn mount_remove(mount_manager: &MountManager, mount_id: u32) -> Response {
+    match mount_manager.unmount_by_id(mount_id) {
+        Ok(()) => Json(json!({"mount_id": mount_id})).into_response(),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
     }
 }
 
