@@ -1153,9 +1153,10 @@ mod tests {
             "batch-flush-timeout",
             vec![
                 ok(),
+                // Certain until the flush times out, like the real bdev.
                 FakeIO {
                     flush_ok: false,
-                    uncertain: true,
+                    uncertain: false,
                 },
                 ok(),
             ],
