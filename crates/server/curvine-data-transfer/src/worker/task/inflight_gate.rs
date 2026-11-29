@@ -750,8 +750,11 @@ fn drop_window(reason: &str) {
 ///
 /// Mirrors the accounting documented on `[job] ufs_read_*`: one reader keeps
 /// `read_concurrent * read_chunk_size` bytes buffered, and a load-job task fans
-/// out into `parallel_streams` readers. Transfer-service tasks keep the single
-/// stream path, so they only pay for one reader.
+/// out into `parallel_streams` readers. The number of readers is capped by the
+/// source object size and `load_task.min_bytes_per_stream`, just like the
+/// runner's `effective_streams` path; otherwise small objects would reserve the
+/// full fan-out budget. Transfer-service tasks keep the single stream path, so
+/// they only pay for one reader.
 pub fn task_inflight_bytes(task: &TransferTaskInfo) -> i64 {
     let props = &task.job.mount_info.properties;
     let parse = |key: &str, default: i64| -> i64 {
@@ -777,13 +780,28 @@ pub fn task_inflight_bytes(task: &TransferTaskInfo) -> i64 {
         && Path::from_str(&task.target_path)
             .map(|path| path.is_cv())
             .unwrap_or(false);
-    let streams = if is_load {
+    let configured_streams = if is_load {
         parse(
             LoadTransferDefaults::PARALLEL_STREAMS,
             JobConf::DEFAULT_LOAD_PARALLEL_STREAMS as i64,
         )
     } else {
         1
+    };
+    let streams = if is_load && task.source_meta.len > 0 && !task.source_meta.is_dir {
+        let min_bytes = parse(
+            LoadTransferDefaults::MIN_BYTES_PER_STREAM,
+            JobConf::DEFAULT_LOAD_MIN_BYTES_PER_STREAM_BYTES,
+        );
+        let by_size = (task.source_meta.len / min_bytes.max(1)).clamp(1, configured_streams);
+        // The runner rounds each segment to a block and collapses a file that
+        // cannot produce more than one segment onto the single-stream path.
+        let block = task.job.block_size.max(1);
+        let raw = (task.source_meta.len + by_size - 1) / by_size;
+        let segment = ((raw + block - 1) / block * block).max(block);
+        ((task.source_meta.len + segment - 1) / segment).clamp(1, by_size)
+    } else {
+        configured_streams
     };
     chunk
         .saturating_mul(concurrent)
@@ -1124,6 +1142,21 @@ mod tests {
             transfer_report: None,
         };
         assert_eq!(task_inflight_bytes(&task), 4 * 1024 * 1024 * 2);
+
+        let mut sized = task.clone();
+        sized.source_meta.len = 100 * 1024 * 1024;
+        assert_eq!(
+            task_inflight_bytes(&sized),
+            3 * 1024 * 1024 * 2,
+            "100 MiB / 32 MiB min bytes yields three OpenDAL streams"
+        );
+
+        sized.source_meta.len = 1024 * 1024;
+        assert_eq!(
+            task_inflight_bytes(&sized),
+            1024 * 1024 * 2,
+            "a small object collapses to one stream"
+        );
 
         let mut reported = task.clone();
         reported.transfer_report = Some(curvine_model::TransferTaskReportInfo {
