@@ -1370,9 +1370,9 @@ mod tests {
         Ok(())
     }
 
-    /// Finalize fails at sibling 2 (gone behind the handler's back) after
-    /// sibling 1 was committed; flagged sibling 3 is quarantined by the
-    /// flags read before the handles were taken, not freed.
+    /// Sibling 2 is gone (its finalize would fail) and sibling 3 is flagged:
+    /// the flag refuses the batch before sibling 1 is published, so 1 is
+    /// freed, not finalized; 3 is pinned by the pre-read flags.
     #[test]
     fn finalize_error_at_later_index_quarantines_flagged_remaining_sibling() -> CommonResult<()> {
         let (store, mut handler) = spdk_batch(
@@ -1389,13 +1389,16 @@ mod tests {
         store.abort_block(&spdk_block(2, 0))?;
         assert_eq!(raw_state(&store, 2)?, None);
 
-        assert!(handler.complete_batch(&spdk_commit_msg(7), true).is_err());
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("[3]"), "{err}");
         assert!(handler.rolled_back);
 
         assert_eq!(
             raw_state(&store, 1)?,
-            Some(BlockState::Finalized),
-            "committed before the failure"
+            None,
+            "refused before the first finalize: freed, not published"
         );
         assert_eq!(raw_state(&store, 2)?, None);
         assert_eq!(
