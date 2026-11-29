@@ -1782,11 +1782,13 @@ mod tests {
         let client_rt = Arc::new(AsyncRuntime::single());
         let client = TransferClient::with_rt(&conf, client_rt.clone()).expect("transfer client");
 
-        let mut client_conf = ClientConf::default();
-        client_conf.sync_check_interval_min_ms = 1;
-        client_conf.sync_check_interval_max_ms = 1;
-        // Keep the periodic "still waiting" log out of the test output.
-        client_conf.sync_check_log_tick = u32::MAX;
+        let client_conf = ClientConf {
+            sync_check_interval_min_ms: 1,
+            sync_check_interval_max_ms: 1,
+            // Keep the periodic "still waiting" log out of the test output.
+            sync_check_log_tick: u32::MAX,
+            ..Default::default()
+        };
 
         client_rt
             .block_on(wait_transfer_complete0(
