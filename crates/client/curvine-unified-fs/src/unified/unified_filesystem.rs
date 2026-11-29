@@ -1581,6 +1581,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     #[test]
     fn async_cache_pending_enforces_capacity_and_releases_slots() {
@@ -1758,18 +1759,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn wait_transfer_complete_polls_the_job_summary_only() {
+    /// Starts the stub master on a held port and returns a closure that stops
+    /// the server and waits for its accept loop to end.
+    fn start_summary_master(
+        responses: Vec<GetTransferStatusResponse>,
+    ) -> (SummaryOnlyTransferMaster, String, impl FnOnce()) {
         let master = SummaryOnlyTransferMaster::default();
-        master.responses.lock().unwrap().extend([
-            summary_status("job-1", TransferStateProto::TransferRunning),
-            summary_status("job-1", TransferStateProto::TransferCompleted),
-        ]);
+        master.responses.lock().unwrap().extend(responses);
 
         let server = RpcServer::new(
             ServerConf::with_hostname("127.0.0.1", NetUtils::hold_available_port()),
             master.clone(),
         );
+        let stop = server.stop_handle();
         let endpoint = format!("127.0.0.1:{}", server.bind_addr().port);
         let server_rt = server.clone_rt();
         let mut listener = server.start();
@@ -1777,8 +1779,21 @@ mod tests {
             .block_on(listener.wait_startup())
             .expect("the stub transfer master must start");
 
+        let stop_master = move || {
+            stop.notify_one();
+            server_rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), listener.wait_stop())
+                    .await
+                    .expect("the stub transfer master must stop within 5s")
+                    .expect("the stub transfer master must stop cleanly")
+            });
+        };
+        (master, endpoint, stop_master)
+    }
+
+    fn summary_wait_client(endpoint: &str) -> (TransferClient, Arc<AsyncRuntime>, ClientConf) {
         let mut conf = ClusterConf::default();
-        conf.transfer.endpoints = vec![endpoint];
+        conf.transfer.endpoints = vec![endpoint.to_string()];
         let client_rt = Arc::new(AsyncRuntime::single());
         let client = TransferClient::with_rt(&conf, client_rt.clone()).expect("transfer client");
 
@@ -1789,6 +1804,16 @@ mod tests {
             sync_check_log_tick: u32::MAX,
             ..Default::default()
         };
+        (client, client_rt, client_conf)
+    }
+
+    #[test]
+    fn wait_transfer_complete_polls_the_job_summary_only() {
+        let (master, endpoint, stop_master) = start_summary_master(vec![
+            summary_status("job-1", TransferStateProto::TransferRunning),
+            summary_status("job-1", TransferStateProto::TransferCompleted),
+        ]);
+        let (client, client_rt, client_conf) = summary_wait_client(&endpoint);
 
         client_rt
             .block_on(wait_transfer_complete0(
@@ -1813,5 +1838,34 @@ mod tests {
                 "the waiter must not enumerate task rows"
             );
         }
+        drop(requests);
+        stop_master();
+    }
+
+    #[test]
+    fn wait_transfer_complete_reports_the_failure_message_from_the_summary() {
+        let mut failed = summary_status("job-2", TransferStateProto::TransferFailed);
+        failed.progress.message = "quota exceeded on /data".to_string();
+        let (master, endpoint, stop_master) = start_summary_master(vec![failed]);
+        let (client, client_rt, client_conf) = summary_wait_client(&endpoint);
+
+        let err = client_rt
+            .block_on(wait_transfer_complete0(
+                &client,
+                "job-2",
+                &client_conf,
+                true,
+            ))
+            .expect_err("a failed summary must surface as an error");
+        assert!(
+            err.to_string().contains("quota exceeded on /data"),
+            "the failure reason must reach the caller: {err}"
+        );
+
+        let requests = master.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "a terminal Failed summary ends the wait");
+        assert_eq!(requests[0].include_tasks, Some(false));
+        drop(requests);
+        stop_master();
     }
 }
