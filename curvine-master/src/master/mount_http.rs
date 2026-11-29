@@ -129,12 +129,14 @@ pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Respons
     // already carries (an S3 endpoint/region/credential lives in `properties`,
     // and the master refuses an S3 mount without an endpoint). Names never
     // leave the master here: this runs server-side.
-    if let Ok(table) = mount_manager.get_mount_table() {
-        if let Some(parent) = covering_mount(&table, ufs_path) {
-            options = options.set_properties(parent.properties.clone());
-            if let Some(provider) = parent.provider {
-                options = options.provider(provider);
-            }
+    let table = match mount_manager.get_mount_table() {
+        Ok(table) => table,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    if let Some(parent) = covering_mount(&table, ufs_path) {
+        options = options.set_properties(parent.properties.clone());
+        if let Some(provider) = parent.provider {
+            options = options.provider(provider);
         }
     }
     if let Some(ttl_ms) = body.ttl_ms {

@@ -8384,6 +8384,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mount_api_inherits_parent_settings_for_nested_ufs() {
+        let fs = test_fs("mount-api-inherit");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root =
+            std::env::temp_dir().join(format!("curvine-mount-inherit-{}", Utils::rand_str(8)));
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut parent = local_mount(&root, "/staging/parent", 10);
+        parent
+            .properties
+            .insert("marker".to_string(), "parent".to_string());
+        mount_manager.unprotected_add_mount(parent).unwrap();
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/staging/child".to_string(),
+            ufs_path: format!("file://{}", sub.display()),
+            write_type: Some("fs_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let table = mount_manager.get_mount_table().unwrap();
+        let child = table
+            .iter()
+            .find(|m| m.cv_path == "/staging/child")
+            .unwrap();
+        assert_eq!(
+            child.properties.get("marker").map(String::as_str),
+            Some("parent")
+        );
+
+        let probe =
+            curvine_fs_api::Path::from_str(format!("file://{}/file", sub.display())).unwrap();
+        let found = mount_manager.get_mount_info(&probe).unwrap().unwrap();
+        assert_eq!(found.cv_path, "/staging/child");
+    }
+
+    #[tokio::test]
     async fn mount_api_defaults_write_cache_by_mode() {
         let fs = test_fs("mount-api-defaults");
         let mount_manager = crate::master::mount::MountManager::new(fs.clone());

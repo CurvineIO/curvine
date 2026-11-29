@@ -123,7 +123,7 @@ impl MountTable {
         Ok(false)
     }
 
-    pub fn check_conflict(&self, cv_path: &str, ufs_path: &str) -> FsResult<()> {
+    pub fn check_conflict(&self, cv_path: &str, _ufs_path: &str) -> FsResult<()> {
         let inner = self.read_inner()?;
         for info in inner.mountid2entry.values() {
             if Path::has_prefix(cv_path, &info.cv_path) {
@@ -134,12 +134,9 @@ impl MountTable {
                 return err_box!("mount point {} is a prefix of {}", cv_path, info.cv_path);
             }
 
-            if Path::has_prefix(ufs_path, &info.ufs_path) {
-                return err_box!("mount point {} is a prefix of {}", info.ufs_path, ufs_path);
-            }
-            if Path::has_prefix(&info.ufs_path, ufs_path) {
-                return err_box!("mount point {} is a prefix of {}", ufs_path, info.ufs_path);
-            }
+            // Nested UFS mounts are allowed: a subdirectory mount inherits the
+            // parent's connection settings, and UFS lookup below resolves the
+            // longest matching prefix. Exact duplicates are rejected by `exists`.
         }
 
         Ok(())
@@ -272,7 +269,10 @@ impl MountTable {
         let is_cv = path.is_cv();
         let inner = self.read_inner()?;
 
-        for mnt in list {
+        // Most specific first: nested UFS mounts are legal and must win over
+        // their parent. CV paths are still protected from nesting by
+        // `check_conflict`, so this only changes the UFS lookup.
+        for mnt in list.into_iter().rev() {
             let option_id = if is_cv {
                 inner.mountpath2id.get(&mnt)
             } else {
