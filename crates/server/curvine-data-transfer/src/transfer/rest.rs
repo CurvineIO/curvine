@@ -1250,10 +1250,7 @@ mod tests {
             })
             .unwrap();
 
-        let state = RestState {
-            service,
-            submit_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SUBMITS)),
-        };
+        let state = RestState { service };
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::CONTENT_TYPE,
@@ -1307,10 +1304,7 @@ mod tests {
             updated_at: 1,
         });
         let service = TransferService::with_cache(store, cache, Duration::from_secs(60));
-        let state = RestState {
-            service,
-            submit_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SUBMITS)),
-        };
+        let state = RestState { service };
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1360,10 +1354,7 @@ mod tests {
         let fs = CurvineFileSystem::with_rt(conf, rt).unwrap();
         let cache = ClusterMetadataCache::new(fs);
         let service = TransferService::with_cache(store, cache, Duration::from_secs(60));
-        let state = RestState {
-            service,
-            submit_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SUBMITS)),
-        };
+        let state = RestState { service };
 
         let mut headers = HeaderMap::new();
         headers.insert(

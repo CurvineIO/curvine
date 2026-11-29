@@ -213,6 +213,16 @@ impl ClusterMetadataCache {
                 snapshot = self.snapshot();
             }
         }
+        if self.check_snapshot_fresh(&snapshot).is_err() || snapshot.mounts.is_empty() {
+            // The mount table is still unusable after refreshing (fresh
+            // cluster, master starting, metadata push in flight). That is a
+            // transient server-side condition, so it must not become the
+            // permanent 400 an unmounted source earns; a 4xx would stop the
+            // client from retrying.
+            return Err(FsError::common(
+                "Cluster mount snapshot is unavailable; retry shortly",
+            ));
+        }
         let source_text = if source.is_cv() {
             source.path()
         } else {
@@ -223,8 +233,9 @@ impl ClusterMetadataCache {
                 return Ok(target);
             }
         }
-        // The caller chose an unmounted source; surface it as an invalid
-        // argument so the HTTP layer can return 400 instead of 500.
+        // The snapshot is present and simply does not cover the source: the
+        // caller chose an unmounted path, so surface it as an invalid argument
+        // so the HTTP layer can return 400 instead of 500.
         Err(FsError::invalid_argument(format!(
             "No mount found for {:?} source {}",
             kind,
@@ -256,6 +267,11 @@ impl ClusterMetadataCache {
         }
         self.check_snapshot_fresh(&snapshot)?;
         Self::matching_mount_snapshot(&snapshot, matches).ok_or_else(|| {
+            // Reached at dispatch, not submit: the job was accepted with a
+            // mount the snapshot no longer carries, so the failure is
+            // server-side and stays FsError::common (HTTP 500 in the submit
+            // handler). Submit-time resolution of the same text is
+            // invalid_argument because there the caller picked the path.
             FsError::common(format!(
                 "No mount found for {:?}: {} -> {}",
                 kind,
