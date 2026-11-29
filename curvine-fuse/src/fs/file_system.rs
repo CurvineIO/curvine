@@ -22,13 +22,9 @@ use curvine_fs_api::{StateReader, StateWriter};
 use std::future::Future;
 
 pub trait FileSystem: Send + Sync + 'static {
-    fn init(&self, op: Init<'_>) -> impl Future<Output = FuseResult<fuse_init_out>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn init(&self, op: Init<'_>) -> impl Future<Output = FuseResult<fuse_init_out>> + Send;
 
-    fn lookup(&self, op: Lookup<'_>) -> impl Future<Output = FuseResult<fuse_entry_out>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn lookup(&self, op: Lookup<'_>) -> impl Future<Output = FuseResult<fuse_entry_out>> + Send;
 
     fn get_xattr(&self, op: GetXAttr<'_>) -> impl Future<Output = FuseResult<BytesMut>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
@@ -50,9 +46,7 @@ pub trait FileSystem: Send + Sync + 'static {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
     }
 
-    fn get_attr(&self, op: GetAttr<'_>) -> impl Future<Output = FuseResult<fuse_attr_out>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn get_attr(&self, op: GetAttr<'_>) -> impl Future<Output = FuseResult<fuse_attr_out>> + Send;
 
     fn set_attr(&self, op: SetAttr<'_>) -> impl Future<Output = FuseResult<fuse_attr_out>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
@@ -66,9 +60,7 @@ pub trait FileSystem: Send + Sync + 'static {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
     }
 
-    fn stat_fs(&self, op: StatFs<'_>) -> impl Future<Output = FuseResult<fuse_kstatfs>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn stat_fs(&self, op: StatFs<'_>) -> impl Future<Output = FuseResult<fuse_kstatfs>> + Send;
 
     fn mkdir(&self, op: MkDir<'_>) -> impl Future<Output = FuseResult<fuse_entry_out>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
@@ -96,14 +88,10 @@ pub trait FileSystem: Send + Sync + 'static {
     fn read(
         &self,
         op: Read<'_>,
-        _reply: FuseResponse,
-    ) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+        reply: FuseResponse,
+    ) -> impl Future<Output = FuseResult<()>> + Send;
 
-    fn open(&self, op: Open<'_>) -> impl Future<Output = FuseResult<fuse_open_out>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+    fn open(&self, op: Open<'_>) -> impl Future<Output = FuseResult<fuse_open_out>> + Send;
 
     fn create(&self, op: Create<'_>) -> impl Future<Output = FuseResult<fuse_create_out>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
@@ -112,26 +100,20 @@ pub trait FileSystem: Send + Sync + 'static {
     fn write(
         &self,
         op: Write<'_>,
-        _reply: FuseResponse,
-    ) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+        reply: FuseResponse,
+    ) -> impl Future<Output = FuseResult<()>> + Send;
 
     fn flush(
         &self,
         op: Flush<'_>,
-        _reply: FuseResponse,
-    ) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+        reply: FuseResponse,
+    ) -> impl Future<Output = FuseResult<()>> + Send;
 
     fn release(
         &self,
         op: Release<'_>,
-        _reply: FuseResponse,
-    ) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+        reply: FuseResponse,
+    ) -> impl Future<Output = FuseResult<()>> + Send;
 
     fn mk_nod(&self, op: MkNod<'_>) -> impl Future<Output = FuseResult<fuse_entry_out>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
@@ -189,10 +171,8 @@ pub trait FileSystem: Send + Sync + 'static {
     fn fsync(
         &self,
         op: FSync<'_>,
-        _reply: FuseResponse,
-    ) -> impl Future<Output = FuseResult<()>> + Send {
-        async move { err_fuse!(libc::ENOSYS, "{:?}", op) }
-    }
+        reply: FuseResponse,
+    ) -> impl Future<Output = FuseResult<()>> + Send;
 
     fn symlink(&self, op: Symlink<'_>) -> impl Future<Output = FuseResult<fuse_entry_out>> + Send {
         async move { err_fuse!(libc::ENOSYS, "{:?}", op) }

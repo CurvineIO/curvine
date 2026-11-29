@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::fs::operator::{GetAttr, Init, Lookup, OpenDir, StatFs};
+use crate::fs::operator::{
+    FSync, Flush, GetAttr, Init, Lookup, Open, OpenDir, Read, Release, StatFs, Write,
+};
 use crate::fs::FileSystem;
 use crate::raw::fuse_abi::*;
+use crate::session::FuseResponse;
 use crate::FuseError;
 use crate::FuseResult;
 use crate::*;
@@ -51,6 +54,30 @@ impl TestFileSystem {
 }
 
 impl FileSystem for TestFileSystem {
+    async fn open(&self, op: Open<'_>) -> FuseResult<fuse_open_out> {
+        err_fuse!(libc::ENOSYS, "{:?}", op)
+    }
+
+    async fn read(&self, op: Read<'_>, _reply: FuseResponse) -> FuseResult<()> {
+        err_fuse!(libc::ENOSYS, "{:?}", op)
+    }
+
+    async fn write(&self, op: Write<'_>, _reply: FuseResponse) -> FuseResult<()> {
+        err_fuse!(libc::ENOSYS, "{:?}", op)
+    }
+
+    async fn release(&self, op: Release<'_>, _reply: FuseResponse) -> FuseResult<()> {
+        err_fuse!(libc::ENOSYS, "{:?}", op)
+    }
+
+    async fn flush(&self, op: Flush<'_>, _reply: FuseResponse) -> FuseResult<()> {
+        err_fuse!(libc::ENOSYS, "{:?}", op)
+    }
+
+    async fn fsync(&self, op: FSync<'_>, _reply: FuseResponse) -> FuseResult<()> {
+        err_fuse!(libc::ENOSYS, "{:?}", op)
+    }
+
     async fn init(&self, op: Init<'_>) -> FuseResult<fuse_init_out> {
         let out = fuse_init_out {
             major: 7,
