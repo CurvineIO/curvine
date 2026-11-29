@@ -138,8 +138,7 @@ impl BatchWriteHandler {
                         e
                     );
                     if uncertain {
-                        // The flag dies with this handler; the store keeps the
-                        // uncertainty and retries on lease drop and heartbeat.
+                        // The flag dies with the handler; the store retries.
                         self.store.note_uncertain_unquarantined(context.block.id);
                     }
                 }
@@ -1432,9 +1431,7 @@ mod tests {
         Ok(())
     }
 
-    /// A batch sibling whose flush timed out and whose eager quarantine
-    /// failed is remembered by the store (raw meta still `Writing`); a later
-    /// retry pins it.
+    /// Flush timeout + failed eager quarantine: remembered, retry pins it.
     #[test]
     fn batch_failed_eager_quarantine_is_remembered() -> CommonResult<()> {
         let (store, mut handler) = spdk_batch(
@@ -1461,9 +1458,8 @@ mod tests {
         Ok(())
     }
 
-    /// Complete with a flagged sibling is refused (T1b) and rolled back; the
-    /// sibling's uncertain abort fails, so the store remembers it and a later
-    /// retry pins it, even though the handler is gone.
+    /// Refused Complete rolls back; the flagged sibling's abort fails, the
+    /// store remembers it, and the retry pins it after the handler is gone.
     #[test]
     fn rollback_failed_uncertain_abort_is_remembered_by_the_store() -> CommonResult<()> {
         let (store, mut handler) = spdk_batch(

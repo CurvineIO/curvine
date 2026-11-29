@@ -395,8 +395,7 @@ impl WriteHandler {
                 "failed to quarantine block {} after uncertain write: {}",
                 block.id, e
             );
-            // The sticky flag dies with this handler; the store keeps the
-            // uncertainty and retries on lease drop and heartbeat.
+            // The flag dies with the handler; the store retries.
             store.note_uncertain_unquarantined(block.id);
         }
     }
@@ -3580,8 +3579,7 @@ mod tests {
             .map(|m| *m.state())
     }
 
-    /// A timed-out write whose eager quarantine fails leaves the block in the
-    /// store's remembered set, raw meta still `Writing`.
+    /// Timed-out write, eager quarantine fails: remembered, meta still `Writing`.
     #[test]
     fn failed_eager_quarantine_is_remembered_by_the_store() -> FsResult<()> {
         let block = ExtendedBlock::new(60, 4096, StorageType::SpdkDisk, FileType::File);
@@ -3619,9 +3617,7 @@ mod tests {
         Ok(())
     }
 
-    /// Connection drop: the handler (and its lease) go away without
-    /// Complete/Cancel. The lease's Drop retries the quarantine; the extent
-    /// stays reserved.
+    /// Handler dropped without Complete/Cancel: the lease's Drop retries.
     #[test]
     fn lease_drop_retries_the_quarantine() -> FsResult<()> {
         let block = ExtendedBlock::new(62, 4096, StorageType::SpdkDisk, FileType::File);
@@ -3655,8 +3651,7 @@ mod tests {
         Ok(())
     }
 
-    /// The retry on lease drop fails too; the heartbeat retry drains the set
-    /// once the abort succeeds.
+    /// Lease-drop retry fails too; the heartbeat drains the set once it lands.
     #[test]
     fn heartbeat_retries_remembered_uncertain_blocks() -> FsResult<()> {
         let block = ExtendedBlock::new(63, 4096, StorageType::SpdkDisk, FileType::File);
@@ -3695,8 +3690,7 @@ mod tests {
         Ok(())
     }
 
-    /// A remembered block that was removed before the retry (nothing left to
-    /// pin) is dropped from the set rather than retried forever.
+    /// A remembered block already removed is dropped, not retried forever.
     #[test]
     fn retry_forgets_a_block_that_no_longer_exists() -> FsResult<()> {
         let block = ExtendedBlock::new(64, 4096, StorageType::SpdkDisk, FileType::File);
