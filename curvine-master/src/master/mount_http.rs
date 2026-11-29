@@ -39,6 +39,13 @@ use crate::master::mount::MountManager;
 /// One listing page. A tree UI does not need a million keys in one response.
 const FS_LIST_MAX_ENTRIES: usize = 5000;
 
+fn ensure_serving(fs: &MasterFilesystem) -> Option<Response> {
+    match fs.master_monitor.check_serving() {
+        Ok(()) => None,
+        Err(err) => Some(json_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string())),
+    }
+}
+
 /// `GET /api/mounts` — the mount table without credentials.
 pub async fn mounts(mount_manager: &MountManager) -> Response {
     match mount_manager.get_mount_table() {
@@ -82,6 +89,9 @@ pub struct MountBody {
 /// (the S3 endpoint/region/credential), so a subdirectory needs no credential
 /// of its own.
 pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Response {
+    if let Err(err) = mount_manager.check_serving() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+    }
     let cv_path = match normalize_cv_path(&body.cv_path) {
         Ok(path) => path,
         Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
@@ -89,10 +99,16 @@ pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Respons
     if cv_path == "/" {
         return json_error(StatusCode::BAD_REQUEST, "refusing to mount at /");
     }
-    let ufs_path = body.ufs_path.trim();
-    if ufs_path.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "ufs_path is required");
-    }
+    let ufs_path = match UfsPath::from_str(body.ufs_path.trim()) {
+        Ok(path) if !path.is_cv() => path.encode_uri(),
+        Ok(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "ufs_path must be a UFS path, not a Curvine path",
+            )
+        }
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, format!("invalid ufs_path: {err}")),
+    };
     let write_type = match body.write_type.as_deref().unwrap_or("cache_mode") {
         "cache_mode" => WriteType::CacheMode,
         "fs_mode" => WriteType::FsMode,
@@ -133,7 +149,7 @@ pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Respons
         Ok(table) => table,
         Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
-    if let Some(parent) = covering_mount(&table, ufs_path) {
+    if let Some(parent) = covering_mount(&table, &ufs_path) {
         options = options.set_properties(parent.properties.clone());
         if let Some(provider) = parent.provider {
             options = options.provider(provider);
@@ -142,7 +158,7 @@ pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Respons
     if let Some(ttl_ms) = body.ttl_ms {
         options = options.ttl_ms(ttl_ms);
     }
-    match mount_manager.mount(None, &cv_path, ufs_path, &options.build()) {
+    match mount_manager.mount(None, &cv_path, &ufs_path, &options.build()) {
         Ok(()) => Json(json!({"cv_path": cv_path, "ufs_path": ufs_path})).into_response(),
         Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
     }
@@ -163,6 +179,9 @@ fn covering_mount<'a>(table: &'a [MountInfo], ufs_path: &str) -> Option<&'a Moun
 
 /// `DELETE /api/mounts/:mount_id` — unmount by id, the way the table reports it.
 pub async fn mount_remove(mount_manager: &MountManager, mount_id: u32) -> Response {
+    if let Err(err) = mount_manager.check_serving() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+    }
     match mount_manager.unmount_by_id(mount_id) {
         Ok(()) => Json(json!({"mount_id": mount_id})).into_response(),
         Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
@@ -185,6 +204,9 @@ pub struct FreeBody {
 /// path is a Curvine path, like `/api/fs/list`'s. A directory requires
 /// `recursive=true`; a non-recursive directory free would be a no-op.
 pub async fn fs_free(fs: &MasterFilesystem, body: FreeBody) -> Response {
+    if let Some(response) = ensure_serving(fs) {
+        return response;
+    }
     let path = match normalize_cv_path(&body.path) {
         Ok(path) => path,
         Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
@@ -582,6 +604,8 @@ async fn ufs_children(mount: &MountInfo, cv_path: &str) -> Result<(Vec<FileStatu
             .map_err(|err| format!("listing {} failed: {err}", mount.ufs_path))?,
     };
     let truncated = statuses.len() > FS_LIST_MAX_ENTRIES;
+    let mut statuses = statuses;
+    statuses.truncate(limit);
     Ok((statuses, truncated))
 }
 

@@ -8426,6 +8426,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mount_api_normalizes_ufs_path() {
+        let fs = test_fs("mount-api-ufs-normalize");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-mount-ufs-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/staging/ufs-normalize".to_string(),
+            ufs_path: format!("file://{}/", root.display()),
+            write_type: Some("fs_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+        };
+
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let table = mount_manager.get_mount_table().unwrap();
+        let stored = table
+            .iter()
+            .find(|m| m.cv_path == "/staging/ufs-normalize")
+            .unwrap();
+        assert_eq!(
+            stored.ufs_path.trim_end_matches('/'),
+            format!("file://{}", root.display())
+        );
+    }
+
+    #[tokio::test]
     async fn mount_api_defaults_write_cache_by_mode() {
         let fs = test_fs("mount-api-defaults");
         let mount_manager = crate::master::mount::MountManager::new(fs.clone());

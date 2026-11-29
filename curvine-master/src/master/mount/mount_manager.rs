@@ -225,6 +225,11 @@ impl MountManager {
         self.mount_table.get_mount_info(path)
     }
 
+    /// Reject a mutating HTTP/API request on a standby or replaying master.
+    pub fn check_serving(&self) -> FsResult<()> {
+        self.master_fs.master_monitor.check_serving()
+    }
+
     pub fn get_mount_table(&self) -> FsResult<Vec<MountInfo>> {
         let table = self.mount_table.get_mount_table()?;
 
