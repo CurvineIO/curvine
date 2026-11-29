@@ -611,8 +611,11 @@ impl BlockStore {
         // Already freed: nothing left to pin.
         if self.get_raw_block_opt(block_id).ok().flatten().is_none() {
             self.uncertain_unquarantined.remove(&block_id);
-        }
-        if !self.uncertain_unquarantined.contains(&block_id) {
+            log::info!(
+                "block {} no longer exists, dropped from quarantine retry",
+                block_id
+            );
+        } else if !self.uncertain_unquarantined.contains(&block_id) {
             log::info!("deferred quarantine of block {} landed", block_id);
         }
         Ok(())
