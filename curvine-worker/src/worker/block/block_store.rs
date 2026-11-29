@@ -601,38 +601,57 @@ impl BlockStore {
         }
     }
 
-    /// Retry one remembered block; landed or gone leaves the set.
-    pub(crate) fn retry_uncertain_unquarantined_for(&self, block_id: i64) {
+    /// Retry one remembered block; landed or gone leaves the set. Returns the
+    /// attempt's error without logging it, so callers decide how loud to be.
+    fn retry_uncertain_unquarantined_quiet(&self, block_id: i64) -> CommonResult<()> {
         if !self.uncertain_unquarantined.contains(&block_id) {
-            return;
+            return Ok(());
         }
-        match self.abort_block_uncertain(&ExtendedBlock::with_id(block_id)) {
-            Ok(()) => {
-                // Already freed: nothing left to pin.
-                if self.get_raw_block_opt(block_id).ok().flatten().is_none() {
-                    self.uncertain_unquarantined.remove(&block_id);
-                }
-                if !self.uncertain_unquarantined.contains(&block_id) {
-                    log::info!("deferred quarantine of block {} landed", block_id);
-                }
-            }
-            Err(e) => log::warn!(
+        self.abort_block_uncertain(&ExtendedBlock::with_id(block_id))?;
+        // Already freed: nothing left to pin.
+        if self.get_raw_block_opt(block_id).ok().flatten().is_none() {
+            self.uncertain_unquarantined.remove(&block_id);
+        }
+        if !self.uncertain_unquarantined.contains(&block_id) {
+            log::info!("deferred quarantine of block {} landed", block_id);
+        }
+        Ok(())
+    }
+
+    /// Lease-drop retry: one line per handler if it fails.
+    pub(crate) fn retry_uncertain_unquarantined_for(&self, block_id: i64) {
+        if let Err(e) = self.retry_uncertain_unquarantined_quiet(block_id) {
+            log::warn!(
                 "deferred quarantine of block {} failed again, kept for retry: {}",
                 block_id,
                 e
-            ),
+            );
         }
     }
 
-    /// Retry every remembered block; called from the heartbeat tick.
+    /// Retry every remembered block; called from the heartbeat tick. One
+    /// summary line per tick however many are still failing.
     pub fn retry_uncertain_unquarantined(&self) {
         let ids: Vec<i64> = self
             .uncertain_unquarantined
             .iter()
             .map(|e| *e.key())
             .collect();
+        let mut failing = 0usize;
+        let mut first: Option<(i64, String)> = None;
         for id in ids {
-            self.retry_uncertain_unquarantined_for(id);
+            if let Err(e) = self.retry_uncertain_unquarantined_quiet(id) {
+                failing += 1;
+                first.get_or_insert_with(|| (id, e.to_string()));
+            }
+        }
+        if let Some((id, e)) = first {
+            log::warn!(
+                "{} remembered quarantine(s) still not durable, kept for retry; first: block {}: {}",
+                failing,
+                id,
+                e
+            );
         }
     }
 
