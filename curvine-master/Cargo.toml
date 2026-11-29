@@ -42,6 +42,7 @@ once_cell = { workspace = true }
 tokio = { workspace = true }
 glob = { workspace = true }
 futures = { workspace = true }
+reqwest = { workspace = true }
 num_enum = { workspace = true }
 indexmap = { workspace = true }
 mini-moka = { workspace = true }

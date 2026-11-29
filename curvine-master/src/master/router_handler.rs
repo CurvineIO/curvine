@@ -15,8 +15,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::Path;
-use axum::extract::Query;
+use axum::body::{to_bytes, Body};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
@@ -27,6 +30,7 @@ use curvine_core_error::err_box;
 use curvine_error::FsResult;
 use curvine_fault::FaultHttpControl;
 use curvine_model::{FileBlocks, FileStatus, FilesystemInfo, ListOptions, WorkerInfo};
+use curvine_raft::conf::JournalConfExt;
 use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::Runtime;
@@ -114,6 +118,27 @@ impl MasterRouterHandler {
             standby_client,
             render_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// The active master's web address, used by standbys to forward mutations.
+    fn leader_web_addr(&self) -> Option<String> {
+        if self.fs.master_monitor.is_serving() {
+            return None;
+        }
+        let leader_id = self
+            .fs
+            .master_monitor
+            .follower_readiness_snapshot()
+            .leader_id;
+        if self.conf.journal.node_id().ok() == Some(leader_id) {
+            return None;
+        }
+        self.conf
+            .journal
+            .journal_addrs
+            .iter()
+            .find(|peer| peer.id == leader_id)
+            .map(|peer| format!("http://{}:{}", peer.hostname, self.conf.master.web_port))
     }
 
     fn text_output(&self) -> FsResult<String> {
@@ -267,16 +292,9 @@ async fn overview(
     let master_state = format!("{:?}", fs.master_monitor.journal_state());
     // A standby master cannot serve writes; expose the leader's web address so the
     // Web UI can link to the active node. All masters share the configured web port.
-    let active_master_web_addr = if fs.master_monitor.is_active() {
-        None
-    } else {
-        let leader_id = fs.master_monitor.follower_readiness_snapshot().leader_id;
-        conf.journal
-            .journal_addrs
-            .iter()
-            .find(|peer| peer.id == leader_id)
-            .map(|peer| format!("{}:{}", peer.hostname, conf.master.web_port))
-    };
+    let active_master_web_addr = instance
+        .leader_web_addr()
+        .map(|addr| addr.strip_prefix("http://").unwrap_or(&addr).to_string());
 
     let mut res = json!({
         "cluster_id": conf.cluster_id,
@@ -449,6 +467,118 @@ async fn sessions(
     Ok(Json(instance.fs.session_summary()?))
 }
 
+/// Standbys cannot apply mount/free mutations, and every master serves the
+/// same web API, so proxy those requests to the active master instead of
+/// returning a misleading success or a `503` to the caller.
+async fn forward_mutation_to_leader(
+    State(instance): State<Arc<MasterRouterHandler>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let is_mutation = matches!(req.method(), &Method::POST | &Method::DELETE)
+        && (path == "/api/mounts" || path.starts_with("/api/mounts/") || path == "/api/fs/free");
+    if !is_mutation || instance.fs.master_monitor.is_serving() {
+        return next.run(req).await;
+    }
+
+    let Some(leader) = instance.leader_web_addr() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"message": "active master web address is not known"})),
+        )
+            .into_response();
+    };
+    let target = match req.uri().path_and_query() {
+        Some(pq) => format!("{leader}{pq}"),
+        None => leader,
+    };
+    let method = match reqwest::Method::from_bytes(req.method().as_str().as_bytes()) {
+        Ok(method) => method,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, format!("invalid method: {err}")).into_response()
+        }
+    };
+    let headers = req.headers().clone();
+    let body = match to_bytes(req.into_body(), 2 * 1024 * 1024).await {
+        Ok(body) => body,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid request body: {err}"),
+            )
+                .into_response()
+        }
+    };
+    let client = match reqwest::Client::builder().no_proxy().build() {
+        Ok(client) => client,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let mut outbound = client.request(method, &target).body(body);
+    for (name, value) in &headers {
+        if name == header::HOST || name == header::CONTENT_LENGTH {
+            continue;
+        }
+        if let Ok(value) = value.to_str() {
+            outbound = outbound.header(name.as_str(), value);
+        }
+    }
+    let upstream = match outbound.send().await {
+        Ok(response) => response,
+        Err(err) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"message": format!("active master request failed: {err}")})),
+            )
+                .into_response()
+        }
+    };
+    let status = StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let upstream_headers = upstream.headers().clone();
+    let bytes = match upstream.bytes().await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("reading active master reply: {err}"),
+            )
+                .into_response()
+        }
+    };
+    let mut headers_out = HeaderMap::new();
+    for (name, value) in &upstream_headers {
+        if matches!(
+            name.as_str().to_ascii_lowercase().as_str(),
+            "content-length" | "transfer-encoding" | "connection"
+        ) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_str().as_bytes()),
+            HeaderValue::from_str(value.to_str().unwrap_or_default()),
+        ) {
+            headers_out.append(name, value);
+        }
+    }
+    let mut response = match Response::builder().status(status).body(Body::from(bytes)) {
+        Ok(response) => response,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("proxy response: {err}"),
+            )
+                .into_response()
+        }
+    };
+    for (name, value) in headers_out {
+        if let Some(name) = name {
+            response.headers_mut().append(name, value);
+        }
+    }
+    response
+}
+
 impl RouterHandler for MasterRouterHandler {
     fn router(&self) -> Router {
         let instance = Arc::new(self.clone());
@@ -512,6 +642,10 @@ impl RouterHandler for MasterRouterHandler {
             .route("/get-dcm", get(get_dcm))
             .route("/remove-dcm", get(remove_dcm))
             .route("/api/sessions", get(sessions))
+            .layer(middleware::from_fn_with_state(
+                instance.clone(),
+                forward_mutation_to_leader,
+            ))
             .layer(Extension(instance));
 
         self.fault_http.mount(router)
