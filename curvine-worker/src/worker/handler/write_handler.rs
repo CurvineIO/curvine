@@ -3707,4 +3707,78 @@ mod tests {
         assert!(store.uncertain_unquarantined_for_test().is_empty());
         Ok(())
     }
+
+    /// Another writer finalized the member's id: the retry still quarantines
+    /// it (shared SPDK extent, the T1a rule), never leaves it published.
+    #[test]
+    fn retry_quarantines_member_finalized_by_another_writer() -> FsResult<()> {
+        let block = ExtendedBlock::new(65, 4096, StorageType::SpdkDisk, FileType::File);
+        let (store, mut handler) = spdk_handler(
+            "write-handler-retry-finalized",
+            &block,
+            UncertainWriteBlockIO,
+        )?;
+        store.set_force_transient_abort_failure_for_test(true);
+        let _ = handler.write(&spdk_data_frame()).unwrap_err();
+        handler.file.take();
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+
+        store
+            .finalize_block(&ExtendedBlock::new(
+                65,
+                0,
+                StorageType::SpdkDisk,
+                FileType::File,
+            ))
+            .map_err(FsError::from)?;
+        assert_eq!(
+            raw_state(&store, block.id),
+            Some(curvine_storage_local::BlockState::Finalized)
+        );
+
+        store.retry_uncertain_unquarantined();
+        assert_eq!(
+            raw_state(&store, block.id),
+            Some(curvine_storage_local::BlockState::Quarantined),
+            "shared extent: pinned even though another writer finalized it"
+        );
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
+        Ok(())
+    }
+
+    /// Several members on one tick: the landed ones leave, the failing one stays.
+    #[test]
+    fn retry_drains_several_members_in_one_tick() -> FsResult<()> {
+        let a = ExtendedBlock::new(66, 4096, StorageType::SpdkDisk, FileType::File);
+        let (store, mut handler) =
+            spdk_handler("write-handler-retry-several", &a, UncertainWriteBlockIO)?;
+        store.set_force_transient_abort_failure_for_test(true);
+        let _ = handler.write(&spdk_data_frame()).unwrap_err();
+        handler.file.take();
+        let b = ExtendedBlock::new(67, 4096, StorageType::SpdkDisk, FileType::File);
+        store.open_block(&b).map_err(FsError::from)?;
+        store.note_uncertain_unquarantined(b.id);
+        let mut members = store.uncertain_unquarantined_for_test();
+        members.sort();
+        assert_eq!(members, vec![66, 67]);
+
+        // One-shot failure hits whichever member is retried first.
+        store.set_force_transient_abort_failure_for_test(true);
+        store.retry_uncertain_unquarantined();
+        let left = store.uncertain_unquarantined_for_test();
+        assert_eq!(left.len(), 1, "one landed, one kept: {left:?}");
+        let landed = if left[0] == 66 { 67 } else { 66 };
+        assert_eq!(
+            raw_state(&store, landed),
+            Some(curvine_storage_local::BlockState::Quarantined)
+        );
+        assert_eq!(
+            raw_state(&store, left[0]),
+            Some(curvine_storage_local::BlockState::Writing)
+        );
+
+        store.retry_uncertain_unquarantined();
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
+        Ok(())
+    }
 }
