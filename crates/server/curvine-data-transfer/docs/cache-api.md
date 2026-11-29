@@ -134,6 +134,13 @@ here, and the first data access reports it instead.
 | `auto_cache` | boolean | No | `true` | Submit a cache job on a miss |
 | `ttl_ms` | integer | No | service default | Cache lifetime; `0` = no expiry |
 
+A mount of a subdirectory inherits the connection settings (the whole
+`properties` map, and `provider`) from the most specific existing mount whose
+UFS root contains it -- an S3 endpoint/region/credential lives there, and the
+master refuses an S3 mount without an endpoint. Supplied options win over the
+inherited ones only where they are separate fields (`write_type`,
+`access_mode`, ...); `properties` are not accepted in the body.
+
 Answers `{"cv_path", "ufs_path"}`; a duplicate UFS mount or an invalid option is
 `400` with the master's message.
 

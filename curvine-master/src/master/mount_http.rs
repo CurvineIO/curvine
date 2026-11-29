@@ -77,7 +77,10 @@ pub struct MountBody {
 /// The same operation as `cv mount`, with the option names spelled the way the
 /// mount table reports them. The UFS reachability probe `cv mount` performs is
 /// skipped: an identity that only exists cluster-side (a `role` S3 mount) would
-/// otherwise fail here, and the first data access reports it instead.
+/// otherwise fail here, and the first data access reports it instead. A mount
+/// under an existing mount inherits that mount's `properties` and `provider`
+/// (the S3 endpoint/region/credential), so a subdirectory needs no credential
+/// of its own.
 pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Response {
     let cv_path = match normalize_cv_path(&body.cv_path) {
         Ok(path) => path,
@@ -121,6 +124,19 @@ pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Respons
         .access_mode(access_mode)
         .write_cache(write_cache)
         .auto_cache(body.auto_cache.unwrap_or(true));
+
+    // A mount of a subdirectory needs the connection settings its parent mount
+    // already carries (an S3 endpoint/region/credential lives in `properties`,
+    // and the master refuses an S3 mount without an endpoint). Names never
+    // leave the master here: this runs server-side.
+    if let Ok(table) = mount_manager.get_mount_table() {
+        if let Some(parent) = covering_mount(&table, ufs_path) {
+            options = options.set_properties(parent.properties.clone());
+            if let Some(provider) = parent.provider {
+                options = options.provider(provider);
+            }
+        }
+    }
     if let Some(ttl_ms) = body.ttl_ms {
         options = options.ttl_ms(ttl_ms);
     }
@@ -128,6 +144,19 @@ pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Respons
         Ok(()) => Json(json!({"cv_path": cv_path, "ufs_path": ufs_path})).into_response(),
         Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
     }
+}
+
+/// The most specific existing mount whose UFS root contains `ufs_path`: what a
+/// subdirectory mount inherits its connection settings from.
+fn covering_mount<'a>(table: &'a [MountInfo], ufs_path: &str) -> Option<&'a MountInfo> {
+    let want = ufs_path.trim_end_matches('/');
+    table
+        .iter()
+        .filter(|mount| {
+            let root = mount.ufs_path.trim_end_matches('/');
+            !root.is_empty() && (want == root || want.starts_with(&format!("{root}/")))
+        })
+        .max_by_key(|mount| mount.ufs_path.trim_end_matches('/').len())
 }
 
 /// `DELETE /api/mounts/:mount_id` — unmount by id, the way the table reports it.
@@ -557,6 +586,18 @@ async fn ufs_children(mount: &MountInfo, cv_path: &str) -> Result<(Vec<FileStatu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covering_mount_prefers_the_longest_ufs_prefix() {
+        let table = vec![
+            mount("/data/s3/ds", "s3://bucket/"),
+            mount("/data/s3/ds/team", "s3://bucket/team/"),
+        ];
+        let picked = covering_mount(&table, "s3://bucket/team/run/").unwrap();
+        assert_eq!("/data/s3/ds/team", picked.cv_path);
+        assert!(covering_mount(&table, "s3://other/run/").is_none());
+        assert!(covering_mount(&table, "s3://bucketish/run/").is_none());
+    }
 
     fn mount(cv_path: &str, ufs_path: &str) -> MountInfo {
         MountInfo {
