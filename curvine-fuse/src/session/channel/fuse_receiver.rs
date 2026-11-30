@@ -809,7 +809,15 @@ mod tests {
             ) -> crate::FuseResult<crate::raw::fuse_abi::fuse_kstatfs> {
                 crate::err_fuse!(libc::ENOSYS, "{:?}", op)
             }
+        };
+    }
 
+    // `forget`/`batch_forget` carry no reply frame, so `Ok(())` is the correct
+    // stub: an ENOSYS here would report a failure the kernel cannot act on.
+    // Kept apart from `unsupported_meta_ops!` so that group keeps a single
+    // contract, and a future no-reply op has an obvious home.
+    macro_rules! no_reply_ops {
+        () => {
             async fn forget(&self, _op: crate::fs::operator::Forget<'_>) -> crate::FuseResult<()> {
                 Ok(())
             }
@@ -823,6 +831,9 @@ mod tests {
         };
     }
 
+    // `read` has the same shape as the write-back ops; the separate group
+    // exists because the mocks override the two sets independently
+    // (`ReplyThenErrFs` overrides `read` but keeps the write-back stubs).
     macro_rules! unsupported_read_op {
         () => {
             async fn read(
@@ -1117,6 +1128,7 @@ mod tests {
 
         impl FileSystem for InterruptTrackingFileSystem {
             unsupported_meta_ops!();
+            no_reply_ops!();
             unsupported_read_op!();
             unsupported_writeback_ops!();
 
@@ -1124,6 +1136,24 @@ mod tests {
                 self.called.store(true, Ordering::SeqCst);
                 Ok(())
             }
+        }
+
+        // The shared macros are the only definition of the ENOSYS contract
+        // these mocks rely on; pin it so a stub body changed to `Ok(())` or a
+        // different errno fails here instead of staying invisible to the
+        // dispatch tests, which never call a stub directly.
+        #[tokio::test]
+        async fn unsupported_stub_returns_enosys() {
+            let fs = InterruptTrackingFileSystem {
+                called: Arc::new(AtomicBool::new(false)),
+            };
+            let header = crate::raw::fuse_abi::fuse_in_header::default();
+            let op = crate::fs::operator::Lookup {
+                header: &header,
+                name: std::ffi::OsStr::new("probe"),
+            };
+            let err = FileSystem::lookup(&fs, op).await.unwrap_err();
+            assert_eq!(err.errno(), libc::ENOSYS);
         }
 
         // GetAttr Ok -> operation sample under status=success, not the enqueue IOResult.
@@ -1413,6 +1443,7 @@ mod tests {
         }
         impl FileSystem for BlockingSetlkwFs {
             unsupported_meta_ops!();
+            no_reply_ops!();
             unsupported_read_op!();
             unsupported_writeback_ops!();
 
@@ -2048,6 +2079,7 @@ mod tests {
         struct PreDispatchErrFs;
         impl FileSystem for PreDispatchErrFs {
             unsupported_meta_ops!();
+            no_reply_ops!();
 
             async fn read(&self, _op: Read<'_>, _reply: FuseResponse) -> FuseResult<()> {
                 err_fuse!(ERRNO, "read: no handle")
@@ -2074,6 +2106,7 @@ mod tests {
         #[cfg(not(debug_assertions))]
         impl FileSystem for ReplyThenErrFs {
             unsupported_meta_ops!();
+            no_reply_ops!();
             unsupported_writeback_ops!();
 
             async fn read(&self, _op: Read<'_>, reply: FuseResponse) -> FuseResult<()> {
