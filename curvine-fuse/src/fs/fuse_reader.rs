@@ -200,6 +200,8 @@ impl FuseReader {
                     };
                     let inflight = FuseMetrics::stream_io_guard(metrics_enabled, IO_TYPE_READ);
                     if limit_prefetch_on_seek {
+                        // Scattered reads only need the requested range. Restore the file
+                        // length once when streaming resumes so later reads skip this update.
                         if off != reader.pos() {
                             reader.set_read_end(off.saturating_add_unsigned(len as u64));
                             limited = true;

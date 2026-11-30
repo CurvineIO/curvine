@@ -273,7 +273,7 @@ pub struct FuseConf {
     pub max_readahead_kb: Option<u32>,
 
     /// Limit Curvine SDK prefetch to the requested range after a FUSE seek.
-    /// Useful for scattered reads. Leave disabled for streaming workloads.
+    /// The first contiguous read restores prefetch up to the file length.
     pub limit_prefetch_on_seek: bool,
 
     /// The following are some time types, which are initialized only after init is called.
@@ -783,6 +783,13 @@ mod tests {
     #[test]
     fn async_delete_is_opt_in() {
         assert!(!FuseConf::default().async_delete);
+    }
+
+    #[test]
+    fn limit_prefetch_on_seek_is_opt_in() {
+        assert!(!FuseConf::default().limit_prefetch_on_seek);
+        let conf: FuseConf = toml::from_str("io_threads = 1").unwrap();
+        assert!(!conf.limit_prefetch_on_seek);
     }
 
     #[test]
