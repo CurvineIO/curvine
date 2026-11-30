@@ -69,12 +69,20 @@ func NewDriver(endpoint string, nodeID string) *Driver {
 	switch mountMode {
 	case "standalone":
 		klog.Infof("RequestID: %s, Using standalone mode for FUSE management", requestID)
+		klog.Infof(
+			"RequestID: %s, Resolved STANDALONE_HOST_MOUNT_BASE_DIR=%s; it must exist on the host at the same path inside this container, with the kubelet-root hostPath and Bidirectional propagation",
+			requestID, ResolveStandaloneHostMountBaseDir(),
+		)
 		nodeServer, err = newNodeServiceStandalone(nodeID)
 		if err != nil {
 			klog.Fatalf("Failed to create standalone node service: %v", err)
 		}
 	case "embedded":
 		klog.Infof("RequestID: %s, Using embedded mode (FUSE in CSI container)", requestID)
+		klog.Infof(
+			"RequestID: %s, Resolved FUSE_STAGING_BASE_DIR=%s; it must be visible inside this container with the kubelet-root hostPath and Bidirectional propagation",
+			requestID, ResolveFuseStagingBaseDir(),
+		)
 		nodeServer, err = newNodeService(nodeID)
 		if err != nil {
 			klog.Fatalf("Failed to create node service: %v", err)

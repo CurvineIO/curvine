@@ -327,7 +327,9 @@ impl MountCache {
             return Ok(None);
         }
 
-        for mount_path in path.get_possible_mounts() {
+        // Most specific first: nested UFS mounts are legal and must win over
+        // their parent. CV paths cannot nest, so this only changes UFS lookup.
+        for mount_path in path.get_possible_mounts().into_iter().rev() {
             if let Some(mount) = state.get(path.is_cv(), &mount_path) {
                 return Ok(Some(mount));
             }
