@@ -18,8 +18,8 @@ use curvine_config::ClusterConf;
 use curvine_error::{FsError, FsResult};
 use curvine_fs_api::RpcCode;
 use curvine_model::{
-    TransferCommand, TransferKind, TransferState, TransferTaskReportInfo, WorkerTaskProgress,
-    WorkerTaskState,
+    TransferCommand, TransferKind, TransferState, TransferTaskReportInfo, TransferTaskResult,
+    WorkerTaskProgress, WorkerTaskState,
 };
 use curvine_net::net::NodeAddr;
 use curvine_proto::{
@@ -35,6 +35,7 @@ use curvine_runtime::runtime::Runtime;
 use curvine_client_core::file::FsContext;
 
 const TRANSFER_PROTOCOL_VERSION: u32 = 1;
+const TRANSFER_FILES_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Clone)]
 pub struct TransferClient {
@@ -96,7 +97,11 @@ impl TransferClient {
             submitter: command.submitter.clone(),
             tenant: command.tenant.clone(),
             command: serde_json::to_vec(&command).map_err(|e| FsError::common(e.to_string()))?,
-            protocol_version: Some(TRANSFER_PROTOCOL_VERSION),
+            protocol_version: Some(if command.files.is_empty() {
+                TRANSFER_PROTOCOL_VERSION
+            } else {
+                TRANSFER_FILES_PROTOCOL_VERSION
+            }),
         };
         self.connector
             .proto_rpc::<_, SubmitTransferResponse, FsError>(RpcCode::SubmitTransfer, req)
@@ -105,6 +110,22 @@ impl TransferClient {
 
     pub async fn status(&self, job_id: impl AsRef<str>) -> FsResult<GetTransferStatusResponse> {
         self.status_page(job_id, None, None).await
+    }
+
+    /// Status without enumerating tasks: enough for job-level polling.
+    pub async fn status_summary(
+        &self,
+        job_id: impl AsRef<str>,
+    ) -> FsResult<GetTransferStatusResponse> {
+        let req = GetTransferStatusRequest {
+            job_id: job_id.as_ref().to_string(),
+            page_size: None,
+            page_token: None,
+            include_tasks: Some(false),
+        };
+        self.connector
+            .proto_rpc::<_, GetTransferStatusResponse, FsError>(RpcCode::GetTransferStatus, req)
+            .await
     }
 
     pub async fn retry(&self, job_id: impl AsRef<str>) -> FsResult<SubmitTransferResponse> {
@@ -126,18 +147,21 @@ impl TransferClient {
             job_id: job_id.as_ref().to_string(),
             page_size,
             page_token,
+            include_tasks: None,
         };
         self.connector
             .proto_rpc::<_, GetTransferStatusResponse, FsError>(RpcCode::GetTransferStatus, req)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn list(
         &self,
         kind: Option<TransferKind>,
         state: Option<TransferState>,
         submitter: Option<String>,
         tenant: Option<String>,
+        path: Option<String>,
         page_size: Option<u32>,
         page_token: Option<String>,
     ) -> FsResult<ListTransfersResponse> {
@@ -148,6 +172,7 @@ impl TransferClient {
             page_token,
             submitter,
             tenant,
+            path,
         };
         self.connector
             .proto_rpc::<_, ListTransfersResponse, FsError>(RpcCode::ListTransfers, req)
@@ -207,6 +232,19 @@ impl TransferClient {
         info: &TransferTaskReportInfo,
         progress: WorkerTaskProgress,
     ) -> FsResult<bool> {
+        self.report_task_with_result(job_id, task_id, info, progress, None)
+            .await
+    }
+
+    pub async fn report_task_with_result(
+        &self,
+        job_id: impl AsRef<str>,
+        task_id: impl AsRef<str>,
+        info: &TransferTaskReportInfo,
+        progress: WorkerTaskProgress,
+        result: Option<TransferTaskResult>,
+    ) -> FsResult<bool> {
+        let (result_inline, result_ref, result_size) = TransferTaskResult::into_wire_fields(result);
         let req = TransferTaskReportRequest {
             job_id: job_id.as_ref().to_string(),
             run_id: info.run_id,
@@ -220,8 +258,15 @@ impl TransferClient {
                 total_size: progress.total_size,
                 update_time: progress.update_time,
                 message: progress.message,
+                total_files: None,
+                loaded_files: None,
+                skipped_files: None,
+                skipped_size: None,
             },
             protocol_version: Some(TRANSFER_PROTOCOL_VERSION),
+            result_inline,
+            result_ref,
+            result_size,
         };
         let response = self
             .connector

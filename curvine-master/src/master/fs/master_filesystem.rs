@@ -846,11 +846,11 @@ impl MasterFilesystem {
     pub fn stage_trash_for_purge(&self) -> FsResult<u64> {
         const BATCH_SIZE: usize = 1000;
 
-        // Snapshot the names once: entries added after the snapshot stay for the
-        // next empty, and each batch releases the write lock between renames.
-        let names = self.fs_dir.read().trash_entry_names()?;
+        // Snapshot the entries once: entries added after the snapshot stay for
+        // the next empty, and each batch releases the write lock between renames.
+        let entries = self.fs_dir.read().trash_entry_rel_paths()?;
         let mut staged = 0;
-        for batch in names.chunks(BATCH_SIZE) {
+        for batch in entries.chunks(BATCH_SIZE) {
             let mut fs_dir = self.fs_dir.write();
             if !self.master_monitor.is_serving() {
                 return err_ext!(FsError::not_leader(
@@ -865,6 +865,33 @@ impl MasterFilesystem {
     /// Takes ownership of `/.Trash/.pending` for a blocking drain.
     pub(crate) fn lock_pending_drain(&self) -> parking_lot::MutexGuard<'_, ()> {
         self.pending_drain.lock()
+    }
+
+    /// Removes checkpoint directories that no longer hold any entry. Runs after
+    /// staging or expunging has moved entries out, so the bin does not keep one
+    /// empty directory per delete window it has ever used.
+    /// Drops the checkpoint directories the expunger and EmptyTrash left empty.
+    /// The walk runs in bounded batches so a bin holding thousands of drained
+    /// checkpoints cannot stall foreground metadata operations under one lock
+    /// hold; each batch examines at most `PRUNE_BATCH` sources.
+    pub fn prune_empty_trash_checkpoints(&self) -> FsResult<u64> {
+        const PRUNE_BATCH: usize = 64;
+        let mut total = 0;
+        let mut cursor = None;
+        loop {
+            let mut fs_dir = self.fs_dir.write();
+            if !self.master_monitor.is_serving() {
+                return Ok(total);
+            }
+            let (removed, next) =
+                fs_dir.prune_empty_trash_checkpoints(PRUNE_BATCH, cursor.as_deref())?;
+            total += removed;
+            match next {
+                Some(next) => cursor = Some(next),
+                None => return Ok(total),
+            }
+            drop(fs_dir);
+        }
     }
 
     /// Non-blocking variant used by the background purger, which must never
@@ -913,6 +940,7 @@ impl MasterFilesystem {
     pub fn empty_trash0(&self, wait: bool) -> FsResult<(u64, DeleteResult)> {
         if !wait {
             let accepted = self.stage_trash_for_purge()?;
+            self.prune_empty_trash_checkpoints()?;
             return Ok((accepted, DeleteResult::new()));
         }
 
@@ -922,7 +950,10 @@ impl MasterFilesystem {
         let _guard = self.lock_pending_drain();
         let accepted = self.stage_trash_for_purge()?;
         match self.drain_pending_trash_owned()? {
-            Some(res) => Ok((accepted, res)),
+            Some(res) => {
+                self.prune_empty_trash_checkpoints()?;
+                Ok((accepted, res))
+            }
             // The master was demoted mid-sweep. The staged entries stay in the
             // durable pending directory for the next active master, but this
             // call cannot report the blocking totals the caller waits for, so it
@@ -1370,11 +1401,50 @@ impl MasterFilesystem {
         }
     }
 
-    pub fn list_options<T: AsRef<str>>(
+    fn list_options_at(
+        fs_dir: &FsDir,
+        inp: &InodePath,
+        opts: &ListOptions,
+    ) -> FsResult<ListResult> {
+        // `hide_pending` strips the `.pending`/`.purging` staging entries
+        // from a `/.Trash` page after the limit is applied, so a full raw
+        // page can come back short. `has_more` tells paging callers the
+        // truth, and over-fetching still keeps the page itself exact for
+        // callers that only look at its length.
+        let (statuses, has_more) = match opts.limit {
+            Some(limit) if inp.path() == trash::TRASH_ROOT => {
+                let mut fetch_opts = opts.clone();
+                fetch_opts.limit = Some(limit.saturating_add(2));
+                let res = fs_dir.list_options(inp, &fetch_opts)?;
+                let mut visible = Self::hide_pending(inp.path(), res.statuses);
+                let trimmed = visible.len() > limit;
+                visible.truncate(limit);
+                (visible, res.has_more || trimmed)
+            }
+            _ => {
+                let res = fs_dir.list_options(inp, opts)?;
+                (Self::hide_pending(inp.path(), res.statuses), res.has_more)
+            }
+        };
+        Ok(ListResult { statuses, has_more })
+    }
+
+    /// List a directory by its literal path. Unlike [`Self::list_status`], glob
+    /// metacharacters in `path` are file-name characters, not a pattern.
+    pub(crate) fn list_options_literal<T: AsRef<str>>(
         &self,
         path: T,
         opts: ListOptions,
-    ) -> FsResult<Vec<FileStatus>> {
+    ) -> FsResult<ListResult> {
+        let fs_dir = self.fs_dir.read();
+        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        Self::list_options_at(&fs_dir, &inp, &opts)
+    }
+
+    /// Lists one page plus whether more entries follow it. The page can be
+    /// shorter than `limit` when `/.Trash` staging dirs were hidden, so callers
+    /// cannot infer the end from its length; `has_more` answers it.
+    pub fn list_options<T: AsRef<str>>(&self, path: T, opts: ListOptions) -> FsResult<ListResult> {
         let path = path.as_ref();
         let fs_dir = self.fs_dir.read();
         let (is_glob_pattern, _) = parse_glob_pattern(path);
@@ -1382,8 +1452,7 @@ impl MasterFilesystem {
             err_box!("list_options does not support glob pattern, path {}", path)
         } else {
             let inp = Self::resolve_path(&fs_dir, path)?;
-            let statuses = fs_dir.list_options(&inp, &opts)?;
-            Ok(Self::hide_pending(inp.path(), statuses))
+            Self::list_options_at(&fs_dir, &inp, &opts)
         }
     }
 
@@ -5240,6 +5309,178 @@ mod tests {
         block_id
     }
 
+    /// File whose single block has lost its only location.
+    fn file_with_zero_location_block(fs: &MasterFilesystem, path: &str) -> i64 {
+        let block_id = replication_file(fs, path);
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 4096;
+        commit.locations = vec![BlockLocation::with_id(100)];
+        fs.complete_file(path, None, 4096, vec![commit], "", false, None)
+            .unwrap();
+        fs.fs_dir
+            .write()
+            .block_report(vec![(false, block_id, BlockLocation::with_id(100))])
+            .unwrap();
+        assert!(fs
+            .fs_dir
+            .read()
+            .get_block_locations(block_id)
+            .unwrap()
+            .is_empty());
+        block_id
+    }
+
+    /// Delete lists a block with no location (empty entry); counts unaffected.
+    #[test]
+    fn delete_result_lists_block_with_no_location_left() {
+        let fs = test_fs("delete-result-zero-location");
+        let path = "/delete-result-zero-location.log";
+        let block_id = file_with_zero_location_block(&fs, path);
+
+        let del_res = {
+            let mut fs_dir = fs.fs_dir.write();
+            let inp = InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store).unwrap();
+            fs_dir.delete(&inp, false).unwrap()
+        };
+
+        assert_eq!(
+            del_res.blocks.get(&block_id).map(Vec::len),
+            Some(0),
+            "the block must be listed with an empty location list"
+        );
+        assert_eq!(del_res.inodes, 1);
+        assert_eq!(del_res.bytes, 0, "no replica bytes are freed");
+    }
+
+    /// Through `MasterFilesystem::delete`: the empty entry releases the
+    /// creator's pre-allocation but sends no DeleteBlock to any worker.
+    #[test]
+    fn delete_releases_pre_alloc_without_delete_block_for_zero_location() {
+        let fs = test_fs("delete-zero-location-prealloc");
+        let path = "/delete-zero-location-prealloc.log";
+        let block_id = file_with_zero_location_block(&fs, path);
+        fs.register_pre_alloc(
+            block_id,
+            PreAllocBlock {
+                stamps: vec![],
+                alloc_ms: 0,
+            },
+        );
+
+        let del_res = fs.delete(path, false).unwrap();
+        assert_eq!(del_res.inodes, 1);
+        assert_eq!(del_res.bytes, 0);
+        assert!(!fs.has_pre_alloc(block_id), "release right dropped");
+
+        let mut wm = fs.worker_manager.write();
+        for worker_id in [100, 200, 300] {
+            assert!(
+                wm.block_map.handle_heartbeat(worker_id).is_empty(),
+                "no DeleteBlock for worker {worker_id}"
+            );
+        }
+    }
+
+    /// Same through truncate.
+    #[test]
+    fn resize_lists_truncated_block_with_no_location() {
+        let fs = test_fs("resize-zero-location");
+        let path = "/resize-zero-location.log";
+        let block_id = file_with_zero_location_block(&fs, path);
+
+        let del_res = {
+            let mut fs_dir = fs.fs_dir.write();
+            let inp = InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store).unwrap();
+            fs_dir
+                .resize(&inp, FileAllocOpts::with_truncate(0))
+                .unwrap()
+        };
+
+        assert_eq!(del_res.blocks.get(&block_id).map(Vec::len), Some(0));
+        assert_eq!(fs.file_status(path).unwrap().len, 0);
+    }
+
+    /// `TtlAction::Delete` file whose single committed block lost its only
+    /// location; `ufs_mtime` makes it UFS-backed (`Both`).
+    fn cache_file_with_zero_location_block(fs: &MasterFilesystem, path: &str) -> i64 {
+        for worker_id in [100, 200, 300] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = worker_id;
+            fs.add_test_worker(worker);
+        }
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(2)
+            .ttl_action(TtlAction::Delete)
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        let block_id = block.block.id;
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 4096;
+        commit.locations = vec![BlockLocation::with_id(100)];
+        fs.complete_file(path, None, 4096, vec![commit], "", false, None)
+            .unwrap();
+        fs.set_attr(path, SetAttrOptsBuilder::new().ufs_mtime(123).build())
+            .unwrap();
+        fs.fs_dir
+            .write()
+            .block_report(vec![(false, block_id, BlockLocation::with_id(100))])
+            .unwrap();
+        block_id
+    }
+
+    /// Same through free.
+    #[test]
+    fn free_result_lists_block_with_no_location() {
+        let fs = test_fs("free-zero-location");
+        let path = "/free-zero-location.log";
+        let block_id = cache_file_with_zero_location_block(&fs, path);
+
+        let free_res = {
+            let mut fs_dir = fs.fs_dir.write();
+            let inp = InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store).unwrap();
+            fs_dir.free(&inp, false).unwrap()
+        };
+
+        assert_eq!(free_res.blocks.get(&block_id).map(Vec::len), Some(0));
+        assert_eq!(free_res.inodes, 1);
+        assert_eq!(free_res.bytes, 0);
+    }
+
+    /// Same through cache invalidation.
+    #[test]
+    fn cache_invalidation_lists_block_with_no_location() {
+        let fs = test_fs("invalidate-zero-location");
+        let path = "/invalidate-zero-location.log";
+        let block_id = cache_file_with_zero_location_block(&fs, path);
+
+        let result = fs
+            .fs_dir
+            .write()
+            .invalidate_lost_cache_files(&[block_id])
+            .unwrap();
+
+        assert!(result.invalidated_block_ids.contains(&block_id));
+        assert_eq!(
+            result.delete_result.blocks.get(&block_id).map(Vec::len),
+            Some(0)
+        );
+    }
+
     #[test]
     fn multiblock_open_preserves_order_and_filters_current_worker_state() {
         for count in [0, 1, 16, 256] {
@@ -5954,27 +6195,28 @@ mod tests {
             FsError::FileNotFound(_)
         ));
 
-        let mut entries = fs.list_options("/.Trash", ListOptions::default()).unwrap();
+        let mut entries = fs.list_trash().unwrap();
         assert_eq!(entries.len(), 1);
         let entry = entries.remove(0);
         assert_eq!(
             entry
+                .status
                 .x_attr
                 .get(trash::TRASH_XATTR_ORIGIN)
                 .map(Vec::as_slice),
             Some(b"/data/a.log".as_slice())
         );
-        let delete_ms = i64::from_le_bytes(
+        let delete_ms = entry.delete_ms;
+        assert_eq!(
             entry
+                .status
                 .x_attr
                 .get(trash::TRASH_XATTR_DELETE_MS)
-                .unwrap()
-                .as_slice()
-                .try_into()
-                .unwrap(),
+                .map(Vec::as_slice),
+            Some(delete_ms.to_le_bytes().as_slice())
         );
         assert!(delete_ms > 0);
-        assert!(entry.name.starts_with(&format!("{}-", delete_ms)));
+        assert!(entry.status.name.starts_with(&format!("{}-", delete_ms)));
     }
 
     #[test]
@@ -5990,9 +6232,9 @@ mod tests {
         fs.delete_with_mode("/dir", true, DeleteMode::Default)
             .unwrap();
 
-        let entries = fs.list_options("/.Trash", ListOptions::default()).unwrap();
+        let entries = fs.list_trash().unwrap();
         assert_eq!(entries.len(), 1);
-        let trashed_child = format!("/.Trash/{}/child.log", entries[0].name);
+        let trashed_child = format!("{}/child.log", entries[0].path);
         assert!(fs.get_block_locations(&trashed_child).is_ok());
         assert!(fs.get_block_locations("/dir/child.log").is_err());
     }
@@ -6049,17 +6291,18 @@ mod tests {
             parent_nlink - 1,
             "the source parent must drop the moved directory link"
         );
-        let mut entries = fs.list_options("/.Trash", ListOptions::default()).unwrap();
-        let trash_nlink = fs.file_status("/.Trash").unwrap().nlink;
-        let entry_path = format!("/.Trash/{}", entries.remove(0).name);
+        let mut entries = fs.list_trash().unwrap();
+        let entry = entries.remove(0);
+        let checkpoint_path = entry.path.rsplit_once('/').unwrap().0.to_string();
+        let checkpoint_nlink = fs.file_status(&checkpoint_path).unwrap().nlink;
 
-        fs.delete_with_mode(&entry_path, true, DeleteMode::Default)
+        fs.delete_with_mode(&entry.path, true, DeleteMode::Default)
             .unwrap();
 
         assert_eq!(
-            fs.file_status("/.Trash").unwrap().nlink,
-            trash_nlink - 1,
-            "purging the entry must drop the trash root link"
+            fs.file_status(&checkpoint_path).unwrap().nlink,
+            checkpoint_nlink - 1,
+            "purging the entry must drop its checkpoint directory link"
         );
     }
 
@@ -6101,14 +6344,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, FsError::InvalidArgument(_)), "got {:?}", err);
 
-        let entries = fs.list_options("/.Trash", ListOptions::default()).unwrap();
-        let entry_path = format!("/.Trash/{}", entries[0].name);
+        let entries = fs.list_trash().unwrap();
+        let entry_path = entries[0].path.clone();
         fs.delete_with_mode(&entry_path, true, DeleteMode::Default)
             .unwrap();
-        assert!(fs
-            .list_options("/.Trash", ListOptions::default())
-            .unwrap()
-            .is_empty());
+        assert!(fs.list_trash().unwrap().is_empty());
     }
 
     // Expiry is a permanent removal. Sending it through the recycle bin kept
@@ -6172,8 +6412,8 @@ mod tests {
 
         fs.delete_with_mode("/ttl/expired.log", false, DeleteMode::Default)
             .unwrap();
-        let entries = fs.list_options("/.Trash", ListOptions::default()).unwrap();
-        let trashed_path = format!("/.Trash/{}", entries[0].name);
+        let entries = fs.list_trash().unwrap();
+        let trashed_path = entries[0].path.clone();
 
         let executor = InodeTtlExecutor::with_managers(fs.clone());
         let (handled, _, reclaimed) = executor.execute_by_id(inode_id).unwrap();
@@ -6244,6 +6484,193 @@ mod tests {
         assert_eq!(unique.len(), 250, "a page must not repeat an entry");
 
         assert_eq!(fs.list_trash().unwrap().len(), 250);
+    }
+
+    #[test]
+    fn list_options_literal_does_not_expand_glob() {
+        let fs = test_fs("literal-list");
+        fs.mkdir("/data/run[1]", true).unwrap();
+        fs.create("/data/run1/child.log", true).unwrap();
+
+        assert!(fs
+            .list_options_literal("/data/run[1]", ListOptions::default())
+            .unwrap()
+            .statuses
+            .is_empty());
+        assert_eq!(fs.list_status("/data/run[1]").unwrap().len(), 1);
+    }
+
+    // A full `/.Trash` page must still return `limit` visible entries even though
+    // the master-owned `.pending`/`.purging` staging dirs are filtered out after
+    // the limit is applied; otherwise the web browser disables Load more early.
+    #[test]
+    fn list_options_refills_trash_page_after_hiding_staging() {
+        let fs = test_fs_with_trash("trash-list-options-refill");
+        {
+            let mut fs_dir = fs.fs_dir.write();
+            let mut names = vec![
+                trash::TRASH_PENDING_NAME.to_string(),
+                trash::TRASH_PURGING_NAME.to_string(),
+            ];
+            for i in 0..120 {
+                names.push(format!("cp-{:03}", i));
+            }
+            for name in names {
+                let inp = InodePath::resolve(
+                    fs_dir.root_ptr(),
+                    format!("{}/{}", trash::TRASH_ROOT, name),
+                    &fs_dir.store,
+                )
+                .unwrap();
+                fs_dir.mkdir(inp, MkdirOpts::with_create(true)).unwrap();
+            }
+        }
+
+        let page = fs
+            .list_options(
+                trash::TRASH_ROOT,
+                ListOptions {
+                    limit: Some(101),
+                    start_after: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 101, "a full page must reach the visible limit");
+        assert_eq!(page.first().unwrap().name, "cp-000");
+        assert!(page
+            .iter()
+            .all(|s| s.name != trash::TRASH_PENDING_NAME && s.name != trash::TRASH_PURGING_NAME));
+
+        let mut names = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = fs
+                .list_options(
+                    trash::TRASH_ROOT,
+                    ListOptions {
+                        limit: Some(100),
+                        start_after: cursor.clone(),
+                    },
+                )
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            cursor = Some(page.last().unwrap().name.clone());
+            names.extend(page.into_iter().map(|s| s.name));
+        }
+        assert_eq!(names.len(), 120);
+        let unique: HashSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), 120, "paging must not repeat or drop entries");
+    }
+
+    // Pre-checkpoint binaries left entries directly under the trash root. They
+    // must keep paginating, scanning and restoring alongside checkpoint dirs.
+    #[test]
+    fn legacy_flat_entries_stay_listable_and_restorable() {
+        let fs = test_fs_with_trash("trash-legacy-flat");
+        for i in 0..3 {
+            fs.create(format!("/legacy-{}.log", i), true).unwrap();
+            fs.delete_with_mode(format!("/legacy-{}.log", i), false, DeleteMode::Default)
+                .unwrap();
+        }
+        let entries = fs.list_trash().unwrap();
+        assert_eq!(entries.len(), 3);
+
+        let mut flat = Vec::new();
+        {
+            let mut fs_dir = fs.fs_dir.write();
+            for entry in &entries {
+                let name = entry.path.rsplit('/').next().unwrap();
+                let src =
+                    InodePath::resolve(fs_dir.root_ptr(), &entry.path, &fs_dir.store).unwrap();
+                let dst = InodePath::resolve(
+                    fs_dir.root_ptr(),
+                    format!("{}/{}", trash::TRASH_ROOT, name),
+                    &fs_dir.store,
+                )
+                .unwrap();
+                fs_dir.rename(&src, &dst, RenameFlags::NO_REPLACE).unwrap();
+                flat.push(dst.path().to_string());
+            }
+        }
+
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = fs.list_trash_page(cursor.as_ref(), 1).unwrap();
+            paged.extend(page.entries.into_iter().map(|entry| entry.path));
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        flat.sort();
+        assert_eq!(
+            paged, flat,
+            "legacy entries must paginate in name order without gaps"
+        );
+
+        let first = fs.scan_expired_trash(i64::MAX, 2, None).unwrap();
+        assert_eq!(first.paths.len(), 2);
+        let second = fs
+            .scan_expired_trash(i64::MAX, 2, first.next_after.as_deref())
+            .unwrap();
+        assert_eq!(second.paths.len(), 1);
+        assert!(second.next_after.is_none(), "the bin is exhausted");
+
+        let restored = fs.restore_trash(&flat[0], None, false).unwrap();
+        assert!(restored.dst.starts_with("/legacy-"), "got {}", restored.dst);
+        let left = fs.list_trash().unwrap();
+        assert_eq!(left.len(), 2);
+        assert!(left.iter().all(|entry| entry.path != flat[0]));
+    }
+
+    // Children inside a checkpoint that are not entries must be skipped, and a
+    // cursor that stops on one must still parse and resume.
+    #[test]
+    fn foreign_children_in_a_checkpoint_do_not_poison_pagination() {
+        let fs = test_fs_with_trash("trash-foreign-child");
+        fs.create("/a.log", true).unwrap();
+        fs.create("/b.log", true).unwrap();
+        fs.delete_with_mode("/a.log", false, DeleteMode::Default)
+            .unwrap();
+        fs.delete_with_mode("/b.log", false, DeleteMode::Default)
+            .unwrap();
+
+        let entries = fs.list_trash().unwrap();
+        assert_eq!(entries.len(), 2);
+        let checkpoint = entries[0].path.rsplit_once('/').unwrap().0.to_string();
+
+        {
+            let mut fs_dir = fs.fs_dir.write();
+            for name in ["0000000000000-999", "zzz"] {
+                let inp = InodePath::resolve(
+                    fs_dir.root_ptr(),
+                    format!("{}/{}", checkpoint, name),
+                    &fs_dir.store,
+                )
+                .unwrap();
+                fs_dir.mkdir(inp, MkdirOpts::with_create(false)).unwrap();
+            }
+        }
+
+        assert_eq!(
+            fs.list_trash().unwrap().len(),
+            2,
+            "foreign children are not entries"
+        );
+
+        let after = trash::TrashCursor {
+            path: format!("{}/zzz", checkpoint),
+        };
+        let page = fs.list_trash_page(Some(&after), 10).unwrap();
+        assert!(
+            page.entries
+                .iter()
+                .all(|entry| entry.path != entries[0].path),
+            "resuming after a skipped child must not repeat the entry"
+        );
     }
 
     #[test]
@@ -6373,7 +6800,13 @@ mod tests {
         let fs = test_fs_with_trash("trash-restore-invalid");
         fs.create("/plain.log", true).unwrap();
 
-        for path in ["/plain.log", "/.Trash", "/.Trash/", "/.Trash/a/b"] {
+        for path in [
+            "/plain.log",
+            "/.Trash",
+            "/.Trash/",
+            "/.Trash/a/b",
+            "/.Trash/missing",
+        ] {
             let err = fs.restore_trash(path, None, false).unwrap_err();
             assert!(
                 matches!(err, FsError::InvalidArgument(_)),
@@ -6384,7 +6817,7 @@ mod tests {
         }
 
         let err = fs
-            .restore_trash("/.Trash/missing", None, false)
+            .restore_trash("/.Trash/1700000000000-42", None, false)
             .unwrap_err();
         assert!(matches!(err, FsError::FileNotFound(_)), "got {:?}", err);
     }
@@ -6415,6 +6848,7 @@ mod tests {
         let children: Vec<String> = fs
             .list_options("/.Trash", ListOptions::default())
             .unwrap()
+            .statuses
             .into_iter()
             .map(|child| child.name)
             .collect();
@@ -6972,9 +7406,15 @@ mod tests {
         let listed = names(fs.list_status(trash::TRASH_ROOT).unwrap());
         assert_eq!(listed.len(), 1, "got {:?}", listed);
         assert!(!listed.iter().any(|n| n == trash::TRASH_PENDING_NAME));
+        assert_eq!(
+            fs.list_trash().unwrap().len(),
+            1,
+            "the soft-deleted subtree stays restorable"
+        );
         let listed = names(
             fs.list_options(trash::TRASH_ROOT, ListOptions::default())
-                .unwrap(),
+                .unwrap()
+                .statuses,
         );
         assert_eq!(listed.len(), 1, "got {:?}", listed);
         let globbed = names(fs.list_status("/.Trash/*").unwrap());
@@ -6986,6 +7426,176 @@ mod tests {
 
         // The staged entry is still drained by the purger.
         assert_eq!(fs.scan_pending_trash(16, None).unwrap().paths.len(), 1);
+    }
+
+    // `/.Trash` can return a page shorter than `limit` after hiding staging
+    // dirs, so `has_more` answers directly instead of letting clients infer the
+    // end from the page length.
+    #[test]
+    fn list_options_reports_more_past_hidden_staging_dirs() {
+        let fs = test_fs_with_trash("list-page-more");
+        for i in 1..=25 {
+            seed_trash_entry(&fs, &format!("1700000000000-{:02}", i));
+        }
+        {
+            let mut fs_dir = fs.fs_dir.write();
+            for staging in [trash::TRASH_PENDING_ROOT, trash::TRASH_PURGING_ROOT] {
+                let inp = InodePath::resolve(fs_dir.root_ptr(), staging, &fs_dir.store).unwrap();
+                fs_dir.mkdir(inp, MkdirOpts::with_create(false)).unwrap();
+            }
+        }
+
+        let mut listed = Vec::new();
+        let mut sizes = Vec::new();
+        let mut more = Vec::new();
+        let mut start_after = None;
+        loop {
+            let mut page = fs
+                .list_options(
+                    trash::TRASH_ROOT,
+                    ListOptions {
+                        limit: Some(10),
+                        start_after: start_after.clone(),
+                    },
+                )
+                .unwrap();
+            assert!(
+                !page
+                    .iter()
+                    .any(|s| s.name == trash::TRASH_PENDING_NAME
+                        || s.name == trash::TRASH_PURGING_NAME),
+                "staging dirs must stay hidden"
+            );
+            sizes.push(page.len());
+            more.push(page.has_more);
+            if page.is_empty() {
+                break;
+            }
+            start_after = page.last().map(|s| s.name.clone());
+            listed.extend(page.take().into_iter().map(|s| s.name));
+            if !page.has_more {
+                break;
+            }
+        }
+
+        let expected: Vec<String> = (1..=25)
+            .map(|i| format!("1700000000000-{:02}", i))
+            .collect();
+        assert_eq!(listed, expected);
+        assert_eq!(
+            sizes,
+            vec![10, 10, 5],
+            "over-fetch keeps the page full although both staging dirs were hidden"
+        );
+        assert_eq!(more, vec![true, true, false]);
+    }
+
+    // Over-fetching can return more visible entries than `limit` with nothing
+    // behind them. The trimmed tail must surface as `has_more`, or a paging
+    // client silently drops it.
+    #[test]
+    fn list_options_reports_more_when_over_fetched_page_is_trimmed() {
+        let fs = test_fs_with_trash("list-page-trimmed");
+        for i in 1..=12 {
+            seed_trash_entry(&fs, &format!("1700000000000-{:02}", i));
+        }
+
+        let page = fs
+            .list_options(
+                trash::TRASH_ROOT,
+                ListOptions {
+                    limit: Some(10),
+                    start_after: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 10, "the over-fetched page is trimmed to limit");
+        assert!(
+            page.has_more,
+            "the two trimmed entries must not look like the end"
+        );
+
+        let start_after = page.last().map(|s| s.name.clone());
+        let page = fs
+            .list_options(
+                trash::TRASH_ROOT,
+                ListOptions {
+                    limit: Some(10),
+                    start_after,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(!page.has_more, "the trimmed tail is the last page");
+    }
+
+    // A page that exactly fills the directory ends the listing, so a client
+    // that trusts `has_more` never issues an extra probe; a page shorter than
+    // the directory reports the rest; a short final page ends it.
+    #[test]
+    fn list_options_reports_has_more_from_the_page() {
+        let fs = test_fs_with_trash("list-options-has-more");
+        {
+            let mut fs_dir = fs.fs_dir.write();
+            let dir = InodePath::resolve(fs_dir.root_ptr(), "/plain", &fs_dir.store).unwrap();
+            fs_dir.mkdir(dir, MkdirOpts::with_create(true)).unwrap();
+            for i in 0..5 {
+                let inp =
+                    InodePath::resolve(fs_dir.root_ptr(), format!("/plain/f-{}", i), &fs_dir.store)
+                        .unwrap();
+                fs_dir
+                    .create_file(inp, CreateFileOpts::with_create(true))
+                    .unwrap();
+            }
+        }
+
+        let page = fs
+            .list_options(
+                "/plain",
+                ListOptions {
+                    limit: Some(2),
+                    start_after: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(page.has_more, "3 entries remain past the page");
+
+        let page = fs
+            .list_options(
+                "/plain",
+                ListOptions {
+                    limit: Some(5),
+                    start_after: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 5);
+        assert!(!page.has_more, "an exact final page ends the listing");
+
+        let page = fs
+            .list_options(
+                "/plain",
+                ListOptions {
+                    limit: Some(8),
+                    start_after: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 5);
+        assert!(!page.has_more, "a short final page ends the listing");
+
+        let page = fs
+            .list_options(
+                "/plain",
+                ListOptions {
+                    limit: Some(2),
+                    start_after: Some("f-3".to_string()),
+                },
+            )
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert!(!page.has_more, "the short page after f-3 is the last one");
     }
 
     // A blocking empty-trash owns `/.Trash/.pending` from the staging rename to
@@ -7880,6 +8490,271 @@ mod tests {
             .unwrap();
         assert!(applied.is_some_and(|(inodes, _)| inodes > 0));
         assert!(fs.scan_pending_trash(16, None).unwrap().paths.is_empty());
+    }
+    #[tokio::test]
+    async fn fs_list_rejects_file_paths() {
+        let fs = test_fs("fs-list-file");
+        fs.create("/data/report", true).unwrap();
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let params = HashMap::from([("path".to_string(), "/data/report".to_string())]);
+
+        let response = crate::master::mount_http::fs_list(&fs, &mount_manager, &params).await;
+
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    fn local_mount(root: &std::path::Path, cv_path: &str, mount_id: u32) -> MountInfo {
+        MountInfo {
+            cv_path: cv_path.to_string(),
+            ufs_path: format!("file://{}", root.display()),
+            mount_id,
+            ..Default::default()
+        }
+    }
+
+    async fn list_response(
+        fs: &MasterFilesystem,
+        mount_manager: &crate::master::mount::MountManager,
+        path: &str,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        let params = HashMap::from([("path".to_string(), path.to_string())]);
+        let response = crate::master::mount_http::fs_list(fs, mount_manager, &params).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn fs_list_merges_local_ufs_and_cached_entries() {
+        let fs = test_fs("fs-list-merge");
+        let root = std::env::temp_dir().join(format!("curvine-fs-list-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("local.txt"), b"abc").unwrap();
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        mount_manager
+            .unprotected_add_mount(local_mount(&root, "/mnt", 7))
+            .unwrap();
+        fs.create("/mnt/cached.txt", true).unwrap();
+
+        let (status, body) = list_response(&fs, &mount_manager, "/mnt").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let entries = body["entries"].as_array().unwrap();
+        let local = entries
+            .iter()
+            .find(|entry| entry["name"] == "local.txt")
+            .unwrap();
+        let cached = entries
+            .iter()
+            .find(|entry| entry["name"] == "cached.txt")
+            .unwrap();
+        assert_eq!(local["source"], "ufs");
+        assert_eq!(local["mount_id"], 7);
+        assert_eq!(local["len"], 3);
+        assert_eq!(cached["source"], "curvine");
+        assert_eq!(cached["mount_id"], 7);
+
+        let (status, _) = list_response(&fs, &mount_manager, "/missing").await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mount_api_inherits_parent_settings_for_nested_ufs() {
+        let fs = test_fs("mount-api-inherit");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root =
+            std::env::temp_dir().join(format!("curvine-mount-inherit-{}", Utils::rand_str(8)));
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut parent = local_mount(&root, "/staging/parent", 10);
+        parent
+            .properties
+            .insert("marker".to_string(), "parent".to_string());
+        mount_manager.unprotected_add_mount(parent).unwrap();
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/staging/child".to_string(),
+            ufs_path: format!("file://{}", sub.display()),
+            write_type: Some("fs_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let table = mount_manager.get_mount_table().unwrap();
+        let child = table
+            .iter()
+            .find(|m| m.cv_path == "/staging/child")
+            .unwrap();
+        assert_eq!(
+            child.properties.get("marker").map(String::as_str),
+            Some("parent")
+        );
+
+        let probe =
+            curvine_fs_api::Path::from_str(format!("file://{}/file", sub.display())).unwrap();
+        let found = mount_manager.get_mount_info(&probe).unwrap().unwrap();
+        assert_eq!(found.cv_path, "/staging/child");
+    }
+
+    #[tokio::test]
+    async fn mount_api_normalizes_ufs_path() {
+        let fs = test_fs("mount-api-ufs-normalize");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-mount-ufs-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/staging/ufs-normalize".to_string(),
+            ufs_path: format!("file://{}/", root.display()),
+            write_type: Some("fs_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+        };
+
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let table = mount_manager.get_mount_table().unwrap();
+        let stored = table
+            .iter()
+            .find(|m| m.cv_path == "/staging/ufs-normalize")
+            .unwrap();
+        assert_eq!(
+            stored.ufs_path.trim_end_matches('/'),
+            format!("file://{}", root.display())
+        );
+    }
+
+    #[tokio::test]
+    async fn mount_api_defaults_write_cache_by_mode() {
+        let fs = test_fs("mount-api-defaults");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-mount-api-{}", Utils::rand_str(8)));
+        let cache_root =
+            std::env::temp_dir().join(format!("curvine-mount-api-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&cache_root).unwrap();
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/staging/fs".to_string(),
+            ufs_path: format!("file://{}", root.display()),
+            write_type: Some("fs_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/staging/cache".to_string(),
+            ufs_path: format!("file://{}", cache_root.display()),
+            write_type: Some("cache_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let table = mount_manager.get_mount_table().unwrap();
+        let fs_mode = table.iter().find(|m| m.cv_path == "/staging/fs").unwrap();
+        let cache_mode = table
+            .iter()
+            .find(|m| m.cv_path == "/staging/cache")
+            .unwrap();
+        assert!(!fs_mode.write_cache);
+        assert!(cache_mode.write_cache);
+    }
+
+    #[tokio::test]
+    async fn fs_free_validates_path_and_directory_mode() {
+        let fs = test_fs("fs-free-validate");
+        fs.create("/data/file", true).unwrap();
+        fs.mkdir("/data/dir", true).unwrap();
+        let free = |path: &str, recursive: bool| {
+            let fs = fs.clone();
+            let path = path.to_string();
+            async move {
+                crate::master::mount_http::fs_free(
+                    &fs,
+                    crate::master::mount_http::FreeBody { path, recursive },
+                )
+                .await
+                .status()
+            }
+        };
+
+        assert_eq!(free("/data/file", false).await, axum::http::StatusCode::OK);
+        assert_eq!(
+            free("/data/dir", false).await,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(free("/data/dir", true).await, axum::http::StatusCode::OK);
+        assert_eq!(
+            free("/data/missing", false).await,
+            axum::http::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            free("data/file", false).await,
+            axum::http::StatusCode::BAD_REQUEST
+        );
+        assert_eq!(free("", false).await, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn fs_list_shared_ancestor_has_no_mount_id() {
+        let fs = test_fs("fs-list-ancestor");
+        let root_a = std::env::temp_dir().join(format!("curvine-fs-list-a-{}", Utils::rand_str(8)));
+        let root_b = std::env::temp_dir().join(format!("curvine-fs-list-b-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        mount_manager
+            .unprotected_add_mount(local_mount(&root_a, "/data/a", 1))
+            .unwrap();
+        mount_manager
+            .unprotected_add_mount(local_mount(&root_b, "/data/b", 2))
+            .unwrap();
+
+        let (status, body) = list_response(&fs, &mount_manager, "/").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let data = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == "/data")
+            .unwrap();
+        assert_eq!(data["source"], "mount");
+        assert!(data["mount_id"].is_null());
+    }
+
+    #[tokio::test]
+    async fn fs_list_caps_a_large_mount_page() {
+        let fs = test_fs("fs-list-cap");
+        let root = std::env::temp_dir().join(format!("curvine-fs-list-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+        for id in 0..5001 {
+            std::fs::write(root.join(format!("file-{id}")), b"").unwrap();
+        }
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        mount_manager
+            .unprotected_add_mount(local_mount(&root, "/mnt", 8))
+            .unwrap();
+
+        let (status, body) = list_response(&fs, &mount_manager, "/mnt").await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(body["entries"].as_array().unwrap().len(), 5000);
+        assert_eq!(body["total"], 5001);
+        assert_eq!(body["truncated"], true);
     }
 }
 

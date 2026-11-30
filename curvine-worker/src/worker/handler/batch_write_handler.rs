@@ -106,13 +106,18 @@ impl BatchWriteHandler {
     }
 
     fn uncertain_blocks(
+        store: &BlockStore,
         contexts: &[WriteContext],
         files: &[Option<BlockWriteContext>],
     ) -> HashSet<i64> {
         contexts
             .iter()
             .zip(files)
-            .filter(|(_, file)| file.as_ref().is_some_and(Self::is_uncertain))
+            .filter(|(context, file)| {
+                !Self::is_owned_file(file)
+                    && (file.as_ref().is_some_and(Self::is_uncertain)
+                        || store.is_quarantined_raw(context.block.id))
+            })
             .map(|(context, _)| context.block.id)
             .collect()
     }
@@ -122,11 +127,13 @@ impl BatchWriteHandler {
         block: &ExtendedBlock,
         uncertain: bool,
     ) -> CommonResult<()> {
-        if uncertain {
-            store.abort_block_uncertain(block)
-        } else {
-            store.abort_block(block)
-        }
+        store
+            .abort_batch_write(block.id, uncertain)
+            .inspect_err(|_| {
+                if uncertain {
+                    store.note_uncertain_unquarantined(block.id);
+                }
+            })
     }
 
     fn take_legacy_file(file: &mut Option<BlockWriteContext>) -> Option<BlockWriteContext> {
@@ -141,14 +148,12 @@ impl BatchWriteHandler {
     /// allocator; keep their leases until cleanup is done. Owned handles do
     /// their own cleanup on Drop and must never be aborted by block id.
     fn abort_uncommitted(
+        store: &BlockStore,
         contexts: &[WriteContext],
         files: &mut [Option<BlockWriteContext>],
         start: usize,
-        abort: impl Fn(&ExtendedBlock, bool) -> CommonResult<()>,
+        uncertain: &HashSet<i64>,
     ) {
-        // Record uncertainty before Drop. Classify by ID so an overlapping
-        // legacy member cannot free an extent another member marked uncertain.
-        let uncertain = Self::uncertain_blocks(contexts, files);
         for file in files.iter_mut() {
             drop(Self::take_legacy_file(file));
         }
@@ -156,7 +161,9 @@ impl BatchWriteHandler {
             if Self::is_owned_file(file) {
                 continue;
             }
-            if let Err(e) = abort(&context.block, uncertain.contains(&context.block.id)) {
+            if let Err(e) =
+                Self::abort_legacy(store, &context.block, uncertain.contains(&context.block.id))
+            {
                 log::warn!(
                     "failed to abort batch block {} after batch failure: {}",
                     context.block.id,
@@ -166,16 +173,16 @@ impl BatchWriteHandler {
         }
     }
 
-    fn rollback_batch_from(&mut self, start: usize) {
+    fn rollback_batch_with_evidence(&mut self, start: usize, uncertain: &HashSet<i64>) {
         let mut files = self.file.take().unwrap_or_default();
         if let Some(contexts) = self.context.take() {
-            Self::abort_uncommitted(&contexts, &mut files, start, |block, uncertain| {
-                if uncertain {
-                    self.write_handler.store.abort_block_uncertain(block)
-                } else {
-                    self.write_handler.store.abort_batch_write(block.id)
-                }
-            });
+            Self::abort_uncommitted(
+                &self.write_handler.store,
+                &contexts,
+                &mut files,
+                start,
+                uncertain,
+            );
         }
         drop(files);
         self.leases.clear();
@@ -184,28 +191,19 @@ impl BatchWriteHandler {
     }
 
     fn rollback_batch(&mut self) {
-        self.rollback_batch_from(0);
+        let uncertain = Self::uncertain_blocks(
+            &self.write_handler.store,
+            self.context.as_deref().unwrap_or_default(),
+            self.file.as_deref().unwrap_or_default(),
+        );
+        self.rollback_batch_with_evidence(0, &uncertain);
     }
 
     fn finish_running(&mut self, result: FsResult<Message>) -> FsResult<Message> {
         // A mixed batch may have advanced only a subset of its owners. Close
         // it on error; legacy-only batches keep their existing retry behavior.
-        if result.is_err() {
-            if self.has_owned_files() {
-                self.rollback_batch();
-            } else if let (Some(contexts), Some(files)) = (&self.context, &self.file) {
-                // Preserve legacy Running retry behavior, but quarantine any
-                // uncertain extent now, even if no terminal frame arrives.
-                for id in Self::uncertain_blocks(contexts, files) {
-                    if let Err(e) = self
-                        .write_handler
-                        .store
-                        .abort_block_uncertain(&ExtendedBlock::with_id(id))
-                    {
-                        log::warn!("failed to quarantine batch block {}: {}", id, e);
-                    }
-                }
-            }
+        if result.is_err() && self.has_owned_files() {
+            self.rollback_batch();
         }
         result
     }
@@ -255,9 +253,9 @@ impl BatchWriteHandler {
             Ok(())
         })();
         if let Err(e) = opened {
-            Self::abort_uncommitted(&contexts, &mut files, 0, |block, uncertain| {
-                Self::abort_legacy(&self.write_handler.store, block, uncertain)
-            });
+            let store = &self.write_handler.store;
+            let uncertain = Self::uncertain_blocks(store, &contexts, &files);
+            Self::abort_uncommitted(store, &contexts, &mut files, 0, &uncertain);
             drop(files);
             return Err(e);
         }
@@ -317,20 +315,23 @@ impl BatchWriteHandler {
     fn check_files(
         files: &mut [Option<BlockWriteContext>],
         contexts: &[WriteContext],
-        metrics: &WorkerMetrics,
+        handler: &WriteHandler,
+        running_flush: bool,
     ) -> FsResult<()> {
         for (file, context) in files.iter_mut().zip(contexts) {
             if let Some(file) = file.as_mut() {
                 file.flush().inspect_err(|e| {
-                    WriteHandler::record_write_error(metrics, context.dir_id, e);
+                    WriteHandler::record_write_error(handler.metrics, context.dir_id, e);
+                    WriteHandler::quarantine_if_uncertain(&handler.store, &context.block, file);
                 })?;
                 // A successful flush does not clear a prior uncertain write.
-                if Self::is_uncertain(file) {
+                if running_flush && Self::is_uncertain(file) {
                     let error = FsError::io(std::io::Error::other(format!(
                         "block {} write outcome uncertain",
                         context.block.id
                     )));
-                    WriteHandler::record_write_error(metrics, context.dir_id, &error);
+                    WriteHandler::record_write_error(handler.metrics, context.dir_id, &error);
+                    WriteHandler::quarantine_if_uncertain(&handler.store, &context.block, file);
                     return Err(error);
                 }
             }
@@ -462,7 +463,7 @@ impl BatchWriteHandler {
         if !commit && has_owned {
             // Cancel must reach failed owners without flushing them. Snapshot
             // legacy uncertainty and drop legacy handles before any abort.
-            let uncertain = Self::uncertain_blocks(contexts, files);
+            let uncertain = Self::uncertain_blocks(&self.write_handler.store, contexts, files);
             let mut leases = std::mem::take(&mut self.leases).into_iter();
             let mut seen = HashSet::new();
             self.pending_cancel = std::mem::take(files)
@@ -504,9 +505,24 @@ impl BatchWriteHandler {
                 }
             }
         }
-        if let Err(e) = Self::check_files(files, contexts, self.write_handler.metrics) {
+        if let Err(e) = Self::check_files(files, contexts, &self.write_handler, false) {
             self.rollback_batch();
             return Err(e);
+        }
+        // Read the handles and raw quarantine metadata before dropping any
+        // handle or publishing any sibling. Overlapping slots share evidence.
+        let uncertain = Self::uncertain_blocks(&self.write_handler.store, contexts, files);
+        if commit && !uncertain.is_empty() {
+            let ids: Vec<_> = commit_blocks
+                .iter()
+                .map(|b| b.id)
+                .filter(|id| uncertain.contains(id))
+                .collect();
+            self.rollback_batch_with_evidence(0, &uncertain);
+            return Err(FsError::io(std::io::Error::other(format!(
+                "batch blocks {:?} write outcome uncertain, extent quarantined",
+                ids
+            ))));
         }
         // Do not checkpoint the whole batch here. Each owned finish commits
         // its own checkpoint; untouched siblings keep only their prior flushes.
@@ -528,12 +544,16 @@ impl BatchWriteHandler {
                     .finalize_block_with_checksum(&block, checksum_hints[i].take())
                     .map(|_| ())
             } else {
-                self.write_handler.store.abort_block(&block)
+                Self::abort_legacy(
+                    &self.write_handler.store,
+                    &block,
+                    uncertain.contains(&block.id),
+                )
             };
             if let Err(e) = result {
                 // Never abort earlier entries: another writer may have opened
                 // a new generation since we finished them.
-                self.rollback_batch_from(i);
+                self.rollback_batch_with_evidence(i, &uncertain);
                 return Err(e.into());
             }
         }
@@ -645,7 +665,7 @@ impl BatchWriteHandler {
         Self::validate_running_contexts(contexts, msg.req_id())?;
         // Drain/check every device before creating any new checkpoints.
         let metrics = self.write_handler.metrics;
-        let result = Self::check_files(files, contexts, metrics)
+        let result = Self::check_files(files, contexts, &self.write_handler, true)
             .and_then(|_| Self::checkpoint_files(files, contexts, metrics))
             .map(|()| msg.success());
         self.finish_running(result)
@@ -676,7 +696,7 @@ mod tests {
     use curvine_model::{ExtendedBlock, FileType, StorageType};
     use curvine_proto::FileWriteData;
     use curvine_runtime::common::Utils;
-    use curvine_storage_local::{BlockChecksum, Dataset, OwnedBlockWrite};
+    use curvine_storage_local::{BlockChecksum, BlockState, Dataset, OwnedBlockWrite};
     use std::sync::{Arc, Mutex};
 
     fn store() -> CommonResult<BlockStore> {
@@ -781,18 +801,6 @@ mod tests {
                     .collect(),
                 req_id: 7,
                 seq_id: 1,
-                ..Default::default()
-            })
-            .build()
-    }
-
-    fn flush_msg() -> Message {
-        Builder::new()
-            .code(RpcCode::WriteBlock)
-            .request(RequestStatus::Running)
-            .req_id(7)
-            .proto_header(DataHeaderProto {
-                flush: true,
                 ..Default::default()
             })
             .build()
@@ -958,7 +966,7 @@ mod tests {
         open_batch(&mut handler)?;
         let first = install_owned(&mut handler, 0, TestBlockIO::default())?;
         let last = install_owned(&mut handler, 2, TestBlockIO::default())?;
-        handler.handle(&flush_msg())?;
+        handler.handle(&flush_msg(7))?;
         store.abort_block(&ExtendedBlock::with_id(2))?;
 
         assert!(handler.handle(&commit_msg(&[1, 2, 3], 7)).is_err());
@@ -983,9 +991,9 @@ mod tests {
         let malformed = Builder::protocol(running.protocol)
             .header(bytes::BytesMut::from(&[0xff][..]))
             .build();
-        let mut stale_flush = flush_msg();
+        let mut stale_flush = flush_msg(7);
         stale_flush.protocol.req_id += 1;
-        let wrong_flush = Builder::protocol(flush_msg().protocol)
+        let wrong_flush = Builder::protocol(flush_msg(7).protocol)
             .proto_header(DataHeaderProto::default())
             .build();
         for frame in [
@@ -1000,8 +1008,33 @@ mod tests {
         }
         assert!(owned.lock().unwrap().is_empty());
         handler.handle(&running)?;
-        handler.handle(&flush_msg())?;
+        handler.handle(&flush_msg(7))?;
         assert_eq!(*owned.lock().unwrap(), ["flush", "checkpoint"]);
+        Ok(())
+    }
+
+    #[test]
+    fn uncertain_legacy_sibling_prevents_owned_completion() -> CommonResult<()> {
+        let store = store()?;
+        let mut handler = BatchWriteHandler::new(store.clone(), "test".into())?;
+        open_batch(&mut handler)?;
+        let owner = install_owned(&mut handler, 0, TestBlockIO::default())?;
+        let uncertain = TestBlockIO {
+            uncertain: true,
+            ..Default::default()
+        };
+        handler.file.as_mut().unwrap()[1] = Some(BlockWriteContext::new(uncertain, 0, 4, 0)?);
+
+        let error = handler
+            .complete_batch(&commit_msg(&[1, 2, 3], 7), true)
+            .unwrap_err();
+        assert!(error.to_string().contains("uncertain"), "{error}");
+        assert_eq!(*owner.lock().unwrap(), ["flush"]);
+        assert!(
+            store.get_block(1).is_ok(),
+            "rollback must leave cleanup to the owner"
+        );
+        assert!(handler.rolled_back);
         Ok(())
     }
 
@@ -1138,7 +1171,7 @@ mod tests {
         open_batch(&mut handler)?;
         make_flush_fail(&mut handler, 1)?;
 
-        assert!(handler.handle(&flush_msg()).is_err());
+        assert!(handler.handle(&flush_msg(7)).is_err());
         assert!(!handler.is_commit);
         assert!(!handler.rolled_back);
         for id in 1..=3 {
@@ -1327,6 +1360,518 @@ mod tests {
         }
         // Repeated commit is idempotent.
         handler.complete_batch(&commit_msg(&[1, 2, 3], 7), true)?;
+        Ok(())
+    }
+
+    // ---- SPDK siblings: rollback by evidence, eager quarantine ----
+
+    /// Writer fake. `uncertain` is the sticky flag as left by earlier writes;
+    /// a failing flush sets it, as `SpdkBdev::spdk_flush` does on timeout.
+    struct FakeIO {
+        flush_ok: bool,
+        uncertain: bool,
+    }
+
+    impl BlockIO for FakeIO {
+        fn read_region(
+            &mut self,
+            _enable_send_file: bool,
+            _len: i32,
+        ) -> curvine_io::IOResult<DataSlice> {
+            unreachable!()
+        }
+
+        fn write_region(&mut self, _region: &DataSlice) -> curvine_io::IOResult<()> {
+            Ok(())
+        }
+
+        fn write_all(&mut self, _buf: &[u8]) -> curvine_io::IOResult<()> {
+            unreachable!()
+        }
+
+        fn read_all(&mut self, _buf: &mut [u8]) -> curvine_io::IOResult<()> {
+            unreachable!()
+        }
+
+        fn flush(&mut self) -> curvine_io::IOResult<()> {
+            if self.flush_ok {
+                Ok(())
+            } else {
+                self.uncertain = true;
+                Err(curvine_io::IOError::new(std::io::Error::other(
+                    "flush timed out",
+                )))
+            }
+        }
+
+        fn seek(&mut self, pos: i64) -> curvine_io::IOResult<i64> {
+            Ok(pos)
+        }
+
+        fn pos(&self) -> i64 {
+            0
+        }
+
+        fn len(&self) -> i64 {
+            0
+        }
+
+        fn path(&self) -> &str {
+            "fake-spdk"
+        }
+
+        fn resize(
+            &mut self,
+            _truncate: bool,
+            _off: i64,
+            _len: i64,
+            _mode: i32,
+        ) -> curvine_io::IOResult<()> {
+            unreachable!()
+        }
+
+        fn has_uncertain_writes(&self) -> bool {
+            self.uncertain
+        }
+    }
+
+    const SPDK_BLOCK: i64 = 4096;
+
+    /// 3-block batch (ids 1..=3) over an SPDK test dataset, built directly
+    /// (`open_batch` needs a real bdev writer). `ios[i]` is sibling i's fake.
+    fn spdk_batch(
+        dir_tag: &str,
+        ios: Vec<FakeIO>,
+    ) -> CommonResult<(BlockStore, BatchWriteHandler)> {
+        let _worker = Worker::with_conf(ClusterConf {
+            format_worker: true,
+            worker: WorkerConf {
+                data_dir: vec![format!("[MEM:1KB]../testing/{dir_tag}-{}", Utils::uuid())],
+                ..WorkerConf::default()
+            },
+            ..ClusterConf::default()
+        })?;
+        let dataset = curvine_storage_local::BlockDataset::new_spdk_test_dataset(1, 1 << 30)?;
+        let store = BlockStore::from_dataset_for_test(dataset);
+        let mut handler = BatchWriteHandler::new(store.clone(), "test".into())?;
+
+        let mut contexts = Vec::new();
+        let mut files = Vec::new();
+        for (i, io) in ios.into_iter().enumerate() {
+            let block = spdk_block(i as i64 + 1, SPDK_BLOCK);
+            store.open_block(&block)?;
+            contexts.push(WriteContext {
+                block,
+                req_id: 7 + i as i64,
+                chunk_size: 1024,
+                short_circuit: false,
+                off: 0,
+                block_size: SPDK_BLOCK,
+                dir_id: 0,
+                dir_metrics: None,
+            });
+            files.push(Some(BlockWriteContext::new(io, 0, SPDK_BLOCK, 0)?));
+        }
+        handler.leases = (0..contexts.len()).map(|_| None).collect();
+        handler.context = Some(contexts);
+        handler.file = Some(files);
+        Ok((store, handler))
+    }
+
+    fn spdk_block(id: i64, len: i64) -> ExtendedBlock {
+        ExtendedBlock::new(id, len, StorageType::SpdkDisk, FileType::File)
+    }
+
+    fn spdk_commit_msg(req_id: i64) -> Message {
+        let blocks = (1..=3)
+            .map(|id| ProtoUtils::extend_block_to_pb(spdk_block(id, 0)))
+            .collect();
+        Builder::new()
+            .code(RpcCode::WriteBlocksBatch)
+            .request(RequestStatus::Complete)
+            .req_id(req_id)
+            .proto_header(BlocksBatchCommitRequest {
+                blocks,
+                off: 0,
+                block_size: SPDK_BLOCK,
+                req_id,
+                seq_id: 0,
+                cancel: false,
+                component_info: None,
+            })
+            .build()
+    }
+
+    fn flush_msg(req_id: i64) -> Message {
+        Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(req_id)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: true,
+                is_last: false,
+            })
+            .build()
+    }
+
+    fn raw_state(store: &BlockStore, id: i64) -> CommonResult<Option<BlockState>> {
+        Ok(store.get_raw_block_opt(id)?.map(|m| *m.state()))
+    }
+
+    fn ok() -> FakeIO {
+        FakeIO {
+            flush_ok: true,
+            uncertain: false,
+        }
+    }
+
+    /// Standalone flush timeout pins that sibling at once; batch stays open.
+    #[test]
+    fn batch_flush_timeout_quarantines_the_sibling() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-flush-timeout",
+            vec![
+                ok(),
+                // Certain until the flush times out, like the real bdev.
+                FakeIO {
+                    flush_ok: false,
+                    uncertain: false,
+                },
+                ok(),
+            ],
+        )?;
+        let available_before = store.read()?.available();
+
+        let err = handler.flush_batch(&flush_msg(7)).unwrap_err();
+        assert!(err.to_string().contains("flush timed out"), "{err}");
+
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 1)?, Some(BlockState::Writing));
+        assert_eq!(raw_state(&store, 3)?, Some(BlockState::Writing));
+        assert_eq!(
+            store.read()?.available(),
+            available_before,
+            "quarantine keeps the extent reserved"
+        );
+        assert!(handler.context.is_some(), "batch stays open");
+        assert!(!handler.is_commit);
+        assert!(!handler.rolled_back);
+        Ok(())
+    }
+
+    /// Flush timeout inside Complete: uncertain sibling quarantined, others freed.
+    #[test]
+    fn complete_flush_timeout_quarantines_uncertain_and_frees_certain_siblings() -> CommonResult<()>
+    {
+        let (store, mut handler) = spdk_batch(
+            "batch-complete-flush-timeout",
+            vec![
+                ok(),
+                // Certain until the flush times out: the evidence must be
+                // read after the flush, not snapshotted before it.
+                FakeIO {
+                    flush_ok: false,
+                    uncertain: false,
+                },
+                ok(),
+            ],
+        )?;
+
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("flush timed out"), "{err}");
+
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 1)?, None, "certain sibling freed");
+        assert_eq!(raw_state(&store, 3)?, None, "certain sibling freed");
+        assert!(handler.rolled_back);
+        assert!(handler.is_commit);
+        assert!(handler.context.is_none());
+        Ok(())
+    }
+
+    /// Sticky flag on sibling 3, flush OK: Cancel quarantines it, frees the others.
+    #[test]
+    fn cancel_quarantines_uncertain_sibling_after_successful_flush() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-cancel-uncertain",
+            vec![
+                ok(),
+                ok(),
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                },
+            ],
+        )?;
+
+        handler.complete_batch(&spdk_commit_msg(7), false)?;
+
+        assert_eq!(raw_state(&store, 3)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 1)?, None);
+        assert_eq!(raw_state(&store, 2)?, None);
+        assert!(handler.is_commit);
+        Ok(())
+    }
+
+    /// Same flag on Complete: never finalized; flag on sibling 1 so nothing is.
+    #[test]
+    fn complete_quarantines_uncertain_sibling_after_successful_flush() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-complete-uncertain",
+            vec![
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                },
+                ok(),
+                ok(),
+            ],
+        )?;
+
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("uncertain"), "{err}");
+
+        assert_eq!(raw_state(&store, 1)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 2)?, None);
+        assert_eq!(raw_state(&store, 3)?, None);
+        assert!(handler.rolled_back);
+        Ok(())
+    }
+
+    /// A sibling another writer finalized is committed state: rollback skips it.
+    #[test]
+    fn rollback_leaves_a_sibling_finalized_by_another_writer() -> CommonResult<()> {
+        let store = store()?;
+        let mut handler = BatchWriteHandler::new(store.clone(), "test".into())?;
+        open_batch(&mut handler)?;
+
+        // Another writer finalizes block 2 on the same id.
+        store.finalize_block(&ExtendedBlock::new(2, 0, StorageType::Mem, FileType::File))?;
+        assert!(store.get_block(2)?.is_final());
+
+        // Roll back via req_id mismatch.
+        assert!(handler
+            .complete_batch(&commit_msg(&[1, 2, 3], 42), true)
+            .is_err());
+        assert!(handler.rolled_back);
+
+        assert!(
+            store.get_block(2)?.is_final(),
+            "foreign committed copy kept"
+        );
+        assert!(store.get_block(1).is_err());
+        assert!(store.get_block(3).is_err());
+        Ok(())
+    }
+
+    /// Flag on sibling 2 (not the first): Complete must refuse before the
+    /// first finalize, so sibling 1 is freed, not published.
+    #[test]
+    fn complete_with_uncertain_later_sibling_finalizes_nothing() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-complete-uncertain-later",
+            vec![
+                ok(),
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                },
+                ok(),
+            ],
+        )?;
+
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("[2]"), "names the sibling: {err}");
+
+        assert_eq!(raw_state(&store, 1)?, None, "must not be published");
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 3)?, None);
+        assert!(handler.rolled_back);
+        Ok(())
+    }
+
+    /// Sibling 2 already quarantined in the raw meta (eager quarantine from an
+    /// earlier write), fresh handle with no flag: evidence still says
+    /// uncertain, Complete is refused, the sibling stays pinned.
+    #[test]
+    fn raw_quarantined_sibling_counts_as_uncertain_evidence() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch("batch-raw-quarantined", vec![ok(), ok(), ok()])?;
+        store.abort_block_uncertain(&spdk_block(2, SPDK_BLOCK))?;
+
+        assert_eq!(
+            BatchWriteHandler::uncertain_blocks(
+                &store,
+                handler.context.as_ref().unwrap(),
+                handler.file.as_ref().unwrap()
+            ),
+            HashSet::from([2])
+        );
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("[2]"), "{err}");
+        assert_eq!(raw_state(&store, 1)?, None);
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 3)?, None);
+        Ok(())
+    }
+
+    /// An uncertain SPDK sibling whose extent another writer already
+    /// finalized is quarantined anyway (shared extent); a certain finalized
+    /// sibling is skipped. Pins the carve-out of the "left alone" rule.
+    #[test]
+    fn rollback_quarantines_uncertain_spdk_sibling_finalized_by_another_writer() -> CommonResult<()>
+    {
+        let (store, mut handler) = spdk_batch(
+            "batch-rollback-foreign-finalized",
+            vec![
+                ok(),
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                },
+                ok(),
+            ],
+        )?;
+        // Another writer finalizes siblings 2 and 3 on the shared extents.
+        store.finalize_block(&spdk_block(2, 0))?;
+        store.finalize_block(&spdk_block(3, 0))?;
+
+        // Roll back via req_id mismatch.
+        assert!(handler.complete_batch(&spdk_commit_msg(42), true).is_err());
+        assert!(handler.rolled_back);
+
+        assert_eq!(raw_state(&store, 1)?, None, "certain, this batch's: freed");
+        assert_eq!(
+            raw_state(&store, 2)?,
+            Some(BlockState::Quarantined),
+            "uncertain: quarantined even though another writer finalized it"
+        );
+        assert_eq!(
+            raw_state(&store, 3)?,
+            Some(BlockState::Finalized),
+            "certain, foreign committed copy: left alone"
+        );
+        Ok(())
+    }
+
+    /// Sibling 2 is gone (its finalize would fail) and sibling 3 is flagged:
+    /// the flag refuses the batch before sibling 1 is published, so 1 is
+    /// freed, not finalized; 3 is pinned by the pre-read flags.
+    #[test]
+    fn finalize_error_at_later_index_quarantines_flagged_remaining_sibling() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-finalize-error-flagged-later",
+            vec![
+                ok(),
+                ok(),
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                },
+            ],
+        )?;
+        store.abort_block(&spdk_block(2, 0))?;
+        assert_eq!(raw_state(&store, 2)?, None);
+
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("[3]"), "{err}");
+        assert!(handler.rolled_back);
+
+        assert_eq!(
+            raw_state(&store, 1)?,
+            None,
+            "refused before the first finalize: freed, not published"
+        );
+        assert_eq!(raw_state(&store, 2)?, None);
+        assert_eq!(
+            raw_state(&store, 3)?,
+            Some(BlockState::Quarantined),
+            "flag read before the handles dropped: pinned, not freed"
+        );
+        Ok(())
+    }
+
+    /// Two flagged siblings on Cancel: both pinned, the certain one freed.
+    #[test]
+    fn cancel_quarantines_every_flagged_sibling() -> CommonResult<()> {
+        let flagged = || FakeIO {
+            flush_ok: true,
+            uncertain: true,
+        };
+        let (store, mut handler) =
+            spdk_batch("batch-cancel-two-flagged", vec![flagged(), ok(), flagged()])?;
+
+        handler.complete_batch(&spdk_commit_msg(7), false)?;
+
+        assert_eq!(raw_state(&store, 1)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 2)?, None);
+        assert_eq!(raw_state(&store, 3)?, Some(BlockState::Quarantined));
+        Ok(())
+    }
+
+    /// Flush timeout + failed eager quarantine: remembered, retry pins it.
+    #[test]
+    fn batch_failed_eager_quarantine_is_remembered() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-remember-uncertain",
+            vec![
+                ok(),
+                FakeIO {
+                    flush_ok: false,
+                    uncertain: true,
+                },
+                ok(),
+            ],
+        )?;
+        store.set_force_transient_abort_failure_for_test(true);
+
+        let err = handler.flush_batch(&flush_msg(7)).unwrap_err();
+        assert!(err.to_string().contains("flush timed out"), "{err}");
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Writing));
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![2]);
+
+        store.retry_uncertain_unquarantined();
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
+        Ok(())
+    }
+
+    /// Refused Complete rolls back; the flagged sibling's abort fails, the
+    /// store remembers it, and the retry pins it after the handler is gone.
+    #[test]
+    fn rollback_failed_uncertain_abort_is_remembered_by_the_store() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-rollback-remembered",
+            vec![
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                },
+                ok(),
+                ok(),
+            ],
+        )?;
+        store.set_force_transient_abort_failure_for_test(true);
+        assert!(handler.complete_batch(&spdk_commit_msg(7), true).is_err());
+        assert_eq!(raw_state(&store, 1)?, Some(BlockState::Writing));
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![1]);
+        assert_eq!(raw_state(&store, 2)?, None);
+        assert_eq!(raw_state(&store, 3)?, None);
+
+        drop(handler); // connection gone; lease drop retries, or the heartbeat does
+        store.retry_uncertain_unquarantined();
+        assert_eq!(raw_state(&store, 1)?, Some(BlockState::Quarantined));
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
         Ok(())
     }
 }

@@ -19,9 +19,11 @@ use std::fs::read_to_string;
 
 /// Validates configuration by loading and initializing cluster settings without mounting.
 ///
-/// Beyond `get_conf`'s hard load/parse checks, surfaces three runtime-only problems:
+/// Beyond `get_conf`'s hard load/parse checks, surfaces four runtime-only problems:
 ///   - `fuse.state_dir` must be a writable (or creatable) directory — hard error,
 ///     since a bad value fails the SIGUSR1 persist/restore path, often mid-upgrade;
+///   - `fuse.state_dir` writable by other users without the sticky bit — warning
+///     only: another user can delete or rename the state file before restore;
 ///   - `fuse.meta_cache_timeout` longer than `fuse.attr_timeout` — warning only:
 ///     there is no master-to-client invalidation push, so the userspace window may
 ///     serve metadata the kernel has already dropped;
@@ -34,8 +36,18 @@ pub fn run_validate_config(args: FuseRuntimeArgs) -> CommonResult<()> {
     // (a) state_dir must be a writable directory (create if missing).
     conf.fuse.validate_state_dir()?;
 
-    // (b) Warn when the userspace metadata window outlives the kernel attr cache.
-    // No logger exists on this path, so report on stderr like the key audit below.
+    // (b) Warn when other users can delete or rename the state file in state_dir.
+    // No logger exists on this path, so report on stderr like the checks below.
+    if let Some(mode) = conf.fuse.state_dir_unsafe_mode() {
+        eprintln!(
+            "Warning: fuse.state_dir '{}' (mode {:o}) is writable by other users and has no \
+             sticky bit: another user can delete or rename the hot-restart state file; use a \
+             private directory or set the sticky bit",
+            conf.fuse.state_dir, mode
+        );
+    }
+
+    // (c) Warn when the userspace metadata window outlives the kernel attr cache.
     if let Some((window, attr_timeout)) = conf.fuse.meta_cache_window_exceeds_attr_timeout() {
         eprintln!(
             "Warning: fuse.meta_cache_timeout ({:?}) exceeds fuse.attr_timeout ({:?}): \
@@ -44,7 +56,7 @@ pub fn run_validate_config(args: FuseRuntimeArgs) -> CommonResult<()> {
         );
     }
 
-    // (c) Warn on unrecognized [fuse] keys. Re-read the raw TOML because the
+    // (d) Warn on unrecognized [fuse] keys. Re-read the raw TOML because the
     // typed load already discarded them. A read failure here is non-fatal: the
     // typed load above already succeeded, so we simply skip the key audit.
     match read_to_string(args.conf_path()) {
@@ -190,6 +202,33 @@ direct_iox = true
 
         run_validate_config(args_for(conf.to_str().unwrap()))
             .expect("unrecognized key must warn, not fail");
+
+        let _ = std::fs::remove_file(&conf);
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn validate_config_ok_but_warns_on_shared_state_dir() {
+        // An other-writable state_dir without the sticky bit is a warning, not an
+        // error: existing shared directories keep working.
+        use std::os::unix::fs::PermissionsExt;
+
+        let state_dir = std::env::temp_dir().join(format!("cv_vc_shared_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let body = format!(
+            r#"
+[fuse]
+io_threads = 8
+state_dir = "{}"
+"#,
+            state_dir.to_string_lossy()
+        );
+        let conf = write_temp_toml("shared", &body);
+
+        run_validate_config(args_for(conf.to_str().unwrap()))
+            .expect("shared state_dir must warn, not fail");
 
         let _ = std::fs::remove_file(&conf);
         let _ = std::fs::remove_dir_all(&state_dir);

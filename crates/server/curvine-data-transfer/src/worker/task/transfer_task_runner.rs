@@ -13,40 +13,49 @@
 // limitations under the License.
 
 use crate::common::UfsFactory;
-use crate::worker::task::TaskContext;
+use crate::worker::task::{
+    ProgressReporter, TaskContext, TaskExecution, TaskOutcome, TaskTerminalReport,
+};
 use curvine_client_core::file::{CurvineFileSystem, FsReader};
 use curvine_core_error::err_box;
-use curvine_error::FsError;
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{FileSystem, FsKind, Path, Reader, Writer};
 use curvine_model::transfer_failure_message;
 use curvine_model::{
-    CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileBlocks, FileStatus, SetAttrOpts,
-    SetAttrOptsBuilder, WorkerTaskProgress, WorkerTaskState, TRANSFER_TEMP_PATH_MARKER,
+    CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileStatus, SetAttrOpts,
+    SetAttrOptsBuilder, TtlAction, WorkerTaskProgress, WorkerTaskState, TRANSFER_TEMP_PATH_MARKER,
+    TRANSFER_TEMP_XATTR,
 };
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::runtime::{JoinHandle, RpcRuntime};
 use curvine_transfer_client::TransferClient;
 use curvine_unified_fs::{UfsFileSystem, UnifiedReader, UnifiedWriter};
 use log::{debug, error, info, warn};
+use parking_lot::Mutex;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const TRANSFER_REPORT_TIMEOUT_MS: u64 = 5_000;
 const TRANSFER_COMMIT_JOB_ID_XATTR: &str = "curvine.transfer.job_id";
 const TRANSFER_COMMIT_RUN_ID_XATTR: &str = "curvine.transfer.run_id";
 const TRANSFER_COMMIT_TASK_ID_XATTR: &str = "curvine.transfer.task_id";
 const TRANSFER_COMMIT_SOURCE_PATH_XATTR: &str = "curvine.transfer.source_path";
 const TRANSFER_COMMIT_TARGET_PATH_XATTR: &str = "curvine.transfer.target_path";
 
+/// Temp outputs are reaped by the master: an attempt killed hard (OOM,
+/// SIGKILL, reboot) never runs the cancel/error cleanup, and its
+/// `<target>.__transfer_tmp.…` inode would otherwise stay in dataset listings
+/// and quota forever.
+const TEMP_OUTPUT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
 pub struct TransferTaskRunner {
     task: Arc<TaskContext>,
     fs: CurvineFileSystem,
     factory: Arc<UfsFactory>,
-    transfer_client: Option<TransferClient>,
+    reporter: ProgressReporter,
+    terminal_report: Mutex<Option<WorkerTaskProgress>>,
     progress_interval_ms: u64,
     task_timeout_ms: u64,
     /// Test hook: pin the commit protocol instead of deriving it from the
@@ -91,50 +100,16 @@ impl TransferTaskRunner {
         task: Arc<TaskContext>,
         fs: CurvineFileSystem,
         factory: Arc<UfsFactory>,
-        transfer_client: Option<TransferClient>,
+        reporter: ProgressReporter,
         progress_interval_ms: u64,
         task_timeout_ms: u64,
     ) -> Self {
-        let transfer_client = match task.info.transfer_report.as_ref() {
-            Some(report)
-                if report.report_endpoints.is_empty() && report.report_target.is_empty() =>
-            {
-                transfer_client
-            }
-            Some(report) => {
-                let report_endpoints = if report.report_endpoints.is_empty() {
-                    vec![report.report_target.clone()]
-                } else {
-                    report.report_endpoints.clone()
-                };
-                match TransferClient::with_report_endpoints(
-                    &fs.fs_context(),
-                    report_endpoints.clone(),
-                ) {
-                    Ok(client) => Some(client),
-                    Err(err) => {
-                        warn!(
-                            "transfer task has invalid report endpoints {:?}: job={} run={} task={} attempt={} source={} target={} err={}",
-                            report_endpoints,
-                            task.info.job.job_id,
-                            report.run_id,
-                            task.info.task_id,
-                            report.attempt_id,
-                            task.info.source_path,
-                            task.info.target_path,
-                            err,
-                        );
-                        None
-                    }
-                }
-            }
-            None => transfer_client,
-        };
         Self {
             task,
             fs,
             factory,
-            transfer_client,
+            reporter,
+            terminal_report: Mutex::new(None),
             progress_interval_ms,
             task_timeout_ms,
             #[cfg(test)]
@@ -165,9 +140,24 @@ impl TransferTaskRunner {
         )
     }
 
-    pub async fn run(&self) -> bool {
-        let remove_task = match self.run0().await {
-            Ok(remove_task) => remove_task,
+    /// Run the data phase; return its frozen report for delivery outside copy permits.
+    pub async fn run(&self) -> TaskExecution {
+        let mut execution = match self.run0().await {
+            Ok(remove_task) => {
+                let outcome = match self.task.get_state() {
+                    WorkerTaskState::Canceled => TaskOutcome::Canceled,
+                    WorkerTaskState::Failed => TaskOutcome::Failed {
+                        retryable: false,
+                        message: self.task.progress().message,
+                    },
+                    _ => TaskOutcome::Completed,
+                };
+                TaskExecution {
+                    outcome,
+                    remove_task,
+                    terminal_report: None,
+                }
+            }
             Err(e) => {
                 if self.task.is_cancel() {
                     info!(
@@ -175,37 +165,51 @@ impl TransferTaskRunner {
                         self.log_context(),
                         e
                     );
-                    return self.finish_canceled().await.unwrap_or_else(|err| {
-                        error!(
-                            "transfer task cancellation finalization failed: {} err={}",
-                            self.log_context(),
-                            err
-                        );
-                        true
-                    });
+                    TaskExecution {
+                        outcome: TaskOutcome::Canceled,
+                        terminal_report: None,
+                        remove_task: self.finish_canceled().await.unwrap_or_else(|err| {
+                            error!(
+                                "transfer task cancellation finalization failed: {} err={}",
+                                self.log_context(),
+                                err
+                            );
+                            true
+                        }),
+                    }
+                } else {
+                    // The data replication process fails, set the status and report to the master
+                    error!("transfer task failed: {} err={}", self.log_context(), e);
+                    let progress = self.task.set_failed(transfer_failure_message(
+                        match Path::from_str(&self.task.info.source_path) {
+                            Ok(source) if source.is_cv() => curvine_model::TransferKind::Export,
+                            _ => curvine_model::TransferKind::Load,
+                        },
+                        &self.task.info.source_path,
+                        &self.task.info.target_path,
+                        &e,
+                    ));
+                    let message = progress.message.clone();
+                    let remove_task = match self.report_progress(progress).await {
+                        Ok(()) => true,
+                        Err(err) => {
+                            warn!(
+                                "transfer task failure report failed: {} err={}",
+                                self.log_context(),
+                                err
+                            );
+                            self.task.info.transfer_report.is_none()
+                        }
+                    };
+                    TaskExecution {
+                        outcome: TaskOutcome::Failed {
+                            retryable: false,
+                            message,
+                        },
+                        remove_task,
+                        terminal_report: None,
+                    }
                 }
-                // The data replication process fails, set the status and report to the master
-                error!("transfer task failed: {} err={}", self.log_context(), e);
-                let progress = self.task.set_failed(transfer_failure_message(
-                    match Path::from_str(&self.task.info.source_path) {
-                        Ok(source) if source.is_cv() => curvine_model::TransferKind::Export,
-                        _ => curvine_model::TransferKind::Load,
-                    },
-                    &self.task.info.source_path,
-                    &self.task.info.target_path,
-                    &e,
-                ));
-                let res = self.report_progress(progress).await;
-
-                if let Err(e) = res {
-                    warn!(
-                        "transfer task failure report failed: {} err={}",
-                        self.log_context(),
-                        e
-                    );
-                    return self.task.info.transfer_report.is_none();
-                }
-                true
             }
         };
 
@@ -218,7 +222,14 @@ impl TransferTaskRunner {
             },
         }
 
-        remove_task
+        execution.terminal_report =
+            self.take_terminal_report()
+                .map(|progress| TaskTerminalReport {
+                    progress,
+                    result: self.task.progress_with_result().1,
+                    client: self.terminal_report_client(),
+                });
+        execution
     }
 
     async fn run0(&self) -> FsResult<bool> {
@@ -310,7 +321,7 @@ impl TransferTaskRunner {
         }
 
         info!(
-            "transfer task completed: {} ufs_mtime={} copied_bytes={} read_cost_ms={} task_cost_ms={}",
+            "transfer task data phase completed: {} ufs_mtime={} copied_bytes={} read_cost_ms={} task_cost_ms={}",
             self.log_context(),
             ufs_mtime,
             copied_bytes,
@@ -764,15 +775,23 @@ impl TransferTaskRunner {
     }
 
     /// Create options for a Curvine output (cache target or transfer temp).
-    fn cv_create_opts(&self) -> CreateFileOpts {
-        CreateFileOptsBuilder::new()
+    fn cv_create_opts(&self, temp_output: bool) -> CreateFileOpts {
+        let (ttl_ms, ttl_action) = if temp_output {
+            (TEMP_OUTPUT_TTL_MS, TtlAction::Delete)
+        } else {
+            (self.task.info.job.ttl_ms, self.task.info.job.ttl_action)
+        };
+        let mut builder = CreateFileOptsBuilder::new()
             .create_parent(true)
             .replicas(self.task.info.job.replicas)
             .block_size(self.task.info.job.block_size)
             .storage_type(self.task.info.job.storage_type)
-            .ttl_ms(self.task.info.job.ttl_ms)
-            .ttl_action(self.task.info.job.ttl_action)
-            .build()
+            .ttl_ms(ttl_ms)
+            .ttl_action(ttl_action);
+        if temp_output {
+            builder = builder.x_attr(TRANSFER_TEMP_XATTR.to_string(), vec![1]);
+        }
+        builder.build()
     }
 
     /// Attributes applied to the committed Curvine output: the source UFS mtime
@@ -781,6 +800,13 @@ impl TransferTaskRunner {
     fn cv_commit_attr_opts(&self, ufs_mtime: i64, mark_transfer_output: bool) -> SetAttrOpts {
         let mut attr_builder = SetAttrOptsBuilder::new().ufs_mtime(ufs_mtime);
         if mark_transfer_output {
+            // The committed inode was created as a temp output (24h reap TTL);
+            // give it the mount/job lifetime now that it is the real target.
+            // Exports and replays update an existing source: keep its TTL.
+            attr_builder = attr_builder
+                .ttl_ms(self.task.info.job.ttl_ms)
+                .ttl_action(self.task.info.job.ttl_action)
+                .remove_x_attr(TRANSFER_TEMP_XATTR);
             if let Some(report) = &self.task.info.transfer_report {
                 attr_builder = attr_builder
                     .add_x_attr(
@@ -813,7 +839,7 @@ impl TransferTaskRunner {
             let reader = if self.task.info.source_read_plan_json.is_empty() {
                 self.fs.open(path).await?
             } else {
-                let file_blocks: FileBlocks =
+                let plan: curvine_model::TransferSourcePlan =
                     serde_json::from_str(&self.task.info.source_read_plan_json).map_err(|err| {
                         FsError::common(format!(
                             "Invalid CV source read plan for task {} path {}: {}",
@@ -822,7 +848,12 @@ impl TransferTaskRunner {
                             err
                         ))
                     })?;
-                FsReader::new(path.clone(), self.fs.fs_context(), file_blocks)?
+                match plan.blocks {
+                    Some(file_blocks) => {
+                        FsReader::new(path.clone(), self.fs.fs_context(), file_blocks)?
+                    }
+                    None => self.fs.open(path).await?,
+                }
             };
             Ok(UnifiedReader::Cv(reader))
         } else {
@@ -834,7 +865,7 @@ impl TransferTaskRunner {
 
     async fn create_unified(&self, path: &Path) -> FsResult<UnifiedWriter> {
         if path.is_cv() {
-            let opts = self.cv_create_opts();
+            let opts = self.cv_create_opts(path.full_path().contains(TRANSFER_TEMP_PATH_MARKER));
 
             let overwrite = self.task.info.job.overwrite.unwrap_or(false);
             let writer = self.fs.create_with_opts(path, opts, overwrite).await?;
@@ -887,54 +918,29 @@ impl TransferTaskRunner {
         self.report_progress(progress).await
     }
 
+    pub(super) fn take_terminal_report(&self) -> Option<WorkerTaskProgress> {
+        self.terminal_report.lock().take()
+    }
+
+    pub(super) fn terminal_report_client(&self) -> Option<TransferClient> {
+        self.reporter.client()
+    }
+
     async fn report_progress(&self, progress: WorkerTaskProgress) -> FsResult<()> {
-        let task = &self.task.info;
-        if let Some(report_info) = &task.transfer_report {
-            let Some(client) = &self.transfer_client else {
-                let report_endpoints = if report_info.report_endpoints.is_empty() {
-                    vec![report_info.report_target.clone()]
-                } else {
-                    report_info.report_endpoints.clone()
-                };
-                return err_box!(
-                    "Transfer task {} has no transfer client for report endpoints {:?}",
-                    task.task_id,
-                    report_endpoints
-                );
-            };
-            let accepted = tokio::time::timeout(
-                Duration::from_millis(TRANSFER_REPORT_TIMEOUT_MS),
-                client.report_task(&task.job.job_id, &task.task_id, report_info, progress),
-            )
-            .await
-            .map_err(|_| {
-                FsError::common(format!(
-                    "Transfer task report timed out after {} ms: job={}, task={}, attempt={}",
-                    TRANSFER_REPORT_TIMEOUT_MS,
-                    task.job.job_id,
-                    task.task_id,
-                    report_info.attempt_id
-                ))
-            })??;
-            if !accepted {
-                return err_box!(
-                    "Transfer task report rejected: job={}, task={}, attempt={}",
-                    task.job.job_id,
-                    task.task_id,
-                    report_info.attempt_id
-                );
-            }
-            Ok(())
-        } else {
-            // Legacy master-dispatched tasks carried no report target and
-            // reported progress to the master job engine, which is gone. A task
-            // without a report target cannot be accounted for by anyone, so
-            // fail loudly instead of silently dropping its progress.
-            err_box!(
-                "Legacy load task {} has no transfer report target; progress cannot be reported",
-                task.task_id
-            )
+        if self.task.info.transfer_report.is_none() {
+            // A task without a report target cannot be accounted for by anyone,
+            // so fail loudly instead of silently dropping its progress.
+            return err_box!(
+                "Transfer task {} has no transfer report target; progress cannot be reported",
+                self.task.info.task_id
+            );
         }
+        if progress.state.is_finish() {
+            // The manager delivers this fixed snapshot after releasing execution capacity.
+            *self.terminal_report.lock() = Some(progress);
+            return Ok(());
+        }
+        self.reporter.report(progress, None).await
     }
 
     /// Upper bound on the number of independent reader+writer streams a large
@@ -1043,7 +1049,7 @@ impl TransferTaskRunner {
         };
         let sink = CvFanoutSink::new(
             self.fs.clone(),
-            self.cv_create_opts(),
+            self.cv_create_opts(write_path.full_path().contains(TRANSFER_TEMP_PATH_MARKER)),
             self.task.info.job.overwrite.unwrap_or(false),
         );
 
@@ -1541,10 +1547,10 @@ fn xattr_equals(status: &FileStatus, key: &str, expected: &[u8]) -> bool {
 mod tests {
     use super::{
         commit_mode_for, rename_ufs_output, BoxFut, CommitMode, FanoutOutcome, FanoutSink,
-        SegmentContext, TransferTaskRunner,
+        SegmentContext, TransferTaskRunner, TEMP_OUTPUT_TTL_MS, TRANSFER_TEMP_XATTR,
     };
     use crate::common::UfsFactory;
-    use crate::worker::task::TaskContext;
+    use crate::worker::task::{ProgressReporter, TaskContext};
     use curvine_client_core::file::CurvineFileSystem;
     use curvine_config::ClusterConf;
     use curvine_fs_api::{FileSystem, Path, Reader, Writer};
@@ -1759,6 +1765,7 @@ mod tests {
             target_path: target.to_string(),
             create_time: 0,
             source_read_plan_json: String::new(),
+            source_meta: Default::default(),
             transfer_report: report.then(|| TransferTaskReportInfo {
                 run_id: 7,
                 attempt_id: 1,
@@ -1781,7 +1788,11 @@ mod tests {
         let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
         let factory = UfsFactory::with_rt(&conf.client, rt.clone());
         let task = Arc::new(TaskContext::new(info));
-        let runner = TransferTaskRunner::new(task, fs, Arc::new(factory), None, 60_000, 60_000);
+        let default_client =
+            curvine_transfer_client::TransferClient::with_context(&fs.fs_context()).unwrap();
+        let reporter =
+            ProgressReporter::new(task.clone(), &fs, Some(&default_client), usize::MAX).unwrap();
+        let runner = TransferTaskRunner::new(task, fs, Arc::new(factory), reporter, 60_000, 60_000);
         (runner, rt)
     }
 
@@ -2135,5 +2146,31 @@ mod tests {
         assert_eq!(TransferTaskRunner::parallel_progress(2048, 1024), 1024);
         assert_eq!(TransferTaskRunner::parallel_progress(-1, 1024), 0);
         assert_eq!(TransferTaskRunner::parallel_progress(7, 0), 0);
+    }
+
+    #[test]
+    fn commit_attrs_restore_the_job_ttl_only_for_published_outputs() {
+        let dir = Scratch::new("commit-ttl");
+        let mut info = task_info(&dir, "file:///src", "file:///dst", 1, true);
+        info.job.ttl_ms = 60 * 60 * 1000;
+        info.job.ttl_action = TtlAction::Delete;
+        let (runner, _rt) = test_runner(info);
+
+        let temp = runner.cv_create_opts(true);
+        assert!(temp.x_attr.contains_key(TRANSFER_TEMP_XATTR));
+        assert_eq!(temp.storage_policy.ttl_ms, TEMP_OUTPUT_TTL_MS);
+
+        let output = runner.cv_commit_attr_opts(7, true);
+        assert_eq!(output.ttl_ms, Some(60 * 60 * 1000));
+        assert_eq!(output.ttl_action, Some(TtlAction::Delete));
+        assert!(output
+            .remove_x_attr
+            .iter()
+            .any(|key| key == TRANSFER_TEMP_XATTR));
+
+        // Exports and replays update an existing source: keep its own TTL.
+        let source = runner.cv_commit_attr_opts(7, false);
+        assert_eq!(source.ttl_ms, None);
+        assert_eq!(source.ttl_action, None);
     }
 }
