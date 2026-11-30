@@ -56,9 +56,9 @@ cargo test --locked -p curvine-server --test worker_test 'real_io_uring::' -- --
 ```
 
 These exercise single and batch writes and restart recovery. The workload
-completion counters must increase, so a fallback run cannot pass. PR CI probes ring creation inside its existing Linux build container, then runs these TCP tests and the worker read-dispatch test. A kernel that denies or lacks ring setup produces an explicit skip. Other setup errors and worker test failures fail the step.
+completion counters must increase, so a fallback run cannot pass. PR CI probes ring creation inside its existing Linux build container, then runs these TCP tests and the worker read-dispatch test. A kernel that denies or lacks ring setup produces a workflow warning and a visible skip in the job summary. Other setup errors and worker test failures fail the step.
 
-In six paired VM trials, a single SDK writer using 128 KiB chunks lost 18% throughput with the ring. Some configurations also increased p99 latency. Check the workload-specific results before enabling it. [Same-binary results](results/io-uring-791/backend-final/README.md) · [Worker placement](worker-io-uring-placement.md) · [Owned-write measurements](worker-io-uring-owned-writes.md)
+At 128 KiB, one SDK writer lost 18% throughput in two earlier VM runs and 20% in the November 30 VM rerun. On physical NVMe it lost 29%. For 4 KiB random-offset FUSE opens with cold advice on that host, throughput fell 44% and median p99 rose from 17.1 to 27.4 ms. Check the workload-specific results before enabling the backend. [November 30 measurements](results/io-uring-791/backend-final/2026-11-30/README.md) · [Same-binary results](results/io-uring-791/backend-final/README.md) · [Worker placement](worker-io-uring-placement.md) · [Owned-write measurements](worker-io-uring-owned-writes.md)
 
 The ring handles positional, page-cache-backed I/O. Buffered remote reads and
 eligible single and batch writes can use it. Ring writers start on **fresh

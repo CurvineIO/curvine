@@ -1,4 +1,13 @@
 {
+  "latest_same_binary_run": {
+    "worker_commit": "baad9d1ed7882b81487ad5add2be4e5f6c70cd26",
+    "manifest": "2026-11-30/manifest.json",
+    "results": "2026-11-30/README.md"
+  },
+  "datasets_at_measured_worker_commit": [
+    "first",
+    "rerun"
+  ],
   "measured_worker_commit": "56f0ad726901a4cfc84e18b51ad173bf473452c9",
   "previous_worker_commit": "d06f3aae0e540dacbebc7f3ee50e68a2ce084baf",
   "host": {

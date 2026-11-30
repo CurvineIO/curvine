@@ -1,5 +1,7 @@
 # Worker backend benchmarks
 
+The [November 30 rerun](2026-11-30/README.md) covers the merged worker at `baad9d1e` on the VM and physical NVMe. The two earlier VM datasets below use `56f0ad72`.
+
 These measurements compare LocalFile with io_uring in the same release worker at `56f0ad72`. Both arms used the same SDK, FUSE binary, chunk size, concurrency and CPU affinity. The [manifest](manifest.json) identifies the binaries by source commit and SHA-256. The historical three-arm trials also included an earlier worker at `d06f3aae` to measure the effect of the subsequent backend changes.
 
 | E2E workload | First six pairs | November 26, six new pairs | November 26 median interval |

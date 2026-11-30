@@ -37,11 +37,19 @@ real_tests() {
     }
 }
 
+record_summary() {
+    if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+        printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+    fi
+}
+
 if "$probe"; then
     real_tests 4 "$@" -p curvine-server --test worker_test real_io_uring::
     real_tests 1 "$@" -p curvine-worker --lib real_owned_read_dispatch_preserves_cursor_and_blocking_seek
+    record_summary "**Passed** real io_uring worker TCP and read-dispatch tests."
 else
     status=$?
     if [[ $status != 77 ]]; then exit "$status"; fi
-    echo "::notice::Skipping real io_uring worker tests because kernel setup is unavailable on this runner."
+    echo "::warning::Skipping real io_uring worker tests because kernel setup is unavailable on this runner."
+    record_summary "**Skipped** real io_uring worker tests. Kernel setup returned EPERM, EACCES, or ENOSYS."
 fi

@@ -1,6 +1,6 @@
 # Worker io_uring benchmark results for #791
 
-The [same-binary worker results](backend-final/README.md) include the measurements at worker commit `56f0ad72`, all six paired observations per workload, and a script to reproduce the reported intervals.
+The [same-binary worker results](backend-final/README.md) include the original worker measurements at `56f0ad72` and the VM and physical NVMe rerun at `baad9d1e`, with raw samples and the script that reproduces the paired intervals.
 
 ## Backend-only release comparison
 
@@ -31,7 +31,7 @@ Additional experiments cover [worker placement and FUSE transport](../../worker-
 
 ## Replaying the historical combined implementation
 
-For this historical replay, check out commit `e023c49e` first. Its SDK and FUSE settings belong to separate changes. The [Python experiment drivers](replay/) are also available in the [original archive](replay.tar.gz) with the layout expected by that checkout. They import the repository's existing [cluster harness](../../worker-io-uring-local.py). Run from a clean checkout on a Linux host with Python 3.12+, a filesystem that supports io_uring, and enough free space for the dataset and build. Mounted cases require a working Curvine FUSE mount and passwordless sudo for its mount helper. SDK-only runs can use `sq64` as the cell list.
+For this historical replay, check out commit `e023c49e` first. Its SDK and FUSE settings belong to separate changes. The [original replay archive](replay.tar.gz) is the archive of record for that checkout and retains the directory layout its commands expect. The same [Python experiment drivers](replay/) are available as individual files for review. They import the repository's existing [cluster harness](../../worker-io-uring-local.py). Run from a clean checkout on a Linux host with Python 3.12+, a filesystem that supports io_uring, and enough free space for the dataset and build. Mounted cases require a working Curvine FUSE mount and passwordless sudo for its mount helper. SDK-only runs can use `sq64` as the cell list.
 
 ```sh
 cargo build --locked --release -p curvine-server -p curvine-cli -p curvine-fuse
