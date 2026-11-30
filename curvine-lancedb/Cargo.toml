@@ -38,18 +38,18 @@ futures = { workspace = true }
 # versions whose types do not unify, and this crate stops compiling.
 lance = { version = "4.0.0", default-features = false }
 lance-core = "4.0.0"
-lance-io = { version = "4.0.0", default-features = false }
+lance-io = { workspace = true }
 lance-namespace = "4.0.0"
 lance-table = "4.0.0"
 lancedb_upstream = { package = "lancedb", version = "0.27.2", default-features = false }
 md-5 = { workspace = true }
 once_cell = { workspace = true }
-object_store = "0.12.5"
+object_store = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
-arrow-array = "57.2"
-arrow-schema = "57.2"
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
 pyo3 = { version = "0.25.1", features = ["extension-module", "abi3-py38"], optional = true }
 pyo3-async-runtimes = { version = "0.25.0", features = ["tokio-runtime"], optional = true }
 
