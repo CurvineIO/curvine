@@ -373,7 +373,12 @@ impl BlockWriter {
                 let _inflight = InflightGuard::new(&metrics.write_inflight);
                 let result = remote.write_group(chunks, bytes).await;
                 metrics.write_backend_us.observe(started.used_us() as f64);
-                return result;
+                return result.map_err(|e| {
+                    e.ctx(format!(
+                        "failed to write block on {}",
+                        remote.worker_address()
+                    ))
+                });
             }
         }
         for chunk in chunks {

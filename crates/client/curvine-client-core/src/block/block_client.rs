@@ -277,7 +277,9 @@ impl BlockClient {
         let frame =
             self.wrap_replication(Self::data_frame(DataSlice::Empty, req_id, seq_id, header));
         let (client, reply) = client.rpc_gathered(self.timeout, &frame, &chunks).await?;
-        reply.check_error_ext::<FsError>()?;
+        reply
+            .check_error_ext::<FsError>()
+            .map_err(|e| e.ctx(format!("rpc failed to worker {}", self.worker_addr)))?;
         self.client = Some(client);
         Ok(())
     }

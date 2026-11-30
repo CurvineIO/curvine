@@ -14,6 +14,7 @@
 
 use curvine_client_core::file::{FsContext, FsWriter};
 use curvine_config::ClusterConf;
+use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{Path, RpcCode, Writer};
 use curvine_model::{
     ExtendedBlock, FileBlocks, FileStatus, FileType, LocatedBlock, StorageType, WorkerAddress,
@@ -29,7 +30,7 @@ use tokio::net::TcpListener;
 
 const CHUNK_SIZE: usize = 4096;
 
-async fn record_data_frames(listener: TcpListener, total: usize) -> Vec<Vec<u8>> {
+async fn record_data_frames(listener: TcpListener, total: usize, reject: bool) -> Vec<Vec<u8>> {
     let (socket, _) = listener.accept().await.unwrap();
     let mut peer = RpcFrame::with_client(socket, CHUNK_SIZE);
     let open = peer.receive().await.unwrap();
@@ -54,12 +55,21 @@ async fn record_data_frames(listener: TcpListener, total: usize) -> Vec<Vec<u8>>
         assert!(!data.data.is_empty());
         received += data.data.len();
         frames.push(data.data.as_slice().to_vec());
+        if reject {
+            let error = FsError::io(std::io::Error::other("test worker rejected write"));
+            peer.send(data.error_ext(&error)).await.unwrap();
+            break;
+        }
         peer.send(Builder::success(&data).build()).await.unwrap();
     }
     frames
 }
 
-fn frames_at_depth(depth: usize, payload: &[u8]) -> Vec<Vec<u8>> {
+fn frames_at_depth(
+    depth: usize,
+    payload: &[u8],
+    reject: bool,
+) -> (Vec<Vec<u8>>, FsResult<()>, WorkerAddress) {
     let rt = Arc::new(AsyncRuntime::current_thread("write-batch-test"));
     rt.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -88,7 +98,7 @@ fn frames_at_depth(depth: usize, payload: &[u8]) -> Vec<Vec<u8>> {
             Path::from_str("/batched").unwrap(),
             FileBlocks::new(status, vec![]),
             false,
-            Some(LocatedBlock::new(block, vec![worker])),
+            Some(LocatedBlock::new(block, vec![worker.clone()])),
         );
 
         // The dispatcher shares this current-thread runtime. Polling once queues all
@@ -101,10 +111,10 @@ fn frames_at_depth(depth: usize, payload: &[u8]) -> Vec<Vec<u8>> {
         .expect("all four chunks must fit without yielding");
 
         tokio::time::timeout(Duration::from_secs(10), async {
-            let frames = record_data_frames(listener, payload.len()).await;
+            let frames = record_data_frames(listener, payload.len(), reject).await;
             // A seek to the current position acknowledges the drained SDK queue.
-            writer.seek(payload.len() as i64).await.unwrap();
-            frames
+            let result = writer.seek(payload.len() as i64).await;
+            (frames, result, worker)
         })
         .await
         .expect("worker must acknowledge all queued data")
@@ -115,18 +125,37 @@ fn frames_at_depth(depth: usize, payload: &[u8]) -> Vec<Vec<u8>> {
 fn sdk_dispatch_gathers_only_at_enabled_depth() {
     let chunks: Vec<_> = (0..4).map(|byte| vec![byte; CHUNK_SIZE]).collect();
     let payload = chunks.concat();
-    let separate = frames_at_depth(1, &payload);
+    let (separate, result, _) = frames_at_depth(1, &payload, false);
+    result.unwrap();
     assert_eq!(separate.len(), 4, "depth one sends each chunk separately");
     assert!(
         separate == chunks,
         "single-chunk frames changed the payload"
     );
 
-    let gathered = frames_at_depth(4, &payload);
+    let (gathered, result, _) = frames_at_depth(4, &payload, false);
+    result.unwrap();
     assert_eq!(
         gathered.len(),
         1,
         "depth four gathers the four ready chunks"
     );
     assert!(gathered[0] == payload, "gathered frame changed the payload");
+}
+
+#[test]
+fn gathered_worker_error_identifies_the_worker() {
+    let payload = vec![1; 4 * CHUNK_SIZE];
+    let (frames, result, worker) = frames_at_depth(4, &payload, true);
+    assert_eq!(frames, vec![payload]);
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("failed to write block on {worker}")),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("rpc failed to worker {worker}")),
+        "{error}"
+    );
+    assert!(error.contains("test worker rejected write"), "{error}");
 }
