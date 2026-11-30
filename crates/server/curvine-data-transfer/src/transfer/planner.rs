@@ -576,30 +576,6 @@ impl PlannerContext {
         }
     }
 
-    async fn list_cv_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
-        let mut statuses = Vec::new();
-        let mut start_after = None;
-        loop {
-            let mut page = self
-                .master_fs
-                .list_options(
-                    path,
-                    ListOptions {
-                        limit: Some(CV_LIST_PAGE_SIZE),
-                        start_after: start_after.take(),
-                    },
-                )
-                .await?;
-            if page.is_empty() {
-                return Ok(statuses);
-            }
-            start_after = page.last().map(|status| status.name.clone());
-            statuses.extend(page.take());
-            if !page.has_more {
-                return Ok(statuses);
-            }
-        }
-    }
     async fn source_read_plan_json(&self, path: &Path) -> FsResult<String> {
         if !path.is_cv() {
             return Ok(String::new());
