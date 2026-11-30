@@ -1274,6 +1274,112 @@ mod tests {
         assert_eq!(jobs[0].job_id, old_job.job_id);
     }
 
+    #[tokio::test]
+    async fn submit_job_unmounted_source_returns_bad_request() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::MountInfo;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo {
+                ufs_path: "s3://bucket/dir".to_string(),
+                cv_path: "/data/dir".to_string(),
+                ..Default::default()
+            }],
+            workers: Vec::new(),
+            updated_at: 1,
+        });
+        let service = TransferService::with_cache(store, cache, Duration::from_secs(60));
+        let state = RestState { service };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let body = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "source_path": "s3://other-bucket/a.parquet",
+                "submitter": "tester"
+            }))
+            .unwrap(),
+        );
+
+        let err = submit_job(State(state), Query(StdHashMap::new()), headers, body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(
+            err.message.contains("No mount found"),
+            "unexpected message: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_job_with_an_unavailable_mount_snapshot_is_not_a_bad_request() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_net::net::InetAddr;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        // No snapshot yet and no reachable master: the refresh this triggers
+        // fails fast on the closed port, which is the transient case.
+        let mut conf = ClusterConf::default();
+        conf.client.master_addrs = vec![InetAddr::new("127.0.0.1", 1)];
+        conf.client.rpc_retry_max_duration_ms = 1;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(conf, rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        let service = TransferService::with_cache(store, cache, Duration::from_secs(60));
+        let state = RestState { service };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let body = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "source_path": "s3://bucket/a.parquet",
+                "submitter": "tester"
+            }))
+            .unwrap(),
+        );
+
+        let err = submit_job(State(state), Query(StdHashMap::new()), headers, body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            !err.message.contains("No mount found"),
+            "an unavailable snapshot must not be reported as an unmounted source: {}",
+            err.message
+        );
+    }
+
     #[test]
     fn retry_terminal_job_creates_new_job() {
         let (store, service) = test_service();
