@@ -135,6 +135,9 @@ pub struct TaskManager {
     inflight_gate: Option<Arc<InflightBytesGate>>,
     /// Bytes already fed into the gate's goodput, per task.
     sampled_bytes: Arc<Mutex<HashMap<String, i64>>>,
+    /// Probe driver; aborted when this manager is dropped so a rebuilt
+    /// manager does not leave the previous sampler walking a dead task store.
+    probe_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub struct TaskSubmitResult {
@@ -180,6 +183,14 @@ impl TaskSubmitResult {
                 "queue full: {} tasks pending (running + queued), limit {}",
                 pending, limit
             ),
+        }
+    }
+}
+
+impl Drop for TaskManager {
+    fn drop(&mut self) {
+        if let Some(task) = self.probe_task.take() {
+            task.abort();
         }
     }
 }
@@ -268,7 +279,7 @@ impl TaskManager {
         } else {
             (None, None)
         };
-        let mgr = Self {
+        let mut mgr = Self {
             rt,
             fs,
             tasks: TaskStore::new(),
@@ -291,6 +302,7 @@ impl TaskManager {
             registry,
             inflight_gate,
             sampled_bytes: Arc::new(Mutex::new(HashMap::new())),
+            probe_task: None,
         };
 
         if let (Some(window), Some(gate)) = (probe, mgr.inflight_gate.clone()) {
@@ -300,15 +312,16 @@ impl TaskManager {
             let sample_interval = probe_sample_interval(window, conf.job.task_report_interval);
             let tasks = mgr.tasks.clone();
             let sampled = mgr.sampled_bytes.clone();
-            mgr.rt.spawn(async move {
+            let probe_task = mgr.rt.spawn(async move {
                 loop {
                     tokio::time::sleep(sample_interval).await;
                     feed_task_progress(&gate, &tasks, &sampled);
-                    if gate.probe_tick(sample_interval).is_none() && !gate.is_probing() {
+                    if gate.probe_tick(sample_interval).is_none() && !gate.probe_configured() {
                         break;
                     }
                 }
             });
+            mgr.probe_task = Some(probe_task);
         }
 
         Ok(mgr)
@@ -997,10 +1010,42 @@ mod tests {
         MountInfo, StorageType, TransferJobInfo, TransferKind, TransferTaskInfo,
         TransferTaskReportInfo, TtlAction, WorkerAddress, WorkerTaskState,
     };
-    use curvine_runtime::runtime::AsyncRuntime;
+    use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn dropping_manager_aborts_the_probe_driver() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.job.adaptive_concurrency.enabled = true;
+        conf.job.adaptive_concurrency.min_bytes = 1024;
+        conf.job.adaptive_concurrency.max_bytes = 1024 * 1024;
+        conf.job.adaptive_concurrency.window = std::time::Duration::from_millis(20);
+        conf.job.task_report_interval = std::time::Duration::from_millis(20);
+
+        let manager = TaskManager::with_rt(rt.clone(), &conf, "session").unwrap();
+        let gate = Arc::downgrade(
+            manager
+                .inflight_gate
+                .as_ref()
+                .expect("adaptive mode must create the gate"),
+        );
+        assert!(manager.probe_task.is_some());
+        drop(manager);
+
+        // Abort is asynchronous; yield long enough for the aborted loop to drop
+        // its gate clone. Without Drop::abort the loop keeps running and this
+        // weak reference stays live.
+        rt.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        });
+        assert!(
+            gate.upgrade().is_none(),
+            "probe driver outlived its TaskManager"
+        );
+    }
 
     #[test]
     fn admission_price_uses_captured_source_len_without_head() {

@@ -52,6 +52,12 @@ pub struct WorkerTaskClassLimits {
 /// `inflight_bytes_range`, grows while goodput improves, and keeps probing
 /// down/up in steady state. The budget is never a fixed number;
 /// `worker_max_concurrent_tasks` still caps the task count.
+///
+/// Each task reserves `min(task_pipeline_bytes, current_target)`, so a task
+/// larger than the target is still admitted when the gate is empty; the next
+/// admission waits for it to finish. Resident memory can therefore exceed
+/// the target by at most one admitted task's pipeline, not by an unbounded
+/// amount. `worker_max_concurrent_tasks` remains the hard task-count cap.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdaptiveConcurrencyConf {

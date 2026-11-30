@@ -659,7 +659,7 @@ impl InflightBytesGate {
         Some(final_target)
     }
 
-    pub fn is_probing(&self) -> bool {
+    pub fn probe_configured(&self) -> bool {
         self.inner.probe.is_some()
     }
 
@@ -906,7 +906,7 @@ mod tests {
         gate.record_completed(1000); // bytes, but the budget was never binding
         assert_eq!(gate.probe_tick(Duration::from_secs(1)), None);
         assert_eq!(gate.target_bytes(), 100);
-        assert!(gate.is_probing());
+        assert!(gate.probe_configured());
     }
 
     #[test]

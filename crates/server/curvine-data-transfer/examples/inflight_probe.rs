@@ -425,7 +425,7 @@ async fn run_once(
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(policy.window).await;
-                if gate.probe_tick(policy.window).is_none() && !gate.is_probing() {
+                if gate.probe_tick(policy.window).is_none() && !gate.probe_configured() {
                     break;
                 }
             }
