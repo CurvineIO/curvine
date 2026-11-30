@@ -17,8 +17,8 @@ use super::SchedulingPriority;
 use curvine_error::{FsError, FsResult};
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
-    TransferState, TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
-    TransferTenantSummary,
+    TransferPlanningProgress, TransferState, TransferStateUpdate, TransferTaskRecord,
+    TransferTaskReport, TransferTaskState, TransferTenantSummary,
 };
 use native_tls::{Certificate, TlsConnector};
 use percent_encoding::percent_decode_str;
@@ -1312,6 +1312,32 @@ impl TransferStore for PostgresTransferStore {
             };
             job.state = update.to_state;
             job.summary.message = update.message;
+            job.summary.update_time = update.now_ms;
+            job.updated_at = update.now_ms;
+            update_job(tx, &job)
+        })
+    }
+
+    fn update_planning_progress(&self, update: TransferPlanningProgress) -> FsResult<bool> {
+        self.transaction(|tx| {
+            let mut job = match select_job_by_id_for_update(tx, &update.job_id)? {
+                Some(job)
+                    if job.run_id == update.run_id
+                        && job.owner == update.owner
+                        && job.lease_epoch == update.lease_epoch
+                        && job.lease_expire_at > update.now_ms
+                        && job.state == TransferState::Planning =>
+                {
+                    job
+                }
+                _ => return Ok(false),
+            };
+            job.summary.total_files = update.discovered_files;
+            job.summary.total_size = update.discovered_size;
+            job.summary.message = format!(
+                "planning transfer: discovered {} files, {} bytes",
+                update.discovered_files, update.discovered_size
+            );
             job.summary.update_time = update.now_ms;
             job.updated_at = update.now_ms;
             update_job(tx, &job)

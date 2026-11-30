@@ -17,6 +17,7 @@ use curvine_runtime::common::Utils;
 use num_enum::{FromPrimitive, IntoPrimitive, TryFromPrimitive};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 pub const TRANSFER_TEMP_PATH_MARKER: &str = ".curvine-transfer-tmp-";
 
@@ -193,6 +194,10 @@ pub struct TransferCommand {
 impl TransferCommand {
     pub const OVERWRITE_OPTION: &'static str = "overwrite";
     pub const REPLICAS_OPTION: &'static str = "replicas";
+    /// Version stamped into file-list request ids. Bump it together with any
+    /// change to [`Self::files_digest`] so request ids persisted by an older
+    /// build stay distinguishable.
+    pub const FILES_REQUEST_ID_VERSION: &'static str = "v2";
 
     pub fn job_key(&self) -> String {
         let key = format!("{:?}:{}:{}", self.kind, self.source_path, self.target_path);
@@ -203,6 +208,25 @@ impl TransferCommand {
     }
 
     pub fn files_digest(&self) -> Option<String> {
+        if self.files.is_empty() {
+            return None;
+        }
+        // Length-prefix every entry: joining with "\n" would give ["a\nb"] and
+        // ["a", "b"] the same digest, collapsing two different submissions
+        // into one idempotency key. REST request ids stamp this digest with
+        // FILES_REQUEST_ID_VERSION; legacy_files_digest keeps the pre-upgrade
+        // encoding so a retry spanning the upgrade still resolves.
+        let mut canonical = String::new();
+        for file in &self.files {
+            let _ = write!(canonical, "{}:{}", file.len(), file);
+        }
+        Some(Utils::md5(canonical))
+    }
+
+    /// The file-list digest older builds produced (entries joined with "\n").
+    /// Used only to resolve a retry of a submit accepted before the digest was
+    /// versioned; never use it for new request ids.
+    pub fn legacy_files_digest(&self) -> Option<String> {
         if self.files.is_empty() {
             return None;
         }
@@ -487,6 +511,17 @@ pub struct TransferStateUpdate {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferPlanningProgress {
+    pub job_id: String,
+    pub run_id: u64,
+    pub owner: String,
+    pub lease_epoch: u64,
+    pub discovered_files: u64,
+    pub discovered_size: i64,
+    pub now_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskAttemptStart {
     pub job_id: String,
     pub run_id: u64,
@@ -609,6 +644,57 @@ mod tests {
         );
 
         assert_ne!(overwrite, no_overwrite);
+    }
+
+    #[test]
+    fn files_digest_does_not_confuse_newline_boundaries() {
+        let single_multiline = TransferCommand {
+            files: vec!["a\nb".to_string()],
+            ..Default::default()
+        };
+        let two_entries = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+
+        assert_ne!(single_multiline.files_digest(), two_entries.files_digest());
+    }
+
+    #[test]
+    fn files_digest_is_stable_but_order_sensitive() {
+        let forward = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+        let same = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+        let reversed = TransferCommand {
+            files: vec!["b".to_string(), "a".to_string()],
+            ..Default::default()
+        };
+
+        assert_eq!(forward.files_digest(), same.files_digest());
+        assert_ne!(forward.files_digest(), reversed.files_digest());
+        assert_eq!(TransferCommand::default().files_digest(), None);
+    }
+
+    #[test]
+    fn files_digest_is_versioned_against_the_legacy_encoding() {
+        use curvine_runtime::common::Utils;
+
+        let two_entries = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+
+        assert_eq!(two_entries.legacy_files_digest(), Some(Utils::md5("a\nb")));
+        assert_ne!(
+            two_entries.files_digest(),
+            two_entries.legacy_files_digest()
+        );
+        assert_eq!(TransferCommand::default().legacy_files_digest(), None);
     }
 }
 

@@ -64,13 +64,13 @@ tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 log = { workspace = true }
 futures = { workspace = true }
-lance-io = { version = "14.0.2", default-features = false, optional = true }
-object_store = { version = "0.12.5", optional = true }
+lance-io = { workspace = true, optional = true }
+object_store = { workspace = true, optional = true }
 bytes = { workspace = true }
 once_cell = { workspace = true }
 clap = { workspace = true }
-arrow-array = { version = "57.2", optional = true }
-arrow-schema = { version = "57.2", optional = true }
+arrow-array = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
 awaitility = "0.4"
 tempfile = { workspace = true }
 url = { workspace = true, optional = true }

@@ -42,6 +42,13 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
             window, attr_timeout
         );
     }
+    if let Some(mode) = cluster_conf.fuse.state_dir_unsafe_mode() {
+        warn!(
+            "fuse.state_dir '{}' (mode {:o}) is writable by other users and has no sticky bit: \
+             another user can delete or rename the hot-restart state file",
+            cluster_conf.fuse.state_dir, mode
+        );
+    }
     info!("allocator: {}", curvine_alloc::allocator_type_name());
     info!("git version: {}", curvine_sys::version::GIT_VERSION);
     cluster_conf.print();

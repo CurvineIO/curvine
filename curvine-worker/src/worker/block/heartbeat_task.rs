@@ -263,6 +263,9 @@ impl LoopTask for HeartbeatTask {
     type Error = FsError;
 
     fn run(&self) -> FsResult<()> {
+        // Retry pending quarantines before the delete commands and the block
+        // report below can see the block.
+        self.store.retry_uncertain_unquarantined();
         // Perform heartbeat sending.
         let mut proof = self.capacity_proof.lock().unwrap();
         if let Err(error) = proof.recover(|| {

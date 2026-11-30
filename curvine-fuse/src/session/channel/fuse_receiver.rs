@@ -769,6 +769,119 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::{watch, Notify};
 
+    // #2682 made these operations required on `FileSystem`. The mocks below
+    // only need them to exist, so expand the unsupported stubs instead of
+    // recopying them into every impl. Mocks with real behavior skip the group
+    // they override.
+    macro_rules! unsupported_meta_ops {
+        () => {
+            async fn init(
+                &self,
+                op: crate::fs::operator::Init<'_>,
+            ) -> crate::FuseResult<crate::raw::fuse_abi::fuse_init_out> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn lookup(
+                &self,
+                op: crate::fs::operator::Lookup<'_>,
+            ) -> crate::FuseResult<crate::raw::fuse_abi::fuse_entry_out> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn get_attr(
+                &self,
+                op: crate::fs::operator::GetAttr<'_>,
+            ) -> crate::FuseResult<crate::raw::fuse_abi::fuse_attr_out> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn open(
+                &self,
+                op: crate::fs::operator::Open<'_>,
+            ) -> crate::FuseResult<crate::raw::fuse_abi::fuse_open_out> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn stat_fs(
+                &self,
+                op: crate::fs::operator::StatFs<'_>,
+            ) -> crate::FuseResult<crate::raw::fuse_abi::fuse_kstatfs> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+        };
+    }
+
+    // `forget`/`batch_forget` carry no reply frame, so `Ok(())` is the correct
+    // stub: an ENOSYS here would report a failure the kernel cannot act on.
+    // Kept apart from `unsupported_meta_ops!` so that group keeps a single
+    // contract, and a future no-reply op has an obvious home.
+    macro_rules! no_reply_ops {
+        () => {
+            async fn forget(&self, _op: crate::fs::operator::Forget<'_>) -> crate::FuseResult<()> {
+                Ok(())
+            }
+
+            async fn batch_forget(
+                &self,
+                _op: crate::fs::operator::BatchForget<'_>,
+            ) -> crate::FuseResult<()> {
+                Ok(())
+            }
+        };
+    }
+
+    // `read` has the same shape as the write-back ops; the separate group
+    // exists because the mocks override the two sets independently
+    // (`ReplyThenErrFs` overrides `read` but keeps the write-back stubs).
+    macro_rules! unsupported_read_op {
+        () => {
+            async fn read(
+                &self,
+                op: crate::fs::operator::Read<'_>,
+                _reply: crate::session::FuseResponse,
+            ) -> crate::FuseResult<()> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+        };
+    }
+
+    macro_rules! unsupported_writeback_ops {
+        () => {
+            async fn write(
+                &self,
+                op: crate::fs::operator::Write<'_>,
+                _reply: crate::session::FuseResponse,
+            ) -> crate::FuseResult<()> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn flush(
+                &self,
+                op: crate::fs::operator::Flush<'_>,
+                _reply: crate::session::FuseResponse,
+            ) -> crate::FuseResult<()> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn release(
+                &self,
+                op: crate::fs::operator::Release<'_>,
+                _reply: crate::session::FuseResponse,
+            ) -> crate::FuseResult<()> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn fsync(
+                &self,
+                op: crate::fs::operator::FSync<'_>,
+                _reply: crate::session::FuseResponse,
+            ) -> crate::FuseResult<()> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+        };
+    }
+
     #[test]
     fn receiver_exits_when_shutdown_channel_closes() {
         let rt = Arc::new(AsyncRuntime::single());
@@ -1014,10 +1127,33 @@ mod tests {
         }
 
         impl FileSystem for InterruptTrackingFileSystem {
+            unsupported_meta_ops!();
+            no_reply_ops!();
+            unsupported_read_op!();
+            unsupported_writeback_ops!();
+
             async fn interrupt(&self, _op: crate::fs::operator::Interrupt<'_>) -> FuseResult<()> {
                 self.called.store(true, Ordering::SeqCst);
                 Ok(())
             }
+        }
+
+        // The shared macros are the only definition of the ENOSYS contract
+        // these mocks rely on; pin it so a stub body changed to `Ok(())` or a
+        // different errno fails here instead of staying invisible to the
+        // dispatch tests, which never call a stub directly.
+        #[tokio::test]
+        async fn unsupported_stub_returns_enosys() {
+            let fs = InterruptTrackingFileSystem {
+                called: Arc::new(AtomicBool::new(false)),
+            };
+            let header = crate::raw::fuse_abi::fuse_in_header::default();
+            let op = crate::fs::operator::Lookup {
+                header: &header,
+                name: std::ffi::OsStr::new("probe"),
+            };
+            let err = FileSystem::lookup(&fs, op).await.unwrap_err();
+            assert_eq!(err.errno(), libc::ENOSYS);
         }
 
         // GetAttr Ok -> operation sample under status=success, not the enqueue IOResult.
@@ -1125,7 +1261,7 @@ mod tests {
         // finish_no_reply) and enqueues no reply task.
         #[tokio::test]
         async fn forget_no_reply_records_operation_and_enqueues_nothing() {
-            let before = op_dur_count("Forget", "error");
+            let before = op_dur_count("Forget", "success");
             let pending = FastDashMap::default();
             let (reply, mut rx) = metrics_reply(1003, "Forget");
             super::super::FuseReceiver::dispatch_meta(
@@ -1137,7 +1273,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(
-                op_dur_count("Forget", "error"),
+                op_dur_count("Forget", "success"),
                 before + 1,
                 "no-reply Forget still records an operation sample, status from finish_no_reply"
             );
@@ -1306,6 +1442,11 @@ mod tests {
             polled: Arc<AtomicBool>,
         }
         impl FileSystem for BlockingSetlkwFs {
+            unsupported_meta_ops!();
+            no_reply_ops!();
+            unsupported_read_op!();
+            unsupported_writeback_ops!();
+
             fn set_lkw(
                 &self,
                 _op: SetLkW<'_>,
@@ -1937,6 +2078,9 @@ mod tests {
         // error. A dedicated mock lets the assertions pin EBADF on the wire.
         struct PreDispatchErrFs;
         impl FileSystem for PreDispatchErrFs {
+            unsupported_meta_ops!();
+            no_reply_ops!();
+
             async fn read(&self, _op: Read<'_>, _reply: FuseResponse) -> FuseResult<()> {
                 err_fuse!(ERRNO, "read: no handle")
             }
@@ -1961,6 +2105,10 @@ mod tests {
         struct ReplyThenErrFs;
         #[cfg(not(debug_assertions))]
         impl FileSystem for ReplyThenErrFs {
+            unsupported_meta_ops!();
+            no_reply_ops!();
+            unsupported_writeback_ops!();
+
             async fn read(&self, _op: Read<'_>, reply: FuseResponse) -> FuseResult<()> {
                 reply.send_rep::<(), crate::FuseError>(Ok(())).await?;
                 err_fuse!(ERRNO, "late error after a successful reply")

@@ -140,7 +140,11 @@ message ListTransfersRequest {
   optional string page_token = 4;
   optional string submitter = 5;
   optional string tenant = 6;
-  // Case-insensitive substring match on source_path or target_path.
+  // Substring match on target_path, the job's destination root and the
+  // identity operators track; source paths are not searched. Case folding
+  // follows the active store (Unicode lowercase in memory and SQLite, server
+  // collation in MySQL and PostgreSQL), so non-ASCII matches are not portable
+  // across backends.
   optional string path = 7;
 }
 
