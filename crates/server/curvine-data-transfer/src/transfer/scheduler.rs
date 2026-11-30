@@ -345,6 +345,14 @@ where
         // Persist discovery progress on a separate task: a SQL store call must
         // not block `plan_fut`, whose select loop also renews the planning lease.
         // The channel coalesces bursts so the store only sees the latest update.
+        //
+        // Only the planner holding this lease reaches this code, and every
+        // store's `update_planning_progress` fences on job/run/owner/epoch,
+        // lease expiry, and state == Planning. This task is that planner's
+        // single writer, in order, so a second planner cannot interleave a
+        // lower counter within this lease; a later lease may legitimately
+        // start its discovery count again. No separate monotonic column is
+        // needed.
         let (progress_tx, mut progress_rx) =
             tokio::sync::mpsc::unbounded_channel::<TransferPlanningProgress>();
         let progress_store = self.store.clone();
