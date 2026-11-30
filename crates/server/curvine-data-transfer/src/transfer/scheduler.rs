@@ -15,17 +15,17 @@
 use super::SchedulingPriority;
 use crate::common::UfsFactory;
 use crate::transfer::{
-    is_store_unavailable_error, transfer_failure_message, TaskDispatchContext, TaskPayloadBuilder,
-    TransferPlannedTasks, TransferPlanner, TransferRequeueUpdate, TransferStore,
-    TransferTaskStateUpdate,
+    is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
+    TaskDispatchContext, TaskPayloadBuilder, TransferPlannedTasks, TransferPlanner,
+    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 use curvine_config::TransferConf;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     summarize_transfer_tasks, TaskAttemptStart, TransferJobRecord, TransferKind, TransferLease,
-    TransferProgress, TransferState, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
-    TransferTaskState, WorkerInfo,
+    TransferPlanningProgress, TransferProgress, TransferState, TransferStateUpdate,
+    TransferTaskRecord, TransferTaskReport, TransferTaskState, WorkerInfo,
 };
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::RpcRuntime;
@@ -338,7 +338,116 @@ where
             return Ok(());
         }
 
-        let planned = match self.planner.plan(&job).await {
+        // A big directory can list for far longer than one lease. Renew it
+        // while planning (same owner/epoch for the whole plan), otherwise the
+        // job is re-acquired with a new epoch and the plan is discarded,
+        // restarting the listing from scratch.
+        // Persist discovery progress on a separate task: a SQL store call must
+        // not block `plan_fut`, whose select loop also renews the planning lease.
+        // The channel coalesces bursts so the store only sees the latest update.
+        //
+        // Only the planner holding this lease reaches this code, and every
+        // store's `update_planning_progress` fences on job/run/owner/epoch,
+        // lease expiry, and state == Planning. This task is that planner's
+        // single writer, in order, so a second planner cannot interleave a
+        // lower counter within this lease; a later lease may legitimately
+        // start its discovery count again. No separate monotonic column is
+        // needed.
+        let (progress_tx, mut progress_rx) =
+            tokio::sync::mpsc::unbounded_channel::<TransferPlanningProgress>();
+        let progress_store = self.store.clone();
+        let progress_owner = lease.owner.clone();
+        let progress_lease = lease.clone();
+        let progress_task = tokio::spawn(async move {
+            while let Some(mut update) = progress_rx.recv().await {
+                while let Ok(next) = progress_rx.try_recv() {
+                    update = next;
+                }
+                if let Err(err) = progress_store.update_planning_progress(update.clone()) {
+                    warn!(
+                        "planning transfer {} could not persist discovery progress: {}",
+                        update.job_id, err
+                    );
+                }
+            }
+        });
+        let progress: PlanningProgressSink = Arc::new(move |progress: PlanningProgress| {
+            let update = TransferPlanningProgress {
+                job_id: progress_lease.job_id.clone(),
+                run_id: progress_lease.run_id,
+                owner: progress_owner.clone(),
+                lease_epoch: progress_lease.lease_epoch,
+                discovered_files: progress.discovered_files,
+                discovered_size: progress.discovered_size,
+                now_ms: now_ms(),
+            };
+            let _ = progress_tx.send(update);
+        });
+        let mut plan_fut = Box::pin(self.planner.plan(&job, Some(&progress)));
+        let renew_every = planning_renew_interval(self.conf.lease_timeout);
+        let mut renew = tokio::time::interval(renew_every);
+        renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        renew.tick().await; // the first tick is immediate
+        let planned = loop {
+            tokio::select! {
+                res = &mut plan_fut => break res,
+                _ = renew.tick() => {
+                    match self.store.get_transfer(&lease.job_id) {
+                        Ok(Some(current))
+                            if planning_should_continue(
+                                current.state,
+                                current.cancel_requested,
+                            ) => {}
+                        Ok(Some(_)) => {
+                            info!(
+                                "stop planning transfer {} because it is no longer planning or was canceled",
+                                lease.job_id
+                            );
+                            return Ok(());
+                        }
+                        Ok(None) => return Ok(()),
+                        Err(err) => {
+                            // A transient store error must not discard a plan
+                            // that still owns a valid lease. Retry on the next
+                            // tick; persist_planned_tasks remains fenced.
+                            warn!(
+                                "planning transfer {} could not re-read its lease: {}; retrying",
+                                lease.job_id, err
+                            );
+                            continue;
+                        }
+                    }
+                    match self.store.renew_lease(
+                        &lease.job_id,
+                        lease.run_id,
+                        &lease.owner,
+                        lease.lease_epoch,
+                        duration_ms(self.conf.lease_timeout),
+                        now_ms(),
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            warn!(
+                                "planning transfer {} lost its lease (owner {} epoch {})",
+                                lease.job_id, lease.owner, lease.lease_epoch
+                            );
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            warn!(
+                                "planning transfer {} could not renew its lease: {}; retrying",
+                                lease.job_id, err
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+        drop(plan_fut);
+        drop(progress);
+        let _ = progress_task.await;
+        let planned = match planned {
             Ok(planned) => planned,
             Err(err @ FsError::InProgress(_)) => {
                 record_metric(|metrics| metrics.inc_planning(job.kind.as_str(), "retry"));
@@ -403,10 +512,30 @@ where
                 "incremental transfer complete: skipped_files={} skipped_size={}",
                 planned.skipped_files, planned.skipped_size
             );
+            let persisted = self.store.persist_planned_tasks(TransferPlannedTasks {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: lease.owner.clone(),
+                lease_epoch: lease.lease_epoch,
+                tasks: Vec::new(),
+                total_files: 0,
+                total_size: 0,
+                skipped_files: planned.skipped_files as u64,
+                skipped_size: planned.skipped_size,
+                message: message.clone(),
+                now_ms: now_ms(),
+            })?;
+            if !persisted {
+                warn!(
+                    "stop completing transfer {} because owner {} lease epoch {} is stale",
+                    job.job_id, lease.owner, lease.lease_epoch
+                );
+                return Ok(());
+            }
             self.transition(
                 &job,
                 &lease,
-                &[TransferState::Planning],
+                &[TransferState::Dispatching],
                 TransferState::Completed,
                 &message,
             )?;
@@ -431,6 +560,10 @@ where
             owner: lease.owner.clone(),
             lease_epoch: lease.lease_epoch,
             tasks: planned.tasks,
+            total_files: task_count as u64,
+            total_size,
+            skipped_files: skipped_files as u64,
+            skipped_size,
             message: format!(
                 "planned total_size={total_size} skipped_files={skipped_files} skipped_size={skipped_size}"
             ),
@@ -820,6 +953,7 @@ where
                     total_size: response.progress.total_size,
                     update_time: response.progress.update_time,
                     message: response.progress.message,
+                    ..Default::default()
                 },
                 result_inline: response.result_inline,
                 result_ref: response.result_ref,
@@ -1279,6 +1413,15 @@ fn next_scheduling_priority(
     }
 }
 
+fn planning_should_continue(state: TransferState, cancel_requested: bool) -> bool {
+    state == TransferState::Planning && !cancel_requested
+}
+
+fn planning_renew_interval(lease_timeout: Duration) -> Duration {
+    // Renew at a third of the lease. Do not round up to seconds: a configured
+    // subsecond lease must be renewed before it expires.
+    Duration::from_millis((duration_ms(lease_timeout) / 3).max(1) as u64)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1677,5 +1820,29 @@ mod tests {
         // The worker loop has not reported its exit yet, so the generation is
         // still not observed as drained.
         assert!(!run.wait_stopped(Duration::from_millis(30)).await);
+    }
+
+    #[test]
+    fn canceled_or_non_planning_jobs_stop_the_planner() {
+        assert!(planning_should_continue(TransferState::Planning, false));
+        assert!(!planning_should_continue(TransferState::Planning, true));
+        assert!(!planning_should_continue(TransferState::Canceling, false));
+        assert!(!planning_should_continue(TransferState::Running, false));
+    }
+
+    #[test]
+    fn subsecond_leases_renew_before_they_expire() {
+        assert_eq!(
+            planning_renew_interval(Duration::from_millis(500)),
+            Duration::from_millis(166)
+        );
+        assert_eq!(
+            planning_renew_interval(Duration::from_millis(2)),
+            Duration::from_millis(1)
+        );
+        assert_eq!(
+            planning_renew_interval(Duration::from_secs(120)),
+            Duration::from_secs(40)
+        );
     }
 }

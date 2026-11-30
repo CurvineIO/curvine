@@ -22,7 +22,7 @@ use curvine_config::{ClientConf, LoadTransferDefaults};
 use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
-use curvine_fs_api::{FileSystem, Path};
+use curvine_fs_api::{FileSystem, ListStream, Path};
 use curvine_model::ListOptions;
 use curvine_model::{
     encode_task_envelope, FileStatus, MountInfo, TransferCommand, TransferJobInfo,
@@ -31,13 +31,43 @@ use curvine_model::{
 };
 use curvine_proto::{SubmitTaskRequest, TaskEnvelopeProto};
 use curvine_runtime::common::LocalTime;
+use futures::StreamExt;
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const CV_LIST_PAGE_SIZE: usize = 1_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanningProgress {
+    pub discovered_files: u64,
+    pub discovered_size: i64,
+}
+
+pub type PlanningProgressSink = Arc<dyn Fn(PlanningProgress) + Send + Sync>;
+
+fn report_planning_progress(
+    progress: Option<&PlanningProgressSink>,
+    discovered_files: u64,
+    discovered_size: i64,
+    last_progress: &mut Instant,
+    force: bool,
+) {
+    if force
+        || discovered_files.is_multiple_of(1024)
+        || last_progress.elapsed() >= std::time::Duration::from_secs(1)
+    {
+        if let Some(sink) = progress {
+            sink(PlanningProgress {
+                discovered_files,
+                discovered_size,
+            });
+        }
+        *last_progress = Instant::now();
+    }
+}
 
 pub struct PlannedTransfer {
     pub tasks: Vec<TransferTaskRecord>,
@@ -100,6 +130,7 @@ pub trait TransferPlannerPlugin: Send + Sync {
         &self,
         job: &TransferJobRecord,
         context: &PlannerContext,
+        progress: Option<&PlanningProgressSink>,
     ) -> FsResult<PlannedTransfer>;
 
     /// Prepare a payload encoder once per batch. New kinds use the job's spec
@@ -174,20 +205,29 @@ impl PlannerContext {
         &self.cache
     }
 
-    async fn plan_load_export(&self, job: &TransferJobRecord) -> FsResult<PlannedTransfer> {
+    async fn plan_load_export(
+        &self,
+        job: &TransferJobRecord,
+        progress: Option<&PlanningProgressSink>,
+    ) -> FsResult<PlannedTransfer> {
         let mount = job_mount_snapshot(job, &self.cache)?;
-        self.plan_once(job, mount).await
+        self.plan_once(job, mount, progress).await
     }
 
     async fn plan_once(
         &self,
         job: &TransferJobRecord,
         mut mount: MountInfo,
+        progress: Option<&PlanningProgressSink>,
     ) -> FsResult<PlannedTransfer> {
         // Transfer-service jobs are planned here, not by the master load planner,
         // so the `[job]` transfer tuning has to be injected before the mount is
         // handed to the UFS reader and to every task info.
         self.transfer_defaults.apply(&mut mount.properties);
+        let command = transfer_command(job)?;
+        if job.kind == TransferKind::Load && !command.files.is_empty() {
+            return self.plan_file_list(job, mount, &command, progress).await;
+        }
         let source = Path::from_str(&job.source_path)?;
         let target = Path::from_str(&job.target_path)?;
         let source_status = self.get_status(&source, &mount).await?;
@@ -206,25 +246,60 @@ impl PlannerContext {
         let mut total_size = 0;
         let mut skipped_files = 0;
         let mut skipped_size = 0;
+        let mut discovered_files = 0u64;
+        let mut discovered_size = 0i64;
+        let mut last_progress = Instant::now();
         let mut stack = VecDeque::new();
         stack.push_back((source_status, target_status));
 
+        let mut processed = 0usize;
         while let Some((status, target_status)) = stack.pop_front() {
+            processed += 1;
+            if processed.is_multiple_of(256) {
+                // A flat directory can enqueue millions of entries without a
+                // real await; yield so the scheduler can renew the plan lease.
+                tokio::task::yield_now().await;
+            }
             let path = Path::from_str(&status.path)?;
             if status.is_dir {
                 let target_children = if incremental_load && target_status.is_some() {
                     let target_path = append_relative_path(&source, &target, &path)?;
-                    self.list_status(&target_path, &mount)
-                        .await?
-                        .into_iter()
-                        .map(|status| (status.name.clone(), status))
-                        .collect()
+                    let mut children = HashMap::new();
+                    let mut stream = self.list_stream(&target_path, &mount).await?;
+                    let mut index = 0usize;
+                    while let Some(status) = stream.next().await {
+                        let status = status?;
+                        if index > 0 && index.is_multiple_of(256) {
+                            tokio::task::yield_now().await;
+                        }
+                        children.insert(status.name.clone(), status);
+                        index += 1;
+                    }
+                    children
                 } else {
                     HashMap::new()
                 };
-                for child in self.list_status(&path, &mount).await? {
+                let mut stream = self.list_stream(&path, &mount).await?;
+                let mut index = 0usize;
+                while let Some(child) = stream.next().await {
+                    let child = child?;
+                    if index > 0 && index.is_multiple_of(256) {
+                        tokio::task::yield_now().await;
+                    }
+                    if !child.is_dir {
+                        discovered_files = discovered_files.saturating_add(1);
+                        discovered_size = discovered_size.saturating_add(child.len);
+                        report_planning_progress(
+                            progress,
+                            discovered_files,
+                            discovered_size,
+                            &mut last_progress,
+                            false,
+                        );
+                    }
                     let target_status = target_children.get(&child.name).cloned();
                     stack.push_back((child, target_status));
+                    index += 1;
                 }
                 continue;
             }
@@ -280,6 +355,138 @@ impl PlannerContext {
                 );
             }
         }
+
+        report_planning_progress(
+            progress,
+            discovered_files,
+            discovered_size,
+            &mut last_progress,
+            true,
+        );
+
+        Ok(PlannedTransfer {
+            tasks,
+            total_size,
+            skipped_files,
+            skipped_size,
+            cv_metadata_epoch: None,
+        })
+    }
+
+    /// Plan an explicit file list: `source_path`/`target_path` are the roots,
+    /// and each listed file is mapped by its path relative to the source root.
+    async fn plan_file_list(
+        &self,
+        job: &TransferJobRecord,
+        mount: MountInfo,
+        command: &TransferCommand,
+        progress: Option<&PlanningProgressSink>,
+    ) -> FsResult<PlannedTransfer> {
+        let source = Path::from_str(&job.source_path)?;
+        let target = Path::from_str(&job.target_path)?;
+        if source.is_cv() || !target.is_cv() {
+            return err_box!(
+                "load requires a UFS source and Curvine target: {} -> {}",
+                source.full_path(),
+                target.full_path()
+            );
+        }
+        self.validate_directory_target(&target, &mount).await?;
+        let incremental_load = job.kind == TransferKind::Load && !source.is_cv() && target.is_cv();
+        let mut tasks = Vec::new();
+        let mut total_size = 0;
+        let mut skipped_files = 0;
+        let mut skipped_size = 0;
+        let mut discovered_files = 0u64;
+        let mut discovered_size = 0i64;
+        let mut last_progress = Instant::now();
+
+        let mut seen = HashSet::new();
+        for raw in &command.files {
+            let path = resolve_file_list_path(&source, raw)?;
+            crate::transfer::service::reject_relative_segments(&path)?;
+            if !seen.insert(path.full_path().to_string()) {
+                continue;
+            }
+            let task_target = append_relative_path(&source, &target, &path)?;
+            let status = self.get_status(&path, &mount).await?;
+            if status.is_dir {
+                return err_box!(
+                    "file list entry {} is a directory; list files only",
+                    path.full_path()
+                );
+            }
+            discovered_files = discovered_files.saturating_add(1);
+            discovered_size = discovered_size.saturating_add(status.len);
+            report_planning_progress(
+                progress,
+                discovered_files,
+                discovered_size,
+                &mut last_progress,
+                false,
+            );
+            let target_status = if incremental_load {
+                self.get_optional_status(&task_target, &mount).await?
+            } else {
+                None
+            };
+            validate_transfer_target(&status, target_status.as_ref(), &task_target)?;
+            let unchanged =
+                if incremental_load && unchanged_load_target(&status, target_status.as_ref()) {
+                    true
+                } else if incremental_load
+                    && needs_source_status_refresh(&status, target_status.as_ref())
+                {
+                    let current_source_status = self.get_status(&path, &mount).await?;
+                    unchanged_load_target(&current_source_status, target_status.as_ref())
+                } else {
+                    false
+                };
+            if unchanged {
+                skipped_files += 1;
+                skipped_size += status.len;
+                continue;
+            }
+            let task_id = format!("{}_task_{}", job.job_id, tasks.len());
+            let source_read_plan_json = self.source_read_plan_json(&path).await?;
+            total_size += status.len;
+            tasks.push(TransferTaskRecord {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                task_id,
+                attempt_id: 0,
+                source_path: path.clone_uri(),
+                target_path: task_target.clone_uri(),
+                worker_id: 0,
+                worker_session_id: String::new(),
+                source_read_plan_json,
+                report_target_json: String::new(),
+                state: TransferTaskState::Pending,
+                progress: Default::default(),
+                spec_blob: Vec::new(),
+                result_json: String::new(),
+                retry_count: 0,
+                attempt_started_at: 0,
+                last_report_at: 0,
+                stale_deadline_at: 0,
+                updated_at: LocalTime::mills() as i64,
+            });
+            if tasks.len() > self.max_tasks_per_transfer {
+                return err_box!(
+                    "Transfer {} files exceeds {}",
+                    job.job_id,
+                    self.max_tasks_per_transfer
+                );
+            }
+        }
+
+        report_planning_progress(
+            progress,
+            discovered_files,
+            discovered_size,
+            &mut last_progress,
+            true,
+        );
 
         Ok(PlannedTransfer {
             tasks,
@@ -343,43 +550,29 @@ impl PlannerContext {
         }
     }
 
-    async fn list_status(&self, path: &Path, mount: &MountInfo) -> FsResult<Vec<FileStatus>> {
+    async fn list_stream(&self, path: &Path, mount: &MountInfo) -> FsResult<ListStream> {
         let start = Instant::now();
         if path.is_cv() {
-            let result = self.list_cv_status(path).await;
-            record_metadata_operation("cv", "list_status", result.is_ok(), start);
+            let result = self
+                .master_fs
+                .list_stream(
+                    path,
+                    ListOptions {
+                        limit: Some(CV_LIST_PAGE_SIZE),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            record_metadata_operation("cv", "list_stream", result.is_ok(), start);
             result
         } else {
             let _permit = self.ufs_limiter.acquire(mount).await?;
             let result = match self.factory.get_ufs(mount) {
-                Ok(ufs) => ufs.list_status(path).await,
+                Ok(ufs) => ufs.list_stream(path, ListOptions::default()).await,
                 Err(err) => Err(err),
             };
-            record_metadata_operation("ufs", "list_status", result.is_ok(), start);
+            record_metadata_operation("ufs", "list_stream", result.is_ok(), start);
             result
-        }
-    }
-
-    async fn list_cv_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
-        let mut statuses = Vec::new();
-        let mut start_after = None;
-        loop {
-            let page = self
-                .master_fs
-                .list_options(
-                    path,
-                    ListOptions {
-                        limit: Some(CV_LIST_PAGE_SIZE),
-                        start_after: start_after.take(),
-                    },
-                )
-                .await?;
-            let count = page.len();
-            start_after = page.last().map(|status| status.name.clone());
-            statuses.extend(page);
-            if count < CV_LIST_PAGE_SIZE {
-                return Ok(statuses);
-            }
         }
     }
 
@@ -435,8 +628,15 @@ impl TransferPlanner {
         self
     }
 
-    pub async fn plan(&self, job: &TransferJobRecord) -> FsResult<PlannedTransfer> {
-        self.registry.get(job.kind)?.plan(job, &self.context).await
+    pub async fn plan(
+        &self,
+        job: &TransferJobRecord,
+        progress: Option<&PlanningProgressSink>,
+    ) -> FsResult<PlannedTransfer> {
+        self.registry
+            .get(job.kind)?
+            .plan(job, &self.context, progress)
+            .await
     }
 
     pub(crate) fn prepare_task_payload(
@@ -538,8 +738,9 @@ impl TransferPlannerPlugin for LoadExportPlanner {
         &self,
         job: &TransferJobRecord,
         context: &PlannerContext,
+        progress: Option<&PlanningProgressSink>,
     ) -> FsResult<PlannedTransfer> {
-        context.plan_load_export(job).await
+        context.plan_load_export(job, progress).await
     }
 
     fn prepare_task_payload(
@@ -596,6 +797,21 @@ pub(crate) fn matches_load_export_mount(
     };
     Path::has_prefix(ufs.display_path(), &mount.ufs_path)
         && Path::has_prefix(cv.display_path(), &mount.cv_path)
+}
+
+/// `--file-list` entries are relative to the source root unless they carry
+/// their own scheme. Resolve a bare `a.parquet` against `source` before the
+/// containment check; otherwise it would be parsed as a Curvine path.
+pub(crate) fn resolve_file_list_path(source: &Path, raw: &str) -> FsResult<Path> {
+    if raw.contains("://") {
+        Ok(Path::from_str(raw)?)
+    } else {
+        Ok(Path::from_str(format!(
+            "{}/{}",
+            source.full_path().trim_end_matches('/'),
+            raw.trim_start_matches('/')
+        ))?)
+    }
 }
 
 pub(crate) fn unchanged_load_target(source: &FileStatus, target: Option<&FileStatus>) -> bool {
@@ -727,16 +943,25 @@ fn record_metadata_operation(
     }
 }
 
-fn append_relative_path(source_root: &Path, target_root: &Path, source: &Path) -> FsResult<Path> {
+pub(crate) fn append_relative_path(
+    source_root: &Path,
+    target_root: &Path,
+    source: &Path,
+) -> FsResult<Path> {
     let source_root_text = normalized_path_text(source_root);
     let source_text = normalized_path_text(source);
     let target_root_text = normalized_path_text(target_root);
+    let source_root_prefix = if source_root_text == "/" {
+        "/".to_string()
+    } else {
+        format!("{}/", source_root_text.trim_end_matches('/'))
+    };
 
     let relative = if source_text == source_root_text {
         ""
     } else {
         source_text
-            .strip_prefix(source_root_text.as_str())
+            .strip_prefix(source_root_prefix.as_str())
             .ok_or_else(|| {
                 FsError::common(format!(
                     "Source path {} is not under transfer root {}",
@@ -744,7 +969,6 @@ fn append_relative_path(source_root: &Path, target_root: &Path, source: &Path) -
                     source_root.full_path()
                 ))
             })?
-            .trim_start_matches('/')
     };
 
     let target = if relative.is_empty() {

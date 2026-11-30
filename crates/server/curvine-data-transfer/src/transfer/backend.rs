@@ -17,8 +17,8 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
-    TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
-    TransferTenantSummary,
+    TransferPlanningProgress, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
+    TransferTaskState, TransferTenantSummary,
 };
 use std::time::Instant;
 
@@ -374,6 +374,18 @@ impl TransferStore for TransferStoreBackend {
             Self::Mysql(store) => store.update_transfer_state(update),
             #[cfg(feature = "transfer-store-postgres")]
             Self::Postgres(store) => store.update_transfer_state(update),
+        })
+    }
+
+    fn update_planning_progress(&self, update: TransferPlanningProgress) -> FsResult<bool> {
+        self.record_store_operation("update_planning_progress", || match self {
+            Self::Memory(store) => store.update_planning_progress(update),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.update_planning_progress(update),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.update_planning_progress(update),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.update_planning_progress(update),
         })
     }
 

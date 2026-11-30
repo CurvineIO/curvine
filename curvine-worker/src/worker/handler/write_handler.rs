@@ -380,8 +380,9 @@ impl WriteHandler {
     }
 
     /// Quarantine as soon as a write is known uncertain, so the state lives in
-    /// the dataset even if the client never sends Complete/Cancel.
-    fn quarantine_if_uncertain(
+    /// the dataset even if the client never sends Complete/Cancel. Shared
+    /// with the batch handler, which calls it per sibling.
+    pub(crate) fn quarantine_if_uncertain(
         store: &BlockStore,
         block: &ExtendedBlock,
         file: &BlockWriteContext,
@@ -394,6 +395,8 @@ impl WriteHandler {
                 "failed to quarantine block {} after uncertain write: {}",
                 block.id, e
             );
+            // The flag dies with the handler; the store retries.
+            store.note_uncertain_unquarantined(block.id);
         }
     }
 
@@ -529,6 +532,9 @@ impl WriteHandler {
                 self.client_addr,
                 abort_err
             );
+            if pending.uncertain {
+                self.store.note_uncertain_unquarantined(pending.block.id);
+            }
         }
         let error = pending.to_error();
         match self.terminal_state(pending.block.id) {
@@ -3560,6 +3566,248 @@ mod tests {
             .map_err(FsError::from)?
             .is_final());
 
+        Ok(())
+    }
+
+    // ---- uncertain write whose eager quarantine failed is remembered by the store ----
+
+    fn raw_state(store: &BlockStore, id: i64) -> Option<curvine_storage_local::BlockState> {
+        store
+            .get_raw_block_opt(id)
+            .ok()
+            .flatten()
+            .map(|m| *m.state())
+    }
+
+    /// Timed-out write, eager quarantine fails: remembered, meta still `Writing`.
+    #[test]
+    fn failed_eager_quarantine_is_remembered_by_the_store() -> FsResult<()> {
+        let block = ExtendedBlock::new(60, 4096, StorageType::SpdkDisk, FileType::File);
+        let (store, mut handler) = spdk_handler(
+            "write-handler-remember-uncertain",
+            &block,
+            UncertainWriteBlockIO,
+        )?;
+        store.set_force_transient_abort_failure_for_test(true);
+
+        let err = handler.write(&spdk_data_frame()).unwrap_err();
+        assert!(err.to_string().contains("write timed out"), "{err}");
+
+        assert_eq!(
+            raw_state(&store, block.id),
+            Some(curvine_storage_local::BlockState::Writing),
+            "quarantine attempt failed, meta untouched"
+        );
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+        Ok(())
+    }
+
+    /// When the eager quarantine lands, nothing is remembered.
+    #[test]
+    fn successful_eager_quarantine_leaves_the_set_empty() -> FsResult<()> {
+        let block = ExtendedBlock::new(61, 4096, StorageType::SpdkDisk, FileType::File);
+        let (store, mut handler) =
+            spdk_handler("write-handler-remember-none", &block, UncertainWriteBlockIO)?;
+        let _ = handler.write(&spdk_data_frame()).unwrap_err();
+        assert_eq!(
+            raw_state(&store, block.id),
+            Some(curvine_storage_local::BlockState::Quarantined)
+        );
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
+        Ok(())
+    }
+
+    /// Handler dropped without Complete/Cancel: the lease's Drop retries.
+    #[test]
+    fn lease_drop_retries_the_quarantine() -> FsResult<()> {
+        let block = ExtendedBlock::new(62, 4096, StorageType::SpdkDisk, FileType::File);
+        let (store, mut handler) = spdk_handler(
+            "write-handler-lease-drop-retry",
+            &block,
+            UncertainWriteBlockIO,
+        )?;
+        handler.lease = store
+            .ordinary_write_lease(block.id)
+            .map_err(FsError::from)?;
+        let available_before = store.read().map_err(FsError::from)?.available();
+
+        store.set_force_transient_abort_failure_for_test(true);
+        let _ = handler.write(&spdk_data_frame()).unwrap_err();
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+
+        drop(handler); // simulated connection drop
+
+        assert_eq!(
+            raw_state(&store, block.id),
+            Some(curvine_storage_local::BlockState::Quarantined),
+            "lease drop must retry the quarantine"
+        );
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
+        assert_eq!(
+            store.read().map_err(FsError::from)?.available(),
+            available_before,
+            "extent stays reserved"
+        );
+        Ok(())
+    }
+
+    /// Lease-drop retry fails too; the heartbeat drains the set once it lands.
+    #[test]
+    fn heartbeat_retries_remembered_uncertain_blocks() -> FsResult<()> {
+        let block = ExtendedBlock::new(63, 4096, StorageType::SpdkDisk, FileType::File);
+        let (store, mut handler) = spdk_handler(
+            "write-handler-heartbeat-retry",
+            &block,
+            UncertainWriteBlockIO,
+        )?;
+        handler.lease = store
+            .ordinary_write_lease(block.id)
+            .map_err(FsError::from)?;
+
+        store.set_force_transient_abort_failure_for_test(true);
+        let _ = handler.write(&spdk_data_frame()).unwrap_err();
+        // The lease-drop retry fails as well.
+        store.set_force_transient_abort_failure_for_test(true);
+        drop(handler);
+        assert_eq!(
+            raw_state(&store, block.id),
+            Some(curvine_storage_local::BlockState::Writing)
+        );
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+
+        // Heartbeat tick: still failing -> kept.
+        store.set_force_transient_abort_failure_for_test(true);
+        store.retry_uncertain_unquarantined();
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+
+        // Next tick lands.
+        store.retry_uncertain_unquarantined();
+        assert_eq!(
+            raw_state(&store, block.id),
+            Some(curvine_storage_local::BlockState::Quarantined)
+        );
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
+        Ok(())
+    }
+
+    /// A remembered block already removed is dropped, not retried forever.
+    #[test]
+    fn retry_forgets_a_block_that_no_longer_exists() -> FsResult<()> {
+        let block = ExtendedBlock::new(64, 4096, StorageType::SpdkDisk, FileType::File);
+        let (store, mut handler) =
+            spdk_handler("write-handler-retry-missing", &block, UncertainWriteBlockIO)?;
+        store.set_force_transient_abort_failure_for_test(true);
+        let _ = handler.write(&spdk_data_frame()).unwrap_err();
+        handler.file.take();
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+
+        // Freed behind the store's back (U2 closes this path for deletes).
+        store.abort_block(&block).map_err(FsError::from)?;
+        store.retry_uncertain_unquarantined();
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
+        Ok(())
+    }
+
+    /// Another writer finalized the member's id: the retry still quarantines
+    /// it (shared SPDK extent, the T1a rule), never leaves it published.
+    #[test]
+    fn retry_quarantines_member_finalized_by_another_writer() -> FsResult<()> {
+        let block = ExtendedBlock::new(65, 4096, StorageType::SpdkDisk, FileType::File);
+        let (store, mut handler) = spdk_handler(
+            "write-handler-retry-finalized",
+            &block,
+            UncertainWriteBlockIO,
+        )?;
+        store.set_force_transient_abort_failure_for_test(true);
+        let _ = handler.write(&spdk_data_frame()).unwrap_err();
+        handler.file.take();
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+
+        store
+            .finalize_block(&ExtendedBlock::new(
+                65,
+                0,
+                StorageType::SpdkDisk,
+                FileType::File,
+            ))
+            .map_err(FsError::from)?;
+        assert_eq!(
+            raw_state(&store, block.id),
+            Some(curvine_storage_local::BlockState::Finalized)
+        );
+
+        store.retry_uncertain_unquarantined();
+        assert_eq!(
+            raw_state(&store, block.id),
+            Some(curvine_storage_local::BlockState::Quarantined),
+            "shared extent: pinned even though another writer finalized it"
+        );
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
+        Ok(())
+    }
+
+    /// Several members on one tick: the landed ones leave, the failing one stays.
+    #[test]
+    fn retry_drains_several_members_in_one_tick() -> FsResult<()> {
+        let a = ExtendedBlock::new(66, 4096, StorageType::SpdkDisk, FileType::File);
+        let (store, mut handler) =
+            spdk_handler("write-handler-retry-several", &a, UncertainWriteBlockIO)?;
+        store.set_force_transient_abort_failure_for_test(true);
+        let _ = handler.write(&spdk_data_frame()).unwrap_err();
+        handler.file.take();
+        let b = ExtendedBlock::new(67, 4096, StorageType::SpdkDisk, FileType::File);
+        store.open_block(&b).map_err(FsError::from)?;
+        store.note_uncertain_unquarantined(b.id);
+        let mut members = store.uncertain_unquarantined_for_test();
+        members.sort();
+        assert_eq!(members, vec![66, 67]);
+
+        // One-shot failure hits whichever member is retried first.
+        store.set_force_transient_abort_failure_for_test(true);
+        store.retry_uncertain_unquarantined();
+        let left = store.uncertain_unquarantined_for_test();
+        assert_eq!(left.len(), 1, "one landed, one kept: {left:?}");
+        let landed = if left[0] == 66 { 67 } else { 66 };
+        assert_eq!(
+            raw_state(&store, landed),
+            Some(curvine_storage_local::BlockState::Quarantined)
+        );
+        assert_eq!(
+            raw_state(&store, left[0]),
+            Some(curvine_storage_local::BlockState::Writing)
+        );
+
+        store.retry_uncertain_unquarantined();
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
+        Ok(())
+    }
+
+    /// The quarantine flipped the memory but its put failed: the block is
+    /// remembered anyway, and leaves the set once an attempt succeeds.
+    #[test]
+    fn in_memory_quarantined_block_is_remembered_until_durable() -> FsResult<()> {
+        let block = ExtendedBlock::new(68, 4096, StorageType::SpdkDisk, FileType::File);
+        let (store, _handler) = spdk_handler(
+            "write-handler-remember-durable",
+            &block,
+            UncertainWriteBlockIO,
+        )?;
+        store.abort_block_uncertain(&block).map_err(FsError::from)?;
+        assert_eq!(
+            raw_state(&store, block.id),
+            Some(curvine_storage_local::BlockState::Quarantined)
+        );
+
+        // The caller saw Err from the put: remember despite the in-memory state.
+        store.note_uncertain_unquarantined(block.id);
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+
+        // A failing retry keeps it; a successful one (re-persist) releases it.
+        store.set_force_transient_abort_failure_for_test(true);
+        store.retry_uncertain_unquarantined();
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
+        store.retry_uncertain_unquarantined();
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
         Ok(())
     }
 }

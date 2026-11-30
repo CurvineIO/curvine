@@ -17,8 +17,8 @@ use super::SchedulingPriority;
 use curvine_error::{FsError, FsResult};
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
-    TransferState, TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
-    TransferTenantSummary,
+    TransferPlanningProgress, TransferState, TransferStateUpdate, TransferTaskRecord,
+    TransferTaskReport, TransferTaskState, TransferTenantSummary,
 };
 use native_tls::{Certificate, TlsConnector};
 use percent_encoding::percent_decode_str;
@@ -998,6 +998,18 @@ impl TransferStore for PostgresTransferStore {
         let submitter = filter.submitter.unwrap_or_default();
         let has_tenant = filter.tenant.is_some();
         let tenant = filter.tenant.unwrap_or_default();
+        let has_path = filter.path.is_some();
+        let path_pattern = filter
+            .path
+            .map(|path| {
+                format!(
+                    "%{}%",
+                    path.replace('!', "!!")
+                        .replace('%', "!%")
+                        .replace('_', "!_")
+                )
+            })
+            .unwrap_or_default();
         let limit = db_limit(filter.limit)?;
         let offset = db_limit(filter.offset)?;
         let mut clauses = Vec::new();
@@ -1017,6 +1029,13 @@ impl TransferStore for PostgresTransferStore {
         if has_tenant {
             clauses.push(format!("tenant = ${}", params.len() + 1));
             params.push(&tenant);
+        }
+        if has_path {
+            clauses.push(format!(
+                "target_path ilike ${} escape '!'",
+                params.len() + 1
+            ));
+            params.push(&path_pattern);
         }
         let where_sql = if clauses.is_empty() {
             String::new()
@@ -1299,6 +1318,32 @@ impl TransferStore for PostgresTransferStore {
         })
     }
 
+    fn update_planning_progress(&self, update: TransferPlanningProgress) -> FsResult<bool> {
+        self.transaction(|tx| {
+            let mut job = match select_job_by_id_for_update(tx, &update.job_id)? {
+                Some(job)
+                    if job.run_id == update.run_id
+                        && job.owner == update.owner
+                        && job.lease_epoch == update.lease_epoch
+                        && job.lease_expire_at > update.now_ms
+                        && job.state == TransferState::Planning =>
+                {
+                    job
+                }
+                _ => return Ok(false),
+            };
+            job.summary.total_files = update.discovered_files;
+            job.summary.total_size = update.discovered_size;
+            job.summary.message = format!(
+                "planning transfer: discovered {} files, {} bytes",
+                update.discovered_files, update.discovered_size
+            );
+            job.summary.update_time = update.now_ms;
+            job.updated_at = update.now_ms;
+            update_job(tx, &job)
+        })
+    }
+
     fn requeue_transfer(&self, update: TransferRequeueUpdate) -> FsResult<bool> {
         self.transaction(|tx| {
             let mut job = match select_job_by_id_for_update(tx, &update.job_id)? {
@@ -1381,6 +1426,11 @@ impl TransferStore for PostgresTransferStore {
                 insert_task(tx, task)?;
             }
             job.state = TransferState::Dispatching;
+            job.summary.total_files = update.total_files;
+            job.summary.total_size = update.total_size;
+            job.summary.loaded_files = 0;
+            job.summary.skipped_files = update.skipped_files;
+            job.summary.skipped_size = update.skipped_size;
             job.summary.message = update.message;
             job.summary.update_time = update.now_ms;
             job.updated_at = update.now_ms;
@@ -1638,6 +1688,9 @@ impl TransferStore for PostgresTransferStore {
                 &report.progress,
                 report.now_ms,
             );
+            if report.state == TransferTaskState::Completed {
+                job.summary.loaded_files = job.summary.loaded_files.saturating_add(1);
+            }
             job.updated_at = report.now_ms;
             update_job(tx, &job)?;
             Ok(true)

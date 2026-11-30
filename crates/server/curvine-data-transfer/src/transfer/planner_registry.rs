@@ -112,7 +112,9 @@ impl PlannerRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transfer::{LoadExportPlanner, PlannedTransfer, PlannerContext};
+    use crate::transfer::{
+        LoadExportPlanner, PlannedTransfer, PlannerContext, PlanningProgressSink,
+    };
     use curvine_fs_api::Path;
     use curvine_model::{TransferCommand, TransferJobRecord, TransferKind};
 
@@ -140,6 +142,7 @@ mod tests {
             &self,
             _: &TransferJobRecord,
             _: &PlannerContext,
+            _: Option<&PlanningProgressSink>,
         ) -> FsResult<PlannedTransfer> {
             unreachable!("registry tests never execute a planner")
         }

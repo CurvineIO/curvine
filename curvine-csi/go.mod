@@ -5,9 +5,9 @@ go 1.26.0
 require (
 	github.com/container-storage-interface/spec v1.11.0
 	google.golang.org/grpc v1.85.0
-	k8s.io/api v0.37.2
-	k8s.io/apimachinery v0.37.2
-	k8s.io/client-go v0.37.2
+	k8s.io/api v0.37.3
+	k8s.io/apimachinery v0.37.3
+	k8s.io/client-go v0.37.3
 	k8s.io/klog v1.0.0
 	k8s.io/klog/v2 v2.140.0
 )
