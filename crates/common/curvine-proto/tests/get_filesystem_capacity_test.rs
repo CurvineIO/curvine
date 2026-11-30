@@ -33,8 +33,8 @@ fn test_get_filesystem_capacity_response_round_trip() {
     for (capacity, available) in [(0, 0), (4096, 2048), (i64::MAX, 0), (i64::MAX, i64::MAX)] {
         // Exhaustive construction also catches schema additions, even empty topology lists.
         let response = GetFilesystemCapacityResponse {
-            capacity,
-            available,
+            capacity: Some(capacity),
+            available: Some(available),
         };
         let encoded = response.encode_to_vec();
         let decoded = GetFilesystemCapacityResponse::decode(encoded.as_slice()).unwrap();
@@ -46,19 +46,36 @@ fn test_get_filesystem_capacity_response_round_trip() {
 #[test]
 fn test_get_filesystem_capacity_response_exact_two_field_encoding() {
     let response = GetFilesystemCapacityResponse {
-        capacity: 150,
-        available: 75,
+        capacity: Some(150),
+        available: Some(75),
     };
 
     // Exactly two int64 varints: capacity on tag 1, available on tag 2.
     assert_eq!(response.encode_to_vec(), [0x08, 0x96, 0x01, 0x10, 0x4b]);
 
     let zero = GetFilesystemCapacityResponse {
-        capacity: 0,
-        available: 0,
+        capacity: Some(0),
+        available: Some(0),
     };
-    // Required fields remain on the wire even when both counters are zero.
+    // Explicit zeros remain distinguishable from omitted fields.
     assert_eq!(zero.encode_to_vec(), [0x08, 0x00, 0x10, 0x00]);
+}
+
+#[test]
+fn capacity_response_preserves_field_presence() {
+    for (wire, capacity, available) in [
+        (&[][..], None, None),
+        (&[0x08, 0x00], Some(0), None),
+        (&[0x10, 0x00], None, Some(0)),
+    ] {
+        assert_eq!(
+            GetFilesystemCapacityResponse::decode(wire).unwrap(),
+            GetFilesystemCapacityResponse {
+                capacity,
+                available
+            }
+        );
+    }
 }
 
 #[test]
@@ -68,8 +85,8 @@ fn test_get_filesystem_capacity_response_payload_is_bounded() {
     for capacity in values {
         for available in values {
             let response = GetFilesystemCapacityResponse {
-                capacity,
-                available,
+                capacity: Some(capacity),
+                available: Some(available),
             };
             let encoded = response.encode_to_vec();
 
@@ -87,8 +104,8 @@ fn test_get_filesystem_capacity_response_payload_is_bounded() {
     }
 
     let worst_case = GetFilesystemCapacityResponse {
-        capacity: i64::MIN,
-        available: i64::MIN,
+        capacity: Some(i64::MIN),
+        available: Some(i64::MIN),
     };
     assert_eq!(worst_case.encoded_len(), 22);
 }

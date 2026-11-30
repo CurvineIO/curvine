@@ -903,8 +903,8 @@ impl MasterHandler {
         let _: GetFilesystemCapacityRequest = ctx.parse_header()?;
         let info = self.fs.filesystem_capacity();
         ctx.response(GetFilesystemCapacityResponse {
-            capacity: info.capacity,
-            available: info.available,
+            capacity: Some(info.capacity),
+            available: Some(info.available),
         })
     }
 

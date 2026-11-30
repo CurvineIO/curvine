@@ -892,16 +892,17 @@ impl FsClient {
             )
             .await;
         match response {
-            Ok(info) => Ok(FilesystemCapacity {
-                capacity: info.capacity,
-                available: info.available,
+            Ok(GetFilesystemCapacityResponse {
+                capacity: Some(capacity),
+                available: Some(available),
+            }) => Ok(FilesystemCapacity {
+                capacity,
+                available,
             }),
-            Err(error) if Self::capacity_rpc_unsupported(&error) => {
-                // Failover may have selected an older master since the handshake.
-                // Refresh its capabilities so later queries skip the failed probe.
-                self.get_filesystem_capacity_legacy().await
-            }
-            Err(error) => Err(error),
+            Err(error) if !Self::capacity_rpc_unsupported(&error) => Err(error),
+            // An incomplete reply or an older leader requires a full sample.
+            // The full response also refreshes capabilities after failover.
+            _ => self.get_filesystem_capacity_legacy().await,
         }
     }
 

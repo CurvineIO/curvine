@@ -46,11 +46,23 @@ const CAPACITY: FilesystemCapacity = FilesystemCapacity {
 
 #[derive(Clone, Copy)]
 enum Reply {
-    Capacity(FilesystemCapacity),
+    Capacity {
+        capacity: Option<i64>,
+        available: Option<i64>,
+    },
     Unsupported,
     LegacyUnsupported,
     Error(ErrorKind, &'static str),
     NotLeader,
+}
+
+impl Reply {
+    fn capacity(value: FilesystemCapacity) -> Self {
+        Self::Capacity {
+            capacity: Some(value.capacity),
+            available: Some(value.available),
+        }
+    }
 }
 
 struct State {
@@ -85,11 +97,14 @@ impl MessageHandler for Service {
             RpcCode::GetFilesystemCapacity => {
                 let _: GetFilesystemCapacityRequest = msg.parse_header()?;
                 match state.reply {
-                    Reply::Capacity(capacity) => Ok(MessageBuilder::success_with_header(
+                    Reply::Capacity {
+                        capacity,
+                        available,
+                    } => Ok(MessageBuilder::success_with_header(
                         msg,
                         GetFilesystemCapacityResponse {
-                            capacity: capacity.capacity,
-                            available: capacity.available,
+                            capacity,
+                            available,
                         },
                     )
                     .build()),
@@ -228,20 +243,42 @@ fn filesystem(masters: &[&Master]) -> CurvineFileSystem {
 fn capacity_rpc_uses_one_lazy_handshake_and_no_full_info_refresh() {
     assert_eq!(RpcCode::ClientHeartbeat as i8, 59);
     assert_eq!(RpcCode::GetFilesystemCapacity as i8, 64);
-    let master = Master::start(Reply::Capacity(CAPACITY), Some((400, 250)));
+    let master = Master::start(Reply::capacity(CAPACITY), Some((400, 250)));
     let fs = filesystem(&[&master]);
     let client = fs.fs_client();
     let empty = FilesystemCapacity::default();
     bounded(&master.rt, async {
         assert_eq!(fs.get_filesystem_capacity().await.unwrap(), CAPACITY);
         assert_eq!(client.get_filesystem_capacity().await.unwrap(), CAPACITY);
-        master.set_reply(Reply::Capacity(empty));
+        master.set_reply(Reply::capacity(empty));
         assert_eq!(fs.get_filesystem_capacity().await.unwrap(), empty);
     });
     assert_eq!(
         master.calls(),
         [INFO_RPC, CAPACITY_RPC, CAPACITY_RPC, CAPACITY_RPC]
     );
+}
+
+#[test]
+fn incomplete_capacity_response_fetches_both_counters_from_full_info() {
+    for (capacity, available) in [(None, Some(0)), (Some(0), None), (None, None)] {
+        let master = Master::start(
+            Reply::Capacity {
+                capacity,
+                available,
+            },
+            Some((400, 250)),
+        );
+        let fs = filesystem(&[&master]);
+        assert_eq!(
+            bounded(&master.rt, fs.get_filesystem_capacity()).unwrap(),
+            FilesystemCapacity {
+                capacity: 400,
+                available: 250
+            }
+        );
+        assert_eq!(master.calls(), [INFO_RPC, CAPACITY_RPC, INFO_RPC]);
+    }
 }
 
 #[test]
@@ -300,7 +337,7 @@ fn legacy_leader_upgrade_refreshes_capability_before_using_capacity_rpc() {
         bounded(&master.rt, async {
             assert_eq!(fs.get_filesystem_capacity().await.unwrap(), expected);
             assert_eq!(master.calls(), [INFO_RPC, INFO_RPC]);
-            master.set_reply(Reply::Capacity(CAPACITY));
+            master.set_reply(Reply::capacity(CAPACITY));
             master.set_capability(Some(true));
             assert_eq!(fs.get_filesystem_capacity().await.unwrap(), expected);
             assert_eq!(master.calls(), [INFO_RPC, INFO_RPC, INFO_RPC]);
@@ -314,7 +351,7 @@ fn legacy_leader_upgrade_refreshes_capability_before_using_capacity_rpc() {
 fn new_to_old_leader_refreshes_stale_positive_capability_after_one_probe() {
     for reply in [Reply::Unsupported, Reply::LegacyUnsupported] {
         for advertised in [None, Some(false)] {
-            let first = Master::start(Reply::Capacity(CAPACITY), Some((400, 250)));
+            let first = Master::start(Reply::capacity(CAPACITY), Some((400, 250)));
             let second = Master::start(Reply::NotLeader, Some((800, 500)));
             second.set_capability(advertised);
             let fs = filesystem(&[&first, &second]);
@@ -376,7 +413,7 @@ fn old_to_new_leader_discovers_capacity_support_through_full_info() {
             );
             assert_eq!(first.calls(), [INFO_RPC, INFO_RPC]);
             first.set_reply(Reply::NotLeader);
-            second.set_reply(Reply::Capacity(CAPACITY));
+            second.set_reply(Reply::capacity(CAPACITY));
             // The cached negative selects full info; only the next call uses capacity.
             assert_eq!(
                 fs.get_filesystem_capacity().await.unwrap(),
@@ -432,13 +469,13 @@ fn generic_server_errors_do_not_trigger_full_info_fallback() {
 
 #[test]
 fn capacity_rpc_retries_not_leader_against_another_master() {
-    let first = Master::start(Reply::Capacity(CAPACITY), Some((400, 250)));
+    let first = Master::start(Reply::capacity(CAPACITY), Some((400, 250)));
     let second = Master::start(Reply::NotLeader, Some((400, 250)));
     let fs = filesystem(&[&first, &second]);
     bounded(&first.rt, async {
         assert_eq!(fs.get_filesystem_capacity().await.unwrap(), CAPACITY);
         first.set_reply(Reply::NotLeader);
-        second.set_reply(Reply::Capacity(CAPACITY));
+        second.set_reply(Reply::capacity(CAPACITY));
         assert_eq!(fs.get_filesystem_capacity().await.unwrap(), CAPACITY);
     });
     assert!(
