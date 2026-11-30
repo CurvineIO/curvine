@@ -7,8 +7,8 @@
 # safe to paste into an issue. Use --show-match only on your own terminal.
 #
 # Exit codes: 0 PASS, 1 BLOCK (S0/S1), 3 REVIEW (S2 only), 2 usage or scan error.
-# A scan error (payload missing/unreadable, python3 unavailable) exits 2: the gate
-# must fail closed, never report PASS for content it did not scan.
+# A scan error (payload missing/unreadable, python3 unavailable, failed git command)
+# exits 2: the gate must fail closed, never report PASS for content it did not scan.
 set -uo pipefail
 
 usage() {
@@ -34,7 +34,7 @@ Environment:
   CV_SKIP_PATHS                  extra skip regex for paths
 
 Exit codes: 0 PASS, 1 BLOCK (S0/S1), 3 REVIEW (S2 only), 2 usage or scan error
-(payload missing/unreadable, python3 unavailable).
+(payload missing/unreadable, python3 unavailable, git command failed).
 USAGE
 }
 
@@ -196,10 +196,14 @@ skipped() {
 
 scan_file() {
   local path="$1" display="$2" rule sev label re out ln text
-  if [[ ! -f "$path" ]]; then
+  # -e follows symlinks, so a named payload that is absent (or a broken symlink)
+  # still fails closed. A path git lists but that has no bytes to grep - tracked
+  # symlink to a directory, fifo, device - is skipped instead of reported.
+  if [[ ! -e "$path" ]]; then
     scan_error "payload not found: $display"
     return 1
   fi
+  [[ -f "$path" ]] || return 0
   if [[ ! -r "$path" ]]; then
     scan_error "payload unreadable: $display"
     return 1
@@ -271,11 +275,27 @@ staged_files() {
   git diff --cached --name-only --diff-filter=AM 2>/dev/null
 }
 
-range_files() {
-  local rev="${1##*..}"
-  git diff --name-only --diff-filter=AM "$1" 2>/dev/null | while IFS= read -r p; do
-    printf '%s\t%s\n' "$rev" "$p"
-  done
+scan_range() {
+  local range="$1" rev diff_out f
+  rev="${range##*..}"
+  # Capture the file list in this shell so a git failure can be reported as a scan
+  # error rather than silently producing an empty (PASS) scan.
+  if ! diff_out="$(git diff --name-only --diff-filter=AM "$range" 2>&1)"; then
+    scan_error "git diff failed for range $range: $(printf '%s\n' "$diff_out" | grep -v '^$' | head -n 1)"
+    return 0
+  fi
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"' EXIT
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    skipped "$f" && continue
+    mkdir -p "$tmpdir/$(dirname "$f")"
+    if ! git show "$rev:$f" >"$tmpdir/$f" 2>/dev/null; then
+      scan_error "blob unreadable at $rev: $f"
+      continue
+    fi
+    scan_file "$tmpdir/$f" "$f"
+  done <<< "$diff_out"
 }
 
 case "$MODE" in
@@ -305,15 +325,7 @@ case "$MODE" in
       echo "--range expects <base>..<head>" >&2
       exit 2
     fi
-    tmpdir="$(mktemp -d)"
-    trap 'rm -rf "$tmpdir"' EXIT
-    while IFS=$'\t' read -r rev f; do
-      [[ -z "$f" ]] && continue
-      skipped "$f" && continue
-      mkdir -p "$tmpdir/$(dirname "$f")"
-      git show "$rev:$f" >"$tmpdir/$f" 2>/dev/null || continue
-      scan_file "$tmpdir/$f" "$f"
-    done < <(range_files "$RANGE")
+    scan_range "$RANGE"
     ;;
   repo)
     while IFS= read -r f; do
