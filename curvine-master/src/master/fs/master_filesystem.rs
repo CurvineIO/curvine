@@ -2853,6 +2853,8 @@ impl MasterFilesystem {
         // the guard it can complete between the check above and the marker
         // set, leaving a marker for a dead block and dropping the delete it
         // queued. Held only when the report carries a Quarantined item.
+        // TODO: held across the whole batch once taken; give the Quarantined
+        // items their own pass if block_report_limit grows.
         let has_quarantined = checked
             .iter()
             .any(|(item, _)| item.status == BlockReportStatus::Quarantined);
