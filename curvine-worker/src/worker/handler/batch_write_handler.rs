@@ -137,6 +137,10 @@ impl BatchWriteHandler {
                         uncertain,
                         e
                     );
+                    if uncertain {
+                        // The flag dies with the handler; the store retries.
+                        self.store.note_uncertain_unquarantined(context.block.id);
+                    }
                 }
             }
         }
@@ -1149,9 +1153,10 @@ mod tests {
             "batch-flush-timeout",
             vec![
                 ok(),
+                // Certain until the flush times out, like the real bdev.
                 FakeIO {
                     flush_ok: false,
-                    uncertain: true,
+                    uncertain: false,
                 },
                 ok(),
             ],
@@ -1424,6 +1429,62 @@ mod tests {
         assert_eq!(raw_state(&store, 1)?, Some(BlockState::Quarantined));
         assert_eq!(raw_state(&store, 2)?, None);
         assert_eq!(raw_state(&store, 3)?, Some(BlockState::Quarantined));
+        Ok(())
+    }
+
+    /// Flush timeout + failed eager quarantine: remembered, retry pins it.
+    #[test]
+    fn batch_failed_eager_quarantine_is_remembered() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-remember-uncertain",
+            vec![
+                ok(),
+                FakeIO {
+                    flush_ok: false,
+                    uncertain: true,
+                },
+                ok(),
+            ],
+        )?;
+        store.set_force_transient_abort_failure_for_test(true);
+
+        let err = handler.flush_batch(&flush_msg(7)).unwrap_err();
+        assert!(err.to_string().contains("flush timed out"), "{err}");
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Writing));
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![2]);
+
+        store.retry_uncertain_unquarantined();
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
+        Ok(())
+    }
+
+    /// Refused Complete rolls back; the flagged sibling's abort fails, the
+    /// store remembers it, and the retry pins it after the handler is gone.
+    #[test]
+    fn rollback_failed_uncertain_abort_is_remembered_by_the_store() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-rollback-remembered",
+            vec![
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                },
+                ok(),
+                ok(),
+            ],
+        )?;
+        store.set_force_transient_abort_failure_for_test(true);
+        assert!(handler.complete_batch(&spdk_commit_msg(7), true).is_err());
+        assert_eq!(raw_state(&store, 1)?, Some(BlockState::Writing));
+        assert_eq!(store.uncertain_unquarantined_for_test(), vec![1]);
+        assert_eq!(raw_state(&store, 2)?, None);
+        assert_eq!(raw_state(&store, 3)?, None);
+
+        drop(handler); // connection gone; lease drop retries, or the heartbeat does
+        store.retry_uncertain_unquarantined();
+        assert_eq!(raw_state(&store, 1)?, Some(BlockState::Quarantined));
+        assert!(store.uncertain_unquarantined_for_test().is_empty());
         Ok(())
     }
 }

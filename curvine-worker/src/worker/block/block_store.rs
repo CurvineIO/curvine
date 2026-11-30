@@ -51,20 +51,29 @@ pub(crate) struct BlockWriteLease {
     uses: Arc<Vec<Mutex<HashMap<i64, BlockUse>>>>,
     block_id: i64,
     replication: bool,
+    /// Ordinary leases only: lets `Drop` retry a quarantine the write path
+    /// could not land. The store never holds leases, so no cycle.
+    store: Option<BlockStore>,
 }
 
 impl Drop for BlockWriteLease {
     fn drop(&mut self) {
-        let mut uses = self.uses[self.block_id as u64 as usize % self.uses.len()].lock();
-        if let Some(entry) = uses.get_mut(&self.block_id) {
-            if self.replication {
-                entry.replication = None;
-            } else {
-                entry.ordinary_writers -= 1;
+        {
+            let mut uses = self.uses[self.block_id as u64 as usize % self.uses.len()].lock();
+            if let Some(entry) = uses.get_mut(&self.block_id) {
+                if self.replication {
+                    entry.replication = None;
+                } else {
+                    entry.ordinary_writers -= 1;
+                }
+                if entry.replication.is_none() && entry.ordinary_writers == 0 {
+                    uses.remove(&self.block_id);
+                }
             }
-            if entry.replication.is_none() && entry.ordinary_writers == 0 {
-                uses.remove(&self.block_id);
-            }
+        }
+        // Last chance on this connection: the handler's sticky flag dies here.
+        if let Some(store) = self.store.take() {
+            store.retry_uncertain_unquarantined_for(self.block_id);
         }
     }
 }
@@ -118,6 +127,10 @@ pub struct BlockStore {
     /// `open_block` refuses them: a replacement finalized before the report
     /// lands would otherwise lose its location to that stale report.
     fenced_blocks: Arc<DashSet<i64>>,
+    /// Blocks known uncertain whose quarantine failed (raw meta still
+    /// `Writing`). Outlives the handler; retried on lease drop and every
+    /// heartbeat until the meta reads `Quarantined`.
+    uncertain_unquarantined: Arc<DashSet<i64>>,
     /// Test-only: forces the next finalize prepare to fail (one-shot).
     #[cfg(test)]
     force_transient_finalize_failure: Arc<std::sync::atomic::AtomicBool>,
@@ -140,6 +153,7 @@ impl BlockStore {
             block_locks: Arc::new((0..BLOCK_LOCK_STRIPES).map(|_| Mutex::new(())).collect()),
             corrupt_blocks: Arc::new(DashMap::new()),
             fenced_blocks: Arc::new(DashSet::new()),
+            uncertain_unquarantined: Arc::new(DashSet::new()),
             #[cfg(test)]
             force_transient_finalize_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -164,6 +178,7 @@ impl BlockStore {
             block_locks: Arc::new((0..BLOCK_LOCK_STRIPES).map(|_| Mutex::new(())).collect()),
             corrupt_blocks: Arc::new(DashMap::new()),
             fenced_blocks: Arc::new(DashSet::new()),
+            uncertain_unquarantined: Arc::new(DashSet::new()),
             force_transient_finalize_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             force_transient_abort_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -207,6 +222,7 @@ impl BlockStore {
             uses: self.uses.clone(),
             block_id,
             replication: false,
+            store: Some(self.clone()),
         }))
     }
 
@@ -230,6 +246,7 @@ impl BlockStore {
                 uses: self.uses.clone(),
                 block_id,
                 replication: true,
+                store: None,
             },
         ))
     }
@@ -547,7 +564,7 @@ impl BlockStore {
         {
             return curvine_core_error::err_box!("injected transient abort failure for test");
         }
-        self.with_dataset_write(op, |state| {
+        let result = self.with_dataset_write(op, |state| {
             if !own_spdk_extent && state.get_block(block.id).is_some_and(|m| m.is_final()) {
                 return Ok(());
             }
@@ -556,7 +573,97 @@ impl BlockStore {
             } else {
                 state.abort_block(block)
             }
-        })
+        });
+        // Leave the set only once the quarantine is durable: a persist error
+        // leaves the in-memory state Quarantined but the record not.
+        if uncertain && result.is_ok() && self.is_quarantined_raw(block.id) {
+            self.uncertain_unquarantined.remove(&block.id);
+        }
+        result
+    }
+
+    fn is_quarantined_raw(&self, block_id: i64) -> bool {
+        self.get_raw_block_opt(block_id)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.is_quarantined())
+    }
+
+    /// Remember an uncertain write whose quarantine is not durable yet (the
+    /// attempt failed before or after the in-memory flip); retried by
+    /// [`Self::retry_uncertain_unquarantined`]. Non-SPDK blocks never get here.
+    pub(crate) fn note_uncertain_unquarantined(&self, block_id: i64) {
+        if self.uncertain_unquarantined.insert(block_id) {
+            log::warn!(
+                "block {} write is uncertain and not yet quarantined; will retry",
+                block_id
+            );
+        }
+    }
+
+    /// Retry one remembered block; landed or gone leaves the set. Returns the
+    /// attempt's error without logging it, so callers decide how loud to be.
+    fn retry_uncertain_unquarantined_quiet(&self, block_id: i64) -> CommonResult<()> {
+        if !self.uncertain_unquarantined.contains(&block_id) {
+            return Ok(());
+        }
+        self.abort_block_uncertain(&ExtendedBlock::with_id(block_id))?;
+        // Already freed: nothing left to pin.
+        if self.get_raw_block_opt(block_id).ok().flatten().is_none() {
+            self.uncertain_unquarantined.remove(&block_id);
+            log::info!(
+                "block {} no longer exists, dropped from quarantine retry",
+                block_id
+            );
+        } else if !self.uncertain_unquarantined.contains(&block_id) {
+            log::info!("deferred quarantine of block {} landed", block_id);
+        }
+        Ok(())
+    }
+
+    /// Lease-drop retry: one line per handler if it fails.
+    pub(crate) fn retry_uncertain_unquarantined_for(&self, block_id: i64) {
+        if let Err(e) = self.retry_uncertain_unquarantined_quiet(block_id) {
+            log::warn!(
+                "deferred quarantine of block {} failed again, kept for retry: {}",
+                block_id,
+                e
+            );
+        }
+    }
+
+    /// Retry every remembered block; called from the heartbeat tick. One
+    /// summary line per tick however many are still failing.
+    pub fn retry_uncertain_unquarantined(&self) {
+        let ids: Vec<i64> = self
+            .uncertain_unquarantined
+            .iter()
+            .map(|e| *e.key())
+            .collect();
+        let mut failing = 0usize;
+        let mut first: Option<(i64, String)> = None;
+        for id in ids {
+            if let Err(e) = self.retry_uncertain_unquarantined_quiet(id) {
+                failing += 1;
+                first.get_or_insert_with(|| (id, e.to_string()));
+            }
+        }
+        if let Some((id, e)) = first {
+            log::warn!(
+                "{} remembered quarantine(s) still not durable, kept for retry; first: block {}: {}",
+                failing,
+                id,
+                e
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uncertain_unquarantined_for_test(&self) -> Vec<i64> {
+        self.uncertain_unquarantined
+            .iter()
+            .map(|e| *e.key())
+            .collect()
     }
 
     pub(crate) fn abort_replication_write(&self, block_id: i64) -> CommonResult<()> {
