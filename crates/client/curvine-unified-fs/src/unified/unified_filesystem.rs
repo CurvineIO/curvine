@@ -1301,7 +1301,9 @@ async fn wait_transfer_complete0(
     let elapsed = TimeSpent::new();
 
     loop {
-        let status = match client.status(job_id).await {
+        // Poll the job summary only: the waiter never reads task rows, and
+        // enumerating them on every tick costs the active master a store scan.
+        let status = match client.status_summary(job_id).await {
             Ok(status) => status,
             Err(FsError::JobNotFound(_)) if !fail_if_not_found => {
                 time::sleep(Duration::from_millis(
@@ -1511,7 +1513,7 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
     async fn list_options(&self, path: &Path, options: ListOptions) -> FsResult<Vec<FileStatus>> {
         let fut = async {
             match self.get_mount_checked(path, RpcCode::ListOptions).await? {
-                None => self.cv.list_options(path, options).await,
+                None => Ok(self.cv.list_options(path, options).await?.take()),
                 Some((ufs_path, mount)) => mount.ufs()?.list_options(&ufs_path, options).await,
             }
         };
@@ -1559,14 +1561,20 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_restore_dst_supported, AsyncCacheAdmission, AsyncCachePending, MountValue,
-        UnifiedFileSystem,
+        ensure_restore_dst_supported, wait_transfer_complete0, AsyncCacheAdmission,
+        AsyncCachePending, MountValue, UnifiedFileSystem,
     };
+    use curvine_config::{ClientConf, ClusterConf};
     use curvine_error::{ErrorKind, FsError};
     use curvine_fs_api::{Path, RpcCode};
     use curvine_model::{AccessMode, MountInfo, WriteType};
+    use curvine_proto::{transfer_service_server::TransferServiceServer, *};
+    use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+    use curvine_transfer_client::TransferClient;
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+    use tonic::{Request, Response, Status};
 
     #[test]
     fn async_cache_pending_enforces_capacity_and_releases_slots() {
@@ -1698,5 +1706,200 @@ mod tests {
         let cache_mode = MountValue::new(MountInfo::default()).unwrap();
         let err = ensure_restore_dst_supported(&dst, Some(&cache_mode)).unwrap_err();
         assert!(matches!(err, FsError::Unsupported(_)), "got {err:?}");
+    }
+
+    /// Stub transfer master: records `GetTransferStatus` requests and answers
+    /// them from a prepared queue.
+    #[derive(Clone, Default)]
+    struct SummaryOnlyTransferMaster {
+        requests: Arc<Mutex<Vec<GetTransferStatusRequest>>>,
+        responses: Arc<Mutex<VecDeque<GetTransferStatusResponse>>>,
+    }
+
+    #[tonic::async_trait]
+    impl transfer_service_server::TransferService for SummaryOnlyTransferMaster {
+        async fn get_transfer_status(
+            &self,
+            request: Request<GetTransferStatusRequest>,
+        ) -> Result<Response<GetTransferStatusResponse>, Status> {
+            self.requests.lock().unwrap().push(request.into_inner());
+            let response = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("the waiter polled more often than the stub was fed");
+            Ok(Response::new(response))
+        }
+
+        async fn submit_transfer(
+            &self,
+            _: Request<SubmitTransferRequest>,
+        ) -> Result<Response<SubmitTransferResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
+        async fn retry_transfer(
+            &self,
+            _: Request<RetryTransferRequest>,
+        ) -> Result<Response<SubmitTransferResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
+        async fn list_transfers(
+            &self,
+            _: Request<ListTransfersRequest>,
+        ) -> Result<Response<ListTransfersResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
+        async fn list_transfer_tenants(
+            &self,
+            _: Request<ListTransferTenantsRequest>,
+        ) -> Result<Response<ListTransferTenantsResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
+        async fn watch_transfer(
+            &self,
+            _: Request<WatchTransferRequest>,
+        ) -> Result<Response<WatchTransferResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
+        async fn cancel_transfer(
+            &self,
+            _: Request<CancelTransferRequest>,
+        ) -> Result<Response<CancelTransferResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
+        async fn report_transfer_task(
+            &self,
+            _: Request<TransferTaskReportRequest>,
+        ) -> Result<Response<TransferTaskReportResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+    }
+
+    fn summary_status(job_id: &str, state: TransferStateProto) -> GetTransferStatusResponse {
+        GetTransferStatusResponse {
+            job_id: job_id.to_string(),
+            run_id: 1,
+            state: state as i32,
+            progress: TransferProgressProto::default(),
+            tasks: Vec::new(),
+            task_summary: None,
+            ..Default::default()
+        }
+    }
+
+    /// Starts the stub master on a held port and returns a closure that stops
+    /// the server and waits for its accept loop to end.
+    fn start_summary_master(
+        responses: Vec<GetTransferStatusResponse>,
+    ) -> (SummaryOnlyTransferMaster, String, impl FnOnce()) {
+        let master = SummaryOnlyTransferMaster::default();
+        master.responses.lock().unwrap().extend(responses);
+
+        let rt = AsyncRuntime::single();
+        let incoming = rt.block_on(async {
+            tonic::transport::server::TcpIncoming::bind(([127, 0, 0, 1], 0).into()).unwrap()
+        });
+        let endpoint = incoming.local_addr().unwrap().to_string();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let service = TransferServiceServer::new(master.clone());
+        let server = rt.spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming_shutdown(incoming, async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        let stop_master = move || {
+            stop.send(()).unwrap();
+            rt.block_on(server).unwrap();
+        };
+        (master, endpoint, stop_master)
+    }
+
+    fn summary_wait_client(endpoint: &str) -> (TransferClient, Arc<AsyncRuntime>, ClientConf) {
+        let mut conf = ClusterConf::default();
+        conf.transfer.endpoints = vec![endpoint.to_string()];
+        let client_rt = Arc::new(AsyncRuntime::single());
+        let client = TransferClient::with_rt(&conf, client_rt.clone()).expect("transfer client");
+
+        let client_conf = ClientConf {
+            sync_check_interval_min_ms: 1,
+            sync_check_interval_max_ms: 1,
+            // Keep the periodic "still waiting" log out of the test output.
+            sync_check_log_tick: u32::MAX,
+            ..Default::default()
+        };
+        (client, client_rt, client_conf)
+    }
+
+    #[test]
+    fn wait_transfer_complete_polls_the_job_summary_only() {
+        let (master, endpoint, stop_master) = start_summary_master(vec![
+            summary_status("job-1", TransferStateProto::TransferRunning),
+            summary_status("job-1", TransferStateProto::TransferCompleted),
+        ]);
+        let (client, client_rt, client_conf) = summary_wait_client(&endpoint);
+
+        client_rt
+            .block_on(wait_transfer_complete0(
+                &client,
+                "job-1",
+                &client_conf,
+                true,
+            ))
+            .expect("summary-only responses must complete the wait");
+
+        let requests = master.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "Running then Completed is polled once each"
+        );
+        for request in requests.iter() {
+            assert_eq!(request.job_id, "job-1");
+            assert_eq!(
+                request.include_tasks,
+                Some(false),
+                "the waiter must not enumerate task rows"
+            );
+        }
+        drop(requests);
+        stop_master();
+    }
+
+    #[test]
+    fn wait_transfer_complete_reports_the_failure_message_from_the_summary() {
+        let mut failed = summary_status("job-2", TransferStateProto::TransferFailed);
+        failed.progress.message = "quota exceeded on /data".to_string();
+        let (master, endpoint, stop_master) = start_summary_master(vec![failed]);
+        let (client, client_rt, client_conf) = summary_wait_client(&endpoint);
+
+        let err = client_rt
+            .block_on(wait_transfer_complete0(
+                &client,
+                "job-2",
+                &client_conf,
+                true,
+            ))
+            .expect_err("a failed summary must surface as an error");
+        assert!(
+            err.to_string().contains("quota exceeded on /data"),
+            "the failure reason must reach the caller: {err}"
+        );
+
+        let requests = master.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "a terminal Failed summary ends the wait");
+        assert_eq!(requests[0].include_tasks, Some(false));
+        drop(requests);
+        stop_master();
     }
 }

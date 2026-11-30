@@ -89,6 +89,7 @@ url = { workspace = true, optional = true }
 
 [dev-dependencies]
 curvine-test-tls = { workspace = true }
+reqwest = { workspace = true }
 
 [[test]]
 name = "postgres_store_test"

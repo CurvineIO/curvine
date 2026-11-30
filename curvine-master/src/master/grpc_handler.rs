@@ -499,24 +499,6 @@ impl GrpcService for MasterGrpcHandler {
             .await
     }
 
-    async fn request_replacement_worker(
-        &self,
-        _request: Request<RequestReplacementWorkerRequest>,
-    ) -> Result<Response<RequestReplacementWorkerResponse>, Status> {
-        Err(Status::unimplemented(
-            "operation is not supported by master",
-        ))
-    }
-
-    async fn report_under_replicated_blocks(
-        &self,
-        _request: Request<ReportUnderReplicatedBlocksRequest>,
-    ) -> Result<Response<ReportUnderReplicatedBlocksResponse>, Status> {
-        Err(Status::unimplemented(
-            "operation is not supported by master",
-        ))
-    }
-
     async fn get_cv_metadata_snapshot_page(
         &self,
         request: Request<GetCvMetadataSnapshotPageRequest>,

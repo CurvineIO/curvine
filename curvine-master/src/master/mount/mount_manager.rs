@@ -27,6 +27,9 @@ use log::info;
 pub struct MountManager {
     master_fs: MasterFilesystem,
     mount_table: MountTable,
+    /// Serializes the read-merge-write in `update_mount`; the table lock alone
+    /// cannot protect a merge computed from an earlier snapshot.
+    update_lock: std::sync::Mutex<()>,
 }
 
 impl MountManager {
@@ -35,6 +38,7 @@ impl MountManager {
         MountManager {
             master_fs,
             mount_table: MountTable::new(fs_dir),
+            update_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -137,6 +141,10 @@ impl MountManager {
     }
 
     fn update_mount(&self, cv_path: &str, mnt_opt: &MountOptions) -> FsResult<()> {
+        let _guard = self
+            .update_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = Path::from_str(cv_path)?;
         let Some(existing) = self.get_mount_info(&path)? else {
             return err_box!("mount point {} not found for update", cv_path);
@@ -223,6 +231,11 @@ impl MountManager {
      */
     pub fn get_mount_info(&self, path: &Path) -> FsResult<Option<MountInfo>> {
         self.mount_table.get_mount_info(path)
+    }
+
+    /// Reject a mutating HTTP/API request on a standby or replaying master.
+    pub fn check_serving(&self) -> FsResult<()> {
+        self.master_fs.master_monitor.check_serving()
     }
 
     pub fn get_mount_table(&self) -> FsResult<Vec<MountInfo>> {

@@ -453,15 +453,40 @@ impl FuseConf {
 
         // Probe writability by creating (then removing) a temp file. Directory
         // permission bits alone can be misleading (e.g. read-only mounts), so a
-        // real create is the reliable check.
-        let probe = path.join(format!(".curvine_fuse_state_probe_{}", std::process::id()));
-        match std::fs::File::create(&probe) {
+        // real create is the reliable check. `create_new` and a random name keep
+        // the probe from following or truncating a file planted in a shared dir.
+        let probe = path.join(format!(
+            ".curvine_fuse_state_probe_{}_{:016x}",
+            std::process::id(),
+            Utils::rand_id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
             Ok(_) => {
                 let _ = std::fs::remove_file(&probe);
                 Ok(())
             }
             Err(e) => err_box!("fuse.state_dir '{}' is not writable: {}", self.state_dir, e),
         }
+    }
+
+    /// Returns the mode of `state_dir` when other users can write to it and it
+    /// has no sticky bit, and `None` otherwise (also when it is missing or not
+    /// a directory).
+    ///
+    /// In such a directory another user can delete or rename the state file
+    /// between persist and restore. Callers report it as a warning only: the
+    /// state file is created exclusively and checked by owner on restore, and
+    /// the default, the sticky temp directory (1777), is not flagged.
+    pub fn state_dir_unsafe_mode(&self) -> Option<u32> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let meta = std::fs::metadata(&self.state_dir).ok()?;
+        let mode = meta.permissions().mode() & 0o7777;
+        (meta.is_dir() && mode & 0o002 != 0 && mode & 0o1000 == 0).then_some(mode)
     }
 
     /// Parses raw cluster TOML text and returns the unrecognized keys found
@@ -1536,6 +1561,53 @@ mnt_per_task = 7
             "unexpected error: {}",
             err
         );
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn state_dir_unsafe_mode_flags_only_other_writable_dirs_without_sticky_bit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("cv_state_mode_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conf = FuseConf {
+            state_dir: dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        for (mode, expected) in [
+            (0o777, Some(0o777)),
+            (0o773, Some(0o773)),
+            (0o1777, None),
+            (0o775, None),
+            (0o755, None),
+            (0o700, None),
+        ] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(conf.state_dir_unsafe_mode(), expected, "mode {:o}", mode);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_dir_unsafe_mode_ignores_missing_dirs_and_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let missing = std::env::temp_dir().join(format!("cv_state_gone_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let conf = FuseConf {
+            state_dir: missing.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(conf.state_dir_unsafe_mode(), None);
+
+        let file = std::env::temp_dir().join(format!("cv_state_mode_file_{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let conf = FuseConf {
+            state_dir: file.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(conf.state_dir_unsafe_mode(), None);
         let _ = std::fs::remove_file(&file);
     }
 

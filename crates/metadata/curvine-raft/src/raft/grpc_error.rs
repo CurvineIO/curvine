@@ -14,6 +14,7 @@
 
 use crate::proto::raft::RaftErrorDetail;
 use crate::raft::{RaftError, RaftGroup};
+use curvine_core_error::ErrorImpl;
 use prost::Message;
 use tonic::{Code, Status};
 
@@ -60,6 +61,9 @@ pub fn from_status(status: Status) -> RaftError {
                         RaftGroup::from_proto(detail.group_name.unwrap_or_default(), detail.group);
                     RaftError::not_leader(detail.leader_id.unwrap(), &group)
                 }
+                2 if detail.leader_id.is_none() && detail.group.is_empty() => {
+                    RaftError::NotLeader(ErrorImpl::with_source(detail.message.into()))
+                }
                 4 => RaftError::leader_not_ready(),
                 1 => RaftError::raft(raft::Error::Io(std::io::Error::other(detail.message))),
                 3 => RaftError::io(std::io::Error::other(detail.message)),
@@ -95,6 +99,14 @@ mod tests {
             }
             other => panic!("expected leader redirect, got {other}"),
         }
+    }
+
+    #[test]
+    fn not_leader_without_a_hint_remains_retryable() {
+        let error = RaftError::NotLeader(ErrorImpl::with_source("no leader known".into()));
+        let decoded = from_status(to_status(&error));
+        assert!(decoded.retry_leader());
+        assert!(matches!(decoded, RaftError::NotLeader(inner) if inner.data.is_none()));
     }
 
     #[test]

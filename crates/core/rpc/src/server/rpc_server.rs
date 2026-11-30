@@ -23,7 +23,7 @@ use socket2::SockRef;
 use std::sync::{Arc, Mutex};
 use std::{env, thread};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tokio_util::task::TaskTracker;
 
 pub struct RpcServer<S> {
@@ -34,6 +34,7 @@ pub struct RpcServer<S> {
     monitor: ServerMonitor,
     shutdown: watch::Sender<bool>,
     stream_tasks: TaskTracker,
+    stop: Arc<Notify>,
     shutdown_hook: Mutex<Vec<Box<dyn FnOnce() + Send + Sync + 'static>>>,
 }
 
@@ -56,6 +57,7 @@ where
             monitor: ServerMonitor::new(),
             shutdown: watch::channel(false).0,
             stream_tasks: TaskTracker::new(),
+            stop: Arc::new(Notify::new()),
             shutdown_hook: Mutex::new(vec![]),
         }
     }
@@ -71,6 +73,7 @@ where
             monitor: ServerMonitor::new(),
             shutdown: watch::channel(false).0,
             stream_tasks: TaskTracker::new(),
+            stop: Arc::new(Notify::new()),
             shutdown_hook: Mutex::new(vec![]),
         }
     }
@@ -125,6 +128,10 @@ where
                 _ = unix_sig.recv()  => {
                       info!("Received SIGTERM, shutting down {} gracefully...", self.conf.name);
                 }
+
+                _ = self.stop.notified() => {
+                    info!("Receive stop request, shutting down {}", self.conf.name);
+                }
             }
         }
 
@@ -141,6 +148,10 @@ where
 
                 _ = ctrl_c => {
                     info!("Receive ctrl_c signal, shutting down {}", self.conf.name);
+                }
+
+                _ = self.stop.notified() => {
+                    info!("Receive stop request, shutting down {}", self.conf.name);
                 }
             }
         }
@@ -259,6 +270,15 @@ where
 
     pub fn new_state_ctl(&self) -> StateCtl {
         self.monitor.read_ctl()
+    }
+
+    /// Stops the server when `notify_one` is called on the returned handle.
+    ///
+    /// `start` consumes the server, so callers that must shut it down later
+    /// take the handle first. A notify issued before the accept loop waits is
+    /// kept as a permit, so the stop cannot be lost.
+    pub fn stop_handle(&self) -> Arc<Notify> {
+        self.stop.clone()
     }
 
     pub fn new_state_listener(&self) -> ServerStateListener {

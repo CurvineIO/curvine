@@ -17,8 +17,9 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferCommand, TransferJobRecord, TransferKind,
-    TransferLease, TransferListFilter, TransferProgress, TransferState, TransferStateUpdate,
-    TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTenantSummary,
+    TransferLease, TransferListFilter, TransferPlanningProgress, TransferProgress, TransferState,
+    TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
+    TransferTenantSummary,
 };
 use parking_lot::Mutex;
 use rusqlite::{
@@ -624,6 +625,57 @@ impl TransferStore for SqliteTransferStore {
                     update.run_id as i64,
                     update.owner,
                     update.lease_epoch as i64
+                ],
+            )
+            .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(affected > 0)
+    }
+
+    fn update_planning_progress(&self, update: TransferPlanningProgress) -> FsResult<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let Some(mut job) = tx
+            .query_row(
+                job_select_sql("where job_id = ?1").as_str(),
+                params![&update.job_id],
+                sqlite_job_row,
+            )
+            .optional()
+            .map_err(sqlite_err)?
+        else {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(false);
+        };
+        if job.run_id != update.run_id
+            || job.owner != update.owner
+            || job.lease_epoch != update.lease_epoch
+            || job.lease_expire_at <= update.now_ms
+            || job.state != TransferState::Planning
+        {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(false);
+        }
+        job.summary.total_files = update.discovered_files;
+        job.summary.total_size = update.discovered_size;
+        job.summary.message = format!(
+            "planning transfer: discovered {} files, {} bytes",
+            update.discovered_files, update.discovered_size
+        );
+        job.summary.update_time = update.now_ms;
+        let affected = tx
+            .execute(
+                "update transfer_jobs set summary_json = ?1, updated_at = ?2
+                 where job_id = ?3 and run_id = ?4 and owner = ?5 and lease_epoch = ?6
+                   and lease_expire_at > ?2 and state = ?7",
+                params![
+                    transfer_progress_json(&job.summary)?,
+                    update.now_ms,
+                    update.job_id,
+                    update.run_id as i64,
+                    update.owner,
+                    update.lease_epoch as i64,
+                    TransferState::Planning as i32
                 ],
             )
             .map_err(sqlite_err)?;

@@ -342,13 +342,6 @@ impl GrpcMasterClient {
                 report_block_replication_result,
                 ReportBlockReplicationRequest
             ),
-            RpcCode::RequestReplacementWorker => {
-                call!(request_replacement_worker, RequestReplacementWorkerRequest)
-            }
-            RpcCode::ReportUnderReplicatedBlocks => call!(
-                report_under_replicated_blocks,
-                ReportUnderReplicatedBlocksRequest
-            ),
             RpcCode::GetCvMetadataSnapshotPage => call!(
                 get_cv_metadata_snapshot_page,
                 GetCvMetadataSnapshotPageRequest

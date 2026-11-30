@@ -46,8 +46,8 @@ pub use self::planner_registry::PlannerRegistry;
 
 mod planner;
 pub use self::planner::{
-    LoadExportPlanner, PlannedTransfer, PlannerContext, TaskDispatchContext, TaskPayloadBuilder,
-    TransferPlanner, TransferPlannerPlugin,
+    LoadExportPlanner, PlannedTransfer, PlannerContext, PlanningProgress, PlanningProgressSink,
+    TaskDispatchContext, TaskPayloadBuilder, TransferPlanner, TransferPlannerPlugin,
 };
 
 #[cfg(test)]

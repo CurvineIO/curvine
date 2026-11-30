@@ -26,6 +26,9 @@ log = { workspace = true }
 once_cell = { workspace = true }
 tokio = { workspace = true }
 
+[dev-dependencies]
+tonic = "0.14.9"
+
 [features]
 default = []
 opendal = ["dep:curvine-ufs-opendal"]

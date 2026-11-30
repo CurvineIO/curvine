@@ -14,8 +14,8 @@
 
 use super::{MemoryTransferStore, SchedulingPriority, TransferStore};
 use curvine_model::{
-    TransferJobRecord, TransferKind, TransferProgress, TransferState, TransferTaskRecord,
-    TransferTaskState,
+    TransferJobRecord, TransferKind, TransferPlanningProgress, TransferProgress, TransferState,
+    TransferTaskRecord, TransferTaskState,
 };
 
 fn transfer_job(id: &str, target_path: &str) -> TransferJobRecord {
@@ -702,4 +702,34 @@ fn memory_concurrent_pending_claims_spread_tenants_within_cap() {
     let ids: HashSet<_> = claims.iter().map(|lease| lease.job_id.as_str()).collect();
     assert_eq!(ids, HashSet::from(["job-spread-0", "job-spread-4"]));
     assert_eq!(store.count_executing_transfers().unwrap(), 2);
+}
+
+#[test]
+fn planning_progress_updates_discovered_counters() {
+    let store = MemoryTransferStore::new();
+    let mut job = transfer_job("planning-progress", "/target");
+    job.state = TransferState::Planning;
+    job.owner = "owner".into();
+    job.lease_epoch = 2;
+    job.lease_expire_at = 10_000;
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+
+    let update = |files: u64| TransferPlanningProgress {
+        job_id: job.job_id.clone(),
+        run_id: 1,
+        owner: "owner".into(),
+        lease_epoch: 2,
+        discovered_files: files,
+        discovered_size: (files * 7) as i64,
+        now_ms: 1_000,
+    };
+    assert!(store.update_planning_progress(update(12)).unwrap());
+    let current = store.get_transfer(&job.job_id).unwrap().unwrap();
+    assert_eq!(current.summary.total_files, 12);
+    assert_eq!(current.summary.total_size, 84);
+    assert!(current.summary.message.contains("12 files"));
+
+    let mut stale = update(13);
+    stale.lease_epoch = 1;
+    assert!(!store.update_planning_progress(stale).unwrap());
 }
