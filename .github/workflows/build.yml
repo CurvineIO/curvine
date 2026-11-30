@@ -134,9 +134,11 @@ jobs:
           forced=0
           changed=""
 
+          # --no-renames: rename detection would list only the destination,
+          # hiding a source file moved out of curvine-lancedb/.
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             if git fetch --no-tags --depth=1 origin "$PR_BASE_SHA" 2>/dev/null \
-              && changed="$(git diff --name-only FETCH_HEAD HEAD)"; then
+              && changed="$(git diff --no-renames --name-only FETCH_HEAD HEAD)"; then
               :
             else
               echo "warn: cannot diff against the PR base $PR_BASE_SHA; forcing the check"
@@ -146,7 +148,7 @@ jobs:
             && [ -n "$PUSH_BEFORE_SHA" ] \
             && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
             && git fetch --no-tags --depth=1 origin "$PUSH_BEFORE_SHA" 2>/dev/null \
-            && changed="$(git diff --name-only FETCH_HEAD "$GITHUB_SHA")"; then
+            && changed="$(git diff --no-renames --name-only FETCH_HEAD "$GITHUB_SHA")"; then
             :
           else
             echo "warn: cannot determine the change set (event=${{ github.event_name }}); forcing the check"
