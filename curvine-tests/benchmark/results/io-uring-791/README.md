@@ -1,6 +1,6 @@
 # Worker io_uring benchmark results for #791
 
-The [same-binary worker results](backend-final/README.md) include the original worker measurements at `56f0ad72` and the VM and physical NVMe rerun at `baad9d1e`, with raw samples and the script that reproduces the paired intervals.
+The [same-binary worker results](backend-final/README.md) include the original worker measurements at `56f0ad72` and the VM, physical NVMe and cross-host rerun at `baad9d1e`, with raw samples and the script that reproduces the paired intervals.
 
 ## Backend-only release comparison
 

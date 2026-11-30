@@ -1,4 +1,5 @@
 """Print same-binary LocalFile vs io_uring results for each six-pair dataset."""
+import argparse
 import csv
 import json
 import sys
@@ -32,15 +33,22 @@ def measurements(row):
     return case, (rate, p95, p99, row["cpu_seconds"] * 2**30 / size, requests * 2**30 / size)
 
 
-def summarize(folder):
-    samples = {case: {} for case in CASES}
-    for filename in ("stream.jsonl", "mounted-open.jsonl"):
+def summarize(folder, cases):
+    samples = {case: {} for case in cases}
+    files = []
+    if any(case in CASES[:4] for case in cases):
+        files.append("stream.jsonl")
+    if any(case in CASES[4:] for case in cases):
+        files.append("mounted-open.jsonl")
+    for filename in files:
         for line in (folder / filename).read_text().splitlines():
             row = json.loads(line)
             # The old server is a separate ablation in the three-arm runs.
             if row.get("arm") == "old":
                 continue
             case, values = measurements(row)
+            if case not in samples:
+                continue
             key = row["pair"], row["enabled"]
             if key in samples[case]:
                 raise ValueError(f"duplicate observation for {case}, {key}")
@@ -58,10 +66,14 @@ def summarize(folder):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folders", nargs="+", type=Path)
+    parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
+    args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["run", "case", "unit", "pairs", "ring_wins", "paired_change_pct", "median_ci_low_pct",
                      "median_ci_high_pct", "local_rate", "ring_rate", "local_p95_ms", "ring_p95_ms",
                      "local_p99_ms", "ring_p99_ms", "local_cpu_s_per_gib", "ring_cpu_s_per_gib",
                      "local_requests_per_gib", "ring_requests_per_gib"])
-    for folder in sys.argv[1:]:
-        writer.writerows(summarize(Path(folder)))
+    for folder in args.folders:
+        writer.writerows(summarize(folder, args.cases))

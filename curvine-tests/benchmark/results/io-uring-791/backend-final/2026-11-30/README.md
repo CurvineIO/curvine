@@ -19,7 +19,7 @@ At 4 KiB, SDK read traffic used 262,144 worker requests per GiB in both arms. Wo
 
 Both streaming arms used 64 warmed 4 MiB files and a two-second warm-up. Reads ran for 20 seconds. Writes also had a 2 GiB cap. The simple file-operation latency includes the whole 4 MiB operation. On the VM, three pairs completed before a prefill was refused for a disk-capacity reservation. The run resumed after freeing temporary build artifacts, using identical binaries and the same order. The failed prefill contributed zero timed samples. Other compilation was observed on the shared VM during part of the run. The [VM samples](vm/) and [NVMe samples](nvme/) record completed application bytes, worker bytes, ring bytes, request counts, CPU time and each actual measurement window.
 
-## Storage conditions
+## Storage and network conditions
 
 For the random-open workload, each arm read and checked a 4 KiB page in each of 256 distinct files. The cold trial synced its own files and requested eviction with `POSIX_FADV_DONTNEED`. The warm trial loaded the same files into the worker page cache. A random trial verifies 1 MiB of application payload, so the worker CPU-per-GiB estimate has the granularity of a short process CPU sample. The following medians are worker process storage-read bytes per 1 MiB of verified application data. They show the storage traffic attributed by Linux during the operation.
 
@@ -32,11 +32,18 @@ For the random-open workload, each arm read and checked a 4 KiB page in each of 
 
 The NVMe trials used ext4 on a physical NVMe drive. The cold-advice result includes file open, RPC and FUSE overhead. The VM adds a host-side cache that the guest cannot evict. Establishing device saturation would require device-level utilization measurements.
 
+The cross-host SDK ran on the NVMe host while the worker and master ran on the VM. The client connected to the worker over native Curvine TCP on a private overlay network. SSH started the CLI process. Each host used CPUs 0–11. Eight clients seeded the same 256 MiB dataset to bound initial reservations. All measured cross-host reads used 64 clients and the same data checks as the warm streaming rows above. The original 90-second watchdog expired during an untimed LocalFile prefill in the fifth 128 KiB pair. Both arms of that pair were rerun with a 300-second orchestration allowance. The CLI measurement window stayed at 20 seconds. The [unmatched observation](cross-host/unpaired.jsonl) and [interruption record](cross-host/interruption.json) are preserved separately from the six complete pairs. [Cross-host samples](cross-host/) · [Rates and latency](cross-host.csv)
+
+| Cross-host workload | LocalFile MiB/s | io_uring MiB/s | Paired change and interval | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| SDK read, 4 KiB, 64 readers | 10.8 | 11.9 | +4.3% (-53.0% to +53.7%) | 3/6 |
+| SDK read, 128 KiB, 64 readers | 13.5 | 14.0 | +2.4% (-25.2% to +7.4%) | 4/6 |
+
 ## Worker controls and integrity
 
-Each host ran 132 worker-level samples with the same release test executable. The read controls compare asynchronous ring dispatch, blocking ring dispatch and LocalFile. The write controls compare staged pwrite, copied ring payloads, shared ring payloads and LocalFile. The tables report throughput, worker CPU per GiB and p95/p99 running-read or completion RPC latency. [VM controls](vm/worker-controls.csv) · [NVMe controls](nvme/worker-controls.csv)
+Each host ran 132 worker-level samples with the same release test executable built at `4935a4de`. Its embedded version and SHA-256 were verified, and the worker source matches `baad9d1e`. The read controls compare asynchronous ring dispatch, blocking ring dispatch and LocalFile. The write controls compare staged pwrite, copied ring payloads, shared ring payloads and LocalFile. The tables report throughput, worker CPU per GiB and p95/p99 running-read or completion RPC latency. [VM controls](vm/worker-controls.csv) · [NVMe controls](nvme/worker-controls.csv)
 
-Completed streaming application bytes matched the worker byte counters in every trial. The random-open test checked every requested page against its input and accounted separately for additional worker reads. All counted worker payload bytes in the enabled arm used the ring. The disabled arm reported zero ring bytes. SDK-to-FUSE and FUSE-to-SDK SHA-256 readbacks matched on both backends on both machines. [VM checksums](vm/hashes.json) · [NVMe checksums](nvme/hashes.json)
+Completed streaming application bytes matched the worker byte counters in every trial. The random-open test checked every requested page against its input and accounted separately for additional worker reads. All counted worker payload bytes in the enabled arm used the ring. The disabled arm reported zero ring bytes. SDK-to-FUSE and FUSE-to-SDK SHA-256 readbacks matched on both backends on both machines. The cross-host driver applied the same worker byte and routing checks to each timed file trial. [VM checksums](vm/hashes.json) · [NVMe checksums](nvme/hashes.json)
 
 ## Reproduce
 
@@ -45,6 +52,8 @@ Run these commands in this directory with Python 3.12 or newer. The same-binary 
 ```sh
 python3 ../summarize.py vm nvme > /tmp/curvine-same-host.csv
 diff -u summary.csv /tmp/curvine-same-host.csv
+python3 ../summarize.py cross-host --cases client-4-read-64 client-128-read-64 > /tmp/curvine-cross-host.csv
+diff -u cross-host.csv /tmp/curvine-cross-host.csv
 for host in vm nvme; do
     python3 ../worker_summary.py "$host" /tmp
     diff -u "$host/worker-controls.csv" /tmp/worker-controls.csv
@@ -59,6 +68,14 @@ taskset -c 0-11 python3 ../../../../worker-io-uring-paired.py "$run/final-bin" "
 taskset -c 0-11 python3 ../mounted-open.py "$run/final-bin" "$run/mounted"
 ```
 
+For the cross-host case, the two machines need reachable private addresses, identical CLI binaries and SSH access to the client host. Supply the private addresses and remote CLI path. The recorded run reused an authenticated OpenSSH control socket. The [driver](../cross-host.py) uses a fresh master and worker for every arm.
+
+```sh
+taskset -c 0-11 python3 ../cross-host.py "$run/final-bin" "$run/cross" \
+    --worker-address "$worker_addr" --client-address "$client_addr" \
+    --ssh-host "$ssh_host" --ssh-control "$ssh_socket" --remote-cli "$remote_cli" \
+    --cells client-4-read-64 client-128-read-64
+```
 
 For worker-level controls, point the scratch directory at the measured ext4 filesystem. Each command prints its JSON sample rows with a `WORKER_READ_BENCH` or `WORKER_WRITE_BENCH` prefix.
 

@@ -7,6 +7,7 @@
     "curvine-cli": "6483d1be876ea71ba2ca114fd509aaa0666372ec0699e5bd86633c81dacc786d"
   },
   "worker_libtest_sha256": "5c1f6f1364cea072e3cb1bfc6d4c3a339460611b92bbd37fb4b3b4ad99fa5737",
+  "worker_libtest_source": "4935a4de007ddbc5f7fcf12cd5752523772816cf",
   "VM": {
     "cpu": "AMD EPYC-Rome KVM guest",
     "logical_cpus": 16,
@@ -20,5 +21,10 @@
     "cpus_used": "0-11",
     "filesystem": "ext4",
     "storage": "Crucial CT1000P3PSSD8 NVMe"
+  },
+  "cross_host": {
+    "worker": "VM",
+    "SDK_client": "NVMe host",
+    "network": "Native Curvine TCP over the hosts\u2019 private overlay network"
   }
 }

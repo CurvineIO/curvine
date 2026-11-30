@@ -140,12 +140,16 @@ def measure(args, dest, pair, enabled, cell, ports):
                 except ProcessLookupError:
                     continue
         cli = [str(args.cli), "--conf", str(conf), "--master-addrs", f"{bench.HOST}:{ports.master_rpc}", "bench"]
-        common = ["--mode", mode, "--path", path, "--threads", clients, "--block-size", "1MB", "--json"]
-        seed = bench.run_cli(cli + ["prefill", "--files", "64", "--file-size", "4MB"] + common,
+        common = ["--mode", mode, "--path", path, "--block-size", "1MB", "--json"]
+        # Prefill reserves blocks concurrently. Smaller hosts can seed the
+        # same files with fewer reservations before the normal timed workload.
+        prefill_threads = min(int(clients), getattr(args, "prefill_threads", None) or int(clients))
+        seed = bench.run_cli(cli + ["prefill", "--files", "64", "--file-size", "4MB",
+                                    "--threads", str(prefill_threads)] + common,
                              out, state, "prefill", 90, report)
         if seed["errors"] or seed["bytes"] != 256 * bench.MIB:
             raise RuntimeError("invalid prefill")
-        cmd = cli + common + ["--workload", f"{direction}_big:100", "--big-file-size", "4MB",
+        cmd = cli + common + ["--threads", clients, "--workload", f"{direction}_big:100", "--big-file-size", "4MB",
                               "--working-set-files", "64", "--keep-data"]
         warm = bench.run_cli(cmd + ["--duration", "2s"], out, state, "ramp", 60, report)
         if warm["results"][0]["errors"] or not warm["results"][0]["operations"]:
@@ -188,9 +192,12 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--pairs", type=int, default=6)
     parser.add_argument("--seconds", type=int, default=20)
+    parser.add_argument("--prefill-threads", type=int, help="maximum clients used only to seed the working set")
     parser.add_argument("--cells", nargs="+", default=[
         "client-4-read-64", "client-128-read-64", "fuse-4-read-64", "client-128-write-1"])
     args = parser.parse_args()
+    if args.prefill_threads is not None and args.prefill_threads < 1:
+        parser.error("--prefill-threads must be positive")
     dest = args.output.resolve()
     dest.mkdir(parents=True)
     args.server, args.cli, args.fuse = [
@@ -201,7 +208,7 @@ def main():
             hashes[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
     bench.save_json(dest / "manifest.json", dict(binary_sha256=hashes, kernel=os.uname().release,
                     cpu_set=sorted(os.sched_getaffinity(0)), pairs=args.pairs, seconds=args.seconds,
-                    cells=args.cells))
+                    cells=args.cells, prefill_threads=args.prefill_threads))
     with (dest / "runs.jsonl").open("x") as runs:
         for pair in range(1, args.pairs + 1):
             for i, cell in enumerate(args.cells):

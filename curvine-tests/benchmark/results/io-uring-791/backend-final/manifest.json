@@ -1,76 +1,79 @@
 {
+  "measured_worker_commit": "baad9d1ed7882b81487ad5add2be4e5f6c70cd26",
   "latest_same_binary_run": {
     "worker_commit": "baad9d1ed7882b81487ad5add2be4e5f6c70cd26",
     "manifest": "2026-11-30/manifest.json",
     "results": "2026-11-30/README.md"
   },
-  "datasets_at_measured_worker_commit": [
-    "first",
-    "rerun"
-  ],
-  "measured_worker_commit": "56f0ad726901a4cfc84e18b51ad173bf473452c9",
-  "previous_worker_commit": "d06f3aae0e540dacbebc7f3ee50e68a2ce084baf",
-  "host": {
-    "os": "Linux",
-    "kernel": "7.0.0-38-generic",
-    "machine": "AMD EPYC-Rome KVM virtual machine",
-    "vcpus": 16,
-    "filesystem": "ext4",
-    "guest_block_device": "/dev/vda1",
-    "affinity": [
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6,
-      7,
-      8,
-      9,
-      10,
-      11
+  "historical_same_binary_run": {
+    "datasets": [
+      "first",
+      "rerun"
     ],
-    "io_uring_disabled": 0,
-    "nvme": "The physical NVMe host was offline. All measurements used the ext4 VM."
-  },
-  "binaries": [
-    {
-      "run_binary": "final-bin/curvine-server",
-      "source": "56f0ad726901a4cfc84e18b51ad173bf473452c9",
-      "sha256": "23383c84f6b322f6a796637441e2b6bbe9bd24824963cb35ab477df137ecebaf",
-      "provenance": "published executable, verified byte for byte"
+    "measured_worker_commit": "56f0ad726901a4cfc84e18b51ad173bf473452c9",
+    "previous_worker_commit": "d06f3aae0e540dacbebc7f3ee50e68a2ce084baf",
+    "host": {
+      "os": "Linux",
+      "kernel": "7.0.0-38-generic",
+      "machine": "AMD EPYC-Rome KVM virtual machine",
+      "vcpus": 16,
+      "filesystem": "ext4",
+      "guest_block_device": "/dev/vda1",
+      "affinity": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ],
+      "io_uring_disabled": 0,
+      "nvme": "The physical NVMe host was offline. All measurements used the ext4 VM."
     },
-    {
-      "run_binary": "final-bin/curvine-cli",
-      "source": "56f0ad726901a4cfc84e18b51ad173bf473452c9",
-      "sha256": "787fea22745f49d26274216b027275e55a239950c6b636dde1ed67aaed42cec4",
-      "provenance": "published executable, verified byte for byte"
-    },
-    {
-      "run_binary": "final-bin/curvine-fuse",
-      "source": "56f0ad726901a4cfc84e18b51ad173bf473452c9",
-      "sha256": "ed5f7854f88b5e8d06c37b4a51ae69ade701f18e81c1b5516e445208a0f25042",
-      "provenance": "published executable, verified byte for byte"
-    },
-    {
-      "run_binary": "reference/curvine-server",
-      "source": "d06f3aae0e540dacbebc7f3ee50e68a2ce084baf",
-      "sha256": "8297c4fc5b57dc7d5ff6927557086201a763ae0f21fb3dd819f7f928604c89ed",
-      "provenance": "published executable, verified byte for byte"
-    },
-    {
-      "run_binary": "reference/curvine-cli",
-      "source": "d06f3aae0e540dacbebc7f3ee50e68a2ce084baf",
-      "sha256": "3e4e033582b046ee1f720d2c3fcf0f37fbf7c4838b88ae3a314b1012ad6c5977",
-      "provenance": "published executable, verified byte for byte"
-    },
-    {
-      "run_binary": "reference/curvine-fuse",
-      "source": "d06f3aae0e540dacbebc7f3ee50e68a2ce084baf",
-      "sha256": "d775084b2988a0de93e020f06a6bddfae537de7a27e7f694d84e5f4919202ed6",
-      "provenance": "published executable, verified byte for byte"
-    }
-  ],
-  "worker_libtest_sha256": "aa1a501d7805c9ad32c1fef0056e0bfb4d0bef39de55037dd246b6509338b744"
+    "binaries": [
+      {
+        "run_binary": "final-bin/curvine-server",
+        "source": "56f0ad726901a4cfc84e18b51ad173bf473452c9",
+        "sha256": "23383c84f6b322f6a796637441e2b6bbe9bd24824963cb35ab477df137ecebaf",
+        "provenance": "published executable, verified byte for byte"
+      },
+      {
+        "run_binary": "final-bin/curvine-cli",
+        "source": "56f0ad726901a4cfc84e18b51ad173bf473452c9",
+        "sha256": "787fea22745f49d26274216b027275e55a239950c6b636dde1ed67aaed42cec4",
+        "provenance": "published executable, verified byte for byte"
+      },
+      {
+        "run_binary": "final-bin/curvine-fuse",
+        "source": "56f0ad726901a4cfc84e18b51ad173bf473452c9",
+        "sha256": "ed5f7854f88b5e8d06c37b4a51ae69ade701f18e81c1b5516e445208a0f25042",
+        "provenance": "published executable, verified byte for byte"
+      },
+      {
+        "run_binary": "reference/curvine-server",
+        "source": "d06f3aae0e540dacbebc7f3ee50e68a2ce084baf",
+        "sha256": "8297c4fc5b57dc7d5ff6927557086201a763ae0f21fb3dd819f7f928604c89ed",
+        "provenance": "published executable, verified byte for byte"
+      },
+      {
+        "run_binary": "reference/curvine-cli",
+        "source": "d06f3aae0e540dacbebc7f3ee50e68a2ce084baf",
+        "sha256": "3e4e033582b046ee1f720d2c3fcf0f37fbf7c4838b88ae3a314b1012ad6c5977",
+        "provenance": "published executable, verified byte for byte"
+      },
+      {
+        "run_binary": "reference/curvine-fuse",
+        "source": "d06f3aae0e540dacbebc7f3ee50e68a2ce084baf",
+        "sha256": "d775084b2988a0de93e020f06a6bddfae537de7a27e7f694d84e5f4919202ed6",
+        "provenance": "published executable, verified byte for byte"
+      }
+    ],
+    "worker_libtest_sha256": "aa1a501d7805c9ad32c1fef0056e0bfb4d0bef39de55037dd246b6509338b744"
+  }
 }
