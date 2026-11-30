@@ -581,6 +581,11 @@ async fn forward_mutation_to_leader(
 
 impl RouterHandler for MasterRouterHandler {
     fn router(&self) -> Router {
+        // Trust boundary: this router has no authentication layer, matching the
+        // existing master web API. The mount/free mutations below are therefore
+        // an admin surface on the master's private network, not a public API.
+        // Keep the master web port behind ClusterBoard/the internal network;
+        // do not expose it directly.
         let instance = Arc::new(self.clone());
         let conf = self.conf.clone();
         let router = Router::new()

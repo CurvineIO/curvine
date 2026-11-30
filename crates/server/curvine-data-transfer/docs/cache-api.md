@@ -104,6 +104,11 @@ directly to the public internet.
 The master web API exposes the mount table and one unified directory view. Both
 are served by the master at its configured `[master] web_port` (default `9001`).
 
+This API has no authentication, like the rest of the master web API. The
+mutating mount/free endpoints below are an admin surface: keep the master
+`web_port` on the private cluster network (for example behind ClusterBoard),
+not reachable from the public internet.
+
 | Method | Path | Purpose | Success |
 | --- | --- | --- | --- |
 | GET | `/api/mounts` | List UFS mounts without credentials | `200` |
