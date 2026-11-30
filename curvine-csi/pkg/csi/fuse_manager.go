@@ -307,6 +307,13 @@ func (fm *FuseManager) prepareMountPoint(mntPath, key string) (bool, error) {
 // died returns ENOTCONN even though the mount is still attached, so a stat-based
 // "is it mounted" check skips the unmount for exactly the mounts this recovery
 // exists for.
+//
+// Stale mounts from an earlier container are visible here because the
+// daemonset mounts /var/lib/kubelet with mountPropagation: Bidirectional, which
+// puts this container's mounts on the host and brings host mounts back into
+// this namespace. If the hostPath is narrowed so it no longer covers the
+// stage/publish paths, or the propagation is dropped, a live host mount becomes
+// invisible here and the recovery path would treat it as detached.
 func mountTableHas(path string) (bool, error) {
 	mc := newMountCleanup()
 	data, err := mc.readInfo()
