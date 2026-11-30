@@ -1,5 +1,7 @@
 # Worker io_uring benchmark results for #791
 
+The [same-binary worker results](backend-final/README.md) include the measurements at worker commit `56f0ad72`, all six paired observations per workload, and a script to reproduce the reported intervals.
+
 ## Backend-only release comparison
 
 Build the worker, SDK CLI and FUSE daemon from the same checkout. Run on writable ext4 with a working kernel ring, a working FUSE mount helper and sufficient free space for the write trial. The driver alternates arm order and changes only the worker backend for each matched workload. It checks the worker payload counters and writes individual operation results and routing counts to `runs.jsonl`. Pin the complete process tree to the same available CPUs in both arms.
@@ -29,7 +31,7 @@ Additional experiments cover [worker placement and FUSE transport](../../worker-
 
 ## Replaying the historical combined implementation
 
-For this historical replay, check out commit `e023c49e` first. Its SDK and FUSE settings belong to separate changes. The [replay archive](replay.tar.gz) contains the Python experiment drivers with their original relative layout. They import the repository's existing [cluster harness](../../worker-io-uring-local.py). Run from a clean checkout on a Linux host with Python 3.12+, a filesystem that supports io_uring, and enough free space for the dataset and build. Mounted cases require a working Curvine FUSE mount and passwordless sudo for its mount helper. SDK-only runs can use `sq64` as the cell list.
+For this historical replay, check out commit `e023c49e` first. Its SDK and FUSE settings belong to separate changes. The [Python experiment drivers](replay/) are also available in the [original archive](replay.tar.gz) with the layout expected by that checkout. They import the repository's existing [cluster harness](../../worker-io-uring-local.py). Run from a clean checkout on a Linux host with Python 3.12+, a filesystem that supports io_uring, and enough free space for the dataset and build. Mounted cases require a working Curvine FUSE mount and passwordless sudo for its mount helper. SDK-only runs can use `sq64` as the cell list.
 
 ```sh
 cargo build --locked --release -p curvine-server -p curvine-cli -p curvine-fuse

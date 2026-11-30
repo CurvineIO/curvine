@@ -56,7 +56,9 @@ cargo test --locked -p curvine-server --test worker_test 'real_io_uring::' -- --
 ```
 
 These exercise single and batch writes and restart recovery. The workload
-completion counters must increase, so a fallback run cannot pass.
+completion counters must increase, so a fallback run cannot pass. PR CI probes ring creation inside its existing Linux build container, then runs these TCP tests and the worker read-dispatch test. A kernel that denies or lacks ring setup produces an explicit skip. Other setup errors and worker test failures fail the step.
+
+In six paired VM trials, a single SDK writer using 128 KiB chunks lost 18% throughput with the ring. Some configurations also increased p99 latency. Check the workload-specific results before enabling it. [Same-binary results](results/io-uring-791/backend-final/README.md) · [Worker placement](worker-io-uring-placement.md) · [Owned-write measurements](worker-io-uring-owned-writes.md)
 
 The ring handles positional, page-cache-backed I/O. Buffered remote reads and
 eligible single and batch writes can use it. Ring writers start on **fresh
