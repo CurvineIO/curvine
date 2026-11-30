@@ -398,6 +398,12 @@ fn heartbeat_tick_retries_remembered_uncertain_blocks() -> CommonResult<()> {
         "a heartbeat tick must retry remembered quarantines"
     );
     assert!(store.uncertain_unquarantined_for_test().is_empty());
+    // Queued for the incremental report in the same tick despite the failed RPC.
+    assert_eq!(
+        task.report_blocks.get(&block.id).map(|r| r.status),
+        Some(BlockReportStatus::Quarantined),
+        "run() must queue newly quarantined blocks for the report"
+    );
     std::mem::forget(task);
     Ok(())
 }

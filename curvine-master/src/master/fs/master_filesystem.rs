@@ -2763,6 +2763,9 @@ impl MasterFilesystem {
                 BlockReportStatus::Finalized
                 | BlockReportStatus::Writing
                 | BlockReportStatus::Quarantined => {
+                    // Only Writing defers (the writer may still commit). A
+                    // Quarantined replica is unreadable and the worker parks
+                    // its delete until the extent is released.
                     let defer_writing_delete =
                         item.status == BlockReportStatus::Writing && !list.full_report;
                     let state = match self.block_inode_state(item.id) {
