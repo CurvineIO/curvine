@@ -6,7 +6,9 @@
 # The matched text is NEVER printed, so the scanner is safe to run in CI logs and
 # safe to paste into an issue. Use --show-match only on your own terminal.
 #
-# Exit codes: 0 PASS, 1 BLOCK (S0/S1), 3 REVIEW (S2 only), 2 usage error.
+# Exit codes: 0 PASS, 1 BLOCK (S0/S1), 3 REVIEW (S2 only), 2 usage or scan error.
+# A scan error (payload missing/unreadable, python3 unavailable) exits 2: the gate
+# must fail closed, never report PASS for content it did not scan.
 set -uo pipefail
 
 usage() {
@@ -31,7 +33,8 @@ Environment:
   CV_INTERNAL_EMAIL_DOMAINS      comma list of corporate email domains
   CV_SKIP_PATHS                  extra skip regex for paths
 
-Exit codes: 0 PASS, 1 BLOCK (S0/S1), 3 REVIEW (S2 only), 2 usage error.
+Exit codes: 0 PASS, 1 BLOCK (S0/S1), 3 REVIEW (S2 only), 2 usage or scan error
+(payload missing/unreadable, python3 unavailable).
 USAGE
 }
 
@@ -157,6 +160,12 @@ fi
 BLOCK=0
 REVIEW=0
 FINDINGS=0
+ERRORS=0
+
+scan_error() {
+  ERRORS=$((ERRORS + 1))
+  echo "scan error: $1" >&2
+}
 
 # Documented-safe values that appear in real code and docs. Keep this list narrow:
 # anything added here stops being reported forever.
@@ -187,7 +196,14 @@ skipped() {
 
 scan_file() {
   local path="$1" display="$2" rule sev label re out ln text
-  [[ -f "$path" ]] || return 0
+  if [[ ! -f "$path" ]]; then
+    scan_error "payload not found: $display"
+    return 1
+  fi
+  if [[ ! -r "$path" ]]; then
+    scan_error "payload unreadable: $display"
+    return 1
+  fi
   skipped "$display" && return 0
   while IFS='|' read -r sev label re; do
     [[ -z "$sev" || "$sev" == \#* ]] && continue
@@ -219,7 +235,11 @@ scan_file() {
 
   # Entropy stage: opaque credentials that no name-based rule can catch
   # (object storage / OCS style random keys, Huawei AK/SK, generic API secrets).
-  command -v python3 >/dev/null 2>&1 || return 0
+  # Missing python3 means the stage cannot run; report it and fail closed.
+  if ! command -v python3 >/dev/null 2>&1; then
+    scan_error "python3 not available, entropy stage skipped: $display"
+    return 1
+  fi
   local ctx_re='[Cc]redential|[Aa]ccess|[Ss]ecret|[Tt]oken|[Pp]assword|[Aa]uth|[Kk]ey|\bAK\b|\bSK\b'
   while IFS= read -r out; do
     [[ -z "$out" ]] && continue
@@ -264,9 +284,19 @@ case "$MODE" in
     scan_history "$HISTORY_LITERAL"
     ;;
   staged)
+    # Scan the staged blobs (what git will actually commit), not the working tree:
+    # a key staged and then removed from the working copy would otherwise pass.
+    tmpdir="$(mktemp -d)"
+    trap 'rm -rf "$tmpdir"' EXIT
     while IFS= read -r f; do
       [[ -z "$f" ]] && continue
-      scan_file "$f" "$f"
+      skipped "$f" && continue
+      mkdir -p "$tmpdir/$(dirname "$f")"
+      if ! git show ":$f" >"$tmpdir/$f" 2>/dev/null; then
+        scan_error "staged file not in the index: $f"
+        continue
+      fi
+      scan_file "$tmpdir/$f" "$f"
     done < <(staged_files)
     ;;
   range)
@@ -313,6 +343,11 @@ case "$MODE" in
     done
     ;;
 esac
+
+if [[ $ERRORS -gt 0 ]]; then
+  echo "SCAN ERROR: $ERRORS payload(s) could not be scanned - treat as BLOCK until re-run"
+  exit 2
+fi
 
 if [[ $FINDINGS -eq 0 ]]; then
   echo "PASS: no sensitive data found"

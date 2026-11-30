@@ -52,7 +52,7 @@ bash "$SCAN" --repo                            # whole-repo audit (advisory)
 bash "$SCAN" --history '<literal from finding>' # was it ever pushed?
 ```
 
-Exit codes: `0` PASS, `1` BLOCK (S0/S1 found), `3` REVIEW (S2 only), `2` usage error.
+Exit codes: `0` PASS, `1` BLOCK (S0/S1 found), `3` REVIEW (S2 only), `2` usage or scan error (a payload was missing/unreadable, or `python3` was unavailable). A scan error means some content was not scanned: treat it as BLOCK and re-run.
 
 `--repo` audits the whole tree and therefore also reports pre-existing debt; it is
 informational for a PR (the blocking scope is the payload plus the diff), but it is the
