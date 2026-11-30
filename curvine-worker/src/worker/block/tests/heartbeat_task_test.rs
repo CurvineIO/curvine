@@ -329,12 +329,15 @@ fn heartbeat_tick_retries_remembered_uncertain_blocks() -> CommonResult<()> {
                 ip_addr: "127.0.0.1".into(),
                 rpc_port: 0,
                 web_port: 0,
+                control_rpc_port: None,
             },
             worker_session_id: "heartbeat-retry-test".into(),
             worker_ctl: worker_ctl.clone(),
             startup_time_ms: 0,
             transfer_task_types: vec![],
             report_blocks: report_blocks.clone(),
+            registered: Default::default(),
+            startup_guard: Default::default(),
         },
     )?;
     let task = HeartbeatTask {
