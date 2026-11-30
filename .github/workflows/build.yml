@@ -109,7 +109,39 @@ jobs:
           rm -rf target/debug/incremental || true
           echo "After clippy cleanup, disk usage:"
           df -h
-        
+
+      # curvine-lancedb is excluded from default-members, so `clippy --all-targets`
+      # and `cargo build` never compile it. Dependabot's lance bumps broke the crate
+      # from 11-20 to 11-29 while every PR stayed green (#2648); only the daily
+      # workspace build saw it. Path-gating keeps the heavy Lance build off PRs
+      # that cannot affect the crate while covering every manifest change.
+      - name: Check curvine-lancedb when dependency manifests change
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+            changed="$(git diff --name-only FETCH_HEAD HEAD)"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            changed="$(git show --pretty='' --name-only "$GITHUB_SHA")"
+          else
+            # Unknown change set (e.g. workflow_dispatch): check rather than skip.
+            changed="Cargo.lock"
+          fi
+
+          echo "Changed files:"
+          printf '%s\n' "$changed"
+
+          if printf '%s\n' "$changed" \
+            | grep -Eq '^(Cargo\.lock$|Cargo\.toml$|curvine-lancedb/|curvine-tests/Cargo\.toml$)'; then
+            cargo check -p curvine-lancedb --locked --jobs ${{ env.CARGO_BUILD_JOBS }}
+          else
+            echo "No dependency manifest or curvine-lancedb change; skipping"
+          fi
+
       - name: Build
         run: |
           echo "Starting final build, disk usage:"
