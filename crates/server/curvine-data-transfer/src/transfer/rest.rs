@@ -335,30 +335,54 @@ async fn submit_job(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "http-api".to_string());
     let tenant = body.tenant.unwrap_or_default();
+    let base_request_id = TransferCommand::default_client_request_id_with_overwrite(
+        kind,
+        body.source_path.trim(),
+        target_path.trim(),
+        overwrite,
+    );
     let mut command = TransferCommand {
         kind,
         source_path: body.source_path.trim().to_string(),
         target_path: target_path.trim().to_string(),
-        client_request_id: TransferCommand::default_client_request_id_with_overwrite(
-            kind,
-            body.source_path.trim(),
-            target_path.trim(),
-            overwrite,
-        ),
+        client_request_id: base_request_id.clone(),
         submitter: submitter.clone(),
         tenant: tenant.clone(),
         options: std::collections::BTreeMap::new(),
         files: files.clone(),
     };
     if let Some(digest) = command.files_digest() {
-        command.client_request_id = format!("{}_files_{digest}", command.client_request_id);
+        command.client_request_id = format!(
+            "{base_request_id}_files_{}_{digest}",
+            TransferCommand::FILES_REQUEST_ID_VERSION
+        );
     }
     command.set_overwrite(overwrite);
 
-    let existing = state
+    let mut existing = state
         .service
         .get_transfer_by_request(&submitter, &command.client_request_id)
         .map_err(ApiError::from_fs)?;
+    if existing.is_none() {
+        if let Some(legacy_digest) = command.legacy_files_digest() {
+            let legacy_request_id = format!("{base_request_id}_files_{legacy_digest}");
+            let legacy_job = state
+                .service
+                .get_transfer_by_request(&submitter, &legacy_request_id)
+                .map_err(ApiError::from_fs)?;
+            if legacy_job.is_some() {
+                // This retries a submit accepted before the digest was
+                // versioned, so the row carries the unversioned request id.
+                // Reuse it: submitting under the new id would create a
+                // duplicate file-list transfer.
+                log::info!(
+                    "transfer submit matched pre-upgrade request id {legacy_request_id} for submitter {submitter}"
+                );
+                command.client_request_id = legacy_request_id;
+                existing = legacy_job;
+            }
+        }
+    }
     let command_bytes = serde_json::to_vec(&command)
         .map_err(|err| ApiError::bad_request(format!("invalid command: {err}")))?;
     let req = SubmitTransferRequest {
@@ -1155,6 +1179,99 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("file list is empty"));
+    }
+
+    #[tokio::test]
+    async fn submit_job_matches_a_pre_upgrade_file_list_request_id() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::MountInfo;
+        use curvine_runtime::common::Utils;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo {
+                ufs_path: "s3://bucket/dir".to_string(),
+                cv_path: "/data/dir".to_string(),
+                ..Default::default()
+            }],
+            workers: Vec::new(),
+            updated_at: 1,
+        });
+        let service = TransferService::with_cache(store.clone(), cache, Duration::from_secs(60));
+
+        // Reproduce a submit accepted before the digest was versioned: it
+        // persisted the request id built from the "\n"-joined digest.
+        let files = vec![
+            "s3://bucket/dir/a.parquet".to_string(),
+            "s3://bucket/dir/b.parquet".to_string(),
+        ];
+        let base_request_id = TransferCommand::default_client_request_id_with_overwrite(
+            TransferKind::Load,
+            "s3://bucket/dir",
+            "/data/dir",
+            true,
+        );
+        let legacy_request_id = format!("{base_request_id}_files_{}", Utils::md5(files.join("\n")));
+        let mut command = TransferCommand {
+            kind: TransferKind::Load,
+            source_path: "s3://bucket/dir".to_string(),
+            target_path: "/data/dir".to_string(),
+            client_request_id: legacy_request_id.clone(),
+            submitter: "tester".to_string(),
+            tenant: String::new(),
+            options: Default::default(),
+            files: files.clone(),
+        };
+        command.set_overwrite(true);
+        let old_job = service
+            .submit_transfer(SubmitTransferRequest {
+                kind: TransferKind::Load as i32,
+                source_path: command.source_path.clone(),
+                target_path: command.target_path.clone(),
+                client_request_id: legacy_request_id,
+                submitter: command.submitter.clone(),
+                tenant: command.tenant.clone(),
+                command: serde_json::to_vec(&command).unwrap(),
+                protocol_version: Some(2),
+            })
+            .unwrap();
+
+        let state = RestState { service };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let body = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "source_path": "s3://bucket/dir",
+                "submitter": "tester",
+                "files": files,
+            }))
+            .unwrap(),
+        );
+        let response = submit_job(State(state), Query(StdHashMap::new()), headers, body)
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let jobs = store.list_active_transfers().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, old_job.job_id);
     }
 
     #[test]
