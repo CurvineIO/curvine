@@ -119,38 +119,56 @@ jobs:
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
+          # Keep the heaviest artifact set out of the shared target/, so these
+          # check builds cannot evict the cache entries every other PR uses.
+          CARGO_TARGET_DIR: /tmp/lancedb-check-target
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-          # The checkout is depth 1, so `git show` on HEAD sees no parent and
-          # reports the whole tree as changed. Diff against the pushed-from
-          # commit instead; a new branch (all-zero `before`) or an unfetchable
-          # range falls through to checking rather than skipping.
+          # Any change set that cannot be determined forces the check: a new
+          # branch (all-zero `before`), an unexpected event, or a failed
+          # base/before fetch or diff. Checking is the safe fallback, and the
+          # checkout is depth 1, so `git show` on HEAD would report the whole
+          # tree as changed instead of the pushed delta.
+          forced=0
+          changed=""
+
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
-            changed="$(git diff --name-only FETCH_HEAD HEAD)"
+            if git fetch --no-tags --depth=1 origin "$PR_BASE_SHA" 2>/dev/null \
+              && changed="$(git diff --name-only FETCH_HEAD HEAD)"; then
+              :
+            else
+              echo "warn: cannot diff against the PR base $PR_BASE_SHA; forcing the check"
+              forced=1
+            fi
           elif [ "${{ github.event_name }}" = "push" ] \
             && [ -n "$PUSH_BEFORE_SHA" ] \
             && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
-            && git fetch --no-tags --depth=1 origin "$PUSH_BEFORE_SHA" 2>/dev/null; then
-            changed="$(git diff --name-only FETCH_HEAD "$GITHUB_SHA")"
+            && git fetch --no-tags --depth=1 origin "$PUSH_BEFORE_SHA" 2>/dev/null \
+            && changed="$(git diff --name-only FETCH_HEAD "$GITHUB_SHA")"; then
+            :
           else
-            # Unknown change set (e.g. workflow_dispatch): check rather than skip.
-            changed="Cargo.lock"
+            echo "warn: cannot determine the change set (event=${{ github.event_name }}); forcing the check"
+            forced=1
           fi
 
-          echo "Changed files:"
-          printf '%s\n' "$changed"
+          if [ "$forced" = 1 ]; then
+            echo "Change set unknown; running the check"
+          else
+            echo "Changed files:"
+            printf '%s\n' "$changed"
+          fi
 
           # No -q here: grep exiting at the first match can SIGPIPE printf, and
           # pipefail then turns a matching change set into a false skip. With
           # output to /dev/null grep reads the whole list and exits 0 on a match.
-          if printf '%s\n' "$changed" \
-            | grep -E '^(Cargo\.lock$|Cargo\.toml$|curvine-lancedb/|curvine-tests/Cargo\.toml$)' >/dev/null; then
+          if [ "$forced" = 1 ] \
+            || printf '%s\n' "$changed" \
+              | grep -E '^(Cargo\.lock$|Cargo\.toml$|rust-toolchain\.toml$|curvine-lancedb/|curvine-tests/Cargo\.toml$)' >/dev/null; then
             cargo check -p curvine-lancedb --locked --jobs ${{ env.CARGO_BUILD_JOBS }}
           else
-            echo "No dependency manifest or curvine-lancedb change; skipping"
+            echo "No dependency manifest, toolchain, or curvine-lancedb change; skipping"
           fi
 
       - name: Build
