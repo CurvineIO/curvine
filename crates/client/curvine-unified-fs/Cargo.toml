@@ -26,6 +26,10 @@ log = { workspace = true }
 once_cell = { workspace = true }
 tokio = { workspace = true }
 
+[dev-dependencies]
+curvine-net = { workspace = true }
+curvine-rpc = { workspace = true }
+
 [features]
 default = []
 opendal = ["dep:curvine-ufs-opendal"]

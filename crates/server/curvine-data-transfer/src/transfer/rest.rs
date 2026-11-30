@@ -30,6 +30,9 @@ use curvine_proto::{
     TransferTenantSummaryProto,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
 
 use super::service::{job_to_proto, reject_relative_segments};
 use super::{task_summary_to_proto, TransferService, TransferStore, TransferStoreBackend};
@@ -37,10 +40,26 @@ use super::{task_summary_to_proto, TransferService, TransferStore, TransferStore
 const DEFAULT_JOB_PAGE_SIZE: u32 = 20;
 const DEFAULT_TASK_PAGE_SIZE: u32 = 50;
 const MAX_TASK_PAGE_SIZE: u32 = 1000;
+/// Upper bound on submits that can hold a Tokio blocking-pool thread at once.
+/// The data path shares that pool, so a submit storm must not take all of it.
+const MAX_CONCURRENT_SUBMITS: usize = 64;
+/// A submit still running after this is reported as unavailable; submits are
+/// idempotent by client_request_id, so the caller can safely retry.
+const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct RestState {
     service: TransferService<TransferStoreBackend>,
+    submit_slots: Arc<Semaphore>,
+}
+
+impl RestState {
+    fn new(service: TransferService<TransferStoreBackend>) -> Self {
+        Self {
+            service,
+            submit_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SUBMITS)),
+        }
+    }
 }
 
 pub(crate) fn router(service: TransferService<TransferStoreBackend>) -> Router {
@@ -51,7 +70,7 @@ pub(crate) fn router(service: TransferService<TransferStoreBackend>) -> Router {
         .route("/api/transfer/jobs/:job_id/cancel", post(cancel_job))
         .route("/api/transfer/jobs/:job_id/retry", post(retry_job))
         .route("/api/transfer/tenants", get(list_tenants))
-        .with_state(RestState { service })
+        .with_state(RestState::new(service))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -95,6 +114,20 @@ impl ApiError {
     fn conflict(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
             message: message.into(),
         }
     }
@@ -325,65 +358,134 @@ async fn submit_job(
             .map_err(|_| ApiError::bad_request(format!("invalid file list path: {file}")))?;
         reject_relative_segments(&path).map_err(|err| ApiError::bad_request(err.to_string()))?;
     }
-    let target_path = state
-        .service
-        .default_target_for_source(kind, body.source_path.trim())
-        .map_err(ApiError::from_fs)?;
+    let source_path = body.source_path.trim().to_string();
     let overwrite = body.overwrite.unwrap_or(true);
     let submitter = body
         .submitter
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "http-api".to_string());
     let tenant = body.tenant.unwrap_or_default();
-    let mut command = TransferCommand {
-        kind,
-        source_path: body.source_path.trim().to_string(),
-        target_path: target_path.trim().to_string(),
-        client_request_id: TransferCommand::default_client_request_id_with_overwrite(
-            kind,
-            body.source_path.trim(),
-            target_path.trim(),
-            overwrite,
-        ),
-        submitter: submitter.clone(),
-        tenant: tenant.clone(),
-        options: std::collections::BTreeMap::new(),
-        files: files.clone(),
+    let force = body.force;
+    let file_count = files.len();
+    let service = state.service.clone();
+    let permit = match state.submit_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            // The blocking pool is the same one the data path uses, so a full
+            // submit queue is rejected instead of queueing indefinitely.
+            return Err(ApiError::unavailable(
+                "transfer submit queue is full; retry shortly",
+            ));
+        }
     };
-    if let Some(digest) = command.files_digest() {
-        command.client_request_id = format!("{}_files_{digest}", command.client_request_id);
-    }
-    command.set_overwrite(overwrite);
 
-    let existing = state
-        .service
-        .get_transfer_by_request(&submitter, &command.client_request_id)
-        .map_err(ApiError::from_fs)?;
-    let command_bytes = serde_json::to_vec(&command)
-        .map_err(|err| ApiError::bad_request(format!("invalid command: {err}")))?;
-    let req = SubmitTransferRequest {
-        kind: kind as i32,
-        source_path: command.source_path.clone(),
-        target_path: command.target_path.clone(),
-        client_request_id: command.client_request_id.clone(),
-        submitter: command.submitter.clone(),
-        tenant: command.tenant.clone(),
-        command: command_bytes,
-        // Version 1 servers drop the files field and would load the whole root.
-        protocol_version: Some(if files.is_empty() { 1 } else { 2 }),
+    // SubmitTransfer is synchronous and may refresh the cluster snapshot or
+    // fetch a status through a blocking helper, so keep it off the Tokio
+    // worker threads. The blocking task cannot be cancelled: a client that
+    // gives up still leaves the job (or its retry) to complete, and the job
+    // exists once it is accepted.
+    let submitted = tokio::time::timeout(
+        SUBMIT_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            // Hold the slot until the blocking work really finishes, not just
+            // until the HTTP caller stops waiting.
+            let _permit = permit;
+            let target_path = service
+                .default_target_for_source(kind, &source_path)
+                .map_err(ApiError::from_fs)?;
+            let base_request_id = TransferCommand::default_client_request_id_with_overwrite(
+                kind,
+                &source_path,
+                target_path.trim(),
+                overwrite,
+            );
+            let mut command = TransferCommand {
+                kind,
+                source_path: source_path.clone(),
+                target_path: target_path.trim().to_string(),
+                client_request_id: base_request_id.clone(),
+                submitter: submitter.clone(),
+                tenant: tenant.clone(),
+                options: std::collections::BTreeMap::new(),
+                files,
+            };
+            if let Some(digest) = command.files_digest() {
+                command.client_request_id = format!(
+                    "{base_request_id}_files_{}_{digest}",
+                    TransferCommand::FILES_REQUEST_ID_VERSION
+                );
+            }
+            command.set_overwrite(overwrite);
+
+            let mut existing = service
+                .get_transfer_by_request(&submitter, &command.client_request_id)
+                .map_err(ApiError::from_fs)?;
+            if existing.is_none() {
+                if let Some(legacy_digest) = command.legacy_files_digest() {
+                    let legacy_request_id = format!("{base_request_id}_files_{legacy_digest}");
+                    let legacy_job = service
+                        .get_transfer_by_request(&submitter, &legacy_request_id)
+                        .map_err(ApiError::from_fs)?;
+                    if legacy_job.is_some() {
+                        // This retries a submit accepted before the digest was
+                        // versioned, so the row carries the unversioned request
+                        // id. Reuse it: submitting under the new id would create
+                        // a duplicate file-list transfer.
+                        log::info!(
+                            "transfer submit matched pre-upgrade request id {legacy_request_id} for submitter {submitter}"
+                        );
+                        command.client_request_id = legacy_request_id;
+                        existing = legacy_job;
+                    }
+                }
+            }
+            let command_bytes = serde_json::to_vec(&command)
+                .map_err(|err| ApiError::bad_request(format!("invalid command: {err}")))?;
+            let req = SubmitTransferRequest {
+                kind: kind as i32,
+                source_path: command.source_path.clone(),
+                target_path: command.target_path.clone(),
+                client_request_id: command.client_request_id.clone(),
+                submitter: command.submitter.clone(),
+                tenant: command.tenant.clone(),
+                command: command_bytes,
+                // Version 1 servers drop the files field and would load the whole root.
+                protocol_version: Some(if command.files.is_empty() { 1 } else { 2 }),
+            };
+            let mut job = service.submit_transfer(req).map_err(ApiError::from_fs)?;
+            let mut created = existing.is_none();
+            if force && job.state.is_terminal() {
+                job = service
+                    .retry_transfer(&job.job_id)
+                    .map_err(ApiError::from_fs)?;
+                created = true;
+            }
+            Ok::<_, ApiError>((job, created))
+        }),
+    )
+    .await;
+    let (job, created) = match submitted {
+        Ok(Ok(result)) => result?,
+        Ok(Err(err)) => {
+            // JoinError's Display carries the panic payload; log it instead of
+            // echoing internals to the client.
+            log::error!("transfer submit task failed: {err}");
+            let message = if err.is_panic() {
+                "transfer submit failed"
+            } else {
+                "transfer submit was cancelled"
+            };
+            return Err(ApiError::internal(message));
+        }
+        Err(_) => {
+            log::warn!("transfer submit timed out after {:?}", SUBMIT_TIMEOUT);
+            return Err(ApiError::unavailable(format!(
+                "transfer submit timed out after {}s; retry shortly",
+                SUBMIT_TIMEOUT.as_secs()
+            )));
+        }
     };
-    let mut job = state
-        .service
-        .submit_transfer(req)
-        .map_err(ApiError::from_fs)?;
-    let mut created = existing.is_none();
-    if body.force && job.state.is_terminal() {
-        job = state
-            .service
-            .retry_transfer(&job.job_id)
-            .map_err(ApiError::from_fs)?;
-        created = true;
-    }
+
     let status = if created {
         StatusCode::ACCEPTED
     } else {
@@ -395,7 +497,7 @@ async fn submit_job(
             job_id: job.job_id,
             run_id: job.run_id,
             state: state_name(job.state as i32),
-            files: files.len(),
+            files: file_count,
             created,
         }),
     )
@@ -1105,7 +1207,7 @@ mod tests {
             updated_at: 1,
         });
         let service = TransferService::with_cache(store.clone(), cache, Duration::from_secs(60));
-        let state = RestState { service };
+        let state = RestState::new(service);
 
         let make_request = || {
             let mut headers = HeaderMap::new();
@@ -1138,6 +1240,23 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].target_path, "/data/dir/a.parquet");
 
+        // A submit storm that exhausts the blocking-pool budget is rejected
+        // instead of queueing indefinitely.
+        let held: Vec<_> = (0..MAX_CONCURRENT_SUBMITS)
+            .map(|_| state.submit_slots.clone().try_acquire_owned().unwrap())
+            .collect();
+        let (query, headers, body) = make_request();
+        let err = submit_job(State(state.clone()), query, headers, body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            err.message.contains("retry shortly"),
+            "unexpected message: {}",
+            err.message
+        );
+        drop(held);
+
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::CONTENT_TYPE,
@@ -1155,6 +1274,205 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("file list is empty"));
+    }
+
+    #[tokio::test]
+    async fn submit_job_matches_a_pre_upgrade_file_list_request_id() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::MountInfo;
+        use curvine_runtime::common::Utils;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo {
+                ufs_path: "s3://bucket/dir".to_string(),
+                cv_path: "/data/dir".to_string(),
+                ..Default::default()
+            }],
+            workers: Vec::new(),
+            updated_at: 1,
+        });
+        let service = TransferService::with_cache(store.clone(), cache, Duration::from_secs(60));
+
+        // Reproduce a submit accepted before the digest was versioned: it
+        // persisted the request id built from the "\n"-joined digest.
+        let files = vec![
+            "s3://bucket/dir/a.parquet".to_string(),
+            "s3://bucket/dir/b.parquet".to_string(),
+        ];
+        let base_request_id = TransferCommand::default_client_request_id_with_overwrite(
+            TransferKind::Load,
+            "s3://bucket/dir",
+            "/data/dir",
+            true,
+        );
+        let legacy_request_id = format!("{base_request_id}_files_{}", Utils::md5(files.join("\n")));
+        let mut command = TransferCommand {
+            kind: TransferKind::Load,
+            source_path: "s3://bucket/dir".to_string(),
+            target_path: "/data/dir".to_string(),
+            client_request_id: legacy_request_id.clone(),
+            submitter: "tester".to_string(),
+            tenant: String::new(),
+            options: Default::default(),
+            files: files.clone(),
+        };
+        command.set_overwrite(true);
+        let old_job = service
+            .submit_transfer(SubmitTransferRequest {
+                kind: TransferKind::Load as i32,
+                source_path: command.source_path.clone(),
+                target_path: command.target_path.clone(),
+                client_request_id: legacy_request_id,
+                submitter: command.submitter.clone(),
+                tenant: command.tenant.clone(),
+                command: serde_json::to_vec(&command).unwrap(),
+                protocol_version: Some(2),
+            })
+            .unwrap();
+
+        let state = RestState::new(service);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let body = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "source_path": "s3://bucket/dir",
+                "submitter": "tester",
+                "files": files,
+            }))
+            .unwrap(),
+        );
+        let response = submit_job(State(state), Query(StdHashMap::new()), headers, body)
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let jobs = store.list_active_transfers().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, old_job.job_id);
+    }
+
+    #[tokio::test]
+    async fn submit_job_unmounted_source_returns_bad_request() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::MountInfo;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo {
+                ufs_path: "s3://bucket/dir".to_string(),
+                cv_path: "/data/dir".to_string(),
+                ..Default::default()
+            }],
+            workers: Vec::new(),
+            updated_at: 1,
+        });
+        let service = TransferService::with_cache(store, cache, Duration::from_secs(60));
+        let state = RestState::new(service);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let body = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "source_path": "s3://other-bucket/a.parquet",
+                "submitter": "tester"
+            }))
+            .unwrap(),
+        );
+
+        let err = submit_job(State(state), Query(StdHashMap::new()), headers, body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(
+            err.message.contains("No mount found"),
+            "unexpected message: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_job_with_an_unavailable_mount_snapshot_is_not_a_bad_request() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_net::net::InetAddr;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        // No snapshot yet and no reachable master: the refresh this triggers
+        // fails fast on the closed port, which is the transient case.
+        let mut conf = ClusterConf::default();
+        conf.client.master_addrs = vec![InetAddr::new("127.0.0.1", 1)];
+        conf.client.rpc_retry_max_duration_ms = 1;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(conf, rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        let service = TransferService::with_cache(store, cache, Duration::from_secs(60));
+        let state = RestState::new(service);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let body = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "source_path": "s3://bucket/a.parquet",
+                "submitter": "tester"
+            }))
+            .unwrap(),
+        );
+
+        let err = submit_job(State(state), Query(StdHashMap::new()), headers, body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            !err.message.contains("No mount found"),
+            "an unavailable snapshot must not be reported as an unmounted source: {}",
+            err.message
+        );
     }
 
     #[test]

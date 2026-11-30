@@ -299,9 +299,9 @@ pub async fn fs_list(
     // Existing Curvine entries. List the literal path: `[` and `*` are legal
     // Curvine file-name characters, not glob syntax.
     match fs.list_options_literal(&path, ListOptions::with_limit(list_limit)) {
-        Ok(statuses) => {
-            source_truncated |= statuses.len() > FS_LIST_MAX_ENTRIES;
-            for status in statuses {
+        Ok(result) => {
+            source_truncated |= result.has_more;
+            for status in result.statuses {
                 insert_entry(&mut entries, entry_from_status(&path, &status, "curvine"));
             }
         }
