@@ -15,8 +15,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::Query;
-use axum::routing::get;
+use axum::body::{to_bytes, Body};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
 
@@ -26,6 +30,7 @@ use curvine_core_error::err_box;
 use curvine_error::FsResult;
 use curvine_fault::FaultHttpControl;
 use curvine_model::{FileBlocks, FileStatus, FilesystemInfo, ListOptions, WorkerInfo};
+use curvine_raft::conf::JournalConfExt;
 use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::Runtime;
@@ -34,6 +39,7 @@ use futures::future::BoxFuture;
 
 use crate::master::fs::{MasterFilesystem, SessionSummary};
 use crate::master::meta::parse_glob_pattern;
+use crate::master::mount::MountManager;
 use crate::master::MasterMetrics;
 
 /// Small seam around the one RPC the standby overview needs, so the fallback
@@ -51,6 +57,7 @@ impl OverviewInfoSource for FsClient {
 #[derive(Clone)]
 pub struct MasterRouterHandler {
     fs: MasterFilesystem,
+    mount_manager: Arc<MountManager>,
     conf: ClusterConf,
     start_time: String,
     /// The same moment as `start_time` in milliseconds since the Unix epoch.
@@ -72,6 +79,7 @@ impl MasterRouterHandler {
     pub(crate) fn new(
         conf: ClusterConf,
         fs: MasterFilesystem,
+        mount_manager: Arc<MountManager>,
         metrics: &'static MasterMetrics,
         fault_http: FaultHttpControl,
         journal_store: RocksLogStorage,
@@ -100,6 +108,7 @@ impl MasterRouterHandler {
         };
         Self {
             fs,
+            mount_manager,
             conf,
             start_time: LocalTime::now_datetime(),
             start_time_ms: LocalTime::mills() as i64,
@@ -109,6 +118,27 @@ impl MasterRouterHandler {
             standby_client,
             render_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// The active master's web address, used by standbys to forward mutations.
+    fn leader_web_addr(&self) -> Option<String> {
+        if self.fs.master_monitor.is_serving() {
+            return None;
+        }
+        let leader_id = self
+            .fs
+            .master_monitor
+            .follower_readiness_snapshot()
+            .leader_id;
+        if self.conf.journal.node_id().ok() == Some(leader_id) {
+            return None;
+        }
+        self.conf
+            .journal
+            .journal_addrs
+            .iter()
+            .find(|peer| peer.id == leader_id)
+            .map(|peer| format!("http://{}:{}", peer.hostname, self.conf.master.web_port))
     }
 
     fn text_output(&self) -> FsResult<String> {
@@ -262,16 +292,9 @@ async fn overview(
     let master_state = format!("{:?}", fs.master_monitor.journal_state());
     // A standby master cannot serve writes; expose the leader's web address so the
     // Web UI can link to the active node. All masters share the configured web port.
-    let active_master_web_addr = if fs.master_monitor.is_active() {
-        None
-    } else {
-        let leader_id = fs.master_monitor.follower_readiness_snapshot().leader_id;
-        conf.journal
-            .journal_addrs
-            .iter()
-            .find(|peer| peer.id == leader_id)
-            .map(|peer| format!("{}:{}", peer.hostname, conf.master.web_port))
-    };
+    let active_master_web_addr = instance
+        .leader_web_addr()
+        .map(|addr| addr.strip_prefix("http://").unwrap_or(&addr).to_string());
 
     let mut res = json!({
         "cluster_id": conf.cluster_id,
@@ -444,14 +467,178 @@ async fn sessions(
     Ok(Json(instance.fs.session_summary()?))
 }
 
+/// Standbys cannot apply mount/free mutations, and every master serves the
+/// same web API, so proxy those requests to the active master instead of
+/// returning a misleading success or a `503` to the caller.
+async fn forward_mutation_to_leader(
+    State(instance): State<Arc<MasterRouterHandler>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let is_mutation = matches!(req.method(), &Method::POST | &Method::DELETE)
+        && (path == "/api/mounts" || path.starts_with("/api/mounts/") || path == "/api/fs/free");
+    if !is_mutation || instance.fs.master_monitor.is_serving() {
+        return next.run(req).await;
+    }
+
+    let Some(leader) = instance.leader_web_addr() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"message": "active master web address is not known"})),
+        )
+            .into_response();
+    };
+    let target = match req.uri().path_and_query() {
+        Some(pq) => format!("{leader}{pq}"),
+        None => leader,
+    };
+    let method = match reqwest::Method::from_bytes(req.method().as_str().as_bytes()) {
+        Ok(method) => method,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, format!("invalid method: {err}")).into_response()
+        }
+    };
+    let headers = req.headers().clone();
+    let body = match to_bytes(req.into_body(), 2 * 1024 * 1024).await {
+        Ok(body) => body,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid request body: {err}"),
+            )
+                .into_response()
+        }
+    };
+    let client = match reqwest::Client::builder().no_proxy().build() {
+        Ok(client) => client,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let mut outbound = client.request(method, &target).body(body);
+    for (name, value) in &headers {
+        if name == header::HOST || name == header::CONTENT_LENGTH {
+            continue;
+        }
+        if let Ok(value) = value.to_str() {
+            outbound = outbound.header(name.as_str(), value);
+        }
+    }
+    let upstream = match outbound.send().await {
+        Ok(response) => response,
+        Err(err) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"message": format!("active master request failed: {err}")})),
+            )
+                .into_response()
+        }
+    };
+    let status = StatusCode::from_u16(upstream.status().as_u16())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let upstream_headers = upstream.headers().clone();
+    let bytes = match upstream.bytes().await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("reading active master reply: {err}"),
+            )
+                .into_response()
+        }
+    };
+    let mut headers_out = HeaderMap::new();
+    for (name, value) in &upstream_headers {
+        if matches!(
+            name.as_str().to_ascii_lowercase().as_str(),
+            "content-length" | "transfer-encoding" | "connection"
+        ) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_str().as_bytes()),
+            HeaderValue::from_str(value.to_str().unwrap_or_default()),
+        ) {
+            headers_out.append(name, value);
+        }
+    }
+    let mut response = match Response::builder().status(status).body(Body::from(bytes)) {
+        Ok(response) => response,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("proxy response: {err}"),
+            )
+                .into_response()
+        }
+    };
+    for (name, value) in headers_out {
+        if let Some(name) = name {
+            response.headers_mut().append(name, value);
+        }
+    }
+    response
+}
+
 impl RouterHandler for MasterRouterHandler {
     fn router(&self) -> Router {
+        // Trust boundary: this router has no authentication layer, matching the
+        // existing master web API. The mount/free mutations below are therefore
+        // an admin surface on the master's private network, not a public API.
+        // Keep the master web port behind ClusterBoard/the internal network;
+        // do not expose it directly.
         let instance = Arc::new(self.clone());
         let conf = self.conf.clone();
         let router = Router::new()
             .route("/metrics", get(metrics))
             .route("/report", get(report))
             .route("/api/overview", get(overview))
+            .route(
+                "/api/mounts",
+                get(
+                    |Extension(instance): Extension<Arc<MasterRouterHandler>>| async move {
+                        crate::master::mount_http::mounts(&instance.mount_manager).await
+                    },
+                )
+                .post(
+                    |Extension(instance): Extension<Arc<MasterRouterHandler>>,
+                     Json(body): Json<crate::master::mount_http::MountBody>| async move {
+                        crate::master::mount_http::mount_add(&instance.mount_manager, body).await
+                    },
+                ),
+            )
+            .route(
+                "/api/mounts/:mount_id",
+                delete(
+                    |Extension(instance): Extension<Arc<MasterRouterHandler>>,
+                     Path(mount_id): Path<u32>| async move {
+                        crate::master::mount_http::mount_remove(&instance.mount_manager, mount_id)
+                            .await
+                    },
+                ),
+            )
+            .route(
+                "/api/fs/list",
+                get(
+                    |Extension(instance): Extension<Arc<MasterRouterHandler>>,
+                     Query(params): Query<HashMap<String, String>>| async move {
+                        crate::master::mount_http::fs_list(
+                            &instance.fs,
+                            &instance.mount_manager,
+                            &params,
+                        )
+                        .await
+                    },
+                ),
+            )
+            .route(
+                "/api/fs/free",
+                post(
+                    |Extension(instance): Extension<Arc<MasterRouterHandler>>,
+                     Json(body): Json<crate::master::mount_http::FreeBody>| async move {
+                        crate::master::mount_http::fs_free(&instance.fs, body).await
+                    },
+                ),
+            )
             .route("/api/config", get(|| async { Json(conf) }))
             .route("/api/browse", get(browse))
             .route("/api/block_locations", get(block_locations))
@@ -460,6 +647,10 @@ impl RouterHandler for MasterRouterHandler {
             .route("/get-dcm", get(get_dcm))
             .route("/remove-dcm", get(remove_dcm))
             .route("/api/sessions", get(sessions))
+            .layer(middleware::from_fn_with_state(
+                instance.clone(),
+                forward_mutation_to_leader,
+            ))
             .layer(Extension(instance));
 
         self.fault_http.mount(router)
