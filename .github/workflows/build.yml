@@ -118,15 +118,23 @@ jobs:
       - name: Check curvine-lancedb when dependency manifests change
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
+          # The checkout is depth 1, so `git show` on HEAD sees no parent and
+          # reports the whole tree as changed. Diff against the pushed-from
+          # commit instead; a new branch (all-zero `before`) or an unfetchable
+          # range falls through to checking rather than skipping.
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
             changed="$(git diff --name-only FETCH_HEAD HEAD)"
-          elif [ "${{ github.event_name }}" = "push" ]; then
-            changed="$(git show --pretty='' --name-only "$GITHUB_SHA")"
+          elif [ "${{ github.event_name }}" = "push" ] \
+            && [ -n "$PUSH_BEFORE_SHA" ] \
+            && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
+            && git fetch --no-tags --depth=1 origin "$PUSH_BEFORE_SHA" 2>/dev/null; then
+            changed="$(git diff --name-only FETCH_HEAD "$GITHUB_SHA")"
           else
             # Unknown change set (e.g. workflow_dispatch): check rather than skip.
             changed="Cargo.lock"
@@ -135,8 +143,11 @@ jobs:
           echo "Changed files:"
           printf '%s\n' "$changed"
 
+          # No -q here: grep exiting at the first match can SIGPIPE printf, and
+          # pipefail then turns a matching change set into a false skip. With
+          # output to /dev/null grep reads the whole list and exits 0 on a match.
           if printf '%s\n' "$changed" \
-            | grep -Eq '^(Cargo\.lock$|Cargo\.toml$|curvine-lancedb/|curvine-tests/Cargo\.toml$)'; then
+            | grep -E '^(Cargo\.lock$|Cargo\.toml$|curvine-lancedb/|curvine-tests/Cargo\.toml$)' >/dev/null; then
             cargo check -p curvine-lancedb --locked --jobs ${{ env.CARGO_BUILD_JOBS }}
           else
             echo "No dependency manifest or curvine-lancedb change; skipping"
