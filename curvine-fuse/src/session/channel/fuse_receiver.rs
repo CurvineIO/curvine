@@ -769,6 +769,108 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::{watch, Notify};
 
+    // #2682 made these operations required on `FileSystem`. The mocks below
+    // only need them to exist, so expand the unsupported stubs instead of
+    // recopying them into every impl. Mocks with real behavior skip the group
+    // they override.
+    macro_rules! unsupported_meta_ops {
+        () => {
+            async fn init(
+                &self,
+                op: crate::fs::operator::Init<'_>,
+            ) -> crate::FuseResult<crate::raw::fuse_abi::fuse_init_out> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn lookup(
+                &self,
+                op: crate::fs::operator::Lookup<'_>,
+            ) -> crate::FuseResult<crate::raw::fuse_abi::fuse_entry_out> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn get_attr(
+                &self,
+                op: crate::fs::operator::GetAttr<'_>,
+            ) -> crate::FuseResult<crate::raw::fuse_abi::fuse_attr_out> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn open(
+                &self,
+                op: crate::fs::operator::Open<'_>,
+            ) -> crate::FuseResult<crate::raw::fuse_abi::fuse_open_out> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn stat_fs(
+                &self,
+                op: crate::fs::operator::StatFs<'_>,
+            ) -> crate::FuseResult<crate::raw::fuse_abi::fuse_kstatfs> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn forget(&self, _op: crate::fs::operator::Forget<'_>) -> crate::FuseResult<()> {
+                Ok(())
+            }
+
+            async fn batch_forget(
+                &self,
+                _op: crate::fs::operator::BatchForget<'_>,
+            ) -> crate::FuseResult<()> {
+                Ok(())
+            }
+        };
+    }
+
+    macro_rules! unsupported_read_op {
+        () => {
+            async fn read(
+                &self,
+                op: crate::fs::operator::Read<'_>,
+                _reply: crate::session::FuseResponse,
+            ) -> crate::FuseResult<()> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+        };
+    }
+
+    macro_rules! unsupported_writeback_ops {
+        () => {
+            async fn write(
+                &self,
+                op: crate::fs::operator::Write<'_>,
+                _reply: crate::session::FuseResponse,
+            ) -> crate::FuseResult<()> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn flush(
+                &self,
+                op: crate::fs::operator::Flush<'_>,
+                _reply: crate::session::FuseResponse,
+            ) -> crate::FuseResult<()> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn release(
+                &self,
+                op: crate::fs::operator::Release<'_>,
+                _reply: crate::session::FuseResponse,
+            ) -> crate::FuseResult<()> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+
+            async fn fsync(
+                &self,
+                op: crate::fs::operator::FSync<'_>,
+                _reply: crate::session::FuseResponse,
+            ) -> crate::FuseResult<()> {
+                crate::err_fuse!(libc::ENOSYS, "{:?}", op)
+            }
+        };
+    }
+
     #[test]
     fn receiver_exits_when_shutdown_channel_closes() {
         let rt = Arc::new(AsyncRuntime::single());
@@ -886,18 +988,12 @@ mod tests {
     // Drive the real `dispatch_meta` to prove `operation_duration_us{status}`
     // comes from the stashed `op_status` (the FS result), not the send `IOResult`.
     mod dispatch_meta_integration {
-        use crate::err_fuse;
-        use crate::fs::operator::{
-            BatchForget, FSync, Flush, Forget, GetAttr, Init, Lookup, Open, Read, Release, StatFs,
-            Write,
-        };
         use crate::fs::TestFileSystem;
         use crate::fuse_metrics::{
             FuseMetrics, FuseReqCtx, FuseReqKind, FuseReqLabels, FuseReqStatus,
         };
         use crate::raw::fuse_abi::{
-            fuse_attr_out, fuse_entry_out, fuse_forget_in, fuse_fsync_in, fuse_getattr_in,
-            fuse_in_header, fuse_init_out, fuse_interrupt_in, fuse_kstatfs, fuse_open_out,
+            fuse_forget_in, fuse_fsync_in, fuse_getattr_in, fuse_in_header, fuse_interrupt_in,
             fuse_rename2_in,
         };
         use crate::session::{FuseRequest, FuseResponse, FuseTask};
@@ -1020,53 +1116,9 @@ mod tests {
         }
 
         impl FileSystem for InterruptTrackingFileSystem {
-            async fn forget(&self, _op: Forget<'_>) -> FuseResult<()> {
-                Ok(())
-            }
-
-            async fn batch_forget(&self, _op: BatchForget<'_>) -> FuseResult<()> {
-                Ok(())
-            }
-
-            async fn init(&self, op: Init<'_>) -> FuseResult<fuse_init_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn lookup(&self, op: Lookup<'_>) -> FuseResult<fuse_entry_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn get_attr(&self, op: GetAttr<'_>) -> FuseResult<fuse_attr_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn open(&self, op: Open<'_>) -> FuseResult<fuse_open_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn stat_fs(&self, op: StatFs<'_>) -> FuseResult<fuse_kstatfs> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn read(&self, op: Read<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn write(&self, op: Write<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn flush(&self, op: Flush<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn release(&self, op: Release<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn fsync(&self, op: FSync<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
+            unsupported_meta_ops!();
+            unsupported_read_op!();
+            unsupported_writeback_ops!();
 
             async fn interrupt(&self, _op: crate::fs::operator::Interrupt<'_>) -> FuseResult<()> {
                 self.called.store(true, Ordering::SeqCst);
@@ -1360,53 +1412,9 @@ mod tests {
             polled: Arc<AtomicBool>,
         }
         impl FileSystem for BlockingSetlkwFs {
-            async fn forget(&self, _op: Forget<'_>) -> FuseResult<()> {
-                Ok(())
-            }
-
-            async fn batch_forget(&self, _op: BatchForget<'_>) -> FuseResult<()> {
-                Ok(())
-            }
-
-            async fn init(&self, op: Init<'_>) -> FuseResult<fuse_init_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn lookup(&self, op: Lookup<'_>) -> FuseResult<fuse_entry_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn get_attr(&self, op: GetAttr<'_>) -> FuseResult<fuse_attr_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn open(&self, op: Open<'_>) -> FuseResult<fuse_open_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn stat_fs(&self, op: StatFs<'_>) -> FuseResult<fuse_kstatfs> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn read(&self, op: Read<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn write(&self, op: Write<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn flush(&self, op: Flush<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn release(&self, op: Release<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn fsync(&self, op: FSync<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
+            unsupported_meta_ops!();
+            unsupported_read_op!();
+            unsupported_writeback_ops!();
 
             fn set_lkw(
                 &self,
@@ -2009,17 +2017,13 @@ mod tests {
     // double-replies. The per-test reply channel makes the `== 1` counts deterministic.
     mod stream_error_coverage {
         use crate::err_fuse;
-        use crate::fs::operator::{
-            BatchForget, FSync, Flush, Forget, GetAttr, Init, Lookup, Open, Read, Release, StatFs,
-            Write,
-        };
+        use crate::fs::operator::{FSync, Flush, Read, Release, Write};
         use crate::fs::FileSystem;
         use crate::fuse_metrics::{
             ActiveGuard, FuseMetrics, FuseReqCtx, FuseReqKind, FuseReqLabels,
         };
         use crate::raw::fuse_abi::{
-            fuse_attr_out, fuse_entry_out, fuse_flush_in, fuse_fsync_in, fuse_in_header,
-            fuse_init_out, fuse_kstatfs, fuse_open_out, fuse_read_in, fuse_release_in,
+            fuse_flush_in, fuse_fsync_in, fuse_in_header, fuse_read_in, fuse_release_in,
             fuse_write_in,
         };
         use crate::session::{FuseRequest, FuseResponse, FuseTask};
@@ -2043,33 +2047,7 @@ mod tests {
         // error. A dedicated mock lets the assertions pin EBADF on the wire.
         struct PreDispatchErrFs;
         impl FileSystem for PreDispatchErrFs {
-            async fn forget(&self, _op: Forget<'_>) -> FuseResult<()> {
-                Ok(())
-            }
-
-            async fn batch_forget(&self, _op: BatchForget<'_>) -> FuseResult<()> {
-                Ok(())
-            }
-
-            async fn init(&self, op: Init<'_>) -> FuseResult<fuse_init_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn lookup(&self, op: Lookup<'_>) -> FuseResult<fuse_entry_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn get_attr(&self, op: GetAttr<'_>) -> FuseResult<fuse_attr_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn open(&self, op: Open<'_>) -> FuseResult<fuse_open_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn stat_fs(&self, op: StatFs<'_>) -> FuseResult<fuse_kstatfs> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
+            unsupported_meta_ops!();
 
             async fn read(&self, _op: Read<'_>, _reply: FuseResponse) -> FuseResult<()> {
                 err_fuse!(ERRNO, "read: no handle")
@@ -2095,49 +2073,8 @@ mod tests {
         struct ReplyThenErrFs;
         #[cfg(not(debug_assertions))]
         impl FileSystem for ReplyThenErrFs {
-            async fn forget(&self, _op: Forget<'_>) -> FuseResult<()> {
-                Ok(())
-            }
-
-            async fn batch_forget(&self, _op: BatchForget<'_>) -> FuseResult<()> {
-                Ok(())
-            }
-
-            async fn init(&self, op: Init<'_>) -> FuseResult<fuse_init_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn lookup(&self, op: Lookup<'_>) -> FuseResult<fuse_entry_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn get_attr(&self, op: GetAttr<'_>) -> FuseResult<fuse_attr_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn open(&self, op: Open<'_>) -> FuseResult<fuse_open_out> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn stat_fs(&self, op: StatFs<'_>) -> FuseResult<fuse_kstatfs> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn write(&self, op: Write<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn flush(&self, op: Flush<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn release(&self, op: Release<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
-
-            async fn fsync(&self, op: FSync<'_>, _reply: FuseResponse) -> FuseResult<()> {
-                err_fuse!(libc::ENOSYS, "{:?}", op)
-            }
+            unsupported_meta_ops!();
+            unsupported_writeback_ops!();
 
             async fn read(&self, _op: Read<'_>, reply: FuseResponse) -> FuseResult<()> {
                 reply.send_rep::<(), crate::FuseError>(Ok(())).await?;
