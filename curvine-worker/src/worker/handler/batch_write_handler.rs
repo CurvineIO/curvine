@@ -18,7 +18,7 @@ use crate::worker::handler::WriteHandler;
 use crate::worker::storage::BlockWriteContext;
 use curvine_core_error::err_box;
 use curvine_core_error::CommonResult;
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_fs_api::RpcCode;
 use curvine_io::DataSlice;
 use curvine_model::{ExtendedBlock, ProtoUtils};
@@ -103,17 +103,25 @@ impl BatchWriteHandler {
         self.rollback_batch_with_evidence(start, &uncertain);
     }
 
-    /// Per-sibling sticky uncertain flags; a missing handle reads as certain.
+    /// Per-sibling evidence: the handle's sticky uncertain flag, or a raw meta
+    /// the write path already quarantined. A missing handle reads as certain.
     fn uncertain_evidence(&self) -> Vec<bool> {
-        self.file
-            .as_ref()
-            .map(|files| {
-                files
-                    .iter()
-                    .map(|file| file.as_ref().is_some_and(|f| f.has_uncertain_writes()))
-                    .collect()
+        let (Some(files), Some(contexts)) = (self.file.as_ref(), self.context.as_ref()) else {
+            return Vec::new();
+        };
+        files
+            .iter()
+            .zip(contexts.iter())
+            .map(|(file, context)| {
+                file.as_ref().is_some_and(|f| f.has_uncertain_writes())
+                    || self
+                        .store
+                        .get_raw_block_opt(context.block.id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| m.is_quarantined())
             })
-            .unwrap_or_default()
+            .collect()
     }
 
     /// [`Self::rollback_batch_from`] with the uncertain flags already read.
@@ -342,6 +350,8 @@ impl BatchWriteHandler {
             let Some(file) = file.as_mut() else { continue };
             if let Err(e) = file.flush() {
                 WriteHandler::record_write_error(self.write_handler.metrics, context.dir_id, &e);
+                // Pin now, while the handle is alive; do not rely on the rollback.
+                WriteHandler::quarantine_if_uncertain(&self.store, &context.block, file);
                 flush_error = Some(e);
                 break;
             }
@@ -364,6 +374,24 @@ impl BatchWriteHandler {
             .collect();
         for file in files.iter_mut() {
             file.take();
+        }
+
+        // Commit is all-or-nothing: an uncertain sibling anywhere refuses the
+        // batch before the first finalize, so nothing is published.
+        if commit {
+            let unpublishable: Vec<i64> = commit_blocks
+                .iter()
+                .zip(uncertain.iter())
+                .filter(|(_, &u)| u)
+                .map(|(block, _)| block.id)
+                .collect();
+            if !unpublishable.is_empty() {
+                self.rollback_batch_with_evidence(0, &uncertain);
+                return Err(FsError::io(std::io::Error::other(format!(
+                    "batch blocks {:?} write outcome uncertain, extent quarantined",
+                    unpublishable
+                ))));
+            }
         }
 
         for (i, block) in commit_blocks.into_iter().enumerate() {
@@ -521,6 +549,9 @@ impl BatchWriteHandler {
                         context.dir_id,
                         &e,
                     );
+                    // Batch stays open, but pin the extent now rather than
+                    // when (if) the client comes back.
+                    WriteHandler::quarantine_if_uncertain(&self.store, &context.block, file);
                     return Err(e.into());
                 }
             }
@@ -948,7 +979,7 @@ mod tests {
         Ok(())
     }
 
-    // ---- SPDK siblings: rollback by evidence ----
+    // ---- SPDK siblings: rollback by evidence, eager quarantine ----
 
     /// Writer fake. `uncertain` is the sticky flag as left by earlier writes;
     /// a failing flush sets it, as `SpdkBdev::spdk_flush` does on timeout.
@@ -1087,6 +1118,19 @@ mod tests {
             .build()
     }
 
+    fn flush_msg(req_id: i64) -> Message {
+        Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(req_id)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: true,
+                is_last: false,
+            })
+            .build()
+    }
+
     fn raw_state(store: &BlockStore, id: i64) -> CommonResult<Option<BlockState>> {
         Ok(store.get_raw_block_opt(id)?.map(|m| *m.state()))
     }
@@ -1096,6 +1140,39 @@ mod tests {
             flush_ok: true,
             uncertain: false,
         }
+    }
+
+    /// Standalone flush timeout pins that sibling at once; batch stays open.
+    #[test]
+    fn batch_flush_timeout_quarantines_the_sibling() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-flush-timeout",
+            vec![
+                ok(),
+                FakeIO {
+                    flush_ok: false,
+                    uncertain: true,
+                },
+                ok(),
+            ],
+        )?;
+        let available_before = store.read()?.available();
+
+        let err = handler.flush_batch(&flush_msg(7)).unwrap_err();
+        assert!(err.to_string().contains("flush timed out"), "{err}");
+
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 1)?, Some(BlockState::Writing));
+        assert_eq!(raw_state(&store, 3)?, Some(BlockState::Writing));
+        assert_eq!(
+            store.read()?.available(),
+            available_before,
+            "quarantine keeps the extent reserved"
+        );
+        assert!(handler.context.is_some(), "batch stays open");
+        assert!(!handler.is_commit);
+        assert!(!handler.rolled_back);
+        Ok(())
     }
 
     /// Flush timeout inside Complete: uncertain sibling quarantined, others freed.
@@ -1154,6 +1231,33 @@ mod tests {
         Ok(())
     }
 
+    /// Same flag on Complete: never finalized; flag on sibling 1 so nothing is.
+    #[test]
+    fn complete_quarantines_uncertain_sibling_after_successful_flush() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-complete-uncertain",
+            vec![
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                },
+                ok(),
+                ok(),
+            ],
+        )?;
+
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("uncertain"), "{err}");
+
+        assert_eq!(raw_state(&store, 1)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 2)?, None);
+        assert_eq!(raw_state(&store, 3)?, None);
+        assert!(handler.rolled_back);
+        Ok(())
+    }
+
     /// A sibling another writer finalized is committed state: rollback skips it.
     #[test]
     fn rollback_leaves_a_sibling_finalized_by_another_writer() -> CommonResult<()> {
@@ -1177,6 +1281,53 @@ mod tests {
         );
         assert!(store.get_block(1).is_err());
         assert!(store.get_block(3).is_err());
+        Ok(())
+    }
+
+    /// Flag on sibling 2 (not the first): Complete must refuse before the
+    /// first finalize, so sibling 1 is freed, not published.
+    #[test]
+    fn complete_with_uncertain_later_sibling_finalizes_nothing() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch(
+            "batch-complete-uncertain-later",
+            vec![
+                ok(),
+                FakeIO {
+                    flush_ok: true,
+                    uncertain: true,
+                },
+                ok(),
+            ],
+        )?;
+
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("[2]"), "names the sibling: {err}");
+
+        assert_eq!(raw_state(&store, 1)?, None, "must not be published");
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 3)?, None);
+        assert!(handler.rolled_back);
+        Ok(())
+    }
+
+    /// Sibling 2 already quarantined in the raw meta (eager quarantine from an
+    /// earlier write), fresh handle with no flag: evidence still says
+    /// uncertain, Complete is refused, the sibling stays pinned.
+    #[test]
+    fn raw_quarantined_sibling_counts_as_uncertain_evidence() -> CommonResult<()> {
+        let (store, mut handler) = spdk_batch("batch-raw-quarantined", vec![ok(), ok(), ok()])?;
+        store.abort_block_uncertain(&spdk_block(2, SPDK_BLOCK))?;
+
+        assert_eq!(handler.uncertain_evidence(), vec![false, true, false]);
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("[2]"), "{err}");
+        assert_eq!(raw_state(&store, 1)?, None);
+        assert_eq!(raw_state(&store, 2)?, Some(BlockState::Quarantined));
+        assert_eq!(raw_state(&store, 3)?, None);
         Ok(())
     }
 
@@ -1219,9 +1370,9 @@ mod tests {
         Ok(())
     }
 
-    /// Finalize fails at sibling 2 (gone behind the handler's back) after
-    /// sibling 1 was committed; flagged sibling 3 is quarantined by the
-    /// flags read before the handles were taken, not freed.
+    /// Sibling 2 is gone (its finalize would fail) and sibling 3 is flagged:
+    /// the flag refuses the batch before sibling 1 is published, so 1 is
+    /// freed, not finalized; 3 is pinned by the pre-read flags.
     #[test]
     fn finalize_error_at_later_index_quarantines_flagged_remaining_sibling() -> CommonResult<()> {
         let (store, mut handler) = spdk_batch(
@@ -1238,13 +1389,16 @@ mod tests {
         store.abort_block(&spdk_block(2, 0))?;
         assert_eq!(raw_state(&store, 2)?, None);
 
-        assert!(handler.complete_batch(&spdk_commit_msg(7), true).is_err());
+        let err = handler
+            .complete_batch(&spdk_commit_msg(7), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("[3]"), "{err}");
         assert!(handler.rolled_back);
 
         assert_eq!(
             raw_state(&store, 1)?,
-            Some(BlockState::Finalized),
-            "committed before the failure"
+            None,
+            "refused before the first finalize: freed, not published"
         );
         assert_eq!(raw_state(&store, 2)?, None);
         assert_eq!(
