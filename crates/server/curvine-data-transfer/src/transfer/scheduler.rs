@@ -15,17 +15,17 @@
 use super::SchedulingPriority;
 use crate::common::UfsFactory;
 use crate::transfer::{
-    is_store_unavailable_error, transfer_failure_message, TaskDispatchContext, TaskPayloadBuilder,
-    TransferPlannedTasks, TransferPlanner, TransferRequeueUpdate, TransferStore,
-    TransferTaskStateUpdate,
+    is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
+    TaskDispatchContext, TaskPayloadBuilder, TransferPlannedTasks, TransferPlanner,
+    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 use curvine_config::TransferConf;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     summarize_transfer_tasks, TaskAttemptStart, TransferJobRecord, TransferKind, TransferLease,
-    TransferProgress, TransferState, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
-    TransferTaskState, WorkerInfo,
+    TransferPlanningProgress, TransferProgress, TransferState, TransferStateUpdate,
+    TransferTaskRecord, TransferTaskReport, TransferTaskState, WorkerInfo,
 };
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::RpcRuntime;
@@ -342,7 +342,48 @@ where
         // while planning (same owner/epoch for the whole plan), otherwise the
         // job is re-acquired with a new epoch and the plan is discarded,
         // restarting the listing from scratch.
-        let mut plan_fut = Box::pin(self.planner.plan(&job));
+        // Persist discovery progress on a separate task: a SQL store call must
+        // not block `plan_fut`, whose select loop also renews the planning lease.
+        // The channel coalesces bursts so the store only sees the latest update.
+        //
+        // Only the planner holding this lease reaches this code, and every
+        // store's `update_planning_progress` fences on job/run/owner/epoch,
+        // lease expiry, and state == Planning. This task is that planner's
+        // single writer, in order, so a second planner cannot interleave a
+        // lower counter within this lease; a later lease may legitimately
+        // start its discovery count again. No separate monotonic column is
+        // needed.
+        let (progress_tx, mut progress_rx) =
+            tokio::sync::mpsc::unbounded_channel::<TransferPlanningProgress>();
+        let progress_store = self.store.clone();
+        let progress_owner = lease.owner.clone();
+        let progress_lease = lease.clone();
+        let progress_task = tokio::spawn(async move {
+            while let Some(mut update) = progress_rx.recv().await {
+                while let Ok(next) = progress_rx.try_recv() {
+                    update = next;
+                }
+                if let Err(err) = progress_store.update_planning_progress(update.clone()) {
+                    warn!(
+                        "planning transfer {} could not persist discovery progress: {}",
+                        update.job_id, err
+                    );
+                }
+            }
+        });
+        let progress: PlanningProgressSink = Arc::new(move |progress: PlanningProgress| {
+            let update = TransferPlanningProgress {
+                job_id: progress_lease.job_id.clone(),
+                run_id: progress_lease.run_id,
+                owner: progress_owner.clone(),
+                lease_epoch: progress_lease.lease_epoch,
+                discovered_files: progress.discovered_files,
+                discovered_size: progress.discovered_size,
+                now_ms: now_ms(),
+            };
+            let _ = progress_tx.send(update);
+        });
+        let mut plan_fut = Box::pin(self.planner.plan(&job, Some(&progress)));
         let renew_every = planning_renew_interval(self.conf.lease_timeout);
         let mut renew = tokio::time::interval(renew_every);
         renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -404,6 +445,8 @@ where
             }
         };
         drop(plan_fut);
+        drop(progress);
+        let _ = progress_task.await;
         let planned = match planned {
             Ok(planned) => planned,
             Err(err @ FsError::InProgress(_)) => {

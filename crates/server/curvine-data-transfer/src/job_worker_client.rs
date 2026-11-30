@@ -27,6 +27,7 @@ use prost::Message as PMessage;
 ///
 /// The kind travels with the payload: the worker dispatches on it, so a
 /// hard-coded Load would send an Export task to the Load plugin.
+#[allow(dead_code)] // reached through the LoadExportPlanner payload builder
 pub(crate) fn legacy_load_task_request(
     kind: TransferKind,
     task: &TransferTaskInfo,

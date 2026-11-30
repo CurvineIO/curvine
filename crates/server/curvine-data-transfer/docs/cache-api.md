@@ -86,8 +86,11 @@ Response:
 | `skipped_files` / `skipped_size` | Incremental-load files and bytes skipped |
 | `update_time` / `message` | Last update timestamp and scheduler message |
 
-`planning` may report zero totals while a large directory is still being
-listed; do not treat that as a percentage.
+While `state=planning`, `total_files` and `total_size` are the number of source
+entries and bytes discovered so far, not the final plan; `message` is
+`planning transfer: discovered N files, X bytes`. They are replaced by the final
+task totals when planning completes. A newly started plan may still report zero
+until the first progress interval (1024 files or one second).
 
 ## Errors
 

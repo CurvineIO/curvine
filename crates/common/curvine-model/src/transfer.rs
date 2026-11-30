@@ -511,6 +511,17 @@ pub struct TransferStateUpdate {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferPlanningProgress {
+    pub job_id: String,
+    pub run_id: u64,
+    pub owner: String,
+    pub lease_epoch: u64,
+    pub discovered_files: u64,
+    pub discovered_size: i64,
+    pub now_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskAttemptStart {
     pub job_id: String,
     pub run_id: u64,
