@@ -393,8 +393,8 @@ impl Master {
                     },
                 );
                 let service = MasterServiceServer::from_arc(handler)
-                    .max_decoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES)
-                    .max_encoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES);
+                    .max_decoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES)
+                    .max_encoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES);
                 let shutting_down = embedded.clone();
                 let result = grpc_server
                     .add_service(health_service)

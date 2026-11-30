@@ -13,6 +13,11 @@ those jobs use the ORPC block path for Curvine file data.
 | Worker commands and replication coordination | 9005 | gRPC |
 | Standalone transfer coordination | 9010 | gRPC |
 
+Master metadata requests and responses support up to 64 MiB, including
+unpaginated `ListStatus` responses. Custom gRPC clients can use this range
+by setting their message limits to 64 MiB. Worker, transfer and Raft
+control messages use a 20 MiB limit.
+
 The worker advertises its ORPC endpoint through the existing `rpc_port` and
 its gRPC endpoint through `control_rpc_port`. For Raft, `journal.rpc_port`
 serves gRPC and `journal.snapshot_rpc_port` serves ORPC. Peers on different

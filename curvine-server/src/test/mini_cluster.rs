@@ -282,7 +282,9 @@ impl MiniCluster {
         let tls = grpc.client_tls(&addr.hostname)?;
         let endpoint = curvine_rpc::grpc::TransportConfig::default()
             .endpoint(grpc.uri(&addr.hostname, addr.port), tls.as_ref())?;
-        Ok(MasterServiceClient::new(endpoint.connect().await?))
+        Ok(MasterServiceClient::new(endpoint.connect().await?)
+            .max_decoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES)
+            .max_encoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES))
     }
 
     pub fn master_conf(&self) -> &ClusterConf {

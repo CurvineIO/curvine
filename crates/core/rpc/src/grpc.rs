@@ -26,6 +26,8 @@ pub const REQUEST_ID_METADATA: &str = "x-curvine-request-id";
 pub const REQUEST_MODE_METADATA: &str = "x-curvine-request-mode";
 /// Includes framing overhead above the largest supported 16 MiB data chunk.
 pub const MAX_MESSAGE_BYTES: usize = 20 * 1024 * 1024;
+/// Master metadata RPCs retain the legacy ORPC frame limit for unpaginated replies.
+pub const MAX_MASTER_MESSAGE_BYTES: usize = crate::message::MAX_FRAME_SIZE as usize;
 
 #[cfg(feature = "transport")]
 pub use tonic_health::server::health_reporter;

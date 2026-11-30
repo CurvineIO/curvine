@@ -46,7 +46,7 @@ impl StressEnv {
             .map_err(IOError::create)?;
         let channel = endpoint.connect().await.map_err(IOError::create)?;
         Ok(MasterServiceClient::new(channel)
-            .max_decoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES))
+            .max_decoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES)
+            .max_encoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES))
     }
 }

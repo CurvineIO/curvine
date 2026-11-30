@@ -250,8 +250,8 @@ impl GrpcMasterClient {
         let call = async {
             let channel = self.channel(peer).await.map_err(|error| (true, error))?;
             let client = MasterServiceClient::new(channel)
-                .max_decoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES)
-                .max_encoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES);
+                .max_decoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES)
+                .max_encoding_message_size(curvine_rpc::grpc::MAX_MASTER_MESSAGE_BYTES);
             match Self::invoke(client, msg).await {
                 Ok(response) => Ok(response),
                 Err(status) => {
