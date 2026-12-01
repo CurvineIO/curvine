@@ -475,7 +475,7 @@ impl MasterFilesystem {
                     Ok(())
                 }
             } else {
-                err_box!("Parent directory doesn't exist: {}", path.get_parent_path())
+                err_ext!(FsError::file_not_found(path.get_parent_path()))
             }
         } else {
             Ok(())
