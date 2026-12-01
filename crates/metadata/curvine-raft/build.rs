@@ -25,10 +25,10 @@ fn main() {
     fs::create_dir_all(&output).unwrap();
 
     let src = vec!["raft.proto"];
-    let build = prost_build::Config::new();
-    tonic_prost_build::configure()
+    let mut build = prost_build::Config::new();
+    build
         .out_dir(&output)
-        .file_descriptor_set_path(std::path::PathBuf::from(&output).join("descriptor.bin"))
-        .compile_with_config(build, &src, &["proto/", ""])
+        .extern_path(".eraftpb", "::raft::eraftpb")
+        .compile_protos(&src, &["proto/", ""])
         .unwrap();
 }

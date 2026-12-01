@@ -20,13 +20,14 @@ use curvine_error::FsResult;
 use curvine_fs_api::{Path, Writer};
 use curvine_io::DataSlice;
 use curvine_model::FileStatus;
+use curvine_rpc::handler::FrameBuf;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use std::sync::Arc;
 
 pub struct LibFsWriter {
     pub(crate) rt: Arc<Runtime>,
     pub(crate) inner: UnifiedWriter,
-    pub(crate) buf: BytesMut,
+    pub(crate) buf: FrameBuf,
     pub(crate) chunk_size: usize,
     pub(crate) cur_chunk: Option<BytesMut>,
 }
@@ -36,7 +37,7 @@ impl LibFsWriter {
         Self {
             rt,
             inner: writer,
-            buf: BytesMut::new(),
+            buf: FrameBuf::new(conf.client.write_chunk_size * conf.client.write_chunk_num),
             chunk_size: conf.client.write_chunk_size,
             cur_chunk: None,
         }
@@ -50,9 +51,7 @@ impl LibFsWriter {
         if self.cur_chunk.is_some() {
             return err_box!("chunk already allocated");
         }
-        self.buf.reserve(self.chunk_size);
-        self.buf.resize(self.chunk_size, 0);
-        let chunk = self.buf.split_to(self.chunk_size);
+        let chunk = self.buf.take_exact(self.chunk_size);
         Ok(self.cur_chunk.insert(chunk))
     }
 

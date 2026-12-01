@@ -38,17 +38,17 @@
 
 #![cfg(all(target_os = "linux", feature = "fault-injection"))]
 
-#[path = "common/master_leadership.rs"]
-mod master_leadership;
-
 use curvine_client_core::file::CurvineFileSystem;
 use curvine_config::ClusterConf;
 use curvine_core_error::CommonResult;
 use curvine_fault::{FaultController, FaultHttpController, FaultRuleBuilder};
-use curvine_fs_api::Path as FsPath;
+use curvine_fs_api::{Path as FsPath, RpcCode};
+use curvine_proto::GetFilesystemInfoRequest;
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::raft::storage::{PeerStorage, RocksLogStorage};
 use curvine_raft::raft::{RaftClient, RaftNode};
+use curvine_rpc::client::RpcClient;
+use curvine_rpc::message::{MessageBuilder, INIT_SEQ_ID};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_server::master::journal::{JournalLoader, JournalSystem};
 use std::collections::HashSet;
@@ -384,11 +384,10 @@ impl Drop for ClusterEnv {
 
 impl ClusterEnv {
     fn new(snapshot_entries: u64) -> Self {
-        let mut pool = PortPool::new(4);
+        let mut pool = PortPool::new(3);
         let rpc_port = pool.ports[0];
         let web_port = pool.ports[1];
         let raft_port = pool.ports[2];
-        let snapshot_port = pool.ports[3];
         pool.release();
 
         let root = std::env::temp_dir().join(format!(
@@ -401,14 +400,7 @@ impl ClusterEnv {
         let conf_path = root.join("master/curvine-cluster.toml");
         fs::write(
             &conf_path,
-            master_toml(
-                &root,
-                rpc_port,
-                web_port,
-                raft_port,
-                snapshot_port,
-                snapshot_entries,
-            ),
+            master_toml(&root, rpc_port, web_port, raft_port, snapshot_entries),
         )
         .unwrap();
 
@@ -598,7 +590,6 @@ fn master_toml(
     rpc_port: u16,
     web_port: u16,
     raft_port: u16,
-    snapshot_port: u16,
     snapshot_entries: u64,
 ) -> String {
     let meta_dir = toml_path(&root.join("master/meta"));
@@ -627,7 +618,6 @@ log = {{ level = "info", log_dir = "{log_dir}", file_name = "master.log" }}
 enable = true
 hostname = "127.0.0.1"
 rpc_port = {raft_port}
-snapshot_rpc_port = {snapshot_port}
 journal_dir = "{journal_dir}"
 group_name = "failpoint"
 io_threads = 1
@@ -638,7 +628,7 @@ raft_election_tick = 10
 retry_interval_secs = 1
 snapshot_entries = {snapshot_entries}
 snapshot_min_interval = "0ms"
-journal_addrs = [{{ id = 1, hostname = "127.0.0.1", port = {raft_port}, snapshot_port = {snapshot_port} }}]
+journal_addrs = [{{ id = 1, hostname = "127.0.0.1", port = {raft_port} }}]
 
 [client]
 hostname = "127.0.0.1"
@@ -760,10 +750,25 @@ fn watermarks(port: u16) -> Option<(i64, i64)> {
     ))
 }
 
+async fn leader_ready(conf: &ClusterConf) -> bool {
+    let Ok(rpc) = RpcClient::with_raw(&conf.client.master_addrs[0], &conf.client_rpc_conf()).await
+    else {
+        return false;
+    };
+    let request = MessageBuilder::new_rpc(RpcCode::GetFilesystemInfo)
+        .seq_id(INIT_SEQ_ID)
+        .proto_header(GetFilesystemInfoRequest::default())
+        .build();
+    matches!(
+        rpc.timeout_rpc(Duration::from_secs(2), request).await,
+        Ok(response) if response.is_success()
+    )
+}
+
 async fn wait_leader(env: &ClusterEnv, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
-        if master_leadership::leader_ready(&env.conf).await {
+        if leader_ready(&env.conf).await {
             return;
         }
         assert!(
@@ -997,11 +1002,10 @@ impl Drop for MultiClusterEnv {
 
 impl MultiClusterEnv {
     fn new(snapshot_entries: u64) -> Self {
-        let mut pool = PortPool::new(12);
+        let mut pool = PortPool::new(9);
         let rpc_ports = pool.ports[0..3].to_vec();
         let web_ports = pool.ports[3..6].to_vec();
         let raft_ports = pool.ports[6..9].to_vec();
-        let snapshot_ports = pool.ports[9..12].to_vec();
         pool.release();
 
         let root = std::env::temp_dir().join(format!(
@@ -1027,7 +1031,6 @@ impl MultiClusterEnv {
                     &rpc_ports,
                     &web_ports,
                     &raft_ports,
-                    &snapshot_ports,
                     snapshot_entries,
                 ),
             )
@@ -1097,7 +1100,6 @@ fn multi_master_toml(
     rpc_ports: &[u16],
     web_ports: &[u16],
     raft_ports: &[u16],
-    snapshot_ports: &[u16],
     snapshot_entries: u64,
 ) -> String {
     let meta_dir = toml_path(&dir.join("meta"));
@@ -1108,9 +1110,8 @@ fn multi_master_toml(
         .enumerate()
         .map(|(id, port)| {
             format!(
-                "{{ id = {}, hostname = \"127.0.0.1\", port = {port}, snapshot_port = {} }}",
-                id + 1,
-                snapshot_ports[id]
+                "{{ id = {}, hostname = \"127.0.0.1\", port = {port} }}",
+                id + 1
             )
         })
         .collect::<Vec<_>>()
@@ -1143,7 +1144,6 @@ log = {{ level = "info", log_dir = "{log_dir}", file_name = "master.log" }}
 enable = true
 hostname = "127.0.0.1"
 rpc_port = {raft_port}
-snapshot_rpc_port = {snapshot_port}
 journal_dir = "{journal_dir}"
 group_name = "failpoint-multi"
 io_threads = 1
@@ -1177,14 +1177,33 @@ master_addrs = [{masters}]
         rpc_port = rpc_ports[index],
         web_port = web_ports[index],
         raft_port = raft_ports[index],
-        snapshot_port = snapshot_ports[index],
     )
+}
+
+async fn find_leader_index(confs: &[ClusterConf]) -> Option<usize> {
+    for (index, conf) in confs.iter().enumerate() {
+        let Ok(rpc) =
+            RpcClient::with_raw(&conf.client.master_addrs[index], &conf.client_rpc_conf()).await
+        else {
+            continue;
+        };
+        let request = MessageBuilder::new_rpc(RpcCode::GetFilesystemInfo)
+            .seq_id(INIT_SEQ_ID)
+            .proto_header(GetFilesystemInfoRequest::default())
+            .build();
+        if let Ok(response) = rpc.timeout_rpc(Duration::from_secs(2), request).await {
+            if response.is_success() {
+                return Some(index);
+            }
+        }
+    }
+    None
 }
 
 async fn wait_multi_leader(env: &MultiClusterEnv, timeout: Duration) -> usize {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(index) = master_leadership::leader_index(&env.confs).await {
+        if let Some(index) = find_leader_index(&env.confs).await {
             return index;
         }
         assert!(
@@ -1243,7 +1262,7 @@ async fn prepare_multi_baseline(env: &MultiClusterEnv, rt: &Arc<Runtime>) -> Cur
     // a Ready that also carries a soft-state change. A few spaced warmup writes
     // give it later Readys to cross the entry threshold.
     for index in 0..3 {
-        let path = FsPath::from_str(format!("/fp/warmup-{index}")).unwrap();
+        let path = FsPath::from_str(&format!("/fp/warmup-{index}")).unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(5), fs.mkdir(&path, true)).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
@@ -1261,7 +1280,7 @@ async fn multi_trigger(fs: &CurvineFileSystem, web_ports: &[u16]) {
     // snapshot skips one opportunity, then catches the next entry that pushes
     // the op-id delta past `snapshot_entries`.
     for index in 0..6 {
-        let path = FsPath::from_str(format!("/fp/trigger-{index}")).unwrap();
+        let path = FsPath::from_str(&format!("/fp/trigger-{index}")).unwrap();
         let result = tokio::time::timeout(Duration::from_secs(5), fs.mkdir(&path, true)).await;
         println!("trigger {index}: {result:?}");
         tokio::time::sleep(Duration::from_millis(150)).await;
