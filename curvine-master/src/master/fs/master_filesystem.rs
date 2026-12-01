@@ -6736,6 +6736,78 @@ mod tests {
         );
     }
 
+    /// A full report through `block_report` that omits the quarantined block
+    /// prunes the marker via the submitted reconcile job.
+    #[test]
+    fn full_block_report_through_block_report_prunes_unreported_quarantine_marker() {
+        let fs = test_fs("quarantine-full-report-e2e");
+        let quarantined_id = replication_file(&fs, "/quarantine-full-report-e2e-a.log");
+        let kept_id = replication_file(&fs, "/quarantine-full-report-e2e-b.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(kept_id, BlockLocation::with_id(200))
+            .unwrap();
+
+        fs.block_report(
+            BlockReportList {
+                report_id: 0,
+                batch_index: None,
+                cluster_id: "curvine".into(),
+                worker_id: 200,
+                full_report: false,
+                total_len: 0,
+                blocks: vec![BlockReportInfo::with_quarantined(
+                    quarantined_id,
+                    StorageType::SpdkDisk,
+                    0,
+                )],
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(quarantined_id),
+            vec![200]
+        );
+
+        // 200's full report no longer lists the block.
+        fs.block_report(
+            BlockReportList {
+                report_id: 1,
+                batch_index: None,
+                cluster_id: "curvine".into(),
+                worker_id: 200,
+                full_report: true,
+                total_len: 1,
+                blocks: vec![BlockReportInfo::new(
+                    kept_id,
+                    BlockReportStatus::Finalized,
+                    StorageType::SpdkDisk,
+                    0,
+                )],
+            },
+            None,
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fs.full_block_reconciles.lock().contains_key(&200) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "full block report reconcile for worker 200 timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            fs.worker_manager
+                .read()
+                .quarantined_workers(quarantined_id)
+                .is_empty(),
+            "the full report omitting the block must prune 200's marker"
+        );
+        assert_eq!(location_ids(&fs, kept_id), vec![100, 200]);
+    }
+
     /// Incremental Quarantined invalidates a pending reconcile that would prune the new marker.
     #[test]
     fn quarantined_report_invalidates_pending_full_report_reconcile() {
