@@ -7,8 +7,9 @@
 # safe to paste into an issue. Use --show-match only on your own terminal.
 #
 # Exit codes: 0 PASS, 1 BLOCK (S0/S1), 3 REVIEW (S2 only), 2 usage or scan error.
-# A scan error (payload missing/unreadable, python3 unavailable, failed git command)
-# exits 2: the gate must fail closed, never report PASS for content it did not scan.
+# A scan error (payload missing/unreadable, python3 unavailable, failed git command,
+# unreadable file content) exits 2: the gate must fail closed, never report PASS for
+# content it did not scan.
 set -uo pipefail
 
 usage() {
@@ -34,7 +35,8 @@ Environment:
   CV_SKIP_PATHS                  extra skip regex for paths
 
 Exit codes: 0 PASS, 1 BLOCK (S0/S1), 3 REVIEW (S2 only), 2 usage or scan error
-(payload missing/unreadable, python3 unavailable, git command failed).
+(payload missing/unreadable, python3 unavailable, git command failed, content
+unreadable while scanning).
 USAGE
 }
 
@@ -129,7 +131,10 @@ def entropy(s):
 try:
     fh = open(PATH, "r", errors="ignore")
 except OSError:
-    sys.exit(0)
+    # A file that stats as regular and readable can still fail on open/read (EIO on a
+    # procfs special file, a broken mount). Exit non-zero so the caller reports a
+    # scan error instead of reporting that no high-entropy string was found.
+    sys.exit(3)
 
 with fh:
     for lineno, line in enumerate(fh, 1):
@@ -195,7 +200,7 @@ skipped() {
 }
 
 scan_file() {
-  local path="$1" display="$2" rule sev label re out ln text
+  local path="$1" display="$2" rule sev label re out ln text hits probe_rc
   # -e follows symlinks, so a named payload that is absent (or a broken symlink)
   # still fails closed. A path git lists but that has no bytes to grep - tracked
   # symlink to a directory, fifo, device - is skipped instead of reported.
@@ -211,6 +216,15 @@ scan_file() {
   skipped "$display" && return 0
   while IFS='|' read -r sev label re; do
     [[ -z "$sev" || "$sev" == \#* ]] && continue
+    # Capture the matches in this shell so a grep failure (rc > 1) is reported
+    # instead of reading as "no match". A stat-able file can still fail to read:
+    # a procfs special file such as /proc/self/mem returns EIO.
+    hits="$(grep -E -n -I --binary-files=without-match -e "$re" -- "$path" 2>/dev/null)"
+    probe_rc=$?
+    if [[ $probe_rc -gt 1 ]]; then
+      scan_error "grep failed (rc=$probe_rc) on $label: $display"
+      return 1
+    fi
     while IFS= read -r out; do
       [[ -z "$out" ]] && continue
       ln="${out%%:*}"
@@ -234,7 +248,7 @@ scan_file() {
           ;;
       esac
       report "$lsev" "$label" "$display:$ln" "$text"
-    done < <(grep -E -n -I --binary-files=without-match -e "$re" -- "$path" 2>/dev/null)
+    done <<< "$hits"
   done <<< "$RULES"
 
   # Entropy stage: opaque credentials that no name-based rule can catch
@@ -244,7 +258,15 @@ scan_file() {
     scan_error "python3 not available, entropy stage skipped: $display"
     return 1
   fi
-  local ctx_re='[Cc]redential|[Aa]ccess|[Ss]ecret|[Tt]oken|[Pp]assword|[Aa]uth|[Kk]ey|\bAK\b|\bSK\b'
+  local ctx_re='[Cc]redential|[Aa]ccess|[Ss]ecret|[Tt]oken|[Pp]assword|[Aa]uth|[Kk]ey|\bAK\b|\bSK\b' entropy_out
+  # Same reasoning as the grep stage: an unreadable payload makes the snippet
+  # exit non-zero, which must not read as "no high-entropy string here".
+  entropy_out="$(python3 -c "$ENTROPY_PY" "$path" 2>/dev/null)"
+  probe_rc=$?
+  if [[ $probe_rc -ne 0 ]]; then
+    scan_error "entropy stage failed (rc=$probe_rc): $display"
+    return 1
+  fi
   while IFS= read -r out; do
     [[ -z "$out" ]] && continue
     local ctx_text
@@ -259,7 +281,7 @@ scan_file() {
     else
       report "S2" "high-entropy-string" "$display:$out" ""
     fi
-  done < <(python3 -c "$ENTROPY_PY" "$path" 2>/dev/null)
+  done <<< "$entropy_out"
 }
 
 scan_history() {
@@ -271,8 +293,42 @@ scan_history() {
   fi
 }
 
-staged_files() {
-  git diff --cached --name-only --diff-filter=AM 2>/dev/null
+scan_staged() {
+  local files f
+  # Capture the list in this shell so a failing git command is reported as a scan
+  # error instead of reading as "nothing staged" (same shape as scan_range()).
+  if ! files="$(git diff --cached --name-only --diff-filter=AM 2>&1)"; then
+    scan_error "git diff --cached failed: $(printf '%s\n' "$files" | grep -v '^$' | head -n 1)"
+    return 0
+  fi
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "$tmpdir"' EXIT
+  # Scan the staged blobs (what git will actually commit), not the working tree:
+  # a key staged and then removed from the working copy would otherwise pass.
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    skipped "$f" && continue
+    mkdir -p "$tmpdir/$(dirname "$f")"
+    if ! git show ":$f" >"$tmpdir/$f" 2>/dev/null; then
+      scan_error "staged file not in the index: $f"
+      continue
+    fi
+    scan_file "$tmpdir/$f" "$f"
+  done <<< "$files"
+}
+
+scan_repo() {
+  local files f
+  # --repo is advisory, but a failing git ls-files is still a scan error: the empty
+  # list would otherwise read as a clean tree.
+  if ! files="$(git ls-files 2>&1)"; then
+    scan_error "git ls-files failed: $(printf '%s\n' "$files" | grep -v '^$' | head -n 1)"
+    return 0
+  fi
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    scan_file "$f" "$f"
+  done <<< "$files"
 }
 
 scan_range() {
@@ -304,20 +360,7 @@ case "$MODE" in
     scan_history "$HISTORY_LITERAL"
     ;;
   staged)
-    # Scan the staged blobs (what git will actually commit), not the working tree:
-    # a key staged and then removed from the working copy would otherwise pass.
-    tmpdir="$(mktemp -d)"
-    trap 'rm -rf "$tmpdir"' EXIT
-    while IFS= read -r f; do
-      [[ -z "$f" ]] && continue
-      skipped "$f" && continue
-      mkdir -p "$tmpdir/$(dirname "$f")"
-      if ! git show ":$f" >"$tmpdir/$f" 2>/dev/null; then
-        scan_error "staged file not in the index: $f"
-        continue
-      fi
-      scan_file "$tmpdir/$f" "$f"
-    done < <(staged_files)
+    scan_staged
     ;;
   range)
     [[ -z "$RANGE" ]] && { echo "--range needs a range like origin/main...HEAD" >&2; exit 2; }
@@ -328,10 +371,7 @@ case "$MODE" in
     scan_range "$RANGE"
     ;;
   repo)
-    while IFS= read -r f; do
-      [[ -z "$f" ]] && continue
-      scan_file "$f" "$f"
-    done < <(git ls-files 2>/dev/null)
+    scan_repo
     ;;
   content)
     if [[ ${#TARGETS[@]} -eq 0 ]]; then
