@@ -22,6 +22,9 @@ import type {
   TransferJobState,
   TransferJobsQuery,
   TransferJobsResponse,
+  TransferMount,
+  TransferSubmitRequest,
+  TransferSubmitResponse,
   TransferTasksResponse,
   TransferTenantsResponse,
 } from '@/lib/transfer-types'
@@ -199,6 +202,8 @@ export const api = {
   resyncStatus: (options?: RequestOptions) => request<ResyncTask[]>('/resync', options),
 
   /** Transfer API, served by a standalone transfer process. */
+  submitTransfer: (body: TransferSubmitRequest, options?: RequestOptions) =>
+    request<TransferSubmitResponse>('/transfer/jobs', { ...options, method: 'POST', body }),
   transferJobs: (query: TransferJobsQuery = {}, options?: RequestOptions) =>
     request<TransferJobsResponse>('/transfer/jobs', { ...options, query }),
   transferJob: (jobId: string, query: PageQuery = {}, options?: RequestOptions) =>
@@ -213,6 +218,9 @@ export const api = {
     }),
   transferTenants: (query: PageQuery = {}, options?: RequestOptions) =>
     request<TransferTenantsResponse>('/transfer/tenants', { ...options, query }),
+  /** Mount paths for the target preview; the transfer process sanitizes them. */
+  transferMounts: (options?: RequestOptions) =>
+    request<TransferMount[]>('/transfer/mounts', options),
   cancelTransfer: (jobId: string, options?: RequestOptions) =>
     request<TransferJobState>(`/transfer/jobs/${encodeURIComponent(jobId)}/cancel`, {
       ...options,
