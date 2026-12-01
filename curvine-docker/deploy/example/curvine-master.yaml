@@ -66,7 +66,6 @@ spec:
           ports:
             - containerPort: 8995
             - containerPort: 8996
-            - containerPort: 8999
             - containerPort: 9001
           volumeMounts:
           - name: curvine-conf

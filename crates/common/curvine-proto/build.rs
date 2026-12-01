@@ -27,7 +27,6 @@ fn main() {
         "transfer.proto",
         "mount.proto",
         "replication.proto",
-        "rpc.proto",
         "journal.proto",
     ];
 
@@ -41,12 +40,8 @@ fn main() {
 
     let mut build = prost_build::Config::new();
     build.type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]");
-    // Runtime crates construct channels; API crates need no HTTP server stack.
-    let proto_paths = proto_files.map(|name| proto_dir.join(name));
-    tonic_prost_build::configure()
-        .build_transport(false)
+    build
         .out_dir(&output)
-        .file_descriptor_set_path(PathBuf::from(&output).join("descriptor.bin"))
-        .compile_with_config(build, &proto_paths, &[proto_dir])
+        .compile_protos(&proto_files, &[proto_dir])
         .unwrap();
 }

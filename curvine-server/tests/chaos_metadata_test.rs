@@ -26,18 +26,17 @@
 //!   cargo test -p curvine-server --test chaos_metadata_test -- --ignored --nocapture
 
 #![cfg(target_os = "linux")]
-#![recursion_limit = "256"]
-
-#[path = "common/master_leadership.rs"]
-mod master_leadership;
 
 use curvine_client_core::file::CurvineFileSystem;
 use curvine_config::ClusterConf;
 use curvine_core_error::CommonResult;
-use curvine_fs_api::Path as FsPath;
+use curvine_fs_api::{Path as FsPath, RpcCode};
+use curvine_proto::GetFilesystemInfoRequest;
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::raft::storage::{PeerStorage, RocksLogStorage};
 use curvine_raft::raft::{RaftClient, RaftNode};
+use curvine_rpc::client::RpcClient;
+use curvine_rpc::message::{MessageBuilder, INIT_SEQ_ID};
 use curvine_runtime::common::FileUtils;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_server::master::journal::{JournalLoader, JournalSystem};
@@ -115,15 +114,15 @@ fn toml_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn raft_peers(ports: &[u16], snapshot_ports: &[u16]) -> String {
+fn raft_peers(ports: &[u16]) -> String {
     ports
         .iter()
         .enumerate()
         .map(|(i, port)| {
             format!(
-                "{{ id = {}, hostname = \"127.0.0.1\", port = {port}, snapshot_port = {} }}",
+                "{{ id = {}, hostname = \"127.0.0.1\", port = {} }}",
                 i + 1,
-                snapshot_ports[i]
+                port
             )
         })
         .collect::<Vec<_>>()
@@ -140,10 +139,10 @@ fn master_addrs(ports: &[u16]) -> String {
 
 fn master_toml(
     dir: &Path,
-    index: usize,
+    rpc_port: u16,
     web_port: u16,
+    raft_port: u16,
     raft_ports: &[u16],
-    snapshot_ports: &[u16],
     master_ports: &[u16],
 ) -> String {
     let meta_dir = toml_path(&dir.join("meta"));
@@ -168,7 +167,6 @@ log = {{ level = "info", log_dir = "{log_dir}", file_name = "master.log" }}
 enable = true
 hostname = "127.0.0.1"
 rpc_port = {raft_port}
-snapshot_rpc_port = {snapshot_port}
 journal_dir = "{journal_dir}"
 group_name = "chaos"
 io_threads = 1
@@ -190,21 +188,12 @@ rpc_retry_max_sleep_ms = 50
 rpc_timeout_ms = 3000
 master_addrs = [{masters}]
 "#,
-        rpc_port = master_ports[index],
-        raft_port = raft_ports[index],
-        snapshot_port = snapshot_ports[index],
-        peers = raft_peers(raft_ports, snapshot_ports),
+        peers = raft_peers(raft_ports),
         masters = master_addrs(master_ports),
     )
 }
 
-fn worker_toml(
-    dir: &Path,
-    rpc_port: u16,
-    web_port: u16,
-    control_port: u16,
-    master_ports: &[u16],
-) -> String {
+fn worker_toml(dir: &Path, rpc_port: u16, web_port: u16, master_ports: &[u16]) -> String {
     let data_dir = toml_path(&dir.join("data"));
     let log_dir = toml_path(&dir.join("logs"));
     format!(
@@ -216,7 +205,6 @@ cluster_id = "chaos"
 hostname = "127.0.0.1"
 rpc_port = {rpc_port}
 web_port = {web_port}
-control_rpc_port = {control_port}
 data_dir = ["[DISK:20GB]{data_dir}"]
 log = {{ level = "info", log_dir = "{log_dir}", file_name = "worker.log" }}
 
@@ -351,10 +339,30 @@ fn watermarks(port: u16) -> Option<(i64, i64)> {
     ))
 }
 
+async fn leader_index(confs: &[ClusterConf]) -> Option<usize> {
+    for (index, conf) in confs.iter().enumerate() {
+        let Ok(rpc) =
+            RpcClient::with_raw(&conf.client.master_addrs[index], &conf.client_rpc_conf()).await
+        else {
+            continue;
+        };
+        let request = MessageBuilder::new_rpc(RpcCode::GetFilesystemInfo)
+            .seq_id(INIT_SEQ_ID)
+            .proto_header(GetFilesystemInfoRequest::default())
+            .build();
+        if let Ok(response) = rpc.timeout_rpc(Duration::from_secs(2), request).await {
+            if response.is_success() {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
 async fn wait_leader(confs: &[ClusterConf], timeout: Duration) -> usize {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(index) = master_leadership::leader_index(confs).await {
+        if let Some(index) = leader_index(confs).await {
             return index;
         }
         assert!(Instant::now() < deadline, "no master became leader");
@@ -422,14 +430,12 @@ fn cluster_config() -> (
     Vec<u16>,
     Vec<u16>,
 ) {
-    let mut pool = PortPool::new(4 * MASTERS + 3);
+    let mut pool = PortPool::new(3 * MASTERS + 2);
     let master_rpc = pool.ports[0..MASTERS].to_vec();
     let master_web = pool.ports[MASTERS..2 * MASTERS].to_vec();
     let raft = pool.ports[2 * MASTERS..3 * MASTERS].to_vec();
-    let snapshots = pool.ports[3 * MASTERS..4 * MASTERS].to_vec();
-    let worker_rpc = pool.ports[4 * MASTERS];
-    let worker_web = pool.ports[4 * MASTERS + 1];
-    let worker_control = pool.ports[4 * MASTERS + 2];
+    let worker_rpc = pool.ports[3 * MASTERS];
+    let worker_web = pool.ports[3 * MASTERS + 1];
     pool.release();
 
     let root = TestDirectory(std::env::temp_dir().join(format!(
@@ -441,13 +447,20 @@ fn cluster_config() -> (
 
     let mut confs = Vec::new();
     let mut conf_paths = Vec::new();
-    for (index, &web_port) in master_web.iter().enumerate() {
+    for index in 0..MASTERS {
         let dir = root.0.join(format!("master-{index}"));
         fs::create_dir_all(dir.join("logs")).unwrap();
         let conf = dir.join("curvine-cluster.toml");
         fs::write(
             &conf,
-            master_toml(&dir, index, web_port, &raft, &snapshots, &master_rpc),
+            master_toml(
+                &dir,
+                master_rpc[index],
+                master_web[index],
+                raft[index],
+                &raft,
+                &master_rpc,
+            ),
         )
         .unwrap();
         confs.push(ClusterConf::from(conf.to_str().unwrap()).unwrap());
@@ -459,13 +472,7 @@ fn cluster_config() -> (
     let worker_conf = worker_dir.join("curvine-cluster.toml");
     fs::write(
         &worker_conf,
-        worker_toml(
-            &worker_dir,
-            worker_rpc,
-            worker_web,
-            worker_control,
-            &master_rpc,
-        ),
+        worker_toml(&worker_dir, worker_rpc, worker_web, &master_rpc),
     )
     .unwrap();
 
