@@ -68,7 +68,12 @@ impl MountTable {
     }
 
     pub fn restore_best_effort(&self) {
-        match self.fs_dir.read().get_mount_table() {
+        // Drop the fs_dir read guard before replace_with_mounts takes the
+        // mount-table write lock. add/update take the table lock first and then
+        // fs_dir.write(); holding fs_dir.read() across the table lock here
+        // would invert that order and can deadlock.
+        let mounts = self.fs_dir.read().get_mount_table();
+        match mounts {
             Ok(mounts) => {
                 if let Err(e) = self.replace_with_mounts(mounts) {
                     warn!("failed to restore mount table: {}", e);
@@ -111,20 +116,17 @@ impl MountTable {
         Ok(())
     }
 
-    // ufs maybe mounted already or has prefix overlap with existing mounts
+    // ufs maybe mounted already or has prefix overlap with existing mounts.
     pub fn exists(&self, ufs_path: &str) -> FsResult<bool> {
         let inner = self.read_inner()?;
-
-        // full match check
-        if inner.ufs2mountid.contains_key(ufs_path) {
-            return Ok(true);
-        }
-
-        Ok(false)
+        Ok(Self::exists_locked(&inner, ufs_path))
     }
 
-    pub fn check_conflict(&self, cv_path: &str, ufs_path: &str) -> FsResult<()> {
-        let inner = self.read_inner()?;
+    fn exists_locked(inner: &MountTableInner, ufs_path: &str) -> bool {
+        inner.ufs2mountid.contains_key(ufs_path)
+    }
+
+    fn check_conflict_locked(inner: &MountTableInner, cv_path: &str) -> FsResult<()> {
         for info in inner.mountid2entry.values() {
             if Path::has_prefix(cv_path, &info.cv_path) {
                 return err_box!("mount point {} is a prefix of {}", info.cv_path, cv_path);
@@ -134,27 +136,23 @@ impl MountTable {
                 return err_box!("mount point {} is a prefix of {}", cv_path, info.cv_path);
             }
 
-            if Path::has_prefix(ufs_path, &info.ufs_path) {
-                return err_box!("mount point {} is a prefix of {}", info.ufs_path, ufs_path);
-            }
-            if Path::has_prefix(&info.ufs_path, ufs_path) {
-                return err_box!("mount point {} is a prefix of {}", ufs_path, info.ufs_path);
-            }
+            // Nested UFS mounts are allowed: a subdirectory mount inherits the
+            // parent's connection settings, and UFS lookup below resolves the
+            // longest matching prefix. Exact duplicates are rejected by `exists`.
         }
 
         Ok(())
+    }
+
+    pub fn check_conflict(&self, cv_path: &str, _ufs_path: &str) -> FsResult<()> {
+        let inner = self.read_inner()?;
+        Self::check_conflict_locked(&inner, cv_path)
     }
 
     // mountid maybe occupied
     pub fn has_mounted(&self, mount_id: u32) -> FsResult<bool> {
         let inner = self.read_inner()?;
         Ok(inner.mountid2entry.contains_key(&mount_id))
-    }
-
-    // mount_path maybe mounted by other ufs
-    fn mount_point_inuse(&self, cv_path: &str) -> FsResult<bool> {
-        let inner = self.read_inner()?;
-        Ok(inner.mountpath2id.contains_key(cv_path))
     }
 
     pub fn unprotected_add_mount(&self, info: MountInfo) -> FsResult<()> {
@@ -179,18 +177,28 @@ impl MountTable {
         ufs_path: &str,
         mnt_opt: &MountOptions,
     ) -> FsResult<()> {
-        if self.exists(ufs_path)? {
+        // Keep the duplicate/conflict checks and the insert under one lock.
+        // Separate read locks would let two concurrent adds both pass, then
+        // overwrite each other's index entries.
+        let mut inner = self.write_inner()?;
+        if Self::exists_locked(&inner, ufs_path) {
             return err_box!("{} already exists in mount table", ufs_path);
         }
 
-        if self.mount_point_inuse(cv_path)? {
+        if inner.mountpath2id.contains_key(cv_path) {
             return err_box!("{} already exists in mount table", cv_path);
         }
 
-        self.check_conflict(cv_path, ufs_path)?;
+        Self::check_conflict_locked(&inner, cv_path)?;
 
         let info = mnt_opt.clone().to_info(mount_id, cv_path, ufs_path);
-        self.unprotected_add_mount(info.clone())?;
+        inner
+            .ufs2mountid
+            .insert(info.ufs_path.to_string(), info.mount_id);
+        inner
+            .mountpath2id
+            .insert(info.cv_path.to_string(), info.mount_id);
+        inner.mountid2entry.insert(info.mount_id, info.clone());
 
         let mut fs_dir = self.fs_dir.write();
         fs_dir.store_mount(info, true)?;
@@ -198,12 +206,22 @@ impl MountTable {
     }
 
     pub fn update_mount(&self, info: MountInfo) -> FsResult<()> {
-        let old = self.get_mount_info_by_id(info.mount_id)?;
+        let mut inner = self.write_inner()?;
+        let old = match inner.mountid2entry.get(&info.mount_id) {
+            Some(old) => old.clone(),
+            None => return err_box!("failed found {} entry", info.mount_id),
+        };
         if old.cv_path != info.cv_path || old.ufs_path != info.ufs_path {
             return err_box!("cannot change mount path");
         }
 
-        self.unprotected_add_mount(info.clone())?;
+        inner
+            .ufs2mountid
+            .insert(info.ufs_path.to_string(), info.mount_id);
+        inner
+            .mountpath2id
+            .insert(info.cv_path.to_string(), info.mount_id);
+        inner.mountid2entry.insert(info.mount_id, info.clone());
 
         let mut fs_dir = self.fs_dir.write();
         fs_dir.store_mount(info, true)?;
@@ -272,7 +290,10 @@ impl MountTable {
         let is_cv = path.is_cv();
         let inner = self.read_inner()?;
 
-        for mnt in list {
+        // Most specific first: nested UFS mounts are legal and must win over
+        // their parent. CV paths are still protected from nesting by
+        // `check_conflict`, so this only changes the UFS lookup.
+        for mnt in list.into_iter().rev() {
             let option_id = if is_cv {
                 inner.mountpath2id.get(&mnt)
             } else {
