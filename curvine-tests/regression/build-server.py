@@ -777,6 +777,13 @@ def run_utcov_script():
                     print("Unittest completed successfully")
 
             # Step 2: Coverage
+            # The coverage build goes to target/llvm-cov-target; on a CI runner
+            # both builds do not fit on the disk, so the workflow can ask to
+            # drop the test build first.
+            if os.environ.get('CURVINE_UTCOV_DROP_UT_TARGET') == '1':
+                ut_target = os.path.join(project_path, 'target', 'debug')
+                print(f"Removing {ut_target} before the coverage build")
+                shutil.rmtree(ut_target, ignore_errors=True)
             utcov_status['message'] = 'Step 2/2: Running coverage...'
             print("="*80)
             print("Step 2/2: Running coverage...")

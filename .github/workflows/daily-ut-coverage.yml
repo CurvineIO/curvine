@@ -12,6 +12,12 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The test build and the instrumented coverage build do not both fit on the
+  # runner's disk (#2719). Line tables keep file:line in backtraces, and the
+  # test build is removed before the coverage build starts.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+  CURVINE_UTCOV_DROP_UT_TARGET: '1'
 
 jobs:
   daily-ut-coverage:
