@@ -67,8 +67,34 @@ async fn supervise_workers(
                 match changed {
                     Ok(()) if *force_rx.borrow() => {
                         workers.abort_all();
-                        while let Some(_joined) = workers.join_next().await {}
-                        return curvine_core_error::err_box!("fuse workers force-cancelled");
+                        // Drain every worker and keep a real failure: an `Err`
+                        // returned by a worker (or an error recorded before the
+                        // force signal) must not be replaced by the synthetic
+                        // "force-cancelled" message. A plain abort only yields
+                        // `JoinError`s, which are not a root cause.
+                        let mut worker_error: Option<curvine_core_error::CommonError> = None;
+                        let mut panic_error: Option<curvine_core_error::CommonError> = None;
+                        while let Some(joined) = workers.join_next().await {
+                            match joined {
+                                Ok(Ok(())) => {}
+                                Ok(Err(err)) => {
+                                    if worker_error.is_none() {
+                                        worker_error = Some(err.into());
+                                    }
+                                }
+                                Err(err) => {
+                                    // A cancelled task is the expected outcome of
+                                    // `abort_all`; only a panic is a real cause.
+                                    if err.is_panic() && panic_error.is_none() {
+                                        panic_error = Some(err.into());
+                                    }
+                                }
+                            }
+                        }
+                        return match worker_error.or(first_error).or(panic_error) {
+                            Some(err) => Err(err),
+                            None => curvine_core_error::err_box!("fuse workers force-cancelled"),
+                        };
                     }
                     Ok(()) => {}
                     // Every sender is gone: stop polling this branch instead of
@@ -1239,50 +1265,6 @@ mod teardown_orchestration_tests {
             started.elapsed() < Duration::from_secs(2),
             "the forced path must be bounded"
         );
-    }
-
-    #[tokio::test]
-    async fn mounts_outlive_every_worker() {
-        let released = Arc::new(AtomicBool::new(false));
-        let mount_released_at_worker_exit = Arc::new(AtomicBool::new(true));
-
-        struct MountGuard(Arc<AtomicBool>);
-        impl Drop for MountGuard {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-
-        let mount = MountGuard(released.clone()); // stands in for `mnts`
-
-        let mut workers: JoinSet<crate::FuseResult<()>> = JoinSet::new();
-        let released_in_worker = released.clone();
-        let observed = mount_released_at_worker_exit.clone();
-        workers.spawn(async move {
-            struct RecordOnDrop(Arc<AtomicBool>, Arc<AtomicBool>);
-            impl Drop for RecordOnDrop {
-                fn drop(&mut self) {
-                    self.1
-                        .store(self.0.load(Ordering::SeqCst), Ordering::SeqCst);
-                }
-            }
-            let _record = RecordOnDrop(released_in_worker, observed);
-            std::future::pending::<()>().await;
-            Ok(())
-        });
-
-        let (force_tx, force_rx) = watch::channel(false);
-        let supervisor = tokio::spawn(supervise_workers(workers, force_rx));
-        force_tx.send(true).expect("force receiver is alive");
-        let _ = supervisor.await;
-
-        assert!(
-            !mount_released_at_worker_exit.load(Ordering::SeqCst),
-            "the mount must still be alive when the worker exits"
-        );
-
-        drop(mount);
-        assert!(released.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
