@@ -8,8 +8,8 @@
 #
 # Exit codes: 0 PASS, 1 BLOCK (S0/S1), 3 REVIEW (S2 only), 2 usage or scan error.
 # A scan error (payload missing/unreadable, python3 unavailable, failed git command,
-# unreadable file content) exits 2: the gate must fail closed, never report PASS for
-# content it did not scan.
+# unreadable file content, no temporary directory) exits 2: the gate must fail closed,
+# never report PASS for content it did not scan.
 set -uo pipefail
 
 usage() {
@@ -36,7 +36,7 @@ Environment:
 
 Exit codes: 0 PASS, 1 BLOCK (S0/S1), 3 REVIEW (S2 only), 2 usage or scan error
 (payload missing/unreadable, python3 unavailable, git command failed, content
-unreadable while scanning).
+unreadable while scanning, temporary directory unavailable).
 USAGE
 }
 
@@ -285,8 +285,15 @@ scan_file() {
 }
 
 scan_history() {
-  local literal="$1" hits
+  local literal="$1" hits history_rc
+  # Step 4 uses --history to decide whether a leaked value was ever pushed, so a git
+  # failure must not read as "never pushed".
   hits="$(git log --all --format='%h %ad %s' --date=short -S"$literal" 2>/dev/null)"
+  history_rc=$?
+  if [[ $history_rc -ne 0 ]]; then
+    scan_error "git log failed (rc=$history_rc) for --history"
+    return 0
+  fi
   if [[ -n "$hits" ]]; then
     report "S0" "literal-in-git-history" "(literal, $(printf '%s\n' "$hits" | wc -l | tr -d ' ') commits)"
     [[ $QUIET -eq 0 ]] && printf '%s\n' "$hits" | sed 's/^/      /'
@@ -301,7 +308,11 @@ scan_staged() {
     scan_error "git diff --cached failed: $(printf '%s\n' "$files" | grep -v '^$' | head -n 1)"
     return 0
   fi
-  tmpdir="$(mktemp -d)"
+  # An empty tmpdir would turn "$tmpdir/$f" into "/$f" and write outside the sandbox.
+  if ! tmpdir="$(mktemp -d)" || [[ ! -d "$tmpdir" ]]; then
+    scan_error "cannot create a temporary directory for the staged blobs"
+    return 0
+  fi
   trap 'rm -rf "$tmpdir"' EXIT
   # Scan the staged blobs (what git will actually commit), not the working tree:
   # a key staged and then removed from the working copy would otherwise pass.
@@ -340,7 +351,11 @@ scan_range() {
     scan_error "git diff failed for range $range: $(printf '%s\n' "$diff_out" | grep -v '^$' | head -n 1)"
     return 0
   fi
-  tmpdir="$(mktemp -d)"
+  # Same guard as scan_staged(): an empty tmpdir would write to "/$f".
+  if ! tmpdir="$(mktemp -d)" || [[ ! -d "$tmpdir" ]]; then
+    scan_error "cannot create a temporary directory for the range blobs"
+    return 0
+  fi
   trap 'rm -rf "$tmpdir"' EXIT
   while IFS= read -r f; do
     [[ -z "$f" ]] && continue
@@ -381,7 +396,10 @@ case "$MODE" in
     fi
     for t in "${TARGETS[@]}"; do
       if [[ "$t" == "-" ]]; then
-        tmp="$(mktemp)"
+        if ! tmp="$(mktemp)" || [[ ! -f "$tmp" ]]; then
+          scan_error "cannot create a temporary file for stdin"
+          continue
+        fi
         cat >"$tmp"
         scan_file "$tmp" "stdin"
         rm -f "$tmp"
