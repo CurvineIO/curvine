@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Path, Query, Request, State};
@@ -467,9 +468,45 @@ async fn sessions(
     Ok(Json(instance.fs.session_summary()?))
 }
 
+/// Bound on connecting to the active master's web port. The address comes from
+/// the journal configuration, so a stale leader can sit on a partitioned node
+/// where the default OS SYN retry (tens of seconds) runs to completion.
+const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Total bound for one forwarded mutation. It exists to fail a stalled leader
+/// instead of pinning the caller's request forever; the active master runs a
+/// mutation synchronously, so the bound is deliberately loose.
+const FORWARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn build_forward_client(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+/// Shared client for standby-to-active forwarding: one connection pool for all
+/// forwarded mutations instead of a client per request.
+fn forward_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_forward_client(FORWARD_CONNECT_TIMEOUT, FORWARD_REQUEST_TIMEOUT))
+        .clone()
+}
+
 /// Standbys cannot apply mount/free mutations, and every master serves the
 /// same web API, so proxy those requests to the active master instead of
 /// returning a misleading success or a `503` to the caller.
+///
+/// The client below is shared and bounded: the journal configuration names the
+/// leader, so a leader address that was just demoted, partitioned or black
+/// holed would otherwise hang on the OS connect retry (tens of seconds) or,
+/// once connected, wait for a reply that never comes.
 async fn forward_mutation_to_leader(
     State(instance): State<Arc<MasterRouterHandler>>,
     req: Request,
@@ -510,9 +547,9 @@ async fn forward_mutation_to_leader(
                 .into_response()
         }
     };
-    let client = match reqwest::Client::builder().no_proxy().build() {
+    let client = match forward_client() {
         Ok(client) => client,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
     };
     let mut outbound = client.request(method, &target).body(body);
     for (name, value) in &headers {
@@ -792,5 +829,35 @@ worker_num{tag=\"lost\"} 1
         let (files_total, dir_total) = overview_file_dir_counts((3, 7));
         assert_eq!(files_total, 7);
         assert_eq!(dir_total, 3);
+    }
+
+    #[tokio::test]
+    async fn forwarding_fails_a_leader_that_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept the connection but never reply: a leader that is reachable at
+        // the TCP level and stalled behind it.
+        let stalled = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(socket);
+        });
+
+        let client =
+            build_forward_client(Duration::from_millis(500), Duration::from_millis(750)).unwrap();
+        let started = std::time::Instant::now();
+        let err = client
+            .post(format!("http://{addr}/api/mounts"))
+            .body("{}")
+            .send()
+            .await
+            .expect_err("a stalled leader must time out");
+        assert!(err.is_timeout(), "expected a timeout, got {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the request must fail at the client timeout, took {:?}",
+            started.elapsed()
+        );
+        stalled.abort();
     }
 }
