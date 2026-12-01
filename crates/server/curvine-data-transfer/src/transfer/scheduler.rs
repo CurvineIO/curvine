@@ -353,24 +353,16 @@ where
         // lower counter within this lease; a later lease may legitimately
         // start its discovery count again. No separate monotonic column is
         // needed.
-        let (progress_tx, mut progress_rx) =
+        let (progress_tx, progress_rx) =
             tokio::sync::mpsc::unbounded_channel::<TransferPlanningProgress>();
-        let progress_store = self.store.clone();
         let progress_owner = lease.owner.clone();
         let progress_lease = lease.clone();
-        let progress_task = tokio::spawn(async move {
-            while let Some(mut update) = progress_rx.recv().await {
-                while let Ok(next) = progress_rx.try_recv() {
-                    update = next;
-                }
-                if let Err(err) = progress_store.update_planning_progress(update.clone()) {
-                    warn!(
-                        "planning transfer {} could not persist discovery progress: {}",
-                        update.job_id, err
-                    );
-                }
-            }
-        });
+        let progress_task = {
+            let store = self.store.clone();
+            tokio::spawn(drain_planning_progress(progress_rx, move |update| {
+                store.update_planning_progress(update)
+            }))
+        };
         let progress: PlanningProgressSink = Arc::new(move |progress: PlanningProgress| {
             let update = TransferPlanningProgress {
                 job_id: progress_lease.job_id.clone(),
@@ -1422,6 +1414,39 @@ fn planning_renew_interval(lease_timeout: Duration) -> Duration {
     // subsecond lease must be renewed before it expires.
     Duration::from_millis((duration_ms(lease_timeout) / 3).max(1) as u64)
 }
+
+/// Persist discovery progress updates from the coalescing channel. The store
+/// drivers are synchronous, so each persist runs on the blocking pool: a SQL
+/// round trip must not park a worker of the runtime shared with the RPC and
+/// web servers (same rule as the submit path).
+async fn drain_planning_progress<F>(
+    mut progress_rx: tokio::sync::mpsc::UnboundedReceiver<TransferPlanningProgress>,
+    persist: F,
+) where
+    F: Fn(TransferPlanningProgress) -> FsResult<bool> + Send + Sync + 'static,
+{
+    let persist = Arc::new(persist);
+    while let Some(mut update) = progress_rx.recv().await {
+        while let Ok(next) = progress_rx.try_recv() {
+            update = next;
+        }
+        let job_id = update.job_id.clone();
+        let persist = persist.clone();
+        let persisted = tokio::task::spawn_blocking(move || persist(update)).await;
+        match persisted {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => warn!(
+                "planning transfer {} could not persist discovery progress: {}",
+                job_id, err
+            ),
+            Err(err) => warn!(
+                "planning transfer {} discovery progress persist task failed: {}",
+                job_id, err
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1843,6 +1868,54 @@ mod tests {
         assert_eq!(
             planning_renew_interval(Duration::from_secs(120)),
             Duration::from_secs(40)
+        );
+    }
+
+    fn planning_update(job_id: &str) -> TransferPlanningProgress {
+        TransferPlanningProgress {
+            job_id: job_id.to_string(),
+            run_id: 1,
+            owner: "test-owner".to_string(),
+            lease_epoch: 1,
+            discovered_files: 7,
+            discovered_size: 7 * 1024,
+            now_ms: now_ms(),
+        }
+    }
+
+    // A single-worker runtime is the point: a persist that blocks the caller
+    // thread holds the only worker, so the ticker cannot advance at all. The
+    // store sleep is a plain thread sleep, exactly what the synchronous
+    // drivers do on a slow round trip.
+    #[tokio::test(flavor = "current_thread")]
+    async fn planning_progress_persist_does_not_block_the_runtime() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(planning_update("job-1")).unwrap();
+        drop(tx);
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = {
+            let ticks = ticks.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+
+        drain_planning_progress(rx, |update| {
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(update.job_id, "job-1");
+            Ok(true)
+        })
+        .await;
+
+        let ticks_during = ticks.load(Ordering::SeqCst);
+        ticker.abort();
+        assert!(
+            ticks_during >= 10,
+            "the runtime advanced only {ticks_during} ticks while a 300 ms persist ran"
         );
     }
 }
