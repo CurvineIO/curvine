@@ -676,13 +676,18 @@ impl UnifiedFileSystem {
             (mount.get_cv_path(requested_path)?, requested_path.clone())
         };
         // A view and its source must submit the same transfer job key
-        // (kind:source:target); the target is the canonical source path.
+        // (kind:source:target); the target is the canonical source path. The
+        // command carries the policy of the mount that was actually addressed
+        // (a view), so the shared job still creates the inode with the
+        // caller's ttl/replicas/block size. Two views of one object share the
+        // first job's policy; a later submit with a different policy dedups
+        // onto it (one inode has one policy).
         let cv_path = self.mount_cache.canonical_cv_path(&cv_path)?;
         // Resolving the UFS handler fails for a mount without usable UFS
         // backing, and the UFS object itself has to be there already.
         mount.ufs()?.get_status(&ufs_path).await?;
 
-        Ok(TransferCommand {
+        let mut command = TransferCommand {
             kind: TransferKind::Load,
             source_path: ufs_path.clone_uri(),
             target_path: cv_path.clone_uri(),
@@ -695,7 +700,9 @@ impl UnifiedFileSystem {
             tenant: String::new(),
             options: Default::default(),
             files: Vec::new(),
-        })
+        };
+        command.apply_mount_policy(&mount.info);
+        Ok(command)
     }
 
     /// Waits until `path`'s data has reached the far side of its mount.
@@ -1459,9 +1466,11 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
 
                 if mount.info.auto_cache() {
                     // Auto-cache is advisory: scheduling failures must not block the
-                    // foreground read from falling back to UFS.
-                    if let Err(err) = self.async_cache(&ufs_path) {
-                        warn!("skip async cache request for {}: {}", ufs_path, err);
+                    // foreground read from falling back to UFS. Submit the addressed
+                    // Curvine path (not the UFS path) so a read through a bind view
+                    // keeps the view's policy on the load.
+                    if let Err(err) = self.async_cache(path) {
+                        warn!("skip async cache request for {}: {}", path, err);
                     }
                 }
 

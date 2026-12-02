@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use crate::{MountInfo, StorageType, TtlAction};
+
 pub const TRANSFER_TEMP_PATH_MARKER: &str = ".curvine-transfer-tmp-";
 
 /// Inode marker written when a transfer temp output is created. It lets the
@@ -194,6 +196,12 @@ pub struct TransferCommand {
 impl TransferCommand {
     pub const OVERWRITE_OPTION: &'static str = "overwrite";
     pub const REPLICAS_OPTION: &'static str = "replicas";
+    /// Per-job overrides of the mount's create policy, carried by the
+    /// submitting client (see [`Self::apply_mount_policy`]).
+    pub const TTL_MS_OPTION: &'static str = "ttl_ms";
+    pub const TTL_ACTION_OPTION: &'static str = "ttl_action";
+    pub const BLOCK_SIZE_OPTION: &'static str = "block_size";
+    pub const STORAGE_TYPE_OPTION: &'static str = "storage_type";
     /// Version stamped into file-list request ids. Bump it together with any
     /// change to [`Self::files_digest`] so request ids persisted by an older
     /// build stay distinguishable.
@@ -317,6 +325,61 @@ impl TransferCommand {
     pub fn set_replicas(&mut self, replicas: i32) {
         self.options
             .insert(Self::REPLICAS_OPTION.to_string(), replicas.to_string());
+    }
+
+    pub fn ttl_ms(&self) -> Option<i64> {
+        self.options
+            .get(Self::TTL_MS_OPTION)
+            .and_then(|value| value.parse::<i64>().ok())
+    }
+
+    pub fn ttl_action(&self) -> Option<TtlAction> {
+        self.options
+            .get(Self::TTL_ACTION_OPTION)
+            .and_then(|value| TtlAction::try_from(value.as_str()).ok())
+    }
+
+    pub fn block_size(&self) -> Option<i64> {
+        self.options
+            .get(Self::BLOCK_SIZE_OPTION)
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|block_size| *block_size > 0)
+    }
+
+    pub fn storage_type(&self) -> Option<StorageType> {
+        self.options
+            .get(Self::STORAGE_TYPE_OPTION)
+            .and_then(|value| StorageType::try_from(value.as_str()).ok())
+    }
+
+    /// Carries a mount's create policy on the command.
+    ///
+    /// The transfer service picks its policy from the mount it resolves for the
+    /// job, and an automatic cache load submits the *canonical* target so a
+    /// view and its source share one job key. Without this the load would use
+    /// the source's policy even when it was triggered through a view; the
+    /// command's options are the per-job overrides that keep the view's policy
+    /// on a shared job.
+    pub fn apply_mount_policy(&mut self, mount: &MountInfo) {
+        self.options
+            .insert(Self::TTL_MS_OPTION.to_string(), mount.ttl_ms.to_string());
+        self.options.insert(
+            Self::TTL_ACTION_OPTION.to_string(),
+            format!("{:?}", mount.ttl_action),
+        );
+        if let Some(block_size) = mount.block_size {
+            self.options
+                .insert(Self::BLOCK_SIZE_OPTION.to_string(), block_size.to_string());
+        }
+        if let Some(replicas) = mount.replicas {
+            self.set_replicas(replicas);
+        }
+        if let Some(storage_type) = mount.storage_type {
+            self.options.insert(
+                Self::STORAGE_TYPE_OPTION.to_string(),
+                storage_type.as_str_name().to_string(),
+            );
+        }
     }
 }
 
@@ -650,6 +713,30 @@ mod tests {
                 "export FileNotFound/Expired message lost the replay marker: {message}"
             );
         }
+    }
+
+    #[test]
+    fn mount_policy_travels_on_the_command() {
+        let mount = crate::MountInfo {
+            ttl_ms: 3_600_000,
+            ttl_action: crate::TtlAction::Free,
+            block_size: Some(8 * 1024 * 1024),
+            replicas: Some(3),
+            storage_type: Some(crate::StorageType::Ssd),
+            ..Default::default()
+        };
+        let mut command = TransferCommand {
+            kind: TransferKind::Load,
+            source_path: "s3://bucket/a".to_string(),
+            target_path: "/data/a".to_string(),
+            ..Default::default()
+        };
+        command.apply_mount_policy(&mount);
+        assert_eq!(command.ttl_ms(), Some(3_600_000));
+        assert_eq!(command.ttl_action(), Some(crate::TtlAction::Free));
+        assert_eq!(command.block_size(), Some(8 * 1024 * 1024));
+        assert_eq!(command.replicas(), Some(3));
+        assert_eq!(command.storage_type(), Some(crate::StorageType::Ssd));
     }
 
     #[test]
