@@ -28,7 +28,7 @@ use log::warn;
 use mini_moka::sync::{Cache, CacheBuilder};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 pub struct RaftServer {
     server: RpcServer<RaftService>,
@@ -48,7 +48,14 @@ pub type RetryCache = Arc<Cache<i64, RetryState>>;
 
 impl RaftServer {
     pub fn with_rt(rt: Arc<Runtime>, conf: &JournalConf) -> Self {
+        Self::with_rt_and_stop(rt, conf, Arc::new(Notify::new()))
+    }
+
+    /// Builds the raft rpc server around a caller-owned stop handle, so the
+    /// journal can hand the handle out before it starts serving.
+    pub fn with_rt_and_stop(rt: Arc<Runtime>, conf: &JournalConf, stop: Arc<Notify>) -> Self {
         let mut server_conf = ServerConf::with_hostname(conf.hostname.to_string(), conf.rpc_port);
+
         server_conf.name = "curvine-journal".to_string();
         server_conf.enable_splice = false;
         server_conf.enable_send_file = false;
@@ -57,12 +64,17 @@ impl RaftServer {
 
         let service = RaftService::new(conf);
 
-        let server = RpcServer::with_rt(rt, server_conf, service);
+        let server = RpcServer::with_rt_and_stop(rt, server_conf, service, stop);
         Self { server }
     }
 
     pub fn start(self) -> ServerStateListener {
         RpcServer::run_server(self.server)
+    }
+
+    /// Stops the raft rpc accept loop when notified.
+    pub fn stop_handle(&self) -> Arc<Notify> {
+        self.server.stop_handle()
     }
 
     pub fn take_receiver(&mut self) -> CommonResult<mpsc::Receiver<Envelope>> {

@@ -28,7 +28,7 @@ use curvine_raft::conf::JournalConfExt;
 use curvine_raft::raft::RaftClient;
 use curvine_runtime::common::{FileUtils, LocalTime, TimeSpent};
 use curvine_runtime::sync::channel::{BlockingChannel, BlockingReceiver, BlockingSender};
-use curvine_runtime::sync::{AtomicBool, AtomicCounter};
+use curvine_runtime::sync::{AtomicBool, AtomicCounter, StopSignal};
 use log::{debug, info, warn};
 use std::sync::Mutex;
 
@@ -52,6 +52,8 @@ pub struct JournalWriter {
     snapshot_min_interval_ms: u64,
     last_snapshot_ms: AtomicCounter,
     entries_since_snapshot: AtomicCounter,
+    /// Ends the detached sender thread; shared with it.
+    stop: StopSignal,
 }
 
 impl JournalWriter {
@@ -59,10 +61,11 @@ impl JournalWriter {
         let node_id = conf.node_id()?;
         let metrics = Master::get_metrics()?;
         let (sender, receiver) = BlockingChannel::new(conf.writer_channel_size).split();
+        let stop = StopSignal::new();
 
         let receiver = if !testing {
             // Start the send log thread.
-            let task = SenderTask::new(client, conf, 0, node_id)?;
+            let task = SenderTask::new(client, conf, 0, node_id, stop.clone())?;
             task.spawn(receiver)?;
             None
         } else {
@@ -81,7 +84,16 @@ impl JournalWriter {
             snapshot_min_interval_ms: conf.snapshot_min_interval.as_millis(),
             last_snapshot_ms: AtomicCounter::new(0),
             entries_since_snapshot: AtomicCounter::new(0),
+            stop,
         })
+    }
+
+    /// Ends the sender thread, flushing what is already batched.
+    ///
+    /// Entries enqueued after the stop are dropped by the channel closing, as
+    /// they would be when the writer is dropped.
+    pub fn stop(&self) {
+        self.stop.stop();
     }
 
     fn send_inner(&self, entry: JournalEntry, epoch: Option<u64>) -> FsResult<()> {

@@ -613,7 +613,15 @@ jobs:
         run: |
           # Exercise the real Master/Worker submit, dropped-report, reaper and
           # destination-fencing chain; these tests require the explicit feature.
-          cargo test -p curvine-tests --features fault-injection --test replication_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
+          # Exercise the real Master/Worker submit, dropped-report, reaper and
+          # destination-fencing chain; these tests require the explicit feature.
+          #
+          # Run under the default 1024 soft open-file limit: a finished test's
+          # MiniCluster must be shut down, and with ten clusters left running
+          # this binary used to exhaust it (#2689). The lifecycle test asserts
+          # the descriptors and threads a dropped cluster held are released.
+          bash -c 'ulimit -n 1024 && cargo test -p curvine-tests --features fault-injection --test mini_cluster_lifecycle_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1'
+          bash -c 'ulimit -n 1024 && cargo test -p curvine-tests --features fault-injection --test replication_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1'
 
       # The only end-to-end proof of `cv fs mv` into a directory. It reuses the
       # replication step's feature set so only one small test binary is linked;

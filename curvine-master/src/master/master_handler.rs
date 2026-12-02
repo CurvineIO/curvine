@@ -44,7 +44,7 @@ use curvine_runtime::runtime::{GroupExecutor, Runtime};
 use dashmap::DashMap;
 use prost::Message as _;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::oneshot;
 
 pub struct MasterHandler {
@@ -59,7 +59,16 @@ pub struct MasterHandler {
     pub(crate) actor_rt: Arc<Runtime>,
     // In-process transfer service. `Some` when `transfer.mode=embedded`; the
     // master routes transfer RPC codes here instead of running a second server.
-    embedded_transfer: Option<Arc<EmbeddedTransfer>>,
+    //
+    // Held weakly: the transfer service keeps a loopback client connected to
+    // this master, and that connection's handler is this very value. A strong
+    // handle would let the handler and the service keep each other alive for
+    // the lifetime of the process, so a stopped master could never release its
+    // runtime, its metadata store or the journal.
+    embedded_transfer: Option<Weak<EmbeddedTransfer>>,
+    // Runtime the transfer RPC codes must run on. Held strongly on purpose: it
+    // is only the thread pool, not the client that closes the loop above.
+    embedded_transfer_rt: Option<Arc<Runtime>>,
     // Master's own version + compatibility contract, built once at startup.
     // GetFilesystemInfo backs statfs and is called frequently, so we reuse
     // this instead of recomputing component_version() on every call.
@@ -269,6 +278,7 @@ impl MasterHandler {
             replication_handler: Some(MasterReplicationHandler::new(replication_manager)),
             actor_rt,
             embedded_transfer: None,
+            embedded_transfer_rt: None,
             master_compatibility,
             compatibility_policy,
             compat_warned: DashMap::new(),
@@ -279,7 +289,10 @@ impl MasterHandler {
     /// this master. Kept as a builder to avoid changing the existing
     /// `MasterHandler::new` signature used by tests and other callers.
     pub fn with_embedded_transfer(mut self, transfer: Option<Arc<EmbeddedTransfer>>) -> Self {
-        self.embedded_transfer = transfer;
+        self.embedded_transfer_rt = transfer
+            .as_ref()
+            .map(|transfer| Arc::clone(transfer.runtime_arc()));
+        self.embedded_transfer = transfer.map(|transfer| Arc::downgrade(&transfer));
         self
     }
 
@@ -298,7 +311,7 @@ impl MasterHandler {
     }
 
     fn handle_transfer(&self, msg: &Message) -> FsResult<Message> {
-        match &self.embedded_transfer {
+        match self.embedded_transfer.as_ref().and_then(Weak::upgrade) {
             Some(transfer) => {
                 // Same write gate as metadata mutations: a leader that has not
                 // applied an entry of its own term is still replaying the
@@ -2061,9 +2074,7 @@ impl MessageHandler for MasterHandler {
         if Self::uses_actor_rt(code) {
             Some(&self.actor_rt)
         } else if Self::is_transfer_rpc(code) {
-            self.embedded_transfer
-                .as_ref()
-                .map(|transfer| transfer.runtime())
+            self.embedded_transfer_rt.as_deref()
         } else {
             None
         }
