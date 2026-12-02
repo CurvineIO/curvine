@@ -594,7 +594,7 @@ mod tests {
             let calls = AtomicUsize::new(0);
             let result = tokio::time::timeout(
                 Duration::from_millis(500),
-                client.call((), |_, ()| {
+                client.call(RpcCode::GetTransferStatus, (), |_, ()| {
                     let index = calls.fetch_add(1, Ordering::Relaxed);
                     async move {
                         if index == 0 {
