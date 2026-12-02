@@ -3990,7 +3990,11 @@ impl MasterFilesystem {
     /// After `worker_id` lost the given block locations, invalidate cache
     /// files that no replica can serve any more and schedule their surviving
     /// replicas for deletion. Returns the blocks that still need repair.
-    fn recover_removed_locations(&self, worker_id: u32, removed_block_ids: &[i64]) -> Vec<i64> {
+    pub(crate) fn recover_removed_locations(
+        &self,
+        worker_id: u32,
+        removed_block_ids: &[i64],
+    ) -> Vec<i64> {
         let mut invalidated = CacheInvalidationResult::default();
 
         for chunk in removed_block_ids.chunks(Self::LOST_WORKER_INVALIDATION_CHUNK) {
@@ -7630,6 +7634,55 @@ mod tests {
         assert_eq!(
             fs.worker_manager.read().quarantined_workers(block_id),
             vec![200]
+        );
+    }
+
+    /// A prepare refusal that removes the sole location invalidates the UFS-backed
+    /// cache copy instead of retrying replication with no source location.
+    #[test]
+    fn prepare_refusal_removes_last_location_and_invalidates_cache() {
+        let fs = test_fs("prepare-refusal-cache-last-location");
+        let path = "/prepare-refusal-cache-last-location.log";
+        let block_id = cache_file_with_zero_location_block(&fs, path);
+
+        fs.fs_dir
+            .write()
+            .block_report(vec![(true, block_id, BlockLocation::with_id(200))])
+            .unwrap();
+        assert_eq!(location_ids(&fs, block_id), vec![200]);
+        assert!(fs.file_status(path).unwrap().ufs_exists());
+        assert!(fs.file_status(path).unwrap().storage_policy.both_exists());
+
+        let manager = replication_manager_with_concurrency(&fs, 0);
+        let attempt_id = manager.seed_inflight_attempt_for_test(block_id, 100, 200);
+        manager
+            .on_prepare_refused(block_id, &attempt_id, 200)
+            .unwrap();
+
+        assert!(location_ids(&fs, block_id).is_empty());
+        assert!(
+            fs.worker_manager
+                .read()
+                .quarantined_workers(block_id)
+                .is_empty(),
+            "cache invalidation clears the marker with the discarded cache replica"
+        );
+        let status = fs.file_status(path).unwrap();
+        assert!(
+            status.ufs_exists(),
+            "external cache source remains available"
+        );
+        assert!(
+            !status.storage_policy.both_exists(),
+            "lost cache copy must be invalidated"
+        );
+        assert!(
+            !manager.is_queued_for_test(block_id),
+            "a cache-invalidated block has no source-less replication demand"
+        );
+        assert!(
+            !manager.has_pending_repair(block_id),
+            "cache invalidation replaces normal replica repair"
         );
     }
 

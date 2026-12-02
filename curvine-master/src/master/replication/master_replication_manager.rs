@@ -483,7 +483,7 @@ impl MasterReplicationManager {
         // As block_report does before marking: a full inventory snapshotted
         // before this refusal would otherwise prune the marker.
         self.fs.invalidate_full_block_state(target_worker_id);
-        let live = {
+        let (live, removed_location) = {
             let mut fs_dir = self.fs.fs_dir.write();
             let live = match fs_dir.block_inode_state(block_id) {
                 Ok(BlockInodeState::File) => Some(true),
@@ -496,6 +496,7 @@ impl MasterReplicationManager {
                     None
                 }
             };
+            let mut removed_location = false;
             let mut wm = self.worker_manager.write();
             match live {
                 Some(true) => {
@@ -510,6 +511,7 @@ impl MasterReplicationManager {
                             block_id,
                             BlockLocation::with_id(target_worker_id),
                         )])?;
+                        removed_location = true;
                     }
                 }
                 Some(false) => {
@@ -519,11 +521,20 @@ impl MasterReplicationManager {
                 }
                 None => {}
             }
-            live
+            (live, removed_location)
         };
         self.cancel_known_inactive_attempt(block_id, attempt_id);
         if live == Some(true) {
-            self.queue_block(block_id);
+            if removed_location {
+                let repair_blocks = self
+                    .fs
+                    .recover_removed_locations(target_worker_id, &[block_id]);
+                if !repair_blocks.is_empty() {
+                    self.queue_block(block_id);
+                }
+            } else {
+                self.queue_block(block_id);
+            }
         }
         // An inode-lookup failure (live == None) leaves the retained repair
         // demand to retry with backoff instead of creating an immediate loop.
