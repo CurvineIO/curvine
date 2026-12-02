@@ -17,13 +17,14 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferCommand, TransferJobRecord, TransferKind,
-    TransferLease, TransferListFilter, TransferProgress, TransferState, TransferStateUpdate,
-    TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTenantSummary,
+    TransferLease, TransferListFilter, TransferPlanningProgress, TransferProgress, TransferState,
+    TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
+    TransferTenantSummary,
 };
 use parking_lot::Mutex;
 use rusqlite::{
-    params, params_from_iter, types::Value as SqliteValue, Connection, OptionalExtension, Row,
-    TransactionBehavior,
+    functions::FunctionFlags, params, params_from_iter, types::Value as SqliteValue, Connection,
+    OptionalExtension, Row, TransactionBehavior,
 };
 use std::fs;
 use std::path::Path;
@@ -54,6 +55,19 @@ impl SqliteTransferStore {
         }
         let path = path.as_ref();
         let mut conn = Connection::open(path).map_err(sqlite_err)?;
+        // SQLite LIKE/LOWER only fold ASCII case; use a Rust-backed scalar
+        // function so path matching is Unicode-aware like the other stores.
+        conn.create_scalar_function(
+            "cv_path_contains",
+            2,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let haystack = ctx.get::<String>(0)?;
+                let needle = ctx.get::<String>(1)?;
+                Ok(haystack.to_lowercase().contains(&needle.to_lowercase()))
+            },
+        )
+        .map_err(sqlite_err)?;
         init_schema(&mut conn).map_err(|err| {
             FsError::common(format!(
                 "Failed to initialize sqlite transfer store {}: {err}",
@@ -618,6 +632,57 @@ impl TransferStore for SqliteTransferStore {
         Ok(affected > 0)
     }
 
+    fn update_planning_progress(&self, update: TransferPlanningProgress) -> FsResult<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let Some(mut job) = tx
+            .query_row(
+                job_select_sql("where job_id = ?1").as_str(),
+                params![&update.job_id],
+                sqlite_job_row,
+            )
+            .optional()
+            .map_err(sqlite_err)?
+        else {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(false);
+        };
+        if job.run_id != update.run_id
+            || job.owner != update.owner
+            || job.lease_epoch != update.lease_epoch
+            || job.lease_expire_at <= update.now_ms
+            || job.state != TransferState::Planning
+        {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(false);
+        }
+        job.summary.total_files = update.discovered_files;
+        job.summary.total_size = update.discovered_size;
+        job.summary.message = format!(
+            "planning transfer: discovered {} files, {} bytes",
+            update.discovered_files, update.discovered_size
+        );
+        job.summary.update_time = update.now_ms;
+        let affected = tx
+            .execute(
+                "update transfer_jobs set summary_json = ?1, updated_at = ?2
+                 where job_id = ?3 and run_id = ?4 and owner = ?5 and lease_epoch = ?6
+                   and lease_expire_at > ?2 and state = ?7",
+                params![
+                    transfer_progress_json(&job.summary)?,
+                    update.now_ms,
+                    update.job_id,
+                    update.run_id as i64,
+                    update.owner,
+                    update.lease_epoch as i64,
+                    TransferState::Planning as i32
+                ],
+            )
+            .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(affected > 0)
+    }
+
     fn requeue_transfer(&self, update: TransferRequeueUpdate) -> FsResult<bool> {
         let summary = transfer_progress_json(&TransferProgress {
             message: update.message,
@@ -693,6 +758,10 @@ impl TransferStore for SqliteTransferStore {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(sqlite_err)?;
         let summary = transfer_progress_json(&TransferProgress {
+            total_files: update.total_files,
+            total_size: update.total_size,
+            skipped_files: update.skipped_files,
+            skipped_size: update.skipped_size,
             message: update.message,
             update_time: update.now_ms,
             ..Default::default()
@@ -1090,6 +1159,9 @@ impl TransferStore for SqliteTransferStore {
             &report.progress,
             report.now_ms,
         );
+        if report.state == TransferTaskState::Completed {
+            job.summary.loaded_files = job.summary.loaded_files.saturating_add(1);
+        }
         tx.execute(
             "update transfer_jobs set summary_json = ?1, updated_at = ?2
              where job_id = ?3 and run_id = ?4",
@@ -1641,6 +1713,10 @@ fn list_filter_sqlite_params(filter: &TransferListFilter) -> (String, Vec<Sqlite
     if let Some(tenant) = &filter.tenant {
         clauses.push("tenant = ?");
         values.push(SqliteValue::Text(tenant.clone()));
+    }
+    if let Some(path) = &filter.path {
+        clauses.push("cv_path_contains(target_path, ?)");
+        values.push(SqliteValue::Text(path.clone()));
     }
     if clauses.is_empty() {
         (String::new(), values)

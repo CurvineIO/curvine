@@ -17,8 +17,8 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
-    TransferState, TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
-    TransferTenantSummary,
+    TransferPlanningProgress, TransferState, TransferStateUpdate, TransferTaskRecord,
+    TransferTaskReport, TransferTaskState, TransferTenantSummary,
 };
 use mysql::prelude::*;
 use mysql::{params, Conn, Opts, Params, Pool, PooledConn, TxOpts, Value as MysqlValue};
@@ -567,6 +567,39 @@ impl TransferStore for MysqlTransferStore {
         Ok(updated)
     }
 
+    fn update_planning_progress(&self, update: TransferPlanningProgress) -> FsResult<bool> {
+        let mut conn = self.conn()?;
+        let mut tx = conn
+            .start_transaction(TxOpts::default())
+            .map_err(mysql_err)?;
+        let mut job = match select_job_by_id_for_update(&mut tx, &update.job_id)? {
+            Some(job)
+                if job.run_id == update.run_id
+                    && job.owner == update.owner
+                    && job.lease_epoch == update.lease_epoch
+                    && job.lease_expire_at > update.now_ms
+                    && job.state == TransferState::Planning =>
+            {
+                job
+            }
+            _ => {
+                tx.commit().map_err(mysql_err)?;
+                return Ok(false);
+            }
+        };
+        job.summary.total_files = update.discovered_files;
+        job.summary.total_size = update.discovered_size;
+        job.summary.message = format!(
+            "planning transfer: discovered {} files, {} bytes",
+            update.discovered_files, update.discovered_size
+        );
+        job.summary.update_time = update.now_ms;
+        job.updated_at = update.now_ms;
+        let updated = exec_update_job(&mut tx, &job)?;
+        tx.commit().map_err(mysql_err)?;
+        Ok(updated)
+    }
+
     fn requeue_transfer(&self, update: TransferRequeueUpdate) -> FsResult<bool> {
         let mut conn = self.conn()?;
         let mut tx = conn
@@ -672,6 +705,11 @@ impl TransferStore for MysqlTransferStore {
             insert_task(&mut tx, &task)?;
         }
         job.state = TransferState::Dispatching;
+        job.summary.total_files = update.total_files;
+        job.summary.total_size = update.total_size;
+        job.summary.loaded_files = 0;
+        job.summary.skipped_files = update.skipped_files;
+        job.summary.skipped_size = update.skipped_size;
         job.summary.message = update.message;
         job.summary.update_time = update.now_ms;
         job.updated_at = update.now_ms;
@@ -973,6 +1011,9 @@ impl TransferStore for MysqlTransferStore {
             &report.progress,
             report.now_ms,
         );
+        if report.state == TransferTaskState::Completed {
+            job.summary.loaded_files = job.summary.loaded_files.saturating_add(1);
+        }
         job.updated_at = report.now_ms;
         exec_update_job(&mut tx, &job)?;
         tx.commit().map_err(mysql_err)?;
@@ -1463,6 +1504,19 @@ fn list_filter_mysql_params(filter: &TransferListFilter) -> (String, Vec<MysqlVa
     if let Some(tenant) = &filter.tenant {
         clauses.push("tenant = ?");
         values.push(MysqlValue::from(tenant.as_str()));
+    }
+    if let Some(path) = &filter.path {
+        // Escape with '!' instead of '\' so the pattern is unaffected by the
+        // MySQL NO_BACKSLASH_ESCAPES SQL mode.
+        clauses.push("lower(target_path) like ? escape '!'");
+        let pattern = format!(
+            "%{}%",
+            path.to_lowercase()
+                .replace('!', "!!")
+                .replace('%', "!%")
+                .replace('_', "!_")
+        );
+        values.push(MysqlValue::from(pattern.as_str()));
     }
     if clauses.is_empty() {
         (String::new(), values)

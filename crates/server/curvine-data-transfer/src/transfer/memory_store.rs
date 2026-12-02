@@ -13,14 +13,14 @@
 // limitations under the License.
 
 use super::SchedulingPriority;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
-    TransferState, TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
-    TransferTenantSummary,
+    TransferPlanningProgress, TransferState, TransferStateUpdate, TransferTaskRecord,
+    TransferTaskReport, TransferTaskState, TransferTenantSummary,
 };
 use parking_lot::Mutex;
 
@@ -226,6 +226,12 @@ impl TransferStore for MemoryTransferStore {
                     .as_ref()
                     .is_none_or(|tenant| job.tenant == *tenant)
             })
+            .filter(|job| {
+                filter.path.as_ref().is_none_or(|path| {
+                    let path = path.to_lowercase();
+                    job.target_path.to_lowercase().contains(&path)
+                })
+            })
             .cloned()
             .collect();
         jobs.sort_by(|left, right| {
@@ -391,6 +397,13 @@ impl TransferStore for MemoryTransferStore {
         let pending = || {
             (executing < max_executing_transfers)
                 .then(|| {
+                    // Build once per pending selection, under the same lock as the claim.
+                    let executing_tenants: HashSet<&str> = inner
+                        .jobs
+                        .values()
+                        .filter(|job| job.state.is_executing())
+                        .map(|job| job.tenant.as_str())
+                        .collect();
                     inner
                         .jobs
                         .values()
@@ -399,7 +412,7 @@ impl TransferStore for MemoryTransferStore {
                         })
                         .min_by_key(|job| {
                             (
-                                u64::from(executing_for_tenant(&inner, &job.tenant) > 0),
+                                u64::from(executing_tenants.contains(job.tenant.as_str())),
                                 job.updated_at,
                                 &job.job_id,
                             )
@@ -523,6 +536,30 @@ impl TransferStore for MemoryTransferStore {
         Ok(true)
     }
 
+    fn update_planning_progress(&self, update: TransferPlanningProgress) -> FsResult<bool> {
+        let mut inner = self.inner.lock();
+        let Some(job) = inner.jobs.get_mut(&update.job_id) else {
+            return Ok(false);
+        };
+        if job.run_id != update.run_id
+            || job.owner != update.owner
+            || job.lease_epoch != update.lease_epoch
+            || job.lease_expire_at <= update.now_ms
+            || job.state != TransferState::Planning
+        {
+            return Ok(false);
+        }
+        job.summary.total_files = update.discovered_files;
+        job.summary.total_size = update.discovered_size;
+        job.summary.message = format!(
+            "planning transfer: discovered {} files, {} bytes",
+            update.discovered_files, update.discovered_size
+        );
+        job.summary.update_time = update.now_ms;
+        job.updated_at = update.now_ms;
+        Ok(true)
+    }
+
     fn requeue_transfer(&self, update: TransferRequeueUpdate) -> FsResult<bool> {
         let mut inner = self.inner.lock();
         let Some(job) = inner.jobs.get_mut(&update.job_id) else {
@@ -609,6 +646,11 @@ impl TransferStore for MemoryTransferStore {
             .get_mut(&update.job_id)
             .ok_or_else(|| FsError::job_not_found(&update.job_id))?;
         job.state = TransferState::Dispatching;
+        job.summary.total_files = update.total_files;
+        job.summary.total_size = update.total_size;
+        job.summary.loaded_files = 0;
+        job.summary.skipped_files = update.skipped_files;
+        job.summary.skipped_size = update.skipped_size;
         job.summary.message = update.message;
         job.summary.update_time = update.now_ms;
         job.updated_at = update.now_ms;
@@ -860,18 +902,13 @@ impl TransferStore for MemoryTransferStore {
                 &report.progress,
                 report.now_ms,
             );
+            if report.state == TransferTaskState::Completed {
+                job.summary.loaded_files = job.summary.loaded_files.saturating_add(1);
+            }
             job.updated_at = report.now_ms;
         }
         Ok(true)
     }
-}
-
-fn executing_for_tenant(inner: &MemoryTransferState, tenant: &str) -> u64 {
-    inner
-        .jobs
-        .values()
-        .filter(|job| job.tenant == tenant && job.state.is_executing())
-        .count() as u64
 }
 
 fn add_job_to_tenant_summary(
