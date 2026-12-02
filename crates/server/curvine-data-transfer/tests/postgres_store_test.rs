@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use curvine_data_transfer::transfer::{
-    AsyncPostgresWorker, PostgresTransferStore, SchedulingPriority, TransferPlannedTasks,
-    TransferService, TransferStore,
+    AsyncPostgresWorker, PostgresTransferStore, SchedulingPriority, TransferPlanBatch,
+    TransferPlannedTasks, TransferService, TransferStore,
 };
 use curvine_model::{
     TaskAttemptStart, TransferJobRecord, TransferKind, TransferProgress, TransferState,
@@ -270,12 +270,22 @@ fn postgres_store_persists_transfer_lifecycle() {
     task.spec_blob = vec![255, 0, 2];
     task.result_json = r#"{"count":42}"#.into();
     assert!(store
-        .persist_planned_tasks(TransferPlannedTasks {
+        .append_planned_tasks(TransferPlanBatch {
             job_id: job.job_id.clone(),
             run_id: job.run_id,
             owner: lease.owner.clone(),
             lease_epoch: lease.lease_epoch,
             tasks: vec![task.clone()],
+            now_ms: 3,
+        })
+        .unwrap());
+    assert!(store
+        .finish_planned_tasks(TransferPlannedTasks {
+            job_id: job.job_id.clone(),
+            run_id: job.run_id,
+            owner: lease.owner.clone(),
+            lease_epoch: lease.lease_epoch,
+            tasks: Vec::new(),
             total_files: 1,
             total_size: 100,
             skipped_files: 0,

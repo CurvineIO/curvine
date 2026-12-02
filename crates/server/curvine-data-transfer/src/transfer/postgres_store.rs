@@ -15,6 +15,7 @@
 use super::sql_record::{job_record_json, task_record_json, SCHEMA_LOCK_WAIT_SECS};
 use super::SchedulingPriority;
 use crate::transfer::pg_compat as pg;
+use crate::transfer::pg_compat::types::ToSql;
 use crate::transfer::pg_compat::SqlState;
 use crate::transfer::pg_compat::{GenericClient, Row, Transaction};
 use curvine_error::{FsError, FsResult};
@@ -34,8 +35,8 @@ use url::Url;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlannedTasks, TransferRequeueUpdate, TransferStore,
-    TransferTaskStateUpdate,
+    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
+    TransferStore, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
@@ -245,6 +246,8 @@ fn init_schema(conn: &mut PgConnection) -> FsResult<()> {
             on transfer_jobs(submitter, state, updated_at);
         create index if not exists transfer_tasks_job_state_idx
             on transfer_tasks(job_id, run_id, state);
+        create index if not exists transfer_tasks_job_state_updated_idx
+            on transfer_tasks(job_id, run_id, state, updated_at);
         create index if not exists transfer_tasks_worker_idx
             on transfer_tasks(worker_id, worker_session_id, state);
         create index if not exists transfer_tasks_stale_idx
@@ -432,33 +435,54 @@ fn insert_job(conn: &mut impl GenericClient, job: &TransferJobRecord) -> FsResul
     Ok(())
 }
 
-fn insert_task(conn: &mut impl GenericClient, task: &TransferTaskRecord) -> FsResult<()> {
-    let run_id = db_u64(task.run_id)?;
-    let attempt_id = db_u64(task.attempt_id)?;
-    let worker_id = i64::from(task.worker_id);
-    let record_json = task_record_json(task)?;
-    conn.execute(
-        "insert into transfer_tasks (
-            job_id, run_id, task_id, state, attempt_id, worker_id, worker_session_id,
-            stale_deadline_at, record_json, updated_at, spec_blob, result_json
-        ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-        on conflict (job_id, run_id, task_id) do nothing",
-        &[
-            &task.job_id,
-            &run_id,
-            &task.task_id,
-            &(task.state as i32),
-            &attempt_id,
-            &worker_id,
-            &task.worker_session_id,
-            &task.stale_deadline_at,
-            &record_json,
-            &task.updated_at,
-            &task.spec_blob,
-            &task.result_json,
-        ],
-    )
-    .map_err(postgres_err)?;
+const TASK_INSERT_BATCH: usize = 500;
+
+fn insert_tasks_batch(conn: &mut impl GenericClient, tasks: &[TransferTaskRecord]) -> FsResult<()> {
+    for chunk in tasks.chunks(TASK_INSERT_BATCH) {
+        let mut sql = String::from(
+            "insert into transfer_tasks (
+                job_id, run_id, task_id, state, attempt_id, worker_id, worker_session_id,
+                stale_deadline_at, record_json, updated_at, spec_blob, result_json
+            ) values ",
+        );
+        let mut params: Vec<Box<dyn ToSql + Sync>> = Vec::with_capacity(chunk.len() * 12);
+        for (index, task) in chunk.iter().enumerate() {
+            if index > 0 {
+                sql.push(',');
+            }
+            let base = index * 12;
+            sql.push_str(&format!(
+                "(${},${},${},${},${},${},${},${},${},${},${},${})",
+                base + 1,
+                base + 2,
+                base + 3,
+                base + 4,
+                base + 5,
+                base + 6,
+                base + 7,
+                base + 8,
+                base + 9,
+                base + 10,
+                base + 11,
+                base + 12
+            ));
+            params.push(Box::new(task.job_id.clone()));
+            params.push(Box::new(db_u64(task.run_id)?));
+            params.push(Box::new(task.task_id.clone()));
+            params.push(Box::new(task.state as i32));
+            params.push(Box::new(db_u64(task.attempt_id)?));
+            params.push(Box::new(i64::from(task.worker_id)));
+            params.push(Box::new(task.worker_session_id.clone()));
+            params.push(Box::new(task.stale_deadline_at));
+            params.push(Box::new(task_record_json(task)?));
+            params.push(Box::new(task.updated_at));
+            params.push(Box::new(task.spec_blob.clone()));
+            params.push(Box::new(task.result_json.clone()));
+        }
+        sql.push_str(" on conflict (job_id, run_id, task_id) do nothing");
+        let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|param| param.as_ref()).collect();
+        conn.execute(&sql, &refs).map_err(postgres_err)?;
+    }
     Ok(())
 }
 
@@ -1399,15 +1423,10 @@ impl TransferStore for PostgresTransferStore {
     }
 
     fn insert_tasks(&self, tasks: Vec<TransferTaskRecord>) -> FsResult<()> {
-        self.transaction(|tx| {
-            for task in &tasks {
-                insert_task(tx, task)?;
-            }
-            Ok(())
-        })
+        self.transaction(|tx| insert_tasks_batch(tx, &tasks))
     }
 
-    fn persist_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+    fn finish_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
         self.transaction(|tx| {
             let mut job = match select_job_by_id_for_update(tx, &update.job_id)? {
                 Some(job)
@@ -1421,9 +1440,6 @@ impl TransferStore for PostgresTransferStore {
                 }
                 _ => return Ok(false),
             };
-            for task in &update.tasks {
-                insert_task(tx, task)?;
-            }
             job.state = TransferState::Dispatching;
             job.summary.total_files = update.total_files;
             job.summary.total_size = update.total_size;
@@ -1434,6 +1450,58 @@ impl TransferStore for PostgresTransferStore {
             job.summary.update_time = update.now_ms;
             job.updated_at = update.now_ms;
             update_job(tx, &job)
+        })
+    }
+
+    fn clear_planned_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        now_ms: i64,
+        limit: usize,
+    ) -> FsResult<Option<usize>> {
+        self.transaction(|tx| {
+            let valid_owner = select_job_by_id_for_update(tx, job_id)?.is_some_and(|job| {
+                job.run_id == run_id
+                    && job.owner == owner
+                    && job.lease_epoch == lease_epoch
+                    && job.lease_expire_at > now_ms
+                    && job.state == TransferState::Planning
+            });
+            if !valid_owner {
+                return Ok(None);
+            }
+            let removed = tx
+                .execute(
+                    "delete from transfer_tasks
+                     where ctid in (
+                         select ctid from transfer_tasks
+                         where job_id = $1 and run_id = $2
+                         limit $3
+                     )",
+                    &[&job_id, &db_u64(run_id)?, &(limit as i64)],
+                )
+                .map_err(postgres_err)?;
+            Ok(Some(removed as usize))
+        })
+    }
+
+    fn append_planned_tasks(&self, batch: TransferPlanBatch) -> FsResult<bool> {
+        self.transaction(|tx| {
+            let valid_owner = select_job_by_id_for_update(tx, &batch.job_id)?.is_some_and(|job| {
+                job.run_id == batch.run_id
+                    && job.owner == batch.owner
+                    && job.lease_epoch == batch.lease_epoch
+                    && job.lease_expire_at > batch.now_ms
+                    && job.state == TransferState::Planning
+            });
+            if !valid_owner {
+                return Ok(false);
+            }
+            insert_tasks_batch(tx, &batch.tasks)?;
+            Ok(true)
         })
     }
 
@@ -1460,6 +1528,10 @@ impl TransferStore for PostgresTransferStore {
             };
             if !update.from_states.is_empty() && !update.from_states.contains(&task.state) {
                 return Ok(false);
+            }
+            if task.state == TransferTaskState::Failed && update.state == TransferTaskState::Pending
+            {
+                task.retry_count = task.retry_count.saturating_add(1);
             }
             if update.state == TransferTaskState::Pending {
                 task.result_json.clear();
@@ -1573,6 +1645,38 @@ impl TransferStore for PostgresTransferStore {
     ) -> FsResult<Vec<TransferTaskRecord>> {
         let mut conn = self.conn()?;
         select_tasks(&mut conn, job_id, run_id, Some(state), Some(limit), true)
+    }
+
+    fn list_failed_tasks_updated_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_ms: i64,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let conn = self.conn()?;
+        let run_id = db_u64(run_id)?;
+        let limit = db_limit(limit)?;
+        let columns = task_columns(true);
+        let rows = conn
+            .query(
+                &format!(
+                    "select {columns} from transfer_tasks
+                     where job_id = $1 and run_id = $2 and state = $3
+                       and updated_at > $4
+                     order by updated_at asc
+                     limit $5"
+                ),
+                &[
+                    &job_id,
+                    &run_id,
+                    &(TransferTaskState::Failed as i32),
+                    &after_ms,
+                    &limit,
+                ],
+            )
+            .map_err(postgres_err)?;
+        rows.iter().map(task_from_row).collect()
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {

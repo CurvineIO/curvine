@@ -35,8 +35,8 @@ use std::time::{Duration, Instant};
 use super::pg_compat::CancelHandle;
 use super::SchedulingPriority;
 use super::{
-    PostgresTransferStore, TransferPlannedTasks, TransferRequeueUpdate, TransferStore,
-    TransferTaskStateUpdate,
+    PostgresTransferStore, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
+    TransferStore, TransferTaskStateUpdate,
 };
 
 struct Job {
@@ -146,6 +146,14 @@ impl AsyncPostgresWorker {
         &self,
         f: impl FnOnce(&PostgresTransferStore) -> FsResult<T> + Send + 'static,
     ) -> FsResult<T> {
+        self.call_with_timeout(CALL_TIMEOUT, f)
+    }
+
+    fn call_with_timeout<T: Send + 'static>(
+        &self,
+        timeout_duration: Duration,
+        f: impl FnOnce(&PostgresTransferStore) -> FsResult<T> + Send + 'static,
+    ) -> FsResult<T> {
         let (tx, rx) = mpsc::sync_channel(1);
         let unavailable = || {
             FsError::transfer_store_unavailable(
@@ -153,7 +161,7 @@ impl AsyncPostgresWorker {
             )
         };
         let job = Job {
-            deadline: Instant::now() + CALL_TIMEOUT,
+            deadline: Instant::now() + timeout_duration,
             run: Box::new(move |store| {
                 let result = catch_unwind(AssertUnwindSafe(|| f(store)));
                 let result = match result {
@@ -174,7 +182,7 @@ impl AsyncPostgresWorker {
             }
             Err(TrySendError::Disconnected(_)) => return Err(unavailable()),
         }
-        rx.recv_timeout(CALL_TIMEOUT).map_err(|_| {
+        rx.recv_timeout(timeout_duration).map_err(|_| {
             FsError::transfer_store_unavailable(
                 "Transfer metadata store is unavailable; PostgreSQL worker queue wait timed out",
             )
@@ -376,8 +384,28 @@ impl TransferStore for AsyncPostgresWorker {
         self.call(move |store| store.insert_tasks(tasks))
     }
 
-    fn persist_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
-        self.call(move |store| store.persist_planned_tasks(update))
+    fn finish_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+        self.call(move |store| store.finish_planned_tasks(update))
+    }
+
+    fn clear_planned_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        now_ms: i64,
+        limit: usize,
+    ) -> FsResult<Option<usize>> {
+        let job_id = job_id.to_owned();
+        let owner = owner.to_owned();
+        self.call(move |store| {
+            store.clear_planned_tasks(&job_id, run_id, &owner, lease_epoch, now_ms, limit)
+        })
+    }
+
+    fn append_planned_tasks(&self, batch: TransferPlanBatch) -> FsResult<bool> {
+        self.call(move |store| store.append_planned_tasks(batch))
     }
 
     fn update_task_state(&self, update: TransferTaskStateUpdate) -> FsResult<bool> {
@@ -432,6 +460,19 @@ impl TransferStore for AsyncPostgresWorker {
     ) -> FsResult<Vec<TransferTaskRecord>> {
         let job_id = job_id.to_owned();
         self.call(move |store| store.list_tasks_by_state(&job_id, run_id, state, limit))
+    }
+
+    fn list_failed_tasks_updated_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_ms: i64,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let job_id = job_id.to_owned();
+        self.call(move |store| {
+            store.list_failed_tasks_updated_after(&job_id, run_id, after_ms, limit)
+        })
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {
