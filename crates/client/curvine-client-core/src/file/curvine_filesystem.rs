@@ -33,11 +33,8 @@ use curvine_proto::GetCvMetadataSnapshotPageResponse;
 use curvine_rpc::client::ClientConf;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use log::info;
-use log::warn;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::time::timeout;
 
 #[derive(Clone)]
 pub struct CurvineFileSystem {
@@ -522,17 +519,9 @@ impl CurvineFileSystem {
         Ok(())
     }
 
-    // close fs, report metrics
-    pub async fn cleanup(&self) {
-        let res = timeout(
-            Duration::from_secs(self.conf().client.close_timeout_secs),
-            self.metrics_report(),
-        )
-        .await;
-        if let Err(e) = res {
-            warn!("close {}", e);
-        }
-    }
+    // close fs. The SDK close path still calls this; client metric reporting is
+    // disabled, so there is nothing to flush.
+    pub async fn cleanup(&self) {}
 
     pub async fn write_batch_string(&self, files: &[(Path, &str)]) -> FsResult<()> {
         let chunk_size = self.fs_context().write_chunk_size();
