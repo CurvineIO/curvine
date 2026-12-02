@@ -51,8 +51,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Surefire skips a -Dtest name that matches no class and only fails when none
-      # match, so a renamed or deleted class would silently stop running. Fail here instead.
-      - name: Check every listed test class exists
+      # match, so a renamed, deleted or gutted class would silently stop running.
+      # Fail here instead: the file must exist and still contain a test method.
+      # Line and block comments are stripped first, so commenting out the only
+      # @Test does not satisfy the check. This is a smoke gate, not a Java parser.
+      - name: Check every listed test class exists and has tests
         working-directory: curvine-libsdk/java
         run: |
           missing=0
@@ -60,6 +63,17 @@ jobs:
             f="src/test/java/io/curvine/$cls.java"
             if [ ! -f "$f" ]; then
               echo "::error::$cls is listed in PURE_JAVA_TESTS but $f does not exist"
+              missing=1
+            elif ! python3 - "$f" <<'PY'
+          import re
+          import sys
+          src = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
+          src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+          src = re.sub(r"//[^\n]*", "", src)
+          sys.exit(0 if re.search(r"@Test\b|@ParameterizedTest\b", src) else 1)
+          PY
+            then
+              echo "::error::$cls is listed in PURE_JAVA_TESTS but $f contains no test method"
               missing=1
             fi
           done
