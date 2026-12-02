@@ -575,6 +575,14 @@ impl WorkerManager {
         self.block_map.quarantine_epoch(worker_id, block_id)
     }
 
+    pub fn watch_quarantine_epoch(&mut self, worker_id: u32, block_id: i64) -> u64 {
+        self.block_map.watch_quarantine_epoch(worker_id, block_id)
+    }
+
+    pub fn unwatch_quarantine_epoch(&mut self, worker_id: u32, block_id: i64) {
+        self.block_map.unwatch_quarantine_epoch(worker_id, block_id);
+    }
+
     pub fn quarantined_workers(&self, block_id: i64) -> Vec<u32> {
         self.block_map.quarantined_workers(block_id)
     }

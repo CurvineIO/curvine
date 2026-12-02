@@ -22,13 +22,9 @@ pub struct BlockMap {
     remove_blocks: HashMap<u32, HashSet<i64>>,
     /// Workers holding a quarantined replica. In memory only; rebuilt from full reports.
     quarantined: HashMap<i64, HashSet<u32>>,
-    /// Epoch of the active marker per (block, worker). Entries are removed
-    /// whenever the corresponding marker is released.
-    ///
-    /// A replication confirm captures this value before asking the target and
-    /// releases the marker only if it is unchanged, so evidence that arrived
-    /// while the answer was in flight is not erased.
+    /// Active `(block, worker)` marker epoch.
     quarantine_epoch: HashMap<(i64, u32), u64>,
+    quarantine_epoch_watchers: HashMap<(i64, u32), u64>,
     next_quarantine_epoch: u64,
 }
 
@@ -44,6 +40,7 @@ impl BlockMap {
             remove_blocks: Default::default(),
             quarantined: Default::default(),
             quarantine_epoch: Default::default(),
+            quarantine_epoch_watchers: Default::default(),
             next_quarantine_epoch: 0,
         }
     }
@@ -69,8 +66,7 @@ impl BlockMap {
             }
             if let Some(workers) = self.quarantined.remove(block_id) {
                 for worker_id in workers {
-                    self.advance_quarantine_epoch();
-                    self.quarantine_epoch.remove(&(*block_id, worker_id));
+                    self.remove_quarantine_epoch_pair(worker_id, *block_id);
                     self.remove_block(worker_id, *block_id);
                 }
             }
@@ -137,8 +133,7 @@ impl BlockMap {
             .get_mut(&block_id)
             .is_some_and(|workers| workers.remove(&worker_id));
         if removed {
-            self.advance_quarantine_epoch();
-            self.quarantine_epoch.remove(&(block_id, worker_id));
+            self.remove_quarantine_epoch_pair(worker_id, block_id);
             if let Some(workers) = self.quarantined.get_mut(&block_id) {
                 if workers.is_empty() {
                     self.quarantined.remove(&block_id);
@@ -147,7 +142,7 @@ impl BlockMap {
         }
     }
 
-    /// Marker-set count for the pair; 0 if never marked.
+    /// Marker-set count for the pair; 0 if never marked and no reconcile watches it.
     pub fn quarantine_epoch(&self, worker_id: u32, block_id: i64) -> u64 {
         self.quarantine_epoch
             .get(&(block_id, worker_id))
@@ -155,9 +150,55 @@ impl BlockMap {
             .unwrap_or(0)
     }
 
+    /// Capture the pair epoch and register a reconcile watch. Removal tombstones
+    /// remain while the watch exists; otherwise no historical entry is retained.
+    pub fn watch_quarantine_epoch(&mut self, worker_id: u32, block_id: i64) -> u64 {
+        let epoch = self.quarantine_epoch(worker_id, block_id);
+        let pair = (block_id, worker_id);
+        let count = self.quarantine_epoch_watchers.entry(pair).or_insert(0);
+        *count = count.saturating_add(1);
+        epoch
+    }
+
+    /// Drop one reconcile watch. The pair tombstone is pruned when neither the
+    /// marker nor an active reconcile watch remains.
+    pub fn unwatch_quarantine_epoch(&mut self, worker_id: u32, block_id: i64) {
+        let pair = (block_id, worker_id);
+        let mut remove_watch = false;
+        if let Some(count) = self.quarantine_epoch_watchers.get_mut(&pair) {
+            if *count <= 1 {
+                remove_watch = true;
+            } else {
+                *count -= 1;
+            }
+        }
+        if remove_watch {
+            self.quarantine_epoch_watchers.remove(&pair);
+        }
+        if !self
+            .quarantined
+            .get(&block_id)
+            .is_some_and(|w| w.contains(&worker_id))
+            && !self.quarantine_epoch_watchers.contains_key(&pair)
+        {
+            self.quarantine_epoch.remove(&pair);
+        }
+    }
+
     fn advance_quarantine_epoch(&mut self) {
         // Saturation prevents wrap-around and reuse of an earlier snapshot.
         self.next_quarantine_epoch = self.next_quarantine_epoch.saturating_add(1);
+    }
+
+    fn remove_quarantine_epoch_pair(&mut self, worker_id: u32, block_id: i64) {
+        let pair = (block_id, worker_id);
+        self.advance_quarantine_epoch();
+        if self.quarantine_epoch_watchers.contains_key(&pair) {
+            self.quarantine_epoch
+                .insert(pair, self.next_quarantine_epoch);
+        } else {
+            self.quarantine_epoch.remove(&pair);
+        }
     }
 
     pub fn quarantined_workers(&self, block_id: i64) -> Vec<u32> {
@@ -183,26 +224,27 @@ impl BlockMap {
             .filter_map(|(block_id, workers)| workers.remove(&worker_id).then_some(*block_id))
             .collect();
         self.quarantined.retain(|_, workers| !workers.is_empty());
-        if !removed_blocks.is_empty() {
-            self.advance_quarantine_epoch();
-            for block_id in removed_blocks {
-                self.quarantine_epoch.remove(&(block_id, worker_id));
-            }
+        for block_id in removed_blocks {
+            self.remove_quarantine_epoch_pair(worker_id, block_id);
         }
     }
 
     /// Drop `worker_id`'s markers for blocks not in its full report `reported`.
     pub fn retain_worker_quarantine(&mut self, worker_id: u32, reported: &HashSet<i64>) {
-        let mut removed = false;
-        self.quarantined.retain(|block_id, workers| {
-            if !reported.contains(block_id) && workers.remove(&worker_id) {
-                removed = true;
-                self.quarantine_epoch.remove(&(*block_id, worker_id));
-            }
-            !workers.is_empty()
-        });
-        if removed {
-            self.advance_quarantine_epoch();
+        let removed_blocks: Vec<i64> = self
+            .quarantined
+            .iter_mut()
+            .filter_map(|(block_id, workers)| {
+                if !reported.contains(block_id) && workers.remove(&worker_id) {
+                    Some(*block_id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.quarantined.retain(|_, workers| !workers.is_empty());
+        for block_id in removed_blocks {
+            self.remove_quarantine_epoch_pair(worker_id, block_id);
         }
     }
 }
@@ -357,6 +399,93 @@ mod tests {
             pair_epoch,
             "unrelated quarantine traffic must not change the pair epoch"
         );
+    }
+
+    #[test]
+    fn watched_mark_then_release_keeps_tombstone_until_unwatch() {
+        let mut map = BlockMap::new();
+
+        let snapshot = map.watch_quarantine_epoch(200, 7);
+        assert_eq!(snapshot, 0);
+
+        assert!(map.quarantine_block(200, 7));
+        let marked_epoch = map.quarantine_epoch(200, 7);
+        assert_ne!(marked_epoch, snapshot);
+
+        map.release_quarantine(200, 7);
+        let removed_epoch = map.quarantine_epoch(200, 7);
+        assert_ne!(removed_epoch, snapshot);
+
+        map.unwatch_quarantine_epoch(200, 7);
+        assert_eq!(
+            map.quarantine_epoch(200, 7),
+            0,
+            "unwatched tombstone is pruned"
+        );
+    }
+
+    #[test]
+    fn multiple_watches_require_all_unwatch_calls_before_tombstone_prune() {
+        let mut map = BlockMap::new();
+        assert_eq!(map.watch_quarantine_epoch(200, 7), 0);
+        assert_eq!(map.watch_quarantine_epoch(200, 7), 0);
+
+        assert!(map.quarantine_block(200, 7));
+        map.release_quarantine(200, 7);
+        assert_ne!(map.quarantine_epoch(200, 7), 0);
+
+        map.unwatch_quarantine_epoch(200, 7);
+        assert_ne!(map.quarantine_epoch(200, 7), 0);
+
+        map.unwatch_quarantine_epoch(200, 7);
+        assert_eq!(map.quarantine_epoch(200, 7), 0);
+    }
+
+    #[test]
+    fn extra_unwatch_does_not_underflow_watcher_count() {
+        let mut map = BlockMap::new();
+
+        assert_eq!(map.watch_quarantine_epoch(200, 7), 0);
+        map.unwatch_quarantine_epoch(200, 7);
+        assert_eq!(map.quarantine_epoch(200, 7), 0);
+
+        map.unwatch_quarantine_epoch(200, 7);
+        assert_eq!(map.quarantine_epoch(200, 7), 0);
+
+        assert_eq!(map.watch_quarantine_epoch(200, 7), 0);
+        map.unwatch_quarantine_epoch(200, 7);
+        assert_eq!(map.quarantine_epoch(200, 7), 0);
+    }
+
+    #[test]
+    fn removal_paths_create_watched_tombstones() {
+        let mut map = BlockMap::new();
+
+        assert_eq!(map.watch_quarantine_epoch(200, 7), 0);
+        assert!(map.quarantine_block(200, 7));
+        map.release_quarantine(200, 7);
+        assert_ne!(map.quarantine_epoch(200, 7), 0);
+        map.unwatch_quarantine_epoch(200, 7);
+
+        assert_eq!(map.watch_quarantine_epoch(200, 8), 0);
+        assert!(map.quarantine_block(200, 8));
+        map.retain_worker_quarantine(200, &HashSet::new());
+        assert_ne!(map.quarantine_epoch(200, 8), 0);
+        map.unwatch_quarantine_epoch(200, 8);
+
+        assert_eq!(map.watch_quarantine_epoch(200, 9), 0);
+        assert!(map.quarantine_block(200, 9));
+        map.clear_worker_quarantine(200);
+        assert_ne!(map.quarantine_epoch(200, 9), 0);
+        map.unwatch_quarantine_epoch(200, 9);
+
+        assert_eq!(map.watch_quarantine_epoch(200, 10), 0);
+        assert!(map.quarantine_block(200, 10));
+        let mut del_res = DeleteResult::default();
+        del_res.blocks.insert(10, vec![BlockLocation::with_id(100)]);
+        map.remove_blocks(&del_res);
+        assert_ne!(map.quarantine_epoch(200, 10), 0);
+        map.unwatch_quarantine_epoch(200, 10);
     }
 
     #[test]

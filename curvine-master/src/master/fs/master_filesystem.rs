@@ -8058,6 +8058,151 @@ mod tests {
         assert!(!manager.is_uncertain_attempt_for_test(block_id, &attempt_id));
     }
 
+    /// Capture epoch 0, mark the pair, then receive Deleted before the stale
+    /// reconcile confirmation: the tombstone must reject publication.
+    #[test]
+    fn capture_zero_mark_then_deleted_rejects_confirm() {
+        let fs = test_fs("quarantine-mark-delete-confirm-tombstone");
+        let block_id = replication_file(&fs, "/quarantine-mark-delete-confirm-tombstone.log");
+        let manager = replication_manager_for(&fs);
+        let attempt_id = manager.seed_inflight_attempt_for_test(block_id, 100, 200);
+        manager
+            .finish_replicated_block(ReportBlockReplicationRequest {
+                block_id,
+                attempt_id: Some(attempt_id.clone()),
+                storage_type: StorageType::SpdkDisk.into(),
+                success: false,
+                message: Some("park before mark-delete".into()),
+            })
+            .unwrap_or_default();
+        assert!(manager.is_uncertain_attempt_for_test(block_id, &attempt_id));
+
+        let snapshot = {
+            let mut wm = fs.worker_manager.write();
+            wm.watch_quarantine_epoch(200, block_id)
+        };
+        assert_eq!(snapshot, 0);
+
+        fs.block_report(
+            BlockReportList {
+                report_id: 0,
+                batch_index: None,
+                cluster_id: "curvine".into(),
+                worker_id: 200,
+                full_report: false,
+                total_len: 0,
+                blocks: vec![BlockReportInfo::with_quarantined(
+                    block_id,
+                    StorageType::SpdkDisk,
+                    4096,
+                )],
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![200]
+        );
+
+        fs.block_report(
+            BlockReportList {
+                report_id: 0,
+                batch_index: None,
+                cluster_id: "curvine".into(),
+                worker_id: 200,
+                full_report: false,
+                total_len: 0,
+                blocks: vec![BlockReportInfo::with_deleted(block_id, 4096)],
+            },
+            None,
+        )
+        .unwrap();
+        assert!(fs
+            .worker_manager
+            .read()
+            .quarantined_workers(block_id)
+            .is_empty());
+        assert_ne!(
+            fs.worker_manager.read().quarantine_epoch(200, block_id),
+            snapshot,
+            "mark then remove must leave a watched tombstone"
+        );
+
+        manager
+            .confirm_final_replica(
+                block_id,
+                &attempt_id,
+                200,
+                &manager.worker_session_for_test(200),
+                snapshot,
+                StorageType::SpdkDisk.into(),
+            )
+            .unwrap();
+
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
+        assert!(manager.is_uncertain_attempt_for_test(block_id, &attempt_id));
+
+        fs.worker_manager
+            .write()
+            .unwatch_quarantine_epoch(200, block_id);
+        assert_eq!(
+            fs.worker_manager.read().quarantine_epoch(200, block_id),
+            0,
+            "watch cleanup prunes the tombstone"
+        );
+    }
+
+    /// Capture epoch 0, mark the pair, then prune it via worker full-report
+    /// omission: the stale confirmation must use the watched removal tombstone.
+    #[test]
+    fn capture_zero_mark_then_full_report_prune_rejects_confirm() {
+        let fs = test_fs("quarantine-mark-prune-confirm-tombstone");
+        let block_id = replication_file(&fs, "/quarantine-mark-prune-confirm-tombstone.log");
+        let manager = replication_manager_for(&fs);
+        let attempt_id = manager.seed_inflight_attempt_for_test(block_id, 100, 200);
+        manager
+            .finish_replicated_block(ReportBlockReplicationRequest {
+                block_id,
+                attempt_id: Some(attempt_id.clone()),
+                storage_type: StorageType::SpdkDisk.into(),
+                success: false,
+                message: Some("park before prune".into()),
+            })
+            .unwrap_or_default();
+
+        let snapshot = {
+            let mut wm = fs.worker_manager.write();
+            wm.watch_quarantine_epoch(200, block_id)
+        };
+        quarantine_on(&fs, 200, block_id);
+        fs.worker_manager
+            .write()
+            .retain_worker_quarantine(200, &HashSet::new());
+
+        assert_ne!(
+            fs.worker_manager.read().quarantine_epoch(200, block_id),
+            snapshot,
+            "prune must leave a watched tombstone"
+        );
+        manager
+            .confirm_final_replica(
+                block_id,
+                &attempt_id,
+                200,
+                &manager.worker_session_for_test(200),
+                snapshot,
+                StorageType::SpdkDisk.into(),
+            )
+            .unwrap();
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
+        assert!(manager.is_uncertain_attempt_for_test(block_id, &attempt_id));
+
+        fs.worker_manager
+            .write()
+            .unwatch_quarantine_epoch(200, block_id);
+    }
+
     /// Worker-loss cleanup cannot make a newer marker match an older snapshot.
     #[test]
     fn worker_loss_and_same_session_rejoin_keep_new_quarantine_marker() {

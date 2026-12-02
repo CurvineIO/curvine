@@ -104,6 +104,20 @@ struct WorkerEndpoint {
     session_id: String,
 }
 
+struct QuarantineEpochWatchGuard {
+    worker_manager: SyncWorkerManager,
+    worker_id: WorkerId,
+    block_id: BlockId,
+}
+
+impl Drop for QuarantineEpochWatchGuard {
+    fn drop(&mut self) {
+        self.worker_manager
+            .write()
+            .unwatch_quarantine_epoch(self.worker_id, self.block_id);
+    }
+}
+
 impl MasterReplicationManager {
     pub fn new(
         fs: &MasterFilesystem,
@@ -420,12 +434,17 @@ impl MasterReplicationManager {
             self.cancel_known_inactive_attempt(item.block_id, &item.attempt_id);
             return Ok(());
         }
-        // Captured before asking: a marker set while the answer is in flight
-        // is newer than the answer and must survive it.
-        let quarantine_epoch = self
-            .worker_manager
-            .read()
-            .quarantine_epoch(attempt.target_worker.worker_id, item.block_id);
+        // Captured before asking: a marker set or removed while the answer is
+        // in flight makes the pair epoch newer than the answer and must survive it.
+        let _watch_guard = QuarantineEpochWatchGuard {
+            worker_manager: self.worker_manager.clone(),
+            worker_id: attempt.target_worker.worker_id,
+            block_id: item.block_id,
+        };
+        let quarantine_epoch = {
+            let mut wm = self.worker_manager.write();
+            wm.watch_quarantine_epoch(attempt.target_worker.worker_id, item.block_id)
+        };
         let req = ReconcileReplicationRequest {
             block_id: item.block_id,
             attempt_id: item.attempt_id.clone(),
