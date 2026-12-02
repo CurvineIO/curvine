@@ -19,6 +19,7 @@ use curvine_runtime::runtime::Runtime;
 use curvine_runtime::sync::StateCtl;
 use slog::{o, Drain};
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 /// Raft log synchronization wrapper class.
 /// Simplifies the creation of raft nodes.
@@ -29,6 +30,9 @@ pub struct RaftJournal<A, B> {
     role_monitor: RoleMonitor,
     conf: JournalConf,
     logger: slog::Logger,
+    /// Stops the raft rpc accept loop. Owned here so it can be handed out
+    /// before `run` consumes the journal.
+    rpc_stop: Arc<Notify>,
 }
 
 impl<A, B> RaftJournal<A, B>
@@ -53,7 +57,16 @@ where
             role_monitor,
             conf,
             logger,
+            rpc_stop: Arc::new(Notify::new()),
         }
+    }
+
+    /// Stops the raft rpc accept loop when notified.
+    ///
+    /// Available before `run`, so a host that starts the journal can still shut
+    /// its listener down later.
+    pub fn rpc_stop_handle(&self) -> Arc<Notify> {
+        self.rpc_stop.clone()
     }
 
     // Create a raft-rs logger to record raft internal modification logs for easy problem detection.
@@ -69,7 +82,8 @@ where
 
     // Start the current raft node as a leader candidate node.
     pub async fn run_candidate(self) -> RaftResult<RoleStateListener> {
-        let mut server = RaftServer::with_rt(self.rt.clone(), &self.conf);
+        let mut server =
+            RaftServer::with_rt_and_stop(self.rt.clone(), &self.conf, self.rpc_stop.clone());
         let receiver = server.take_receiver()?;
         let sender = server.new_sender();
         let retry_cache = server.retry_cache();

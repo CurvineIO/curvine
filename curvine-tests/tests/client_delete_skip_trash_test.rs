@@ -21,7 +21,7 @@ use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_tests::Testing;
 use std::sync::Arc;
 
-fn fs_with(master_trash: bool, client_skip_trash: Option<bool>) -> UnifiedFileSystem {
+fn fs_with(master_trash: bool, client_skip_trash: Option<bool>) -> (Testing, UnifiedFileSystem) {
     let testing = Testing::builder()
         .workers(1)
         .mutate_conf(move |conf| {
@@ -34,7 +34,8 @@ fn fs_with(master_trash: bool, client_skip_trash: Option<bool>) -> UnifiedFileSy
         .unwrap();
     testing.start_cluster().unwrap();
     let rt = Arc::new(Runtime::new("client-delete-skip-trash-test", 2, 2));
-    testing.get_unified_fs_with_rt(rt).unwrap()
+    let fs = testing.get_unified_fs_with_rt(rt).unwrap();
+    (testing, fs)
 }
 
 /// The client config defaults to honouring the recycle bin, so a delete must
@@ -42,7 +43,7 @@ fn fs_with(master_trash: bool, client_skip_trash: Option<bool>) -> UnifiedFileSy
 /// left untouched here so the shipped default is what gets exercised.
 #[test]
 fn client_delete_uses_the_trash_by_default() -> CommonResult<()> {
-    let fs = fs_with(true, None);
+    let (_testing, fs) = fs_with(true, None);
     let path = Path::from_str("/skip-trash/default")?;
 
     fs.clone_runtime().block_on(async {
@@ -60,7 +61,7 @@ fn client_delete_uses_the_trash_by_default() -> CommonResult<()> {
 /// Opting in purges permanently even while the master's recycle bin is enabled.
 #[test]
 fn client_delete_skips_the_trash_when_configured() -> CommonResult<()> {
-    let fs = fs_with(true, Some(true));
+    let (_testing, fs) = fs_with(true, Some(true));
     let path = Path::from_str("/skip-trash/opt-in")?;
 
     fs.clone_runtime().block_on(async {
@@ -77,7 +78,7 @@ fn client_delete_skips_the_trash_when_configured() -> CommonResult<()> {
 /// `skip_trash` argument and does not consult the client-wide setting.
 #[test]
 fn curvine_filesystem_delete_ignores_the_client_setting() -> CommonResult<()> {
-    let fs = fs_with(true, Some(true));
+    let (_testing, fs) = fs_with(true, Some(true));
     let path = Path::from_str("/skip-trash/cv")?;
 
     fs.clone_runtime().block_on(async {

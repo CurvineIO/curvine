@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-fn get_fs() -> CurvineFileSystem {
+fn get_fs() -> (Testing, CurvineFileSystem) {
     let testing = Testing::builder().default().build().unwrap();
     testing.start_cluster().unwrap();
     let mut conf = testing.get_active_cluster_conf().unwrap();
@@ -34,14 +34,15 @@ fn get_fs() -> CurvineFileSystem {
     conf.client.short_circuit = false;
 
     let rt = Arc::new(AsyncRuntime::single());
-    testing.get_fs(Some(rt), Some(conf)).unwrap()
+    let fs = testing.get_fs(Some(rt), Some(conf)).unwrap();
+    (testing, fs)
 }
 
 // Test the master request timeout.
 // The client service recycles the connection in 3 seconds, and retries the request after 5 seconds to correctly create a new connection.
 #[test]
 fn client_rpc_timeout() -> CommonResult<()> {
-    let fs = get_fs();
+    let (_testing, fs) = get_fs();
     let rt = fs.clone_runtime();
 
     let path = Path::from_str("/client_rpc_timeout")?;
@@ -57,7 +58,7 @@ fn client_rpc_timeout() -> CommonResult<()> {
 
 #[test]
 fn worker_data_timeout() -> CommonResult<()> {
-    let fs = get_fs();
+    let (_testing, fs) = get_fs();
     let rt = fs.clone_runtime();
 
     thread::sleep(Duration::from_secs(3));
