@@ -53,6 +53,9 @@ fn run_before_deadline(deadline: Instant, run: impl FnOnce()) {
 const WORKER_COUNT: usize = 8;
 const QUEUE_CAPACITY: usize = 256;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bulk planned-task persistence is one transaction for the whole plan.
+/// A million-row plan can legitimately exceed the interactive call timeout.
+const PLANNING_CALL_TIMEOUT: Duration = Duration::from_secs(600);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct AsyncPostgresWorker {
@@ -146,6 +149,14 @@ impl AsyncPostgresWorker {
         &self,
         f: impl FnOnce(&PostgresTransferStore) -> FsResult<T> + Send + 'static,
     ) -> FsResult<T> {
+        self.call_with_timeout(CALL_TIMEOUT, f)
+    }
+
+    fn call_with_timeout<T: Send + 'static>(
+        &self,
+        timeout_duration: Duration,
+        f: impl FnOnce(&PostgresTransferStore) -> FsResult<T> + Send + 'static,
+    ) -> FsResult<T> {
         let (tx, rx) = mpsc::sync_channel(1);
         let unavailable = || {
             FsError::transfer_store_unavailable(
@@ -153,7 +164,7 @@ impl AsyncPostgresWorker {
             )
         };
         let job = Job {
-            deadline: Instant::now() + CALL_TIMEOUT,
+            deadline: Instant::now() + timeout_duration,
             run: Box::new(move |store| {
                 let result = catch_unwind(AssertUnwindSafe(|| f(store)));
                 let result = match result {
@@ -174,7 +185,7 @@ impl AsyncPostgresWorker {
             }
             Err(TrySendError::Disconnected(_)) => return Err(unavailable()),
         }
-        rx.recv_timeout(CALL_TIMEOUT).map_err(|_| {
+        rx.recv_timeout(timeout_duration).map_err(|_| {
             FsError::transfer_store_unavailable(
                 "Transfer metadata store is unavailable; PostgreSQL worker queue wait timed out",
             )
@@ -373,11 +384,15 @@ impl TransferStore for AsyncPostgresWorker {
     }
 
     fn insert_tasks(&self, tasks: Vec<TransferTaskRecord>) -> FsResult<()> {
-        self.call(move |store| store.insert_tasks(tasks))
+        self.call_with_timeout(PLANNING_CALL_TIMEOUT, move |store| {
+            store.insert_tasks(tasks)
+        })
     }
 
     fn persist_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
-        self.call(move |store| store.persist_planned_tasks(update))
+        self.call_with_timeout(PLANNING_CALL_TIMEOUT, move |store| {
+            store.persist_planned_tasks(update)
+        })
     }
 
     fn update_task_state(&self, update: TransferTaskStateUpdate) -> FsResult<bool> {

@@ -346,6 +346,19 @@ where
         Ok(())
     }
 
+    /// Bulk plan persistence can take minutes for a million tasks. Keep it off
+    /// the runtime worker that also serves `/healthz`; on a current-thread
+    /// runtime (tests) there is no replacement worker, so call directly.
+    fn persist_planned(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+        if tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            tokio::task::block_in_place(|| self.store.persist_planned_tasks(update))
+        } else {
+            self.store.persist_planned_tasks(update)
+        }
+    }
+
     async fn plan_transfer(&self, job: TransferJobRecord, lease: TransferLease) -> FsResult<()> {
         if !self.transition(
             &job,
@@ -524,7 +537,7 @@ where
                 "incremental transfer complete: skipped_files={} skipped_size={}",
                 planned.skipped_files, planned.skipped_size
             );
-            let persisted = self.store.persist_planned_tasks(TransferPlannedTasks {
+            let persisted = self.persist_planned(TransferPlannedTasks {
                 job_id: job.job_id.clone(),
                 run_id: job.run_id,
                 owner: lease.owner.clone(),
@@ -566,7 +579,7 @@ where
         let total_size = planned.total_size;
         let skipped_files = planned.skipped_files;
         let skipped_size = planned.skipped_size;
-        let persisted = self.store.persist_planned_tasks(TransferPlannedTasks {
+        let persisted = self.persist_planned(TransferPlannedTasks {
             job_id: job.job_id.clone(),
             run_id: job.run_id,
             owner: lease.owner.clone(),
