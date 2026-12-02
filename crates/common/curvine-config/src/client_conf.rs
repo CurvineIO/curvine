@@ -250,9 +250,6 @@ pub struct ClientConf {
     #[client_cli(octal)]
     pub umask: u32,
 
-    #[client_cli]
-    pub metric_report_enable: bool,
-
     // Cleanup task interval, in milliseconds.
     #[serde(alias = "clean_task_interval")]
     #[client_cli]
@@ -594,8 +591,6 @@ impl Default for ClientConf {
             mount_update_ttl_ms: 60 * 1000,
 
             umask: Self::DEFAULT_FILE_SYSTEM_UMASK,
-
-            metric_report_enable: true,
 
             clean_task_interval_ms: Self::DEFAULT_CLEAN_TASK_INTERVAL_MS,
 

@@ -1544,11 +1544,10 @@ impl MasterHandler {
     }
 
     fn metrics_report(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: MetricsReportRequest = ctx.parse_header()?;
-
-        let metrics = ProtoUtils::metrics_report_from_pb(header.metrics);
-        Master::get_metrics()?.metrics_report(&header.instance, metrics)?;
-
+        // Client metric ingestion is disabled: per-client gauge series made the
+        // master's metric set grow with the number of clients. Accept the report
+        // so older clients keep advancing their watermarks instead of logging an
+        // error on every interval, but do not decode or register anything.
         ctx.response(MetricsReportResponse {})
     }
 
