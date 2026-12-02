@@ -34,6 +34,11 @@ pub struct LoadCommand {
     #[arg(long = "file-list")]
     file_list: Option<String>,
 
+    /// Read a local index of file lists, one shard path per line. Relative shard
+    /// paths resolve against the index directory. Submit all shards as one Load.
+    #[arg(long, conflicts_with = "file_list")]
+    file_list_index: Option<std::path::PathBuf>,
+
     /// Watch transfer status after submission
     #[arg(long, short = 'w')]
     watch: bool,
@@ -60,11 +65,17 @@ impl LoadCommand {
                 std::process::exit(1);
             }
         };
-        let files = match self.file_list.as_deref() {
-            Some(path) => read_file_list(path)?,
-            None => Vec::new(),
+        let files = if let Some(index) = &self.file_list_index {
+            if !fs.fs_context().conf().transfer.enable_batch_load {
+                return err_box!("--file-list-index requires transfer.enable_batch_load");
+            }
+            read_shard_index(index)?
+        } else if let Some(path) = &self.file_list {
+            read_file_list(path)?
+        } else {
+            Vec::new()
         };
-        if self.file_list.is_some() && files.is_empty() {
+        if (self.file_list.is_some() || self.file_list_index.is_some()) && files.is_empty() {
             return err_box!("file list is empty");
         }
         if self
@@ -119,7 +130,7 @@ impl LoadCommand {
             submitter: "curvine-cli".to_string(),
             tenant: String::new(),
             options: Default::default(),
-            files: files.clone(),
+            files,
         };
         if let Some(digest) = command.files_digest() {
             command.client_request_id = format!("{}_files_{digest}", command.client_request_id);
@@ -145,22 +156,43 @@ impl LoadCommand {
     }
 }
 
-fn read_file_list(path: &str) -> CommonResult<Vec<String>> {
-    use std::io::Read;
+fn read_entries(reader: impl std::io::BufRead, out: &mut Vec<String>) -> CommonResult<()> {
+    for line in reader.lines() {
+        let line = line?;
+        let entry = line.trim();
+        if !entry.is_empty() && !entry.starts_with('#') {
+            out.push(entry.to_owned());
+        }
+    }
+    Ok(())
+}
 
-    let text = if path == "-" {
-        let mut text = String::new();
-        std::io::stdin().read_to_string(&mut text)?;
-        text
+fn read_file_list(path: &str) -> CommonResult<Vec<String>> {
+    let mut files = Vec::new();
+    if path == "-" {
+        read_entries(std::io::stdin().lock(), &mut files)?;
     } else {
-        std::fs::read_to_string(path)?
-    };
-    Ok(text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_string)
-        .collect())
+        read_entries(
+            std::io::BufReader::new(std::fs::File::open(path)?),
+            &mut files,
+        )?;
+    }
+    Ok(files)
+}
+
+fn read_shard_index(index: &std::path::Path) -> CommonResult<Vec<String>> {
+    use std::io::BufReader;
+    let dir = index.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let mut shards = Vec::new();
+    read_entries(BufReader::new(std::fs::File::open(index)?), &mut shards)?;
+    let mut files = Vec::new();
+    for shard in shards {
+        read_entries(
+            BufReader::new(std::fs::File::open(dir.join(shard))?),
+            &mut files,
+        )?;
+    }
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -176,6 +208,28 @@ mod tests {
         assert_eq!(cmd.source_path.as_deref(), Some("s3://flink/user"));
         assert_eq!(cmd.target_path.as_deref(), Some("/flink/user"));
         assert!(cmd.watch);
+    }
+
+    #[test]
+    fn shard_index_resolves_relative_to_index_and_rejects_a_missing_shard() {
+        let dir = std::env::temp_dir().join(format!("curvine-load-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("index.txt");
+        std::fs::write(&index, "# shards\nfirst\nsecond\n").unwrap();
+        std::fs::write(dir.join("first"), "a\n").unwrap();
+        assert!(read_shard_index(&index).is_err());
+        std::fs::write(dir.join("second"), "\n# paths\ndir/b\n").unwrap();
+        assert_eq!(read_shard_index(&index).unwrap(), ["a", "dir/b"]);
+        assert!(LoadCommand::try_parse_from([
+            "load",
+            "s3://bucket",
+            "--file-list",
+            "a",
+            "--file-list-index",
+            "b"
+        ])
+        .is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

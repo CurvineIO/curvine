@@ -211,7 +211,7 @@ impl PlannerContext {
         progress: Option<&PlanningProgressSink>,
     ) -> FsResult<PlannedTransfer> {
         let mount = job_mount_snapshot(job, &self.cache)?;
-        self.plan_once(job, mount, progress).await
+        self.plan_once(job, mount, progress, false).await
     }
 
     async fn plan_once(
@@ -219,6 +219,7 @@ impl PlannerContext {
         job: &TransferJobRecord,
         mut mount: MountInfo,
         progress: Option<&PlanningProgressSink>,
+        file_only: bool,
     ) -> FsResult<PlannedTransfer> {
         // Transfer-service jobs are planned here, not by the master load planner,
         // so the `[job]` transfer tuning has to be injected before the mount is
@@ -231,6 +232,9 @@ impl PlannerContext {
         let source = Path::from_str(&job.source_path)?;
         let target = Path::from_str(&job.target_path)?;
         let source_status = self.get_status(&source, &mount).await?;
+        if file_only && source_status.is_dir {
+            return Err(FsError::common("batch Load entries must be files"));
+        }
         let incremental_load = job.kind == TransferKind::Load && !source.is_cv() && target.is_cv();
         let target_status = if incremental_load {
             self.get_optional_status(&target, &mount).await?
@@ -310,6 +314,7 @@ impl PlannerContext {
                 if incremental_load && unchanged_load_target(&status, target_status.as_ref()) {
                     true
                 } else if incremental_load
+                    && !file_only
                     && needs_source_status_refresh(&status, target_status.as_ref())
                 {
                     let current_source_status = self.get_status(&path, &mount).await?;
@@ -642,6 +647,14 @@ impl TransferPlanner {
             .get(job.kind)?
             .plan(job, &self.context, progress)
             .await
+    }
+
+    pub(super) async fn plan_batch_file(
+        &self,
+        job: &TransferJobRecord,
+    ) -> FsResult<PlannedTransfer> {
+        let mount = job_mount_snapshot(job, &self.context.cache)?;
+        self.context.plan_once(job, mount, None, true).await
     }
 
     pub(crate) fn prepare_task_payload(

@@ -68,7 +68,7 @@ type TransferWatchPage = (
 
 pub struct TransferService<S> {
     store: Arc<S>,
-    batch_load_enabled: bool,
+    batch_load: Option<(usize, usize)>,
     enabled_kinds: Arc<[TransferKind]>,
     cache: Option<ClusterMetadataCache>,
     planners: Arc<PlannerRegistry>,
@@ -83,7 +83,7 @@ impl<S> Clone for TransferService<S> {
     fn clone(&self) -> Self {
         Self {
             store: self.store.clone(),
-            batch_load_enabled: self.batch_load_enabled,
+            batch_load: self.batch_load,
             enabled_kinds: self.enabled_kinds.clone(),
             cache: self.cache.clone(),
             planners: self.planners.clone(),
@@ -105,7 +105,7 @@ where
     pub fn with_task_stale_timeout(store: Arc<S>, task_stale_timeout: Duration) -> Self {
         Self {
             store,
-            batch_load_enabled: false,
+            batch_load: None,
             enabled_kinds: DEFAULT_ENABLED_TRANSFER_KINDS.into(),
             cache: None,
             planners: PlannerRegistry::with_load_export(),
@@ -162,8 +162,8 @@ where
     }
 
     #[cfg(feature = "transfer-server")]
-    pub(super) fn with_batch_load(mut self, enabled: bool) -> Self {
-        self.batch_load_enabled = enabled;
+    pub(super) fn with_batch_load(mut self, enabled: bool, size: usize, max_files: usize) -> Self {
+        self.batch_load = enabled.then_some((size, max_files));
         self
     }
 
@@ -254,6 +254,15 @@ where
         let now_ms = now_ms();
         let command_json = String::from_utf8(encode_transfer_command(&command)?)
             .map_err(|_| FsError::common("Unable to prepare the transfer command"))?;
+        let batch_files = if let Some((_, limit)) = self.batch_load {
+            if kind == TransferKind::Load && !command.files.is_empty() {
+                Some(super::batch_load::manifest_files(&command, limit)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let job = TransferJobRecord {
             job_key: command.job_key(),
             job_id: Uuid::new_v4().to_string(),
@@ -280,6 +289,13 @@ where
             created_at: now_ms,
             updated_at: now_ms,
         };
+        if let (Some(files), Some((size, _))) = (batch_files, self.batch_load) {
+            return self
+                .store
+                .load_batches()
+                .ok_or_else(|| FsError::common("batch Load store unavailable"))?
+                .admit(job, files, size, false);
+        }
         let job = self.store.create_or_get_by_request_id_checked(job)?;
         if allow_auto_repair && planner.auto_repair_eligible(job.kind, job.state) {
             self.maybe_auto_repair_terminal_load(job)
@@ -547,9 +563,9 @@ where
     pub fn list_transfers(&self, req: ListTransfersRequest) -> FsResult<ListTransfersResponse> {
         let (jobs, next_page_token) = self.list_transfer_records(req)?;
         Ok(ListTransfersResponse {
-            max_load_hints: None,
+            max_load_hints: self.batch_load.map(|(_, limit)| limit as u64),
             supports_batch_load: Some(
-                self.batch_load_enabled && self.enabled_kinds.contains(&TransferKind::Load),
+                self.batch_load.is_some() && self.enabled_kinds.contains(&TransferKind::Load),
             ),
             jobs: jobs.into_iter().map(job_to_proto).collect(),
             next_page_token,
@@ -710,6 +726,17 @@ struct TransferReportEnvelope {
     reply: Option<mpsc::Sender<FsResult<bool>>>,
 }
 
+fn batch_success_id(envelope: &TransferReportEnvelope) -> Option<String> {
+    let req = &envelope.req;
+    if envelope.state != TransferTaskState::Completed
+        || req.result_inline.is_some()
+        || req.result_ref.is_some()
+    {
+        return None;
+    }
+    super::batch_load::report_file_id(&req.job_id, req.run_id, &req.task_id)
+}
+
 #[derive(Hash, Eq, PartialEq)]
 struct ProgressReportKey {
     job_id: String,
@@ -818,6 +845,40 @@ where
                                     task_stale_timeout_ms,
                                     envelope,
                                 );
+                            }
+                        } else if let Some((id, batches)) =
+                            batch_success_id(&envelope).zip(store.load_batches())
+                        {
+                            let mut successes = vec![(id, envelope)];
+                            let mut next = None;
+                            while successes.len() < PROGRESS_REPORT_COALESCE_BATCH {
+                                let Ok(other) = receiver.try_recv() else {
+                                    break;
+                                };
+                                if let Some(id) = batch_success_id(&other) {
+                                    successes.push((id, other));
+                                } else {
+                                    next = Some(other);
+                                    break;
+                                }
+                            }
+                            let result = batches.complete_files(
+                                successes
+                                    .iter()
+                                    .map(|(id, e)| (id.clone(), e.req.progress.loaded_size))
+                                    .collect(),
+                            );
+                            for (id, e) in successes {
+                                if let Some(reply) = e.reply {
+                                    let ack =
+                                        result.as_ref().map(|ids| ids.contains(&id)).map_err(|e| {
+                                            FsError::transfer_store_unavailable(e.to_string())
+                                        });
+                                    let _ = reply.send(ack);
+                                }
+                            }
+                            if let Some(other) = next {
+                                Self::handle_report_envelope(&store, task_stale_timeout_ms, other);
                             }
                         } else {
                             Self::handle_report_envelope(&store, task_stale_timeout_ms, envelope);

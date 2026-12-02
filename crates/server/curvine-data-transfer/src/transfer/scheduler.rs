@@ -84,6 +84,7 @@ pub struct TransferScheduler<S> {
     conf: TransferConf,
     worker_cursor: Arc<AtomicUsize>,
     admission_turn: Arc<AtomicBool>,
+    drain_batch_load: bool,
     last_cleanup_ms: Arc<AtomicU64>,
     failed_scan_watermarks: Arc<Mutex<HashMap<(String, u64), i64>>>,
 }
@@ -100,6 +101,7 @@ impl<S> Clone for TransferScheduler<S> {
             conf: self.conf.clone(),
             worker_cursor: self.worker_cursor.clone(),
             admission_turn: self.admission_turn.clone(),
+            drain_batch_load: self.drain_batch_load,
             last_cleanup_ms: self.last_cleanup_ms.clone(),
             failed_scan_watermarks: self.failed_scan_watermarks.clone(),
         }
@@ -205,9 +207,16 @@ where
             conf,
             worker_cursor: Arc::new(AtomicUsize::new(0)),
             admission_turn: Arc::new(AtomicBool::new(true)),
+            drain_batch_load: false,
             last_cleanup_ms: Arc::new(AtomicU64::new(0)),
             failed_scan_watermarks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    #[cfg(feature = "transfer-server")]
+    pub(super) fn with_batch_drain(mut self, enabled: bool) -> Self {
+        self.drain_batch_load = enabled;
+        self
     }
 
     /// Spawns the scheduler worker loops and returns a handle to this
@@ -224,7 +233,23 @@ where
         stop: Arc<AtomicBool>,
     ) -> SchedulerRun {
         let workers = self.conf.scheduler_workers();
-        let completion = WorkerCompletion::new(workers);
+        let completion = WorkerCompletion::new(workers + usize::from(self.drain_batch_load));
+        if self.drain_batch_load {
+            let scheduler = self.clone();
+            let stop = stop.clone();
+            let done = completion.clone();
+            rt.spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    match scheduler.run_batch_tick().await {
+                        Ok(true) => continue,
+                        Err(err) => warn!("batch Load scheduler tick failed: {}", err),
+                        Ok(false) => {}
+                    }
+                    tokio::time::sleep(SCHEDULER_TICK_INTERVAL).await;
+                }
+                done.worker_exited();
+            });
+        }
         for index in 0..workers {
             let scheduler = self.clone();
             let stop = stop.clone();
@@ -243,6 +268,105 @@ where
             stop,
             stopped: tokio::sync::Mutex::new(completion.stopped()),
         }
+    }
+
+    async fn run_batch_tick(&self) -> FsResult<bool> {
+        let batches = self
+            .store
+            .load_batches()
+            .ok_or_else(|| FsError::common("missing batch Load store"))?;
+        self.store_call(|| batches.advance(self.conf.max_executing_transfers()))?;
+        let Ok(workers) = self.cache.live_workers_for_task(TransferKind::Load) else {
+            return Ok(false);
+        };
+        if workers.is_empty() {
+            return Ok(false);
+        }
+        let files = self.store_call(|| {
+            batches.claim(
+                duration_ms(self.conf.lease_timeout),
+                self.conf.task_max_retries.saturating_add(1),
+            )
+        })?;
+        let busy = !files.is_empty();
+        stream::iter(files)
+            .for_each_concurrent(self.conf.worker_dispatch_concurrency(), |file| {
+                let worker = self.choose_worker(&workers);
+                async move {
+                    let id = file.id;
+                    let attempt = file.attempt;
+                    match self.dispatch_batch_file(batches, file, worker).await {
+                        Ok(()) => {}
+                        Err(err) => {
+                            if let Err(store_err) = self
+                                .store_call(|| batches.defer(id, attempt, err.to_string(), false))
+                            {
+                                warn!(
+                                    "could not record failure for batch file {}: {}",
+                                    id, store_err
+                                );
+                            }
+                        }
+                    }
+                }
+            })
+            .await;
+        Ok(busy)
+    }
+
+    async fn dispatch_batch_file(
+        &self,
+        batches: &dyn super::LoadBatchStore,
+        file: super::BatchFile,
+        worker: WorkerInfo,
+    ) -> FsResult<()> {
+        let plan = self.planner.plan_batch_file(&file.job).await?;
+        if plan.skipped_files == 1 {
+            return self.store_call(|| batches.skipped(file.id, plan.skipped_size));
+        }
+        let task = plan
+            .tasks
+            .first()
+            .ok_or_else(|| FsError::common("batch Load file has no planned task"))?;
+        let build = self.planner.prepare_task_payload(&file.job)?;
+        let request = build(&TaskDispatchContext {
+            task,
+            worker: &worker,
+            attempt_id: file.attempt,
+            now_ms: now_ms(),
+            report_endpoints: &self.report_endpoints,
+        })?;
+        let client = self.factory.get_worker_client(&worker.address).await?;
+        if !self.store_call(|| {
+            batches.start_file(
+                file.id,
+                file.attempt,
+                plan.total_size,
+                worker.worker_id(),
+                worker.worker_session_id.clone(),
+            )
+        })? {
+            return Ok(());
+        }
+        let reply = client.submit_task_response(request).await?;
+        if !reply.accepted.unwrap_or(true) {
+            if reply.unsupported_kind.unwrap_or(false) {
+                self.cache.reject_worker_kind(
+                    worker.worker_id(),
+                    &worker.worker_session_id,
+                    TransferKind::Load,
+                );
+            }
+            self.store_call(|| {
+                batches.defer(
+                    file.id,
+                    file.attempt,
+                    reply.reject_reason.unwrap_or_default(),
+                    reply.retryable.unwrap_or(false),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn run_once(&self) -> FsResult<()> {

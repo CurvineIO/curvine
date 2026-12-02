@@ -63,3 +63,57 @@ pub(super) fn report_file_id(job: &str, run: u64, task: &str) -> Option<String> 
     uuid::Uuid::parse_str(job.strip_prefix(BATCH_FILE_PREFIX)?).ok()?;
     Some(job.to_owned())
 }
+
+pub(super) fn manifest_files(
+    command: &curvine_model::TransferCommand,
+    limit: usize,
+) -> FsResult<Vec<(String, String)>> {
+    use super::planner::{append_relative_path, resolve_file_list_path};
+    use curvine_error::FsError;
+    use curvine_fs_api::Path;
+    use std::collections::HashSet;
+    let source = Path::from_str(&command.source_path)?;
+    let target = Path::from_str(&command.target_path)?;
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in &command.files {
+        let entry = resolve_file_list_path(&source, raw)?;
+        super::service::reject_relative_segments(&entry)?;
+        let dest = append_relative_path(&source, &target, &entry)?;
+        if seen.insert(dest.clone_uri()) {
+            if files.len() >= limit {
+                return Err(FsError::common(
+                    "batch Load manifest exceeds transfer.max_tasks_per_transfer",
+                ));
+            }
+            files.push((entry.clone_uri(), dest.clone_uri()));
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::manifest_files;
+    use curvine_model::TransferCommand;
+    #[test]
+    fn manifest_deduplicates_normalized_entries_and_enforces_containment() {
+        let mut cmd = TransferCommand {
+            source_path: "s3://bucket/root".into(),
+            target_path: "/cache".into(),
+            files: vec!["a".into(), "s3://bucket/root/a".into(), "dir/b".into()],
+            ..Default::default()
+        };
+        let files = manifest_files(&cmd, 2).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            files[1],
+            ("s3://bucket/root/dir/b".into(), "/cache/dir/b".into())
+        );
+        assert!(manifest_files(&cmd, 1).is_err());
+        for entry in ["s3://other/root/a", "s3://bucket/rooted/a", "../outside"] {
+            cmd.files = vec![entry.into()];
+            assert!(manifest_files(&cmd, 2).is_err(), "{entry}");
+        }
+    }
+}
