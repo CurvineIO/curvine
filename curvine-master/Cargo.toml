@@ -57,3 +57,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 bincode = { workspace = true }
+tower = { workspace = true, features = ["util"] }

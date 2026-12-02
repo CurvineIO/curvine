@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Mount-table reads exposed by the master web API.
+//! Mount-space management exposed by the master web API.
 //!
-//! `/api/mounts` is the sanitized mount table. `/api/fs/list` is the unified
+//! `GET /api/mounts` is served by `router_handler` (the full table with secret
+//! properties masked). `/api/fs/list` is the unified
 //! view of the Curvine mount space: a caller passes a Curvine path, not a UFS
 //! URL, and sees both cached Curvine entries and the UFS children that a mount
 //! below it would serve. UFS is an implementation detail of the mount; the
@@ -43,18 +44,6 @@ fn ensure_serving(fs: &MasterFilesystem) -> Option<Response> {
     match fs.master_monitor.check_serving() {
         Ok(()) => None,
         Err(err) => Some(json_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string())),
-    }
-}
-
-/// `GET /api/mounts` — the mount table without credentials.
-pub async fn mounts(mount_manager: &MountManager) -> Response {
-    match mount_manager.get_mount_table() {
-        Ok(table) => {
-            let mut items: Vec<Value> = table.iter().map(mount_json).collect();
-            items.sort_by(|a, b| json_str(a, "cv_path").cmp(json_str(b, "cv_path")));
-            Json(Value::Array(items)).into_response()
-        }
-        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
 }
 
@@ -472,10 +461,6 @@ fn mount_json(mount: &MountInfo) -> Value {
         "read_verify_ufs": mount.read_verify_ufs,
         "ttl_ms": mount.ttl_ms,
     })
-}
-
-fn json_str<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
 fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
