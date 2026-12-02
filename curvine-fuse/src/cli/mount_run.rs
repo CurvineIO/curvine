@@ -77,11 +77,12 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
         // and Drop for FuseMnt unmounts the path, so the mount would be yanked out
         // from under its clients rather than handed over; only a failing umount2
         // and fusermount fallback leave it dead. Nothing escalates a startup that
-        // hangs here: while a successor restores, PID_FILE still holds the
-        // predecessor, so launch-process.sh `stop` reports "no curvine-fuse to
+        // hangs here for a reload the launcher did not drive: PID_FILE keeps the
+        // dead predecessor, so launch-process.sh `stop` reports "no curvine-fuse to
         // stop" and neither its SIGTERM nor its SIGKILL escalation reaches the
-        // successor. Until the launcher rewrites that file, stopping it needs
-        // `kill -9 <pid>` by hand.
+        // successor. A launcher-driven reload rewrites that file, but only after its
+        // own waitPid plus a sleep of 3 seconds, so it has the same gap until then.
+        // Stopping a successor in either window needs `kill -9 <pid>` by hand.
         let signals = SignalWatch::install()?;
 
         let fs = CurvineFileSystem::new(cluster_conf, fuse_rt.clone())?;
