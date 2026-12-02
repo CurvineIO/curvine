@@ -42,6 +42,8 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout, Instant};
 
+use curvine_runtime::sync::StopSignal;
+
 pub type BlockId = i64;
 type WorkerId = u32;
 
@@ -68,6 +70,8 @@ pub struct MasterReplicationManager {
     runtime: Arc<AsyncRuntime>,
     recovery_semaphore: Arc<Semaphore>,
     repairs: Arc<FastMutex<RepairQueue>>,
+    /// Ends both background loops, which otherwise hold `Arc<Self>` forever.
+    stop: StopSignal,
 }
 
 /// Repair demand outlives an individual attempt. One due entry per block, independent of
@@ -147,6 +151,7 @@ impl MasterReplicationManager {
             runtime: rt.clone(),
             recovery_semaphore: Arc::new(Semaphore::new(8)),
             repairs: Arc::new(FastMutex::new(RepairQueue::default())),
+            stop: StopSignal::new(),
         };
         let manager = Arc::new(manager);
         Self::handle(async_runtime.clone(), manager.clone(), recv);
@@ -158,7 +163,14 @@ impl MasterReplicationManager {
 
     fn handle(async_runtime: Arc<AsyncRuntime>, me: Arc<Self>, mut recv: Receiver<BlockId>) {
         async_runtime.spawn(async move {
-            while let Some(block_id) = recv.recv().await {
+            loop {
+                let block_id = tokio::select! {
+                    _ = me.stop.wait() => break,
+                    next = recv.recv() => match next {
+                        Some(block_id) => block_id,
+                        None => break,
+                    },
+                };
                 let permit = match me.replication_semaphore.clone().acquire_owned().await {
                     Ok(permit) => permit,
                     Err(e) => {
@@ -179,7 +191,10 @@ impl MasterReplicationManager {
     fn start_reaper(async_runtime: Arc<AsyncRuntime>, me: Arc<Self>) {
         async_runtime.spawn(async move {
             loop {
-                sleep(me.reaper_interval).await;
+                tokio::select! {
+                    _ = me.stop.wait() => break,
+                    _ = sleep(me.reaper_interval) => {}
+                }
                 let now_ms = me.monotonic_millis();
                 me.tracker.prune_expired_quarantine(now_ms);
                 me.reap_inflight_jobs(now_ms);
@@ -187,6 +202,15 @@ impl MasterReplicationManager {
                 me.retry_repairs(now_ms);
             }
         });
+    }
+
+    /// Ends both background loops.
+    ///
+    /// A stopped manager keeps serving requests, but it no longer consumes
+    /// queued work or expires in-flight jobs, so the `Arc<Self>` each loop holds
+    /// is released and the master runtime can shut down.
+    pub fn shutdown(&self) {
+        self.stop.stop();
     }
 
     fn monotonic_millis(&self) -> u64 {

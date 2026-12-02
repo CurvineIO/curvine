@@ -40,6 +40,11 @@ pub struct Testing {
     #[allow(clippy::type_complexity)]
     options: Option<ConfMutator>,
     worker_options: Option<WorkerConfMutator>,
+    // Keeps a started cluster alive for as long as any handle to this Testing
+    // lives. The cell is shared between clones on purpose: `Testing::default`
+    // hands out clones while the static keeps the original, so a temporary
+    // clone must not stop the cluster the others are still using.
+    cluster: Arc<OnceCell<Arc<MiniCluster>>>,
 }
 
 impl Testing {
@@ -105,7 +110,20 @@ impl Testing {
         drop(file);
 
         cluster.start_cluster();
-        Ok(Arc::new(cluster))
+        let cluster = Arc::new(cluster);
+        if self.cluster.set(cluster.clone()).is_err() {
+            // A cluster is already recorded for this Testing: the one just
+            // started would be a second set of servers on new ports, so it is
+            // stopped when this local handle drops and callers keep the
+            // recorded cluster, which is the one they have been observed with.
+            log::warn!("Testing::start_cluster called twice; keeping the cluster already recorded");
+            return Ok(self
+                .cluster
+                .get()
+                .expect("a recorded cluster must be readable")
+                .clone());
+        }
+        Ok(cluster)
     }
 
     /// Read the active cluster configuration from the persisted path.
@@ -259,6 +277,7 @@ impl TestingBuilder {
             cluster_conf: conf,
             options: self.options,
             worker_options: self.worker_options,
+            cluster: Arc::new(OnceCell::new()),
         })
     }
 }
