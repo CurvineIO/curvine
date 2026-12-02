@@ -68,6 +68,7 @@ impl BlockMap {
                 entry.insert(*block_id);
             }
             if let Some(workers) = self.quarantined.remove(block_id) {
+                self.advance_quarantine_epoch();
                 for worker_id in workers {
                     self.quarantine_epoch.remove(&(*block_id, worker_id));
                     self.remove_block(worker_id, *block_id);
@@ -118,10 +119,7 @@ impl BlockMap {
             .entry(block_id)
             .or_default()
             .insert(worker_id);
-        self.next_quarantine_epoch = self.next_quarantine_epoch.wrapping_add(1);
-        if self.next_quarantine_epoch == 0 {
-            self.next_quarantine_epoch = 1;
-        }
+        self.advance_quarantine_epoch();
         self.quarantine_epoch
             .insert((block_id, worker_id), self.next_quarantine_epoch);
         // BlockMap-level drop on purpose: the extent still uses space, so the
@@ -132,10 +130,16 @@ impl BlockMap {
 
     /// The worker no longer holds a quarantined replica (deleted or finalized).
     pub fn release_quarantine(&mut self, worker_id: u32, block_id: i64) {
-        if let Some(workers) = self.quarantined.get_mut(&block_id) {
-            workers.remove(&worker_id);
-            if workers.is_empty() {
-                self.quarantined.remove(&block_id);
+        let removed = self
+            .quarantined
+            .get_mut(&block_id)
+            .is_some_and(|workers| workers.remove(&worker_id));
+        if removed {
+            self.advance_quarantine_epoch();
+            if let Some(workers) = self.quarantined.get_mut(&block_id) {
+                if workers.is_empty() {
+                    self.quarantined.remove(&block_id);
+                }
             }
         }
         self.quarantine_epoch.remove(&(block_id, worker_id));
@@ -147,6 +151,24 @@ impl BlockMap {
             .get(&(block_id, worker_id))
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Capture the pair epoch and global marker-mutation fence.
+    pub fn quarantine_epoch_snapshot(&self, worker_id: u32, block_id: i64) -> (u64, u64) {
+        (
+            self.quarantine_epoch(worker_id, block_id),
+            self.next_quarantine_epoch,
+        )
+    }
+
+    /// Global fence for quarantine-marker mutations.
+    pub fn quarantine_epoch_fence(&self) -> u64 {
+        self.next_quarantine_epoch
+    }
+
+    fn advance_quarantine_epoch(&mut self) {
+        // Saturation prevents wrap-around and reuse of an earlier snapshot.
+        self.next_quarantine_epoch = self.next_quarantine_epoch.saturating_add(1);
     }
 
     pub fn quarantined_workers(&self, block_id: i64) -> Vec<u32> {
@@ -172,20 +194,27 @@ impl BlockMap {
             .filter_map(|(block_id, workers)| workers.remove(&worker_id).then_some(*block_id))
             .collect();
         self.quarantined.retain(|_, workers| !workers.is_empty());
-        for block_id in removed_blocks {
-            self.quarantine_epoch.remove(&(block_id, worker_id));
+        if !removed_blocks.is_empty() {
+            self.advance_quarantine_epoch();
+            for block_id in removed_blocks {
+                self.quarantine_epoch.remove(&(block_id, worker_id));
+            }
         }
     }
 
     /// Drop `worker_id`'s markers for blocks not in its full report `reported`.
     pub fn retain_worker_quarantine(&mut self, worker_id: u32, reported: &HashSet<i64>) {
+        let mut removed = false;
         self.quarantined.retain(|block_id, workers| {
-            if !reported.contains(block_id) {
-                workers.remove(&worker_id);
+            if !reported.contains(block_id) && workers.remove(&worker_id) {
+                removed = true;
                 self.quarantine_epoch.remove(&(*block_id, worker_id));
             }
             !workers.is_empty()
         });
+        if removed {
+            self.advance_quarantine_epoch();
+        }
     }
 }
 

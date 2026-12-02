@@ -425,7 +425,7 @@ impl MasterReplicationManager {
         let quarantine_epoch = self
             .worker_manager
             .read()
-            .quarantine_epoch(attempt.target_worker.worker_id, item.block_id);
+            .quarantine_epoch_snapshot(attempt.target_worker.worker_id, item.block_id);
         let req = ReconcileReplicationRequest {
             block_id: item.block_id,
             attempt_id: item.attempt_id.clone(),
@@ -574,7 +574,7 @@ impl MasterReplicationManager {
         attempt_id: &str,
         target_worker_id: WorkerId,
         target_session_id: &str,
-        quarantine_epoch: u64,
+        quarantine_epoch: (u64, u64),
         storage_type: i32,
     ) -> CommonResult<()> {
         {
@@ -582,7 +582,11 @@ impl MasterReplicationManager {
             let same_session = wm
                 .get_worker(target_worker_id)
                 .is_some_and(|w| w.worker_session_id == target_session_id);
-            if !same_session || wm.quarantine_epoch(target_worker_id, block_id) != quarantine_epoch
+            let current_epoch = wm.quarantine_epoch(target_worker_id, block_id);
+            let current_fence = wm.quarantine_epoch_fence();
+            if !same_session
+                || current_epoch != quarantine_epoch.0
+                || current_fence != quarantine_epoch.1
             {
                 warn!(
                     "block {} on worker {}: quarantine evidence or session changed while the reconcile was in flight; keeping the attempt uncertain",
