@@ -1764,7 +1764,11 @@ mod tests {
     }
 
     fn test_scheduler(store: Arc<MemoryTransferStore>) -> TransferScheduler<MemoryTransferStore> {
-        let conf = ClusterConf::default();
+        let mut conf = ClusterConf::default();
+        // ClusterConf::default() is not parsed through validate(), so the
+        // Duration field is zero. Planning persistence renews the lease and
+        // needs a real timeout, matching the parsed default.
+        conf.transfer.lease_timeout = Duration::from_secs(30);
         let rt = Arc::new(AsyncRuntime::single());
         let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
         let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
@@ -2424,6 +2428,48 @@ mod tests {
         assert!(
             ticks_during >= 10,
             "the runtime advanced only {ticks_during} ticks while a 300 ms persist ran"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persist_planned_writes_more_than_one_batch() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let mut job = running_job();
+        job.state = TransferState::Planning;
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let scheduler = test_scheduler(store.clone());
+        let lease = test_lease(&job);
+        let task_count = PLAN_PERSIST_BATCH + 1;
+        let tasks = (0..task_count)
+            .map(|index| named_task(&format!("task-{index}"), TransferTaskState::Pending, 0, 0))
+            .collect();
+
+        assert!(scheduler
+            .persist_planned(TransferPlannedTasks {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: lease.owner.clone(),
+                lease_epoch: lease.lease_epoch,
+                tasks,
+                total_files: task_count as u64,
+                total_size: 0,
+                skipped_files: 0,
+                skipped_size: 0,
+                message: "planned".into(),
+                now_ms: LocalTime::mills() as i64,
+            })
+            .unwrap());
+
+        assert_eq!(
+            store
+                .list_transfer_tasks(&job.job_id, job.run_id)
+                .unwrap()
+                .len(),
+            task_count
+        );
+        assert_eq!(
+            store.get_transfer(&job.job_id).unwrap().unwrap().state,
+            TransferState::Dispatching
         );
     }
 }
