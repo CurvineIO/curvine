@@ -22,11 +22,14 @@ pub struct BlockMap {
     remove_blocks: HashMap<u32, HashSet<i64>>,
     /// Workers holding a quarantined replica. In memory only; rebuilt from full reports.
     quarantined: HashMap<i64, HashSet<u32>>,
-    /// Times a marker was set per (block, worker); never decremented. A
-    /// replication confirm captures it before asking the target and releases
-    /// the marker only if it is unchanged, so evidence that arrived while the
-    /// answer was in flight is not erased.
+    /// Epoch of the active marker per (block, worker). Entries are removed
+    /// whenever the corresponding marker is released.
+    ///
+    /// A replication confirm captures this value before asking the target and
+    /// releases the marker only if it is unchanged, so evidence that arrived
+    /// while the answer was in flight is not erased.
     quarantine_epoch: HashMap<(i64, u32), u64>,
+    next_quarantine_epoch: u64,
 }
 
 impl Default for BlockMap {
@@ -41,6 +44,7 @@ impl BlockMap {
             remove_blocks: Default::default(),
             quarantined: Default::default(),
             quarantine_epoch: Default::default(),
+            next_quarantine_epoch: 0,
         }
     }
 
@@ -65,6 +69,7 @@ impl BlockMap {
             }
             if let Some(workers) = self.quarantined.remove(block_id) {
                 for worker_id in workers {
+                    self.quarantine_epoch.remove(&(*block_id, worker_id));
                     self.remove_block(worker_id, *block_id);
                 }
             }
@@ -113,10 +118,12 @@ impl BlockMap {
             .entry(block_id)
             .or_default()
             .insert(worker_id);
-        *self
-            .quarantine_epoch
-            .entry((block_id, worker_id))
-            .or_default() += 1;
+        self.next_quarantine_epoch = self.next_quarantine_epoch.wrapping_add(1);
+        if self.next_quarantine_epoch == 0 {
+            self.next_quarantine_epoch = 1;
+        }
+        self.quarantine_epoch
+            .insert((block_id, worker_id), self.next_quarantine_epoch);
         // BlockMap-level drop on purpose: the extent still uses space, so the
         // scheduled-bytes reservation is not settled here.
         self.deleted_block(worker_id, block_id);
@@ -131,6 +138,7 @@ impl BlockMap {
                 self.quarantined.remove(&block_id);
             }
         }
+        self.quarantine_epoch.remove(&(block_id, worker_id));
     }
 
     /// Marker-set count for the pair; 0 if never marked.
@@ -158,11 +166,15 @@ impl BlockMap {
 
     /// Drop all markers of a removed worker.
     pub fn clear_worker_quarantine(&mut self, worker_id: u32) {
-        self.quarantined.retain(|_, workers| {
-            workers.remove(&worker_id);
-            !workers.is_empty()
-        });
-        self.quarantine_epoch.retain(|(_, w), _| *w != worker_id);
+        let removed_blocks: Vec<i64> = self
+            .quarantined
+            .iter_mut()
+            .filter_map(|(block_id, workers)| workers.remove(&worker_id).then_some(*block_id))
+            .collect();
+        self.quarantined.retain(|_, workers| !workers.is_empty());
+        for block_id in removed_blocks {
+            self.quarantine_epoch.remove(&(block_id, worker_id));
+        }
     }
 
     /// Drop `worker_id`'s markers for blocks not in its full report `reported`.
@@ -170,6 +182,7 @@ impl BlockMap {
         self.quarantined.retain(|block_id, workers| {
             if !reported.contains(block_id) {
                 workers.remove(&worker_id);
+                self.quarantine_epoch.remove(&(*block_id, worker_id));
             }
             !workers.is_empty()
         });
@@ -280,6 +293,32 @@ mod tests {
     /// Clearing a lost worker's markers must leave other workers' markers on
     /// the same blocks in place; only a block marked by that worker alone
     /// disappears.
+    #[test]
+    fn quarantine_epoch_tracks_active_markers_only_and_increases_on_remark() {
+        let mut map = BlockMap::new();
+
+        assert!(map.quarantine_block(200, 7));
+        let first = map.quarantine_epoch(200, 7);
+        assert!(first > 0);
+
+        map.release_quarantine(200, 7);
+        assert_eq!(map.quarantine_epoch(200, 7), 0);
+
+        assert!(map.quarantine_block(200, 7));
+        let second = map.quarantine_epoch(200, 7);
+        assert!(second > first);
+
+        map.retain_worker_quarantine(200, &HashSet::new());
+        assert_eq!(map.quarantine_epoch(200, 7), 0);
+
+        assert!(map.quarantine_block(200, 7));
+        let third = map.quarantine_epoch(200, 7);
+        assert!(third > second);
+
+        map.clear_worker_quarantine(200);
+        assert_eq!(map.quarantine_epoch(200, 7), 0);
+    }
+
     #[test]
     fn clear_worker_quarantine_keeps_other_workers_markers() {
         let mut map = BlockMap::new();
