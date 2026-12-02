@@ -291,6 +291,7 @@ impl TransferTaskRunner {
             (match self.copy_and_commit_stream(&mut stream).await {
                 Ok(result) => result,
                 Err(err) => {
+                    self.task.set_loaded_size(stream.writer.pos());
                     self.cleanup_failed_stream(&stream).await;
                     return Err(err);
                 }
@@ -1222,15 +1223,21 @@ impl TransferTaskRunner {
                     self.update_progress(done, src_len, false).await;
                 }
                 Ok(Err(e)) => {
+                    let done = Self::parallel_progress(copied.load(Ordering::Relaxed), src_len);
+                    self.task.set_loaded_size(done);
                     Self::abort_remaining(&handles, idx + 1);
                     return Err(e);
                 }
                 Err(e) => {
+                    let done = Self::parallel_progress(copied.load(Ordering::Relaxed), src_len);
+                    self.task.set_loaded_size(done);
                     Self::abort_remaining(&handles, idx + 1);
                     return err_box!("parallel load join error: {}", e);
                 }
             }
             if spend.used_ms() > self.task_timeout_ms {
+                let done = Self::parallel_progress(copied.load(Ordering::Relaxed), src_len);
+                self.task.set_loaded_size(done);
                 Self::abort_remaining(&handles, idx + 1);
                 return err_box!(
                     "Task {} exceed timeout {} ms",
@@ -1646,6 +1653,24 @@ mod tests {
                 assert_eq!(*off % block_size, 0, "segment start not block-aligned");
             }
         }
+    }
+
+    #[test]
+    fn failure_progress_keeps_bytes_before_first_report() {
+        let dir = Scratch::new("failure-progress");
+        let task = TaskContext::new(task_info(
+            &dir,
+            "file:///source",
+            "file:///target",
+            1,
+            false,
+        ));
+        task.update_state(curvine_model::WorkerTaskState::Loading, "loading");
+        task.set_loaded_size(3 * MB);
+
+        let progress = task.set_failed("write failed");
+        assert_eq!(progress.loaded_size, 3 * MB);
+        assert_eq!(progress.state, curvine_model::WorkerTaskState::Failed);
     }
 
     #[test]

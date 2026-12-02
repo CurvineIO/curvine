@@ -1159,11 +1159,13 @@ fn init_locked_schema(conn: &mut Conn) -> FsResult<()> {
             result_json longtext null,
             primary key(job_id, run_id, task_id),
             key transfer_tasks_job_state_idx(job_id, run_id, state),
+            key transfer_tasks_job_state_updated_idx(job_id, run_id, state, updated_at),
             key transfer_tasks_worker_idx(worker_id, worker_session_id, state),
             key transfer_tasks_stale_idx(state, stale_deadline_at)
         )",
     )
     .map_err(mysql_err)?;
+    create_mysql_task_updated_index(conn)?;
     Ok(())
 }
 
@@ -1272,6 +1274,22 @@ fn create_mysql_target_index(conn: &mut Conn) -> FsResult<()> {
     conn.query_drop(
         "create index transfer_jobs_target_state_idx
          on transfer_jobs(target_path(255), state)",
+    )
+    .or_else(|err| {
+        if mysql_error_code(&err) == Some(1061) {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    })
+    .map_err(mysql_err)?;
+    Ok(())
+}
+
+fn create_mysql_task_updated_index(conn: &mut Conn) -> FsResult<()> {
+    conn.query_drop(
+        "create index transfer_tasks_job_state_updated_idx
+         on transfer_tasks(job_id, run_id, state, updated_at)",
     )
     .or_else(|err| {
         if mysql_error_code(&err) == Some(1061) {
