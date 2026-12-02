@@ -14,4 +14,7 @@
 
 include!(concat!(env!("OUT_DIR"), "/protos/proto.rs"));
 
+/// Bound optional cache hints well below the transport frame limit.
+pub const LOAD_HINT_BYTES: usize = 1024 * 1024;
+
 pub mod display;

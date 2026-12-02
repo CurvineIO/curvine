@@ -118,6 +118,11 @@ impl TransferServer {
             )
             .into());
         }
+        if conf.transfer.enable_batch_load
+            && conf.transfer.effective_store_type() != TransferStoreType::Postgres
+        {
+            return Err(FsError::common("batch Load requires a PostgreSQL transfer store").into());
+        }
         let enabled_kinds = conf.transfer.parsed_enabled_kinds()?;
         Logger::init(conf.transfer.log.clone());
         let _ = TransferMetrics::get()?;
@@ -214,6 +219,7 @@ impl TransferServer {
                 conf.transfer.task_report_queue_size(),
                 conf.transfer.worker_threads,
             )?
+            .with_batch_load(conf.transfer.enable_batch_load)
             .with_enabled_kinds(enabled_kinds)
             .with_planner_registry(planners),
             ready.clone(),

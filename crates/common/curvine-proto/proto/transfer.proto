@@ -151,6 +151,9 @@ message ListTransfersRequest {
 message ListTransfersResponse {
   repeated TransferJobStatusProto jobs = 1;
   optional string next_page_token = 2;
+  // Absent on servers predating batch Load.
+  optional bool supports_batch_load = 3;
+  optional uint64 max_load_hints = 4;
 }
 
 message TransferTenantSummaryProto {

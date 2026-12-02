@@ -311,6 +311,11 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # max_queued_tasks = 32
 
 [transfer]
+# Standalone PostgreSQL only. Enable on Transfer servers and auto-cache clients
+# for immutable UFS inputs. Both sizes count files.
+# enable_batch_load = false
+# batch_size = 256
+# client_batch_size = 32
 # Opt in to fair Pending/maintenance scheduling and a short Running-check cooldown.
 # False preserves the original owned -> expired -> Pending order without a cooldown.
 # Apply consistently across schedulers and restart the service after changing it.

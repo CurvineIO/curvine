@@ -68,6 +68,7 @@ type TransferWatchPage = (
 
 pub struct TransferService<S> {
     store: Arc<S>,
+    batch_load_enabled: bool,
     enabled_kinds: Arc<[TransferKind]>,
     cache: Option<ClusterMetadataCache>,
     planners: Arc<PlannerRegistry>,
@@ -82,6 +83,7 @@ impl<S> Clone for TransferService<S> {
     fn clone(&self) -> Self {
         Self {
             store: self.store.clone(),
+            batch_load_enabled: self.batch_load_enabled,
             enabled_kinds: self.enabled_kinds.clone(),
             cache: self.cache.clone(),
             planners: self.planners.clone(),
@@ -103,6 +105,7 @@ where
     pub fn with_task_stale_timeout(store: Arc<S>, task_stale_timeout: Duration) -> Self {
         Self {
             store,
+            batch_load_enabled: false,
             enabled_kinds: DEFAULT_ENABLED_TRANSFER_KINDS.into(),
             cache: None,
             planners: PlannerRegistry::with_load_export(),
@@ -156,6 +159,12 @@ where
                 task_report_workers,
             )?
         })
+    }
+
+    #[cfg(feature = "transfer-server")]
+    pub(super) fn with_batch_load(mut self, enabled: bool) -> Self {
+        self.batch_load_enabled = enabled;
+        self
     }
 
     pub(super) fn with_enabled_kinds(mut self, kinds: Vec<TransferKind>) -> Self {
@@ -538,6 +547,10 @@ where
     pub fn list_transfers(&self, req: ListTransfersRequest) -> FsResult<ListTransfersResponse> {
         let (jobs, next_page_token) = self.list_transfer_records(req)?;
         Ok(ListTransfersResponse {
+            max_load_hints: None,
+            supports_batch_load: Some(
+                self.batch_load_enabled && self.enabled_kinds.contains(&TransferKind::Load),
+            ),
             jobs: jobs.into_iter().map(job_to_proto).collect(),
             next_page_token,
         })
