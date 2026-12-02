@@ -73,13 +73,15 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
         // to exist before a signal stream can be created.
         //
         // Deferring them is deliberate. Aborting the startup on a signal instead
-        // would drop the futures that own the already reopened fds, and with them
-        // the only handle needed to unmount, so the mount would be dead at once
-        // rather than recoverable. Nothing escalates a startup that hangs here:
-        // while a successor restores, PID_FILE still holds the predecessor, so
-        // launch-process.sh `stop` reports "no curvine-fuse to stop" and neither
-        // its SIGTERM nor its SIGKILL escalation reaches the successor. Until the
-        // launcher rewrites that file, stopping it needs `kill -9 <pid>` by hand.
+        // would drop the futures holding the FuseMnt values the restore reopened,
+        // and Drop for FuseMnt unmounts the path, so the mount would be yanked out
+        // from under its clients rather than handed over; only a failing umount2
+        // and fusermount fallback leave it dead. Nothing escalates a startup that
+        // hangs here: while a successor restores, PID_FILE still holds the
+        // predecessor, so launch-process.sh `stop` reports "no curvine-fuse to
+        // stop" and neither its SIGTERM nor its SIGKILL escalation reaches the
+        // successor. Until the launcher rewrites that file, stopping it needs
+        // `kill -9 <pid>` by hand.
         let signals = SignalWatch::install()?;
 
         let fs = CurvineFileSystem::new(cluster_conf, fuse_rt.clone())?;
