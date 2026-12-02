@@ -155,6 +155,9 @@ def send_reload_signal(pid):
 STATE_PATH_ENV = b"CURVINE_FUSE_STATE_PATH="
 FUSE_BINARY = b"curvine-fuse"
 PROBE_NAME = ".fuse_reload_signal_probe"
+# Signals SignalWatch::install arms, used to read the startup phase back from
+# /proc/<pid>/status.
+ARMED_SIGNALS = {signal.SIGTERM, signal.SIGUSR1}
 # Open handles a restoring successor has to reopen, one RPC each. Enough to keep
 # the startup window open for the second signal; override with
 # CURVINE_FUSE_SIGNAL_TEST_FILES.
@@ -198,8 +201,42 @@ def is_restore_successor(pid):
         return False
 
 
-def wait_for_successor(exclude, timeout=30.0):
-    """Wait for a hot-restart successor to appear.
+def caught_signals(pid):
+    """Return the signal numbers pid catches, from /proc/<pid>/status SigCgt.
+
+    The kernel exports one bit per signal (bit signum-1) for handlers a process
+    has installed, which is the only rendering of that state available from
+    outside the process.
+    """
+    try:
+        with open(f"/proc/{pid}/status", "r") as f:
+            for line in f:
+                if line.startswith("SigCgt:"):
+                    mask = int(line.split()[1], 16)
+                    return {
+                        signum for signum in range(1, 65) if mask & (1 << (signum - 1))
+                    }
+    except (OSError, ValueError, IndexError):
+        return set()
+    return set()
+
+
+def wait_for_armed_successor(exclude, timeout=30.0):
+    """Wait for a hot-restart successor that has already armed its handlers.
+
+    Keying on CURVINE_FUSE_STATE_PATH alone is not enough: it is set for the whole
+    life of the process, so the signal could land either after the successor had
+    finished restoring and started serving (a plain reload, which passes without
+    testing anything) or before it reached SignalWatch::install() (a default-action
+    kill, which reports the #2715 symptom against fixed code).
+
+    The handler mask pins the phase. The handlers are installed as the first
+    statement of run_mount's block_on, before the handshake and before the restore,
+    so an armed successor is inside the startup window; signalling the moment the
+    bits appear keeps the stroke there, and the held open handles keep that window
+    open long enough to hit. The log cannot serve this purpose: Logger uses
+    tracing_appender::non_blocking, so its lines reach the file from a worker
+    thread and cannot delimit a window this narrow.
 
     Args:
         exclude: PIDs that are already accounted for
@@ -211,9 +248,11 @@ def wait_for_successor(exclude, timeout=30.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
         for pid in list_fuse_pids():
-            if pid not in exclude and is_restore_successor(pid):
+            if pid in exclude or not is_restore_successor(pid):
+                continue
+            if ARMED_SIGNALS.issubset(caught_signals(pid)):
                 return pid
-        time.sleep(0.005)
+        time.sleep(0.002)
     return None
 
 
@@ -367,11 +406,14 @@ def test_signal_during_restore():
             return False
         print("  Sent SIGUSR1, waiting for the successor to appear...")
 
-        successor = wait_for_successor({old_pid})
+        successor = wait_for_armed_successor({old_pid})
         if successor is None:
-            print("ERROR: the hot-restart successor never appeared")
+            print(
+                "ERROR: no successor armed its signal handlers within 30s "
+                "(it never started, or it never reached SignalWatch::install)"
+            )
             return False
-        print(f"  Successor: PID {successor} (still restoring); signalling it now")
+        print(f"  Successor: PID {successor}, handlers armed, still restoring; signalling it now")
 
         # This is the window under test: handlers are installed but the successor
         # does not serve yet, so before #2715 this signal killed it.
@@ -434,11 +476,14 @@ def test_sigterm_during_restore():
             print(f"ERROR: failed to send the reload signal: {e}")
             return False
 
-        successor = wait_for_successor({old_pid})
+        successor = wait_for_armed_successor({old_pid})
         if successor is None:
-            print("ERROR: the hot-restart successor never appeared")
+            print(
+                "ERROR: no successor armed its signal handlers within 30s "
+                "(it never started, or it never reached SignalWatch::install)"
+            )
             return False
-        print(f"  Successor: PID {successor} (still restoring); sending SIGTERM")
+        print(f"  Successor: PID {successor}, handlers armed, still restoring; sending SIGTERM")
 
         try:
             os.kill(successor, signal.SIGTERM)
