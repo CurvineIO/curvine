@@ -224,7 +224,7 @@ impl MasterShutdown {
         if tokio::runtime::Handle::try_current().is_ok() {
             self.rt.spawn(stop);
         } else {
-            let _ = self.rt.block_on(stop);
+            self.rt.block_on(stop);
         }
     }
 }
