@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Path, Query, Request, State};
@@ -29,7 +30,10 @@ use curvine_config::ClusterConf;
 use curvine_core_error::err_box;
 use curvine_error::FsResult;
 use curvine_fault::FaultHttpControl;
-use curvine_model::{FileBlocks, FileStatus, FilesystemInfo, ListOptions, WorkerInfo};
+use curvine_model::{
+    is_sensitive_config_key, FileBlocks, FileStatus, FilesystemInfo, ListOptions, MountInfo,
+    WorkerInfo,
+};
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_runtime::common::LocalTime;
@@ -41,6 +45,8 @@ use crate::master::fs::{MasterFilesystem, SessionSummary};
 use crate::master::meta::parse_glob_pattern;
 use crate::master::mount::MountManager;
 use crate::master::MasterMetrics;
+// Aliased: `axum::extract::Path` (the mount-id extractor) keeps the plain name.
+use curvine_fs_api::Path as FsPath;
 
 /// Small seam around the one RPC the standby overview needs, so the fallback
 /// and success paths are testable without a live multi-master cluster.
@@ -311,6 +317,7 @@ async fn overview(
         "dir_total": dir_total,
         "master_state": master_state,
         "active_master_web_addr": active_master_web_addr,
+        "web_write_enabled": conf.master.web_write_enabled,
     });
     if let Value::Object(fields) = &mut res {
         fields.extend(overview_version_fields());
@@ -467,18 +474,75 @@ async fn sessions(
     Ok(Json(instance.fs.session_summary()?))
 }
 
+/// The namespace-mutating web routes gated by `master.web_write_enabled`.
+/// One shared predicate keeps the write gate and the standby forwarding proxy
+/// from disagreeing about which requests are mutations.
+fn is_web_mutation(method: &Method, path: &str) -> bool {
+    matches!(method, &Method::POST | &Method::DELETE)
+        && (path == "/api/mounts" || path.starts_with("/api/mounts/") || path == "/api/fs/free")
+}
+
+/// Reject the mutating web routes while `master.web_write_enabled` is off.
+/// The flag used to be echoed by `/api/overview` only, so a default cluster
+/// advertised writes as disabled while still accepting them.
+async fn web_write_gate(State(conf): State<ClusterConf>, req: Request, next: Next) -> Response {
+    if !conf.master.web_write_enabled && is_web_mutation(req.method(), req.uri().path()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "message": "web write APIs are disabled (master.web_write_enabled = false)"
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+/// Bound on connecting to the active master's web port. The address comes from
+/// the journal configuration, so a stale leader can sit on a partitioned node
+/// where the default OS SYN retry (tens of seconds) runs to completion.
+const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Total bound for one forwarded mutation. It exists to fail a stalled leader
+/// instead of pinning the caller's request forever; the active master runs a
+/// mutation synchronously, so the bound is deliberately loose.
+const FORWARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn build_forward_client(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+/// Shared client for standby-to-active forwarding: one connection pool for all
+/// forwarded mutations instead of a client per request.
+fn forward_client() -> Result<reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| build_forward_client(FORWARD_CONNECT_TIMEOUT, FORWARD_REQUEST_TIMEOUT))
+        .clone()
+}
+
 /// Standbys cannot apply mount/free mutations, and every master serves the
 /// same web API, so proxy those requests to the active master instead of
 /// returning a misleading success or a `503` to the caller.
+///
+/// The client below is shared and bounded: the journal configuration names the
+/// leader, so a leader address that was just demoted, partitioned or black
+/// holed would otherwise hang on the OS connect retry (tens of seconds) or,
+/// once connected, wait for a reply that never comes.
 async fn forward_mutation_to_leader(
     State(instance): State<Arc<MasterRouterHandler>>,
     req: Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path().to_string();
-    let is_mutation = matches!(req.method(), &Method::POST | &Method::DELETE)
-        && (path == "/api/mounts" || path.starts_with("/api/mounts/") || path == "/api/fs/free");
-    if !is_mutation || instance.fs.master_monitor.is_serving() {
+    if !is_web_mutation(req.method(), req.uri().path()) || instance.fs.master_monitor.is_serving() {
         return next.run(req).await;
     }
 
@@ -510,9 +574,9 @@ async fn forward_mutation_to_leader(
                 .into_response()
         }
     };
-    let client = match reqwest::Client::builder().no_proxy().build() {
+    let client = match forward_client() {
         Ok(client) => client,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
     };
     let mut outbound = client.request(method, &target).body(body);
     for (name, value) in &headers {
@@ -579,13 +643,48 @@ async fn forward_mutation_to_leader(
     response
 }
 
+/// Mask secret property values so read APIs never return credentials to the
+/// browser. Takes ownership of the already-cloned table entry, so each mount is
+/// copied once (by `get_mount_table`) rather than twice per request.
+fn masked_mount_info(mut info: MountInfo) -> MountInfo {
+    for (key, value) in info.properties.iter_mut() {
+        if is_sensitive_config_key(key) {
+            *value = "******".to_string();
+        }
+    }
+    info
+}
+
+async fn mounts(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+) -> FsResult<Json<Vec<MountInfo>>> {
+    let mut table = instance.mount_manager.get_mount_table()?;
+    // cv_path order keeps the listing contract of the mount-space API (#2666).
+    table.sort_by(|a, b| a.cv_path.cmp(&b.cv_path));
+    Ok(Json(table.into_iter().map(masked_mount_info).collect()))
+}
+
+async fn mount_info(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> FsResult<Json<Option<MountInfo>>> {
+    let path = match params.get("path") {
+        Some(p) => p,
+        None => return err_box!("missing path parameter"),
+    };
+    let path = FsPath::from_str(path)?;
+    let info = instance.mount_manager.get_mount_info(&path)?;
+    Ok(Json(info.map(masked_mount_info)))
+}
+
 impl RouterHandler for MasterRouterHandler {
     fn router(&self) -> Router {
         // Trust boundary: this router has no authentication layer, matching the
         // existing master web API. The mount/free mutations below are therefore
         // an admin surface on the master's private network, not a public API.
-        // Keep the master web port behind ClusterBoard/the internal network;
-        // do not expose it directly.
+        // They are additionally gated by `master.web_write_enabled` and answer
+        // 403 while it is off. Keep the master web port behind ClusterBoard/the
+        // internal network; do not expose it directly.
         let instance = Arc::new(self.clone());
         let conf = self.conf.clone();
         let router = Router::new()
@@ -594,12 +693,9 @@ impl RouterHandler for MasterRouterHandler {
             .route("/api/overview", get(overview))
             .route(
                 "/api/mounts",
-                get(
-                    |Extension(instance): Extension<Arc<MasterRouterHandler>>| async move {
-                        crate::master::mount_http::mounts(&instance.mount_manager).await
-                    },
-                )
-                .post(
+                // The Web UI reads the full mount table with secret properties
+                // masked (a superset of `mount_http::mounts`'s sanitized fields).
+                get(mounts).post(
                     |Extension(instance): Extension<Arc<MasterRouterHandler>>,
                      Json(body): Json<crate::master::mount_http::MountBody>| async move {
                         crate::master::mount_http::mount_add(&instance.mount_manager, body).await
@@ -647,9 +743,16 @@ impl RouterHandler for MasterRouterHandler {
             .route("/get-dcm", get(get_dcm))
             .route("/remove-dcm", get(remove_dcm))
             .route("/api/sessions", get(sessions))
+            .route("/api/mount_info", get(mount_info))
             .layer(middleware::from_fn_with_state(
                 instance.clone(),
                 forward_mutation_to_leader,
+            ))
+            // Runs before the forwarding proxy: a standby with writes disabled
+            // answers 403 itself instead of proxying the mutation to the leader.
+            .layer(middleware::from_fn_with_state(
+                self.conf.clone(),
+                web_write_gate,
             ))
             .layer(Extension(instance));
 
@@ -660,6 +763,10 @@ impl RouterHandler for MasterRouterHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::master::journal::JournalSystem;
+    use crate::master::Master;
+    use curvine_runtime::common::Utils;
+    use tower::ServiceExt;
 
     #[test]
     fn report_values_name_the_worker_counts() {
@@ -792,5 +899,155 @@ worker_num{tag=\"lost\"} 1
         let (files_total, dir_total) = overview_file_dir_counts((3, 7));
         assert_eq!(files_total, 7);
         assert_eq!(dir_total, 3);
+    }
+
+    #[test]
+    fn masked_mount_info_redacts_secret_properties() {
+        let info = MountInfo {
+            cv_path: "/mnt".to_string(),
+            ufs_path: "s3://bucket/prefix".to_string(),
+            properties: HashMap::from([
+                (
+                    "s3.credentials.access".to_string(),
+                    "access-value".to_string(),
+                ),
+                (
+                    "s3.credentials.secret".to_string(),
+                    "secret-value".to_string(),
+                ),
+                ("s3.credentials.type".to_string(), "static".to_string()),
+                (
+                    "s3.endpoint_url".to_string(),
+                    "https://example.com".to_string(),
+                ),
+            ]),
+            ..Default::default()
+        };
+
+        let masked = masked_mount_info(info);
+        assert_eq!(masked.properties["s3.credentials.access"], "******");
+        assert_eq!(masked.properties["s3.credentials.secret"], "******");
+        assert_eq!(masked.properties["s3.credentials.type"], "static");
+        assert_eq!(masked.properties["s3.endpoint_url"], "https://example.com");
+    }
+
+    fn web_gate_handler(web_write_enabled: bool) -> MasterRouterHandler {
+        Master::init_test_metrics();
+        let mut conf = ClusterConf::format();
+        conf.testing = true;
+        conf.journal.enable = false;
+        conf.master.web_write_enabled = web_write_enabled;
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("web-write-gate/meta-{}", Utils::rand_str(6)));
+        conf.journal.journal_dir =
+            Utils::test_sub_dir(format!("web-write-gate/journal-{}", Utils::rand_str(6)));
+        let fs = JournalSystem::fs_only_for_test(&conf).unwrap();
+        let mount_manager = Arc::new(MountManager::new(fs.clone()));
+        MasterRouterHandler {
+            fs,
+            mount_manager,
+            conf: conf.clone(),
+            start_time: LocalTime::now_datetime(),
+            start_time_ms: LocalTime::mills() as i64,
+            metrics: Master::get_metrics().unwrap(),
+            fault_http: FaultHttpControl::default(),
+            journal_store: RocksLogStorage::from_conf(&conf.journal, true),
+            standby_client: None,
+            render_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    #[tokio::test]
+    async fn web_write_gate_rejects_mutations_when_disabled() {
+        let router = web_gate_handler(false).router();
+
+        for (method, uri, body) in [
+            (
+                Method::POST,
+                "/api/mounts",
+                r#"{"cv_path":"/staging/x","ufs_path":"s3://bucket/x"}"#,
+            ),
+            (Method::DELETE, "/api/mounts/1", ""),
+            (Method::POST, "/api/fs/free", r#"{"path":"/data"}"#),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+        }
+
+        // Reads are not gated: the mount listing stays available.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/mounts")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn web_write_gate_passes_mutations_when_enabled() {
+        // fs_only_for_test leaves the monitor a serving leader (term 0 ==
+        // applied term 0), so the request reaches the real handler: fs_free
+        // rejects "/" with 400, proving the gate let the mutation through.
+        let response = web_gate_handler(true)
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/fs/free")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"/"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["message"], "refusing to free /");
+    }
+
+    #[tokio::test]
+    async fn forwarding_fails_a_leader_that_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept the connection but never reply: a leader that is reachable at
+        // the TCP level and stalled behind it.
+        let stalled = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(socket);
+        });
+
+        let client =
+            build_forward_client(Duration::from_millis(500), Duration::from_millis(750)).unwrap();
+        let started = std::time::Instant::now();
+        let err = client
+            .post(format!("http://{addr}/api/mounts"))
+            .body("{}")
+            .send()
+            .await
+            .expect_err("a stalled leader must time out");
+        assert!(err.is_timeout(), "expected a timeout, got {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the request must fail at the client timeout, took {:?}",
+            started.elapsed()
+        );
+        stalled.abort();
     }
 }

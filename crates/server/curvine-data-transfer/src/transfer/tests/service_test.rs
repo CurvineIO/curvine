@@ -282,13 +282,14 @@ fn planned_totals_and_completed_files_land_in_the_job_summary() {
         stale_deadline_at: 0,
         updated_at: 10,
     };
+    store.insert_tasks(vec![task]).unwrap();
     assert!(store
-        .persist_planned_tasks(TransferPlannedTasks {
+        .finish_planned_tasks(TransferPlannedTasks {
             job_id: submitted.job_id.clone(),
             run_id: submitted.run_id,
             owner: lease.owner.clone(),
             lease_epoch: lease.lease_epoch,
-            tasks: vec![task],
+            tasks: Vec::new(),
             total_files: 1,
             total_size: 100,
             skipped_files: 2,

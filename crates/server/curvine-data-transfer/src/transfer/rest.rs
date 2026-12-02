@@ -70,6 +70,7 @@ pub(crate) fn router(service: TransferService<TransferStoreBackend>) -> Router {
         .route("/api/transfer/jobs/:job_id/cancel", post(cancel_job))
         .route("/api/transfer/jobs/:job_id/retry", post(retry_job))
         .route("/api/transfer/tenants", get(list_tenants))
+        .route("/api/transfer/mounts", get(list_mounts))
         .with_state(RestState::new(service))
 }
 
@@ -226,6 +227,15 @@ struct TenantDto {
     canceled: u64,
     partial_success: u64,
     total: u64,
+}
+
+/// Sanitized mount entry for the target-path preview: paths only, never the
+/// mount properties, which may contain credentials.
+#[derive(Debug, Serialize)]
+struct MountDto {
+    mount_id: u32,
+    cv_path: String,
+    ufs_path: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -532,6 +542,20 @@ async fn list_tenants(
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<TenantsResponse>> {
     collect_tenants(&state.service, &query).map(Json)
+}
+
+async fn list_mounts(State(state): State<RestState>) -> ApiResult<Json<Vec<MountDto>>> {
+    let mounts = state.service.mount_table().map_err(ApiError::from_fs)?;
+    Ok(Json(
+        mounts
+            .iter()
+            .map(|mount| MountDto {
+                mount_id: mount.mount_id,
+                cv_path: mount.cv_path.clone(),
+                ufs_path: mount.ufs_path.clone(),
+            })
+            .collect(),
+    ))
 }
 
 async fn cancel_job(
@@ -1473,6 +1497,56 @@ mod tests {
             "an unavailable snapshot must not be reported as an unmounted source: {}",
             err.message
         );
+    }
+
+    #[tokio::test]
+    async fn list_mounts_returns_paths_without_properties() {
+        use std::time::Duration;
+
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::MountInfo;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        let mut properties = std::collections::HashMap::new();
+        properties.insert("custom.property".to_string(), "property-value".to_string());
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo {
+                ufs_path: "s3://bucket/dir".to_string(),
+                cv_path: "/data/dir".to_string(),
+                mount_id: 7,
+                properties,
+                ..Default::default()
+            }],
+            workers: Vec::new(),
+            updated_at: 1,
+        });
+        let service = TransferService::with_cache(store, cache, Duration::from_secs(60));
+        let Json(mounts) = list_mounts(State(RestState::new(service))).await.unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].mount_id, 7);
+        assert_eq!(mounts[0].ufs_path, "s3://bucket/dir");
+        assert_eq!(mounts[0].cv_path, "/data/dir");
+        let json = serde_json::to_value(&mounts).unwrap();
+        assert!(json[0].get("properties").is_none());
+    }
+
+    #[tokio::test]
+    async fn list_mounts_without_cluster_cache_is_unavailable() {
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let service = TransferService::new(store);
+        let err = list_mounts(State(RestState::new(service)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]

@@ -23,9 +23,16 @@ mod mysql_store;
 pub use self::mysql_store::MysqlTransferStore;
 
 #[cfg(feature = "transfer-store-postgres")]
+mod pg_compat;
+#[cfg(feature = "transfer-store-postgres")]
 mod postgres_store;
 #[cfg(feature = "transfer-store-postgres")]
 pub use self::postgres_store::PostgresTransferStore;
+
+#[cfg(feature = "transfer-store-postgres")]
+mod postgres_async_worker;
+#[cfg(feature = "transfer-store-postgres")]
+pub use self::postgres_async_worker::AsyncPostgresWorker;
 
 mod metrics;
 pub use self::metrics::TransferMetrics;
