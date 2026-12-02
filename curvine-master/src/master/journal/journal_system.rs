@@ -404,6 +404,19 @@ impl JournalSystem {
         self.raft_journal.app_store().clone()
     }
 
+    /// The detached writer thread that proposes journal entries to the raft
+    /// group. Stopping it lets a host that started this journal close it.
+    pub fn journal_writer(&self) -> Arc<JournalWriter> {
+        self.fs.fs_dir().read().journal_writer.clone()
+    }
+
+    /// Stops the journal's raft rpc accept loop when notified.
+    ///
+    /// Available before `start`, which consumes the journal.
+    pub fn raft_rpc_stop_handle(&self) -> Arc<tokio::sync::Notify> {
+        self.raft_journal.rpc_stop_handle()
+    }
+
     #[doc(hidden)]
     pub fn append_committed_entry_for_test(&self, entry: Entry) -> RaftResult<()> {
         let index = entry.index;

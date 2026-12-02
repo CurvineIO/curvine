@@ -23,6 +23,7 @@ use curvine_fs_api::RpcCode;
 use curvine_model::{BlockReportInfo, BlockReportStatus, ExtendedBlock, FileType};
 use curvine_proto::{ReportBlockReplicationRequest, ReportBlockReplicationResponse};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+use curvine_runtime::sync::StopSignal;
 use dashmap::DashMap;
 use log::{error, info, warn};
 use once_cell::sync::OnceCell;
@@ -90,6 +91,9 @@ pub struct WorkerReplicationManager {
     master_client: OnceCell<MasterClient>,
     report_blocks: Arc<DashMap<i64, BlockReportInfo>>,
     replicate_chunk_size: usize,
+    /// Ends both background loops, which otherwise hold `Arc<Self>` and the
+    /// worker runtime forever.
+    stop: StopSignal,
     // todo: add more metrics to track
 }
 
@@ -117,6 +121,7 @@ impl WorkerReplicationManager {
             master_client: Default::default(),
             report_blocks,
             replicate_chunk_size: conf.worker.block_replication_chunk_size,
+            stop: StopSignal::new(),
         };
         let handler = Arc::new(handler);
         Self::handle(&handler, async_runtime.clone(), recv);
@@ -131,15 +136,27 @@ impl WorkerReplicationManager {
         mut recv: Receiver<ReplicationJob>,
     ) {
         let target = me.target.clone();
+        let stop = me.stop.clone();
         async_runtime.spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::select! {
+                    _ = stop.wait() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
                 target.reap();
             }
         });
         let manager = me.clone();
+        let stop = me.stop.clone();
         async_runtime.spawn(async move {
-            while let Some(mut job) = recv.recv().await {
+            loop {
+                let mut job = tokio::select! {
+                    _ = stop.wait() => break,
+                    next = recv.recv() => match next {
+                        Some(job) => job,
+                        None => break,
+                    },
+                };
                 let result = if let Some(ms) = job.job_timeout_ms {
                     match tokio::time::timeout(
                         std::time::Duration::from_millis(ms),
@@ -180,6 +197,11 @@ impl WorkerReplicationManager {
                 }
             }
         });
+    }
+
+    /// Ends both background loops, releasing the `Arc<Self>` they hold.
+    pub fn shutdown(&self) {
+        self.stop.stop();
     }
 
     async fn report_job(
