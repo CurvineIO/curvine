@@ -778,6 +778,11 @@ impl NodeState {
         self.dir_read().deferred_delete_master_id(ino)
     }
 
+    /// The master-side file id captured when `ino` was materialized (#1395).
+    pub fn master_id(&self, ino: u64) -> Option<i64> {
+        self.dir_read().master_id(ino)
+    }
+
     /// Clear inode `mark_delete` and the `deleted_children` entry for a specific
     /// hardlink name under `parent` (not the inode's primary parent/name).
     pub fn clear_unlink_state(&self, ino: u64, parent: u64, name: &str) -> FuseResult<()> {
@@ -1604,6 +1609,64 @@ impl NodeState {
 
     fn restored_dir_handle_path(&self, handle: &DirHandle) -> FuseResult<Path> {
         self.get_path(handle.ino)
+    }
+
+    /// Resolve the reopen path for a restored file handle from the restored
+    /// dcache (#2692).
+    ///
+    /// The persisted open-time path is stale after a rename: the dcache tracks
+    /// renames (inode parent/name), the handle snapshot does not. The restored
+    /// dcache is authoritative, same as for dir handles. When the inode is not
+    /// cached (defensive; open handles pin their inodes), fall back to the
+    /// persisted snapshot path so restore behaves as before.
+    pub fn restored_file_handle_path(&self, ino: u64, status: &FileStatus) -> FuseResult<Path> {
+        match self.get_path(ino) {
+            Ok(path) => Ok(path),
+            Err(e) => {
+                warn!(
+                    "no dcache path for ino={} ({}), falling back to the persisted path {}",
+                    ino, e, status.path
+                );
+                Ok(Path::from_str(&status.path)?)
+            }
+        }
+    }
+
+    /// Verify a restored file handle reopened the file it was opened on (#2692).
+    ///
+    /// Compares the reopened backend status against the master file id recorded
+    /// for the inode at materialization (#1395). Skipped when no id was
+    /// recorded (state file from a pre-#1395 binary, UFS-backed entry) or when
+    /// the reopened backend reports no curvine id (UFS-side reader/writer):
+    /// there is no comparable identity in those cases. A mismatch means the
+    /// reopen path resolved to a different file (rename-over, a namespace
+    /// change made by another client); fail the restore instead of silently
+    /// rebinding the handle (fail-fast is the settled behavior, #1084).
+    pub fn verify_restore_file_identity(
+        &self,
+        ino: u64,
+        resolved_path: &Path,
+        snapshot: &FileStatus,
+        reopened: &FileStatus,
+    ) -> FuseResult<()> {
+        let Some(expected) = self.master_id(ino) else {
+            return Ok(());
+        };
+        if reopened.id <= 0 {
+            return Ok(());
+        }
+        if reopened.id != expected {
+            return err_box!(
+                "file handle ino={} was opened on master file {} (path {}) but {} resolved to \
+                 master file {}: refusing to rebind the handle to another file",
+                ino,
+                expected,
+                snapshot.path,
+                resolved_path.full_path(),
+                reopened.id
+            );
+        }
+        Ok(())
     }
 
     pub async fn restore(&self, reader: &mut StateReader) -> FuseResult<()> {
@@ -2572,6 +2635,156 @@ mod test {
             assert_eq!(restored_path.full_path(), "/new/d");
             drop(reader);
             let _ = std::fs::remove_file(&state_path);
+        });
+    }
+
+    #[test]
+    fn restored_file_handle_resolves_path_after_rename() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            // Materialize /old/a.log (master file id 42 -> ino 42), then rename
+            // the parent directory the way fs_rename updates the dcache.
+            let file_ino = {
+                let mut tree = state.dir_write();
+                let parent_ino = tree
+                    .lookup(
+                        FUSE_ROOT_ID,
+                        "old",
+                        FileStatus::with_name(10, "old".to_string(), true),
+                        false,
+                    )
+                    .unwrap()
+                    .ino;
+                tree.lookup(
+                    parent_ino,
+                    "a.log",
+                    FileStatus::with_name(42, "a.log".to_string(), false),
+                    false,
+                )
+                .unwrap()
+                .ino
+            };
+            state
+                .rename(FUSE_ROOT_ID, "old", FUSE_ROOT_ID, "new")
+                .unwrap();
+
+            // The persisted handle snapshot still carries the open-time path.
+            let mut snapshot = FileStatus::with_name(42, "a.log".to_string(), false);
+            snapshot.path = "/old/a.log".to_string();
+
+            let resolved = state
+                .restored_file_handle_path(file_ino, &snapshot)
+                .unwrap();
+            assert_eq!(
+                resolved.full_path(),
+                "/new/a.log",
+                "the restored dcache path must follow the rename"
+            );
+
+            // An ino absent from the dcache falls back to the snapshot path.
+            let mut missing = FileStatus::with_name(77, "gone.log".to_string(), false);
+            missing.path = "/old/gone.log".to_string();
+            let fallback = state.restored_file_handle_path(999999, &missing).unwrap();
+            assert_eq!(
+                fallback.full_path(),
+                "/old/gone.log",
+                "a missing dcache inode must fall back to the persisted path"
+            );
+        });
+    }
+
+    #[test]
+    fn verify_restore_file_identity_requires_same_master_file() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            // ino 42 was materialized from a curvine status: master id recorded.
+            let ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "a.log",
+                    FileStatus::with_name(42, "a.log".to_string(), false),
+                    false,
+                )
+                .unwrap()
+                .ino
+            };
+            assert_eq!(ino, 42);
+            assert_eq!(state.master_id(ino), Some(42));
+
+            let mut snapshot = FileStatus::with_name(42, "a.log".to_string(), false);
+            snapshot.path = "/d/a.log".to_string();
+            let resolved = Path::from_str("/d/a.log").unwrap();
+
+            let mut same_file = FileStatus::with_name(42, "a.log".to_string(), false);
+            same_file.path = "/d/a.log.1".to_string();
+            assert!(
+                state
+                    .verify_restore_file_identity(ino, &resolved, &snapshot, &same_file)
+                    .is_ok(),
+                "the same master file under its renamed path must verify"
+            );
+
+            // The resolved name now belongs to another file (rename-over or a
+            // namespace change by another client): the restore must fail.
+            let mut other_file = FileStatus::with_name(43, "a.log".to_string(), false);
+            other_file.path = "/d/a.log".to_string();
+            assert!(
+                state
+                    .verify_restore_file_identity(ino, &resolved, &snapshot, &other_file)
+                    .is_err(),
+                "a different master file id must fail the restore"
+            );
+
+            // A UFS-side reopen reports no curvine file id: skip, not fail.
+            let mut ufs_side = FileStatus::with_name(0, "a.log".to_string(), false);
+            ufs_side.path = "file:///ufs/a.log".to_string();
+            assert!(
+                state
+                    .verify_restore_file_identity(ino, &resolved, &snapshot, &ufs_side)
+                    .is_ok(),
+                "an id-less (UFS-side) reopen cannot be verified and must be skipped"
+            );
+
+            // No master id recorded (pre-#1395 state file, UFS-backed entry).
+            let ufs_ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "b.log",
+                    FileStatus::with_name(0, "b.log".to_string(), false),
+                    false,
+                )
+                .unwrap()
+                .ino
+            };
+            assert_eq!(state.master_id(ufs_ino), None);
+            assert!(
+                state
+                    .verify_restore_file_identity(ufs_ino, &resolved, &snapshot, &other_file)
+                    .is_ok(),
+                "without a recorded master id there is nothing to compare"
+            );
+
+            // A stale state file may reference an ino the dcache never saw.
+            assert!(
+                state
+                    .verify_restore_file_identity(999999, &resolved, &snapshot, &other_file)
+                    .is_ok(),
+                "an unknown ino cannot be verified and must be skipped"
+            );
         });
     }
 

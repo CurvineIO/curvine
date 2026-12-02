@@ -685,6 +685,12 @@ impl DirTree {
             .and_then(|inode| inode.deferred_delete_master_id)
     }
 
+    /// The master-side file id captured when `ino` was materialized, before
+    /// `status.id` is re-stamped with the FUSE ino (#1395).
+    pub fn master_id(&self, ino: u64) -> Option<i64> {
+        self.get_inode(ino, None).and_then(|inode| inode.master_id)
+    }
+
     pub fn persist(&self, writer: &mut StateWriter) -> FuseResult<()> {
         writer.write_len(self.id_creator.get())?;
         writer.write_len(self.inodes.len() as u64)?;
