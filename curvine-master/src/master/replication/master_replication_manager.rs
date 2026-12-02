@@ -479,12 +479,28 @@ impl MasterReplicationManager {
         block_id: BlockId,
         attempt_id: &str,
         target_worker_id: WorkerId,
+        target_session_id: &str,
     ) -> CommonResult<()> {
-        // As block_report does before marking: a full inventory snapshotted
-        // before this refusal would otherwise prune the marker.
-        self.fs.invalidate_full_block_state(target_worker_id);
         let (live, removed_location) = {
             let mut fs_dir = self.fs.fs_dir.write();
+            let mut wm = self.worker_manager.write();
+            if !wm
+                .get_worker(target_worker_id)
+                .is_some_and(|worker| worker.worker_session_id == target_session_id)
+            {
+                drop(wm);
+                drop(fs_dir);
+                warn!(
+                    "prepare refusal for block {} by worker {} ignored: target session changed",
+                    block_id, target_worker_id
+                );
+                self.cancel_known_inactive_attempt(block_id, attempt_id);
+                return Ok(());
+            }
+
+            // As block_report does before marking: a full inventory snapshotted
+            // before this refusal would otherwise prune the marker.
+            self.fs.invalidate_full_block_state(target_worker_id);
             let live = match fs_dir.block_inode_state(block_id) {
                 Ok(BlockInodeState::File) => Some(true),
                 Ok(_) => Some(false),
@@ -497,7 +513,6 @@ impl MasterReplicationManager {
                 }
             };
             let mut removed_location = false;
-            let mut wm = self.worker_manager.write();
             match live {
                 Some(true) => {
                     wm.quarantine_block(target_worker_id, block_id);
@@ -735,9 +750,12 @@ impl MasterReplicationManager {
                     "replication target {} holds block {} quarantined, picking another: {}",
                     target.address.worker_id, block_id, e
                 );
-                if let Err(e) =
-                    self.on_prepare_refused(block_id, &attempt_id, target.address.worker_id)
-                {
+                if let Err(e) = self.on_prepare_refused(
+                    block_id,
+                    &attempt_id,
+                    target.address.worker_id,
+                    &target.session_id,
+                ) {
                     warn!(
                         "prepare refusal bookkeeping for block {} failed: {}",
                         block_id, e

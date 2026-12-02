@@ -7464,6 +7464,60 @@ mod tests {
         );
     }
 
+    /// A delayed refusal from an old target session must not quarantine or
+    /// remove a location belonging to the worker's newly re-registered session.
+    #[test]
+    fn prepare_refusal_ignores_session_replacement() {
+        let fs = test_fs("quarantine-prepare-refusal-session-replacement");
+        let block_id = replication_file(&fs, "/quarantine-prepare-refusal-session-replacement.log");
+        let manager = replication_manager_with_concurrency(&fs, 0);
+        {
+            let mut wm = fs.worker_manager.write();
+            wm.worker_map
+                .workers
+                .get_mut(&200)
+                .unwrap()
+                .worker_session_id = "old-target-session".to_string();
+        }
+        let attempt_id = manager.seed_inflight_attempt_for_test(block_id, 100, 200);
+        let old_session = manager.worker_session_for_test(200);
+
+        {
+            let mut wm = fs.worker_manager.write();
+            wm.worker_map
+                .workers
+                .get_mut(&200)
+                .unwrap()
+                .worker_session_id = "new-target-session".to_string();
+        }
+        fs.fs_dir
+            .write()
+            .block_report(vec![(true, block_id, BlockLocation::with_id(200))])
+            .unwrap();
+        assert_eq!(location_ids(&fs, block_id), vec![100, 200]);
+
+        manager
+            .on_prepare_refused(block_id, &attempt_id, 200, &old_session)
+            .unwrap();
+
+        assert_eq!(
+            location_ids(&fs, block_id),
+            vec![100, 200],
+            "a delayed old-session refusal cannot remove the new session's location"
+        );
+        assert!(
+            fs.worker_manager
+                .read()
+                .quarantined_workers(block_id)
+                .is_empty(),
+            "a delayed old-session refusal cannot add a marker"
+        );
+        assert!(
+            !manager.is_uncertain_attempt_for_test(block_id, &attempt_id),
+            "the matching old attempt is cancelled"
+        );
+    }
+
     /// A prepare refusal marks the target, drops the attempt and re-queues at
     /// once; the next pick excludes the refusing worker.
     #[test]
@@ -7477,7 +7531,12 @@ mod tests {
         // A new leader has no marker; the first pick (200) refuses Prepare.
         let attempt_id = manager.seed_inflight_attempt_for_test(block_id, 100, 200);
         manager
-            .on_prepare_refused(block_id, &attempt_id, 200)
+            .on_prepare_refused(
+                block_id,
+                &attempt_id,
+                200,
+                &manager.worker_session_for_test(200),
+            )
             .unwrap();
 
         assert_eq!(
@@ -7521,7 +7580,12 @@ mod tests {
             .force_inode_lookup_failure
             .store(true, Ordering::Release);
         manager
-            .on_prepare_refused(block_id, &attempt_id, 200)
+            .on_prepare_refused(
+                block_id,
+                &attempt_id,
+                200,
+                &manager.worker_session_for_test(200),
+            )
             .unwrap();
 
         assert!(
@@ -7555,7 +7619,12 @@ mod tests {
             },
         );
         manager
-            .on_prepare_refused(block_id, &attempt_id, 200)
+            .on_prepare_refused(
+                block_id,
+                &attempt_id,
+                200,
+                &manager.worker_session_for_test(200),
+            )
             .unwrap();
         assert_eq!(
             fs.worker_manager.read().quarantined_workers(block_id),
@@ -7610,7 +7679,12 @@ mod tests {
         assert!(!first.restart_full_report);
 
         manager
-            .on_prepare_refused(block_id, &attempt_id, 200)
+            .on_prepare_refused(
+                block_id,
+                &attempt_id,
+                200,
+                &manager.worker_session_for_test(200),
+            )
             .unwrap();
 
         let second = fs
@@ -7656,7 +7730,12 @@ mod tests {
         let manager = replication_manager_with_concurrency(&fs, 0);
         let attempt_id = manager.seed_inflight_attempt_for_test(block_id, 100, 200);
         manager
-            .on_prepare_refused(block_id, &attempt_id, 200)
+            .on_prepare_refused(
+                block_id,
+                &attempt_id,
+                200,
+                &manager.worker_session_for_test(200),
+            )
             .unwrap();
 
         assert!(location_ids(&fs, block_id).is_empty());
@@ -7707,7 +7786,12 @@ mod tests {
         assert_eq!(location_ids(&fs, block_id), vec![100, 200]);
 
         manager
-            .on_prepare_refused(block_id, &attempt_id, 200)
+            .on_prepare_refused(
+                block_id,
+                &attempt_id,
+                200,
+                &manager.worker_session_for_test(200),
+            )
             .unwrap();
 
         assert_eq!(
@@ -7750,7 +7834,12 @@ mod tests {
             .is_empty());
 
         manager
-            .on_prepare_refused(block_id, &attempt_id, 200)
+            .on_prepare_refused(
+                block_id,
+                &attempt_id,
+                200,
+                &manager.worker_session_for_test(200),
+            )
             .unwrap();
 
         assert!(
