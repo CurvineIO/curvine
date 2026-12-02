@@ -783,6 +783,12 @@ impl NodeState {
         self.dir_read().master_id(ino)
     }
 
+    /// Record the authoritative master file id for `ino`; see
+    /// `DirTree::set_master_id` (#2692).
+    pub fn set_master_id(&self, ino: u64, master_id: i64) {
+        self.dir_write().set_master_id(ino, master_id)
+    }
+
     /// Clear inode `mark_delete` and the `deleted_children` entry for a specific
     /// hardlink name under `parent` (not the inode's primary parent/name).
     pub fn clear_unlink_state(&self, ino: u64, parent: u64, name: &str) -> FuseResult<()> {
@@ -1394,11 +1400,20 @@ impl NodeState {
             let child_ino = self.next_ino(&status)?;
             status.id = child_ino as i64;
             let _ = self.lookup_status(ino, name, &status)?;
+            // The lookup status was re-stamped with the FUSE ino, so an inode
+            // first materialized there would record the ino as its master id;
+            // the writer still carries the true backend id (#2692).
+            self.set_master_id(child_ino, writer.status().id);
             return self.new_handle(Some(child_ino), &path, flags, opts).await;
         } else {
             self.new_handle(None, &path, flags, opts).await?
         };
         self.lookup_status(ino, name, &handle.status())?;
+        // Same recording as the read_only branch: `handle.status()` is
+        // re-stamped with the FUSE ino, the handle's writer is not (#2692).
+        if let Some(backend_status) = handle.writer_status() {
+            self.set_master_id(handle.ino(), backend_status.id);
+        }
         Ok(handle)
     }
 
@@ -2785,6 +2800,82 @@ mod test {
                     .is_ok(),
                 "an unknown ino cannot be verified and must be skipped"
             );
+        });
+    }
+
+    #[test]
+    fn create_on_uncached_name_records_true_master_id() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            // The file exists as /l1 (master file id 42, ino 42).
+            let ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "l1",
+                    FileStatus::with_name(42, "l1".to_string(), false),
+                    false,
+                )
+                .unwrap()
+                .ino
+            };
+            assert_eq!(ino, 42);
+
+            // fs_create through a second, uncached name: `next_ino` finds the
+            // backend id taken (the inode exists via /l1) and falls through to
+            // the synthetic id space, and the lookup is fed the handle snapshot
+            // re-stamped with that synthetic ino.
+            let synthetic = (i64::MAX / 2) as u64;
+            let child_ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "l2",
+                    FileStatus::with_name(synthetic as i64, "l2".to_string(), false),
+                    false,
+                )
+                .unwrap()
+                .ino
+            };
+            assert_eq!(child_ino, synthetic);
+
+            // The re-stamped snapshot records the ino, so the restore verify
+            // would mismatch the reopened backend and drop the mount.
+            let mut snapshot = FileStatus::with_name(42, "l2".to_string(), false);
+            snapshot.path = "/l2".to_string();
+            let resolved = Path::from_str("/l2").unwrap();
+            let mut reopened = FileStatus::with_name(42, "l2".to_string(), false);
+            reopened.path = "/l2".to_string();
+            assert!(
+                state
+                    .verify_restore_file_identity(child_ino, &resolved, &snapshot, &reopened)
+                    .is_err(),
+                "a synthetic ino recorded as master id must fail the verify"
+            );
+
+            // fs_create records the true backend id from the status it just
+            // opened (DirTree::set_master_id), which the verify accepts.
+            state.set_master_id(child_ino, 42);
+            assert_eq!(state.master_id(child_ino), Some(42));
+            assert!(
+                state
+                    .verify_restore_file_identity(child_ino, &resolved, &snapshot, &reopened)
+                    .is_ok(),
+                "the true master id recorded by create must verify"
+            );
+
+            // Recording is a no-op for an unknown ino and ignores id-less
+            // backend statuses.
+            state.set_master_id(999999, 42);
+            assert_eq!(state.master_id(999999), None);
+            state.set_master_id(child_ino, 0);
+            assert_eq!(state.master_id(child_ino), Some(42));
         });
     }
 

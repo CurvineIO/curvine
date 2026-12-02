@@ -227,6 +227,12 @@ impl BackendHandle {
         self.status.read().unwrap().clone()
     }
 
+    /// The backend writer's status, carrying the true master file id; the
+    /// handle's own snapshot is re-stamped with the FUSE ino by `new_handle`.
+    pub fn writer_status(&self) -> Option<FileStatus> {
+        self.writer.as_ref().map(|w| w.status().clone())
+    }
+
     /// Best-effort backend path for logging only.
     ///
     /// Returns the status snapshot's path when non-empty and parseable;
