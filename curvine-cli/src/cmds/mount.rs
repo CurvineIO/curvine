@@ -82,10 +82,9 @@ pub struct MountCommand {
 
     #[arg(
         long,
-        default_value = "fs_mode",
-        help = "Write type: cache_mode, fs_mode"
+        help = "Write type: cache_mode, fs_mode. Default for a new regular mount: fs_mode; a bind view inherits the source unless set."
     )]
-    write_type: String,
+    write_type: Option<String>,
 
     #[arg(
         long,
@@ -126,6 +125,11 @@ pub struct MountCommand {
     /// Perform a dry run: scan and report differences without create/delete/set_attr changes.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
+
+    /// Bind this view to an existing Curvine mount (source cv path). The
+    /// source's UFS and inode tree are shared; `ufs_path` must be empty.
+    #[arg(long = "bind-source", value_name = "CV_PATH")]
+    bind_source: Option<String>,
 
     /// Show the full effective configuration of the mount point that contains the given
     /// Curvine path, including every `-c` property stored on the master. Mutually exclusive
@@ -211,6 +215,10 @@ impl MountCommand {
         // Show the full configuration of a single mount point.
         if let Some(path) = self.info.as_deref() {
             return self.execute_info(fs, path).await;
+        }
+
+        if let Some(source) = self.bind_source.as_deref() {
+            return self.execute_bind(fs, source).await;
         }
 
         // If no path argument is given, all mount points are listed.
@@ -434,6 +442,49 @@ impl MountCommand {
         self.run_resync(&fs, &cv_path, "manual").await
     }
 
+    async fn execute_bind(&self, fs: UnifiedFileSystem, source: &str) -> CommonResult<()> {
+        if self.update {
+            eprintln!("Error: --bind-source cannot be combined with --update");
+            std::process::exit(1);
+        }
+        // `cv mount --bind-source /data /view` puts the view in the first
+        // positional (ufs_path); accept it there when cv_path is empty.
+        let view_path = if self.cv_path.trim().is_empty() {
+            self.ufs_path.trim()
+        } else {
+            self.cv_path.trim()
+        };
+        if view_path.is_empty() {
+            eprintln!("Error: Curvine Path cannot be empty");
+            std::process::exit(1);
+        }
+        if !self.cv_path.trim().is_empty() && !self.ufs_path.trim().is_empty() {
+            eprintln!("Error: --bind-source cannot be combined with a UFS path");
+            std::process::exit(1);
+        }
+
+        let rep = handle_rpc_result(fs.fs_client().get_mount_table()).await;
+        let source_info = rep
+            .mount_table
+            .iter()
+            .map(|proto| ProtoUtils::mount_info_from_pb(proto.clone()))
+            .find(|mnt| mnt.cv_path == source);
+        let Some(source_info) = source_info else {
+            eprintln!("Error: bind source {} is not a mount", source);
+            std::process::exit(1);
+        };
+        if source_info.bind_of.is_some() {
+            eprintln!("Error: bind source {} is itself a bind view", source);
+            std::process::exit(1);
+        }
+
+        let opts = self.to_mnt_opts()?;
+        let view = Path::from_str(view_path)?;
+        handle_rpc_result(fs.bind_mount(&view, source_info.mount_id, opts)).await;
+        println!("Bound {} to {}", view_path, source);
+        Ok(())
+    }
+
     async fn run_resync(
         &self,
         fs: &UnifiedFileSystem,
@@ -612,7 +663,11 @@ impl MountCommand {
     }
 
     pub fn to_mnt_opts(&self) -> CommonResult<MountOptions> {
-        let write_type = WriteType::try_from(self.write_type.as_str())?;
+        let write_type = self
+            .write_type
+            .as_deref()
+            .map(WriteType::try_from)
+            .transpose()?;
         // `--ttl-ms` only shapes the lifetime that is actually sent; when it is
         // omitted a new mount keeps the builder default (7d) and an update keeps
         // the stored lifetime.
@@ -624,17 +679,23 @@ impl MountCommand {
         let conf_map = self.get_config_map()?;
 
         let mut opts = MountOptions::builder();
-        if self.update {
-            // On update, only explicitly provided optional fields are sent so
-            // omitted fields (auto_cache/access_mode/write_cache/ttl_ms/
-            // read_verify_ufs) keep their existing mount values instead of
-            // being reset to defaults.
+        if self.update || self.bind_source.is_some() {
+            // On update and for a bind view, only explicitly provided optional
+            // fields are sent so omitted fields keep their stored/source values
+            // instead of being reset to builder defaults.
             opts = opts.update_only_explicit();
         }
-        let mut opts = opts
-            .update(self.update)
-            .set_properties(conf_map)
-            .write_type(write_type);
+        let mut opts = opts.update(self.update).set_properties(conf_map);
+        match write_type {
+            Some(write_type) => opts = opts.write_type(write_type),
+            // A new regular mount keeps the historical fs_mode default; an
+            // update and a bind view inherit the stored/source write type.
+            None if !self.update && self.bind_source.is_none() => {
+                opts = opts.write_type(WriteType::FsMode)
+            }
+            None => {}
+        }
+        let effective_write_type = write_type.unwrap_or(WriteType::FsMode);
 
         // A new mount always carries a concrete value: that keeps the request
         // decodable by masters built before the field became optional. On
@@ -642,16 +703,18 @@ impl MountCommand {
         // `MountInfo::merge_with`.
         match self.read_verify_ufs {
             Some(read_verify_ufs) => opts = opts.read_verify_ufs(read_verify_ufs),
-            None if !self.update => opts = opts.read_verify_ufs(false),
+            None if !self.update && self.bind_source.is_none() => {
+                opts = opts.read_verify_ufs(false)
+            }
             None => {}
         }
 
-        if !self.update {
+        if !self.update && self.bind_source.is_none() {
             // A new mount binds `ttl_action` to the requested write type. An
             // update must not send a request-derived action: the master keeps
             // the stored write type (`MountInfo::merge_with`), so the stored
             // action is the only one consistent with it.
-            let ttl_action = if matches!(write_type, WriteType::FsMode) {
+            let ttl_action = if matches!(effective_write_type, WriteType::FsMode) {
                 TtlAction::Free
             } else {
                 TtlAction::Delete
@@ -860,6 +923,33 @@ mod tests {
         )
         .unwrap();
         cmd.to_mnt_opts().unwrap()
+    }
+
+    #[test]
+    fn bind_source_inherits_source_policy_unless_explicit() {
+        let cmd = MountCommand::try_parse_from([
+            "mount",
+            "",
+            "/view",
+            "--bind-source",
+            "/data",
+            "--access-mode",
+            "read_only",
+        ])
+        .unwrap();
+        assert_eq!(cmd.bind_source.as_deref(), Some("/data"));
+        let opts = cmd.to_mnt_opts().unwrap();
+        assert!(
+            !opts.write_type_explicit,
+            "a bind inherits the source write type"
+        );
+        assert_eq!(opts.ttl_ms, None, "a bind inherits the source TTL");
+        assert_eq!(opts.access_mode, Some(curvine_model::AccessMode::ReadOnly));
+
+        let cmd =
+            MountCommand::try_parse_from(["mount", "", "/view", "--bind-source", "/data"]).unwrap();
+        let opts = cmd.to_mnt_opts().unwrap();
+        assert_eq!(opts.access_mode, None, "omitted access mode inherits");
     }
 
     #[test]
@@ -1146,6 +1236,7 @@ mod tests {
             auto_cache: true,
             access_mode: AccessMode::ReadOnly,
             write_cache: false,
+            bind_of: None,
         };
 
         let out = format_mount_detail(&mount);

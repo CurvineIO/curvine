@@ -22,12 +22,13 @@ use crate::master::fs::full_block_report::{
 use crate::master::fs::policy::ChooseContext;
 use crate::master::journal::JournalSystem;
 use crate::master::meta::inode::{
-    InodeFile, InodePath, InodePtr, InodeView, PATH_SEPARATOR, ROOT_INODE_ID,
+    InodeFile, InodePath, InodePtr, InodeView, ViewAlias, PATH_SEPARATOR, ROOT_INODE_ID,
 };
 use crate::master::meta::{
     trash, CacheInvalidationResult, FsDir, InodeId, LockValidity, RestoredTrashEntry, TrashListing,
     TrashScanPage,
 };
+use crate::master::mount::MountTable;
 
 use crate::master::fs::state::{monotonic_ms, ClientSession, SessionHeartbeat, SessionMap};
 use crate::master::fs::worker_manager::WorkerManager;
@@ -121,6 +122,9 @@ pub struct CompleteFileOptions {
 #[derive(Clone)]
 pub struct MasterFilesystem {
     pub fs_dir: SyncFsDir,
+    /// Mount and bind-view records. Shared with `MountManager`; read paths
+    /// canonicalize through it before taking `fs_dir` (lock order).
+    pub mount_table: Arc<MountTable>,
     pub worker_manager: SyncWorkerManager,
     pub master_monitor: MasterMonitor,
     /// Leader-local client session leases (not journaled).
@@ -356,8 +360,10 @@ impl MasterFilesystem {
             .journal
             .follower_read_contact_timeout_ms()
             .unwrap_or_default();
+        let mount_table = Arc::new(MountTable::new(fs_dir.clone()));
         Self {
             fs_dir,
+            mount_table,
             worker_manager,
             master_monitor,
             session_map: ArcRwLock::new(SessionMap::new(conf.master.client_session_timeout_ms())),
@@ -389,6 +395,7 @@ impl MasterFilesystem {
             .unwrap_or_default();
         Self {
             fs_dir: js.fs().fs_dir.clone(),
+            mount_table: js.fs().mount_table.clone(),
             worker_manager: js.worker_manager(),
             master_monitor: js.master_monitor(),
             // Share the journal system's registry: every handle on the same
@@ -487,9 +494,10 @@ impl MasterFilesystem {
     }
 
     pub fn mkdir_with_opts<T: AsRef<str>>(&self, path: T, opts: MkdirOpts) -> FsResult<FileStatus> {
+        self.check_mount_write(path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
         self.master_monitor.check_serving()?;
-        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         Self::check_not_reserved_path(inp.path())?;
 
         // Creation of root directory is not allowed
@@ -542,6 +550,7 @@ impl MasterFilesystem {
         recursive: bool,
         mode: DeleteMode,
     ) -> FsResult<DeleteResult> {
+        self.check_mount_write(path.as_ref())?;
         let (mut delete_res, staged) = {
             let mut fs_dir = self.fs_dir.write();
             self.delete_locked(&mut fs_dir, path.as_ref(), recursive, mode)?
@@ -590,7 +599,8 @@ impl MasterFilesystem {
         recursive: bool,
         mode: DeleteMode,
     ) -> FsResult<(DeleteResult, Option<String>)> {
-        let inp = Self::resolve_path(fs_dir, path)?;
+        self.check_mount_write(path)?;
+        let inp = self.resolve_path(fs_dir, path)?;
 
         // Removing the root would orphan every trashed entry. Entries below it
         // stay permanently deletable so the recycle bin can be emptied.
@@ -983,8 +993,9 @@ impl MasterFilesystem {
     }
 
     pub fn free<T: AsRef<str>>(&self, path: T, recursive: bool) -> FsResult<FreeResult> {
+        self.check_mount_write(path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
-        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         Self::check_not_reserved_path(inp.path())?;
 
         let mut free_res = fs_dir.free(&inp, recursive)?;
@@ -1005,24 +1016,38 @@ impl MasterFilesystem {
     pub fn rename<T: AsRef<str>>(&self, src: T, dst: T, flags: RenameFlags) -> FsResult<bool> {
         let src = src.as_ref();
         let dst = dst.as_ref();
+        self.check_mount_write(src)?;
+        self.check_mount_write(dst)?;
 
         let mut fs_dir = self.fs_dir.write();
-        let src_inp = Self::resolve_path(&fs_dir, src)?;
-        let dst_inp = Self::resolve_path(&fs_dir, dst)?;
+        let src_inp = self.resolve_path(&fs_dir, src)?;
+        let dst_inp = self.resolve_path(&fs_dir, dst)?;
 
         Self::check_not_reserved_path(src_inp.path())?;
         Self::check_not_reserved_path(dst_inp.path())?;
+
+        let src_canonical = src_inp.canonical_path();
+        let dst_canonical = dst_inp.canonical_path();
+        let src_mid = self.mount_table.covering_mount_id(src_canonical)?;
+        let dst_mid = self.mount_table.covering_mount_id(dst_canonical)?;
+        if src_mid != dst_mid {
+            return err_ext!(FsError::cross_device(format!(
+                "cannot rename {} to {} across mounts",
+                src_inp.path(),
+                dst_inp.path()
+            )));
+        }
 
         if src_inp.is_root() {
             return err_box!("Cannot rename root path");
         }
 
-        if src == dst {
+        if src_canonical == dst_canonical {
             return Ok(false);
         }
 
         // dst cannot be in the src directory, /a/b -> /a/b/c is not allowed (POSIX EINVAL).
-        if let Some(rest) = dst.strip_prefix(src) {
+        if let Some(rest) = dst_canonical.strip_prefix(src_canonical) {
             if rest.starts_with(PATH_SEPARATOR) {
                 return err_ext!(FsError::invalid_argument(format!(
                     "cannot rename {} to {}: destination is under source",
@@ -1033,7 +1058,7 @@ impl MasterFilesystem {
 
         // EXCHANGE also rejects src under dst (/a/b <-> /a would make /a its own descendant).
         if flags.exchange_mode() {
-            if let Some(rest) = src.strip_prefix(dst) {
+            if let Some(rest) = src_canonical.strip_prefix(dst_canonical) {
                 if rest.starts_with(PATH_SEPARATOR) {
                     return err_ext!(FsError::invalid_argument(format!(
                         "cannot exchange {} with {}: source is under destination",
@@ -1229,6 +1254,7 @@ impl MasterFilesystem {
 
         // Check the path length
         self.check_path_length(path)?;
+        self.check_mount_write(path)?;
 
         if opts.replicas < self.conf.min_replication || opts.replicas >= self.conf.max_replication {
             return err_box!(
@@ -1250,7 +1276,7 @@ impl MasterFilesystem {
 
         let mut fs_dir = self.fs_dir.write();
         self.master_monitor.check_serving()?;
-        let inp = Self::resolve_path(&fs_dir, path)?;
+        let inp = self.resolve_path(&fs_dir, path)?;
         Self::check_not_reserved_path(inp.path())?;
 
         let last_inode = inp.get_last_inode();
@@ -1312,8 +1338,9 @@ impl MasterFilesystem {
             return self.get_block_locations(path);
         }
 
+        self.check_mount_write(path)?;
         let mut fs_dir = self.fs_dir.write();
-        let inp = Self::resolve_path(&fs_dir, path)?;
+        let inp = self.resolve_path(&fs_dir, path)?;
         Self::check_not_reserved_path(inp.path())?;
 
         let inode = match inp.get_last_inode() {
@@ -1373,19 +1400,19 @@ impl MasterFilesystem {
         let path = path.as_ref();
         let fs_dir = self.fs_dir.read();
         if inode_id.is_none_or(|id| id <= 0) {
-            let inp = Self::resolve_path(&fs_dir, path)?;
+            let inp = self.resolve_path(&fs_dir, path)?;
             return match inp.get_last_inode() {
                 Some(inode) => Ok(inode.to_file_status(path)?),
                 None => err_ext!(FsError::file_not_found(path)),
             };
         }
-        let inode = Self::resolve_file_inode(&fs_dir, path, inode_id)?;
+        let inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
         Ok(inode.to_file_status(path)?)
     }
 
     pub fn exists<T: AsRef<str>>(&self, path: T) -> FsResult<bool> {
         let fs_dir = self.fs_dir.read();
-        let inp = Self::resolve_path_raw(&fs_dir, path.as_ref())?;
+        let inp = self.resolve_path_raw(&fs_dir, path.as_ref())?;
         if trash::is_staging_path(inp.path()) {
             return Ok(false);
         }
@@ -1411,7 +1438,13 @@ impl MasterFilesystem {
             return Ok(vec![self.file_status(literal)?]);
         }
         let fs_dir = self.fs_dir.read();
-        let paths = Self::resolve_path_by_glob_pattern(&fs_dir, path)?;
+        let (pattern, alias) = self.canonical_for(path)?;
+        let mut paths = Self::resolve_path_by_glob_pattern(&fs_dir, &pattern)?;
+        if let Some(alias) = alias {
+            for matched in &mut paths {
+                matched.set_display_alias(alias.clone());
+            }
+        }
         let mut entries = Vec::new();
         for p in &paths {
             if trash::is_staging_path(p.path()) {
@@ -1433,7 +1466,13 @@ impl MasterFilesystem {
             return self.list_status(literal);
         }
         let fs_dir = self.fs_dir.read();
-        let paths = Self::resolve_path_by_glob_pattern(&fs_dir, path)?;
+        let (pattern, alias) = self.canonical_for(path)?;
+        let mut paths = Self::resolve_path_by_glob_pattern(&fs_dir, &pattern)?;
+        if let Some(alias) = alias {
+            for matched in &mut paths {
+                matched.set_display_alias(alias.clone());
+            }
+        }
         let mut all_statuses = Vec::new();
         for path in &paths {
             if trash::is_staging_path(path.path()) {
@@ -1490,14 +1529,57 @@ impl MasterFilesystem {
     /// so they resolve as missing: clients can neither stat, list, open, rename
     /// nor synchronously delete them.
     /// Internal reclamation goes through `FsDir` directly and is not affected.
-    fn resolve_path(fs_dir: &FsDir, path: &str) -> FsResult<InodePath> {
-        let inp = Self::resolve_path_raw(fs_dir, path)?;
-        Self::check_not_staging_path(inp.path())?;
+    fn resolve_path(&self, fs_dir: &FsDir, path: &str) -> FsResult<InodePath> {
+        let inp = self.resolve_path_raw(fs_dir, path)?;
+        Self::check_not_staging_path(inp.canonical_path())?;
         Ok(inp)
     }
 
-    fn resolve_path_raw(fs_dir: &FsDir, path: &str) -> CommonResult<InodePath> {
-        InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store)
+    fn resolve_path_raw(&self, fs_dir: &FsDir, path: &str) -> FsResult<InodePath> {
+        let (canonical, alias) = self.canonical_for(path)?;
+        let mut inp = InodePath::resolve(fs_dir.root_ptr(), &canonical, &fs_dir.store)?;
+        if let Some(alias) = alias {
+            inp.set_display_alias(alias);
+        }
+        Ok(inp)
+    }
+
+    /// Map a view path to the source path. The mount table is read from its
+    /// lock-free snapshot, so this is safe while `fs_dir` is held (never take
+    /// the table lock here: mount writers hold it while waiting on `fs_dir`).
+    fn canonical_for(&self, path: &str) -> FsResult<(String, Option<ViewAlias>)> {
+        let parsed = curvine_fs_api::Path::from_str(path)?;
+        if !parsed.is_cv() {
+            return Ok((path.to_string(), None));
+        }
+        let (canonical, view) = self.mount_table.canonical_cv_path(&parsed)?;
+        Ok((
+            canonical,
+            view.map(|view| ViewAlias {
+                view_prefix: view.view_path,
+                source_prefix: view.source_path,
+            }),
+        ))
+    }
+
+    /// Reject a mutation addressed through a read-only bind view. Keyed on the
+    /// original path (before canonicalization), so a direct write to the source
+    /// stays allowed and only the view's policy applies.
+    fn check_mount_write(&self, path: &str) -> FsResult<()> {
+        let parsed = curvine_fs_api::Path::from_str(path)?;
+        if !parsed.is_cv() {
+            return Ok(());
+        }
+        let Some(mnt) = self.mount_table.covering_mount(&parsed)? else {
+            return Ok(());
+        };
+        if mnt.bind_of.is_some() && mnt.access_mode.is_read_only() {
+            return err_ext!(FsError::read_only_msg(format!(
+                "write through read-only bind view {}",
+                mnt.cv_path
+            )));
+        }
+        Ok(())
     }
 
     fn check_not_staging_path(path: &str) -> FsResult<()> {
@@ -1616,6 +1698,30 @@ impl MasterFilesystem {
             .create_locate_block(path, block, locs)
     }
 
+    /// Alias-aware inode lookup for client paths. `inode_id` requests keep the
+    /// caller's display path in errors; path requests resolve through the bind
+    /// view.
+    fn resolve_file_inode_at(
+        &self,
+        fs_dir: &FsDir,
+        path: &str,
+        inode_id: Option<i64>,
+    ) -> FsResult<InodePtr> {
+        match inode_id {
+            Some(v) if v > 0 => match fs_dir.store.get_inode(v, None)? {
+                Some(view) => Ok(InodePtr::from_owned(view)),
+                None => err_ext!(FsError::file_not_found(path).ctx(format!("inode_id={}", v))),
+            },
+            _ => {
+                let inp = self.resolve_path_raw(fs_dir, path)?;
+                match inp.task_last() {
+                    Some(ptr) => Ok(ptr),
+                    None => err_ext!(FsError::file_not_found(path)),
+                }
+            }
+        }
+    }
+
     pub fn resolve_file_inode(
         fs_dir: &FsDir,
         path: &str,
@@ -1628,8 +1734,8 @@ impl MasterFilesystem {
             },
 
             _ => {
-                // Raw resolution: journal replay addresses `.pending` paths.
-                let inp = Self::resolve_path_raw(fs_dir, path)?;
+                // Raw canonical resolution for journal replay (no view aliases).
+                let inp = InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store)?;
                 match inp.task_last() {
                     Some(ptr) => Ok(ptr),
                     None => err_ext!(FsError::file_not_found(path)),
@@ -1657,7 +1763,7 @@ impl MasterFilesystem {
     ) -> Option<LocatedBlock> {
         let res = (|| -> FsResult<Option<LocatedBlock>> {
             let mut fs_dir = self.fs_dir.write();
-            let inode = Self::resolve_file_inode(&fs_dir, path, Some(inode_id))?;
+            let inode = self.resolve_file_inode_at(&fs_dir, path, Some(inode_id))?;
             let file = inode.as_file_ref()?;
             if !file.blocks.is_empty() || file.len != 0 {
                 return Ok(None);
@@ -1730,8 +1836,10 @@ impl MasterFilesystem {
         last_block: Option<ExtendedBlock>,
     ) -> FsResult<LocatedBlock> {
         let path = path.as_ref();
+        self.check_mount_write(path)?;
+        let (canonical_path, _) = self.canonical_for(path)?;
         let mut fs_dir = self.fs_dir.write();
-        let inode = Self::resolve_file_inode(&fs_dir, path, inode_id)?;
+        let inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
         let file = inode.as_file_ref()?;
         self.forget_pre_alloc(commit_blocks.iter().map(|v| v.block_id));
 
@@ -1754,12 +1862,12 @@ impl MasterFilesystem {
             // release it.
             self.forget_pre_alloc([next.id]);
 
-            return self.create_locate_block(path, extend_block, &locs);
+            return self.create_locate_block(&canonical_path, extend_block, &locs);
         }
 
         self.allocate_block(
             &mut fs_dir,
-            path,
+            &canonical_path,
             inode,
             client_addr,
             commit_blocks,
@@ -1888,8 +1996,10 @@ impl MasterFilesystem {
         options: CompleteFileOptions,
     ) -> FsResult<Option<FileBlocks>> {
         let path = path.as_ref();
+        self.check_mount_write(path)?;
+        let (canonical_path, _) = self.canonical_for(path)?;
         let mut fs_dir = self.fs_dir.write();
-        let mut inode = Self::resolve_file_inode(&fs_dir, path, inode_id)?;
+        let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
         if self.conf.read_cache_reservation_enabled {
             let mut tracker = self.cache_creation_tracker();
             // Complete/flush can update block metadata even on a closed inode.
@@ -1907,7 +2017,7 @@ impl MasterFilesystem {
             .release_block_id
             .filter(|id| self.pre_alloc.lock().contains_key(id));
         let released = fs_dir.complete_file(
-            path,
+            &canonical_path,
             &mut inode,
             len,
             commit_blocks,
@@ -2039,7 +2149,7 @@ impl MasterFilesystem {
     pub fn get_block_locations<T: AsRef<str>>(&self, path: T) -> FsResult<FileBlocks> {
         let fs_dir = self.fs_dir.read();
         let path = path.as_ref();
-        let inp = Self::resolve_path(&fs_dir, path)?;
+        let inp = self.resolve_path(&fs_dir, path)?;
 
         let inode = match inp.get_last_inode() {
             Some(v) => v,
@@ -2060,7 +2170,7 @@ impl MasterFilesystem {
 
         let (status, block_snapshots, worker_snapshots) = {
             let fs_dir = self.fs_dir.read();
-            let inp = Self::resolve_path(&fs_dir, path)?;
+            let inp = self.resolve_path(&fs_dir, path)?;
             let inode = match inp.get_last_inode() {
                 Some(inode) => inode,
                 None => return err_ext!(FsError::file_not_found(path)),
@@ -2624,7 +2734,7 @@ impl MasterFilesystem {
         let worker_manager = self.worker_manager.read();
         let path = path.as_ref();
         let result: FsResult<Option<FileBlocks>> = (|| {
-            let inp = Self::resolve_path(&fs_dir, path)?;
+            let inp = self.resolve_path(&fs_dir, path)?;
             let Some(inode) = inp.get_last_inode() else {
                 return Err(FsError::file_not_found(path));
             };
@@ -3825,8 +3935,9 @@ impl MasterFilesystem {
     }
 
     pub fn set_attr<T: AsRef<str>>(&self, path: T, opts: SetAttrOpts) -> FsResult<FileStatus> {
+        self.check_mount_write(path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
-        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         Self::check_not_reserved_path(inp.path())?;
         Self::check_not_internal_x_attr(&opts)?;
         let status = fs_dir.set_attr(inp, opts)?;
@@ -3884,19 +3995,36 @@ impl MasterFilesystem {
         owner: Option<String>,
         group: Option<String>,
     ) -> FsResult<()> {
+        self.check_mount_write(link.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
         let target = target.as_ref().to_string();
-        let link = Self::resolve_path(&fs_dir, link.as_ref())?;
+        let link = self.resolve_path(&fs_dir, link.as_ref())?;
         Self::check_not_reserved_path(link.path())?;
         fs_dir.symlink(target, link, force, mode, owner, group)
     }
 
     pub fn link<T: AsRef<str>>(&self, src_path: T, dst_path: T) -> FsResult<()> {
+        self.check_mount_write(src_path.as_ref())?;
+        self.check_mount_write(dst_path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
-        let src_path = Self::resolve_path(&fs_dir, src_path.as_ref())?;
-        let dst_path = Self::resolve_path(&fs_dir, dst_path.as_ref())?;
+        let src_path = self.resolve_path(&fs_dir, src_path.as_ref())?;
+        let dst_path = self.resolve_path(&fs_dir, dst_path.as_ref())?;
         Self::check_not_reserved_path(src_path.path())?;
         Self::check_not_reserved_path(dst_path.path())?;
+
+        let src_mid = self
+            .mount_table
+            .covering_mount_id(src_path.canonical_path())?;
+        let dst_mid = self
+            .mount_table
+            .covering_mount_id(dst_path.canonical_path())?;
+        if src_mid != dst_mid {
+            return err_ext!(FsError::cross_device(format!(
+                "cannot link {} to {} across mounts",
+                src_path.path(),
+                dst_path.path()
+            )));
+        }
         fs_dir.link(src_path, dst_path)
     }
 
@@ -3913,6 +4041,7 @@ impl MasterFilesystem {
         opts.validate()?;
 
         let path = path.as_ref();
+        self.check_mount_write(path)?;
         Self::check_not_reserved_path(path)?;
         // This snapshot only rejects individually impossible requests; it is not a
         // reservation, so concurrent fallocates may observe the same capacity.
@@ -3925,7 +4054,7 @@ impl MasterFilesystem {
 
         let (del_res, inode_id) = {
             let mut fs_dir = self.fs_dir.write();
-            let mut inode = Self::resolve_file_inode(&fs_dir, path, inode_id)?;
+            let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
             if inode_id.is_some() {
                 // A by-id request may carry a stale path, so also check where
                 // the inode actually lives.
@@ -3946,7 +4075,7 @@ impl MasterFilesystem {
 
         let blocks = {
             let fs_dir = self.fs_dir.read();
-            let inode = Self::resolve_file_inode(&fs_dir, path, Some(inode_id))?;
+            let inode = self.resolve_file_inode_at(&fs_dir, path, Some(inode_id))?;
             let file = inode.as_file_ref()?;
             let locs = self.get_block_locs(path, &fs_dir, file)?;
             FileBlocks::new(inode.to_file_status(path)?, locs)
@@ -3974,8 +4103,9 @@ impl MasterFilesystem {
         exclude_workers: Vec<u32>,
     ) -> FsResult<LocatedBlock> {
         let path = path.as_ref();
+        self.check_mount_write(path)?;
         let mut fs_dir = self.fs_dir.write();
-        let mut inode = Self::resolve_file_inode(&fs_dir, path, inode_id)?;
+        let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
 
         let file = inode.as_file_ref()?;
         self.invalidate_cache_completion(file);
@@ -4023,17 +4153,18 @@ impl MasterFilesystem {
 
         let validity = self.lock_validity();
         let fs_dir = self.fs_dir.read();
-        let inp = Self::resolve_path(&fs_dir, path)?;
+        let inp = self.resolve_path(&fs_dir, path)?;
 
         fs_dir.get_lock(inp, &lock, &validity)
     }
 
     pub fn set_lock<T: AsRef<str>>(&self, path: T, lock: FileLock) -> FsResult<Option<FileLock>> {
         let path = path.as_ref();
+        self.check_mount_write(path)?;
 
         let validity = self.lock_validity();
         let fs_dir = self.fs_dir.write();
-        let inp = Self::resolve_path(&fs_dir, path)?;
+        let inp = self.resolve_path(&fs_dir, path)?;
 
         fs_dir.set_lock(inp, lock, &validity)
     }
@@ -8473,7 +8604,8 @@ mod tests {
         // next set_lock is the call that reclaims and journals it.
         let stored = {
             let fs_dir = fs.fs_dir.read();
-            let inode_id = MasterFilesystem::resolve_path(&fs_dir, "/getlk.log")
+            let inode_id = fs
+                .resolve_path(&fs_dir, "/getlk.log")
                 .unwrap()
                 .get_last_inode()
                 .unwrap()
@@ -8748,6 +8880,7 @@ mod tests {
             write_cache: None,
             auto_cache: None,
             ttl_ms: None,
+            bind_source: None,
         };
         let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
@@ -8782,6 +8915,7 @@ mod tests {
             write_cache: None,
             auto_cache: None,
             ttl_ms: None,
+            bind_source: None,
         };
 
         let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
@@ -8816,6 +8950,7 @@ mod tests {
             write_cache: None,
             auto_cache: None,
             ttl_ms: None,
+            bind_source: None,
         };
         let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
@@ -8828,6 +8963,7 @@ mod tests {
             write_cache: None,
             auto_cache: None,
             ttl_ms: None,
+            bind_source: None,
         };
         let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
@@ -8840,6 +8976,205 @@ mod tests {
             .unwrap();
         assert!(!fs_mode.write_cache);
         assert!(cache_mode.write_cache);
+    }
+
+    #[tokio::test]
+    async fn mount_api_creates_read_only_bind_view() {
+        let fs = test_fs("mount-api-bind");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-mount-bind-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/data".to_string(),
+            ufs_path: format!("file://{}", root.display()),
+            write_type: Some("cache_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+            bind_source: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|mnt| mnt.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/view".to_string(),
+            ufs_path: String::new(),
+            write_type: None,
+            access_mode: Some("read_only".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+            bind_source: Some("/data".to_string()),
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let view = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|mnt| mnt.cv_path == "/view")
+            .unwrap();
+        assert_eq!(view.bind_of, Some(source_id));
+        assert!(view.access_mode.is_read_only());
+
+        let err = fs.create("/view/f", true).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::ReadOnly));
+    }
+
+    #[test]
+    fn bind_view_survives_restore_and_guards_source_unmount() {
+        let fs = test_fs("bind-restore");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-r-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let rw = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(None, "/data", &format!("file://{}", root.display()), &rw)
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        let view_rw = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, &view_rw)
+            .unwrap();
+
+        // A fresh manager shares the same table and restores from RocksDB.
+        let restored = crate::master::mount::MountManager::new(fs.clone());
+        restored.restore().unwrap();
+        let view = restored
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/view")
+            .unwrap();
+        assert_eq!(view.bind_of, Some(source_id));
+        assert!(fs.file_status("/view").is_ok());
+
+        let update = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .access_mode(curvine_model::AccessMode::ReadOnly)
+            .build();
+        mount_manager.mount(None, "/view", "", &update).unwrap();
+        let after_update = crate::master::mount::MountManager::new(fs.clone());
+        after_update.restore().unwrap();
+        let view = after_update
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/view")
+            .unwrap();
+        assert_eq!(view.bind_of, Some(source_id));
+        assert!(view.access_mode.is_read_only());
+
+        assert!(mount_manager.umount("/data").is_err());
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn bind_mount_shares_inode_and_enforces_view_policy() {
+        let fs = test_fs("bind-mount");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let rw = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(None, "/data", &format!("file://{}", root.display()), &rw)
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        let view_rw = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, &view_rw)
+            .unwrap();
+        let view_ro = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadOnly)
+            .build();
+        mount_manager
+            .bind_mount("/ro", source_id, &view_ro)
+            .unwrap();
+
+        let created = fs.create("/view/f", true).unwrap();
+        let via_data = fs.file_status("/data/f").unwrap();
+        assert_eq!(created.id, via_data.id);
+        assert_eq!(fs.file_status("/view/f").unwrap().path, "/view/f");
+
+        fs.rename("/view/f", "/data/g", RenameFlags::empty())
+            .unwrap();
+        assert!(fs.file_status("/data/g").is_ok());
+        assert!(fs.file_status("/view/g").is_ok());
+
+        let err = fs.create("/ro/f2", true).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::ReadOnly));
+
+        let err = fs
+            .delete_with_mode_if_active("/ro/g", false, DeleteMode::Mounted)
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::ReadOnly));
+        let err = fs.free("/ro/g", false).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::ReadOnly));
+
+        assert!(!fs
+            .rename("/data/g", "/view/g", RenameFlags::empty())
+            .unwrap());
+        assert!(fs.file_status("/data/g").is_ok());
+        fs.mkdir("/data/a", true).unwrap();
+        let err = fs
+            .rename("/data/a", "/view/a/b", RenameFlags::empty())
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::InvalidArgument));
+
+        fs.create("/data/glob.log", true).unwrap();
+        let listed = fs.list_status("/view/*.log").unwrap();
+        assert!(listed.iter().any(|status| status.path == "/view/glob.log"));
+
+        let fs_mode = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .write_type(curvine_model::WriteType::FsMode)
+            .build();
+        let err = mount_manager
+            .bind_mount("/view-fs", source_id, &fs_mode)
+            .unwrap_err();
+        assert!(err.to_string().contains("write type must match"));
+
+        let err = fs
+            .rename("/view/g", "/other/g", RenameFlags::empty())
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::CrossDevice));
     }
 
     #[tokio::test]

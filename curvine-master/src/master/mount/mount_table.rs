@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::master::SyncFsDir;
+use arc_swap::ArcSwap;
 use curvine_config::{UfsConf, UfsConfBuilder};
 use curvine_core_error::err_box;
 use curvine_error::FsResult;
@@ -22,41 +23,93 @@ use log::{info, warn};
 use rand::Rng;
 use std::collections::HashMap;
 use std::convert::Into;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
+#[derive(Clone)]
 pub struct MountTableInner {
     ufs2mountid: HashMap<String, u32>,
     mountid2entry: HashMap<u32, MountInfo>,
     mountpath2id: HashMap<String, u32>,
 }
 
+/// A CV path that resolves through a bind view.
+#[derive(Debug, Clone)]
+pub struct ResolvedView {
+    pub view_mount_id: u32,
+    /// View prefix, e.g. `/view`.
+    pub view_path: String,
+    pub source_mount_id: u32,
+    /// Source prefix, e.g. `/data`.
+    pub source_path: String,
+}
+
+/// Strip a component-safe CV prefix. Returns the remainder without a leading
+/// slash, or `None` when `path` is not under `prefix`.
+pub(crate) fn strip_cv_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if path == prefix {
+        return Some("");
+    }
+    path.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix(Path::SEPARATOR))
+}
+
 pub struct MountTable {
     inner: RwLock<MountTableInner>,
+    /// Lock-free snapshot for path canonicalization. Canonicalization runs
+    /// while `fs_dir` is already held, so it must never wait on the table
+    /// write lock (the writer waits on `fs_dir`).
+    snapshot: ArcSwap<MountTableInner>,
     fs_dir: SyncFsDir,
+}
+
+struct MountTableWriteGuard<'a> {
+    inner: RwLockWriteGuard<'a, MountTableInner>,
+    snapshot: &'a ArcSwap<MountTableInner>,
+}
+
+impl Deref for MountTableWriteGuard<'_> {
+    type Target = MountTableInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl DerefMut for MountTableWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+impl Drop for MountTableWriteGuard<'_> {
+    fn drop(&mut self) {
+        // Publish only after the write guard is released logically: the guard
+        // is still held here, so no writer can interleave before the store.
+        self.snapshot.store(Arc::new(self.inner.clone()));
+    }
 }
 
 impl MountTable {
     pub fn new(fs_dir: SyncFsDir) -> Self {
+        let initial = MountTableInner {
+            ufs2mountid: HashMap::new(),
+            mountid2entry: HashMap::new(),
+            mountpath2id: HashMap::new(),
+        };
         MountTable {
-            inner: RwLock::new(MountTableInner {
-                ufs2mountid: HashMap::new(),
-                mountid2entry: HashMap::new(),
-                mountpath2id: HashMap::new(),
-            }),
+            snapshot: ArcSwap::from_pointee(initial.clone()),
+            inner: RwLock::new(initial),
             fs_dir,
         }
     }
 
-    fn read_inner(&self) -> FsResult<RwLockReadGuard<'_, MountTableInner>> {
-        match self.inner.read() {
-            Ok(inner) => Ok(inner),
-            Err(e) => err_box!("mount table read lock poisoned: {}", e),
-        }
-    }
-
-    fn write_inner(&self) -> FsResult<RwLockWriteGuard<'_, MountTableInner>> {
+    fn write_inner(&self) -> FsResult<MountTableWriteGuard<'_>> {
         match self.inner.write() {
-            Ok(inner) => Ok(inner),
+            Ok(inner) => Ok(MountTableWriteGuard {
+                inner,
+                snapshot: &self.snapshot,
+            }),
             Err(e) => err_box!("mount table write lock poisoned: {}", e),
         }
     }
@@ -92,7 +145,14 @@ impl MountTable {
             mountpath2id: HashMap::new(),
         };
 
+        // Regular mounts first: a view may reference a source that appears
+        // later in the persisted table.
+        let mut views = Vec::new();
         for mnt in mounts {
+            if mnt.bind_of.is_some() {
+                views.push(mnt);
+                continue;
+            }
             if restored
                 .ufs2mountid
                 .insert(mnt.ufs_path.to_string(), mnt.mount_id)
@@ -112,13 +172,46 @@ impl MountTable {
             }
         }
 
+        for mnt in views {
+            let source_id = match mnt.bind_of {
+                Some(id) => id,
+                None => unreachable!("views are partitioned by bind_of"),
+            };
+            let Some(source) = restored.mountid2entry.get(&source_id) else {
+                return err_box!(
+                    "restored bind view {} references missing source mount {}",
+                    mnt.cv_path,
+                    source_id
+                );
+            };
+            if source.bind_of.is_some() {
+                return err_box!(
+                    "restored bind view {} references another view {}",
+                    mnt.cv_path,
+                    source_id
+                );
+            }
+            // A view reuses the source ufs_path; it must not overwrite the
+            // source's UFS index, and its CV path must still be unique.
+            if restored
+                .mountpath2id
+                .insert(mnt.cv_path.to_string(), mnt.mount_id)
+                .is_some()
+            {
+                return err_box!("duplicate restored CV mount path {}", mnt.cv_path);
+            }
+            if restored.mountid2entry.insert(mnt.mount_id, mnt).is_some() {
+                return err_box!("duplicate restored mount id");
+            }
+        }
+
         *self.write_inner()? = restored;
         Ok(())
     }
 
     // ufs maybe mounted already or has prefix overlap with existing mounts.
     pub fn exists(&self, ufs_path: &str) -> FsResult<bool> {
-        let inner = self.read_inner()?;
+        let inner = self.snapshot.load();
         Ok(Self::exists_locked(&inner, ufs_path))
     }
 
@@ -145,18 +238,24 @@ impl MountTable {
     }
 
     pub fn check_conflict(&self, cv_path: &str, _ufs_path: &str) -> FsResult<()> {
-        let inner = self.read_inner()?;
+        let inner = self.snapshot.load();
         Self::check_conflict_locked(&inner, cv_path)
     }
 
     // mountid maybe occupied
     pub fn has_mounted(&self, mount_id: u32) -> FsResult<bool> {
-        let inner = self.read_inner()?;
+        let inner = self.snapshot.load();
         Ok(inner.mountid2entry.contains_key(&mount_id))
     }
 
     pub fn unprotected_add_mount(&self, info: MountInfo) -> FsResult<()> {
         info!("add mount: {:?}", info);
+        if info.bind_of.is_some() {
+            return err_box!(
+                "bind mount {} must be journaled as BindMount, not Mount",
+                info.cv_path
+            );
+        }
 
         let mut inner = self.write_inner()?;
         inner
@@ -165,6 +264,54 @@ impl MountTable {
         inner
             .mountpath2id
             .insert(info.cv_path.to_string(), info.mount_id);
+        inner.mountid2entry.insert(info.mount_id, info);
+
+        Ok(())
+    }
+
+    /// Insert a bind view during journal replay. A view never owns the UFS
+    /// index: the source keeps its `ufs_path` mapping.
+    pub fn unprotected_add_bind_mount(&self, info: MountInfo) -> FsResult<()> {
+        info!("add bind mount: {:?}", info);
+
+        let source_id = match info.bind_of {
+            Some(id) => id,
+            None => return err_box!("bind mount {} has no source", info.cv_path),
+        };
+
+        let mut inner = self.write_inner()?;
+        let source_is_view = match inner.mountid2entry.get(&source_id) {
+            Some(source) => source.bind_of.is_some(),
+            None => {
+                return err_box!(
+                    "bind mount {} references missing source mount {}",
+                    info.cv_path,
+                    source_id
+                )
+            }
+        };
+        if source_is_view {
+            return err_box!(
+                "bind mount {} references another view {}",
+                info.cv_path,
+                source_id
+            );
+        }
+        match inner.mountpath2id.get(&info.cv_path).copied() {
+            Some(existing_id) if existing_id != info.mount_id => {
+                return err_box!(
+                    "bind mount path {} already belongs to mount {}",
+                    info.cv_path,
+                    existing_id
+                )
+            }
+            Some(_) => {}
+            None => {
+                inner
+                    .mountpath2id
+                    .insert(info.cv_path.clone(), info.mount_id);
+            }
+        }
         inner.mountid2entry.insert(info.mount_id, info);
 
         Ok(())
@@ -205,6 +352,50 @@ impl MountTable {
         Ok(())
     }
 
+    /// Insert a prepared bind view. A view shares the source inode tree and
+    /// UFS, so it must not create a mount-point directory or enter
+    /// `ufs2mountid`.
+    pub fn add_bind_mount(&self, info: MountInfo) -> FsResult<()> {
+        let source_id = match info.bind_of {
+            Some(id) => id,
+            None => return err_box!("bind mount {} has no source", info.cv_path),
+        };
+
+        let mut inner = self.write_inner()?;
+        if inner.mountpath2id.contains_key(&info.cv_path) {
+            return err_box!("{} already exists in mount table", info.cv_path);
+        }
+        Self::check_conflict_locked(&inner, &info.cv_path)?;
+
+        let (source_is_view, source_write_type) = match inner.mountid2entry.get(&source_id) {
+            Some(source) => (source.bind_of.is_some(), source.write_type),
+            None => return err_box!("bind source mount {} not found", source_id),
+        };
+        if source_is_view {
+            return err_box!("bind source mount {} is itself a view", source_id);
+        }
+        if info.access_mode.is_read_write() && info.write_type != source_write_type {
+            return err_box!(
+                "bind view {} write type must match its source {} for read_write views",
+                info.cv_path,
+                source_id
+            );
+        }
+
+        inner
+            .mountpath2id
+            .insert(info.cv_path.clone(), info.mount_id);
+        inner.mountid2entry.insert(info.mount_id, info.clone());
+
+        let mut fs_dir = self.fs_dir.write();
+        if let Err(err) = fs_dir.store_bind_mount(info.clone(), true) {
+            inner.mountpath2id.remove(&info.cv_path);
+            inner.mountid2entry.remove(&info.mount_id);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     pub fn update_mount(&self, info: MountInfo) -> FsResult<()> {
         let mut inner = self.write_inner()?;
         let old = match inner.mountid2entry.get(&info.mount_id) {
@@ -214,17 +405,28 @@ impl MountTable {
         if old.cv_path != info.cv_path || old.ufs_path != info.ufs_path {
             return err_box!("cannot change mount path");
         }
+        if old.bind_of != info.bind_of {
+            return err_box!("cannot change bind source");
+        }
 
-        inner
-            .ufs2mountid
-            .insert(info.ufs_path.to_string(), info.mount_id);
+        // A view reuses the source's ufs_path; only a regular mount owns the
+        // UFS index entry.
+        if info.bind_of.is_none() {
+            inner
+                .ufs2mountid
+                .insert(info.ufs_path.to_string(), info.mount_id);
+        }
         inner
             .mountpath2id
             .insert(info.cv_path.to_string(), info.mount_id);
         inner.mountid2entry.insert(info.mount_id, info.clone());
 
         let mut fs_dir = self.fs_dir.write();
-        fs_dir.store_mount(info, true)?;
+        if info.bind_of.is_some() {
+            fs_dir.store_bind_mount(info, true)?;
+        } else {
+            fs_dir.store_mount(info, true)?;
+        }
         Ok(())
     }
 
@@ -248,13 +450,23 @@ impl MountTable {
             None => return err_box!("failed found {} to umount", mount_path),
         };
 
-        let ufs_path = match inner.mountid2entry.get(&mount_id) {
-            Some(entry) => entry.ufs_path.clone(),
+        let entry = match inner.mountid2entry.get(&mount_id) {
+            Some(entry) => entry.clone(),
             None => return err_box!("failed found {} matched mountentry to umount", mount_id),
         };
 
-        inner.ufs2mountid.remove(&ufs_path);
-        inner.mountpath2id.remove(mount_path);
+        if inner
+            .mountid2entry
+            .values()
+            .any(|e| e.bind_of == Some(mount_id))
+        {
+            return err_box!("mount {} has bind views; unmount them first", entry.cv_path);
+        }
+
+        if entry.bind_of.is_none() && inner.ufs2mountid.get(&entry.ufs_path) == Some(&mount_id) {
+            inner.ufs2mountid.remove(&entry.ufs_path);
+        }
+        inner.mountpath2id.remove(&entry.cv_path);
         inner.mountid2entry.remove(&mount_id);
 
         let mut fs_dir = self.fs_dir.write();
@@ -265,7 +477,7 @@ impl MountTable {
 
     /// use ufs_uri to find ufs config
     pub fn get_ufs_conf(&self, ufs_path: &String) -> FsResult<UfsConf> {
-        let inner = self.read_inner()?;
+        let inner = self.snapshot.load();
 
         let mount_id = match inner.ufs2mountid.get(ufs_path) {
             Some(&id) => id,
@@ -288,7 +500,7 @@ impl MountTable {
     pub fn get_mount_info(&self, path: &Path) -> FsResult<Option<MountInfo>> {
         let list = path.get_possible_mounts();
         let is_cv = path.is_cv();
-        let inner = self.read_inner()?;
+        let inner = self.snapshot.load();
 
         // Most specific first: nested UFS mounts are legal and must win over
         // their parent. CV paths are still protected from nesting by
@@ -315,7 +527,7 @@ impl MountTable {
     }
 
     pub fn get_mount_info_by_id(&self, mount_id: u32) -> FsResult<MountInfo> {
-        let inner = self.read_inner()?;
+        let inner = self.snapshot.load();
         let entry = match inner.mountid2entry.get(&mount_id) {
             Some(entry) => entry.clone(),
             None => return err_box!("failed found {} entry", mount_id),
@@ -324,7 +536,7 @@ impl MountTable {
     }
 
     pub fn get_mount_table(&self) -> FsResult<Vec<MountInfo>> {
-        let inner = self.read_inner()?;
+        let inner = self.snapshot.load();
         let table = inner.mountid2entry.values().cloned().collect();
         Ok(table)
     }
@@ -332,13 +544,113 @@ impl MountTable {
     pub fn unprotected_umount_by_id(&self, mount_id: u32) -> FsResult<()> {
         let mut inner = self.write_inner()?;
 
-        let info = match inner.mountid2entry.remove(&mount_id) {
-            Some(entry) => entry,
+        let info = match inner.mountid2entry.get(&mount_id) {
+            Some(entry) => entry.clone(),
             None => return err_box!("failed found {} entry", mount_id),
         };
+        if inner
+            .mountid2entry
+            .values()
+            .any(|e| e.bind_of == Some(mount_id))
+        {
+            return err_box!("mount {} has bind views; unmount them first", info.cv_path);
+        }
 
-        inner.ufs2mountid.remove(&info.ufs_path);
+        if info.bind_of.is_none() && inner.ufs2mountid.get(&info.ufs_path) == Some(&mount_id) {
+            inner.ufs2mountid.remove(&info.ufs_path);
+        }
         inner.mountpath2id.remove(&info.cv_path);
+        inner.mountid2entry.remove(&mount_id);
         Ok(())
+    }
+
+    /// Ids of views whose `bind_of` points at `mount_id`.
+    pub fn view_dependents(&self, mount_id: u32) -> FsResult<Vec<u32>> {
+        let inner = self.snapshot.load();
+        Ok(inner
+            .mountid2entry
+            .values()
+            .filter(|entry| entry.bind_of == Some(mount_id))
+            .map(|entry| entry.mount_id)
+            .collect())
+    }
+
+    /// Most specific mount covering a canonical CV path.
+    pub fn covering_mount_id(&self, cv_path: &str) -> FsResult<Option<u32>> {
+        let path = Path::from_str(cv_path)?;
+        let inner = self.snapshot.load();
+        for mnt in path.get_possible_mounts().into_iter().rev() {
+            if let Some(&id) = inner.mountpath2id.get(&mnt) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Most specific mount record covering the original (possibly view) path.
+    pub fn covering_mount(&self, path: &Path) -> FsResult<Option<MountInfo>> {
+        self.get_mount_info(path)
+    }
+
+    /// Resolve a CV path through a bind view. Returns `None` when the path is
+    /// not under a view; the most specific mount wins.
+    pub fn resolve_view(&self, path: &Path) -> FsResult<Option<ResolvedView>> {
+        if !path.is_cv() {
+            return Ok(None);
+        }
+        let inner = self.snapshot.load();
+        for mnt in path.get_possible_mounts().into_iter().rev() {
+            let Some(&id) = inner.mountpath2id.get(&mnt) else {
+                continue;
+            };
+            let Some(entry) = inner.mountid2entry.get(&id) else {
+                return err_box!(
+                    "mount table corrupt: path {} references missing mount id {}",
+                    mnt,
+                    id
+                );
+            };
+            let Some(source_id) = entry.bind_of else {
+                return Ok(None);
+            };
+            let Some(source) = inner.mountid2entry.get(&source_id) else {
+                return err_box!(
+                    "mount table corrupt: view {} references missing source {}",
+                    entry.cv_path,
+                    source_id
+                );
+            };
+            return Ok(Some(ResolvedView {
+                view_mount_id: id,
+                view_path: entry.cv_path.clone(),
+                source_mount_id: source_id,
+                source_path: source.cv_path.clone(),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Map a view path to its canonical source path. Returns the input path
+    /// unchanged when it is not under a view.
+    pub fn canonical_cv_path(&self, path: &Path) -> FsResult<(String, Option<ResolvedView>)> {
+        let Some(view) = self.resolve_view(path)? else {
+            return Ok((path.path().to_string(), None));
+        };
+        let rest = match strip_cv_prefix(path.path(), &view.view_path) {
+            Some(rest) => rest,
+            None => {
+                return err_box!(
+                    "path {} matched view {} without a component prefix",
+                    path.path(),
+                    view.view_path
+                )
+            }
+        };
+        let canonical = if rest.is_empty() {
+            view.source_path.clone()
+        } else {
+            format!("{}{}{}", view.source_path, Path::SEPARATOR, rest)
+        };
+        Ok((canonical, Some(view)))
     }
 }

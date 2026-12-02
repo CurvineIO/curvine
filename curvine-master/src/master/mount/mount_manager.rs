@@ -23,10 +23,11 @@ use curvine_fs_api::{self, CurvineURI, Path};
 use curvine_model::{MkdirOpts, MountInfo, MountOptions};
 use curvine_ufs_api::S3Conf;
 use log::info;
+use std::sync::Arc;
 
 pub struct MountManager {
     master_fs: MasterFilesystem,
-    mount_table: MountTable,
+    mount_table: Arc<MountTable>,
     /// Serializes the read-merge-write in `update_mount`; the table lock alone
     /// cannot protect a merge computed from an earlier snapshot.
     update_lock: std::sync::Mutex<()>,
@@ -34,10 +35,10 @@ pub struct MountManager {
 
 impl MountManager {
     pub fn new(master_fs: MasterFilesystem) -> Self {
-        let fs_dir = master_fs.fs_dir.clone();
+        let mount_table = master_fs.mount_table.clone();
         MountManager {
             master_fs,
-            mount_table: MountTable::new(fs_dir),
+            mount_table,
             update_lock: std::sync::Mutex::new(()),
         }
     }
@@ -150,6 +151,57 @@ impl MountManager {
             .add_mount(assign_id, mount_path, ufs_path, &normalized_options)
     }
 
+    /// Create a bind view on an existing mount. The view shares the source
+    /// inode tree and UFS; only policy fields are overridden.
+    pub fn bind_mount(
+        &self,
+        view_cv_path: &str,
+        source_mount_id: u32,
+        mnt_opt: &MountOptions,
+    ) -> FsResult<()> {
+        let _guard = self
+            .update_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = Path::from_str(view_cv_path)?;
+        if !path.is_cv() || path.path() == "/" {
+            return err_box!("invalid bind view path {}", view_cv_path);
+        }
+        if path.path() != view_cv_path {
+            return err_box!("bind view path must be normalized: {}", view_cv_path);
+        }
+        if crate::master::meta::trash::is_reserved_path(path.path()) {
+            return err_box!("bind view path {} is reserved", view_cv_path);
+        }
+        if self.master_fs.exists(view_cv_path)? {
+            return err_box!("bind view path {} already exists", view_cv_path);
+        }
+
+        let source = self.mount_table.get_mount_info_by_id(source_mount_id)?;
+        if source.bind_of.is_some() {
+            return err_box!("mount {} is already a bind view", source.cv_path);
+        }
+        if crate::master::meta::trash::is_reserved_path(&source.cv_path) {
+            return err_box!("bind source {} is reserved", source.cv_path);
+        }
+
+        let assign_id = self.mount_table.assign_mount_id()?;
+        let mut info = MountInfo::to_bind_info(&source, assign_id, view_cv_path, mnt_opt)
+            .map_err(|e| FsError::common(e.to_string()))?;
+        Self::normalize_mount_config(&mut info, self.master_fs.conf.s3_allow_env_credentials)?;
+        // Master UFS write-back is selected by the canonical source mount, so a
+        // read_write view must not switch write_type: an fs_mode view over a
+        // cache_mode source would never export, and the reverse would double
+        // write. Read-only views may change it (reads only).
+        if info.access_mode.is_read_write() && info.write_type != source.write_type {
+            return err_box!(
+                "bind view write type must match its source {} for read_write views",
+                source.cv_path
+            );
+        }
+        self.mount_table.add_bind_mount(info)
+    }
+
     fn update_mount(&self, cv_path: &str, mnt_opt: &MountOptions) -> FsResult<()> {
         let _guard = self
             .update_lock
@@ -217,6 +269,10 @@ impl MountManager {
 
     pub fn unprotected_add_mount(&self, info: MountInfo) -> FsResult<()> {
         self.mount_table.unprotected_add_mount(info)
+    }
+
+    pub fn unprotected_add_bind_mount(&self, info: MountInfo) -> FsResult<()> {
+        self.mount_table.unprotected_add_bind_mount(info)
     }
 
     pub fn umount(&self, cv_path: &str) -> FsResult<()> {

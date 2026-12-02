@@ -339,7 +339,7 @@ impl FsDir {
 
         let del_res = self.unprotected_delete(inp, op_ms as i64)?;
         self.journal_writer
-            .log_delete(self, inp.path(), op_ms as i64)?;
+            .log_delete(self, inp.canonical_path(), op_ms as i64)?;
 
         Ok(del_res)
     }
@@ -562,7 +562,7 @@ impl FsDir {
 
         let free_res = self.unprotected_free(inode, op_ms, recursive)?;
         self.journal_writer
-            .log_free(self, inp.path(), op_ms, recursive)?;
+            .log_free(self, inp.canonical_path(), op_ms, recursive)?;
 
         Ok(free_res)
     }
@@ -645,8 +645,8 @@ impl FsDir {
         let res = self.unprotected_rename(src_inp, dst_inp, op_ms, flags, exchange_pre_swap_ids)?;
         self.journal_writer.log_rename(
             self,
-            src_inp.path(),
-            dst_inp.path(),
+            src_inp.canonical_path(),
+            dst_inp.canonical_path(),
             op_ms,
             flags,
             exchange_pre_swap_ids,
@@ -722,7 +722,7 @@ impl FsDir {
                 let x_attr = new_inode.x_attr_mut()?;
                 x_attr.insert(
                     trash::TRASH_XATTR_ORIGIN.to_string(),
-                    src_inp.path().as_bytes().to_vec(),
+                    src_inp.canonical_path().as_bytes().to_vec(),
                 );
                 x_attr.insert(
                     trash::TRASH_XATTR_DELETE_MS.to_string(),
@@ -1191,7 +1191,7 @@ impl FsDir {
 
         self.store.apply_reopen_file(&inode, &writers_before)?;
         self.journal_writer
-            .log_reopen_file(self, inp.path(), inode.as_file_ref()?)?;
+            .log_reopen_file(self, inp.canonical_path(), inode.as_file_ref()?)?;
 
         Ok(status)
     }
@@ -1451,7 +1451,22 @@ impl FsDir {
         Ok(())
     }
 
+    pub fn store_bind_mount(&mut self, info: MountInfo, send_log: bool) -> FsResult<()> {
+        self.store.store.add_mountpoint(info.mount_id, &info)?;
+
+        if send_log {
+            self.journal_writer.log_bind_mount(self, info)?;
+        }
+
+        Ok(())
+    }
+
     pub fn unprotected_store_mount(&mut self, info: MountInfo) -> FsResult<()> {
+        self.store.store.add_mountpoint(info.mount_id, &info)?;
+        Ok(())
+    }
+
+    pub fn unprotected_store_bind_mount(&mut self, info: MountInfo) -> FsResult<()> {
         self.store.store.add_mountpoint(info.mount_id, &info)?;
         Ok(())
     }
@@ -1600,7 +1615,7 @@ impl FsDir {
 
         let link = self.unprotected_symlink(link, new_inode.clone(), force)?;
         self.journal_writer
-            .log_symlink(self, link.path(), new_inode, force)?;
+            .log_symlink(self, link.canonical_path(), new_inode, force)?;
         Ok(())
     }
 
@@ -1677,12 +1692,16 @@ impl FsDir {
         }
 
         // Create the link
-        let dst_path_str = dst_path.path().to_string();
+        let dst_path_str = dst_path.canonical_path().to_string();
         self.unprotected_link(dst_path, original_inode_id, op_ms)?;
 
         // Log the operation
-        self.journal_writer
-            .log_link(self, src_path.path(), &dst_path_str, op_ms as i64)?;
+        self.journal_writer.log_link(
+            self,
+            src_path.canonical_path(),
+            &dst_path_str,
+            op_ms as i64,
+        )?;
 
         Ok(())
     }

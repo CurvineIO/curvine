@@ -410,6 +410,21 @@ impl CurvineFileSystem {
         Ok(())
     }
 
+    pub async fn bind_mount(
+        &self,
+        cv_path: &Path,
+        source_mount_id: u32,
+        opts: MountOptions,
+    ) -> FsResult<()> {
+        if cv_path.is_root() {
+            return err_box!("bind path can not be root");
+        }
+        self.fs_client
+            .bind_mount(cv_path, source_mount_id, opts)
+            .await?;
+        Ok(())
+    }
+
     pub async fn umount(&self, cv_path: &Path) -> FsResult<()> {
         self.fs_client.umount(cv_path).await?;
         Ok(())

@@ -21,11 +21,39 @@ use curvine_core_error::{err_box, try_option, CommonResult};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
+#[derive(Clone, Debug)]
+pub struct ViewAlias {
+    /// View prefix, e.g. `/view`.
+    pub view_prefix: String,
+    /// Source prefix, e.g. `/data`.
+    pub source_prefix: String,
+}
+
+impl ViewAlias {
+    /// Map a canonical path back to the view's display path.
+    pub fn display_path(&self, canonical: &str) -> String {
+        if canonical == self.source_prefix {
+            return self.view_prefix.clone();
+        }
+        match canonical
+            .strip_prefix(&self.source_prefix)
+            .and_then(|rest| rest.strip_prefix(PATH_SEPARATOR))
+        {
+            Some(rest) => format!("{}{}{}", self.view_prefix, PATH_SEPARATOR, rest),
+            None => canonical.to_string(),
+        }
+    }
+}
+
 pub struct InodePath {
+    /// Display path exactly as supplied (the view prefix, when aliased).
     path: String,
     name: String,
     pub components: Vec<String>,
     pub inodes: Vec<InodePtr>,
+    /// Canonical path used for inode resolution and journaling.
+    canonical_path: String,
+    alias: Option<ViewAlias>,
 }
 
 impl InodePath {
@@ -90,6 +118,8 @@ impl InodePath {
             name: name.to_string(),
             components,
             inodes,
+            canonical_path: path.as_ref().to_string(),
+            alias: None,
         };
 
         Ok(inode_path)
@@ -168,6 +198,7 @@ impl InodePath {
         }
 
         Ok(Self {
+            canonical_path: path_str.clone(),
             path: path_str,
             name: components_result.last().cloned().unwrap_or_else(|| {
                 format!(
@@ -177,6 +208,7 @@ impl InodePath {
             }),
             components: components_result,
             inodes: path_inodes_rebuild,
+            alias: None,
         })
     }
 
@@ -257,6 +289,35 @@ impl InodePath {
     // Get the full full path.
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Canonical path used for inode resolution and journaling.
+    pub fn canonical_path(&self) -> &str {
+        &self.canonical_path
+    }
+
+    pub fn alias(&self) -> Option<&ViewAlias> {
+        self.alias.as_ref()
+    }
+
+    /// Attach a bind view: `path()` becomes the view display path while
+    /// `components`/`inodes` stay canonical.
+    pub fn set_display_alias(&mut self, alias: ViewAlias) {
+        self.path = alias.display_path(&self.canonical_path);
+        self.alias = Some(alias);
+    }
+
+    pub fn canonical_child_path(&self, child: impl AsRef<str>) -> String {
+        if self.canonical_path == PATH_SEPARATOR {
+            format!("{}{}", PATH_SEPARATOR, child.as_ref())
+        } else {
+            format!(
+                "{}{}{}",
+                self.canonical_path,
+                PATH_SEPARATOR,
+                child.as_ref()
+            )
+        }
     }
 
     pub fn child_path(&self, child: impl AsRef<str>) -> String {

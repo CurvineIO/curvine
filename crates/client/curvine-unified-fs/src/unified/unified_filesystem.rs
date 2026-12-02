@@ -233,9 +233,11 @@ impl UnifiedFileSystem {
     // Kept free of cache lookups so the verdict can be unit tested: the mount
     // cache is only populated from master RPCs.
     fn check_mount_write(mnt: &MountInfo, rpc_code: RpcCode, path: &Path) -> FsResult<()> {
-        if mnt.is_read_only_cache_mode() && Self::is_mount_write_rpc(rpc_code) {
+        let read_only = mnt.is_read_only_cache_mode()
+            || (mnt.bind_of.is_some() && mnt.access_mode.is_read_only());
+        if read_only && Self::is_mount_write_rpc(rpc_code) {
             return err_ext!(FsError::read_only_msg(format!(
-                "{} on read_only cache_mode mount {}",
+                "{} on read_only mount {}",
                 rpc_code, path
             )));
         }
@@ -301,6 +303,20 @@ impl UnifiedFileSystem {
         };
         self.track("Mount", cv_path.path(), ufs_path.full_path(), fut)
             .await
+    }
+
+    pub async fn bind_mount(
+        &self,
+        cv_path: &Path,
+        source_mount_id: u32,
+        opts: MountOptions,
+    ) -> FsResult<()> {
+        let fut = async {
+            self.cv.bind_mount(cv_path, source_mount_id, opts).await?;
+            self.mount_cache.check_update(self, true).await?;
+            Ok(())
+        };
+        self.track("BindMount", cv_path.path(), "", fut).await
     }
 
     pub async fn umount(&self, cv_path: &Path) -> FsResult<()> {
@@ -659,6 +675,9 @@ impl UnifiedFileSystem {
         } else {
             (mount.get_cv_path(requested_path)?, requested_path.clone())
         };
+        // A view and its source must submit the same transfer job key
+        // (kind:source:target); the target is the canonical source path.
+        let cv_path = self.mount_cache.canonical_cv_path(&cv_path)?;
         // Resolving the UFS handler fails for a mount without usable UFS
         // backing, and the UFS object itself has to be there already.
         mount.ufs()?.get_status(&ufs_path).await?;

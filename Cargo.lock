@@ -2488,6 +2488,7 @@ dependencies = [
 name = "curvine-master"
 version = "0.6.1-alpha"
 dependencies = [
+ "arc-swap",
  "axum 0.7.9",
  "bincode",
  "bytes",
