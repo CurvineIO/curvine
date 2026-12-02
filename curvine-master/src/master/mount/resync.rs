@@ -314,7 +314,19 @@ pub async fn run_resync(
     };
 
     if let Some(status) = start_status.as_ref() {
-        if !status.is_dir {
+        if status.is_dir {
+            // Object stores can hold both `name` (an object) and `name/`
+            // (a prefix). `stat` prefers the directory for extensionless
+            // names, so check for the exact object before walking a directory
+            // over it.
+            if ufs_has_exact_object(&ufs, start).await? {
+                return err_box!(
+                    "ambiguous UFS path {}: an object and a directory prefix both exist; \
+                     resync the directory explicitly or remove one of them",
+                    start.full_path()
+                );
+            }
+        } else {
             // An object that also has children under `name/` is ambiguous:
             // treating it as a directory would shadow the object, and
             // treating it as a file would ignore the subtree.
@@ -459,17 +471,47 @@ pub async fn run_resync(
     Ok(stats)
 }
 
-/// Fails when `cv_dir` no longer resolves to the mount this walk started on.
+/// Fails when `cv_dir` no longer resolves to the mount (and configuration)
+/// this walk started on. An update keeps the mount id but may replace the UFS
+/// endpoint or credentials, so compare the whole record.
 fn mount_still_current(
     mount_manager: &MountManager,
     mount: &MountInfo,
     cv_dir: &UfsPath,
 ) -> CommonResult<()> {
     match mount_manager.get_mount_info(cv_dir) {
-        Ok(Some(current)) if current.mount_id == mount.mount_id => Ok(()),
-        Ok(_) => err_box!("mount {} disappeared during resync", mount.cv_path),
+        Ok(Some(current)) if current == *mount => Ok(()),
+        Ok(Some(_)) => err_box!("mount {} changed during resync; re-run it", mount.cv_path),
+        Ok(None) => err_box!("mount {} disappeared during resync", mount.cv_path),
         Err(err) => Err(err.into()),
     }
+}
+
+/// Whether the parent listing has an object at exactly `path` (not a
+/// directory entry). Used for the extensionless `name` + `name/` ambiguity,
+/// which `stat` resolves in favour of the directory.
+async fn ufs_has_exact_object(ufs: &UfsFileSystem, path: &UfsPath) -> CommonResult<bool> {
+    let parent = match path.parent() {
+        Ok(Some(parent)) => parent,
+        _ => return Ok(false),
+    };
+    let mut stream = match ufs.list_stream(&parent, ListOptions::default()).await {
+        Ok(stream) => stream,
+        Err(_) => {
+            return Ok(ufs
+                .list_status(&parent)
+                .await?
+                .into_iter()
+                .any(|entry| !entry.is_dir && entry.path == path.full_path()));
+        }
+    };
+    while let Some(entry) = stream.next().await {
+        let entry = entry?;
+        if !entry.is_dir && entry.path == path.full_path() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether an object-store prefix that is not a `stat`-able directory has any
@@ -982,6 +1024,34 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string().contains("snapshot changed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn resync_overwrite_refuses_a_plan_whose_inode_is_gone() {
+        let fs = test_fs("gone-guard");
+        let root = temp_root("gone-guard");
+        std::fs::write(root.join("a.txt"), "a1").unwrap();
+        let mount = local_mount(&root, "/mnt");
+        let conf = ClusterConf::format();
+        let sync = mount.get_sync_opts(&conf.client, 10, 2);
+        fs.create_with_opts("/mnt/a.txt", sync, OpenFlags::new_create())
+            .unwrap();
+        fs.delete("/mnt/a.txt", false).unwrap();
+
+        let mut overwrite = mount.get_sync_opts(&conf.client, 11, 3);
+        overwrite.expected_ufs_mtime = Some(10);
+        overwrite.expected_len = Some(2);
+        let err = fs
+            .create_with_opts(
+                "/mnt/a.txt",
+                overwrite,
+                OpenFlags::new_create().set_overwrite(true),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("planned inode is gone"),
             "unexpected error: {err}"
         );
     }

@@ -233,6 +233,33 @@ async fn master_supports_rewrite(fs: &UnifiedFileSystem) -> CommonResult<bool> {
         .any(|capability| capability == MOUNT_RESYNC_CAPABILITY))
 }
 
+/// Whether the parent listing has an object at exactly `path` (not a directory
+/// entry). `stat` resolves the extensionless `name` + `name/` ambiguity in
+/// favour of the directory.
+async fn ufs_has_exact_object(ufs: &UfsFileSystem, path: &Path) -> CommonResult<bool> {
+    let parent = match path.parent() {
+        Ok(Some(parent)) => parent,
+        _ => return Ok(false),
+    };
+    let mut stream = match ufs.list_stream(&parent, ListOptions::default()).await {
+        Ok(stream) => stream,
+        Err(_) => {
+            return Ok(ufs
+                .list_status(&parent)
+                .await?
+                .into_iter()
+                .any(|entry| !entry.is_dir && entry.path == path.full_path()));
+        }
+    };
+    while let Some(entry) = stream.next().await {
+        let entry = entry?;
+        if !entry.is_dir && entry.path == path.full_path() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether an object-store prefix has children.
 ///
 /// `known_file` is set when `get_status` already said the path is an object:
@@ -548,7 +575,17 @@ impl MountCommand {
         // treating it as a file would ignore the subtree. Refuse it instead of
         // guessing.
         if let Some(status) = start_status.as_ref() {
-            if !status.is_dir {
+            if status.is_dir {
+                // `name` (object) and `name/` may coexist; stat prefers the
+                // directory for extensionless names.
+                if ufs_has_exact_object(&ufs, &ufs_start).await? {
+                    return err_box!(
+                        "ambiguous UFS path {}: an object and a directory prefix both exist; \
+                         resync the directory explicitly or remove one of them",
+                        ufs_start.full_path()
+                    );
+                }
+            } else {
                 if ufs_path_has_children(&ufs, &ufs_start, true).await? {
                     return err_box!(
                         "ambiguous UFS path {}: an object and a directory prefix both exist; \

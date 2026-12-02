@@ -1326,6 +1326,16 @@ impl MasterFilesystem {
             }
             inp
         } else {
+            // A rewrite planned to replace an existing inode. If it vanished
+            // (deleted or renamed since the listing), creating a fresh inode
+            // would drop the expected-snapshot check and could shadow whatever
+            // now occupies the path; make the walk re-plan instead.
+            if opts.sync_ufs_meta && flags.overwrite() && opts.expected_ufs_mtime.is_some() {
+                return err_box!(
+                    "refusing a resync overwrite of {}: the planned inode is gone; re-run the resync",
+                    inp.path()
+                );
+            }
             fs_dir.create_file(inp, opts)?
         };
 
