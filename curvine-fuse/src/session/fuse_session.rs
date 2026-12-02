@@ -37,7 +37,7 @@ use curvine_runtime::common::{ByteUnit, TimeSpent, Utils};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_sys as sys;
 use curvine_sys::version::GIT_VERSION;
-use curvine_sys::{RawIO, SignalKind, SignalWatch};
+use curvine_sys::{RawIO, SignalEvent, SignalKind, SignalWatch};
 use libc::{EAGAIN, EINTR, ENODEV, ENOENT};
 use log::{debug, error, info, warn};
 use std::collections::HashMap;
@@ -202,7 +202,7 @@ impl<T: FileSystem> FuseSession<T> {
         )
     }
 
-    pub async fn run(&mut self) -> CommonResult<()> {
+    pub async fn run(&mut self, mut signals: SignalWatch) -> CommonResult<()> {
         info!("fuse session started running");
         let channels = std::mem::take(&mut self.channels);
         let mnts = std::mem::take(&mut self.mnts);
@@ -249,46 +249,49 @@ impl<T: FileSystem> FuseSession<T> {
                 }
             }
 
-            signal_result = SignalWatch::wait_quit() => {
-                match signal_result {
-                    Ok(kind) => {
+            event = signals.next() => {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(e) => {
+                        // A broken signal stream would leave the session running
+                        // with no way to stop it: treat it as a termination.
+                        error!("error waiting for signal: {:?}", e);
+                        SignalEvent::Quit(SignalKind::Terminate)
+                    }
+                };
+
+                match event {
+                    SignalEvent::Quit(kind) => {
                         info!("received termination signal {}, initiating graceful shutdown of FUSE session...", kind);
-                    }
-                    Err(e) => {
-                        error!("error waiting for signal: {:?}", e);
-                    }
-                }
 
-                shutdown_once.record_once(SHUTDOWN_TERM_SIGNAL);
-                let _ = self.shutdown_tx.send(true);
-                if let Err(e) = flatten_run_all_result(run_all_handle.await) {
-                    error!("run_all failed during termination shutdown: {:?}", e);
-                }
-            }
-
-            signal_result = SignalWatch::wait_one(SignalKind::User1) => {
-                 match signal_result {
-                    Ok(kind) => {
-                        info!("received user signal {}, initiating graceful shutdown and persisting FUSE session state...", kind);
+                        shutdown_once.record_once(SHUTDOWN_TERM_SIGNAL);
+                        let _ = self.shutdown_tx.send(true);
+                        if let Err(e) = flatten_run_all_result(run_all_handle.await) {
+                            error!("run_all failed during termination shutdown: {:?}", e);
+                        }
                     }
-                    Err(e) => {
-                        error!("error waiting for signal: {:?}", e);
+
+                    // Signals buffered while the session was starting (a hot-restart
+                    // successor reopening its state, typically) are handled here like
+                    // any other, once the session can act on them.
+                    SignalEvent::User1 => {
+                        info!("received user signal {}, initiating graceful shutdown and persisting FUSE session state...", SignalKind::User1);
+
+                        // Record the shutdown intent BEFORE persist: sigusr1_persist denotes intent,
+                        // not a completed unmount (persist success/failure is a separate
+                        // state_persist_total{status}).
+                        shutdown_once.record_once(SHUTDOWN_SIGUSR1_PERSIST);
+                        let _ = self.shutdown_tx.send(true);
+                        if let Err(e) = flatten_run_all_result(run_all_handle.await) {
+                            error!(
+                                "run_all failed during SIGUSR1 shutdown; refusing to persist state: {:?}",
+                                e
+                            );
+                            return Err(e);
+                        }
+                        self.persist(mnts).await?;
                     }
                 }
-
-                // Record the shutdown intent BEFORE persist: sigusr1_persist denotes intent,
-                // not a completed unmount (persist success/failure is a separate
-                // state_persist_total{status}).
-                shutdown_once.record_once(SHUTDOWN_SIGUSR1_PERSIST);
-                let _ = self.shutdown_tx.send(true);
-                if let Err(e) = flatten_run_all_result(run_all_handle.await) {
-                    error!(
-                        "run_all failed during SIGUSR1 shutdown; refusing to persist state: {:?}",
-                        e
-                    );
-                    return Err(e);
-                }
-                self.persist(mnts).await?;
             }
         }
 

@@ -26,6 +26,10 @@ This script tests the hot reload functionality of curvine-fuse:
 4. Send USR1 signal to curvine-fuse process, sleep 3 seconds
 5. Write 1KB to the file, then read and verify data matches
 6. Continue reading the file and verify data matches
+7. Signal the next hot-restart successor while it is still restoring and check
+   that the mount keeps serving (#2715)
+8. Optional (CURVINE_FUSE_SIGNAL_TEST_SIGTERM=1): send SIGTERM in the same
+   window and check that the path is unmounted instead of left dead
 """
 
 import os
@@ -148,6 +152,143 @@ def send_reload_signal(pid):
         return False
 
 
+STATE_PATH_ENV = b"CURVINE_FUSE_STATE_PATH="
+FUSE_BINARY = b"curvine-fuse"
+PROBE_NAME = ".fuse_reload_signal_probe"
+# Open handles a restoring successor has to reopen, one RPC each. Enough to keep
+# the startup window open for the second signal; override with
+# CURVINE_FUSE_SIGNAL_TEST_FILES.
+RESTORE_FILES = int(os.environ.get("CURVINE_FUSE_SIGNAL_TEST_FILES", "500"))
+
+
+def list_fuse_pids():
+    """Return the PIDs of running curvine-fuse daemons.
+
+    Matches argv[0] rather than the whole command line, so helper scripts such as
+    curvine-fuse.sh are not mistaken for the daemon. Reads /proc directly to find
+    a successor within a few milliseconds; the startup window is short.
+
+    Returns:
+        list: PIDs, in /proc order
+    """
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as f:
+                argv0 = f.read().split(b"\0", 1)[0]
+        except OSError:
+            continue
+        if os.path.basename(argv0) == FUSE_BINARY:
+            pids.append(int(entry))
+    return pids
+
+
+def is_restore_successor(pid):
+    """Check whether pid inherited a hot-restart state file.
+
+    The successor is the only process that carries CURVINE_FUSE_STATE_PATH in its
+    environment, so this tells a restoring successor from an unrelated daemon.
+    """
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            return STATE_PATH_ENV in f.read()
+    except OSError:
+        return False
+
+
+def wait_for_successor(exclude, timeout=30.0):
+    """Wait for a hot-restart successor to appear.
+
+    Args:
+        exclude: PIDs that are already accounted for
+        timeout: Seconds to wait
+
+    Returns:
+        int: successor PID, or None
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for pid in list_fuse_pids():
+            if pid not in exclude and is_restore_successor(pid):
+                return pid
+        time.sleep(0.005)
+    return None
+
+
+def wait_until_serving(timeout=30.0):
+    """Wait until the mount serves a write-then-read round trip.
+
+    Returns:
+        tuple: (ok, last_error)
+    """
+    probe = os.path.join(MNT_PATH, PROBE_NAME)
+    payload = generate_test_data(KB_SIZE)
+    deadline = time.time() + timeout
+    last_error = None
+    while time.time() < deadline:
+        try:
+            with open(probe, "wb") as f:
+                f.write(payload)
+            with open(probe, "rb") as f:
+                if f.read(KB_SIZE) == payload:
+                    os.remove(probe)
+                    return True, None
+        except OSError as e:
+            last_error = e
+        time.sleep(0.2)
+    return False, last_error
+
+
+def mount_listed():
+    """Check whether the mount still appears in the table, mounted or dead."""
+    with open("/proc/self/mountinfo", "r") as f:
+        return any(
+            line.split()[4] == MNT_PATH for line in f if len(line.split()) > 4
+        )
+
+
+def hold_open_files(directory, count):
+    """Create count files and keep them open.
+
+    The successor reopens every persisted handle with one RPC during its restore,
+    so open handles are what make the startup window long enough to signal into.
+    Without them the window can close before the second signal is sent.
+
+    Args:
+        directory: Directory to create inside the mount
+        count: Number of handles to hold
+
+    Returns:
+        list: open file descriptors
+    """
+    os.makedirs(directory, exist_ok=True)
+    payload = b"A" * 512
+    fds = []
+    for i in range(count):
+        path = os.path.join(directory, f"f{i}")
+        with open(path, "wb") as f:
+            f.write(payload)
+        fds.append(os.open(path, os.O_RDONLY))
+    return fds
+
+
+def release_open_files(directory, fds):
+    """Close held descriptors and remove the directory, ignoring a dead mount."""
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        for name in os.listdir(directory):
+            os.remove(os.path.join(directory, name))
+        os.rmdir(directory)
+    except OSError as e:
+        print(f"WARNING: failed to clean up {directory}: {e}")
+
+
 def generate_test_data(size):
     """Generate test data of specified size.
     
@@ -188,6 +329,167 @@ def verify_data(data, expected_size, file_path):
         return False
     
     return True
+
+
+def test_signal_during_restore():
+    """Signal a hot-restart successor while it is still restoring (#2715).
+
+    The successor inherits the only /dev/fuse fd. A signal that reaches it before
+    FuseSession::run waits for signals used to kill it, and the kernel then aborts
+    the connection: the path stays in mountinfo but every operation fails with
+    ENOTCONN. A SIGUSR1 in that window must instead queue up and start another
+    reload once the restore is done.
+
+    Returns:
+        bool: True when the mount still serves afterwards
+    """
+    print("\n[Step 7] Signalling a hot-restart successor before it serves...")
+
+    holders = list_fuse_pids()
+    if not holders:
+        print("ERROR: no curvine-fuse process found")
+        return False
+    old_pid = max(holders)
+    print(f"  Current daemon: PID {old_pid}")
+
+    # Open handles are what a restoring successor has to reopen one RPC at a time,
+    # so they keep the startup window open while the second signal is sent.
+    hold_dir = os.path.join(MNT_PATH, "curvine_fuse_reload_signal_dir")
+    fds = []
+    try:
+        fds = hold_open_files(hold_dir, RESTORE_FILES)
+        print(f"  Holding {len(fds)} open files to widen the restore window")
+
+        try:
+            os.kill(old_pid, signal.SIGUSR1)
+        except OSError as e:
+            print(f"ERROR: failed to send the reload signal: {e}")
+            return False
+        print("  Sent SIGUSR1, waiting for the successor to appear...")
+
+        successor = wait_for_successor({old_pid})
+        if successor is None:
+            print("ERROR: the hot-restart successor never appeared")
+            return False
+        print(f"  Successor: PID {successor} (still restoring); signalling it now")
+
+        # This is the window under test: handlers are installed but the successor
+        # does not serve yet, so before #2715 this signal killed it.
+        try:
+            os.kill(successor, signal.SIGUSR1)
+        except ProcessLookupError:
+            print(
+                f"ERROR: successor PID {successor} was already gone before it could "
+                "be signalled; it died during startup"
+            )
+            return False
+        except OSError as e:
+            print(f"ERROR: failed to signal the successor: {e}")
+            return False
+
+        ok, last_error = wait_until_serving(timeout=30.0)
+    finally:
+        release_open_files(hold_dir, fds)
+
+    if ok:
+        print("  OK: the mount still serves after a signal during the restore")
+        return True
+
+    print(f"ERROR: the mount stopped serving: {last_error}")
+    if mount_listed():
+        print(
+            "  The path is still in the mount table but I/O fails: this is the dead "
+            "mount from #2715 (kernel aborted the FUSE connection)"
+        )
+        print("  Recover with: umount -l " + MNT_PATH)
+    return False
+
+
+def test_sigterm_during_restore():
+    """A SIGTERM during the restore must unmount instead of leaving a dead mount.
+
+    Destructive: it stops the daemon under test. Only runs when
+    CURVINE_FUSE_SIGNAL_TEST_SIGTERM=1, and restarts the mount through
+    build/bin/curvine-fuse.sh afterwards so the rest of the suite can continue.
+
+    Returns:
+        bool: True when the path was unmounted cleanly
+    """
+    print("\n[Step 8] Sending SIGTERM to a hot-restart successor before it serves...")
+
+    holders = list_fuse_pids()
+    if not holders:
+        print("ERROR: no curvine-fuse process found")
+        return False
+    old_pid = max(holders)
+
+    hold_dir = os.path.join(MNT_PATH, "curvine_fuse_reload_signal_dir")
+    fds = []
+    try:
+        fds = hold_open_files(hold_dir, RESTORE_FILES)
+
+        try:
+            os.kill(old_pid, signal.SIGUSR1)
+        except OSError as e:
+            print(f"ERROR: failed to send the reload signal: {e}")
+            return False
+
+        successor = wait_for_successor({old_pid})
+        if successor is None:
+            print("ERROR: the hot-restart successor never appeared")
+            return False
+        print(f"  Successor: PID {successor} (still restoring); sending SIGTERM")
+
+        try:
+            os.kill(successor, signal.SIGTERM)
+        except OSError as e:
+            print(f"ERROR: failed to signal the successor: {e}")
+            return False
+    finally:
+        release_open_files(hold_dir, fds)
+
+    deadline = time.time() + 30.0
+    unmounted = False
+    while time.time() < deadline:
+        if not mount_listed():
+            unmounted = True
+            break
+        time.sleep(0.2)
+
+    result = unmounted
+    if unmounted:
+        print("  OK: the mount was removed instead of being left dead")
+    else:
+        serving, last_error = wait_until_serving(timeout=1.0)
+        if serving:
+            print("  OK: the mount still serves (the signal gained nothing)")
+            result = True
+        else:
+            print(f"ERROR: SIGTERM during the restore left a dead mount: {last_error}")
+
+    restore_mount()
+    return result
+
+
+def restore_mount():
+    """Restart the daemon so later tests still have a mount.
+
+    Returns:
+        bool: True when the mount serves again
+    """
+    launcher = os.path.normpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "bin", "curvine-fuse.sh")
+    )
+    if not os.access(launcher, os.X_OK):
+        print(f"WARNING: {launcher} not usable; restart the mount manually")
+        return False
+
+    print(f"  Restarting the mount through {launcher}")
+    subprocess.run([launcher, "restart", "-d"], check=False)
+    ok, last_error = wait_until_serving(timeout=120.0)
+    if not ok:
+        print(f"WARNING: the mount did not come back: {last_error}")
+    return ok
 
 
 def main():
@@ -395,7 +697,27 @@ def main():
             print(f"✓ Removed {file2_path}")
     except Exception as e:
         print(f"WARNING: Failed to cleanup test files: {e}")
-    
+
+    # Step 7: a signal that reaches the next successor while it is restoring
+    # must be queued instead of killing it and leaving a dead mount (#2715).
+    if not test_signal_during_restore():
+        print("\n" + "=" * 60)
+        print("FUSE reload signal test FAILED")
+        sys.exit(1)
+
+    # Step 8: the same window with SIGTERM. Opt-in because it stops the daemon
+    # under test and needs the launcher to bring the mount back.
+    if os.environ.get("CURVINE_FUSE_SIGNAL_TEST_SIGTERM") == "1":
+        if not test_sigterm_during_restore():
+            print("\n" + "=" * 60)
+            print("FUSE reload SIGTERM test FAILED")
+            sys.exit(1)
+    else:
+        print(
+            "\n[Step 8] SIGTERM during restore skipped "
+            "(set CURVINE_FUSE_SIGNAL_TEST_SIGTERM=1 to run it; it stops the daemon)"
+        )
+
     print("\n" + "=" * 60)
     print("All tests passed! ✓")
     print("=" * 60)

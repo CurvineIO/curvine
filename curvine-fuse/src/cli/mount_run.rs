@@ -23,6 +23,7 @@ use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_runtime::common::Logger;
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+use curvine_sys::SignalWatch;
 use log::{info, warn};
 use std::sync::Arc;
 
@@ -62,6 +63,16 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
     let fuse_rt = rt.clone();
 
     rt.block_on(async move {
+        // Install the termination and reload handlers before the master handshake
+        // and before FuseSession::new, which for a hot-restart successor reopens
+        // every persisted handle. Until those handlers exist the kernel applies the
+        // default action, so a signal arriving here kills the only holder of the
+        // /dev/fuse fd and leaves a dead mount behind. Signals delivered while the
+        // session is still starting are buffered by the watch and handled in
+        // FuseSession::run. Must stay inside block_on: the Tokio signal driver has
+        // to exist before a signal stream can be created.
+        let signals = SignalWatch::install()?;
+
         let fs = CurvineFileSystem::new(cluster_conf, fuse_rt.clone())?;
         let conf = fs.conf().clone();
 
@@ -96,7 +107,7 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
 
         let mut session = FuseSession::new(fuse_rt.clone(), fs, conf).await?;
 
-        session.run().await
+        session.run(signals).await
     })?;
 
     Ok(())
