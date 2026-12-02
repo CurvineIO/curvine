@@ -75,6 +75,39 @@ impl Drop for RunCleanupGuard {
     }
 }
 
+/// Removes the state file of a persist that fails before the successor is
+/// started, since nothing will restore it.
+struct StateFileGuard {
+    path: Option<String>,
+}
+
+impl StateFileGuard {
+    fn new(path: &str) -> Self {
+        Self {
+            path: Some(path.to_owned()),
+        }
+    }
+
+    /// Keeps the file once the successor that reads it has been started.
+    fn keep(mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StateFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            remove_state_file(&path);
+        }
+    }
+}
+
+fn remove_state_file(path: &str) {
+    if let Err(e) = std::fs::remove_file(path) {
+        warn!("failed to remove state file {}: {}", path, e);
+    }
+}
+
 fn close_out_health<F: FnOnce(bool)>(enabled: bool, set_health: F) {
     if enabled {
         set_health(false);
@@ -426,6 +459,7 @@ impl<T: FileSystem> FuseSession<T> {
 
     async fn persist_inner(&self, mnts: Vec<FuseMnt>, enabled: bool) -> CommonResult<()> {
         let mut writer = StateWriter::create_private(self.state_file())?;
+        let guard = StateFileGuard::new(writer.path());
         let ts = TimeSpent::new();
         info!("persist: task started, path={}", writer.path());
 
@@ -481,6 +515,7 @@ impl<T: FileSystem> FuseSession<T> {
         let mut env = HashMap::new();
         env.insert(Self::STATE_PATH.to_owned(), writer.path().to_owned());
         CommonUtils::reload_param(env)?;
+        guard.keep();
 
         Ok(())
     }
@@ -553,6 +588,9 @@ impl<T: FileSystem> FuseSession<T> {
         }
 
         fs.restore(&mut reader).await?;
+        // Nothing reads the file after a successful restore, and each reload
+        // writes a new one. A failed restore keeps it for diagnosis.
+        remove_state_file(reader.path());
 
         info!(
             "restore: task completed, file_path={}, elapsed={}ms",
@@ -699,5 +737,101 @@ mod run_all_shutdown_result_tests {
         let err = flatten_run_all_result(handle.await).expect_err("join error must be returned");
 
         assert!(err.to_string().contains("cancelled"));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod state_file_cleanup_tests {
+    use super::{FuseSession, StateFileGuard};
+    use crate::fs::{CurvineFileSystem, FileSystem, TestFileSystem};
+    use curvine_config::{ClusterConf, FuseConf};
+    use curvine_fs_api::StateWriter;
+    use curvine_runtime::common::Utils;
+    use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+    use curvine_sys::RawIO;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn state_path(name: &str) -> String {
+        let dir = Utils::test_sub_dir(format!("fuse-state-{}-{}", name, Utils::rand_id()));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        format!("{}/state.data", dir)
+    }
+
+    fn curvine_fs(rt: Arc<AsyncRuntime>) -> CurvineFileSystem {
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        CurvineFileSystem::new(conf, rt).unwrap()
+    }
+
+    // Writes the mount-fd record restore_inner reads first, then the file
+    // system state. `fd` only has to be open: restore sets flags on it and
+    // the returned mounts are told not to unmount.
+    async fn write_state(path: &str, fd: RawIO, fs: &CurvineFileSystem) {
+        let mnt = Utils::test_sub_dir(format!("fuse-state-mnt-{}", Utils::rand_id()));
+        let mut writer = StateWriter::create_private(path).unwrap();
+        writer.write_struct(&HashMap::from([(fd, mnt)])).unwrap();
+        fs.persist(&mut writer).await.unwrap();
+        writer.flush().unwrap();
+    }
+
+    #[test]
+    fn guard_removes_the_file_unless_kept() {
+        let dropped = state_path("guard-drop");
+        fs::write(&dropped, b"partial").unwrap();
+        drop(StateFileGuard::new(&dropped));
+        assert!(!Path::new(&dropped).exists());
+
+        let kept = state_path("guard-keep");
+        fs::write(&kept, b"complete").unwrap();
+        StateFileGuard::new(&kept).keep();
+        assert!(Path::new(&kept).exists());
+    }
+
+    #[test]
+    fn restore_removes_the_state_file_it_restored() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let persisted = curvine_fs(rt.clone());
+        let restored = curvine_fs(rt.clone());
+        let path = state_path("restored");
+        let fd_owner = fs::File::open("/dev/null").unwrap();
+
+        rt.block_on(async {
+            write_state(&path, fd_owner.as_raw_fd(), &persisted).await;
+            let mnts = FuseSession::restore_inner(&path, &FuseConf::default(), &restored, false)
+                .await
+                .unwrap();
+            for mut mnt in mnts {
+                mnt.auto_unmount(false);
+            }
+        });
+
+        assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn failed_restore_keeps_the_state_file() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let persisted = curvine_fs(rt.clone());
+        let path = state_path("failed");
+        let fd_owner = fs::File::open("/dev/null").unwrap();
+
+        rt.block_on(async {
+            write_state(&path, fd_owner.as_raw_fd(), &persisted).await;
+            // TestFileSystem does not implement restore, so it fails after
+            // the mount fds are read, where a successful restore removes the file.
+            let fs = TestFileSystem::new(FuseConf::default());
+            assert!(
+                FuseSession::restore_inner(&path, &FuseConf::default(), &fs, false)
+                    .await
+                    .is_err()
+            );
+        });
+
+        assert!(Path::new(&path).exists());
     }
 }
