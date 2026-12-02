@@ -357,6 +357,7 @@ mod tests {
     use curvine_model::{BlockReportStatus, ExtendedBlock, StorageType, WorkerAddress};
     use curvine_proto::StorageTypeProto;
     use curvine_runtime::runtime::Runtime;
+    use curvine_runtime::sync::StopSignal;
     use dashmap::DashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -439,6 +440,7 @@ mod tests {
             master_client: Default::default(),
             report_blocks: report_blocks.clone(),
             replicate_chunk_size: 1,
+            stop: StopSignal::new(),
         };
 
         manager.queue_finalized_replica_report(1);
