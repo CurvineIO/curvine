@@ -410,6 +410,28 @@ mod sqlite {
             store.get_transfer(&job.job_id).unwrap().unwrap().state,
             TransferState::Planning
         );
+        assert_eq!(
+            store
+                .clear_planned_tasks(&job.job_id, job.run_id, "owner", 2, 100, 10)
+                .unwrap(),
+            None
+        );
+        assert!(!store
+            .append_planned_tasks(TransferPlanBatch {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: "owner".into(),
+                lease_epoch: 2,
+                tasks: Vec::new(),
+                now_ms: 100,
+            })
+            .unwrap());
+        assert_eq!(
+            store
+                .clear_planned_tasks(&job.job_id, job.run_id, "owner", 1, 20_000, 10)
+                .unwrap(),
+            None
+        );
         assert!(store
             .finish_planned_tasks(crate::transfer::TransferPlannedTasks {
                 job_id: job.job_id.clone(),
