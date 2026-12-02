@@ -176,6 +176,13 @@ impl MountManager {
         if self.master_fs.exists(view_cv_path)? {
             return err_box!("bind view path {} already exists", view_cv_path);
         }
+        // The view itself is a mount-table entry, not an inode, but its
+        // parent must exist in the inode tree or `ls /a/b` cannot reach it.
+        if let Some((parent, _)) = view_cv_path.rsplit_once('/') {
+            if !parent.is_empty() && !self.master_fs.exists(parent)? {
+                self.master_fs.mkdir(parent, true)?;
+            }
+        }
 
         let source = self.mount_table.get_mount_info_by_id(source_mount_id)?;
         if source.bind_of.is_some() {
@@ -184,6 +191,11 @@ impl MountManager {
         if crate::master::meta::trash::is_reserved_path(&source.cv_path) {
             return err_box!("bind source {} is reserved", source.cv_path);
         }
+        // The view shares the source's inode/cache, so it must also share the
+        // UFS the inode is exported to. Changing the endpoint, region,
+        // credentials or provider here would let a cache hit and a UFS read
+        // refer to different objects.
+        Self::check_bind_no_ufs_overrides(mnt_opt)?;
 
         let assign_id = self.mount_table.assign_mount_id()?;
         let mut info = MountInfo::to_bind_info(&source, assign_id, view_cv_path, mnt_opt)
@@ -212,10 +224,63 @@ impl MountManager {
             return err_box!("mount point {} not found for update", cv_path);
         };
         let update = Self::canonicalize_update_options(&existing.ufs_path, mnt_opt)?;
+        if existing.bind_of.is_some() {
+            Self::check_bind_no_ufs_overrides(&update)?;
+        }
         let mut merged = existing.merge_with(update);
         Self::normalize_mount_config(&mut merged, self.master_fs.conf.s3_allow_env_credentials)?;
+        // Creation enforces that an RW view's write type matches its source.
+        // An update can reach the same forbidden state from either side (flip
+        // the view, or flip the source under an RW view), so re-check after
+        // the merge, before the table changes.
+        Self::check_bind_write_type(&self.mount_table, &merged)?;
 
         self.mount_table.update_mount(merged)
+    }
+
+    /// A bind view only overrides policy; its UFS connection is the source's.
+    fn check_bind_no_ufs_overrides(mnt_opt: &MountOptions) -> FsResult<()> {
+        if !mnt_opt.add_properties.is_empty()
+            || !mnt_opt.remove_properties.is_empty()
+            || mnt_opt.provider.is_some()
+        {
+            return err_box!(
+                "a bind view shares its source's UFS connection; only policy overrides \
+                 (ttl, access mode, auto cache, ...) are allowed"
+            );
+        }
+        Ok(())
+    }
+
+    /// Rejects a read/write bind view whose write type differs from its
+    /// source's. `merged` is either the updated view or the updated source
+    /// (whose dependent views are then checked).
+    fn check_bind_write_type(mount_table: &MountTable, merged: &MountInfo) -> FsResult<()> {
+        let incompatible = |view: &MountInfo, source: &MountInfo| {
+            view.access_mode.is_read_write() && view.write_type != source.write_type
+        };
+        if let Some(source_id) = merged.bind_of {
+            let source = mount_table.get_mount_info_by_id(source_id)?;
+            if incompatible(merged, &source) {
+                return err_box!(
+                    "bind view write type must match its source {} for read_write views",
+                    source.cv_path
+                );
+            }
+        } else {
+            for view_id in mount_table.view_dependents(merged.mount_id)? {
+                let view = mount_table.get_mount_info_by_id(view_id)?;
+                if incompatible(&view, merged) {
+                    return err_box!(
+                        "mount {} has a read_write bind view {} whose write type differs; \
+                         update the view first",
+                        merged.cv_path,
+                        view.cv_path
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Canonicalize the incoming property spellings before they are merged into the stored mount.

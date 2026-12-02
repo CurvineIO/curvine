@@ -4065,7 +4065,11 @@ impl MasterFilesystem {
             Self::validate_alloc_capacity(file.len, file.replicas, &opts, available)?;
             self.invalidate_cache_completion(file);
             let inode_id = inode.id();
-            let del_res = fs_dir.resize_inode(path, &mut inode, opts)?;
+            // Journal the canonical source path: replay selects the UFS target
+            // from it, and a view alias would resolve to the view (or to
+            // nothing after it is unmounted).
+            let canonical_path = fs_dir.get_inode_path(inode_id)?;
+            let del_res = fs_dir.resize_inode(&canonical_path, &mut inode, opts)?;
             (del_res, inode_id)
         };
 
@@ -9058,6 +9062,40 @@ mod tests {
         mount_manager
             .bind_mount("/view", source_id, &view_rw)
             .unwrap();
+
+        // An update must not reach the state creation forbids, from either
+        // side: the source cannot switch write type under an RW view, and the
+        // view cannot switch away from its source's.
+        let source_fs = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .write_type(curvine_model::WriteType::FsMode)
+            .build();
+        assert!(mount_manager.mount(None, "/data", "", &source_fs).is_err());
+        let view_fs = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .write_type(curvine_model::WriteType::FsMode)
+            .build();
+        assert!(mount_manager.mount(None, "/view", "", &view_fs).is_err());
+
+        // A view shares its source's UFS connection: property and provider
+        // overrides are refused on creation and update.
+        let with_prop = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadOnly)
+            .add_property("s3.endpoint_url", "http://other.example.com")
+            .build();
+        assert!(mount_manager
+            .bind_mount("/view2", source_id, &with_prop)
+            .is_err());
+        let update_prop = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .add_property("s3.endpoint_url", "http://other.example.com")
+            .build();
+        assert!(mount_manager
+            .mount(None, "/view", "", &update_prop)
+            .is_err());
 
         // A fresh manager shares the same table and restores from RocksDB.
         let restored = crate::master::mount::MountManager::new(fs.clone());

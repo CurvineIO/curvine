@@ -388,6 +388,20 @@ impl MountTable {
         inner.mountid2entry.insert(info.mount_id, info.clone());
 
         let mut fs_dir = self.fs_dir.write();
+        // The manager checks `exists` before taking this lock; a create that
+        // landed in between would be shadowed by the view and unreachable.
+        // Re-resolve under the fs_dir lock so the check and the insert share
+        // one critical section.
+        let view_inp = crate::master::meta::inode::InodePath::resolve(
+            fs_dir.root_ptr(),
+            &info.cv_path,
+            &fs_dir.store,
+        )?;
+        if view_inp.get_last_inode().is_some() {
+            inner.mountpath2id.remove(&info.cv_path);
+            inner.mountid2entry.remove(&info.mount_id);
+            return err_box!("bind view path {} already exists", info.cv_path);
+        }
         if let Err(err) = fs_dir.store_bind_mount(info.clone(), true) {
             inner.mountpath2id.remove(&info.cv_path);
             inner.mountid2entry.remove(&info.mount_id);

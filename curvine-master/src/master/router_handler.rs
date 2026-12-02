@@ -691,26 +691,39 @@ fn masked_mount_info(mut info: MountInfo) -> MountInfo {
     info
 }
 
+/// One mount for the JSON API. `MountInfo` skips `bind_of` in serde (its
+/// bincode layout is positional and must not grow), so add it here for the
+/// human-readable responses.
+fn mount_api_json(info: MountInfo) -> Value {
+    let mut info = masked_mount_info(info);
+    let bind_of = info.bind_of.take();
+    let mut value = serde_json::to_value(&info).unwrap_or(Value::Null);
+    if let (Value::Object(map), Some(bind_of)) = (&mut value, bind_of) {
+        map.insert("bind_of".to_string(), json!(bind_of));
+    }
+    value
+}
+
 async fn mounts(
     Extension(instance): Extension<Arc<MasterRouterHandler>>,
-) -> FsResult<Json<Vec<MountInfo>>> {
+) -> FsResult<Json<Vec<Value>>> {
     let mut table = instance.mount_manager.get_mount_table()?;
     // cv_path order keeps the listing contract of the mount-space API (#2666).
     table.sort_by(|a, b| a.cv_path.cmp(&b.cv_path));
-    Ok(Json(table.into_iter().map(masked_mount_info).collect()))
+    Ok(Json(table.into_iter().map(mount_api_json).collect()))
 }
 
 async fn mount_info(
     Extension(instance): Extension<Arc<MasterRouterHandler>>,
     Query(params): Query<HashMap<String, String>>,
-) -> FsResult<Json<Option<MountInfo>>> {
+) -> FsResult<Json<Option<Value>>> {
     let path = match params.get("path") {
         Some(p) => p,
         None => return err_box!("missing path parameter"),
     };
     let path = FsPath::from_str(path)?;
     let info = instance.mount_manager.get_mount_info(&path)?;
-    Ok(Json(info.map(masked_mount_info)))
+    Ok(Json(info.map(mount_api_json)))
 }
 
 /// Pure gate for the Web write APIs: both the configuration flag and active

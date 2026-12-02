@@ -377,13 +377,11 @@ impl MountInfo {
         cv_path: &str,
         opts: &MountOptions,
     ) -> CommonResult<MountInfo> {
-        let mut properties = source.properties.clone();
-        for (key, value) in &opts.add_properties {
-            properties.insert(key.clone(), value.clone());
-        }
-        for key in &opts.remove_properties {
-            properties.remove(key);
-        }
+        // The view shares the source's inode/cache, so it must share the UFS
+        // connection too: property/provider overrides are rejected by the
+        // manager and ignored here, keeping cache hits and UFS reads on the
+        // same objects.
+        let properties = source.properties.clone();
 
         let write_type = if opts.write_type_explicit {
             opts.write_type
@@ -425,7 +423,7 @@ impl MountInfo {
             block_size: opts.block_size.or(source.block_size),
             replicas: opts.replicas.or(source.replicas),
             write_type,
-            provider: opts.provider.or(source.provider),
+            provider: source.provider,
             auto_cache: opts.auto_cache.unwrap_or(source.auto_cache),
             access_mode,
             write_cache,

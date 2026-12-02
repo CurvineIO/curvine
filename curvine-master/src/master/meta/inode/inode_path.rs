@@ -53,7 +53,6 @@ pub struct InodePath {
     pub inodes: Vec<InodePtr>,
     /// Canonical path used for inode resolution and journaling.
     canonical_path: String,
-    alias: Option<ViewAlias>,
 }
 
 impl InodePath {
@@ -119,7 +118,6 @@ impl InodePath {
             components,
             inodes,
             canonical_path: path.as_ref().to_string(),
-            alias: None,
         };
 
         Ok(inode_path)
@@ -208,7 +206,6 @@ impl InodePath {
             }),
             components: components_result,
             inodes: path_inodes_rebuild,
-            alias: None,
         })
     }
 
@@ -296,28 +293,10 @@ impl InodePath {
         &self.canonical_path
     }
 
-    pub fn alias(&self) -> Option<&ViewAlias> {
-        self.alias.as_ref()
-    }
-
     /// Attach a bind view: `path()` becomes the view display path while
     /// `components`/`inodes` stay canonical.
     pub fn set_display_alias(&mut self, alias: ViewAlias) {
         self.path = alias.display_path(&self.canonical_path);
-        self.alias = Some(alias);
-    }
-
-    pub fn canonical_child_path(&self, child: impl AsRef<str>) -> String {
-        if self.canonical_path == PATH_SEPARATOR {
-            format!("{}{}", PATH_SEPARATOR, child.as_ref())
-        } else {
-            format!(
-                "{}{}{}",
-                self.canonical_path,
-                PATH_SEPARATOR,
-                child.as_ref()
-            )
-        }
     }
 
     pub fn child_path(&self, child: impl AsRef<str>) -> String {

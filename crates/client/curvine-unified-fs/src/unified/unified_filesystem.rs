@@ -1093,7 +1093,7 @@ impl UnifiedFileSystem {
         flags: RenameFlags,
     ) -> FsResult<bool> {
         let fut = async {
-            let _ = self.get_mount_checked(dst, RpcCode::Rename).await?;
+            let dst_mount = self.get_mount_checked(dst, RpcCode::Rename).await?;
             match self.get_mount_checked(src, RpcCode::Rename).await? {
                 None => self.cv.rename_with_flags(src, dst, flags).await,
                 Some((src_ufs, mount)) => {
@@ -1102,7 +1102,20 @@ impl UnifiedFileSystem {
                             "rename flags through unified mount"
                         ));
                     }
-                    let dst_ufs = mount.get_ufs_path(dst)?;
+                    let Some((dst_ufs, dst_mount)) = dst_mount else {
+                        return err_ext!(FsError::unsupported(
+                            "rename to a path outside its unified mount"
+                        ));
+                    };
+                    // A bind view and its source share the inode and the UFS
+                    // object: renaming between the two names is a no-op, not a
+                    // UFS move of a literal path.
+                    if src_ufs.full_path() == dst_ufs.full_path() {
+                        return Ok(true);
+                    }
+                    if dst_mount.info.mount_id != mount.info.mount_id {
+                        return err_ext!(FsError::unsupported("rename across unified mounts"));
+                    }
                     let res = mount.ufs()?.rename(&src_ufs, &dst_ufs).await?;
 
                     // The cv entry only mirrors ufs data here; purge it instead
