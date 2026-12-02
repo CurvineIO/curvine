@@ -178,15 +178,131 @@ where
     }
 
     pub fn submit_transfer(&self, req: SubmitTransferRequest) -> FsResult<TransferJobRecord> {
-        let job = self.submit_transfer_inner(req, true)?;
+        let job = self.submit_transfer_inner(req, true, None)?;
         self.record_submit_accepted(&job);
         Ok(job)
+    }
+
+    pub(super) fn submit_load_hints(
+        &self,
+        req: curvine_proto::SubmitLoadHintsRequest,
+    ) -> FsResult<curvine_proto::SubmitLoadHintsResponse> {
+        use curvine_proto::{LoadHintResult, SubmitLoadHintsResponse};
+        let Some((_, limit)) = self.batch_load else {
+            return Err(FsError::unsupported("batch Load hints"));
+        };
+        if req.sources.is_empty()
+            || req.sources.len() > limit
+            || req.request_id.is_empty()
+            || req.wire_size() > curvine_proto::LOAD_HINT_BYTES
+        {
+            return Err(FsError::invalid_argument(
+                "invalid batch Load hint count or request ID",
+            ));
+        }
+        let cache = self
+            .cache
+            .as_ref()
+            .ok_or_else(|| FsError::common("no mount snapshot"))?;
+        let (src, dst) = parse_transfer_paths(&req.source_root, &req.target_root)?;
+        let mount = cache.find_mount(TransferKind::Load, &src, &dst, |m| {
+            m.mount_id == req.mount_id
+                && m.ufs_path == req.source_root
+                && m.cv_path == req.target_root
+        })?;
+        if !mount.auto_cache
+            || mount
+                .load_hint_fingerprint()
+                .map_err(|_| FsError::common("invalid mount configuration"))?
+                != req.mount_fingerprint
+        {
+            return Err(FsError::invalid_argument(
+                "auto-cache mount changed or was disabled",
+            ));
+        }
+        let snapshot = cache.snapshot();
+        let mut files = Vec::new();
+        let mut results = Vec::new();
+        for raw in req.sources {
+            let checked = (|| -> FsResult<()> {
+                let path = Path::from_str(&raw)?;
+                reject_relative_segments(&path)?;
+                let target = super::planner::append_relative_path(&src, &dst, &path)?;
+                let resolved = snapshot
+                    .mounts
+                    .iter()
+                    .filter(|candidate| Path::has_prefix(target.path(), &candidate.cv_path))
+                    .max_by_key(|candidate| candidate.cv_path.len());
+                if resolved != Some(&mount) {
+                    return Err(FsError::invalid_argument("hint resolves to another mount"));
+                }
+                Ok(())
+            })();
+            let error = checked.err().map(|e| e.to_string());
+            if error.is_none() {
+                files.push(raw);
+            }
+            results.push(LoadHintResult {
+                accepted: false,
+                error,
+                retryable: None,
+            });
+        }
+        if !files.is_empty() {
+            // Retain the narrowest containing directory for target conflict
+            // checks, also when a legacy submitter shares this mount.
+            let first = Path::from_str(&files[0])?;
+            let mut root = first
+                .parent()?
+                .filter(|p| Path::has_prefix(p.full_path(), src.full_path()))
+                .unwrap_or_else(|| src.clone());
+            while root.full_path() != src.full_path()
+                && !files
+                    .iter()
+                    .all(|file| Path::has_prefix(file, root.full_path()))
+            {
+                root = root.parent()?.unwrap_or_else(|| src.clone());
+            }
+            let target = super::planner::append_relative_path(&src, &dst, &root)?;
+            let command = TransferCommand {
+                kind: TransferKind::Load,
+                source_path: root.clone_uri(),
+                target_path: target.clone_uri(),
+                client_request_id: req.request_id,
+                submitter: "curvine-client".into(),
+                files,
+                ..Default::default()
+            };
+            let admitted = self.submit_transfer_inner(
+                SubmitTransferRequest {
+                    kind: command.kind as i32,
+                    source_path: command.source_path.clone(),
+                    target_path: command.target_path.clone(),
+                    client_request_id: command.client_request_id.clone(),
+                    submitter: command.submitter.clone(),
+                    tenant: command.tenant.clone(),
+                    command: encode_transfer_command(&command)?,
+                    protocol_version: Some(TRANSFER_FILES_PROTOCOL_VERSION),
+                },
+                false,
+                Some(&mount),
+            );
+            // A lost response can replay the same request. Only report success
+            // once the store has acknowledged the page transaction.
+            let job = admitted?;
+            self.record_submit_accepted(&job);
+            for item in &mut results {
+                item.accepted = item.error.is_none();
+            }
+        }
+        Ok(SubmitLoadHintsResponse { results })
     }
 
     fn submit_transfer_inner(
         &self,
         req: SubmitTransferRequest,
         allow_auto_repair: bool,
+        expected_mount: Option<&MountInfo>,
     ) -> FsResult<TransferJobRecord> {
         validate_protocol_version(req.protocol_version)?;
         let kind = transfer_kind(req.kind)?;
@@ -246,7 +362,14 @@ where
         let snapshot = match &self.cache {
             Some(cache) => planner
                 .submit_mount_snapshot(&command, cache)?
-                .map(|mount| TransferSubmitSnapshot::from_mount(mount, &command))
+                .map(|mount| {
+                    if expected_mount.is_some_and(|expected| expected != &mount.mount) {
+                        return Err(FsError::invalid_argument(
+                            "auto-cache mount changed during submission",
+                        ));
+                    }
+                    TransferSubmitSnapshot::from_mount(mount, &command)
+                })
                 .transpose()?
                 .unwrap_or_default(),
             None => TransferSubmitSnapshot::default(),
@@ -294,7 +417,7 @@ where
                 .store
                 .load_batches()
                 .ok_or_else(|| FsError::common("batch Load store unavailable"))?
-                .admit(job, files, size, false);
+                .admit(job, files, size, expected_mount.is_some());
         }
         let job = self.store.create_or_get_by_request_id_checked(job)?;
         if allow_auto_repair && planner.auto_repair_eligible(job.kind, job.state) {
@@ -515,6 +638,7 @@ where
                 protocol_version: Some(TRANSFER_PROTOCOL_VERSION),
             },
             false,
+            None,
         )
     }
 

@@ -207,6 +207,16 @@ impl Decode for MountInfo {
 }
 
 impl MountInfo {
+    /// Stable across map iteration order. Used to discard a hint observed under
+    /// an obsolete mount configuration, including changes which reuse its ID.
+    pub fn load_hint_fingerprint(&self) -> Result<String, serde_json::Error> {
+        let mut canonical = serde_json::to_value(self)?;
+        canonical.sort_all_objects();
+        Ok(curvine_runtime::common::Utils::md5(serde_json::to_string(
+            &canonical,
+        )?))
+    }
+
     /// Whether a cache miss should automatically submit a cache job.
     ///
     /// Controlled only by the `auto_cache` mount option. `ttl_ms` is the

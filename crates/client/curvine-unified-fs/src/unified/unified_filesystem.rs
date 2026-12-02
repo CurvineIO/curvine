@@ -44,6 +44,9 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time;
 
+#[path = "auto_cache_batch.rs"]
+mod auto_cache_batch;
+
 const TRANSFER_SUBMIT_MAX_ATTEMPTS: usize = 3;
 
 #[allow(clippy::large_enum_variant)]
@@ -111,6 +114,7 @@ pub struct UnifiedFileSystem {
     enable_read_ufs: bool,
     audit_logging_enabled: bool,
     async_cache_pending: AsyncCachePending,
+    batch_hints: Option<tokio::sync::mpsc::Sender<auto_cache_batch::Hint>>,
     metrics: &'static ClientMetrics,
 }
 
@@ -124,8 +128,10 @@ impl UnifiedFileSystem {
         let async_cache_pending_capacity = conf.transfer.client_pending_queue_size();
         let async_cache_submit_concurrency = conf.transfer.client_submit_concurrency();
 
+        let batch_size = (conf.transfer.enable_batch_load && conf.transfer.is_standalone())
+            .then_some(conf.transfer.client_batch_size);
         let cv = CurvineFileSystem::with_rt(conf, rt.clone())?;
-        let fs = UnifiedFileSystem {
+        let mut fs = UnifiedFileSystem {
             cv,
             mount_cache: Arc::new(MountCache::new(update_interval_ms)),
             enable_unified,
@@ -135,9 +141,16 @@ impl UnifiedFileSystem {
                 async_cache_pending_capacity,
                 async_cache_submit_concurrency,
             ),
+            batch_hints: None,
             metrics: FsContext::get_metrics(),
         };
-
+        if let Some(size) = batch_size {
+            fs.batch_hints = Some(auto_cache_batch::start(
+                &fs,
+                size,
+                async_cache_pending_capacity,
+            )?);
+        }
         Ok(fs)
     }
 
@@ -551,6 +564,14 @@ impl UnifiedFileSystem {
     }
 
     pub fn async_cache(&self, source_path: &Path) -> FsResult<()> {
+        self.async_cache_at_mount(source_path, None)
+    }
+
+    fn async_cache_at_mount(
+        &self,
+        source_path: &Path,
+        observed: Option<Arc<MountValue>>,
+    ) -> FsResult<()> {
         let source_path = source_path.clone_uri();
         let pending_permit = match self.async_cache_pending.try_admit(source_path.clone()) {
             AsyncCacheAdmission::Accepted(pending) => pending,
@@ -574,6 +595,18 @@ impl UnifiedFileSystem {
                 return Ok(());
             }
         };
+        if let Some(sender) = &self.batch_hints {
+            if sender
+                .try_send(auto_cache_batch::Hint::new(pending_permit, observed))
+                .is_err()
+            {
+                self.metrics
+                    .async_cache_admission_skipped
+                    .with_label_values(&["overloaded"])
+                    .inc();
+            }
+            return Ok(());
+        }
         let fs = self.clone();
         let log = self.audit_logging_enabled;
         let metrics = self.metrics;
@@ -1428,7 +1461,7 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
                 if mount.info.auto_cache() {
                     // Auto-cache is advisory: scheduling failures must not block the
                     // foreground read from falling back to UFS.
-                    if let Err(err) = self.async_cache(&ufs_path) {
+                    if let Err(err) = self.async_cache_at_mount(&ufs_path, Some(mount.clone())) {
                         warn!("skip async cache request for {}: {}", ufs_path, err);
                     }
                 }

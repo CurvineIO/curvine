@@ -148,6 +148,25 @@ message ListTransfersRequest {
   optional string path = 7;
 }
 
+// Best-effort auto-cache hints for one immutable UFS mount. Replies preserve
+// input order. An accepted entry is part of a durable, independently drained run.
+message SubmitLoadHintsRequest {
+  required string request_id = 1;
+  required uint32 mount_id = 2;
+  required string source_root = 3;
+  required string target_root = 4;
+  repeated string sources = 5;
+  required string mount_fingerprint = 6;
+}
+message LoadHintResult {
+  required bool accepted = 1;
+  optional string error = 2;
+  optional bool retryable = 3;
+}
+message SubmitLoadHintsResponse {
+  repeated LoadHintResult results = 1;
+}
+
 message ListTransfersResponse {
   repeated TransferJobStatusProto jobs = 1;
   optional string next_page_token = 2;
