@@ -23,30 +23,32 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use curvine_client_core::file::{FsClient, FsContext};
 use curvine_config::ClusterConf;
 use curvine_core_error::err_box;
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_fault::FaultHttpControl;
 use curvine_model::{
-    is_sensitive_config_key, FileBlocks, FileStatus, FilesystemInfo, ListOptions, MountInfo,
-    WorkerInfo,
+    is_sensitive_config_key, AccessMode, FileBlocks, FileStatus, FilesystemInfo, FreeResult,
+    ListOptions, MountInfo, MountOptions, Provider, StorageType, WorkerInfo, WriteType,
 };
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::Runtime;
+use curvine_unified_fs::UfsFileSystem;
 use curvine_web::router::RouterHandler;
 use futures::future::BoxFuture;
 
-use crate::master::fs::{MasterFilesystem, SessionSummary};
+use crate::master::fs::{DeleteMode, MasterFilesystem, SessionSummary};
 use crate::master::meta::parse_glob_pattern;
 use crate::master::mount::MountManager;
 use crate::master::MasterMetrics;
 // Aliased: `axum::extract::Path` (the mount-id extractor) keeps the plain name.
-use curvine_fs_api::Path as FsPath;
+use curvine_fs_api::{FileSystem, Path as FsPath};
 
 /// Small seam around the one RPC the standby overview needs, so the fallback
 /// and success paths are testable without a live multi-master cluster.
@@ -152,6 +154,27 @@ impl MasterRouterHandler {
         Ok(self
             .metrics
             .text_output(self.fs.clone(), Some(&self.journal_store))?)
+    }
+
+    /// The active leader's Web address, or `None` when this master is the
+    /// leader. A standby cannot serve writes; the Web UI uses this to link to
+    /// the active node. All masters share the configured web port.
+    fn active_master_web_addr(&self) -> Option<String> {
+        self.leader_web_addr()
+            .map(|addr| addr.strip_prefix("http://").unwrap_or(&addr).to_string())
+    }
+
+    /// Gate for the Web write APIs: requires `master.web_write_enabled` and an
+    /// active leader. A standby rejection points at the leader's Web address.
+    fn check_write_allowed(&self) -> FsResult<()> {
+        let active = self.fs.master_monitor.is_active();
+        let addr = self.active_master_web_addr();
+        if let Some(msg) =
+            write_rejection(self.conf.master.web_write_enabled, active, addr.as_deref())
+        {
+            return err_box!("{}", msg);
+        }
+        Ok(())
     }
 }
 
@@ -298,9 +321,7 @@ async fn overview(
     let master_state = format!("{:?}", fs.master_monitor.journal_state());
     // A standby master cannot serve writes; expose the leader's web address so the
     // Web UI can link to the active node. All masters share the configured web port.
-    let active_master_web_addr = instance
-        .leader_web_addr()
-        .map(|addr| addr.strip_prefix("http://").unwrap_or(&addr).to_string());
+    let active_master_web_addr = instance.active_master_web_addr();
 
     let mut res = json!({
         "cluster_id": conf.cluster_id,
@@ -479,7 +500,12 @@ async fn sessions(
 /// from disagreeing about which requests are mutations.
 fn is_web_mutation(method: &Method, path: &str) -> bool {
     matches!(method, &Method::POST | &Method::DELETE)
-        && (path == "/api/mounts" || path.starts_with("/api/mounts/") || path == "/api/fs/free")
+        && (path == "/api/mounts"
+            || path.starts_with("/api/mounts/")
+            || matches!(
+                path,
+                "/api/fs/free" | "/api/free" | "/api/mount" | "/api/umount"
+            ))
 }
 
 /// Reject the mutating web routes while `master.web_write_enabled` is off.
@@ -677,6 +703,291 @@ async fn mount_info(
     Ok(Json(info.map(masked_mount_info)))
 }
 
+/// Pure gate for the Web write APIs: both the configuration flag and active
+/// leadership are required.
+fn write_allowed(enabled: bool, active: bool) -> bool {
+    enabled && active
+}
+
+/// The rejection message for a refused Web write, or `None` when the write may
+/// proceed. `active_web_addr` is the leader's Web address (as exposed by
+/// `/api/overview`) so a standby caller can be redirected to the active node.
+fn write_rejection(enabled: bool, active: bool, active_web_addr: Option<&str>) -> Option<String> {
+    if write_allowed(enabled, active) {
+        return None;
+    }
+    if !enabled {
+        return Some("Web write APIs are disabled (master.web_write_enabled = false)".to_string());
+    }
+    Some(match active_web_addr {
+        Some(addr) => {
+            format!("this master is standby; send Web writes to the active master at {addr}")
+        }
+        None => {
+            "this master is not the active leader; Web writes are only served by the active master"
+                .to_string()
+        }
+    })
+}
+
+/// Body of `POST /api/free`: free `path` the way `cv free [-r]` does. On a
+/// cache-mode mount this drops the Curvine metadata and cached blocks (the UFS
+/// data is kept and re-listed on the next access); on any other path it only
+/// releases the cached blocks, leaving metadata and UFS untouched.
+#[derive(Deserialize)]
+struct FreeRequest {
+    path: String,
+    #[serde(default)]
+    recursive: bool,
+}
+
+async fn free(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Json(req): Json<FreeRequest>,
+) -> FsResult<Json<Value>> {
+    instance.check_write_allowed()?;
+    let res = free_path(&instance, &req.path, req.recursive)?;
+    Ok(Json(json!({ "inodes": res.inodes, "bytes": res.bytes })))
+}
+
+/// Mirror `UnifiedFileSystem::free`: a cache-mode mount drops Curvine metadata
+/// and blocks, every other path only releases cached blocks. The master never
+/// touches the UFS here, so the backing data survives a cache-mode free.
+fn free_path(instance: &MasterRouterHandler, path: &str, recursive: bool) -> FsResult<FreeResult> {
+    let mount = instance
+        .mount_manager
+        .get_mount_info(&FsPath::from_str(path)?)?;
+    match mount {
+        Some(mount) if mount.is_cache_mode() => free_cache_mode(instance, path, &mount, recursive),
+        _ => instance.fs.free(path, recursive),
+    }
+}
+
+/// Cache-mode free, mirroring `UnifiedFileSystem::free_cache_mode`: delete the
+/// Curvine entries permanently (`DeleteMode::Mounted`, no trash, no UFS write).
+/// The mount root itself is never removed — a recursive free clears its
+/// children, and a non-recursive root free is rejected just as the master
+/// rejects deleting a mount point root.
+fn free_cache_mode(
+    instance: &MasterRouterHandler,
+    path: &str,
+    mount: &MountInfo,
+    recursive: bool,
+) -> FsResult<FreeResult> {
+    let mut total = FreeResult::default();
+    if path == mount.cv_path {
+        if !recursive {
+            return err_box!("cannot delete mount point root: {}", mount.cv_path);
+        }
+        for status in instance.fs.list_status(path)? {
+            match instance
+                .fs
+                .delete_with_mode(&status.path, true, DeleteMode::Mounted)
+            {
+                Ok(res) => {
+                    let res: FreeResult = res.into();
+                    total.inodes += res.inodes;
+                    total.bytes += res.bytes;
+                }
+                Err(FsError::FileNotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        total = instance
+            .fs
+            .delete_with_mode(path, recursive, DeleteMode::Mounted)?
+            .into();
+    }
+    Ok(total)
+}
+
+/// Body of `POST /api/mount`: create a mount point, mirroring `cv mount`, or
+/// update the existing mount at `cv_path` when `update` is set
+/// (`cv mount --update`).
+///
+/// For a new mount, optional fields left absent keep the `cv mount` defaults
+/// (7d TTL, fs mode, read-only, auto-cache on). For an update, absent
+/// optional fields keep the stored mount's values, and the stored UFS path and
+/// write type are never changed.
+#[derive(Deserialize)]
+struct MountRequest {
+    cv_path: String,
+    /// Required for a new mount; ignored when `update` is set, where the stored
+    /// UFS path is kept.
+    ufs_path: Option<String>,
+    /// Update the existing mount at `cv_path` instead of creating a new one.
+    /// The request `ufs_path` is ignored on update; the stored one is kept.
+    #[serde(default)]
+    update: bool,
+    #[serde(default)]
+    properties: HashMap<String, String>,
+    /// Require the UFS authority path and the Curvine path to match, as
+    /// `cv mount --check-path-consist` does by default.
+    check_path_consist: Option<bool>,
+    /// Skip the UFS reachability probe before mounting, as
+    /// `cv mount --skip-ufs-probe` does. The credential gate still runs; UFS
+    /// access failures surface on the first data access instead of mount time.
+    skip_ufs_probe: Option<bool>,
+    ttl_ms: Option<i64>,
+    read_verify_ufs: Option<bool>,
+    storage_type: Option<StorageType>,
+    block_size: Option<i64>,
+    replicas: Option<i32>,
+    write_type: Option<WriteType>,
+    provider: Option<Provider>,
+    auto_cache: Option<bool>,
+    access_mode: Option<AccessMode>,
+    write_cache: Option<bool>,
+}
+
+/// Translate a mount request into [`MountOptions`].
+///
+/// For a new mount, absent fields fall back to the `cv mount` command defaults:
+/// `write_type` is fs_mode (the CLI flag default), the rest come from the CLI
+/// builder. For an update (`req.update`), absent optional fields stay `None` so
+/// [`MountInfo::merge_with`] keeps the stored values instead of resetting them
+/// to defaults. `ttl_action` is never sent on update: the stored write type is
+/// immutable, so its stored action is the only consistent one.
+fn mount_options(req: &MountRequest) -> MountOptions {
+    let defaults = MountOptions::builder().build();
+    if req.update {
+        return MountOptions {
+            update: true,
+            add_properties: req.properties.clone(),
+            ttl_ms: req.ttl_ms,
+            ttl_action: None,
+            read_verify_ufs: req.read_verify_ufs,
+            storage_type: req.storage_type,
+            block_size: req.block_size,
+            replicas: req.replicas,
+            remove_properties: Vec::new(),
+            write_type: req.write_type.unwrap_or(WriteType::FsMode),
+            provider: req.provider,
+            auto_cache: req.auto_cache,
+            access_mode: req.access_mode,
+            write_cache: req.write_cache,
+        };
+    }
+    MountOptions {
+        update: false,
+        add_properties: req.properties.clone(),
+        ttl_ms: req.ttl_ms.or(defaults.ttl_ms),
+        ttl_action: defaults.ttl_action,
+        read_verify_ufs: req.read_verify_ufs,
+        storage_type: req.storage_type,
+        block_size: req.block_size,
+        replicas: req.replicas,
+        remove_properties: Vec::new(),
+        write_type: req.write_type.unwrap_or(WriteType::FsMode),
+        provider: req.provider,
+        auto_cache: req.auto_cache.or(defaults.auto_cache),
+        access_mode: req.access_mode.or(defaults.access_mode),
+        write_cache: req.write_cache.or(defaults.write_cache),
+    }
+}
+
+async fn mount(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Json(req): Json<MountRequest>,
+) -> FsResult<Json<Value>> {
+    instance.check_write_allowed()?;
+    if req.cv_path.trim().is_empty() {
+        return err_box!("Curvine path cannot be empty");
+    }
+    let cv_path = FsPath::from_str(&req.cv_path)?;
+    // Only a create needs a UFS path; an update keeps the stored one.
+    let ufs_path_text = req.ufs_path.as_deref().unwrap_or("").trim();
+
+    if req.update {
+        // An update keeps the stored UFS path and write type; the request
+        // ufs_path is ignored by MountManager::update_mount. No UFS probe runs
+        // here: update_mount canonicalizes and gates the merged configuration
+        // (including the s3_allow_env_credentials policy) before storing it,
+        // and UFS reachability surfaces on the next data access.
+        let opts = mount_options(&req);
+        instance
+            .mount_manager
+            .mount(None, &req.cv_path, ufs_path_text, &opts)?;
+        let info = instance.mount_manager.get_mount_info(&cv_path)?;
+        return Ok(Json(json!({ "mount": info.map(masked_mount_info) })));
+    }
+
+    if ufs_path_text.is_empty() {
+        return err_box!("UFS path cannot be empty");
+    }
+    let ufs_path = FsPath::from_str(ufs_path_text)?;
+    if req.check_path_consist.unwrap_or(true) && ufs_path.authority_path() != cv_path.path() {
+        return err_box!(
+            "UFS and Curvine paths must match (check_path_consist). UFS: {}, Curvine: {}",
+            ufs_path.authority_path(),
+            cv_path.path()
+        );
+    }
+
+    let mut opts = mount_options(&req);
+    // Canonicalize properties and apply the credential gate before probing, so
+    // the probe uses the same configuration the stored mount will use and an
+    // environment-resolved S3 credential is refused before any UFS access.
+    let mut probe_info = opts.clone().to_info(0, &req.cv_path, ufs_path_text);
+    instance
+        .mount_manager
+        .validate_mount_config(&mut probe_info)?;
+    opts.add_properties = probe_info.properties;
+
+    // `cv mount --skip-ufs-probe`: the credential gate above still runs, but
+    // the reachability probe is skipped so a mount whose identity only exists
+    // on the cluster side can be stored; UFS errors surface on first access.
+    if !req.skip_ufs_probe.unwrap_or(false) {
+        let ufs = UfsFileSystem::new(&ufs_path, opts.add_properties.clone(), opts.provider)
+            .map_err(|err| {
+                FsError::common(format!(
+                    "Unable to initialize UFS {}: {}. Verify the URI, mount configuration, and credentials.",
+                    ufs_path.full_path(),
+                    err
+                ))
+            })?;
+        ufs.list_status(&ufs_path).await.map_err(|err| {
+            FsError::common(format!(
+                "Unable to access UFS {}: {}. Verify the endpoint, credentials, and network connectivity.",
+                ufs_path.full_path(),
+                err
+            ))
+        })?;
+    }
+
+    instance
+        .mount_manager
+        .mount(None, &req.cv_path, ufs_path_text, &opts)?;
+    let info = instance.mount_manager.get_mount_info(&cv_path)?;
+    Ok(Json(json!({ "mount": info.map(masked_mount_info) })))
+}
+
+/// Body of `POST /api/umount`: remove a mount point by Curvine path or by mount
+/// id, mirroring `cv umount`. A non-empty `cv_path` takes precedence over
+/// `mount_id`; at least one selector is required.
+#[derive(Deserialize)]
+struct UmountRequest {
+    cv_path: Option<String>,
+    mount_id: Option<u32>,
+}
+
+async fn umount(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Json(req): Json<UmountRequest>,
+) -> FsResult<Json<Value>> {
+    instance.check_write_allowed()?;
+    let cv = req.cv_path.as_deref().unwrap_or("").trim();
+    if !cv.is_empty() {
+        instance.mount_manager.umount(cv)?;
+    } else if let Some(id) = req.mount_id {
+        instance.mount_manager.unmount_by_id(id)?;
+    } else {
+        return err_box!("umount requires a non-empty cv_path or a mount_id");
+    }
+    Ok(Json(json!({ "unmounted": true })))
+}
+
 impl RouterHandler for MasterRouterHandler {
     fn router(&self) -> Router {
         // Trust boundary: this router has no authentication layer, matching the
@@ -744,6 +1055,9 @@ impl RouterHandler for MasterRouterHandler {
             .route("/remove-dcm", get(remove_dcm))
             .route("/api/sessions", get(sessions))
             .route("/api/mount_info", get(mount_info))
+            .route("/api/free", post(free))
+            .route("/api/mount", post(mount))
+            .route("/api/umount", post(umount))
             .layer(middleware::from_fn_with_state(
                 instance.clone(),
                 forward_mutation_to_leader,
@@ -969,6 +1283,13 @@ worker_num{tag=\"lost\"} 1
             ),
             (Method::DELETE, "/api/mounts/1", ""),
             (Method::POST, "/api/fs/free", r#"{"path":"/data"}"#),
+            (
+                Method::POST,
+                "/api/mount",
+                r#"{"cv_path":"/staging/x","ufs_path":"s3://bucket/x"}"#,
+            ),
+            (Method::POST, "/api/free", r#"{"path":"/data"}"#),
+            (Method::POST, "/api/umount", r#"{"cv_path":"/staging/x"}"#),
         ] {
             let response = router
                 .clone()
@@ -1019,6 +1340,684 @@ worker_num{tag=\"lost\"} 1
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["message"], "refusing to free /");
+    }
+
+    #[test]
+    fn write_allowed_requires_flag_and_leadership() {
+        assert!(!write_allowed(false, false));
+        assert!(!write_allowed(false, true));
+        assert!(!write_allowed(true, false));
+        assert!(write_allowed(true, true));
+    }
+
+    #[test]
+    fn write_rejection_is_empty_when_allowed() {
+        assert!(write_rejection(true, true, None).is_none());
+    }
+
+    #[test]
+    fn write_rejection_names_the_disabled_flag() {
+        let msg = write_rejection(false, true, None).unwrap();
+        assert!(msg.contains("web_write_enabled"), "{msg}");
+    }
+
+    #[test]
+    fn write_rejection_redirects_standby_to_the_leader() {
+        let msg = write_rejection(true, false, Some("leader-host:9001")).unwrap();
+        assert!(msg.contains("standby"), "{msg}");
+        assert!(msg.contains("leader-host:9001"), "{msg}");
+    }
+
+    #[test]
+    fn write_rejection_without_a_known_leader_still_refuses() {
+        let msg = write_rejection(true, false, None).unwrap();
+        assert!(msg.contains("active"), "{msg}");
+    }
+
+    /// A handler backed by an in-memory filesystem, with the write gate and
+    /// role set explicitly. Shared by the Web write API tests.
+    fn test_handler(web_write_enabled: bool, active: bool) -> MasterRouterHandler {
+        use crate::master::journal::JournalSystem;
+        use crate::master::Master;
+        use curvine_runtime::common::Utils;
+
+        Master::init_test_metrics();
+        let test_name = Utils::rand_str(6);
+        let mut conf = ClusterConf::format();
+        conf.testing = true;
+        conf.journal.enable = false;
+        conf.master.web_write_enabled = web_write_enabled;
+        conf.master.meta_dir = Utils::test_sub_dir(format!("router-handler-test/meta-{test_name}"));
+        conf.journal.journal_dir =
+            Utils::test_sub_dir(format!("router-handler-test/journal-{test_name}"));
+
+        let fs = JournalSystem::fs_only_for_test(&conf).unwrap();
+        if active {
+            fs.master_monitor.set_term_for_test(1);
+            fs.master_monitor.set_applied_term_for_test(1);
+        } else {
+            fs.master_monitor
+                .set_role_for_test(curvine_raft::raft::RoleState::Follower);
+        }
+        let mount_manager = Arc::new(MountManager::new(fs.clone()));
+        let journal_store = RocksLogStorage::from_conf(&conf.journal, true);
+        let rt = Arc::new(Runtime::single());
+        MasterRouterHandler::new(
+            conf,
+            fs,
+            mount_manager,
+            Master::get_metrics().unwrap(),
+            FaultHttpControl::default(),
+            journal_store,
+            rt,
+        )
+    }
+
+    async fn call_free(handler: &MasterRouterHandler, path: &str) -> FsResult<Json<Value>> {
+        free(
+            Extension(Arc::new(handler.clone())),
+            Json(FreeRequest {
+                path: path.to_string(),
+                recursive: false,
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn free_rejects_when_the_write_gate_is_disabled() {
+        let handler = test_handler(false, true);
+        handler.fs.create("/free-gate-off", true).unwrap();
+
+        let err = call_free(&handler, "/free-gate-off").await.unwrap_err();
+        assert!(err.to_string().contains("web_write_enabled"), "{err}");
+        // The refused write left the file in place.
+        assert!(handler.fs.file_status("/free-gate-off").is_ok());
+    }
+
+    #[tokio::test]
+    async fn free_rejects_on_standby() {
+        let handler = test_handler(true, false);
+        let err = call_free(&handler, "/anything").await.unwrap_err();
+        assert!(err.to_string().contains("active"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn free_serves_an_active_leader_with_the_gate_open() {
+        let handler = test_handler(true, true);
+        handler.fs.create("/free-plain", true).unwrap();
+
+        // A plain (unmounted, uncached) file has no cached blocks to release.
+        let Json(res) = call_free(&handler, "/free-plain").await.unwrap();
+        assert_eq!(res["inodes"], 0);
+        assert_eq!(res["bytes"], 0);
+
+        // Filesystem errors surface unchanged: root and missing paths.
+        assert!(call_free(&handler, "/").await.is_err());
+        assert!(call_free(&handler, "/free-missing").await.is_err());
+    }
+
+    async fn call_free_recursive(
+        handler: &MasterRouterHandler,
+        path: &str,
+    ) -> FsResult<Json<Value>> {
+        free(
+            Extension(Arc::new(handler.clone())),
+            Json(FreeRequest {
+                path: path.to_string(),
+                recursive: true,
+            }),
+        )
+        .await
+    }
+
+    /// Mount a local `file://` UFS dir at `cv` (cache-mode when `cache` is
+    /// true, fs-mode otherwise) and return the UFS dir path.
+    async fn mount_local_ufs(handler: &MasterRouterHandler, cv: &str, cache: bool) -> String {
+        use curvine_runtime::common::Utils;
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/free-ufs-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut req = mount_request(cv, &format!("file://{dir}"));
+        req.check_path_consist = Some(false);
+        req.write_type = Some(if cache {
+            WriteType::CacheMode
+        } else {
+            WriteType::FsMode
+        });
+        let _ = call_mount(handler, req).await.unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn free_cache_mode_subpath_drops_metadata_but_keeps_ufs() {
+        let handler = test_handler(true, true);
+        let dir = mount_local_ufs(&handler, "/free-cache", true).await;
+        let ufs_file = std::path::Path::new(&dir).join("file");
+        std::fs::write(&ufs_file, b"ufs-payload").unwrap();
+
+        handler.fs.create("/free-cache/file", true).unwrap();
+        assert!(handler.fs.file_status("/free-cache/file").is_ok());
+
+        let Json(res) = call_free(&handler, "/free-cache/file").await.unwrap();
+        assert_eq!(res["inodes"], 1);
+
+        // Curvine metadata is removed; the UFS object is untouched.
+        assert!(handler.fs.file_status("/free-cache/file").is_err());
+        assert_eq!(std::fs::read(&ufs_file).unwrap(), b"ufs-payload");
+    }
+
+    #[tokio::test]
+    async fn free_cache_mode_root_recursive_clears_children_keeps_root() {
+        let handler = test_handler(true, true);
+        let dir = mount_local_ufs(&handler, "/free-cache-root", true).await;
+        std::fs::write(std::path::Path::new(&dir).join("a"), b"a").unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("b"), b"b").unwrap();
+
+        handler.fs.create("/free-cache-root/a", true).unwrap();
+        handler.fs.create("/free-cache-root/b", true).unwrap();
+
+        let Json(res) = call_free_recursive(&handler, "/free-cache-root")
+            .await
+            .unwrap();
+        assert_eq!(res["inodes"], 2);
+
+        // Children are gone, the mount root and its UFS data survive.
+        assert!(handler.fs.file_status("/free-cache-root/a").is_err());
+        assert!(handler.fs.file_status("/free-cache-root/b").is_err());
+        assert!(handler.fs.file_status("/free-cache-root").unwrap().is_dir);
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/free-cache-root").unwrap())
+            .unwrap()
+            .is_some());
+        assert!(std::path::Path::new(&dir).join("a").exists());
+        assert!(std::path::Path::new(&dir).join("b").exists());
+
+        // A non-recursive free of the mount root is refused, like the master
+        // rejects deleting a mount point root.
+        assert!(call_free(&handler, "/free-cache-root").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn free_fs_mode_mount_keeps_metadata() {
+        let handler = test_handler(true, true);
+        let dir = mount_local_ufs(&handler, "/free-fsmode", false).await;
+        let ufs_file = std::path::Path::new(&dir).join("file");
+        std::fs::write(&ufs_file, b"ufs-payload").unwrap();
+
+        handler.fs.create("/free-fsmode/file", true).unwrap();
+
+        // A non-cache mount only releases blocks: metadata stays.
+        let _ = call_free(&handler, "/free-fsmode/file").await.unwrap();
+        assert!(handler.fs.file_status("/free-fsmode/file").is_ok());
+        assert_eq!(std::fs::read(&ufs_file).unwrap(), b"ufs-payload");
+    }
+
+    fn mount_request(cv: &str, ufs: &str) -> MountRequest {
+        MountRequest {
+            cv_path: cv.to_string(),
+            ufs_path: Some(ufs.to_string()),
+            update: false,
+            properties: HashMap::new(),
+            check_path_consist: None,
+            skip_ufs_probe: None,
+            ttl_ms: None,
+            read_verify_ufs: None,
+            storage_type: None,
+            block_size: None,
+            replicas: None,
+            write_type: None,
+            provider: None,
+            auto_cache: None,
+            access_mode: None,
+            write_cache: None,
+        }
+    }
+
+    async fn call_mount(handler: &MasterRouterHandler, req: MountRequest) -> FsResult<Json<Value>> {
+        mount(Extension(Arc::new(handler.clone())), Json(req)).await
+    }
+
+    async fn call_umount(
+        handler: &MasterRouterHandler,
+        req: UmountRequest,
+    ) -> FsResult<Json<Value>> {
+        umount(Extension(Arc::new(handler.clone())), Json(req)).await
+    }
+
+    fn umount_by_path(cv: &str) -> UmountRequest {
+        UmountRequest {
+            cv_path: Some(cv.to_string()),
+            mount_id: None,
+        }
+    }
+
+    #[test]
+    fn mount_options_defaults_match_cli_command() {
+        let opts = mount_options(&mount_request("/mnt", "file:///tmp/mnt"));
+        assert!(!opts.update);
+        assert_eq!(opts.ttl_ms, Some(7 * 24 * 3600 * 1000));
+        // `cv mount --write-type` defaults to fs_mode, not the model builder's
+        // CacheMode fallback.
+        assert_eq!(opts.write_type, WriteType::FsMode);
+        assert_eq!(opts.auto_cache, Some(true));
+        assert_eq!(opts.access_mode, Some(AccessMode::ReadOnly));
+        assert_eq!(opts.write_cache, Some(false));
+    }
+
+    #[test]
+    fn mount_options_applies_explicit_overrides() {
+        let mut req = mount_request("/mnt", "s3://bucket/mnt");
+        req.write_type = Some(WriteType::FsMode);
+        req.access_mode = Some(AccessMode::ReadWrite);
+        req.auto_cache = Some(false);
+        req.write_cache = Some(true);
+        req.ttl_ms = Some(1000);
+        req.replicas = Some(2);
+        req.properties = HashMap::from([("k".to_string(), "v".to_string())]);
+
+        let opts = mount_options(&req);
+        assert_eq!(opts.write_type, WriteType::FsMode);
+        assert_eq!(opts.access_mode, Some(AccessMode::ReadWrite));
+        assert_eq!(opts.auto_cache, Some(false));
+        assert_eq!(opts.write_cache, Some(true));
+        assert_eq!(opts.ttl_ms, Some(1000));
+        assert_eq!(opts.replicas, Some(2));
+        assert_eq!(opts.add_properties["k"], "v");
+    }
+
+    #[tokio::test]
+    async fn mount_rejects_when_the_write_gate_is_disabled() {
+        let handler = test_handler(false, true);
+        let err = call_mount(
+            &handler,
+            mount_request("/mnt-gate-off", "file:///tmp/mnt-gate-off"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("web_write_enabled"), "{err}");
+        let stored = handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/mnt-gate-off").unwrap())
+            .unwrap();
+        assert!(stored.is_none());
+    }
+
+    #[tokio::test]
+    async fn mount_rejects_on_standby() {
+        let handler = test_handler(true, false);
+        let err = call_mount(
+            &handler,
+            mount_request("/mnt-standby", "file:///tmp/mnt-standby"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("active"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mount_rejects_empty_paths() {
+        let handler = test_handler(true, true);
+        assert!(call_mount(&handler, mount_request("", "file:///tmp/x"))
+            .await
+            .is_err());
+        assert!(call_mount(&handler, mount_request("/x", "")).await.is_err());
+        // The UFS path is only required for a create, but it must then be present.
+        let mut no_ufs = mount_request("/y", "");
+        no_ufs.ufs_path = None;
+        let err = call_mount(&handler, no_ufs).await.unwrap_err();
+        assert!(err.to_string().contains("UFS path"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mount_rejects_path_mismatch_by_default() {
+        let handler = test_handler(true, true);
+        // Fails the consistency check before any UFS probe is attempted.
+        let err = call_mount(&handler, mount_request("/different", "s3://bucket/data"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("check_path_consist"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mount_rejects_env_resolved_s3_before_probing() {
+        let handler = test_handler(true, true);
+        let mut req = mount_request("/s3env", "s3://bucket/s3env");
+        req.check_path_consist = Some(false);
+        req.properties = HashMap::from([
+            (
+                "s3.endpoint_url".to_string(),
+                "http://s3.example.com".to_string(),
+            ),
+            ("s3.region_name".to_string(), "cn-test-1".to_string()),
+            ("s3.credentials.type".to_string(), "auto".to_string()),
+        ]);
+
+        let err = call_mount(&handler, req).await.unwrap_err();
+        assert!(
+            err.to_string().contains("s3_allow_env_credentials"),
+            "{err}"
+        );
+        // Refused before any UFS probe: no mount point was created.
+        let stored = handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/s3env").unwrap())
+            .unwrap();
+        assert!(stored.is_none());
+    }
+
+    #[tokio::test]
+    async fn mount_succeeds_for_local_ufs() {
+        use curvine_runtime::common::Utils;
+
+        let handler = test_handler(true, true);
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/mnt-ufs-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut req = mount_request("/web-mnt-local", &format!("file://{dir}"));
+        req.check_path_consist = Some(false);
+        req.properties = HashMap::from([(
+            "s3.credentials.secret".to_string(),
+            "secret-value".to_string(),
+        )]);
+
+        let Json(res) = call_mount(&handler, req).await.unwrap();
+        let mount = &res["mount"];
+        assert_eq!(mount["cv_path"], "/web-mnt-local");
+        assert_eq!(mount["ufs_path"], format!("file://{dir}"));
+        // The default write type is fs_mode, whose TTL action is Free (the CLI
+        // derives the same pair), not the cache-mode Delete.
+        assert_eq!(mount["write_type"], "FsMode");
+        assert_eq!(mount["ttl_action"], "Free");
+        // Secret properties are masked in the response.
+        assert_eq!(mount["properties"]["s3.credentials.secret"], "******");
+
+        let stored = handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-mnt-local").unwrap())
+            .unwrap();
+        assert!(stored.is_some());
+    }
+
+    #[tokio::test]
+    async fn mount_skip_ufs_probe_stores_an_unreachable_ufs() {
+        use curvine_runtime::common::Utils;
+
+        let handler = test_handler(true, true);
+        // A local path that does not exist: the reachability probe would fail.
+        // test_sub_dir creates its directory, so append an absent child.
+        let parent = Utils::test_sub_dir(format!(
+            "router-handler-test/mnt-missing-{}",
+            Utils::rand_str(6)
+        ));
+        let missing = std::path::Path::new(&parent).join("absent");
+        let ufs = format!("file://{}", missing.display());
+
+        // Without the flag the probe refuses the mount.
+        let mut req = mount_request("/web-mnt-skip-probe", &ufs);
+        req.check_path_consist = Some(false);
+        let err = call_mount(&handler, req).await.unwrap_err();
+        assert!(err.to_string().contains("Unable to access UFS"), "{err}");
+
+        // With --skip-ufs-probe the mount is stored without touching the UFS.
+        let mut req = mount_request("/web-mnt-skip-probe", &ufs);
+        req.check_path_consist = Some(false);
+        req.skip_ufs_probe = Some(true);
+        let Json(res) = call_mount(&handler, req).await.unwrap();
+        assert_eq!(res["mount"]["cv_path"], "/web-mnt-skip-probe");
+        let stored = handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-mnt-skip-probe").unwrap())
+            .unwrap();
+        assert!(stored.is_some());
+    }
+
+    #[tokio::test]
+    async fn mount_skip_ufs_probe_still_enforces_the_credential_gate() {
+        let handler = test_handler(true, true);
+        let mut req = mount_request("/s3env-skip", "s3://bucket/s3env-skip");
+        req.check_path_consist = Some(false);
+        req.skip_ufs_probe = Some(true);
+        req.properties = HashMap::from([
+            (
+                "s3.endpoint_url".to_string(),
+                "http://s3.example.com".to_string(),
+            ),
+            ("s3.region_name".to_string(), "cn-test-1".to_string()),
+            ("s3.credentials.type".to_string(), "auto".to_string()),
+        ]);
+
+        // Skipping the probe does not bypass the credential gate: an
+        // environment-resolved S3 credential is still refused before storage.
+        let err = call_mount(&handler, req).await.unwrap_err();
+        assert!(
+            err.to_string().contains("s3_allow_env_credentials"),
+            "{err}"
+        );
+        let stored = handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/s3env-skip").unwrap())
+            .unwrap();
+        assert!(stored.is_none());
+    }
+
+    #[test]
+    fn mount_options_update_keeps_omitted_fields_none() {
+        let mut req = mount_request("/mnt", "file:///tmp/mnt");
+        req.update = true;
+        let opts = mount_options(&req);
+        assert!(opts.update);
+        // Omitted optional fields stay None so merge_with keeps the stored values.
+        assert_eq!(opts.ttl_ms, None);
+        assert_eq!(opts.ttl_action, None);
+        assert_eq!(opts.read_verify_ufs, None);
+        assert_eq!(opts.auto_cache, None);
+        assert_eq!(opts.access_mode, None);
+        assert_eq!(opts.write_cache, None);
+    }
+
+    #[test]
+    fn mount_options_update_applies_explicit_fields() {
+        let mut req = mount_request("/mnt", "file:///tmp/mnt");
+        req.update = true;
+        req.auto_cache = Some(false);
+        req.ttl_ms = Some(1000);
+        req.read_verify_ufs = Some(true);
+        let opts = mount_options(&req);
+        assert!(opts.update);
+        assert_eq!(opts.auto_cache, Some(false));
+        assert_eq!(opts.ttl_ms, Some(1000));
+        assert_eq!(opts.read_verify_ufs, Some(true));
+        // ttl_action is never sent on update: the stored write type is immutable.
+        assert_eq!(opts.ttl_action, None);
+    }
+
+    #[tokio::test]
+    async fn umount_rejects_when_the_write_gate_is_disabled() {
+        let handler = test_handler(false, true);
+        let err = call_umount(&handler, umount_by_path("/x"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("web_write_enabled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn umount_rejects_on_standby() {
+        let handler = test_handler(true, false);
+        let err = call_umount(&handler, umount_by_path("/x"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("active"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn umount_requires_a_selector() {
+        let handler = test_handler(true, true);
+        let err = call_umount(
+            &handler,
+            UmountRequest {
+                cv_path: None,
+                mount_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("cv_path"), "{err}");
+        // A blank cv_path with no id is refused as well.
+        let err = call_umount(&handler, umount_by_path("   "))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cv_path"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn umount_removes_a_mount_by_path_and_by_id() {
+        use curvine_runtime::common::Utils;
+        let handler = test_handler(true, true);
+
+        // By Curvine path.
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/umount-a-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut req = mount_request("/web-umount-path", &format!("file://{dir}"));
+        req.check_path_consist = Some(false);
+        let _ = call_mount(&handler, req).await.unwrap();
+        let _ = call_umount(&handler, umount_by_path("/web-umount-path"))
+            .await
+            .unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-umount-path").unwrap())
+            .unwrap()
+            .is_none());
+
+        // By mount id.
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/umount-b-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut req = mount_request("/web-umount-id", &format!("file://{dir}"));
+        req.check_path_consist = Some(false);
+        let Json(res) = call_mount(&handler, req).await.unwrap();
+        let id = res["mount"]["mount_id"].as_u64().unwrap() as u32;
+        let _ = call_umount(
+            &handler,
+            UmountRequest {
+                cv_path: None,
+                mount_id: Some(id),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-umount-id").unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn umount_rejects_missing_mount() {
+        let handler = test_handler(true, true);
+        let err = call_umount(&handler, umount_by_path("/no-such-mount"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("failed found"), "{err}");
+        let err = call_umount(
+            &handler,
+            UmountRequest {
+                cv_path: None,
+                mount_id: Some(999_999),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("failed found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mount_update_preserves_stored_values() {
+        use curvine_runtime::common::Utils;
+        let handler = test_handler(true, true);
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/upd-ufs-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut req = mount_request("/web-update", &format!("file://{dir}"));
+        req.check_path_consist = Some(false);
+        req.ttl_ms = Some(123_456);
+        req.auto_cache = Some(false);
+        req.read_verify_ufs = Some(true);
+        let _ = call_mount(&handler, req).await.unwrap();
+
+        // Update only auto_cache; the omitted TTL and read_verify_ufs survive,
+        // and the stored UFS path is kept even though the request carries none.
+        let mut upd = mount_request("/web-update", "");
+        upd.update = true;
+        upd.ufs_path = None;
+        upd.auto_cache = Some(true);
+        let Json(res) = call_mount(&handler, upd).await.unwrap();
+        let mount = &res["mount"];
+        assert_eq!(mount["ttl_ms"], 123_456);
+        assert_eq!(mount["auto_cache"], true);
+        assert_eq!(mount["read_verify_ufs"], true);
+        assert_eq!(mount["ufs_path"], format!("file://{dir}"));
+    }
+
+    #[tokio::test]
+    async fn mount_update_rejects_missing_mount() {
+        let handler = test_handler(true, true);
+        let mut req = mount_request("/no-such-mount", "");
+        req.update = true;
+        let err = call_mount(&handler, req).await.unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mount_update_rejects_when_the_write_gate_is_disabled() {
+        let handler = test_handler(false, true);
+        let mut req = mount_request("/x", "");
+        req.update = true;
+        let err = call_mount(&handler, req).await.unwrap_err();
+        assert!(err.to_string().contains("web_write_enabled"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mount_update_rejects_env_resolved_s3_credential() {
+        let handler = test_handler(true, true);
+        // Seed an environment-resolved S3 mount directly, bypassing the UFS probe.
+        let mut info = MountOptions::builder()
+            .build()
+            .to_info(1, "/s3upd", "s3://bucket/s3upd");
+        info.properties = HashMap::from([
+            (
+                "s3.endpoint_url".to_string(),
+                "http://s3.example.com".to_string(),
+            ),
+            ("s3.region_name".to_string(), "cn-test-1".to_string()),
+            ("s3.credentials.type".to_string(), "auto".to_string()),
+        ]);
+        handler.mount_manager.unprotected_add_mount(info).unwrap();
+
+        // The update path must enforce the same credential gate as a new mount.
+        let mut req = mount_request("/s3upd", "");
+        req.update = true;
+        let err = call_mount(&handler, req).await.unwrap_err();
+        assert!(
+            err.to_string().contains("s3_allow_env_credentials"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
