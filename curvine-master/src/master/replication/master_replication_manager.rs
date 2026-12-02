@@ -530,10 +530,10 @@ impl MasterReplicationManager {
                     .fs
                     .recover_removed_locations(target_worker_id, &[block_id]);
                 if !repair_blocks.is_empty() {
-                    self.queue_block(block_id);
+                    self.report_under_replicated_blocks(target_worker_id, vec![block_id])?;
                 }
             } else {
-                self.queue_block(block_id);
+                self.report_under_replicated_blocks(target_worker_id, vec![block_id])?;
             }
         }
         // An inode-lookup failure (live == None) leaves the retained repair

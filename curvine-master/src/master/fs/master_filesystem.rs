@@ -7720,6 +7720,10 @@ mod tests {
             vec![200]
         );
         assert!(manager.is_queued_for_test(block_id), "repair re-queued");
+        assert!(
+            manager.has_pending_repair(block_id),
+            "a fresh retained demand must survive cancellation/requeue failure"
+        );
     }
 
     /// The refusal lands after the file was deleted: the dead block gets no
