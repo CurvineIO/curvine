@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { FileText, Folder, FolderOpen, Navigation, SearchX, ChevronRight } from 'lucide-react'
+import { FileText, Folder, FolderOpen, Navigation, SearchX, ChevronRight, Plus } from 'lucide-react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { MountFormDialog } from '@/components/mount-form-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Dialog } from '@/components/ui/dialog'
 import { api } from '@/lib/api'
 import { useAutoRefreshEffect } from '@/lib/auto-refresh'
-import { formatBytes, formatDuration, formatTimestamp } from '@/lib/format'
+import { formatBytes, formatCount, formatDuration, formatTimestamp } from '@/lib/format'
 import type { FileStatus, MountInfo, Overview } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
@@ -65,6 +66,9 @@ export function BrowsePage() {
   const [mounts, setMounts] = useState<MountInfo[]>([])
   const [overview, setOverview] = useState<Overview | null>(null)
   const [infoMount, setInfoMount] = useState<MountInfo | null>(null)
+  const [createOpen, setCreateOpen] = useState(false)
+  const [editMount, setEditMount] = useState<MountInfo | null>(null)
+  const [freePath, setFreePath] = useState<string | null>(null)
   // Mirrors readable from callbacks whose identity must stay stable.
   const pathRef = useRef(currentPath)
   const loadedRef = useRef(0)
@@ -190,12 +194,24 @@ export function BrowsePage() {
             <FolderOpen className="h-5 w-5 text-sky-400" />
             File system browser
           </CardTitle>
-          <Link
-            to={pathLink('/browse', '/')}
-            className="inline-flex items-center gap-2 rounded-md bg-emerald-500/15 px-4 py-2 text-sm font-medium text-emerald-400 transition-colors hover:bg-emerald-500/25"
-          >
-            🏠 Root
-          </Link>
+          <div className="flex items-center gap-2">
+            <Link
+              to={pathLink('/browse', '/')}
+              className="inline-flex items-center gap-2 rounded-md bg-emerald-500/15 px-4 py-2 text-sm font-medium text-emerald-400 transition-colors hover:bg-emerald-500/25"
+            >
+              🏠 Root
+            </Link>
+            {writeEnabled && (
+              <button
+                type="button"
+                onClick={() => setCreateOpen(true)}
+                className="inline-flex items-center gap-2 rounded-md bg-sky-500/15 px-4 py-2 text-sm font-medium text-sky-400 transition-colors hover:bg-sky-500/25"
+              >
+                <Plus className="h-4 w-4" />
+                New Mount
+              </button>
+            )}
+          </div>
         </CardHeader>
         <CardContent>
           <form onSubmit={submit} className="flex flex-wrap items-center gap-3">
@@ -265,6 +281,7 @@ export function BrowsePage() {
                     item={item}
                     mount={item.is_dir ? mountByPath.get(mountKey(item.path)) : undefined}
                     onInfo={setInfoMount}
+                    onFree={writeEnabled ? setFreePath : undefined}
                   />
                 ))}
               </div>
@@ -292,11 +309,36 @@ export function BrowsePage() {
       </Card>
 
       <MountInfoDialog
+        key={infoMount?.cv_path ?? 'closed'}
         mount={infoMount}
         writeEnabled={writeEnabled}
         standbyAddr={overview && overview.master_state !== 'Active' ? overview.active_master_web_addr : null}
         onClose={() => setInfoMount(null)}
+        onChanged={refresh}
+        onUpdate={mount => {
+          setInfoMount(null)
+          setEditMount(mount)
+        }}
       />
+
+      <FreeDialog
+        key={freePath ?? 'closed'}
+        path={freePath}
+        onClose={() => setFreePath(null)}
+        onChanged={refresh}
+      />
+
+      {createOpen && (
+        <MountFormDialog mount={null} onClose={() => setCreateOpen(false)} onSaved={refresh} />
+      )}
+      {editMount && (
+        <MountFormDialog
+          key={editMount.cv_path}
+          mount={editMount}
+          onClose={() => setEditMount(null)}
+          onSaved={refresh}
+        />
+      )}
     </div>
   )
 }
@@ -305,10 +347,12 @@ function FileCard({
   item,
   mount,
   onInfo,
+  onFree,
 }: {
   item: FileStatus
   mount?: MountInfo
   onInfo: (mount: MountInfo) => void
+  onFree?: (path: string) => void
 }) {
   const name = fileName(item.path)
   const target = pathLink(item.is_dir ? '/browse' : '/blocks', normalizePath(item.path))
@@ -338,6 +382,16 @@ function FileCard({
               className="rounded-full transition-opacity hover:opacity-75"
             >
               <Badge variant="warning">MOUNT</Badge>
+            </button>
+          )}
+          {item.is_dir && !mount && onFree && (
+            <button
+              type="button"
+              onClick={() => onFree(item.path)}
+              title={`Free cached data under ${item.path}`}
+              className="rounded-md bg-amber-500/15 px-2 py-1 text-xs font-medium text-amber-300 transition-colors hover:bg-amber-500/25"
+            >
+              Free
             </button>
           )}
           <Badge variant={item.is_dir ? 'info' : 'muted'}>{item.is_dir ? 'DIR' : 'FILE'}</Badge>
@@ -418,37 +472,150 @@ function DetailRow({
   )
 }
 
-/** Read-only mount details; secret property values arrive masked from the master. */
+/** Mount details with gated Free/Umount actions; secret property values arrive
+ * masked from the master. */
 function MountInfoDialog({
   mount,
   writeEnabled,
   standbyAddr,
   onClose,
+  onChanged,
+  onUpdate,
 }: {
   mount: MountInfo | null
   writeEnabled: boolean
   standbyAddr?: string | null
   onClose: () => void
+  onChanged: () => void
+  onUpdate: (mount: MountInfo) => void
 }) {
+  const [busy, setBusy] = useState<'free' | 'umount' | null>(null)
+  const [recursive, setRecursive] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const boolValue = (value: boolean) => (value ? '✓' : '✗')
   const boolClass = (value: boolean) => (value ? 'text-emerald-400' : 'text-red-400')
+
+  const doFree = () => {
+    if (!mount || busy) {
+      return
+    }
+    const scope = recursive ? 'recursively ' : ''
+    const effect =
+      mount.write_type === 'CacheMode'
+        ? 'This removes the Curvine metadata and cached blocks; UFS data is kept and re-listed on the next access.'
+        : 'Only the Curvine cache is released; metadata and UFS data are not affected.'
+    if (!window.confirm(`Free ${scope}under ${mount.cv_path}? ${effect}`)) {
+      return
+    }
+    setBusy('free')
+    setNotice(null)
+    setError(null)
+    api
+      .free({ path: mount.cv_path, recursive }, { quiet: true })
+      .then(res => {
+        setNotice(`Freed ${formatCount(res.inodes)} inodes (${formatBytes(res.bytes)}).`)
+        onChanged()
+      })
+      // The dialog covers the shared banner, so surface the failure inline.
+      .catch(err => setError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setBusy(null))
+  }
+
+  const doUmount = () => {
+    if (!mount || busy) {
+      return
+    }
+    if (
+      !window.confirm(
+        `Unmount ${mount.cv_path}? The mount point is removed from the namespace; UFS data is not affected.`,
+      )
+    ) {
+      return
+    }
+    setBusy('umount')
+    setError(null)
+    api
+      .umount({ cv_path: mount.cv_path }, { quiet: true })
+      .then(() => {
+        onChanged()
+        onClose()
+      })
+      // The dialog covers the shared banner, so surface the failure inline.
+      .catch(err => setError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setBusy(null))
+  }
+
   return (
     <Dialog
       open={mount !== null}
       onClose={onClose}
       title={mount ? `Mount ${mount.cv_path}` : 'Mount info'}
       footer={
-        !writeEnabled ? (
+        writeEnabled ? (
+          <>
+            <label
+              className="mr-auto flex items-center gap-2 text-xs text-muted-foreground"
+              title="Apply Free to the whole subtree"
+            >
+              <input
+                type="checkbox"
+                checked={recursive}
+                onChange={event => setRecursive(event.target.checked)}
+                disabled={busy !== null}
+                className="h-3.5 w-3.5 accent-sky-500"
+              />
+              Recursive
+            </label>
+            <button
+              type="button"
+              onClick={() => mount && onUpdate(mount)}
+              disabled={busy !== null}
+              className="rounded-md bg-sky-500/15 px-4 py-2 text-sm font-medium text-sky-400 transition-colors hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              Update
+            </button>
+            <button
+              type="button"
+              onClick={doFree}
+              disabled={busy !== null}
+              className="rounded-md bg-amber-500/15 px-4 py-2 text-sm font-medium text-amber-300 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {busy === 'free' ? 'Freeing…' : 'Free'}
+            </button>
+            <button
+              type="button"
+              onClick={doUmount}
+              disabled={busy !== null}
+              className="rounded-md bg-red-500/15 px-4 py-2 text-sm font-medium text-red-400 transition-colors hover:bg-red-500/25 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {busy === 'umount' ? 'Unmounting…' : 'Umount'}
+            </button>
+          </>
+        ) : (
           <span className="mr-auto text-xs text-muted-foreground">
             {standbyAddr
               ? `Read-only: web writes are served by the active master (${standbyAddr}).`
               : 'Read-only: web writes are disabled on this master.'}
           </span>
-        ) : undefined
+        )
       }
     >
       {mount && (
         <div className="space-y-4">
+          {notice && (
+            <p className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400">
+              {notice}
+            </p>
+          )}
+          {error && (
+            <p
+              role="alert"
+              className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300"
+            >
+              {error}
+            </p>
+          )}
           <div className="space-y-1 text-xs">
             <DetailRow label="Curvine path" value={mount.cv_path} title={mount.cv_path} wrap />
             <DetailRow label="UFS path" value={mount.ufs_path} title={mount.ufs_path} wrap />
@@ -504,6 +671,98 @@ function MountInfoDialog({
           </div>
         </div>
       )}
+    </Dialog>
+  )
+}
+
+/** Free cached data under a browsed directory (mount subdirectories included).
+ * Mirrors `cv free`: on a cache-mode mount it removes Curvine metadata and
+ * cached blocks (UFS data is kept); elsewhere it only releases cached blocks. */
+function FreeDialog({
+  path,
+  onClose,
+  onChanged,
+}: {
+  path: string | null
+  onClose: () => void
+  onChanged: () => void
+}) {
+  const [busy, setBusy] = useState(false)
+  // A directory has no cached blocks of its own, so non-recursive Free would
+  // be a no-op; default to releasing the whole subtree.
+  const [recursive, setRecursive] = useState(true)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  const doFree = () => {
+    if (!path || busy) {
+      return
+    }
+    setBusy(true)
+    setNotice(null)
+    setError(null)
+    api
+      .free({ path, recursive }, { quiet: true })
+      .then(res => {
+        setNotice(`Freed ${formatCount(res.inodes)} inodes (${formatBytes(res.bytes)}).`)
+        onChanged()
+      })
+      // The dialog covers the shared banner, so surface the failure inline.
+      .catch(err => setError(err instanceof Error ? err.message : String(err)))
+      .finally(() => setBusy(false))
+  }
+
+  return (
+    <Dialog
+      open={path !== null}
+      onClose={onClose}
+      title={path ? `Free ${path}` : 'Free'}
+      footer={
+        <>
+          <label
+            className="mr-auto flex items-center gap-2 text-xs text-muted-foreground"
+            title="Apply Free to the whole subtree"
+          >
+            <input
+              type="checkbox"
+              checked={recursive}
+              onChange={event => setRecursive(event.target.checked)}
+              disabled={busy}
+              className="h-3.5 w-3.5 accent-sky-500"
+            />
+            Recursive
+          </label>
+          <button
+            type="button"
+            onClick={doFree}
+            disabled={busy || path === null}
+            className="rounded-md bg-amber-500/15 px-4 py-2 text-sm font-medium text-amber-300 transition-colors hover:bg-amber-500/25 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {busy ? 'Freeing…' : 'Free'}
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        {notice && (
+          <p className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400">
+            {notice}
+          </p>
+        )}
+        {error && (
+          <p
+            role="alert"
+            className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300"
+          >
+            {error}
+          </p>
+        )}
+        <p className="text-xs text-muted-foreground">
+          Releases cached blocks. On a cache-mode mount this also removes the
+          Curvine metadata — UFS data is kept and re-listed on the next access.
+          Other paths keep their metadata.
+        </p>
+      </div>
     </Dialog>
   )
 }
