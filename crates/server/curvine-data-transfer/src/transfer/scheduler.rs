@@ -16,8 +16,8 @@ use super::SchedulingPriority;
 use crate::common::UfsFactory;
 use crate::transfer::{
     is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
-    TaskDispatchContext, TaskPayloadBuilder, TransferPlannedTasks, TransferPlanner,
-    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    TaskDispatchContext, TaskPayloadBuilder, TransferPlanBatch, TransferPlannedTasks,
+    TransferPlanner, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 use curvine_config::TransferConf;
 use curvine_error::FsError;
@@ -39,6 +39,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const PLANNING_REQUEUE_DELAY_MS: i64 = 1_000;
+/// Planned-task rows written per metadata-store transaction. A million-file
+/// plan is thousands of short transactions instead of one huge one.
+const PLAN_PERSIST_BATCH: usize = 5_000;
 
 fn failed_task_can_retry(task: &TransferTaskRecord, max_retries: usize) -> bool {
     task.state == TransferTaskState::Failed
@@ -346,17 +349,128 @@ where
         Ok(())
     }
 
-    /// Bulk plan persistence can take minutes for a million tasks. Keep it off
-    /// the runtime worker that also serves `/healthz`; on a current-thread
-    /// runtime (tests) there is no replacement worker, so call directly.
-    fn persist_planned(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+    /// Keep store calls off the runtime worker that also serves `/healthz`; on a
+    /// current-thread runtime (tests) there is no replacement worker, so call
+    /// directly. Each call is one short transaction.
+    fn store_call<T>(&self, call: impl FnOnce() -> FsResult<T>) -> FsResult<T> {
         if tokio::runtime::Handle::current().runtime_flavor()
             == tokio::runtime::RuntimeFlavor::MultiThread
         {
-            tokio::task::block_in_place(|| self.store.persist_planned_tasks(update))
+            tokio::task::block_in_place(call)
         } else {
-            self.store.persist_planned_tasks(update)
+            call()
         }
+    }
+
+    fn renew_planned_lease(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+    ) -> FsResult<bool> {
+        let now = now_ms();
+        self.store_call(|| {
+            self.store.renew_lease(
+                job_id,
+                run_id,
+                owner,
+                lease_epoch,
+                duration_ms(self.conf.lease_timeout),
+                now,
+            )
+        })
+    }
+
+    /// Persist a plan in short, independent transactions while the job stays in
+    /// `Planning`. Tasks are not visible to dispatchers until the final
+    /// transition to `Dispatching`, so a crash can only leave rows that the
+    /// next planning attempt clears before writing again.
+    ///
+    /// `lease_epoch` doubles as the plan generation: acquiring a job increments
+    /// it, so a planner that lost the lease cannot append after a newer planner
+    /// has started.
+    fn persist_planned(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+        let TransferPlannedTasks {
+            job_id,
+            run_id,
+            owner,
+            lease_epoch,
+            tasks,
+            total_files,
+            total_size,
+            skipped_files,
+            skipped_size,
+            message,
+            now_ms: update_at,
+        } = update;
+
+        // A previous attempt may have been interrupted mid-plan. Remove its
+        // rows before writing this attempt's tasks.
+        loop {
+            if !self.renew_planned_lease(&job_id, run_id, &owner, lease_epoch)? {
+                return Ok(false);
+            }
+            let removed = self.store_call(|| {
+                self.store.clear_planned_tasks(
+                    &job_id,
+                    run_id,
+                    &owner,
+                    lease_epoch,
+                    now_ms(),
+                    PLAN_PERSIST_BATCH,
+                )
+            })?;
+            match removed {
+                Some(0) => break,
+                Some(_) => continue,
+                None => return Ok(false),
+            }
+        }
+
+        let mut tasks = tasks.into_iter();
+        loop {
+            let batch: Vec<_> = tasks.by_ref().take(PLAN_PERSIST_BATCH).collect();
+            if batch.is_empty() {
+                break;
+            }
+            if !self.renew_planned_lease(&job_id, run_id, &owner, lease_epoch)? {
+                return Ok(false);
+            }
+            let appended = self.store_call(|| {
+                self.store.append_planned_tasks(TransferPlanBatch {
+                    job_id: job_id.clone(),
+                    run_id,
+                    owner: owner.clone(),
+                    lease_epoch,
+                    tasks: batch,
+                    now_ms: now_ms(),
+                })
+            })?;
+            if !appended {
+                return Ok(false);
+            }
+        }
+
+        if !self.renew_planned_lease(&job_id, run_id, &owner, lease_epoch)? {
+            return Ok(false);
+        }
+        // The final short transaction publishes the complete plan.
+        self.store_call(|| {
+            self.store.finish_planned_tasks(TransferPlannedTasks {
+                job_id,
+                run_id,
+                owner,
+                lease_epoch,
+                tasks: Vec::new(),
+                total_files,
+                total_size,
+                skipped_files,
+                skipped_size,
+                message,
+                now_ms: update_at.max(now_ms()),
+            })
+        })
     }
 
     async fn plan_transfer(&self, job: TransferJobRecord, lease: TransferLease) -> FsResult<()> {
@@ -434,7 +548,7 @@ where
                         Err(err) => {
                             // A transient store error must not discard a plan
                             // that still owns a valid lease. Retry on the next
-                            // tick; persist_planned_tasks remains fenced.
+                            // tick; plan persistence remains fenced.
                             warn!(
                                 "planning transfer {} could not re-read its lease: {}; retrying",
                                 lease.job_id, err

@@ -35,8 +35,8 @@ use url::Url;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlannedTasks, TransferRequeueUpdate, TransferStore,
-    TransferTaskStateUpdate,
+    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
+    TransferStore, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
@@ -1426,7 +1426,7 @@ impl TransferStore for PostgresTransferStore {
         self.transaction(|tx| insert_tasks_batch(tx, &tasks))
     }
 
-    fn persist_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+    fn finish_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
         self.transaction(|tx| {
             let mut job = match select_job_by_id_for_update(tx, &update.job_id)? {
                 Some(job)
@@ -1440,7 +1440,6 @@ impl TransferStore for PostgresTransferStore {
                 }
                 _ => return Ok(false),
             };
-            insert_tasks_batch(tx, &update.tasks)?;
             job.state = TransferState::Dispatching;
             job.summary.total_files = update.total_files;
             job.summary.total_size = update.total_size;
@@ -1451,6 +1450,58 @@ impl TransferStore for PostgresTransferStore {
             job.summary.update_time = update.now_ms;
             job.updated_at = update.now_ms;
             update_job(tx, &job)
+        })
+    }
+
+    fn clear_planned_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        now_ms: i64,
+        limit: usize,
+    ) -> FsResult<Option<usize>> {
+        self.transaction(|tx| {
+            let valid_owner = select_job_by_id_for_update(tx, job_id)?.is_some_and(|job| {
+                job.run_id == run_id
+                    && job.owner == owner
+                    && job.lease_epoch == lease_epoch
+                    && job.lease_expire_at > now_ms
+                    && job.state == TransferState::Planning
+            });
+            if !valid_owner {
+                return Ok(None);
+            }
+            let removed = tx
+                .execute(
+                    "delete from transfer_tasks
+                     where ctid in (
+                         select ctid from transfer_tasks
+                         where job_id = $1 and run_id = $2
+                         limit $3
+                     )",
+                    &[&job_id, &db_u64(run_id)?, &(limit as i64)],
+                )
+                .map_err(postgres_err)?;
+            Ok(Some(removed as usize))
+        })
+    }
+
+    fn append_planned_tasks(&self, batch: TransferPlanBatch) -> FsResult<bool> {
+        self.transaction(|tx| {
+            let valid_owner = select_job_by_id_for_update(tx, &batch.job_id)?.is_some_and(|job| {
+                job.run_id == batch.run_id
+                    && job.owner == batch.owner
+                    && job.lease_epoch == batch.lease_epoch
+                    && job.lease_expire_at > batch.now_ms
+                    && job.state == TransferState::Planning
+            });
+            if !valid_owner {
+                return Ok(false);
+            }
+            insert_tasks_batch(tx, &batch.tasks)?;
+            Ok(true)
         })
     }
 

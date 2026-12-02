@@ -31,8 +31,8 @@ use std::path::Path;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlannedTasks, TransferRequeueUpdate, TransferStore,
-    TransferTaskStateUpdate,
+    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
+    TransferStore, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
@@ -754,7 +754,7 @@ impl TransferStore for SqliteTransferStore {
         Ok(())
     }
 
-    fn persist_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+    fn finish_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(sqlite_err)?;
         let summary = transfer_progress_json(&TransferProgress {
@@ -788,7 +788,62 @@ impl TransferStore for SqliteTransferStore {
             tx.commit().map_err(sqlite_err)?;
             return Ok(false);
         }
-        for task in update.tasks {
+        tx.commit().map_err(sqlite_err)?;
+        Ok(true)
+    }
+
+    fn clear_planned_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        now_ms: i64,
+        limit: usize,
+    ) -> FsResult<Option<usize>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let valid_owner = select_job_by_id(&tx, job_id)?.is_some_and(|job| {
+            job.run_id == run_id
+                && job.owner == owner
+                && job.lease_epoch == lease_epoch
+                && job.lease_expire_at > now_ms
+                && job.state == TransferState::Planning
+        });
+        if !valid_owner {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(None);
+        }
+        let removed = tx
+            .execute(
+                "delete from transfer_tasks
+                 where rowid in (
+                     select rowid from transfer_tasks
+                     where job_id = ?1 and run_id = ?2
+                     limit ?3
+                 )",
+                params![job_id, run_id as i64, limit as i64],
+            )
+            .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(Some(removed))
+    }
+
+    fn append_planned_tasks(&self, batch: TransferPlanBatch) -> FsResult<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let valid_owner = select_job_by_id(&tx, &batch.job_id)?.is_some_and(|job| {
+            job.run_id == batch.run_id
+                && job.owner == batch.owner
+                && job.lease_epoch == batch.lease_epoch
+                && job.lease_expire_at > batch.now_ms
+                && job.state == TransferState::Planning
+        });
+        if !valid_owner {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(false);
+        }
+        for task in batch.tasks {
             insert_task(&tx, &task)?;
         }
         tx.commit().map_err(sqlite_err)?;

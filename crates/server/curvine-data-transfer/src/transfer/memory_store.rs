@@ -26,8 +26,8 @@ use parking_lot::Mutex;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlannedTasks, TransferRequeueUpdate, TransferStore,
-    TransferTaskStateUpdate,
+    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
+    TransferStore, TransferTaskStateUpdate,
 };
 
 #[derive(Default)]
@@ -625,7 +625,7 @@ impl TransferStore for MemoryTransferStore {
         Ok(())
     }
 
-    fn persist_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+    fn finish_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
         let mut inner = self.inner.lock();
         let valid_owner = inner.jobs.get(&update.job_id).is_some_and(|job| {
             job.run_id == update.run_id
@@ -636,10 +636,6 @@ impl TransferStore for MemoryTransferStore {
         });
         if !valid_owner {
             return Ok(false);
-        }
-        for task in update.tasks {
-            let key = (task.job_id.clone(), task.run_id, task.task_id.clone());
-            inner.tasks.entry(key).or_insert(task);
         }
         let job = inner
             .jobs
@@ -654,6 +650,58 @@ impl TransferStore for MemoryTransferStore {
         job.summary.message = update.message;
         job.summary.update_time = update.now_ms;
         job.updated_at = update.now_ms;
+        Ok(true)
+    }
+
+    fn clear_planned_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        now_ms: i64,
+        limit: usize,
+    ) -> FsResult<Option<usize>> {
+        let mut inner = self.inner.lock();
+        let valid_owner = inner.jobs.get(job_id).is_some_and(|job| {
+            job.run_id == run_id
+                && job.owner == owner
+                && job.lease_epoch == lease_epoch
+                && job.lease_expire_at > now_ms
+                && job.state == TransferState::Planning
+        });
+        if !valid_owner {
+            return Ok(None);
+        }
+        let keys: Vec<_> = inner
+            .tasks
+            .keys()
+            .filter(|(task_job_id, task_run_id, _)| task_job_id == job_id && *task_run_id == run_id)
+            .take(limit)
+            .cloned()
+            .collect();
+        for key in &keys {
+            inner.tasks.remove(key);
+        }
+        Ok(Some(keys.len()))
+    }
+
+    fn append_planned_tasks(&self, batch: TransferPlanBatch) -> FsResult<bool> {
+        let mut inner = self.inner.lock();
+        let valid_owner = inner.jobs.get(&batch.job_id).is_some_and(|job| {
+            job.run_id == batch.run_id
+                && job.owner == batch.owner
+                && job.lease_epoch == batch.lease_epoch
+                && job.lease_expire_at > batch.now_ms
+                && job.state == TransferState::Planning
+        });
+        if !valid_owner {
+            return Ok(false);
+        }
+        for task in batch.tasks {
+            let key = (task.job_id.clone(), task.run_id, task.task_id.clone());
+            inner.tasks.entry(key).or_insert(task);
+        }
         Ok(true)
     }
 

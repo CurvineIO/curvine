@@ -27,8 +27,8 @@ use super::sql_record::{job_record_json, task_record_json, SCHEMA_LOCK_WAIT_SECS
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlannedTasks, TransferRequeueUpdate, TransferStore,
-    TransferTaskStateUpdate,
+    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
+    TransferStore, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 5;
@@ -681,7 +681,7 @@ impl TransferStore for MysqlTransferStore {
         Ok(())
     }
 
-    fn persist_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+    fn finish_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
         let mut conn = self.conn()?;
         let mut tx = conn
             .start_transaction(TxOpts::default())
@@ -701,9 +701,6 @@ impl TransferStore for MysqlTransferStore {
                 return Ok(false);
             }
         };
-        for task in update.tasks {
-            insert_task(&mut tx, &task)?;
-        }
         job.state = TransferState::Dispatching;
         job.summary.total_files = update.total_files;
         job.summary.total_size = update.total_size;
@@ -716,6 +713,68 @@ impl TransferStore for MysqlTransferStore {
         let updated = exec_update_job(&mut tx, &job)?;
         tx.commit().map_err(mysql_err)?;
         Ok(updated)
+    }
+
+    fn clear_planned_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        now_ms: i64,
+        limit: usize,
+    ) -> FsResult<Option<usize>> {
+        let mut conn = self.conn()?;
+        let mut tx = conn
+            .start_transaction(TxOpts::default())
+            .map_err(mysql_err)?;
+        let valid_owner = select_job_by_id_for_update(&mut tx, job_id)?.is_some_and(|job| {
+            job.run_id == run_id
+                && job.owner == owner
+                && job.lease_epoch == lease_epoch
+                && job.lease_expire_at > now_ms
+                && job.state == TransferState::Planning
+        });
+        if !valid_owner {
+            tx.commit().map_err(mysql_err)?;
+            return Ok(None);
+        }
+        let removed = exec_affected(
+            &mut tx,
+            "delete from transfer_tasks
+             where job_id = :job_id and run_id = :run_id
+             limit :limit",
+            params! {
+                "job_id" => job_id,
+                "run_id" => run_id,
+                "limit" => limit as u64,
+            },
+        )?;
+        tx.commit().map_err(mysql_err)?;
+        Ok(Some(removed as usize))
+    }
+
+    fn append_planned_tasks(&self, batch: TransferPlanBatch) -> FsResult<bool> {
+        let mut conn = self.conn()?;
+        let mut tx = conn
+            .start_transaction(TxOpts::default())
+            .map_err(mysql_err)?;
+        let valid_owner = select_job_by_id_for_update(&mut tx, &batch.job_id)?.is_some_and(|job| {
+            job.run_id == batch.run_id
+                && job.owner == batch.owner
+                && job.lease_epoch == batch.lease_epoch
+                && job.lease_expire_at > batch.now_ms
+                && job.state == TransferState::Planning
+        });
+        if !valid_owner {
+            tx.commit().map_err(mysql_err)?;
+            return Ok(false);
+        }
+        for task in batch.tasks {
+            insert_task(&mut tx, &task)?;
+        }
+        tx.commit().map_err(mysql_err)?;
+        Ok(true)
     }
 
     fn update_task_state(&self, update: TransferTaskStateUpdate) -> FsResult<bool> {

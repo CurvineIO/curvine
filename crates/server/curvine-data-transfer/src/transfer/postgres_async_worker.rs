@@ -35,8 +35,8 @@ use std::time::{Duration, Instant};
 use super::pg_compat::CancelHandle;
 use super::SchedulingPriority;
 use super::{
-    PostgresTransferStore, TransferPlannedTasks, TransferRequeueUpdate, TransferStore,
-    TransferTaskStateUpdate,
+    PostgresTransferStore, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
+    TransferStore, TransferTaskStateUpdate,
 };
 
 struct Job {
@@ -53,9 +53,6 @@ fn run_before_deadline(deadline: Instant, run: impl FnOnce()) {
 const WORKER_COUNT: usize = 8;
 const QUEUE_CAPACITY: usize = 256;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Bulk planned-task persistence is one transaction for the whole plan.
-/// A million-row plan can legitimately exceed the interactive call timeout.
-const PLANNING_CALL_TIMEOUT: Duration = Duration::from_secs(600);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct AsyncPostgresWorker {
@@ -384,15 +381,31 @@ impl TransferStore for AsyncPostgresWorker {
     }
 
     fn insert_tasks(&self, tasks: Vec<TransferTaskRecord>) -> FsResult<()> {
-        self.call_with_timeout(PLANNING_CALL_TIMEOUT, move |store| {
-            store.insert_tasks(tasks)
+        self.call(move |store| store.insert_tasks(tasks))
+    }
+
+    fn finish_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+        self.call(move |store| store.finish_planned_tasks(update))
+    }
+
+    fn clear_planned_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        now_ms: i64,
+        limit: usize,
+    ) -> FsResult<Option<usize>> {
+        let job_id = job_id.to_owned();
+        let owner = owner.to_owned();
+        self.call(move |store| {
+            store.clear_planned_tasks(&job_id, run_id, &owner, lease_epoch, now_ms, limit)
         })
     }
 
-    fn persist_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
-        self.call_with_timeout(PLANNING_CALL_TIMEOUT, move |store| {
-            store.persist_planned_tasks(update)
-        })
+    fn append_planned_tasks(&self, batch: TransferPlanBatch) -> FsResult<bool> {
+        self.call(move |store| store.append_planned_tasks(batch))
     }
 
     fn update_task_state(&self, update: TransferTaskStateUpdate) -> FsResult<bool> {

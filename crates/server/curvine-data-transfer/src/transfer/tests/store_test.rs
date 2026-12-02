@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{MemoryTransferStore, TransferStore, TransferTaskStateUpdate};
+use super::{MemoryTransferStore, TransferPlanBatch, TransferStore, TransferTaskStateUpdate};
 use curvine_model::{
     TransferCommand, TransferJobRecord, TransferKind, TransferListFilter, TransferProgress,
     TransferState, TransferTaskRecord, TransferTaskState,
@@ -521,5 +521,60 @@ mod sqlite {
             .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 1)
             .unwrap();
         assert_eq!(pending[0].retry_count, 1);
+    }
+
+    #[test]
+    fn plan_batches_clear_old_rows_and_append_without_publishing() {
+        let mut job = job(TransferKind::Load);
+        job.state = TransferState::Planning;
+        job.owner = "owner".into();
+        job.lease_epoch = 1;
+        job.lease_expire_at = 10_000;
+        let store = MemoryTransferStore::new();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+
+        let mut old = task(&job);
+        old.task_id = "old".into();
+        store.insert_tasks(vec![old]).unwrap();
+        assert_eq!(
+            store
+                .clear_planned_tasks("job-1", job.run_id, "owner", 1, 100, 10)
+                .unwrap(),
+            Some(1)
+        );
+        assert!(store
+            .list_transfer_tasks("job-1", job.run_id)
+            .unwrap()
+            .is_empty());
+
+        let mut new = task(&job);
+        new.task_id = "new".into();
+        assert!(store
+            .append_planned_tasks(TransferPlanBatch {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: "owner".into(),
+                lease_epoch: 1,
+                tasks: vec![new],
+                now_ms: 100,
+            })
+            .unwrap());
+        assert_eq!(
+            store
+                .list_transfer_tasks("job-1", job.run_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.get_transfer("job-1").unwrap().unwrap().state,
+            TransferState::Planning
+        );
+        assert_eq!(
+            store
+                .clear_planned_tasks("job-1", job.run_id, "other", 1, 100, 10)
+                .unwrap(),
+            None
+        );
     }
 }
