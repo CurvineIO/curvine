@@ -71,6 +71,13 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
         // session is still starting are buffered by the watch and handled in
         // FuseSession::run. Must stay inside block_on: the Tokio signal driver has
         // to exist before a signal stream can be created.
+        //
+        // Deferring them is deliberate. Aborting the startup on a signal instead
+        // would drop the futures that own the already reopened fds, and with them
+        // the only handle needed to unmount, so the mount would be dead at once
+        // rather than recoverable. A startup that hangs is bounded by the launcher,
+        // which escalates SIGTERM to SIGKILL after GRACEFULLY_TIMEOUT
+        // (build/bin/launch-process.sh).
         let signals = SignalWatch::install()?;
 
         let fs = CurvineFileSystem::new(cluster_conf, fuse_rt.clone())?;
