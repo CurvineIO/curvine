@@ -187,11 +187,12 @@ async fn mutual_tls_and_reflection_require_a_trusted_identity() {
     let Some(MessageResponse::ListServicesResponse(list)) = response.message_response else {
         panic!("expected service list")
     };
-    assert!(list.service.iter().any(|s| s.name == "proto.MasterService"));
-    assert!(!list
-        .service
-        .iter()
-        .any(|s| s.name == "proto.BlockDataService"));
+    // Pin the exact advertised set instead of checking one absent name: this
+    // listener exposes only the master control service, so any addition (for
+    // example a block-data service) fails the test rather than passing because
+    // the checked name cannot exist.
+    let advertised: Vec<_> = list.service.iter().map(|s| s.name.clone()).collect();
+    assert_eq!(advertised, ["proto.MasterService"]);
     let response = stream.message().await.unwrap().unwrap();
     let Some(MessageResponse::FileDescriptorResponse(file)) = response.message_response else {
         panic!("expected service descriptor");

@@ -64,8 +64,12 @@ pub fn from_detail(detail: &FsErrorDetail) -> Option<FsError> {
         return valid_legacy_error(bytes, detail.kind)
             .then(|| FsError::decode(BytesMut::from(bytes)));
     }
-    // Other language implementations need only send kind and message.
-    if !(1..=36).contains(&detail.kind) && detail.kind != ErrorKind::Common as i32 {
+    // Other language implementations need only send kind and message. Accept
+    // any kind the enum defines via a round-trip: unknown values fall back to
+    // `Common` and no longer map to themselves, while variants added to
+    // `ErrorKind` are accepted without editing a numeric bound here.
+    let kind = ErrorKind::from(detail.kind);
+    if kind as i32 != detail.kind {
         return None;
     }
     let message = detail.message.as_bytes();
@@ -131,6 +135,64 @@ mod tests {
             legacy_error: None,
         };
         assert!(from_detail(&detail).unwrap().retry_master());
+    }
+
+    #[test]
+    fn language_neutral_detail_accepts_every_defined_kind() {
+        for kind in 1..=ErrorKind::Decode as i32 {
+            let detail = FsErrorDetail {
+                r#type: DETAIL_TYPE.into(),
+                kind,
+                message: "domain error".into(),
+                legacy_error: None,
+            };
+            // The kind is recognized; kinds that decode into a shared FsError
+            // variant (e.g. Timeout -> IO) keep their message but not the kind.
+            assert!(from_detail(&detail).is_some());
+        }
+        let detail = FsErrorDetail {
+            r#type: DETAIL_TYPE.into(),
+            kind: ErrorKind::Common as i32,
+            message: "domain error".into(),
+            legacy_error: None,
+        };
+        assert!(from_detail(&detail).is_some());
+    }
+
+    #[test]
+    fn language_neutral_detail_restores_kinds_added_after_the_legacy_bound() {
+        for kind in [
+            ErrorKind::SnapshotNotReady,
+            ErrorKind::Encode,
+            ErrorKind::Decode,
+        ] {
+            let detail = FsErrorDetail {
+                r#type: DETAIL_TYPE.into(),
+                kind: kind as i32,
+                message: "domain error".into(),
+                legacy_error: None,
+            };
+            assert_eq!(from_detail(&detail).unwrap().kind() as i32, kind as i32);
+        }
+    }
+
+    #[test]
+    fn language_neutral_detail_rejects_unknown_kinds() {
+        for kind in [
+            0,
+            -1,
+            ErrorKind::Decode as i32 + 1,
+            ErrorKind::Common as i32 + 1,
+            i32::MAX,
+        ] {
+            let detail = FsErrorDetail {
+                r#type: DETAIL_TYPE.into(),
+                kind,
+                message: "domain error".into(),
+                legacy_error: None,
+            };
+            assert!(from_detail(&detail).is_none());
+        }
     }
 
     #[test]
