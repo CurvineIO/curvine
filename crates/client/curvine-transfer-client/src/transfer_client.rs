@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use curvine_config::ClusterConf;
 use curvine_error::{FsError, FsResult};
+use curvine_fs_api::RpcCode;
 use curvine_model::{
     TransferCommand, TransferKind, TransferState, TransferTaskReportInfo, TransferTaskResult,
     WorkerTaskProgress, WorkerTaskState,
@@ -33,6 +34,7 @@ use curvine_proto::{
     SubmitTransferResponse, TransferProgressProto, TransferTaskReportRequest,
     TransferTaskReportResponse, WatchTransferRequest, WatchTransferResponse,
 };
+use curvine_rpc::client::ClusterConnector;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use futures::{stream::FuturesUnordered, StreamExt};
 use tonic::transport::{Channel, Endpoint};
@@ -49,6 +51,7 @@ pub struct TransferClient {
 }
 
 struct TransferGrpcClient {
+    legacy: Option<ClusterConnector>,
     endpoints: Vec<Endpoint>,
     channels: tokio::sync::OnceCell<Vec<Vec<Channel>>>,
     conn_size: usize,
@@ -102,9 +105,19 @@ impl TransferClient {
             request_timeout: Some(Duration::from_millis(conf.rpc_timeout_ms)),
             ..Default::default()
         };
+        let legacy = conf
+            .grpc
+            .use_legacy_orpc
+            .then(|| ClusterConnector::with_rt(conf.clone(), rt.clone()));
         for endpoint in endpoints {
             let address = NodeAddr::from_str(endpoint)?;
-            let uri = conf.grpc.uri(&address.addr.hostname, address.addr.port);
+            if let Some(connector) = &legacy {
+                connector.add_node(address.clone())?;
+            }
+            let uri = conf.grpc.uri(
+                &address.addr.hostname,
+                conf.grpc.control_port(address.addr.port)?,
+            );
             let tls = conf
                 .grpc
                 .client_tls(&address.addr.hostname)
@@ -117,6 +130,7 @@ impl TransferClient {
         }
         Ok(Self {
             inner: Arc::new(TransferGrpcClient {
+                legacy,
                 endpoints: grpc_endpoints,
                 channels: tokio::sync::OnceCell::new(),
                 preferred: AtomicUsize::new(usize::MAX),
@@ -129,12 +143,16 @@ impl TransferClient {
         })
     }
 
-    async fn call<Q, R, F, Fut>(&self, request: Q, call: F) -> FsResult<R>
+    async fn call<Q, R, F, Fut>(&self, code: RpcCode, request: Q, call: F) -> FsResult<R>
     where
-        Q: Clone,
+        Q: prost::Message + Default + Clone,
+        R: prost::Message + Default,
         F: Fn(TransferServiceClient<Channel>, Q) -> Fut,
         Fut: Future<Output = Result<Response<R>, Status>>,
     {
+        if let Some(connector) = &self.inner.legacy {
+            return connector.proto_rpc::<_, _, FsError>(code, request).await;
+        }
         let channels = self
             .inner
             .channels
@@ -217,7 +235,8 @@ impl TransferClient {
         timeout: Duration,
     ) -> Result<R, (bool, FsError)>
     where
-        Q: Clone,
+        Q: prost::Message + Default + Clone,
+        R: prost::Message + Default,
         F: Fn(TransferServiceClient<Channel>, Q) -> Fut,
         Fut: Future<Output = Result<Response<R>, Status>>,
     {
@@ -261,7 +280,7 @@ impl TransferClient {
                 TRANSFER_FILES_PROTOCOL_VERSION
             }),
         };
-        self.call(req, |mut client, req| async move {
+        self.call(RpcCode::SubmitTransfer, req, |mut client, req| async move {
             client.submit_transfer(req).await
         })
         .await
@@ -282,9 +301,11 @@ impl TransferClient {
             page_token: None,
             include_tasks: Some(false),
         };
-        self.call(req, |mut client, req| async move {
-            client.get_transfer_status(req).await
-        })
+        self.call(
+            RpcCode::GetTransferStatus,
+            req,
+            |mut client, req| async move { client.get_transfer_status(req).await },
+        )
         .await
     }
 
@@ -292,7 +313,7 @@ impl TransferClient {
         let req = RetryTransferRequest {
             job_id: job_id.as_ref().to_string(),
         };
-        self.call(req, |mut client, req| async move {
+        self.call(RpcCode::RetryTransfer, req, |mut client, req| async move {
             client.retry_transfer(req).await
         })
         .await
@@ -310,9 +331,11 @@ impl TransferClient {
             page_token,
             include_tasks: None,
         };
-        self.call(req, |mut client, req| async move {
-            client.get_transfer_status(req).await
-        })
+        self.call(
+            RpcCode::GetTransferStatus,
+            req,
+            |mut client, req| async move { client.get_transfer_status(req).await },
+        )
         .await
     }
 
@@ -336,7 +359,7 @@ impl TransferClient {
             tenant,
             path,
         };
-        self.call(req, |mut client, req| async move {
+        self.call(RpcCode::ListTransfers, req, |mut client, req| async move {
             client.list_transfers(req).await
         })
         .await
@@ -351,9 +374,11 @@ impl TransferClient {
             page_size,
             page_token,
         };
-        self.call(req, |mut client, req| async move {
-            client.list_transfer_tenants(req).await
-        })
+        self.call(
+            RpcCode::ListTransferTenants,
+            req,
+            |mut client, req| async move { client.list_transfer_tenants(req).await },
+        )
         .await
     }
 
@@ -370,7 +395,7 @@ impl TransferClient {
             page_size,
             page_token,
         };
-        self.call(req, |mut client, req| async move {
+        self.call(RpcCode::WatchTransfer, req, |mut client, req| async move {
             client.watch_transfer(req).await
         })
         .await
@@ -385,7 +410,7 @@ impl TransferClient {
             job_id: job_id.as_ref().to_string(),
             run_id,
         };
-        self.call(req, |mut client, req| async move {
+        self.call(RpcCode::CancelTransfer, req, |mut client, req| async move {
             client.cancel_transfer(req).await
         })
         .await
@@ -435,9 +460,11 @@ impl TransferClient {
             result_size,
         };
         let response: TransferTaskReportResponse = self
-            .call(req, |mut client, req| async move {
-                client.report_transfer_task(req).await
-            })
+            .call(
+                RpcCode::ReportTransferTask,
+                req,
+                |mut client, req| async move { client.report_transfer_task(req).await },
+            )
             .await?;
         Ok(response.accepted)
     }

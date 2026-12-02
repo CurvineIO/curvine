@@ -23,7 +23,7 @@ use curvine_fault::FaultHttpControl;
 use curvine_net::net::ConnState;
 use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_rpc::handler::{HandlerService, LimitConf};
-use curvine_rpc::server::{ServerMonitor, ServerStateListener};
+use curvine_rpc::server::{RpcServer, ServerMonitor, ServerStateListener};
 use curvine_runtime::common::{LocalTime, Logger};
 use curvine_runtime::runtime::{AsyncRuntime, GroupExecutor, RpcRuntime, Runtime};
 use curvine_web::server::{WebHandlerService, WebServer};
@@ -298,7 +298,11 @@ impl Master {
             Some(service) => service,
             None => return err_box!("master rpc server is not initialized"),
         };
-        let port = service.conf.master.rpc_port;
+        let port = service
+            .conf
+            .master
+            .grpc
+            .control_port(service.conf.master.rpc_port)?;
         let hostname = std::env::var("ORPC_BIND_HOSTNAME")
             .unwrap_or_else(|_| service.conf.master.hostname.clone());
         let listener = match curvine_net::net::NetUtils::take_held_listener(port) {
@@ -359,6 +363,19 @@ impl Master {
                     builder = builder.with_service_name("proto.TransferService");
                 }
                 Some(builder.build_v1alpha()?)
+            } else {
+                None
+            };
+            let legacy = if service.conf.master.grpc.dual_port_offset.is_some() {
+                Some(
+                    RpcServer::with_rt(
+                        rt.clone(),
+                        service.conf.master_server_conf(),
+                        service.clone(),
+                    )
+                    .start_companion(service.conf.master.grpc.legacy_tunnel_port)
+                    .await?,
+                )
             } else {
                 None
             };
@@ -423,6 +440,11 @@ impl Master {
                     transfer.shutdown();
                 }
                 task_monitor.advance_shutdown();
+                if let Some(legacy) = legacy {
+                    if let Err(error) = legacy.stop().await {
+                        error!("master ORPC shutdown: {error}");
+                    }
+                }
                 tracker.shutdown();
                 tracker.wait_drained().await;
                 task_monitor.advance_stop();

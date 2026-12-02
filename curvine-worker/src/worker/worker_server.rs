@@ -48,6 +48,7 @@ static WORKER_METRICS: OnceCell<WorkerMetrics> = OnceCell::new();
 
 #[derive(Clone)]
 pub struct WorkerService {
+    legacy_control: bool,
     store: BlockStore,
     conf: ClusterConf,
     task_manager: Arc<TaskManager>,
@@ -115,6 +116,8 @@ impl WorkerService {
         );
 
         let ws = Self {
+            legacy_control: conf.worker.grpc.dual_port_offset.is_some()
+                && conf.worker.grpc.legacy_tunnel_port.is_none(),
             store,
             conf: conf.clone(),
             task_manager: Arc::new(task_manager),
@@ -148,6 +151,7 @@ impl HandlerService for WorkerService {
             .map(|state| state.remote_addr.to_string())
             .unwrap_or_default();
         WorkerHandler {
+            legacy_control: self.legacy_control,
             store: self.store.clone(),
             handler: FastMutex::new(None),
             connection_peer: FastMutex::new(ConnectionPeer::Unknown),
@@ -263,6 +267,7 @@ impl Worker {
             info!("SPDK disabled (not compiled)");
         }
 
+        conf.worker.grpc.validate_legacy(true)?;
         let rt = Arc::new(conf.worker_server_conf().create_runtime());
         let worker_session_id = Utils::uuid();
         let service: WorkerService =
@@ -383,10 +388,32 @@ impl Worker {
                 .await
                 .map_err(|error| CommonError::from(error.to_string()))??;
             let address = listener.local_addr()?;
-            Ok::<_, CommonError>((transport, grpc_server, reflection, listener, address))
+            let legacy = if let Some(port) = grpc_config.legacy_tunnel_port {
+                let mut tunnel_service = service.clone();
+                tunnel_service.legacy_control = true;
+                Some(
+                    RpcServer::with_rt(
+                        rt.clone(),
+                        service.conf.worker_server_conf(),
+                        tunnel_service,
+                    )
+                    .start_companion(Some(port))
+                    .await?,
+                )
+            } else {
+                None
+            };
+            Ok::<_, CommonError>((
+                transport,
+                grpc_server,
+                reflection,
+                listener,
+                address,
+                legacy,
+            ))
         }
         .await;
-        let (transport, mut grpc_server, reflection, listener, address) = match setup {
+        let (transport, mut grpc_server, reflection, listener, address, legacy) = match setup {
             Ok(setup) => setup,
             Err(error) => {
                 // Run the normal cleanup hooks without ever binding the data
@@ -467,6 +494,11 @@ impl Worker {
             stop_orpc.send_replace(true);
             tracker.shutdown();
             tracker.wait_drained().await;
+            if let Some(legacy) = legacy {
+                if let Err(error) = legacy.stop().await {
+                    log::error!("worker legacy tunnel shutdown: {error}");
+                }
+            }
             let _ = done_tx.send(());
         });
         // The server signals gRPC shutdown before draining ORPC requests;

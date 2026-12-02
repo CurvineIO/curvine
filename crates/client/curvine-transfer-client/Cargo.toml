@@ -25,6 +25,7 @@ log = { workspace = true }
 bincode = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+prost = { workspace = true }
 
 [features]
 default = []

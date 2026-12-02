@@ -24,7 +24,7 @@ use curvine_net::net::ConnState;
 use curvine_net::net::NetUtils;
 use curvine_proto::transfer_service_server::TransferServiceServer;
 use curvine_rpc::handler::HandlerService;
-use curvine_rpc::server::{ServerConf, ServerMonitor, ServerStateListener};
+use curvine_rpc::server::{RpcServer, ServerConf, ServerMonitor, ServerStateListener};
 use curvine_runtime::common::Logger;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_web::server::{WebHandlerService, WebServer};
@@ -250,8 +250,9 @@ impl TransferServer {
             self.cluster_cache.refresh().await?;
             let hostname = std::env::var("ORPC_BIND_HOSTNAME")
                 .unwrap_or_else(|_| self.rpc_conf.hostname.clone());
-            let address = format!("{}:{}", hostname, self.rpc_conf.port);
-            let listener = match NetUtils::take_held_listener(self.rpc_conf.port) {
+            let port = self.rpc_conf.grpc.control_port(self.rpc_conf.port)?;
+            let address = format!("{}:{}", hostname, port);
+            let listener = match NetUtils::take_held_listener(port) {
                 Some(listener) => {
                     listener.set_nonblocking(true)?;
                     tokio::net::TcpListener::from_std(listener)?
@@ -279,6 +280,9 @@ impl TransferServer {
             } else { None };
             let transport = curvine_rpc::grpc::TransportConfig::default();
             let mut grpc_server = transport.server(tls.as_ref())?;
+            let legacy = if self.rpc_conf.grpc.dual_port_offset.is_some() {
+                Some(RpcServer::with_rt(self.rpc_rt.clone(), self.rpc_conf.clone(), self.rpc_service.clone()).start_companion(self.rpc_conf.grpc.legacy_tunnel_port).await?)
+            } else { None };
             monitor.advance_running();
             ready.store(true, Ordering::Relaxed);
             self.rpc_rt.spawn(async move {
@@ -322,6 +326,9 @@ impl TransferServer {
                 stop.store(true, Ordering::Relaxed);
                 tracker.shutdown();
                 tracker.wait_drained().await;
+                if let Some(legacy) = legacy {
+                    if let Err(error) = legacy.stop().await { log::error!("transfer ORPC shutdown: {error}"); }
+                }
                 task_monitor.advance_stop();
             });
             info!("Starting curvine-transfer gRPC server on {}", address);

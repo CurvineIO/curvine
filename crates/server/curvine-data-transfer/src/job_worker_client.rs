@@ -19,6 +19,7 @@ use curvine_fs_api::RpcCode;
 use curvine_model::{TransferKind, TransferTaskInfo};
 use curvine_proto::worker_control_service_client::WorkerControlServiceClient;
 use curvine_proto::*;
+use curvine_rpc::client::RpcClient;
 use curvine_runtime::common::SerdeUtils;
 use curvine_runtime::common::Utils;
 use prost::Message as PMessage;
@@ -41,14 +42,27 @@ pub(crate) fn legacy_load_task_request(
 
 #[derive(Clone)]
 pub struct JobWorkerClient {
-    client: Channel,
+    client: WorkerTransport,
     timeout: Duration,
 }
 
+#[derive(Clone)]
+enum WorkerTransport {
+    Grpc(Channel),
+    Orpc(RpcClient),
+}
+
 impl JobWorkerClient {
+    pub fn with_orpc(client: RpcClient, timeout: Duration) -> Self {
+        Self {
+            client: WorkerTransport::Orpc(client),
+            timeout,
+        }
+    }
+
     pub(crate) fn with_grpc(channel: Channel, timeout: Duration) -> Self {
         Self {
-            client: channel,
+            client: WorkerTransport::Grpc(channel),
             timeout,
         }
     }
@@ -88,7 +102,14 @@ impl JobWorkerClient {
         R: PMessage + Default,
     {
         {
-            let mut client = WorkerControlServiceClient::new(self.client.clone())
+            let channel = match &self.client {
+                WorkerTransport::Orpc(client) => {
+                    return curvine_rpc::RpcUtils::proto_rpc(client, self.timeout, code, header)
+                        .await
+                }
+                WorkerTransport::Grpc(channel) => channel.clone(),
+            };
+            let mut client = WorkerControlServiceClient::new(channel)
                 .max_decoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES);
             let bytes = header.encode_to_vec();

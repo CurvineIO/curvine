@@ -260,6 +260,12 @@ impl JournalConf {
         if self.rpc_port == self.snapshot_rpc_port {
             return err_box!("journal.snapshot_rpc_port must differ from journal.rpc_port");
         }
+        self.grpc.validate_legacy(true)?;
+        if self.grpc.dual_port_offset.is_some()
+            && self.grpc.control_port(self.rpc_port)? == self.snapshot_rpc_port
+        {
+            return err_box!("journal gRPC and snapshot listeners must have different ports");
+        }
         if self.snapshot_read_chunk_size == 0 {
             return err_box!("journal.snapshot_read_chunk_size must be greater than zero");
         }
@@ -275,7 +281,7 @@ impl JournalConf {
         let mut endpoints = std::collections::HashSet::new();
         for peer in &self.journal_addrs {
             let port = peer.snapshot_port.unwrap_or(self.snapshot_rpc_port);
-            if port == 0 || port == peer.port {
+            if port == 0 || port == peer.port || port == self.grpc.control_port(peer.port)? {
                 return err_box!(
                     "journal peer {} snapshot_port must be nonzero and differ from its Raft port",
                     peer.id

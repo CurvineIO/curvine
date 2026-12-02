@@ -57,6 +57,7 @@ impl ConnectionPeer {
 }
 
 pub struct WorkerHandler {
+    pub legacy_control: bool,
     pub store: BlockStore,
     pub handler: FastMutex<Option<BlockHandler>>,
     pub task_manager: Arc<TaskManager>,
@@ -91,6 +92,9 @@ impl MessageHandler for WorkerHandler {
                 | RpcCode::WriteBlocksBatch
                 | RpcCode::WriteReplicationBlock
         ) {
+            if self.legacy_control {
+                return self.handle_control(msg);
+            }
             return err_box!("worker ORPC endpoint accepts block data operations only");
         }
         self.before_dispatch(msg)?;
@@ -145,7 +149,7 @@ impl WorkerHandler {
         Ok(())
     }
 
-    /// The gRPC control listener calls this directly; it is not reachable via ORPC.
+    /// Both listeners use the same control dispatch during an explicit rolling upgrade.
     pub(crate) fn handle_control(&self, msg: &Message) -> FsResult<Message> {
         self.before_dispatch(msg)?;
         match RpcCode::from(msg.code()) {

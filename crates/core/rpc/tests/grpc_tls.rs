@@ -20,6 +20,7 @@ fn config(fixtures: &TlsFixtures) -> GrpcConfig {
         domain_name: "localhost".into(),
         require_client_auth: true,
         enable_reflection: true,
+        ..Default::default()
     }
 }
 

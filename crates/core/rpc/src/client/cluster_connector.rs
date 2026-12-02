@@ -166,7 +166,9 @@ impl ClusterConnector {
         remaining: &HashMap<u64, Arc<NodeAddr>>,
     ) {
         if !remaining.values().any(|peer| peer.addr() == addr) {
-            factory.remove(addr);
+            if let Ok(endpoint) = factory.conf().grpc.legacy_endpoint(addr) {
+                factory.remove(&endpoint);
+            }
         }
     }
 
@@ -214,12 +216,19 @@ impl ClusterConnector {
 
     pub async fn get_client_with_id(&self, id: u64) -> IOResult<RpcClient> {
         let addr = self.get_addr(id)?;
-        self.factory.get(&addr.addr).await
+        self.factory
+            .get(self.conf().grpc.legacy_endpoint(&addr.addr)?.as_ref())
+            .await
     }
 
     pub async fn create_client_with_id(&self, id: u64, buffer: bool) -> IOResult<RpcClient> {
         let addr = self.get_addr(id)?;
-        self.factory.create(&addr.addr, buffer).await
+        self.factory
+            .create(
+                self.conf().grpc.legacy_endpoint(&addr.addr)?.as_ref(),
+                buffer,
+            )
+            .await
     }
 
     pub fn get_addr(&self, id: u64) -> IOResult<Arc<NodeAddr>> {
@@ -315,7 +324,12 @@ impl ClusterConnector {
             ));
         }
 
-        let client = match self.factory.get(&peer.addr).await {
+        let endpoint = self
+            .conf()
+            .grpc
+            .legacy_endpoint(&peer.addr)
+            .map_err(|e| (false, E::from(IOError::from(e))))?;
+        let client = match self.factory.get(&endpoint).await {
             Err(e) => return Err((true, e.into())),
             Ok(v) => v,
         };
@@ -328,7 +342,7 @@ impl ClusterConnector {
 
             Err(e) => {
                 client.set_closed();
-                self.factory.remove_client(&peer.addr, &client);
+                self.factory.remove_client(&endpoint, &client);
                 Err((true, e.into()))
             }
         }
@@ -364,7 +378,12 @@ impl ClusterConnector {
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
-        let client = match tokio::time::timeout_at(deadline, self.factory.get(&peer.addr)).await {
+        let endpoint = self
+            .conf()
+            .grpc
+            .legacy_endpoint(&peer.addr)
+            .map_err(|e| (false, E::from(IOError::from(e))))?;
+        let client = match tokio::time::timeout_at(deadline, self.factory.get(&endpoint)).await {
             Ok(Ok(client)) => client,
             Ok(Err(error)) => return Err((true, error.into())),
             Err(_) => {
@@ -386,12 +405,12 @@ impl ClusterConnector {
             },
             Ok(Err(error)) => {
                 client.set_closed();
-                self.factory.remove_client(&peer.addr, &client);
+                self.factory.remove_client(&endpoint, &client);
                 Err((true, error.into()))
             }
             Err(_) => {
                 client.set_closed();
-                self.factory.remove_client(&peer.addr, &client);
+                self.factory.remove_client(&endpoint, &client);
                 Err((
                     true,
                     IOError::create(format!(

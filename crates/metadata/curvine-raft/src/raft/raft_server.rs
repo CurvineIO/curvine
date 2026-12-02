@@ -93,11 +93,12 @@ impl RaftServer {
         } else {
             None
         };
-        let listener = if let Some(listener) = NetUtils::take_held_listener(self.port) {
+        let grpc_port = self.grpc.control_port(self.port)?;
+        let listener = if let Some(listener) = NetUtils::take_held_listener(grpc_port) {
             listener.set_nonblocking(true)?;
             tokio::net::TcpListener::from_std(listener)?
         } else {
-            tokio::net::TcpListener::bind((self.hostname.as_str(), self.port)).await?
+            tokio::net::TcpListener::bind((self.hostname.as_str(), grpc_port)).await?
         };
 
         // Snapshot transfers use a connection-local ORPC handler on their own
@@ -109,6 +110,29 @@ impl RaftServer {
         snapshot_conf.enable_send_file = false;
         snapshot_conf.pipe_pool_init_cap = 0;
         snapshot_conf.pipe_pool_max_cap = 0;
+        let service = Arc::new(self.service);
+        let legacy = if self.grpc.dual_port_offset.is_some() {
+            let mut conf = snapshot_conf.clone();
+            conf.port = self.port;
+            conf.name = "curvine-journal-legacy".into();
+            Some(
+                RpcServer::with_rt(
+                    self.rt.clone(),
+                    conf,
+                    LegacyRaftService {
+                        control: service.clone(),
+                        snapshot: SnapshotService {
+                            chunk_size: self.conf.snapshot_read_chunk_size,
+                            root: self.snapshot_root.clone(),
+                        },
+                    },
+                )
+                .start_companion(self.grpc.legacy_tunnel_port)
+                .await?,
+            )
+        } else {
+            None
+        };
         let snapshot_server = RpcServer::with_rt(
             self.rt.clone(),
             snapshot_conf,
@@ -123,7 +147,6 @@ impl RaftServer {
         let monitor = Arc::new(ServerMonitor::new());
         let status = monitor.new_listener();
         let state = monitor.clone();
-        let service = Arc::new(self.service);
         let (health, health_service) = curvine_rpc::grpc::health_reporter();
         health
             .set_serving::<crate::proto::raft::raft_service_server::RaftServiceServer<
@@ -183,6 +206,9 @@ impl RaftServer {
             if let Err(error) = snapshot_listener.wait_stop().await {
                 log::error!("Raft snapshot shutdown failed: {}", error);
             }
+            if let Some(legacy) = legacy {
+                if let Err(error) = legacy.stop().await { log::error!("journal ORPC shutdown: {error}"); }
+            }
             state.advance_stop();
         });
         Ok(status)
@@ -231,6 +257,40 @@ impl HandlerService for SnapshotService {
                 self.root.clone(),
             )),
         }
+    }
+}
+
+// Old peers use the journal port for both consensus and snapshot chunks.
+struct LegacyRaftService {
+    control: Arc<RaftService>,
+    snapshot: SnapshotService,
+}
+
+impl HandlerService for LegacyRaftService {
+    type Item = LegacyRaftHandler;
+    fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
+        LegacyRaftHandler {
+            control: self.control.get_message_handler(None),
+            snapshot: self.snapshot.get_message_handler(None),
+        }
+    }
+}
+
+struct LegacyRaftHandler {
+    control: RaftHandler,
+    snapshot: SnapshotHandler,
+}
+
+impl MessageHandler for LegacyRaftHandler {
+    type Error = RaftError;
+    fn is_sync(&self, msg: &Message) -> bool {
+        RaftCode::from(msg.code()) == RaftCode::SnapshotDownload
+    }
+    fn handle(&self, msg: &Message) -> RaftResult<Message> {
+        self.snapshot.handle(msg)
+    }
+    async fn async_handle(&self, msg: Message) -> RaftResult<Message> {
+        self.control.async_handle(msg).await
     }
 }
 

@@ -1332,7 +1332,7 @@ impl FsClient {
                             match self
                                 .context
                                 .grpc_master
-                                .attempt_peer(peer.id, &follower_msg, follower_budget)
+                                .attempt_peer(peer.id, follower_msg.into_arc(), follower_budget)
                                 .await
                             {
                                 Ok(response) => return Ok(response),
@@ -1464,7 +1464,7 @@ impl FsClient {
         }
         self.context
             .grpc_master
-            .attempt_peer(peer_id, &msg, remaining)
+            .attempt_peer(peer_id, msg, remaining)
             .await
     }
 

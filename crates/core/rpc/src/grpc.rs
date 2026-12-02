@@ -40,6 +40,18 @@ pub use tonic_reflection as reflection;
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GrpcConfig {
+    /// During a rolling upgrade, keep ORPC on each original control
+    /// port and serve gRPC at the original port plus this offset. Worker
+    /// control already has a dedicated advertised port.
+    pub dual_port_offset: Option<u16>,
+    /// Explicitly send control requests over ORPC while upgrading or rolling back.
+    pub use_legacy_orpc: bool,
+    /// Backend for a separately authenticated network tunnel. This listener
+    /// always binds IPv4 loopback, independent of ORPC_BIND_HOSTNAME.
+    pub legacy_tunnel_port: Option<u16>,
+    /// Logical ORPC peer addresses mapped to local authenticated tunnel ports.
+    /// Once configured, every legacy control destination must be in the map.
+    pub legacy_tunnels: std::collections::BTreeMap<String, u16>,
     pub tls_enabled: bool,
     pub ca_cert_path: String,
     /// Server-side client trust CA; defaults to `ca_cert_path`.
@@ -54,6 +66,73 @@ pub struct GrpcConfig {
 }
 
 impl GrpcConfig {
+    /// Validate legacy use without loading certificate files on hot paths.
+    pub fn validate_legacy(&self, server: bool) -> std::io::Result<()> {
+        if self.dual_port_offset == Some(0) {
+            return Err(std::io::Error::other("dual_port_offset must be positive"));
+        }
+        if self.legacy_tunnel_port == Some(0) || self.legacy_tunnels.values().any(|&p| p == 0) {
+            return Err(std::io::Error::other(
+                "legacy tunnel ports must be positive",
+            ));
+        }
+        if server && self.legacy_tunnel_port.is_some() && self.dual_port_offset.is_none() {
+            return Err(std::io::Error::other(
+                "legacy_tunnel_port requires dual_port_offset",
+            ));
+        }
+        if self.tls_enabled {
+            if server && self.dual_port_offset.is_some() && self.legacy_tunnel_port.is_none() {
+                return Err(std::io::Error::other(
+                    "TLS dual mode requires a loopback legacy_tunnel_port",
+                ));
+            }
+            if self.use_legacy_orpc && self.legacy_tunnels.is_empty() {
+                return Err(std::io::Error::other(
+                    "TLS fallback requires a legacy_tunnels entry for each control peer",
+                ));
+            }
+        } else if self.use_legacy_orpc || (server && self.dual_port_offset.is_some()) {
+            self.check_disabled()?;
+        }
+        Ok(())
+    }
+
+    pub fn legacy_endpoint<'a>(
+        &self,
+        peer: &'a curvine_net::net::InetAddr,
+    ) -> std::io::Result<std::borrow::Cow<'a, curvine_net::net::InetAddr>> {
+        use std::borrow::Cow;
+        if self.legacy_tunnels.is_empty() {
+            if self.use_legacy_orpc && self.tls_enabled {
+                return Err(std::io::Error::other(
+                    "legacy control requires a local tunnel",
+                ));
+            }
+            return Ok(Cow::Borrowed(peer));
+        }
+        let port = self.legacy_tunnels.get(&peer.to_string()).ok_or_else(|| {
+            std::io::Error::other(format!("no authenticated tunnel configured for {peer}"))
+        })?;
+        if *port == 0 {
+            return Err(std::io::Error::other("invalid local tunnel port"));
+        }
+        Ok(Cow::Owned(curvine_net::net::InetAddr::new(
+            "127.0.0.1",
+            *port,
+        )))
+    }
+
+    pub fn control_port(&self, port: u16) -> std::io::Result<u16> {
+        match self.dual_port_offset {
+            Some(0) => Err(std::io::Error::other("dual_port_offset must be positive")),
+            Some(offset) => port.checked_add(offset).ok_or_else(|| {
+                std::io::Error::other("gRPC control port exceeds 65535 with dual_port_offset")
+            }),
+            None => Ok(port),
+        }
+    }
+
     /// Construct an HTTP URI with the correct scheme and IPv6 authority.
     pub fn uri(&self, host: &str, port: u16) -> String {
         let host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
@@ -66,6 +145,7 @@ impl GrpcConfig {
     }
 
     pub fn client_tls(&self, host: &str) -> std::io::Result<Option<ClientTls>> {
+        self.validate_legacy(false)?;
         if !self.tls_enabled {
             self.check_disabled()?;
             return Ok(None);
@@ -106,6 +186,7 @@ impl GrpcConfig {
     }
 
     pub fn server_tls(&self) -> std::io::Result<Option<ServerTls>> {
+        self.validate_legacy(true)?;
         if !self.tls_enabled {
             self.check_disabled()?;
             return Ok(None);
@@ -378,5 +459,55 @@ mod tests {
             request_mode(&request).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
+    }
+}
+
+#[cfg(test)]
+mod rollout_tests {
+    use super::GrpcConfig;
+
+    #[test]
+    fn legacy_control_requires_valid_ports_and_preserves_tls_policy() {
+        let mut config = GrpcConfig::default();
+        assert_eq!(config.control_port(8995).unwrap(), 8995);
+        config.dual_port_offset = Some(100);
+        assert_eq!(config.control_port(8995).unwrap(), 9095);
+        assert!(config.control_port(u16::MAX).is_err());
+        config.tls_enabled = true;
+        assert!(config.validate_legacy(true).is_err());
+        config.use_legacy_orpc = true;
+        assert!(config.validate_legacy(false).is_err());
+        config.tls_enabled = false;
+        config.require_client_auth = true;
+        assert!(config.validate_legacy(true).is_err());
+        assert!(config.validate_legacy(false).is_err());
+        config.require_client_auth = false;
+        config.dual_port_offset = Some(0);
+        assert!(config.validate_legacy(true).is_err());
+    }
+
+    #[test]
+    fn tls_rollout_only_allows_configured_loopback_tunnels() {
+        use curvine_net::net::InetAddr;
+        let peer = InetAddr::new("master.example", 8995);
+        let mut config = GrpcConfig {
+            tls_enabled: true,
+            dual_port_offset: Some(100),
+            legacy_tunnel_port: Some(17195),
+            ..Default::default()
+        };
+        config.validate_legacy(true).unwrap();
+        config.use_legacy_orpc = true;
+        assert!(config.validate_legacy(false).is_err());
+        assert!(config.legacy_endpoint(&peer).is_err());
+        config.legacy_tunnels.insert(peer.to_string(), 18195);
+        config.validate_legacy(false).unwrap();
+        assert_eq!(
+            config.legacy_endpoint(&peer).unwrap().as_ref(),
+            &InetAddr::new("127.0.0.1", 18195)
+        );
+        assert!(config
+            .legacy_endpoint(&InetAddr::new("second.example", 8995))
+            .is_err());
     }
 }

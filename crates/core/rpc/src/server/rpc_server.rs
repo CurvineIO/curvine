@@ -26,11 +26,31 @@ use tokio::net::TcpListener;
 use tokio::sync::{watch, Notify};
 use tokio_util::task::TaskTracker;
 
+/// Stops a companion listener on ordinary shutdown and on startup errors.
+pub struct CompanionListener {
+    shutdown: watch::Sender<bool>,
+    status: ServerStateListener,
+}
+
+impl CompanionListener {
+    pub async fn stop(mut self) -> CommonResult<()> {
+        self.shutdown.send_replace(true);
+        self.status.wait_stop().await
+    }
+}
+
+impl Drop for CompanionListener {
+    fn drop(&mut self) {
+        self.shutdown.send_replace(true);
+    }
+}
+
 pub struct RpcServer<S> {
     rt: Arc<Runtime>,
     service: S,
     conf: ServerConf,
     addr: InetAddr,
+    companion_loopback: Option<std::net::SocketAddr>,
     monitor: ServerMonitor,
     shutdown: watch::Sender<bool>,
     stream_tasks: TaskTracker,
@@ -54,6 +74,7 @@ where
             service,
             conf,
             addr,
+            companion_loopback: None,
             monitor: ServerMonitor::new(),
             shutdown: watch::channel(false).0,
             stream_tasks: TaskTracker::new(),
@@ -70,6 +91,7 @@ where
             service,
             conf,
             addr,
+            companion_loopback: None,
             monitor: ServerMonitor::new(),
             shutdown: watch::channel(false).0,
             stream_tasks: TaskTracker::new(),
@@ -94,6 +116,25 @@ where
 
     pub fn start(self) -> ServerStateListener {
         Self::run_server(self)
+    }
+
+    pub async fn start_companion(
+        mut self,
+        tunnel_port: Option<u16>,
+    ) -> CommonResult<CompanionListener> {
+        if let Some(port) = tunnel_port {
+            if port == 0 {
+                return Err(std::io::Error::other("zero legacy tunnel port").into());
+            }
+            self.companion_loopback = Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        }
+        let shutdown = self.shutdown_handle();
+        let mut listener = CompanionListener {
+            shutdown,
+            status: self.start(),
+        };
+        listener.status.wait_startup().await?;
+        Ok(listener)
     }
 
     /// Request shutdown from the service that owns this listener.
@@ -177,7 +218,12 @@ where
         // Prefer a pre-bound listener from the test port reservation map.
         // This eliminates the TOCTOU race between port discovery and actual bind
         // when parallel test processes (cargo nextest) run simultaneously.
-        let listener = match NetUtils::take_held_listener(self.addr.port) {
+        let held = if self.companion_loopback.is_none() {
+            NetUtils::take_held_listener(self.addr.port)
+        } else {
+            None
+        };
+        let listener = match held {
             Some(std_listener) => {
                 std_listener.set_nonblocking(true)?;
                 TcpListener::from_std(std_listener)?
@@ -309,6 +355,9 @@ where
     }
 
     fn get_bind_addr(&self) -> String {
+        if let Some(address) = self.companion_loopback {
+            return address.to_string();
+        }
         let hostname = env::var(Self::ORPC_BIND_HOSTNAME).unwrap_or(self.addr.hostname.to_string());
         format!("{}:{}", hostname, self.addr.port)
     }

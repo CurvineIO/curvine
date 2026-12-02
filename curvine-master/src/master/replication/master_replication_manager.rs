@@ -56,6 +56,7 @@ pub struct MasterReplicationManager {
     staging_queue_sender: Arc<Sender<BlockId>>,
     tracker: Arc<ReplicationTracker>,
     grpc: curvine_rpc::grpc::GrpcConfig,
+    legacy: Option<Arc<curvine_rpc::client::ClientFactory>>,
 
     replication_enabled: bool,
     submit_timeout: Duration,
@@ -133,6 +134,11 @@ impl MasterReplicationManager {
                 conf.master.block_replication_job_timeout_ms(),
             )),
             grpc: conf.client.grpc.clone(),
+            legacy: conf.client.grpc.use_legacy_orpc.then(|| {
+                Arc::new(curvine_rpc::client::ClientFactory::new(
+                    conf.client_rpc_conf(),
+                ))
+            }),
             replication_enabled: conf.master.block_replication_enabled,
             submit_timeout: Duration::from_millis(
                 conf.master.block_replication_submit_timeout_ms(),
@@ -157,8 +163,17 @@ impl MasterReplicationManager {
 
     async fn worker_client(
         &self,
-        address: &curvine_net::net::InetAddr,
+        worker: &curvine_model::WorkerAddress,
     ) -> curvine_error::FsResult<JobWorkerClient> {
+        if let Some(legacy) = &self.legacy {
+            self.grpc.validate_legacy(false)?;
+            let peer = worker.inet_addr();
+            let client = legacy
+                .get(self.grpc.legacy_endpoint(&peer)?.as_ref())
+                .await?;
+            return Ok(JobWorkerClient::with_orpc(client, self.submit_timeout));
+        }
+        let address = worker.control_addr();
         JobWorkerClient::connect_grpc_with_config(
             &address.hostname,
             address.port,
@@ -445,9 +460,7 @@ impl MasterReplicationManager {
             release: false,
         };
         let response: ReconcileReplicationResponse = timeout(self.submit_timeout, async {
-            let client = self
-                .worker_client(&attempt.target_worker.control_addr())
-                .await?;
+            let client = self.worker_client(&attempt.target_worker).await?;
             client.rpc(RpcCode::ReconcileReplication, req).await
         })
         .await??;
@@ -503,7 +516,7 @@ impl MasterReplicationManager {
         let source_addr = target_duration(submit_deadline)?;
         let source_worker_addr = source.address.control_addr();
         let source_worker_client =
-            match timeout(source_addr, self.worker_client(&source_worker_addr)).await {
+            match timeout(source_addr, self.worker_client(&source.address)).await {
                 Ok(Ok(client)) => client,
                 Ok(Err(e)) => {
                     return err_box!(
@@ -545,7 +558,7 @@ impl MasterReplicationManager {
             }
         };
         let prepared = timeout(remaining, async {
-            let client = self.worker_client(&target.address.control_addr()).await?;
+            let client = self.worker_client(&target.address).await?;
             let request = PrepareReplicationRequest {
                 block_id,
                 attempt_id: attempt_id.clone(),
@@ -843,9 +856,7 @@ impl MasterReplicationManager {
         self.runtime.spawn(async move {
             let _permit = permit;
             let result = timeout(me.submit_timeout, async {
-                let client = me
-                    .worker_client(&attempt.target_worker.control_addr())
-                    .await?;
+                let client = me.worker_client(&attempt.target_worker).await?;
                 let _: ReconcileReplicationResponse = client
                     .rpc(
                         RpcCode::ReconcileReplication,

@@ -59,7 +59,10 @@ impl GrpcMasterClient {
         };
         // Validate configured transport and TLS options during client creation.
         for node in conf.master_nodes() {
-            let uri = conf.client.grpc.uri(&node.addr.hostname, node.addr.port);
+            let uri = conf.client.grpc.uri(
+                &node.addr.hostname,
+                conf.client.grpc.control_port(node.addr.port)?,
+            );
             let tls = conf.client.grpc.client_tls(&node.addr.hostname)?;
             transport
                 .endpoint(uri, tls.as_ref())
@@ -85,6 +88,9 @@ impl GrpcMasterClient {
     }
 
     async fn rpc_inner(&self, msg: Message) -> FsResult<Message> {
+        if self.grpc.use_legacy_orpc {
+            return self.connector.rpc::<FsError>(msg).await;
+        }
         let mut last = None;
         let mut retry = self.retry.build();
         let no_retry_budget = self.retry.max_duration().is_zero();
@@ -165,20 +171,30 @@ impl GrpcMasterClient {
     pub(crate) fn attempt_peer<'a>(
         &'a self,
         peer_id: u64,
-        msg: &'a Message,
+        msg: curvine_rpc::message::BoxMessage,
         timeout: Duration,
     ) -> impl Future<Output = Result<Message, (bool, FsError)>> + Send + 'a {
         Box::pin(async move {
+            if self.grpc.use_legacy_orpc {
+                return self
+                    .connector
+                    .timeout_rpc_with_timeout::<FsError>(peer_id, msg, timeout)
+                    .await;
+            }
             let peer = self
                 .connector
                 .get_addr(peer_id)
                 .map_err(|error| (true, error.into()))?;
-            self.attempt_node(&peer, msg, timeout).await
+            self.attempt_node(&peer, &msg, timeout).await
         })
     }
 
     /// Retry a targeted mirror request without changing the leader hint.
     pub(crate) async fn rpc_to_peer(&self, peer_id: u64, msg: Message) -> FsResult<Message> {
+        if self.grpc.use_legacy_orpc {
+            return self.connector.rpc_to_peer::<FsError>(peer_id, msg).await;
+        }
+        let msg = msg.into_arc();
         let mut retry = self.retry.build();
         let no_retry_budget = self.retry.max_duration().is_zero();
         let mut last = None;
@@ -191,7 +207,7 @@ impl GrpcMasterClient {
             if timeout.is_zero() {
                 break;
             }
-            match self.attempt_peer(peer_id, &msg, timeout).await {
+            match self.attempt_peer(peer_id, msg.clone(), timeout).await {
                 Ok(response) => return Ok(response),
                 Err((false, error)) => return Err(error),
                 Err((true, error)) => last = Some(error),
@@ -209,7 +225,9 @@ impl GrpcMasterClient {
         if let Some(pool) = self.channels.get(&peer.addr) {
             return Ok(pool[index].clone());
         }
-        let uri = self.grpc.uri(&peer.addr.hostname, peer.addr.port);
+        let uri = self
+            .grpc
+            .uri(&peer.addr.hostname, self.grpc.control_port(peer.addr.port)?);
         let tls = self.grpc.client_tls(&peer.addr.hostname)?;
         let endpoint = self
             .transport

@@ -26,6 +26,7 @@ use std::time::Duration;
 pub struct UfsFactory {
     rpc_conf: curvine_rpc::client::ClientConf,
     rt: Arc<Runtime>,
+    legacy: Option<curvine_rpc::client::ClientFactory>,
     grpc_channels: dashmap::DashMap<InetAddr, tonic::transport::Channel>,
     ufs_cache: FastSyncCache<u32, Arc<MountValue>>,
 }
@@ -34,6 +35,9 @@ impl UfsFactory {
     pub fn with_rt(conf: &ClientConf, rt: Arc<Runtime>) -> Self {
         Self {
             rpc_conf: conf.client_rpc_conf(),
+            legacy: conf.grpc.use_legacy_orpc.then(|| {
+                curvine_rpc::client::ClientFactory::with_rt(conf.client_rpc_conf(), rt.clone())
+            }),
             rt,
             grpc_channels: dashmap::DashMap::new(),
             ufs_cache: FastSyncCache::with_ttl(Duration::from_millis(conf.mount_update_ttl_ms)),
@@ -42,6 +46,14 @@ impl UfsFactory {
 
     pub async fn get_worker_client(&self, worker: &WorkerAddress) -> FsResult<JobWorkerClient> {
         let timeout = Duration::from_millis(self.rpc_conf.rpc_timeout_ms);
+        if let Some(legacy) = &self.legacy {
+            self.rpc_conf.grpc.validate_legacy(false)?;
+            let peer = worker.inet_addr();
+            let client = legacy
+                .get(self.rpc_conf.grpc.legacy_endpoint(&peer)?.as_ref())
+                .await?;
+            return Ok(JobWorkerClient::with_orpc(client, timeout));
+        }
         let address = worker.control_addr();
         if let Some(channel) = self.grpc_channels.get(&address) {
             return Ok(JobWorkerClient::with_grpc(channel.clone(), timeout));

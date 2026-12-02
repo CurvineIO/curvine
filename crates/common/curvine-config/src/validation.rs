@@ -64,6 +64,7 @@ impl ConfValidate for ClusterConf {
         // Order mirrors the historical init sequence; section errors already
         // carry their own `section.key` context, so they propagate verbatim.
         self.master.validate()?;
+        self.worker.grpc.validate_legacy(true)?;
         if self.mds.enabled {
             self.mds.validate()?;
         }
@@ -110,6 +111,7 @@ impl ConfValidate for JournalConf {
 
 impl ConfValidate for ClientConf {
     fn validate(&mut self) -> CommonResult<()> {
+        self.grpc.validate_legacy(false)?;
         self.init()
     }
 }
@@ -122,6 +124,8 @@ impl ConfValidate for FuseConf {
 
 impl ConfValidate for MasterConf {
     fn validate(&mut self) -> CommonResult<()> {
+        self.grpc.validate_legacy(true)?;
+        self.grpc.control_port(self.rpc_port)?;
         self.init()
     }
 }
@@ -135,6 +139,8 @@ impl ConfValidate for JobConf {
 
 impl ConfValidate for TransferConf {
     fn validate(&mut self) -> CommonResult<()> {
+        self.grpc.validate_legacy(true)?;
+        self.grpc.control_port(self.rpc_port)?;
         self.init()?;
         Ok(())
     }

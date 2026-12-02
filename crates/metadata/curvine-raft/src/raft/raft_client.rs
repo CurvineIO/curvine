@@ -17,8 +17,8 @@ use crate::proto::raft::*;
 use crate::raft::raft_error::RaftError;
 use crate::raft::{LibRaftMessage, NodeId, RaftCode, RaftGroup, RaftResult};
 use curvine_core_error::CommonResult;
-use curvine_net::net::InetAddr;
-use curvine_rpc::client::{ClientConf, ClientFactory};
+use curvine_net::net::{InetAddr, NodeAddr};
+use curvine_rpc::client::{ClientConf, ClientFactory, ClusterConnector};
 use curvine_rpc::message::{Builder, Message, RefMessage};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use futures::{stream::FuturesUnordered, StreamExt};
@@ -42,6 +42,7 @@ pub struct RaftClient {
     snapshot_addresses: Arc<RwLock<HashMap<u64, InetAddr>>>,
     snapshot_default_port: u16,
     snapshot_factory: Arc<ClientFactory>,
+    legacy: Option<Arc<ClusterConnector>>,
     leader: Arc<AtomicU64>,
     peer_ids: Arc<RwLock<Vec<u64>>>,
     grpc_channels: Arc<RwLock<HashMap<u64, tonic::transport::Channel>>>,
@@ -52,7 +53,17 @@ impl RaftClient {
         assert!(!group.peers.contains_key(&0), "Raft node id cannot be zero");
         let snapshot_default_port = JournalConf::DEFAULT_SNAPSHOT_RPC_PORT;
         let snapshot_factory = Arc::new(ClientFactory::with_rt(conf.clone(), rt.clone()));
+        let legacy = conf.grpc.use_legacy_orpc.then(|| {
+            let connector = ClusterConnector::with_rt(conf.clone(), rt.clone());
+            for (&id, peer) in &group.peers {
+                connector
+                    .add_node(NodeAddr::from_addr(id, peer.to_addr()))
+                    .expect("validated Raft peer");
+            }
+            Arc::new(connector)
+        });
         Self {
+            legacy,
             rt,
             conf,
             addresses: Arc::new(RwLock::new(
@@ -95,6 +106,9 @@ impl RaftClient {
     pub fn add_node(&self, id: u64, addr: &InetAddr) -> RaftResult<()> {
         if id == 0 {
             return Err(RaftError::other("Raft node id cannot be zero".into()));
+        }
+        if let Some(legacy) = &self.legacy {
+            legacy.add_node(NodeAddr::from_addr(id, addr.clone()))?;
         }
         self.addresses
             .write()
@@ -216,6 +230,10 @@ impl RaftClient {
         T: PMessage + Default,
         R: PMessage + Default,
     {
+        if let Some(legacy) = &self.legacy {
+            self.conf.grpc.validate_legacy(false)?;
+            return legacy.proto_rpc::<_, _, RaftError>(code, header).await;
+        }
         let msg = Builder::new_rpc(code).proto_header(header).build();
         self.grpc_leader_rpc(msg)
             .await?
@@ -231,6 +249,17 @@ impl RaftClient {
     where
         R: PMessage + Default,
     {
+        if let Some(legacy) = &self.legacy {
+            self.conf
+                .grpc
+                .validate_legacy(false)
+                .map_err(|e| (false, e.into()))?;
+            return legacy
+                .timeout_rpc::<RaftError>(id, msg)
+                .await?
+                .parse_header()
+                .map_err(|e| (false, e.into()));
+        }
         match self.grpc_rpc(id, msg.as_ref()).await {
             Ok(rep) => rep.parse_header::<R>().map_err(|e| (false, e.into())),
             Err(e) => Err(e),
@@ -241,7 +270,12 @@ impl RaftClient {
     where
         R: PMessage + Default,
     {
-        let rep = self.grpc_retry_rpc(id, &msg).await?;
+        let rep = if let Some(legacy) = &self.legacy {
+            self.conf.grpc.validate_legacy(false)?;
+            legacy.retry_rpc::<RaftError>(id, msg).await?
+        } else {
+            self.grpc_retry_rpc(id, &msg).await?
+        };
         let rep_header: R = rep.parse_header()?;
         Ok(rep_header)
     }
@@ -315,7 +349,16 @@ impl RaftClient {
             ..Default::default()
         };
         let endpoint = transport
-            .endpoint(self.conf.grpc.uri(host, port), tls.as_ref())
+            .endpoint(
+                self.conf.grpc.uri(
+                    host,
+                    self.conf
+                        .grpc
+                        .control_port(port)
+                        .map_err(|e| RaftError::other(e.to_string().into()))?,
+                ),
+                tls.as_ref(),
+            )
             .map_err(|e| RaftError::other(e.to_string().into()))?;
         let channel = endpoint.connect_lazy();
         Ok(channels.entry(id).or_insert(channel).clone())
@@ -389,6 +432,12 @@ impl RaftClient {
         dir: String,
         file: SnapshotFileInfo,
     ) -> RaftResult<crate::raft::snapshot::SnapshotClient> {
+        if let Some(legacy) = &self.legacy {
+            let client = legacy.create_client_with_id(id, false).await?;
+            return Ok(crate::raft::snapshot::SnapshotClient::new(
+                dir, file, client,
+            ));
+        }
         let addr = self
             .snapshot_addresses
             .read()
