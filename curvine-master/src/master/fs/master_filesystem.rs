@@ -7440,6 +7440,41 @@ mod tests {
     /// reconcile must not prune the refusal marker. The refusal bumps the
     /// worker's reconcile generation, as `block_report` does before marking.
     #[test]
+    fn prepare_refusal_inode_lookup_failure_uses_repair_backoff_not_immediate_requeue() {
+        let fs = test_fs("quarantine-refusal-inode-lookup-failure");
+        let block_id = replication_file(&fs, "/quarantine-refusal-inode-lookup-failure.log");
+        let manager = replication_manager_with_concurrency(&fs, 0);
+        let attempt_id = manager.seed_inflight_attempt_for_test(block_id, 100, 200);
+
+        // Retain the repair demand, independent of the current inflight attempt.
+        manager
+            .report_under_replicated_blocks(100, vec![block_id])
+            .unwrap();
+        assert!(manager.has_pending_repair(block_id));
+
+        fs.fs_dir
+            .write()
+            .force_inode_lookup_failure
+            .store(true, Ordering::Release);
+        manager
+            .on_prepare_refused(block_id, &attempt_id, 200)
+            .unwrap();
+
+        assert!(
+            !manager.is_uncertain_attempt_for_test(block_id, &attempt_id),
+            "refused before reserving: the attempt must be cancelled"
+        );
+        assert!(
+            !manager.is_queued_for_test(block_id),
+            "an inode lookup failure must not create an immediate requeue"
+        );
+        assert!(
+            manager.has_pending_repair(block_id),
+            "the retained repair demand remains for backoff retry"
+        );
+    }
+
+    #[test]
     fn prepare_refusal_invalidates_a_pending_full_report_prune() {
         let fs = Arc::new(test_fs("quarantine-refusal-vs-full-report"));
         let block_id = replication_file(&fs, "/quarantine-refusal-vs-full-report.log");
