@@ -2295,4 +2295,125 @@ mod tests {
         assert!(stats.mismatched + stats.skipped >= 1, "{stats:?}");
         Ok(())
     }
+
+    /// Staging sidecar path of block `id` for an active block `active`.
+    fn staging_sidecar_of(active: &std::path::Path, id: i64) -> std::path::PathBuf {
+        let active_dir = active
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|n| n == "active"))
+            .expect("active block lives under the active dir");
+        active_dir
+            .parent()
+            .expect("the active dir has a parent")
+            .join("staging")
+            .join(format!("blk_{id}.crc"))
+    }
+
+    /// Finalize block `id` with a sidecar, then simulate the reboot window
+    /// between the block rename and the sidecar rename: the sidecar is back in
+    /// staging, the active block has none, and `with_marker` decides whether
+    /// the publish marker proves the pairing (#1958). Returns the active path
+    /// and the block bytes.
+    fn interrupt_sidecar_publish(
+        name: &str,
+        id: i64,
+        with_marker: bool,
+    ) -> CommonResult<(String, Vec<u8>)> {
+        let store = open_checksum_store(name, true, true, true, true)?;
+        let (finalized, data) = finalize_checksummed(&store, id)?;
+        let path = store
+            .short_circuit(&finalized)?
+            .expect("file layout must expose a local path");
+        let active = std::path::PathBuf::from(&path);
+        let staging_sidecar = staging_sidecar_of(&active, finalized.id);
+        std::fs::rename(FileLayout::checksum_path_of(&active), &staging_sidecar)?;
+        if with_marker {
+            crate::worker::storage::publish_marker::write(&staging_sidecar, &active)?;
+        }
+        drop(store);
+        assert!(staging_sidecar.exists(), "the crash state must hold");
+        assert!(!FileLayout::checksum_path_of(&active).exists());
+        Ok((path, data))
+    }
+
+    #[test]
+    fn restart_promotes_sidecar_interrupted_at_publish() -> CommonResult<()> {
+        let name = "checksum-restart-promote";
+        let (path, data) = interrupt_sidecar_publish(name, 1, true)?;
+        let active = std::path::PathBuf::from(&path);
+        let staging_sidecar = staging_sidecar_of(&active, 1);
+
+        // Recovery pairs block and sidecar again: the block is verified, not
+        // read as a legacy one.
+        let store = open_checksum_store(name, true, true, true, false)?;
+        assert!(!staging_sidecar.exists());
+        assert!(FileLayout::checksum_path_of(&active).exists());
+        assert!(!crate::worker::storage::publish_marker::path_of(&staging_sidecar).exists());
+        let (_, mut reader) = store.open_reader_by_id(1, 0, data.len() as i64)?;
+        assert!(reader.is_verified(), "the recovered block must verify");
+        assert_eq!(read_bytes(&mut reader, data.len() as i32)?, data);
+
+        // The startup scan counts the recovered state and removes nothing.
+        let stats = ChecksumScan::new(store.clone(), 0).run(|| false)?;
+        assert_eq!(
+            (
+                stats.verified,
+                stats.mismatched,
+                stats.no_sidecar,
+                stats.unverifiable
+            ),
+            (1, 0, 0, 0),
+            "{stats:?}"
+        );
+        assert!(store.take_corrupt_blocks().is_empty());
+        assert!(store.get_block(1)?.is_final());
+        drop(store);
+
+        // The strict policy verifies the recovered pair as well.
+        let store = open_checksum_store(name, true, true, false, false)?;
+        let stats = ChecksumScan::new(store.clone(), 0).run(|| false)?;
+        assert_eq!((stats.verified, stats.unverifiable), (1, 0), "{stats:?}");
+        let (_, mut reader) = store.open_reader_by_id(1, 0, data.len() as i64)?;
+        assert!(reader.is_verified());
+        assert_eq!(read_bytes(&mut reader, data.len() as i32)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_counts_unpromoted_sidecar_without_a_marker() -> CommonResult<()> {
+        let name = "checksum-restart-no-marker";
+        let (_, data) = interrupt_sidecar_publish(name, 2, false)?;
+
+        // Without a marker the pairing is unprovable, so recovery falls back
+        // to the missing-sidecar policy instead of attaching the sidecar.
+        let store = open_checksum_store(name, true, true, true, false)?;
+        let stats = ChecksumScan::new(store.clone(), 0).run(|| false)?;
+        assert_eq!(
+            (
+                stats.verified,
+                stats.mismatched,
+                stats.no_sidecar,
+                stats.unverifiable
+            ),
+            (0, 0, 1, 0),
+            "{stats:?}"
+        );
+        assert!(store.take_corrupt_blocks().is_empty());
+        assert!(store.get_block(2)?.is_final(), "no good block is removed");
+        let (_, mut reader) = store.open_reader_by_id(2, 0, data.len() as i64)?;
+        assert!(!reader.is_verified());
+        assert_eq!(read_bytes(&mut reader, data.len() as i32)?, data);
+        drop(store);
+
+        let store = open_checksum_store(name, true, true, false, false)?;
+        let stats = ChecksumScan::new(store.clone(), 0).run(|| false)?;
+        assert_eq!((stats.verified, stats.unverifiable), (0, 1), "{stats:?}");
+        assert!(store.take_corrupt_blocks().is_empty());
+        assert!(store.get_block(2)?.is_final());
+        let Err(err) = store.open_reader_by_id(2, 0, data.len() as i64) else {
+            panic!("a block without a sidecar must be rejected when required");
+        };
+        assert!(err.to_string().contains("sidecar"), "{err}");
+        Ok(())
+    }
 }

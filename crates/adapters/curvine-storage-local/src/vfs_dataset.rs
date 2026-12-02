@@ -889,8 +889,8 @@ impl Dataset for VfsDataset {
 mod test {
     use super::{normalize_free_ratio, MAX_FREE_RATIO};
     use crate::{
-        BlockChecksum, BlockLayout, BlockTruncated, Dataset, DirList, DirState, FileLayout,
-        SpdkMetaStore, StorageVersion, VfsDataset, VfsDir, DEFAULT_CHECKSUM_CHUNK_SIZE,
+        publish_marker, BlockChecksum, BlockLayout, BlockTruncated, Dataset, DirList, DirState,
+        FileLayout, SpdkMetaStore, StorageVersion, VfsDataset, VfsDir, DEFAULT_CHECKSUM_CHUNK_SIZE,
     };
     use crate::{BlockMeta, BlockState, ChecksumHeader, ChecksumVerify};
     use curvine_config::{ClusterConf, WorkerConf};
@@ -1375,6 +1375,295 @@ mod test {
         assert!(!staging_path.exists());
         Ok(())
     }
+
+    /// A checksum-enabled dataset with a single file dir.
+    fn create_checksum_data_set(format: bool, dir: &str) -> VfsDataset {
+        let conf = ClusterConf {
+            format_worker: format,
+            worker: WorkerConf {
+                dir_reserved: "0".to_string(),
+                block_checksum: true,
+                data_dir: vec![format!("[MEM:100MB]../testing/dataset-{dir}/d1")],
+                ..WorkerConf::default()
+            },
+            ..Default::default()
+        };
+        VfsDataset::from_conf("test", &conf).unwrap()
+    }
+
+    /// Write `data` into a new block and finalize it with a sidecar.
+    fn finalize_checksummed(ds: &mut VfsDataset, id: i64, data: &[u8]) -> CommonResult<BlockMeta> {
+        let mut block = ExtendedBlock::with_mem(id, "10MB")?;
+        let writing = ds.open_block(&block)?;
+        let staging = {
+            let dir = ds.find_dir(writing.dir_id())?;
+            FileLayout::block_path(dir, &writing)?
+        };
+        std::fs::write(&staging, data)?;
+        block.len = data.len() as i64;
+        ds.finalize_block(&block)
+    }
+
+    /// Reopen the dataset of `name` as a restart does, running recovery.
+    fn restart_checksum_data_set(name: &str) -> VfsDataset {
+        create_checksum_data_set(false, name)
+    }
+
+    #[test]
+    fn restart_promotes_sidecar_interrupted_at_publish() -> CommonResult<()> {
+        let name = "sidecar-interrupted-publish";
+        let data = vec![7u8; 64];
+        let finalized = {
+            let mut ds = create_checksum_data_set(true, name);
+            finalize_checksummed(&mut ds, 1, &data)?
+        };
+
+        // Crash between the block rename and the sidecar rename: the sidecar
+        // and its marker are still in staging while the active block has none.
+        {
+            let ds = restart_checksum_data_set(name);
+            let dir = ds.find_dir(finalized.dir_id())?;
+            let active = FileLayout::block_path(dir, &finalized)?;
+            let staging = FileLayout::block_path(dir, &BlockMeta::new(1, 64, dir))?;
+            let active_sidecar = FileLayout::checksum_path_of(&active);
+            let staging_sidecar = FileLayout::checksum_path_of(&staging);
+            std::fs::rename(&active_sidecar, &staging_sidecar)?;
+            publish_marker::write(&staging_sidecar, &active)?;
+        }
+
+        // Recovery pairs the sidecar with the published block again, so the
+        // block never reads as a legacy one (#1958).
+        let ds = restart_checksum_data_set(name);
+        let recovered = ds.get_block(1).unwrap().clone();
+        let dir = ds.find_dir(recovered.dir_id())?;
+        let active = FileLayout::block_path(dir, &recovered)?;
+        let staging = FileLayout::block_path(dir, &BlockMeta::new(1, 64, dir))?;
+        let active_sidecar = FileLayout::checksum_path_of(&active);
+        let staging_sidecar = FileLayout::checksum_path_of(&staging);
+        assert!(active_sidecar.exists());
+        assert!(!staging_sidecar.exists());
+        assert!(!publish_marker::path_of(&staging_sidecar).exists());
+
+        let mut reader = FileLayout.open_reader(
+            dir,
+            &recovered,
+            0,
+            recovered.len(),
+            ChecksumVerify::RequireSidecar,
+        )?;
+        assert!(reader.is_verified(), "recovered block must verify");
+        let read = reader.read_region(false, 64)?;
+        assert_eq!(read.as_slice(), &data[..]);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_keeps_committed_pair_when_publish_never_started() -> CommonResult<()> {
+        let name = "publish-never-started";
+        let committed = vec![1u8; 48];
+        // A rewrite produces a staging file of the same length but different
+        // bytes, so a recovery that blindly promoted its sidecar would attach
+        // a checksum of another generation to the committed block.
+        let rewritten = vec![9u8; 48];
+        let (staging, staging_sidecar, active) = {
+            let mut ds = create_checksum_data_set(true, name);
+            let finalized = finalize_checksummed(&mut ds, 1, &committed)?;
+
+            let mut block = ExtendedBlock::with_mem(1, "10MB")?;
+            block.len = rewritten.len() as i64;
+            let rewriting = ds.open_block(&block)?;
+            let staging = {
+                let dir = ds.find_dir(rewriting.dir_id())?;
+                FileLayout::block_path(dir, &rewriting)?
+            };
+            std::fs::write(&staging, &rewritten)?;
+            let staging_sidecar = FileLayout::checksum_path_of(&staging);
+            let sum = BlockChecksum::compute(DEFAULT_CHECKSUM_CHUNK_SIZE, &rewritten)?;
+            std::fs::write(&staging_sidecar, sum.encode())?;
+            publish_marker::write(&staging_sidecar, &staging)?;
+            let active = {
+                let dir = ds.find_dir(finalized.dir_id())?;
+                FileLayout::block_path(dir, &finalized)?
+            };
+            (staging, staging_sidecar, active)
+        };
+
+        // The crash happened before the publish steps: the committed block and
+        // its sidecar stay readable, and the staging attempt is cleaned up.
+        let ds = restart_checksum_data_set(name);
+        assert!(!staging.exists());
+        assert!(!staging_sidecar.exists());
+        assert!(!publish_marker::path_of(&staging_sidecar).exists());
+        assert_eq!(std::fs::read(&active)?, committed);
+        assert!(FileLayout::checksum_path_of(&active).exists());
+
+        let recovered = ds.get_block(1).unwrap().clone();
+        let dir = ds.find_dir(recovered.dir_id())?;
+        let mut reader = FileLayout.open_reader(
+            dir,
+            &recovered,
+            0,
+            recovered.len(),
+            ChecksumVerify::RequireSidecar,
+        )?;
+        assert!(reader.is_verified(), "committed pair must stay verified");
+        let read = reader.read_region(false, 48)?;
+        assert_eq!(read.as_slice(), &committed[..]);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_does_not_promote_a_sidecar_of_another_generation() -> CommonResult<()> {
+        let name = "publish-stale-marker";
+        let committed = vec![1u8; 48];
+        let rewritten = vec![9u8; 48];
+        let (staging_sidecar, active) = {
+            let mut ds = create_checksum_data_set(true, name);
+            let finalized = finalize_checksummed(&mut ds, 1, &committed)?;
+
+            // A rewrite reaches the crash window: its staging file is renamed
+            // over the active block (step 2), the old active sidecar is gone
+            // (step 1), and the new sidecar still sits in staging (step 3).
+            let mut block = ExtendedBlock::with_mem(1, "10MB")?;
+            block.len = rewritten.len() as i64;
+            let rewriting = ds.open_block(&block)?;
+            let staging = {
+                let dir = ds.find_dir(rewriting.dir_id())?;
+                FileLayout::block_path(dir, &rewriting)?
+            };
+            std::fs::write(&staging, &rewritten)?;
+            let staging_sidecar = FileLayout::checksum_path_of(&staging);
+            let sum = BlockChecksum::compute(DEFAULT_CHECKSUM_CHUNK_SIZE, &rewritten)?;
+            std::fs::write(&staging_sidecar, sum.encode())?;
+            publish_marker::write(&staging_sidecar, &staging)?;
+            let active = {
+                let dir = ds.find_dir(finalized.dir_id())?;
+                FileLayout::block_path(dir, &finalized)?
+            };
+            std::fs::remove_file(FileLayout::checksum_path_of(&active))?;
+            std::fs::rename(&staging, &active)?;
+
+            // But the marker names a file of another generation, as a marker
+            // orphaned by an earlier failed attempt would.
+            std::fs::write(
+                publish_marker::path_of(&staging_sidecar),
+                publish_marker::encode(publish_marker::PublishMarker {
+                    inode: u64::MAX,
+                    len: rewritten.len() as u64,
+                }),
+            )?;
+            (staging_sidecar, active)
+        };
+
+        // Recovery refuses the pairing: the sidecar is removed, and the block
+        // stays readable but unverified instead of failing its CRC.
+        let ds = restart_checksum_data_set(name);
+        assert!(!staging_sidecar.exists());
+        assert!(!publish_marker::path_of(&staging_sidecar).exists());
+        assert!(!FileLayout::checksum_path_of(&active).exists());
+        assert!(active.exists(), "no good block is removed");
+
+        let recovered = ds.get_block(1).unwrap().clone();
+        assert!(recovered.is_final());
+        let dir = ds.find_dir(recovered.dir_id())?;
+        let mut missing = FileLayout.open_reader(
+            dir,
+            &recovered,
+            0,
+            recovered.len(),
+            ChecksumVerify::AllowMissing,
+        )?;
+        assert!(!missing.is_verified());
+        let read = missing.read_region(false, 48)?;
+        assert_eq!(read.as_slice(), &rewritten[..]);
+
+        let rejected = FileLayout.open_reader(
+            dir,
+            &recovered,
+            0,
+            recovered.len(),
+            ChecksumVerify::RequireSidecar,
+        );
+        assert!(rejected.is_err(), "a required sidecar must be missing");
+        Ok(())
+    }
+
+    #[test]
+    fn restart_removes_a_staging_sidecar_without_a_marker() -> CommonResult<()> {
+        let name = "publish-torn-marker";
+        let data = vec![3u8; 32];
+        let (staging_sidecar, active) = {
+            let mut ds = create_checksum_data_set(true, name);
+            let finalized = finalize_checksummed(&mut ds, 1, &data)?;
+            let dir = ds.find_dir(finalized.dir_id())?;
+            let active = FileLayout::block_path(dir, &finalized)?;
+
+            // The crash happens between the sidecar write and the marker
+            // write: the staging sidecar cannot prove its generation.
+            let staging_sidecar = {
+                let staging = FileLayout::block_path(dir, &BlockMeta::new(1, 32, dir))?;
+                std::fs::rename(FileLayout::checksum_path_of(&active), &staging)?;
+                FileLayout::checksum_path_of(&staging)
+            };
+            (staging_sidecar, active)
+        };
+
+        let ds = restart_checksum_data_set(name);
+        assert!(!staging_sidecar.exists());
+        assert!(!publish_marker::path_of(&staging_sidecar).exists());
+        assert!(!FileLayout::checksum_path_of(&active).exists());
+
+        let recovered = ds.get_block(1).unwrap().clone();
+        let dir = ds.find_dir(recovered.dir_id())?;
+        let mut reader = FileLayout.open_reader(
+            dir,
+            &recovered,
+            0,
+            recovered.len(),
+            ChecksumVerify::AllowMissing,
+        )?;
+        assert!(!reader.is_verified());
+        let read = reader.read_region(false, 32)?;
+        assert_eq!(read.as_slice(), &data[..]);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_removes_a_leftover_publish_marker() -> CommonResult<()> {
+        let name = "publish-leftover-marker";
+        let data = vec![5u8; 40];
+        let (staging_sidecar, active) = {
+            let mut ds = create_checksum_data_set(true, name);
+            let finalized = finalize_checksummed(&mut ds, 1, &data)?;
+            let dir = ds.find_dir(finalized.dir_id())?;
+            let active = FileLayout::block_path(dir, &finalized)?;
+            // The publish completed, but the marker removal was lost.
+            let staging_sidecar = FileLayout::checksum_path_of(&FileLayout::block_path(
+                dir,
+                &BlockMeta::new(1, 40, dir),
+            )?);
+            publish_marker::write(&staging_sidecar, &active)?;
+            (staging_sidecar, active)
+        };
+
+        let ds = restart_checksum_data_set(name);
+        assert!(!publish_marker::path_of(&staging_sidecar).exists());
+        assert_eq!(std::fs::read(&active)?, data);
+        let recovered = ds.get_block(1).unwrap().clone();
+        let dir = ds.find_dir(recovered.dir_id())?;
+        let mut reader = FileLayout.open_reader(
+            dir,
+            &recovered,
+            0,
+            recovered.len(),
+            ChecksumVerify::RequireSidecar,
+        )?;
+        assert!(reader.is_verified(), "the published pair stays verified");
+        let read = reader.read_region(false, 40)?;
+        assert_eq!(read.as_slice(), &data[..]);
+        Ok(())
+    }
+
     #[test]
     fn finalize_rewrite_publishes_staging_file() -> CommonResult<()> {
         let mut ds = create_data_set(true, "finalize-rewrite-publishes");
