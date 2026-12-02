@@ -43,6 +43,9 @@ pub enum ResyncAction {
     /// The path exists in Curvine only as a directory (or the other way
     /// around); reconciling it needs a human.
     Conflict,
+    /// The inode is shared by another name. Re-pointing it would drop every
+    /// alias's blocks and snapshot, so it needs a human.
+    Multilink,
     /// Drop the Curvine copy and re-point the inode at the UFS object.
     Rewrite { ufs_mtime: i64, ufs_len: i64 },
     /// The path is not in Curvine yet; create UFS-only metadata.
@@ -62,6 +65,9 @@ pub fn plan_resync(cv: Option<&FileStatus>, ufs: &FileStatus) -> ResyncAction {
 
     if cv.is_dir || ufs.is_dir {
         return ResyncAction::Conflict;
+    }
+    if cv.nlink > 1 {
+        return ResyncAction::Multilink;
     }
     if !cv.is_complete {
         return ResyncAction::SkipWriting;
@@ -201,6 +207,16 @@ mod tests {
         assert_eq!(
             plan_resync(Some(&writing), &file(11, 5)),
             ResyncAction::SkipWriting
+        );
+    }
+
+    #[test]
+    fn a_hard_linked_inode_is_not_rewritten() {
+        let mut linked = cv_with_ufs(10, 5);
+        linked.nlink = 2;
+        assert_eq!(
+            plan_resync(Some(&linked), &file(10, 6)),
+            ResyncAction::Multilink
         );
     }
 

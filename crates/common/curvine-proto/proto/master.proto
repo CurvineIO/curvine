@@ -43,6 +43,11 @@ message CreateFileOptsProto {
     required string group = 11;
     required bool sync_ufs_meta = 12 [default = false];
     required int64 ufs_len = 13 [default = 0];
+    // Mount resync compare-and-swap: when set, the overwrite only proceeds if
+    // the inode still carries this UFS snapshot. A listing can be minutes old,
+    // and a newer export (or another resync) must not be replaced by it.
+    optional int64 expected_ufs_mtime = 14;
+    optional int64 expected_len = 15;
 }
 
 // Create a file.
@@ -498,6 +503,10 @@ message SetLockResponse {
 message ListOptionsRequest {
     required string path = 1;
     required ListOptionsProto options = 2;
+    // List `path` literally, even when it contains glob metacharacters. A
+    // directory named `run[1]` is not a pattern; resync uses this so a literal
+    // UFS directory name is never expanded.
+    optional bool literal = 3 [default = false];
 }
 
 message ListOptionsResponse {

@@ -1669,7 +1669,11 @@ impl MasterHandler {
         let audit_path = format!("{}[{}]", header.path, opts);
         ctx.set_audit(Some(audit_path), None);
 
-        let mut page = self.fs.list_options(header.path, opts)?;
+        let mut page = if header.literal.unwrap_or(false) {
+            self.fs.list_options_literal(header.path, opts)?
+        } else {
+            self.fs.list_options(header.path, opts)?
+        };
         let res = page
             .take()
             .into_iter()

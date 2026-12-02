@@ -314,13 +314,22 @@ pub async fn run_resync(
     };
 
     if let Some(status) = start_status.as_ref() {
-        if !status.is_dir && !ufs_prefix_has_children(&ufs, start, true).await? {
+        if !status.is_dir {
+            // An object that also has children under `name/` is ambiguous:
+            // treating it as a directory would shadow the object, and
+            // treating it as a file would ignore the subtree.
+            if ufs_prefix_has_children(&ufs, start, true).await? {
+                return err_box!(
+                    "ambiguous UFS path {}: an object and a directory prefix both exist; \
+                     resync the directory explicitly or remove one of them",
+                    start.full_path()
+                );
+            }
             // The request names one object, not a directory: reconcile it
-            // directly and never create a directory over it. A status that is
-            // not a directory but does have children is a slashless directory
-            // marker; it falls through to the walk below.
+            // directly and never create a directory over it.
             stats.scanned = 1;
             let cv_path = mount.get_cv_path(start)?;
+            mount_still_current(mount_manager, mount, &cv_path)?;
             let cv_status = match fs.file_status(cv_path.clone_uri()) {
                 Ok(status) => Some(status),
                 Err(FsError::FileNotFound(_)) => None,
@@ -328,6 +337,7 @@ pub async fn run_resync(
             };
             reconcile_file(
                 fs,
+                mount_manager,
                 mount,
                 &cv_path,
                 status,
@@ -393,8 +403,8 @@ pub async fn run_resync(
             }
         }
 
-        let cv_entries = match fs.list_status(cv_dir.clone_uri()) {
-            Ok(entries) => entries,
+        let cv_entries = match fs.list_options_literal(cv_dir.clone_uri(), ListOptions::default()) {
+            Ok(page) => page.statuses,
             Err(FsError::FileNotFound(_)) => Vec::new(),
             Err(err) => return Err(err.into()),
         };
@@ -423,6 +433,7 @@ pub async fn run_resync(
             let cv_key = cv_path.full_path().to_string();
             if let Err(err) = reconcile_file(
                 fs,
+                mount_manager,
                 mount,
                 &cv_path,
                 &ufs_entry,
@@ -486,6 +497,7 @@ async fn ufs_prefix_has_children(
 #[allow(clippy::too_many_arguments)]
 fn reconcile_file(
     fs: &MasterFilesystem,
+    mount_manager: &MountManager,
     mount: &MountInfo,
     cv_path: &UfsPath,
     ufs_status: &FileStatus,
@@ -505,12 +517,33 @@ fn reconcile_file(
                 cv_path.full_path()
             );
         }
+        ResyncAction::Multilink => {
+            stats.conflicts += 1;
+            warn!(
+                "mount resync: {} shares its inode with another name; detach it first",
+                cv_path.full_path()
+            );
+        }
         ResyncAction::Rewrite { ufs_mtime, ufs_len } => {
             if dry_run {
                 stats.rewritten += 1;
                 return Ok(());
             }
-            reimport_inode(fs, mount, cv_path, ufs_mtime, ufs_len, client_conf, true)?;
+            // The listing can be minutes old: the mount must still own the
+            // path, and the inode must still carry the snapshot we planned
+            // against (checked again under the fs_dir lock).
+            mount_still_current(mount_manager, mount, cv_path)?;
+            let expect = cv_status.map(|cv| (cv.storage_policy.ufs_mtime, cv.len));
+            reimport_inode(
+                fs,
+                mount,
+                cv_path,
+                ufs_mtime,
+                ufs_len,
+                client_conf,
+                true,
+                expect,
+            )?;
             stats.rewritten += 1;
         }
         ResyncAction::Create { ufs_mtime, ufs_len } => {
@@ -518,7 +551,17 @@ fn reconcile_file(
                 stats.created += 1;
                 return Ok(());
             }
-            match reimport_inode(fs, mount, cv_path, ufs_mtime, ufs_len, client_conf, false) {
+            mount_still_current(mount_manager, mount, cv_path)?;
+            match reimport_inode(
+                fs,
+                mount,
+                cv_path,
+                ufs_mtime,
+                ufs_len,
+                client_conf,
+                false,
+                None,
+            ) {
                 Ok(()) => stats.created += 1,
                 // The inode appeared after the listing (or the listing
                 // unfolded a glob). Never overwrite it here: the next pass
@@ -537,6 +580,7 @@ fn reconcile_file(
 /// `create_with_opts(..., overwrite)` drops the stale blocks (releasing them
 /// from workers) and `sync_ufs_meta` records the UFS snapshot without starting
 /// a writer, so this is one journal entry and never replays against the UFS.
+#[allow(clippy::too_many_arguments)]
 fn reimport_inode(
     fs: &MasterFilesystem,
     mount: &MountInfo,
@@ -545,8 +589,13 @@ fn reimport_inode(
     ufs_len: i64,
     client_conf: &ClientConf,
     overwrite: bool,
+    expect: Option<(i64, i64)>,
 ) -> curvine_error::FsResult<()> {
-    let opts = mount.get_sync_opts(client_conf, ufs_mtime, ufs_len);
+    let mut opts = mount.get_sync_opts(client_conf, ufs_mtime, ufs_len);
+    if let Some((expected_mtime, expected_len)) = expect {
+        opts.expected_ufs_mtime = Some(expected_mtime);
+        opts.expected_len = Some(expected_len);
+    }
     fs.create_with_opts(
         path.clone_uri(),
         opts,
@@ -833,6 +882,106 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string().contains("refusing a resync overwrite"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resync_lists_a_glob_named_directory_literally() {
+        let fs = test_fs("glob-name");
+        let root = temp_root("glob-name");
+        std::fs::create_dir(root.join("run[1]")).unwrap();
+        std::fs::write(root.join("run[1]").join("f.txt"), "one").unwrap();
+        let mount = local_mount(&root, "/mnt");
+        let mount_manager = Arc::new(MountManager::new(fs.clone()));
+        mount_manager.unprotected_add_mount(mount.clone()).unwrap();
+        let conf = ClusterConf::format();
+        let start = UfsPath::from_str(&mount.ufs_path).unwrap();
+
+        let stats = run_resync(
+            &fs,
+            &mount_manager,
+            &mount,
+            &start,
+            &conf.client,
+            false,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.created, 1);
+        assert!(fs.file_status("/mnt/run[1]/f.txt").is_ok());
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(root.join("run[1]").join("f.txt"), "two-longer").unwrap();
+        let stats = run_resync(
+            &fs,
+            &mount_manager,
+            &mount,
+            &start,
+            &conf.client,
+            false,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.rewritten, 1, "{stats:?}");
+        assert_eq!(stats.skipped_existing, 0);
+    }
+
+    #[test]
+    fn resync_overwrite_refuses_a_multiply_linked_inode() {
+        let fs = test_fs("multilink-guard");
+        let root = temp_root("multilink-guard");
+        std::fs::write(root.join("a.txt"), "a1").unwrap();
+        let mount = local_mount(&root, "/mnt");
+        let conf = ClusterConf::format();
+        // Import it as UFS-only metadata, then hard-link it.
+        let sync = mount.get_sync_opts(&conf.client, 10, 2);
+        fs.create_with_opts("/mnt/a.txt", sync, OpenFlags::new_create())
+            .unwrap();
+        fs.link("/mnt/a.txt", "/mnt/b.txt").unwrap();
+
+        let status = fs.file_status("/mnt/a.txt").unwrap();
+        let mut overwrite =
+            mount.get_sync_opts(&conf.client, status.storage_policy.ufs_mtime, status.len);
+        overwrite.expected_ufs_mtime = Some(status.storage_policy.ufs_mtime);
+        overwrite.expected_len = Some(status.len);
+        let err = fs
+            .create_with_opts(
+                "/mnt/a.txt",
+                overwrite,
+                OpenFlags::new_create().set_overwrite(true),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("links"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn resync_overwrite_refuses_a_stale_snapshot() {
+        let fs = test_fs("stale-guard");
+        let root = temp_root("stale-guard");
+        std::fs::write(root.join("a.txt"), "a1").unwrap();
+        let mount = local_mount(&root, "/mnt");
+        let conf = ClusterConf::format();
+        let sync = mount.get_sync_opts(&conf.client, 10, 2);
+        fs.create_with_opts("/mnt/a.txt", sync, OpenFlags::new_create())
+            .unwrap();
+
+        let status = fs.file_status("/mnt/a.txt").unwrap();
+        let mut overwrite = mount.get_sync_opts(&conf.client, 11, 3);
+        // The plan saw an older snapshot than the inode now carries.
+        overwrite.expected_ufs_mtime = Some(status.storage_policy.ufs_mtime - 1);
+        overwrite.expected_len = Some(status.len);
+        let err = fs
+            .create_with_opts(
+                "/mnt/a.txt",
+                overwrite,
+                OpenFlags::new_create().set_overwrite(true),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("snapshot changed"),
             "unexpected error: {err}"
         );
     }

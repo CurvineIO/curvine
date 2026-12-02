@@ -201,12 +201,13 @@ Response: one job object.
 A rewrite drops the stale Curvine copy and re-points the inode at the UFS
 object; unlike a delete it never writes back to the UFS. `path` must name an
 existing UFS directory or object: a prefix with no children is refused instead
-of creating an empty directory that would shadow an object. The start path is
+of creating an empty directory that would shadow an object, and an object that
+also has children under `name/` is refused as ambiguous. The start path is
 checked by the job, so a path that does not exist in the UFS is accepted with
 `202` and then reports `failed`. One resync per
 mount runs at a time: a second request answers `409`, and the message names the
 running job. `404` means no mount covers the path, and `400` means it is not
-`fs_mode`, is outside the mount, is `/`, or does not exist in the UFS. Jobs live
+`fs_mode`, is outside the mount, or is `/`. Jobs live
 on the active master only: a follower forwards the mutation and the status
 reads to the leader, and a job does not survive failover or a master restart --
 re-trigger it.

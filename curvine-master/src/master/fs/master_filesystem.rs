@@ -1278,15 +1278,46 @@ impl MasterFilesystem {
                 if opts.sync_ufs_meta {
                     // A resync plan comes from a directory listing that can be
                     // minutes old. Re-check under the lock: an inode that
-                    // started writing, or that has a local version the journal
-                    // has not exported yet, must keep its blocks.
+                    // started writing, has a local version the journal has not
+                    // exported yet, is shared by another name, or no longer
+                    // carries the snapshot the plan was built from, must keep
+                    // its blocks.
                     let file = inode.as_file_ref()?;
+                    if file.nlink() > 1 {
+                        return err_box!(
+                            "refusing a resync overwrite of {}: the inode has {} links",
+                            inp.path(),
+                            file.nlink()
+                        );
+                    }
                     if !file.is_complete() || file.storage_policy.ufs_mtime == 0 {
                         return err_box!(
                             "refusing a resync overwrite of {}: the Curvine inode is \
                              still being written or has an unexported version",
                             inp.path()
                         );
+                    }
+                    if let Some(expected) = opts.expected_ufs_mtime {
+                        if file.storage_policy.ufs_mtime != expected {
+                            return err_box!(
+                                "refusing a resync overwrite of {}: the UFS snapshot \
+                                 changed (have {}, planned {})",
+                                inp.path(),
+                                file.storage_policy.ufs_mtime,
+                                expected
+                            );
+                        }
+                    }
+                    if let Some(expected) = opts.expected_len {
+                        if file.len != expected {
+                            return err_box!(
+                                "refusing a resync overwrite of {}: the length changed \
+                                 (have {}, planned {})",
+                                inp.path(),
+                                file.len,
+                                expected
+                            );
+                        }
                     }
                 }
                 self.truncate(&mut fs_dir, &inp, opts)?;
