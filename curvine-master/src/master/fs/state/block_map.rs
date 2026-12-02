@@ -68,8 +68,8 @@ impl BlockMap {
                 entry.insert(*block_id);
             }
             if let Some(workers) = self.quarantined.remove(block_id) {
-                self.advance_quarantine_epoch();
                 for worker_id in workers {
+                    self.advance_quarantine_epoch();
                     self.quarantine_epoch.remove(&(*block_id, worker_id));
                     self.remove_block(worker_id, *block_id);
                 }
@@ -119,9 +119,11 @@ impl BlockMap {
             .entry(block_id)
             .or_default()
             .insert(worker_id);
-        self.advance_quarantine_epoch();
-        self.quarantine_epoch
-            .insert((block_id, worker_id), self.next_quarantine_epoch);
+        if inserted {
+            self.advance_quarantine_epoch();
+            self.quarantine_epoch
+                .insert((block_id, worker_id), self.next_quarantine_epoch);
+        }
         // BlockMap-level drop on purpose: the extent still uses space, so the
         // scheduled-bytes reservation is not settled here.
         self.deleted_block(worker_id, block_id);
@@ -136,13 +138,13 @@ impl BlockMap {
             .is_some_and(|workers| workers.remove(&worker_id));
         if removed {
             self.advance_quarantine_epoch();
+            self.quarantine_epoch.remove(&(block_id, worker_id));
             if let Some(workers) = self.quarantined.get_mut(&block_id) {
                 if workers.is_empty() {
                     self.quarantined.remove(&block_id);
                 }
             }
         }
-        self.quarantine_epoch.remove(&(block_id, worker_id));
     }
 
     /// Marker-set count for the pair; 0 if never marked.
@@ -151,19 +153,6 @@ impl BlockMap {
             .get(&(block_id, worker_id))
             .copied()
             .unwrap_or(0)
-    }
-
-    /// Capture the pair epoch and global marker-mutation fence.
-    pub fn quarantine_epoch_snapshot(&self, worker_id: u32, block_id: i64) -> (u64, u64) {
-        (
-            self.quarantine_epoch(worker_id, block_id),
-            self.next_quarantine_epoch,
-        )
-    }
-
-    /// Global fence for quarantine-marker mutations.
-    pub fn quarantine_epoch_fence(&self) -> u64 {
-        self.next_quarantine_epoch
     }
 
     fn advance_quarantine_epoch(&mut self) {
@@ -346,6 +335,28 @@ mod tests {
 
         map.clear_worker_quarantine(200);
         assert_eq!(map.quarantine_epoch(200, 7), 0);
+    }
+
+    #[test]
+    fn duplicate_and_unrelated_quarantine_mutations_keep_pair_epoch_unchanged() {
+        let mut map = BlockMap::new();
+
+        assert!(map.quarantine_block(200, 7));
+        let pair_epoch = map.quarantine_epoch(200, 7);
+
+        assert!(!map.quarantine_block(200, 7));
+        assert_eq!(
+            map.quarantine_epoch(200, 7),
+            pair_epoch,
+            "duplicate marker reports must not advance the pair epoch"
+        );
+
+        assert!(map.quarantine_block(300, 8));
+        assert_eq!(
+            map.quarantine_epoch(200, 7),
+            pair_epoch,
+            "unrelated quarantine traffic must not change the pair epoch"
+        );
     }
 
     #[test]

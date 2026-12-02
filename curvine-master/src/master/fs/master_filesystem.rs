@@ -7938,10 +7938,7 @@ mod tests {
         // What reconcile_attempt does on `Some(storage_type)` from the target:
         // the marker was set before the reconcile was issued (epoch captured
         // after it), so the live answer outranks it.
-        let epoch = fs
-            .worker_manager
-            .read()
-            .quarantine_epoch_snapshot(200, block_id);
+        let epoch = fs.worker_manager.read().quarantine_epoch(200, block_id);
         manager
             .confirm_final_replica(
                 block_id,
@@ -7984,11 +7981,8 @@ mod tests {
         assert!(manager.is_uncertain_attempt_for_test(block_id, &attempt_id));
 
         // Reconcile issued: epoch captured with no marker yet.
-        let epoch = fs
-            .worker_manager
-            .read()
-            .quarantine_epoch_snapshot(200, block_id);
-        assert_eq!(epoch.0, 0);
+        let epoch = fs.worker_manager.read().quarantine_epoch(200, block_id);
+        assert_eq!(epoch, 0);
         // Target answers Finalized; meanwhile its shared extent is quarantined
         // and the report lands first.
         quarantine_on(&fs, 200, block_id);
@@ -8015,6 +8009,55 @@ mod tests {
         );
     }
 
+    /// Unrelated quarantine traffic must not reject a live confirmation for
+    /// the target pair whose marker snapshot is still unchanged.
+    #[test]
+    fn unrelated_quarantine_does_not_stall_confirm_final_replica() {
+        let fs = test_fs("quarantine-unrelated-confirm-fence");
+        let block_id = replication_file(&fs, "/quarantine-unrelated-confirm-fence.log");
+        let other_block_id = replication_file(&fs, "/quarantine-unrelated-confirm-fence-other.log");
+        let manager = replication_manager_for(&fs);
+        let attempt_id = manager.seed_inflight_attempt_for_test(block_id, 100, 200);
+
+        quarantine_on(&fs, 200, block_id);
+        manager
+            .finish_replicated_block(ReportBlockReplicationRequest {
+                block_id,
+                attempt_id: Some(attempt_id.clone()),
+                storage_type: StorageType::SpdkDisk.into(),
+                success: true,
+                message: None,
+            })
+            .unwrap();
+        assert!(manager.is_uncertain_attempt_for_test(block_id, &attempt_id));
+
+        let epoch = fs.worker_manager.read().quarantine_epoch(200, block_id);
+        quarantine_on(&fs, 300, other_block_id);
+
+        manager
+            .confirm_final_replica(
+                block_id,
+                &attempt_id,
+                200,
+                &manager.worker_session_for_test(200),
+                epoch,
+                StorageType::SpdkDisk.into(),
+            )
+            .unwrap();
+
+        assert!(fs
+            .worker_manager
+            .read()
+            .quarantined_workers(block_id)
+            .is_empty());
+        assert_eq!(location_ids(&fs, block_id), vec![100, 200]);
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(other_block_id),
+            vec![300]
+        );
+        assert!(!manager.is_uncertain_attempt_for_test(block_id, &attempt_id));
+    }
+
     /// Worker-loss cleanup cannot make a newer marker match an older snapshot.
     #[test]
     fn worker_loss_and_same_session_rejoin_keep_new_quarantine_marker() {
@@ -8033,20 +8076,14 @@ mod tests {
             .unwrap_or_default();
         assert!(manager.is_uncertain_attempt_for_test(block_id, &attempt_id));
 
-        let snapshot = fs
-            .worker_manager
-            .read()
-            .quarantine_epoch_snapshot(200, block_id);
-        assert_eq!(snapshot.0, 0, "capture while the marker is absent");
+        let snapshot = fs.worker_manager.read().quarantine_epoch(200, block_id);
+        assert_eq!(snapshot, 0, "capture while the marker is absent");
 
         quarantine_on(&fs, 200, block_id);
         fs.worker_manager.write().clear_worker_quarantine(200);
         quarantine_on(&fs, 200, block_id);
 
-        let current = fs
-            .worker_manager
-            .read()
-            .quarantine_epoch_snapshot(200, block_id);
+        let current = fs.worker_manager.read().quarantine_epoch(200, block_id);
         assert_ne!(
             current, snapshot,
             "cleanup and re-marking must advance the quarantine mutation fence"
@@ -8088,10 +8125,7 @@ mod tests {
         let manager = replication_manager_for(&fs);
         let attempt_id = manager.seed_inflight_attempt_for_test(block_id, 100, 200);
         quarantine_on(&fs, 200, block_id);
-        let epoch = fs
-            .worker_manager
-            .read()
-            .quarantine_epoch_snapshot(200, block_id);
+        let epoch = fs.worker_manager.read().quarantine_epoch(200, block_id);
 
         manager
             .confirm_final_replica(
@@ -8123,10 +8157,7 @@ mod tests {
             vec![200]
         );
 
-        let epoch = fs
-            .worker_manager
-            .read()
-            .quarantine_epoch_snapshot(200, block_id);
+        let epoch = fs.worker_manager.read().quarantine_epoch(200, block_id);
         manager
             .confirm_final_replica(
                 block_id,
