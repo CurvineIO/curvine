@@ -1,0 +1,171 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+pub(super) const CONFLICTS: &str = "
+select j.job_id, j.target_path, r.template::jsonb->>'source_path', r.domain from transfer_jobs j
+left join transfer_load_runs r using(job_id) where j.state in (1,2,3,4,5)
+and (j.target_path=$1 or (j.target_path >= $2 and j.target_path < $3) or j.target_path=any($4))";
+
+pub(super) const INSERT_PAGES: &str = "
+insert into transfer_load_pages(job_id, files, priority_at)
+select $1, p::jsonb, now()-case when $3 then interval '1 second' else interval '0' end from unnest($2::text[]) as p";
+
+pub(super) const ADMIT_PENDING: &str = "
+select j.record_json, j.spec_version, j.spec_blob from transfer_load_runs r join transfer_jobs j using(job_id)
+where j.state=1 and (select count(*) from transfer_jobs where state in (2,3,4,5)) < $1
+order by j.created_at, j.job_id limit 1 for update of j";
+
+pub(super) const NEXT_PAGE: &str = "
+select p.id, p.job_id, r.template, p.files::text, r.domain, p.priority_at::text, jsonb_array_length(p.files) from transfer_load_pages p
+join transfer_load_runs r using(job_id) join transfer_jobs j using(job_id)
+where j.state=4 order by p.priority_at, p.id limit 1 for share of j skip locked for update of p skip locked";
+
+pub(super) const ATTACH_PAGE: &str = "
+with input as (
+  select distinct v->>0 as src, v->>1 as dst, v->>2 as report_key from jsonb_array_elements($2::text::jsonb) v
+), work as (
+  insert into transfer_load_files(batch_id, report_key, source, target, domain)
+  select $3, report_key, src, dst, $4 from input order by dst
+  on conflict (target) where state in (1,2) do update set target=excluded.target
+  where transfer_load_files.source=excluded.source and transfer_load_files.domain=excluded.domain
+  returning id, target),
+rejected as (
+  insert into transfer_load_files(batch_id, report_key, source, target, domain, state, message)
+  select $3, report_key, src, dst, $4,4,'target still owned by a different Load'
+  from input where not exists(select 1 from work where work.target=input.dst)
+  returning id)
+insert into transfer_load_members(job_id, file_id)
+  select $1, id from work union all select $1, id from rejected";
+
+pub(super) const CLAIM_GC: &str = "
+update transfer_load_maintenance set next_gc=now()+interval '1 minute' where singleton and next_gc<=now()";
+
+pub(super) const LOCK_ORPHANS: &str = "
+select f.id from transfer_load_files f
+where f.state in (1,2) and f.due<=now() and not exists(
+select 1 from transfer_load_members m join transfer_jobs j using(job_id)
+where m.file_id=f.id and j.state in (1,2,3,4))
+order by f.id limit 256 for update of f skip locked";
+
+pub(super) const CANCEL_ORPHANS: &str = "
+update transfer_load_files f set state=5 where id=any($1)
+and not exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id)
+where m.file_id=f.id and j.state in (1,2,3,4))";
+
+pub(super) const DELETE_ORPHANS: &str = "
+delete from transfer_load_files f where f.id in (select x.id from transfer_load_files x
+where not exists(select 1 from transfer_load_members m where m.file_id=x.id) limit 256)";
+
+pub(super) const DELETE_EMPTY_BATCHES: &str = "
+delete from transfer_load_batches b where b.id in (select x.id from transfer_load_batches x
+where not exists(select 1 from transfer_load_files f where f.batch_id=x.id) limit 256)";
+
+pub(super) const CLAIM_BATCH: &str = "
+select b.id, b.template from transfer_load_batches b where b.ready_at<=now()
+and exists(select 1 from transfer_load_files f where f.batch_id=b.id and f.state in (1,2) and f.due<=now()
+           and exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id)
+                      where m.file_id=f.id and j.state=4))
+order by b.ready_at, b.id limit 1 for update of b skip locked";
+
+pub(super) const CLAIM_FILES: &str = "
+update transfer_load_files f set
+state=case when tries >= $3 then 4 else 2 end, tries=least(tries+1, $3), dispatch_seq=dispatch_seq+case when tries >= $3 then 0 else 1 end,
+message=case when tries >= $3 and message='' then 'batch Load retry limit reached' else message end,
+due=now()+$2::bigint*interval '1 millisecond'
+where batch_id=$1 and state in (1,2) and due<=now()
+and exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id) where m.file_id=f.id and j.state=4)
+returning id, source, target, dispatch_seq, state, report_key";
+
+pub(super) const START_FILE: &str =
+    "
+update transfer_load_files f set total_bytes=$3, worker_id=$4, worker_session=$5
+where id=$1 and dispatch_seq=$2 and state=2 and exists(
+    select 1 from transfer_load_members m join transfer_jobs j using(job_id)
+    where m.file_id=f.id and j.state=4 and not j.cancel_requested order by j.job_id limit 1 for share of j)";
+
+pub(super) const COMPLETE_FILES: &str = "
+update transfer_load_files f set state=3, bytes=input.bytes, total_bytes=greatest(f.total_bytes,input.bytes), message='completed'
+from unnest($1::text[],$2::bigint[]) as input(key,bytes)
+where f.report_key=input.key and f.state in (1,2)";
+
+pub(super) const RENEW_FILE: &str = "
+update transfer_load_files set due=greatest(due, now()+$2::bigint*interval '1 millisecond'), bytes=greatest(bytes, $3) where id=$1 and state=2 and dispatch_seq=$4";
+
+pub(super) const SKIP_FILE: &str = "
+update transfer_load_files set state=3, skipped=(worker_session=''), bytes=$2, total_bytes=$2 where id=$1 and state in (1,2)";
+
+pub(super) const LOCK_BATCH: &str = "
+select b.id from transfer_load_batches b join transfer_load_files f on f.batch_id=b.id where f.id=$1 for update of b";
+
+pub(super) const REQUEUE_FILE: &str = "
+update transfer_load_files set state=1, tries=tries-$4::bigint, due=now()+interval '1 second', message=$3
+where id=$1 and state=2 and dispatch_seq=$2 returning batch_id";
+
+pub(super) const NEXT_SUMMARY: &str = "
+select j.record_json, j.spec_version, j.spec_blob from transfer_load_runs r join transfer_jobs j using(job_id)
+where j.state in (4,5) and r.next_check <= now()
+order by j.cancel_requested desc, r.next_check, j.job_id limit 1 for update of j skip locked";
+
+pub(super) const RUN_TOTALS: &str = "
+select count(*) filter(where not f.skipped), count(*) filter(where f.state=3 and not f.skipped),
+count(*) filter(where f.skipped), coalesce(sum(f.bytes) filter(where not f.skipped),0)::bigint,
+coalesce(sum(f.bytes) filter(where f.skipped),0)::bigint, count(*) filter(where f.state=4),
+count(*) filter(where f.state in (1,2)), exists(select 1 from transfer_load_pages where job_id=$1), coalesce(sum(f.total_bytes) filter(where not f.skipped),0)::bigint
+from transfer_load_members m join transfer_load_files f on f.id=m.file_id where m.job_id=$1";
+
+pub(super) const SOLO_IN_FLIGHT: &str = "
+select 1 from transfer_load_members m join transfer_load_files f on f.id=m.file_id
+where m.job_id=$1 and f.state=2 and f.worker_session<>'' and f.due>now()
+  and not exists(select 1 from transfer_load_members other join transfer_jobs j using(job_id)
+                 where other.file_id=f.id and other.job_id<>$1 and j.state=4)
+limit 1";
+
+pub(super) const FREEZE_CANCELED_TASKS: &str = "
+update transfer_load_members m set canceled_bytes=f.bytes, canceled_total=f.total_bytes
+from transfer_load_files f where m.job_id=$1 and f.id=m.file_id and f.state in (1,2)";
+
+pub(super) const TASK_PAGE: &str = "
+select f.report_key, f.source, f.target, case when m.canceled_bytes is null then f.state else 5 end,
+       f.dispatch_seq, coalesce(m.canceled_bytes,f.bytes), f.message, j.updated_at, j.state,
+       coalesce(m.canceled_total,f.total_bytes), f.worker_id, f.worker_session
+from transfer_load_members m join transfer_jobs j using(job_id) join transfer_load_files f on f.id=m.file_id
+where m.job_id=$1 and (m.canceled_bytes is not null or not f.skipped) order by f.id offset $2 limit $3";
+
+pub(super) const DROP_EMPTY_BATCH: &str = "
+delete from transfer_load_batches b where b.id=$1
+  and not exists(select 1 from transfer_load_files f where f.batch_id=b.id)";
+
+pub(super) const HAS_RETAINED_RUNS: &str =
+    "select 1 from transfer_load_runs union all select 1 from transfer_load_batches limit 1";
+
+pub(super) const INSERT_RUN: &str =
+    "insert into transfer_load_runs(job_id,domain,template) values($1,$2,$3)";
+
+pub(super) const HAS_PENDING: &str =
+    "select 1 from transfer_load_runs r join transfer_jobs j using(job_id) where j.state=1 limit 1";
+
+pub(super) const INSERT_BATCH: &str = "insert into transfer_load_batches(template,ready_at) values($1,$2::text::timestamptz) returning id";
+
+pub(super) const LEASE_BATCH: &str = "update transfer_load_batches set ready_at=now()+$2::bigint*interval '1 millisecond' where id=$1";
+
+pub(super) const LOCK_COMPLETIONS: &str =
+    "select id from transfer_load_files where report_key=any($1) order by id for update";
+
+pub(super) const ACK_COMPLETIONS: &str =
+    "select report_key from transfer_load_files where report_key=any($1) and state=3";
+
+pub(super) const WAKE_BATCH: &str = "update transfer_load_batches set ready_at=least(ready_at,now()+interval '1 second') where id=$1";
+
+pub(super) const NEXT_CHECK: &str =
+    "update transfer_load_runs set next_check=now()+interval '500 milliseconds' where job_id=$1";

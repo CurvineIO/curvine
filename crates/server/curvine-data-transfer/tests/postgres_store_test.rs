@@ -20,47 +20,13 @@ use curvine_model::{
     TaskAttemptStart, TransferJobRecord, TransferKind, TransferProgress, TransferState,
     TransferTaskRecord, TransferTaskReport, TransferTaskState,
 };
-use native_tls::TlsConnector;
-use postgres::{Client, Config};
-use postgres_native_tls::MakeTlsConnector;
+use postgres::Config;
 use std::str::FromStr;
 use std::sync::Arc;
 
-struct TestSchema {
-    url: String,
-    name: String,
-}
-
-impl Drop for TestSchema {
-    fn drop(&mut self) {
-        let url = self.url.clone();
-        let name = self.name.clone();
-        let _ = std::thread::spawn(move || {
-            if let Ok(mut client) = admin_client(&url) {
-                let _ = client.batch_execute(&format!("drop schema if exists {name} cascade"));
-            }
-        })
-        .join();
-    }
-}
-
-fn admin_client(url: &str) -> Result<Client, Box<dyn std::error::Error>> {
-    let config = Config::from_str(url)?;
-    let tls = TlsConnector::new()?;
-    Ok(config.connect(MakeTlsConnector::new(tls))?)
-}
-
-fn test_store_url() -> Option<(String, TestSchema)> {
-    let url = std::env::var("CURVINE_TRANSFER_POSTGRES_URL").ok()?;
-    let name = format!("curvine_transfer_test_{}", uuid::Uuid::new_v4().simple());
-    let mut client = admin_client(&url).unwrap();
-    client
-        .batch_execute(&format!("create schema {name}"))
-        .unwrap();
-    let separator = if url.contains('?') { '&' } else { '?' };
-    let store_url = format!("{url}{separator}options=-c%20search_path%3D{name}");
-    Some((store_url, TestSchema { url, name }))
-}
+#[path = "common/pg_schema.rs"]
+mod pg_schema;
+use pg_schema::{admin_client, test_store_url};
 
 #[test]
 fn postgres_store_rejects_an_unreadable_root_certificate() {
@@ -497,4 +463,219 @@ fn async_worker_reconnects_after_backend_termination() {
         }
     }
     panic!("PostgreSQL worker did not reconnect: {last_error:?}");
+}
+
+#[test]
+fn postgres_batch_load_claim_replay_and_shared_cancel() {
+    use curvine_data_transfer::transfer::LoadBatchStore;
+    use curvine_model::TransferCommand;
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let a = PostgresTransferStore::open(&url).unwrap();
+    let b = PostgresTransferStore::open(&url).unwrap();
+    assert!(!a.configure(false).unwrap());
+    assert!(a.configure(true).unwrap());
+    assert!(!b.configure(false).unwrap());
+    let paths: Vec<_> = (0..3)
+        .map(|i| (format!("file:///root/{i}"), format!("/cache/{i}")))
+        .collect();
+    let admit = |id: &str, files: Vec<(String, String)>| {
+        let mut job = transfer_job(id, "/cache");
+        job.source_path = "file:///root".into();
+        job.command_json = serde_json::to_string(&TransferCommand {
+            source_path: job.source_path.clone(),
+            target_path: job.target_path.clone(),
+            files: files.iter().map(|p| p.0.clone()).collect(),
+            ..Default::default()
+        })
+        .unwrap();
+        a.admit(job, files, 2, false).unwrap()
+    };
+    let parent = admit("manifest", paths.clone());
+    assert!(b.configure(false).unwrap());
+    let again = admit("manifest", paths.clone());
+    assert_eq!(parent.job_id, again.job_id);
+    // Materialize the prewarm pages first; a cold-first request naturally
+    // creates a different but equally valid set of batch boundaries.
+    a.advance(8).unwrap();
+    a.advance(8).unwrap();
+    let consumer = admit("cold", vec![paths[0].clone()]);
+    assert!(a
+        .acquire_runnable_transfer("legacy", 1000, 1000, 8)
+        .unwrap()
+        .is_none());
+    for _ in 0..4 {
+        a.advance(8).unwrap();
+    }
+    let barrier = std::sync::Barrier::new(2);
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            barrier.wait();
+            a.claim(60000, 3).unwrap()
+        });
+        barrier.wait();
+        (b.claim(60000, 3).unwrap(), first.join().unwrap())
+    });
+    let mut sizes = [first.len(), second.len()];
+    sizes.sort();
+    assert_eq!(sizes, [1, 2]);
+    assert!(b.claim(60000, 3).unwrap().is_empty());
+    assert_ne!(first[0].id, second[0].id);
+    assert!(a.request_cancel(&parent.job_id, 1, 1000).unwrap());
+    a.advance(8).unwrap();
+    let shared = first
+        .iter()
+        .chain(&second)
+        .find(|f| f.job.target_path == paths[0].1)
+        .unwrap();
+    assert!(a
+        .start_file(shared.id, shared.attempt, 123, 7, "worker-session".into())
+        .unwrap());
+    let mut c = admin_client(&url).unwrap();
+    c.batch_execute(
+        "update transfer_load_batches set ready_at=now(); update transfer_load_files set due=now()",
+    )
+    .unwrap();
+    let takeover = b.claim(60000, 3).unwrap();
+    assert_eq!(takeover.len(), 1);
+    assert_eq!(takeover[0].id, shared.id);
+    let report = TransferTaskReport {
+        job_id: shared.job.job_id.clone(),
+        run_id: 1,
+        task_id: format!("{}_task_0", shared.job.job_id),
+        attempt_id: shared.attempt,
+        worker_id: 1,
+        worker_session_id: "a".into(),
+        state: TransferTaskState::Completed,
+        progress: TransferProgress {
+            loaded_size: 123,
+            ..Default::default()
+        },
+        now_ms: 10,
+        stale_deadline_at: 1000,
+        result_inline: None,
+        result_ref: None,
+        result_size: None,
+    };
+    assert!(b.report(report.clone()).unwrap());
+    assert!(a.report(report).unwrap());
+    c.batch_execute("update transfer_load_runs set next_check=now()")
+        .unwrap();
+    a.advance(8).unwrap();
+    let result = a.get_transfer(&consumer.job_id).unwrap().unwrap();
+    assert_eq!(result.state, TransferState::Completed);
+    assert_eq!(
+        (result.summary.loaded_files, result.summary.loaded_size),
+        (1, 123)
+    );
+    assert_eq!(
+        a.get_transfer(&parent.job_id).unwrap().unwrap().state,
+        TransferState::Canceled
+    );
+    assert_eq!(
+        a.list_task_page(&consumer.job_id, 1, 0, 1).unwrap()[0]
+            .progress
+            .loaded_size,
+        123
+    );
+}
+
+#[test]
+fn postgres_batch_load_retries_backpressure_and_freezes_a_canceled_run() {
+    use curvine_data_transfer::transfer::LoadBatchStore;
+    use curvine_model::TransferCommand;
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let pg = PostgresTransferStore::open(&url).unwrap();
+    pg.configure(true).unwrap();
+    let mut db = admin_client(&url).unwrap();
+    let expire = |db: &mut postgres::Client| {
+        db.batch_execute(
+        "update transfer_load_batches set ready_at=now();update transfer_load_files set due=now();update transfer_load_runs set next_check=now()"
+    ).unwrap()
+    };
+    let submit = |id: &str| {
+        let mut job = transfer_job(id, "/cache");
+        job.source_path = "file:///root".into();
+        job.command_json = serde_json::to_string(&TransferCommand {
+            source_path: job.source_path.clone(),
+            target_path: job.target_path.clone(),
+            files: vec!["a".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        pg.admit(
+            job,
+            vec![("file:///root/a".into(), "/cache/a".into())],
+            1,
+            true,
+        )
+        .unwrap()
+    };
+    let cold = submit("cold-first");
+    pg.advance(2).unwrap();
+    let one = pg.claim(60000, 1).unwrap().pop().unwrap();
+    pg.defer(one.id, one.attempt, "queue full".into(), true)
+        .unwrap();
+    expire(&mut db);
+    let retry = pg.claim(60000, 1).unwrap().pop().unwrap();
+    assert!(retry.attempt > one.attempt);
+    assert!(!pg
+        .start_file(one.id, one.attempt, 50, 3, "stale".into())
+        .unwrap());
+    assert!(pg
+        .start_file(retry.id, retry.attempt, 50, 3, "live".into())
+        .unwrap());
+
+    let manifest = submit("prewarm-second");
+    pg.advance(2).unwrap();
+    pg.request_cancel(&cold.job_id, 1, 1000).unwrap();
+    pg.advance(2).unwrap();
+    assert_eq!(
+        pg.get_transfer(&cold.job_id).unwrap().unwrap().state,
+        TransferState::Canceled
+    );
+    let accepted = pg
+        .complete_files(vec![
+            (one.job.job_id.clone(), 50),
+            (one.job.job_id.clone(), 99),
+            ("missing".into(), 1),
+        ])
+        .unwrap();
+    assert_eq!(
+        accepted,
+        std::collections::HashSet::from([one.job.job_id.clone()])
+    );
+    expire(&mut db);
+    pg.advance(2).unwrap();
+    let done = pg.get_transfer(&manifest.job_id).unwrap().unwrap();
+    assert_eq!(
+        (done.summary.loaded_size, done.summary.loaded_files),
+        (50, 1)
+    );
+    let canceled = pg.list_transfer_tasks(&cold.job_id, 1).unwrap();
+    assert_eq!(canceled[0].state, TransferTaskState::Canceled);
+    assert_eq!(canceled[0].progress.loaded_size, 0);
+
+    // A later cache miss represents fresh demand, even for an identical path.
+    let later = submit("after-eviction");
+    pg.advance(2).unwrap();
+    let new = pg.claim(60000, 1).unwrap().pop().unwrap();
+    assert_ne!(new.id, one.id);
+    pg.start_file(new.id, new.attempt, 50, 3, "live".into())
+        .unwrap();
+    pg.request_cancel(&later.job_id, 1, 1001).unwrap();
+    pg.advance(2).unwrap();
+    assert_eq!(
+        pg.get_transfer(&later.job_id).unwrap().unwrap().state,
+        TransferState::Canceling
+    );
+    expire(&mut db);
+    pg.advance(2).unwrap();
+    assert_eq!(
+        pg.get_transfer(&later.job_id).unwrap().unwrap().state,
+        TransferState::Canceled
+    );
 }

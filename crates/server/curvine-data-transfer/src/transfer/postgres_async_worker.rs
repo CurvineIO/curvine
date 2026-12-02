@@ -228,7 +228,57 @@ impl Drop for AsyncPostgresWorker {
     }
 }
 
+impl super::LoadBatchStore for AsyncPostgresWorker {
+    fn configure(&self, enable: bool) -> FsResult<bool> {
+        self.call(move |s| s.configure(enable))
+    }
+    fn admit(
+        &self,
+        job: TransferJobRecord,
+        files: Vec<(String, String)>,
+        size: usize,
+        cold: bool,
+    ) -> FsResult<TransferJobRecord> {
+        self.call(move |s| s.admit(job, files, size, cold))
+    }
+    fn advance(&self, max_jobs: u64) -> FsResult<()> {
+        self.call(move |s| s.advance(max_jobs))
+    }
+    fn claim(&self, lease_ms: i64, max_attempts: usize) -> FsResult<Vec<super::BatchFile>> {
+        self.call(move |s| s.claim(lease_ms, max_attempts))
+    }
+    fn start_file(
+        &self,
+        id: i64,
+        attempt: u64,
+        total_bytes: i64,
+        worker: u32,
+        session: String,
+    ) -> FsResult<bool> {
+        self.call(move |store| store.start_file(id, attempt, total_bytes, worker, session))
+    }
+    fn complete_files(
+        &self,
+        successes: Vec<(String, i64)>,
+    ) -> FsResult<std::collections::HashSet<String>> {
+        self.call(move |s| s.complete_files(successes))
+    }
+    fn report(&self, report: TransferTaskReport) -> FsResult<bool> {
+        self.call(move |s| s.report(report))
+    }
+    fn skipped(&self, id: i64, bytes: i64) -> FsResult<()> {
+        self.call(move |s| s.skipped(id, bytes))
+    }
+    fn defer(&self, id: i64, attempt: u64, message: String, backpressure: bool) -> FsResult<()> {
+        self.call(move |s| s.defer(id, attempt, message, backpressure))
+    }
+}
+
 impl TransferStore for AsyncPostgresWorker {
+    fn load_batches(&self) -> Option<&dyn super::LoadBatchStore> {
+        Some(self)
+    }
+
     fn check_available(&self) -> FsResult<()> {
         self.call(|store| store.check_available())
     }

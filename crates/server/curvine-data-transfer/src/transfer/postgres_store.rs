@@ -43,6 +43,9 @@ const SPEC_SCHEMA_VERSION: u64 = 3;
 const TRANSFER_SCHEMA_VERSION: i64 = SPEC_SCHEMA_VERSION as i64;
 const TRANSFER_SCHEMA_LOCK: i64 = 8_195_260_721_118_841;
 
+#[path = "postgres_batch_load.rs"]
+mod batch;
+
 type PgConnection = pg::Client;
 
 pub struct PostgresTransferStore {
@@ -901,6 +904,10 @@ fn is_postgres_connectivity_error(code: &SqlState) -> bool {
 }
 
 impl TransferStore for PostgresTransferStore {
+    fn load_batches(&self) -> Option<&dyn super::LoadBatchStore> {
+        Some(self)
+    }
+
     fn check_available(&self) -> FsResult<()> {
         self.conn()?
             .query_one("select 1", &[])
@@ -1140,11 +1147,17 @@ impl TransferStore for PostgresTransferStore {
     }
 
     fn list_transfer_tasks(&self, job_id: &str, run_id: u64) -> FsResult<Vec<TransferTaskRecord>> {
+        if job_id.starts_with(super::BATCH_RUN_PREFIX) {
+            return self.batch_tasks(job_id, run_id, 0, i64::MAX);
+        }
         let mut conn = self.conn()?;
         select_tasks(&mut conn, job_id, run_id, None, None, true)
     }
 
     fn list_task_progress(&self, job_id: &str, run_id: u64) -> FsResult<Vec<TransferTaskRecord>> {
+        if job_id.starts_with(super::BATCH_RUN_PREFIX) {
+            return self.batch_tasks(job_id, run_id, 0, i64::MAX);
+        }
         let mut conn = self.conn()?;
         select_tasks(&mut conn, job_id, run_id, None, None, false)
     }
@@ -1156,6 +1169,9 @@ impl TransferStore for PostgresTransferStore {
         offset: usize,
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>> {
+        if job_id.starts_with(super::BATCH_RUN_PREFIX) {
+            return self.batch_tasks(job_id, run_id, offset, db_limit(limit)?);
+        }
         let rows = self
             .conn()?
             .query(
@@ -1178,6 +1194,13 @@ impl TransferStore for PostgresTransferStore {
                 Some(job) if job.run_id == run_id && !job.state.is_terminal() => job,
                 _ => return Ok(false),
             };
+            if job_id.starts_with(super::BATCH_RUN_PREFIX) {
+                tx.execute(
+                    "update transfer_load_runs set next_check=now() where job_id=$1",
+                    &[&job_id],
+                )
+                .map_err(postgres_err)?;
+            }
             job.cancel_requested = true;
             job.state = TransferState::Canceling;
             job.summary.message = "cancel requested".to_string();
@@ -1750,6 +1773,9 @@ impl TransferStore for PostgresTransferStore {
     }
 
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool> {
+        if report.job_id.starts_with(super::BATCH_FILE_PREFIX) {
+            return super::LoadBatchStore::report(self, report);
+        }
         self.transaction(|tx| {
             let mut job = match select_job_by_id_for_update(tx, &report.job_id)? {
                 Some(job) if job.run_id == report.run_id => job,

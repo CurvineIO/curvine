@@ -2,6 +2,9 @@
 mod sql_record;
 mod task_result;
 
+mod batch_load;
+pub use batch_load::{BatchFile, LoadBatchStore, BATCH_FILE_PREFIX, BATCH_RUN_PREFIX};
+
 mod store;
 pub use self::store::*;
 
