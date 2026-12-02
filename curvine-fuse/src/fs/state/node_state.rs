@@ -2870,12 +2870,13 @@ mod test {
                 "the true master id recorded by create must verify"
             );
 
-            // Recording is a no-op for an unknown ino and ignores id-less
-            // backend statuses.
+            // Recording is a no-op for an unknown ino; an id-less backend
+            // status (UFS_INODE_ID = 0 on cache-mode mounts) clears the
+            // previously recorded id instead of leaving the synthetic ino.
             state.set_master_id(999999, 42);
             assert_eq!(state.master_id(999999), None);
             state.set_master_id(child_ino, 0);
-            assert_eq!(state.master_id(child_ino), Some(42));
+            assert_eq!(state.master_id(child_ino), None);
         });
     }
 
