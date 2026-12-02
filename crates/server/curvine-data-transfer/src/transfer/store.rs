@@ -181,6 +181,16 @@ pub trait TransferStore: Send + Sync + 'static {
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>>;
 
+    /// Failed task rows updated after `after_ms`, oldest first. The scheduler
+    /// uses this watermark so permanent failures are not re-read every tick.
+    fn list_failed_tasks_updated_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_ms: i64,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>>;
+
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool>;
 
     fn has_recoverable_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool>;

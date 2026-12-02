@@ -754,6 +754,9 @@ impl TransferStore for MysqlTransferStore {
             tx.commit().map_err(mysql_err)?;
             return Ok(false);
         }
+        if task.state == TransferTaskState::Failed && update.state == TransferTaskState::Pending {
+            task.retry_count = task.retry_count.saturating_add(1);
+        }
         if update.state == TransferTaskState::Pending {
             task.result_json.clear();
         }
@@ -877,6 +880,33 @@ impl TransferStore for MysqlTransferStore {
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>> {
         select_tasks(&mut self.conn()?, job_id, run_id, Some(state), Some(limit))
+    }
+
+    fn list_failed_tasks_updated_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_ms: i64,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let rows: Vec<TaskRow> = self
+            .conn()?
+            .exec(
+                "select record_json, spec_blob, result_json from transfer_tasks
+                 where job_id = :job_id and run_id = :run_id and state = :state
+                   and updated_at > :after_ms
+                 order by updated_at asc
+                 limit :limit",
+                params! {
+                    "job_id" => job_id,
+                    "run_id" => run_id,
+                    "state" => TransferTaskState::Failed as i32,
+                    "after_ms" => after_ms,
+                    "limit" => limit as u64,
+                },
+            )
+            .map_err(mysql_err)?;
+        rows.into_iter().map(decode_task).collect()
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {

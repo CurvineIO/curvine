@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{MemoryTransferStore, TransferStore};
+use super::{MemoryTransferStore, TransferStore, TransferTaskStateUpdate};
 use curvine_model::{
     TransferCommand, TransferJobRecord, TransferKind, TransferListFilter, TransferProgress,
     TransferState, TransferTaskRecord, TransferTaskState,
@@ -271,6 +271,66 @@ fn legacy_record_json_defaults_new_fields_and_rejects_unknown_kinds() {
     }
 }
 
+#[test]
+fn failed_scan_query_filters_by_watermark() {
+    let job = job(TransferKind::Load);
+    let store = MemoryTransferStore::new();
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let mut old = task(&job);
+    old.task_id = "old".into();
+    old.state = TransferTaskState::Failed;
+    old.updated_at = 10;
+    let mut new = task(&job);
+    new.task_id = "new".into();
+    new.state = TransferTaskState::Failed;
+    new.updated_at = 20;
+    let mut completed = task(&job);
+    completed.task_id = "completed".into();
+    completed.state = TransferTaskState::Completed;
+    completed.updated_at = 30;
+    store.insert_tasks(vec![old, new, completed]).unwrap();
+
+    let tasks = store
+        .list_failed_tasks_updated_after(&job.job_id, job.run_id, 10, 10)
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_id, "new");
+}
+
+#[test]
+fn requeueing_failed_task_increments_retry_count() {
+    let mut job = job(TransferKind::Load);
+    job.state = TransferState::Running;
+    job.owner = "owner".into();
+    job.lease_epoch = 1;
+    job.lease_expire_at = 10_000;
+    let store = MemoryTransferStore::new();
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let mut task = task(&job);
+    task.state = TransferTaskState::Failed;
+    task.progress.loaded_size = 1;
+    store.insert_tasks(vec![task]).unwrap();
+
+    assert!(store
+        .update_task_state(TransferTaskStateUpdate {
+            job_id: job.job_id.clone(),
+            run_id: job.run_id,
+            owner: job.owner.clone(),
+            lease_epoch: job.lease_epoch,
+            task_id: "task-1".into(),
+            from_states: vec![TransferTaskState::Failed],
+            state: TransferTaskState::Pending,
+            message: "retry".into(),
+            now_ms: 100,
+        })
+        .unwrap());
+    let pending = store
+        .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 1)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].retry_count, 1);
+}
+
 #[cfg(feature = "transfer-store-sqlite")]
 mod sqlite {
     use super::*;
@@ -428,5 +488,38 @@ mod sqlite {
             .unwrap();
         assert!(store.get_transfer(&job.job_id).is_err());
         assert!(store.list_active_transfers().is_err());
+    }
+
+    #[test]
+    fn sqlite_requeueing_failed_task_increments_retry_count() {
+        let mut job = job(TransferKind::Load);
+        job.state = TransferState::Running;
+        job.owner = "owner".into();
+        job.lease_epoch = 1;
+        job.lease_expire_at = 10_000;
+        let db = TestDb::new();
+        let store = db.open();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let mut task = task(&job);
+        task.state = TransferTaskState::Failed;
+        task.progress.loaded_size = 1;
+        store.insert_tasks(vec![task]).unwrap();
+        assert!(store
+            .update_task_state(TransferTaskStateUpdate {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: job.owner.clone(),
+                lease_epoch: job.lease_epoch,
+                task_id: "task-1".into(),
+                from_states: vec![TransferTaskState::Failed],
+                state: TransferTaskState::Pending,
+                message: "retry".into(),
+                now_ms: 100,
+            })
+            .unwrap());
+        let pending = store
+            .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 1)
+            .unwrap();
+        assert_eq!(pending[0].retry_count, 1);
     }
 }

@@ -841,6 +841,9 @@ impl TransferStore for SqliteTransferStore {
             return Ok(false);
         }
 
+        if task.state == TransferTaskState::Failed && update.state == TransferTaskState::Pending {
+            task.retry_count = task.retry_count.saturating_add(1);
+        }
         if update.state == TransferTaskState::Pending {
             task.result_json.clear();
         }
@@ -996,6 +999,41 @@ impl TransferStore for SqliteTransferStore {
         let rows = stmt
             .query_map(
                 params![job_id, run_id as i64, state as i32, limit as i64],
+                sqlite_task_row,
+            )
+            .map_err(sqlite_err)?;
+        collect_sqlite_rows(rows)
+    }
+
+    fn list_failed_tasks_updated_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_ms: i64,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "select job_id, run_id, task_id, attempt_id, source_path, target_path,
+                        worker_id, worker_session_id, source_read_plan_json, report_target_json,
+                        state, progress_json, retry_count, attempt_started_at, last_report_at,
+                        stale_deadline_at, updated_at, spec_blob, result_json
+                 from transfer_tasks
+                 where job_id = ?1 and run_id = ?2 and state = ?3 and updated_at > ?4
+                 order by updated_at asc
+                 limit ?5",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    job_id,
+                    run_id as i64,
+                    TransferTaskState::Failed as i32,
+                    after_ms,
+                    limit as i64
+                ],
                 sqlite_task_row,
             )
             .map_err(sqlite_err)?;

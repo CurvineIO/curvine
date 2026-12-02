@@ -434,6 +434,19 @@ impl TransferStore for AsyncPostgresWorker {
         self.call(move |store| store.list_tasks_by_state(&job_id, run_id, state, limit))
     }
 
+    fn list_failed_tasks_updated_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_ms: i64,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let job_id = job_id.to_owned();
+        self.call(move |store| {
+            store.list_failed_tasks_updated_after(&job_id, run_id, after_ms, limit)
+        })
+    }
+
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {
         let job_id = job_id.to_owned();
         self.call(move |store| store.has_failed_tasks(&job_id, run_id))

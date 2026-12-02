@@ -146,10 +146,13 @@ impl TransferTaskRunner {
             Ok(remove_task) => {
                 let outcome = match self.task.get_state() {
                     WorkerTaskState::Canceled => TaskOutcome::Canceled,
-                    WorkerTaskState::Failed => TaskOutcome::Failed {
-                        retryable: false,
-                        message: self.task.progress().message,
-                    },
+                    WorkerTaskState::Failed => {
+                        let progress = self.task.progress();
+                        TaskOutcome::Failed {
+                            retryable: progress.loaded_size > 0,
+                            message: progress.message,
+                        }
+                    }
                     _ => TaskOutcome::Completed,
                 };
                 TaskExecution {
@@ -189,6 +192,7 @@ impl TransferTaskRunner {
                         &self.task.info.target_path,
                         &e,
                     ));
+                    let loaded_size = progress.loaded_size;
                     let message = progress.message.clone();
                     let remove_task = match self.report_progress(progress).await {
                         Ok(()) => true,
@@ -203,7 +207,7 @@ impl TransferTaskRunner {
                     };
                     TaskExecution {
                         outcome: TaskOutcome::Failed {
-                            retryable: false,
+                            retryable: loaded_size > 0,
                             message,
                         },
                         remove_task,

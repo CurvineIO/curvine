@@ -678,6 +678,9 @@ impl TransferStore for MemoryTransferStore {
             return Ok(false);
         }
 
+        if task.state == TransferTaskState::Failed && update.state == TransferTaskState::Pending {
+            task.retry_count = task.retry_count.saturating_add(1);
+        }
         if update.state == TransferTaskState::Pending {
             task.result_json.clear();
         }
@@ -786,6 +789,31 @@ impl TransferStore for MemoryTransferStore {
             .tasks
             .values()
             .filter(|task| task.job_id == job_id && task.run_id == run_id && task.state == state)
+            .cloned()
+            .collect();
+        tasks.sort_by_key(|task| task.updated_at);
+        tasks.truncate(limit);
+        Ok(tasks)
+    }
+
+    fn list_failed_tasks_updated_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_ms: i64,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let mut tasks: Vec<_> = self
+            .inner
+            .lock()
+            .tasks
+            .values()
+            .filter(|task| {
+                task.job_id == job_id
+                    && task.run_id == run_id
+                    && task.state == TransferTaskState::Failed
+                    && task.updated_at > after_ms
+            })
             .cloned()
             .collect();
         tasks.sort_by_key(|task| task.updated_at);

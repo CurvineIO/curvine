@@ -1461,6 +1461,10 @@ impl TransferStore for PostgresTransferStore {
             if !update.from_states.is_empty() && !update.from_states.contains(&task.state) {
                 return Ok(false);
             }
+            if task.state == TransferTaskState::Failed && update.state == TransferTaskState::Pending
+            {
+                task.retry_count = task.retry_count.saturating_add(1);
+            }
             if update.state == TransferTaskState::Pending {
                 task.result_json.clear();
             }
@@ -1573,6 +1577,38 @@ impl TransferStore for PostgresTransferStore {
     ) -> FsResult<Vec<TransferTaskRecord>> {
         let mut conn = self.conn()?;
         select_tasks(&mut conn, job_id, run_id, Some(state), Some(limit), true)
+    }
+
+    fn list_failed_tasks_updated_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_ms: i64,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let conn = self.conn()?;
+        let run_id = db_u64(run_id)?;
+        let limit = db_limit(limit)?;
+        let columns = task_columns(true);
+        let rows = conn
+            .query(
+                &format!(
+                    "select {columns} from transfer_tasks
+                     where job_id = $1 and run_id = $2 and state = $3
+                       and updated_at > $4
+                     order by updated_at asc
+                     limit $5"
+                ),
+                &[
+                    &job_id,
+                    &run_id,
+                    &(TransferTaskState::Failed as i32),
+                    &after_ms,
+                    &limit,
+                ],
+            )
+            .map_err(postgres_err)?;
+        rows.iter().map(task_from_row).collect()
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {
