@@ -189,6 +189,7 @@ pub struct MasterMetrics {
     pub(crate) journal_queue_len: Gauge,
     pub(crate) journal_flush_count: Counter,
     pub(crate) journal_flush_time: Counter,
+    pub(crate) journal_commit_wait_timeout: Counter,
     pub(crate) journal_committed: Gauge,
     pub(crate) journal_term: Gauge,
     pub(crate) journal_applied: Gauge,
@@ -358,6 +359,10 @@ impl MasterMetrics {
                 "Number of flushes of log entries",
             )?,
             journal_flush_time: m::new_counter("journal_flush_time", "Log entry flush time")?,
+            journal_commit_wait_timeout: m::new_counter(
+                "journal_commit_wait_timeout",
+                "Metadata RPCs whose journal commit was not confirmed within the timeout",
+            )?,
             journal_committed: m::new_gauge(
                 "journal_committed",
                 "Raft commit index of the journal",

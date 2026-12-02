@@ -261,3 +261,124 @@ fn abrupt_failover_during_writes_keeps_inode_ids_unique() {
         );
     });
 }
+
+/// Reproduces #1814: a leader that lost its quorum must not ACK a mkdir the
+/// next majority would lose. With the quorum-commit wait in place the mkdir
+/// to the isolated leader answers an error (explicitly uncommitted) instead
+/// of a success, and the directory is absent from the new majority.
+#[test]
+fn ack_from_a_minority_leader_requires_a_quorum_commit() {
+    let (root, mut confs) = cluster_config();
+    for conf in confs.iter_mut() {
+        // The leader stays in its isolated window (check-quorum steps it down
+        // after the randomized election timeout) far longer than this commit
+        // timeout, so the withheld ACK is decided by the commit wait, not by
+        // the serving gate.
+        conf.journal.writer_commit_timeout_ms = 500;
+    }
+    let mut daemons = Vec::new();
+    for (i, conf) in confs.iter().enumerate() {
+        let path = root.0.join(format!("master-{i}.toml"));
+        fs::write(&path, conf.to_pretty_toml().unwrap()).unwrap();
+        daemons.push(Daemon::spawn("master", &path, &root));
+    }
+
+    let rt = Arc::new(AsyncRuntime::single());
+
+    rt.block_on(async {
+        let fs = CurvineFileSystem::with_rt(confs[0].clone(), rt.clone()).unwrap();
+        wait_ready(&fs, &mut daemons).await;
+
+        // Baseline marker created under a healthy majority.
+        let baseline = Path::from_str("/baseline-marker").unwrap();
+        fs.mkdir(&baseline, true).await.unwrap();
+
+        let leader_idx = {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if let Some(index) = leader_index(&confs).await {
+                    break index;
+                }
+                assert!(Instant::now() < deadline, "no master reported leadership");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+
+        // Kill the two followers; only the old leader remains. Dead peers
+        // never take an AppendEntries, so the isolated leader cannot
+        // replicate the target entry anywhere.
+        let followers: Vec<usize> = (0..3).filter(|i| *i != leader_idx).collect();
+        for idx in &followers {
+            daemons[*idx].kill().await;
+        }
+
+        // The target mkdir reaches the isolated leader while it still holds
+        // the leadership: the local apply succeeds, but no majority can commit
+        // the journal record, so the master must refuse the ACK with an
+        // explicit uncommitted error — not a serving-gate or transport error.
+        let target = Path::from_str("/target-dir").unwrap();
+        let result = fs.mkdir(&target, true).await;
+        let err = result.expect_err(
+            "a leader without a quorum acknowledged a write the next majority would lose",
+        );
+        assert!(
+            err.to_string().contains("commit not confirmed"),
+            "expected the explicit uncommitted error, got: {err}"
+        );
+
+        // Kill the old leader too: the uncommitted target entry dies with its
+        // raft log. The master may have already aborted itself once raft
+        // depose it, which is equally fine.
+        daemons[leader_idx].kill_allow_dead().await;
+
+        // Restart only the two followers: their logs end at the state the
+        // old majority committed, so they form the new majority and elect.
+        // The restart must not format: `format_master` stays true in the
+        // original conf and would wipe the very journal the baseline lives in.
+        for idx in &followers {
+            let mut restart_conf = confs[*idx].clone();
+            restart_conf.format_master = false;
+            let path = root.0.join(format!("master-{idx}-restart.toml"));
+            fs::write(&path, restart_conf.to_pretty_toml().unwrap()).unwrap();
+            daemons[*idx] = Daemon::spawn("master", &path, &root);
+        }
+
+        // The two followers form the new majority and elect a leader. Only
+        // they are alive: the old leader stays dead for the whole check.
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            for idx in &followers {
+                daemons[*idx].assert_running();
+            }
+            if let Some(index) = leader_index(&confs).await {
+                assert_ne!(index, leader_idx, "the dead master still reports leadership");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the follower majority never elected a leader"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // The committed baseline survives the failover; the mkdir that was
+        // never acknowledged by a majority is absent.
+        let verifier = CurvineFileSystem::with_rt(confs[0].clone(), rt.clone()).unwrap();
+        let baseline_status = status_with_retry(&verifier, &baseline).await;
+        assert!(baseline_status.is_dir, "the committed baseline was lost");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let Ok(exists) = verifier.exists(&target).await else {
+                assert!(Instant::now() < deadline, "exists never answered");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            assert!(
+                !exists,
+                "the new majority kept a directory whose only commit proof is the dead isolated leader"
+            );
+            break;
+        }
+    });
+}
