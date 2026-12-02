@@ -10,6 +10,7 @@ on:
       - 'curvine-libsdk/java/**'
       - 'crates/common/curvine-proto/proto/**'
       - '.github/workflows/java-sdk-unit-test.yml'
+      - 'build/check-java-test-class.py'
   push:
     branches:
       - 'main'
@@ -17,6 +18,7 @@ on:
       - 'curvine-libsdk/java/**'
       - 'crates/common/curvine-proto/proto/**'
       - '.github/workflows/java-sdk-unit-test.yml'
+      - 'build/check-java-test-class.py'
   workflow_dispatch:
 
 permissions:
@@ -52,9 +54,10 @@ jobs:
 
       # Surefire skips a -Dtest name that matches no class and only fails when none
       # match, so a renamed, deleted or gutted class would silently stop running.
-      # Fail here instead: the file must exist and still contain a test method.
-      # Line and block comments are stripped first, so commenting out the only
-      # @Test does not satisfy the check. This is a smoke gate, not a Java parser.
+      # Fail here instead: the file must exist and the listed class must still
+      # declare a test method. build/check-java-test-class.py ignores comments and
+      # string literals; it is a smoke gate, not a Java parser, and a class whose
+      # tests are all @Ignore'd deliberately passes.
       - name: Check every listed test class exists and has tests
         working-directory: curvine-libsdk/java
         run: |
@@ -64,17 +67,16 @@ jobs:
             if [ ! -f "$f" ]; then
               echo "::error::$cls is listed in PURE_JAVA_TESTS but $f does not exist"
               missing=1
-            elif ! python3 - "$f" <<'PY'
-          import re
-          import sys
-          src = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
-          src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
-          src = re.sub(r"//[^\n]*", "", src)
-          sys.exit(0 if re.search(r"@Test\b|@ParameterizedTest\b", src) else 1)
-          PY
-            then
-              echo "::error::$cls is listed in PURE_JAVA_TESTS but $f contains no test method"
-              missing=1
+            else
+              rc=0
+              python3 "$GITHUB_WORKSPACE/build/check-java-test-class.py" "$f" "$cls" || rc=$?
+              if [ "$rc" -eq 1 ]; then
+                echo "::error::$cls is listed in PURE_JAVA_TESTS but declares no test method in $f"
+                missing=1
+              elif [ "$rc" -ne 0 ]; then
+                echo "::error::could not check $cls in $f (exit $rc); see the message above"
+                missing=1
+              fi
             fi
           done
           exit "$missing"
