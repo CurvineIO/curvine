@@ -741,13 +741,14 @@ impl TransferStore for MysqlTransferStore {
         }
         let removed = exec_affected(
             &mut tx,
-            "delete from transfer_tasks
-             where job_id = :job_id and run_id = :run_id
-             limit :limit",
+            &format!(
+                "delete from transfer_tasks
+                 where job_id = :job_id and run_id = :run_id
+                 limit {limit}"
+            ),
             params! {
                 "job_id" => job_id,
                 "run_id" => run_id,
-                "limit" => limit as u64,
             },
         )?;
         tx.commit().map_err(mysql_err)?;
