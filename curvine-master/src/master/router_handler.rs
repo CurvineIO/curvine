@@ -46,6 +46,7 @@ use futures::future::BoxFuture;
 use crate::master::fs::{DeleteMode, MasterFilesystem, SessionSummary};
 use crate::master::meta::parse_glob_pattern;
 use crate::master::mount::MountManager;
+use crate::master::mount_http::normalize_cv_path;
 use crate::master::MasterMetrics;
 // Aliased: `axum::extract::Path` (the mount-id extractor) keeps the plain name.
 use curvine_fs_api::{FileSystem, Path as FsPath};
@@ -733,7 +734,9 @@ fn write_rejection(enabled: bool, active: bool, active_web_addr: Option<&str>) -
 /// Body of `POST /api/free`: free `path` the way `cv free [-r]` does. On a
 /// cache-mode mount this drops the Curvine metadata and cached blocks (the UFS
 /// data is kept and re-listed on the next access); on any other path it only
-/// releases the cached blocks, leaving metadata and UFS untouched.
+/// releases the cached blocks, leaving metadata and UFS untouched. `path` is
+/// normalized like the mount APIs, and the root is rejected: a free always
+/// names an existing entry below it.
 #[derive(Deserialize)]
 struct FreeRequest {
     path: String,
@@ -746,7 +749,11 @@ async fn free(
     Json(req): Json<FreeRequest>,
 ) -> FsResult<Json<Value>> {
     instance.check_write_allowed()?;
-    let res = free_path(&instance, &req.path, req.recursive)?;
+    let path = normalize_cv_path(&req.path).map_err(FsError::invalid_argument)?;
+    if path == "/" {
+        return Err(FsError::invalid_argument("refusing to free the root path"));
+    }
+    let res = free_path(&instance, &path, req.recursive)?;
     Ok(Json(json!({ "inodes": res.inodes, "bytes": res.bytes })))
 }
 
@@ -1340,6 +1347,51 @@ worker_num{tag=\"lost\"} 1
         let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["message"], "refusing to free /");
+    }
+
+    #[tokio::test]
+    async fn free_requires_an_absolute_non_root_path() {
+        let handler = web_gate_handler(true);
+        handler.fs.create("/data/file.log", true).unwrap();
+        let router = handler.router();
+
+        for (body, message) in [
+            (r#"{"path":"/"}"#, "refusing to free the root path"),
+            (r#"{"path":""}"#, "refusing to free the root path"),
+            (r#"{"path":"data"}"#, "Curvine path must be absolute: data"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/free")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            let value: Value = serde_json::from_slice(&bytes).unwrap();
+            let text = value["message"].as_str().unwrap_or_default();
+            assert!(text.starts_with(message), "{status} {body}: {text}");
+        }
+
+        // The normalized path still reaches the handler.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/free")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"/data//file.log/"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]
