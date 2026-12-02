@@ -363,6 +363,75 @@ mod sqlite {
     }
 
     #[test]
+    fn sqlite_plan_batches_clear_and_append_in_short_transactions() {
+        let db = TestDb::new();
+        let store = db.open();
+        let mut job = job(TransferKind::Load);
+        job.state = TransferState::Planning;
+        job.owner = "owner".into();
+        job.lease_epoch = 1;
+        job.lease_expire_at = 10_000;
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+
+        let mut old = task(&job);
+        old.task_id = "old".into();
+        store.insert_tasks(vec![old]).unwrap();
+        assert_eq!(
+            store
+                .clear_planned_tasks(&job.job_id, job.run_id, "owner", 1, 100, 10)
+                .unwrap(),
+            Some(1)
+        );
+        assert!(store
+            .list_transfer_tasks(&job.job_id, job.run_id)
+            .unwrap()
+            .is_empty());
+
+        let mut new = task(&job);
+        new.task_id = "new".into();
+        assert!(store
+            .append_planned_tasks(TransferPlanBatch {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: "owner".into(),
+                lease_epoch: 1,
+                tasks: vec![new],
+                now_ms: 100,
+            })
+            .unwrap());
+        assert_eq!(
+            store
+                .list_transfer_tasks(&job.job_id, job.run_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.get_transfer(&job.job_id).unwrap().unwrap().state,
+            TransferState::Planning
+        );
+        assert!(store
+            .finish_planned_tasks(crate::transfer::TransferPlannedTasks {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: "owner".into(),
+                lease_epoch: 1,
+                tasks: Vec::new(),
+                total_files: 1,
+                total_size: 100,
+                skipped_files: 0,
+                skipped_size: 0,
+                message: "planned".into(),
+                now_ms: 100,
+            })
+            .unwrap());
+        assert_eq!(
+            store.get_transfer(&job.job_id).unwrap().unwrap().state,
+            TransferState::Dispatching
+        );
+    }
+
+    #[test]
     fn sqlite_list_filters_by_path_substring() {
         assert_path_filter(&SqliteTransferStore::open(":memory:").unwrap());
     }
