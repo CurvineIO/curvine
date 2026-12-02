@@ -40,7 +40,9 @@ import signal
 import subprocess
 
 
-MNT_PATH = "/curvine-fuse"
+# Mount path under test. Overridable so the scenario can run against a mount
+# at any path (e.g. a non-root CI environment); defaults to the usual mount.
+MNT_PATH = os.environ.get("CURVINE_FUSE_MNT", "/curvine-fuse")
 KB_SIZE = 1024
 
 
@@ -437,6 +439,14 @@ def main():
     # the unlock has to reach the master, a contender must stay blocked while
     # the holder holds the lock, and a re-lock must not hit the ghost of the
     # pre-reload lock.
+    #
+    # Note on the first check below: a same-mount contender is refused by the
+    # kernel's local flock table before the request ever reaches the master
+    # (FUSE_FLOCK_LOCKS is negotiated, so the kernel keeps its own view). The
+    # checks that actually exercise the #2693 fix are the post-unlock contender
+    # attempt and the holder's own re-lock of the same fd, both of which issue
+    # FUSE requests that must match the master-side records under the adopted
+    # client id.
     print("\n[Step 7] Verifying the flock held across the reload still works...")
     try:
         if contender_flock_succeeds(file3_path):

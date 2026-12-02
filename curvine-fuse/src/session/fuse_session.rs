@@ -380,6 +380,22 @@ fn reload_client_name_from(
     (!name.is_empty()).then_some(name)
 }
 
+/// The reload handoff env built by the persist path and passed to the
+/// successor: the state file path plus this mount's own client name, so the
+/// successor adopts the same master-side identity and keeps owning the locks
+/// and writers registered under it (#2693). `client_name` comes from
+/// [`FileSystem::client_name`], i.e. the mount's current name — the one a
+/// previous reload adopted — so chained reloads forward generation N
+/// correctly.
+fn reload_env(state_path: String, client_name: Option<String>) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    env.insert(STATE_PATH.to_owned(), state_path);
+    if let Some(client_name) = client_name {
+        env.insert(STATE_CLIENT_NAME.to_owned(), client_name);
+    }
+    env
+}
+
 impl<T: FileSystem> FuseSession<T> {
     pub async fn new(rt: Arc<Runtime>, fs: T, conf: FuseConf) -> FuseResult<Self> {
         let enabled = conf.metrics_enabled;
@@ -806,16 +822,12 @@ impl<T: FileSystem> FuseSession<T> {
         );
 
         // Set environment variable to pass state file path and start child process
-        let mut env = HashMap::new();
-        env.insert(STATE_PATH.to_owned(), writer.path().to_owned());
-        // Forward this process's client name so the reload successor adopts it
-        // and keeps owning the locks and writers registered under it (#2693).
-        if let Some(client_name) = self.fs.client_name() {
+        let env = reload_env(writer.path().to_owned(), self.fs.client_name());
+        if let Some(client_name) = env.get(STATE_CLIENT_NAME) {
             info!(
                 "persist: forwarding reload client name {} to the successor",
                 client_name
             );
-            env.insert(STATE_CLIENT_NAME.to_owned(), client_name);
         }
         CommonUtils::reload_param(env)?;
 
@@ -1327,6 +1339,43 @@ mod teardown_orchestration_tests {
         guard.stop().await;
 
         assert!(guard.watcher.is_none(), "stop() must take the handle");
+    }
+}
+
+#[cfg(test)]
+mod reload_env_tests {
+    use super::{reload_env, STATE_CLIENT_NAME, STATE_PATH};
+
+    const STATE_FILE: &str = "/tmp/curvine_fuse_state_42.data";
+
+    /// Pin the wire names: the successor reads them literally, and a silent
+    /// rename here would cut the handoff with every other test green (#2693).
+    #[test]
+    fn reload_env_keys_match_the_handoff_contract() {
+        assert_eq!(STATE_PATH, "CURVINE_FUSE_STATE_PATH");
+        assert_eq!(STATE_CLIENT_NAME, "CURVINE_FUSE_STATE_CLIENT_NAME");
+    }
+
+    #[test]
+    fn reload_env_publishes_the_mounts_own_client_name() {
+        // persist passes FileSystem::client_name(): the mount's current name,
+        // which is the one a previous reload adopted, not the inherited env
+        // value read at startup.
+        let env = reload_env(STATE_FILE.to_owned(), Some("client-1".to_string()));
+        assert_eq!(env.get(STATE_PATH).map(String::as_str), Some(STATE_FILE));
+        assert_eq!(
+            env.get(STATE_CLIENT_NAME).map(String::as_str),
+            Some("client-1")
+        );
+    }
+
+    #[test]
+    fn reload_env_omits_the_client_name_when_the_file_system_has_none() {
+        // A test/local file system reports no client name: the successor must
+        // generate a fresh UUID instead of adopting a blank one.
+        let env = reload_env(STATE_FILE.to_owned(), None);
+        assert_eq!(env.get(STATE_PATH).map(String::as_str), Some(STATE_FILE));
+        assert!(!env.contains_key(STATE_CLIENT_NAME));
     }
 }
 
