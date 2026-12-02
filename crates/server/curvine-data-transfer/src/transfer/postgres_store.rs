@@ -14,6 +14,9 @@
 
 use super::sql_record::{job_record_json, task_record_json, SCHEMA_LOCK_WAIT_SECS};
 use super::SchedulingPriority;
+use crate::transfer::pg_compat as pg;
+use crate::transfer::pg_compat::SqlState;
+use crate::transfer::pg_compat::{GenericClient, Row, Transaction};
 use curvine_error::{FsError, FsResult};
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
@@ -22,10 +25,7 @@ use curvine_model::{
 };
 use native_tls::{Certificate, TlsConnector};
 use percent_encoding::percent_decode_str;
-use postgres::{error::SqlState, GenericClient, Row, Transaction};
 use postgres_native_tls::MakeTlsConnector;
-use r2d2::{Pool, PooledConnection};
-use r2d2_postgres::PostgresConnectionManager;
 use std::error::Error as _;
 use std::fs;
 use std::path::PathBuf;
@@ -42,26 +42,32 @@ const SPEC_SCHEMA_VERSION: u64 = 3;
 const TRANSFER_SCHEMA_VERSION: i64 = SPEC_SCHEMA_VERSION as i64;
 const TRANSFER_SCHEMA_LOCK: i64 = 8_195_260_721_118_841;
 
-type PgManager = PostgresConnectionManager<MakeTlsConnector>;
-type PgConnection = PooledConnection<PgManager>;
+type PgConnection = pg::Client;
 
 pub struct PostgresTransferStore {
-    pool: Pool<PgManager>,
+    client: PgConnection,
 }
 
 impl PostgresTransferStore {
     pub fn open(url: &str) -> FsResult<Self> {
         let (config, root_cert_path) = postgres_config(url)?;
         let tls = postgres_tls_connector(root_cert_path)?;
-        let manager = PostgresConnectionManager::new(config, MakeTlsConnector::new(tls));
-        let pool = Pool::builder().build(manager).map_err(postgres_pool_err)?;
-        let mut conn = pool.get().map_err(postgres_pool_err)?;
-        init_schema(&mut conn)?;
-        Ok(Self { pool })
+        let mut client =
+            pg::Client::connect(config, MakeTlsConnector::new(tls)).map_err(FsError::common)?;
+        init_schema(&mut client)?;
+        Ok(Self { client })
     }
 
     fn conn(&self) -> FsResult<PgConnection> {
-        self.pool.get().map_err(postgres_pool_err)
+        Ok(self.client.clone())
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+
+    pub(crate) fn cancel_handle(&self) -> pg::CancelHandle {
+        self.client.cancel_handle()
     }
 
     /// Read the actual schema and the first version with spec/result columns.
@@ -78,7 +84,7 @@ impl PostgresTransferStore {
     }
 
     fn transaction<T>(&self, f: impl FnOnce(&mut Transaction<'_>) -> FsResult<T>) -> FsResult<T> {
-        let mut conn = self.conn()?;
+        let conn = self.conn()?;
         let mut tx = conn.transaction().map_err(postgres_err)?;
         let result = f(&mut tx)?;
         tx.commit().map_err(postgres_err)?;
@@ -86,7 +92,7 @@ impl PostgresTransferStore {
     }
 }
 
-fn postgres_config(url: &str) -> FsResult<(postgres::Config, Option<PathBuf>)> {
+fn postgres_config(url: &str) -> FsResult<(pg::Config, Option<PathBuf>)> {
     let parsed_url =
         Url::parse(url).map_err(|_| FsError::common("Invalid PostgreSQL transfer store URL"))?;
     if parsed_url.fragment().is_some() {
@@ -95,7 +101,7 @@ fn postgres_config(url: &str) -> FsResult<(postgres::Config, Option<PathBuf>)> {
         ));
     }
     let Some(query) = parsed_url.query() else {
-        let config = postgres::Config::from_str(url)
+        let config = pg::Config::from_str(url)
             .map_err(|_| FsError::common("Invalid PostgreSQL transfer store URL"))?;
         return Ok((config, None));
     };
@@ -120,7 +126,7 @@ fn postgres_config(url: &str) -> FsResult<(postgres::Config, Option<PathBuf>)> {
         }
     }
     let Some(root_cert_path) = root_cert_path else {
-        let config = postgres::Config::from_str(url)
+        let config = pg::Config::from_str(url)
             .map_err(|_| FsError::common("Invalid PostgreSQL transfer store URL"))?;
         return Ok((config, None));
     };
@@ -134,9 +140,9 @@ fn postgres_config(url: &str) -> FsResult<(postgres::Config, Option<PathBuf>)> {
     } else {
         format!("{}?{}", base_url, query_pairs.join("&"))
     };
-    let config = postgres::Config::from_str(&store_url)
+    let config = pg::Config::from_str(&store_url)
         .map_err(|_| FsError::common("Invalid PostgreSQL transfer store URL"))?;
-    if config.get_ssl_mode() == postgres::config::SslMode::Disable {
+    if config.get_ssl_mode() == pg::config::SslMode::Disable {
         // No TLS handshake occurs, so a root CA is irrelevant on this path.
         return Ok((config, None));
     }
@@ -171,7 +177,7 @@ fn postgres_tls_connector(root_cert_path: Option<PathBuf>) -> FsResult<TlsConnec
 }
 
 fn init_schema(conn: &mut PgConnection) -> FsResult<()> {
-    let mut tx = conn.transaction().map_err(postgres_err)?;
+    let tx = conn.transaction().map_err(postgres_err)?;
     // Keep the database-local key for mixed-version migrations.
     tx.query_one(
         "select set_config('lock_timeout', $1, true)",
@@ -179,7 +185,7 @@ fn init_schema(conn: &mut PgConnection) -> FsResult<()> {
     )
     .map_err(postgres_err)?;
     tx.query_one("select pg_advisory_xact_lock($1)", &[&TRANSFER_SCHEMA_LOCK]).map_err(|err| {
-        if err.code() == Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+        if err.code() == Some(&pg::error::SqlState::LOCK_NOT_AVAILABLE) {
             FsError::common(format!("Unable to acquire PostgreSQL transfer schema lock within {SCHEMA_LOCK_WAIT_SECS}s"))
         } else { postgres_err(err) }
     })?;
@@ -374,7 +380,7 @@ fn select_pending_runnable(
 fn select_lease_candidate(
     conn: &mut impl GenericClient,
     sql: &str,
-    params: &[&(dyn postgres::types::ToSql + Sync)],
+    params: &[&(dyn pg::types::ToSql + Sync)],
 ) -> FsResult<Option<(String, u64, u64, i32)>> {
     conn.query_opt(sql, params)
         .map_err(postgres_err)?
@@ -615,7 +621,7 @@ fn select_conflicting_active_transfer(
 fn select_job(
     conn: &mut impl GenericClient,
     sql: &str,
-    params: &[&(dyn postgres::types::ToSql + Sync)],
+    params: &[&(dyn pg::types::ToSql + Sync)],
 ) -> FsResult<Option<TransferJobRecord>> {
     conn.query_opt(sql, params)
         .map_err(postgres_err)?
@@ -626,7 +632,7 @@ fn select_job(
 fn select_jobs(
     conn: &mut impl GenericClient,
     sql: &str,
-    params: &[&(dyn postgres::types::ToSql + Sync)],
+    params: &[&(dyn pg::types::ToSql + Sync)],
 ) -> FsResult<Vec<TransferJobRecord>> {
     conn.query(sql, params)
         .map_err(postgres_err)?
@@ -720,7 +726,7 @@ fn select_tasks(
 fn count_rows(
     conn: &mut impl GenericClient,
     sql: &str,
-    params: &[&(dyn postgres::types::ToSql + Sync)],
+    params: &[&(dyn pg::types::ToSql + Sync)],
 ) -> FsResult<u64> {
     let count: i64 = conn.query_one(sql, params).map_err(postgres_err)?.get(0);
     u64::try_from(count)
@@ -825,7 +831,7 @@ fn json_err(_: serde_json::Error) -> FsError {
     FsError::common("Transfer metadata store contains invalid data")
 }
 
-fn postgres_err(err: postgres::Error) -> FsError {
+fn postgres_err(err: pg::Error) -> FsError {
     log::warn!("transfer PostgreSQL store operation failed: {}", err);
     if let Some(tls_error) = err
         .source()
@@ -850,7 +856,7 @@ fn postgres_err(err: postgres::Error) -> FsError {
     }
 }
 
-fn postgres_error_is_unavailable(err: &postgres::Error) -> bool {
+fn postgres_error_is_unavailable(err: &pg::Error) -> bool {
     err.is_closed()
         || err.code().is_some_and(is_postgres_connectivity_error)
         || err
@@ -868,13 +874,6 @@ fn is_postgres_connectivity_error(code: &SqlState) -> bool {
         || code == &SqlState::ADMIN_SHUTDOWN
         || code == &SqlState::CRASH_SHUTDOWN
         || code == &SqlState::CANNOT_CONNECT_NOW
-}
-
-fn postgres_pool_err(err: r2d2::Error) -> FsError {
-    log::warn!("transfer PostgreSQL store connection pool failed: {}", err);
-    FsError::transfer_store_unavailable(
-        "Transfer metadata store is unavailable; verify transfer.store_url and PostgreSQL connectivity",
-    )
 }
 
 impl TransferStore for PostgresTransferStore {
@@ -936,7 +935,7 @@ impl TransferStore for PostgresTransferStore {
 
     fn get_transfer(&self, job_id: &str) -> FsResult<Option<TransferJobRecord>> {
         let mut conn = self.conn()?;
-        select_job_by_id(&mut *conn, job_id)
+        select_job_by_id(&mut conn, job_id)
     }
 
     fn get_transfer_by_request(
@@ -945,13 +944,13 @@ impl TransferStore for PostgresTransferStore {
         client_request_id: &str,
     ) -> FsResult<Option<TransferJobRecord>> {
         let mut conn = self.conn()?;
-        select_job_by_request(&mut *conn, submitter, client_request_id)
+        select_job_by_request(&mut conn, submitter, client_request_id)
     }
 
     fn list_active_transfers(&self) -> FsResult<Vec<TransferJobRecord>> {
         let mut conn = self.conn()?;
         select_jobs(
-            &mut *conn,
+            &mut conn,
             "select record_json, spec_version, spec_blob from transfer_jobs where state not in (6, 7, 8, 9)",
             &[],
         )
@@ -959,7 +958,7 @@ impl TransferStore for PostgresTransferStore {
 
     fn has_active_transfer_by_key(&self, job_key: &str) -> FsResult<bool> {
         let mut conn = self.conn()?;
-        Ok(select_non_terminal_job_by_key(&mut *conn, job_key)?.is_some())
+        Ok(select_non_terminal_job_by_key(&mut conn, job_key)?.is_some())
     }
 
     fn find_conflicting_active_transfer(
@@ -976,7 +975,7 @@ impl TransferStore for PostgresTransferStore {
     fn count_active_transfers(&self) -> FsResult<u64> {
         let mut conn = self.conn()?;
         count_rows(
-            &mut *conn,
+            &mut conn,
             "select count(*) from transfer_jobs where state not in (6, 7, 8, 9)",
             &[],
         )
@@ -985,7 +984,7 @@ impl TransferStore for PostgresTransferStore {
     fn count_executing_transfers(&self) -> FsResult<u64> {
         let mut conn = self.conn()?;
         count_rows(
-            &mut *conn,
+            &mut conn,
             "select count(*) from transfer_jobs where state in (2, 3, 4, 5)",
             &[],
         )
@@ -1013,7 +1012,7 @@ impl TransferStore for PostgresTransferStore {
         let limit = db_limit(filter.limit)?;
         let offset = db_limit(filter.offset)?;
         let mut clauses = Vec::new();
-        let mut params: Vec<&(dyn postgres::types::ToSql + Sync)> = Vec::new();
+        let mut params: Vec<&(dyn pg::types::ToSql + Sync)> = Vec::new();
         if let Some(value) = kind.as_ref() {
             clauses.push(format!("kind = ${}", params.len() + 1));
             params.push(value);
@@ -1052,7 +1051,7 @@ impl TransferStore for PostgresTransferStore {
         params.push(&limit);
         params.push(&offset);
         let mut conn = self.conn()?;
-        select_jobs(&mut *conn, &sql, &params)
+        select_jobs(&mut conn, &sql, &params)
     }
 
     fn list_tenant_summaries(
@@ -1118,12 +1117,12 @@ impl TransferStore for PostgresTransferStore {
 
     fn list_transfer_tasks(&self, job_id: &str, run_id: u64) -> FsResult<Vec<TransferTaskRecord>> {
         let mut conn = self.conn()?;
-        select_tasks(&mut *conn, job_id, run_id, None, None, true)
+        select_tasks(&mut conn, job_id, run_id, None, None, true)
     }
 
     fn list_task_progress(&self, job_id: &str, run_id: u64) -> FsResult<Vec<TransferTaskRecord>> {
         let mut conn = self.conn()?;
-        select_tasks(&mut *conn, job_id, run_id, None, None, false)
+        select_tasks(&mut conn, job_id, run_id, None, None, false)
     }
 
     fn list_task_page(
@@ -1481,7 +1480,7 @@ impl TransferStore for PostgresTransferStore {
     ) -> FsResult<Vec<TransferTaskRecord>> {
         let mut conn = self.conn()?;
         select_tasks(
-            &mut *conn,
+            &mut conn,
             job_id,
             run_id,
             Some(TransferTaskState::Pending),
@@ -1573,7 +1572,7 @@ impl TransferStore for PostgresTransferStore {
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>> {
         let mut conn = self.conn()?;
-        select_tasks(&mut *conn, job_id, run_id, Some(state), Some(limit), true)
+        select_tasks(&mut conn, job_id, run_id, Some(state), Some(limit), true)
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {

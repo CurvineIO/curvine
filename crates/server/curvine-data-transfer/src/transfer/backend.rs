@@ -22,10 +22,10 @@ use curvine_model::{
 };
 use std::time::Instant;
 
+#[cfg(feature = "transfer-store-postgres")]
+use crate::transfer::AsyncPostgresWorker;
 #[cfg(feature = "transfer-store-mysql")]
 use crate::transfer::MysqlTransferStore;
-#[cfg(feature = "transfer-store-postgres")]
-use crate::transfer::PostgresTransferStore;
 #[cfg(feature = "transfer-store-sqlite")]
 use crate::transfer::SqliteTransferStore;
 use crate::transfer::{
@@ -40,7 +40,7 @@ pub enum TransferStoreBackend {
     #[cfg(feature = "transfer-store-mysql")]
     Mysql(MysqlTransferStore),
     #[cfg(feature = "transfer-store-postgres")]
-    Postgres(PostgresTransferStore),
+    Postgres(AsyncPostgresWorker),
 }
 
 impl TransferStore for TransferStoreBackend {
