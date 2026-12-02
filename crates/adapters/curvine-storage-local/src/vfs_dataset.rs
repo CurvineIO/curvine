@@ -1376,24 +1376,9 @@ mod test {
         Ok(())
     }
 
-    /// A checksum-enabled dataset with a single file dir.
-    fn create_checksum_data_set(format: bool, dir: &str) -> VfsDataset {
-        let conf = ClusterConf {
-            format_worker: format,
-            worker: WorkerConf {
-                dir_reserved: "0".to_string(),
-                block_checksum: true,
-                data_dir: vec![format!("[MEM:100MB]../testing/dataset-{dir}/d1")],
-                ..WorkerConf::default()
-            },
-            ..Default::default()
-        };
-        VfsDataset::from_conf("test", &conf).unwrap()
-    }
-
     /// Write `data` into a new block and finalize it with a sidecar.
     fn finalize_checksummed(ds: &mut VfsDataset, id: i64, data: &[u8]) -> CommonResult<BlockMeta> {
-        let mut block = ExtendedBlock::with_mem(id, "10MB")?;
+        let mut block = ExtendedBlock::with_mem(id, "100B")?;
         let writing = ds.open_block(&block)?;
         let staging = {
             let dir = ds.find_dir(writing.dir_id())?;
@@ -1404,24 +1389,19 @@ mod test {
         ds.finalize_block(&block)
     }
 
-    /// Reopen the dataset of `name` as a restart does, running recovery.
-    fn restart_checksum_data_set(name: &str) -> VfsDataset {
-        create_checksum_data_set(false, name)
-    }
-
     #[test]
     fn restart_promotes_sidecar_interrupted_at_publish() -> CommonResult<()> {
         let name = "sidecar-interrupted-publish";
         let data = vec![7u8; 64];
         let finalized = {
-            let mut ds = create_checksum_data_set(true, name);
+            let mut ds = checksum_data_set(true, name);
             finalize_checksummed(&mut ds, 1, &data)?
         };
 
         // Crash between the block rename and the sidecar rename: the sidecar
         // and its marker are still in staging while the active block has none.
         {
-            let ds = restart_checksum_data_set(name);
+            let ds = checksum_data_set(false, name);
             let dir = ds.find_dir(finalized.dir_id())?;
             let active = FileLayout::block_path(dir, &finalized)?;
             let staging = FileLayout::block_path(dir, &BlockMeta::new(1, 64, dir))?;
@@ -1433,7 +1413,7 @@ mod test {
 
         // Recovery pairs the sidecar with the published block again, so the
         // block never reads as a legacy one (#1958).
-        let ds = restart_checksum_data_set(name);
+        let ds = checksum_data_set(false, name);
         let recovered = ds.get_block(1).unwrap().clone();
         let dir = ds.find_dir(recovered.dir_id())?;
         let active = FileLayout::block_path(dir, &recovered)?;
@@ -1466,31 +1446,27 @@ mod test {
         // a checksum of another generation to the committed block.
         let rewritten = vec![9u8; 48];
         let (staging, staging_sidecar, active) = {
-            let mut ds = create_checksum_data_set(true, name);
+            let mut ds = checksum_data_set(true, name);
             let finalized = finalize_checksummed(&mut ds, 1, &committed)?;
+            let dir = ds.find_dir(finalized.dir_id())?;
+            let active = FileLayout::block_path(dir, &finalized)?;
 
-            let mut block = ExtendedBlock::with_mem(1, "10MB")?;
-            block.len = rewritten.len() as i64;
-            let rewriting = ds.open_block(&block)?;
-            let staging = {
-                let dir = ds.find_dir(rewriting.dir_id())?;
-                FileLayout::block_path(dir, &rewriting)?
-            };
+            // A rewrite attempt, as prepare_write builds it: a staging file
+            // of the same length but different bytes on the committed block's
+            // dir, then a sidecar for it and its marker. The crash happens
+            // before the publish steps.
+            let staging = FileLayout::block_path(dir, &BlockMeta::new(1, 48, dir))?;
             std::fs::write(&staging, &rewritten)?;
             let staging_sidecar = FileLayout::checksum_path_of(&staging);
             let sum = BlockChecksum::compute(DEFAULT_CHECKSUM_CHUNK_SIZE, &rewritten)?;
             std::fs::write(&staging_sidecar, sum.encode())?;
             publish_marker::write(&staging_sidecar, &staging)?;
-            let active = {
-                let dir = ds.find_dir(finalized.dir_id())?;
-                FileLayout::block_path(dir, &finalized)?
-            };
             (staging, staging_sidecar, active)
         };
 
         // The crash happened before the publish steps: the committed block and
         // its sidecar stay readable, and the staging attempt is cleaned up.
-        let ds = restart_checksum_data_set(name);
+        let ds = checksum_data_set(false, name);
         assert!(!staging.exists());
         assert!(!staging_sidecar.exists());
         assert!(!publish_marker::path_of(&staging_sidecar).exists());
@@ -1518,28 +1494,20 @@ mod test {
         let committed = vec![1u8; 48];
         let rewritten = vec![9u8; 48];
         let (staging_sidecar, active) = {
-            let mut ds = create_checksum_data_set(true, name);
+            let mut ds = checksum_data_set(true, name);
             let finalized = finalize_checksummed(&mut ds, 1, &committed)?;
+            let dir = ds.find_dir(finalized.dir_id())?;
+            let active = FileLayout::block_path(dir, &finalized)?;
 
             // A rewrite reaches the crash window: its staging file is renamed
             // over the active block (step 2), the old active sidecar is gone
             // (step 1), and the new sidecar still sits in staging (step 3).
-            let mut block = ExtendedBlock::with_mem(1, "10MB")?;
-            block.len = rewritten.len() as i64;
-            let rewriting = ds.open_block(&block)?;
-            let staging = {
-                let dir = ds.find_dir(rewriting.dir_id())?;
-                FileLayout::block_path(dir, &rewriting)?
-            };
+            let staging = FileLayout::block_path(dir, &BlockMeta::new(1, 48, dir))?;
             std::fs::write(&staging, &rewritten)?;
             let staging_sidecar = FileLayout::checksum_path_of(&staging);
             let sum = BlockChecksum::compute(DEFAULT_CHECKSUM_CHUNK_SIZE, &rewritten)?;
             std::fs::write(&staging_sidecar, sum.encode())?;
             publish_marker::write(&staging_sidecar, &staging)?;
-            let active = {
-                let dir = ds.find_dir(finalized.dir_id())?;
-                FileLayout::block_path(dir, &finalized)?
-            };
             std::fs::remove_file(FileLayout::checksum_path_of(&active))?;
             std::fs::rename(&staging, &active)?;
 
@@ -1557,7 +1525,7 @@ mod test {
 
         // Recovery refuses the pairing: the sidecar is removed, and the block
         // stays readable but unverified instead of failing its CRC.
-        let ds = restart_checksum_data_set(name);
+        let ds = checksum_data_set(false, name);
         assert!(!staging_sidecar.exists());
         assert!(!publish_marker::path_of(&staging_sidecar).exists());
         assert!(!FileLayout::checksum_path_of(&active).exists());
@@ -1593,22 +1561,20 @@ mod test {
         let name = "publish-torn-marker";
         let data = vec![3u8; 32];
         let (staging_sidecar, active) = {
-            let mut ds = create_checksum_data_set(true, name);
+            let mut ds = checksum_data_set(true, name);
             let finalized = finalize_checksummed(&mut ds, 1, &data)?;
             let dir = ds.find_dir(finalized.dir_id())?;
             let active = FileLayout::block_path(dir, &finalized)?;
 
             // The crash happens between the sidecar write and the marker
             // write: the staging sidecar cannot prove its generation.
-            let staging_sidecar = {
-                let staging = FileLayout::block_path(dir, &BlockMeta::new(1, 32, dir))?;
-                std::fs::rename(FileLayout::checksum_path_of(&active), &staging)?;
-                FileLayout::checksum_path_of(&staging)
-            };
+            let staging = FileLayout::block_path(dir, &BlockMeta::new(1, 32, dir))?;
+            let staging_sidecar = FileLayout::checksum_path_of(&staging);
+            std::fs::rename(FileLayout::checksum_path_of(&active), &staging_sidecar)?;
             (staging_sidecar, active)
         };
 
-        let ds = restart_checksum_data_set(name);
+        let ds = checksum_data_set(false, name);
         assert!(!staging_sidecar.exists());
         assert!(!publish_marker::path_of(&staging_sidecar).exists());
         assert!(!FileLayout::checksum_path_of(&active).exists());
@@ -1633,7 +1599,7 @@ mod test {
         let name = "publish-leftover-marker";
         let data = vec![5u8; 40];
         let (staging_sidecar, active) = {
-            let mut ds = create_checksum_data_set(true, name);
+            let mut ds = checksum_data_set(true, name);
             let finalized = finalize_checksummed(&mut ds, 1, &data)?;
             let dir = ds.find_dir(finalized.dir_id())?;
             let active = FileLayout::block_path(dir, &finalized)?;
@@ -1646,7 +1612,7 @@ mod test {
             (staging_sidecar, active)
         };
 
-        let ds = restart_checksum_data_set(name);
+        let ds = checksum_data_set(false, name);
         assert!(!publish_marker::path_of(&staging_sidecar).exists());
         assert_eq!(std::fs::read(&active)?, data);
         let recovered = ds.get_block(1).unwrap().clone();
@@ -1925,8 +1891,8 @@ mod test {
         Ok(())
     }
 
-    fn checksum_data_set(dir: &str) -> VfsDataset {
-        let mut ds = create_data_set(true, dir);
+    fn checksum_data_set(format: bool, dir: &str) -> VfsDataset {
+        let mut ds = create_data_set(format, dir);
         ds.block_checksum = true;
         ds
     }
@@ -1981,7 +1947,7 @@ mod test {
 
     #[test]
     fn finalize_writes_checksum_sidecar_when_enabled() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-finalize");
+        let mut ds = checksum_data_set(true, "checksum-finalize");
         let mut block = ExtendedBlock::with_mem(1, "100B")?;
         let finalized = write_and_finalize(&mut ds, &mut block, &[7u8; 60])?;
 
@@ -1995,7 +1961,7 @@ mod test {
 
     #[test]
     fn finalize_uses_matching_checksum_hint() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-hint");
+        let mut ds = checksum_data_set(true, "checksum-hint");
         let mut block = ExtendedBlock::with_mem(1, "100B")?;
         let writing = ds.open_block(&block)?;
         let bytes = vec![3u8; 60];
@@ -2019,7 +1985,7 @@ mod test {
 
     #[test]
     fn finalize_ignores_checksum_hint_with_wrong_length() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-hint-mismatch");
+        let mut ds = checksum_data_set(true, "checksum-hint-mismatch");
         let mut block = ExtendedBlock::with_mem(1, "100B")?;
         let writing = ds.open_block(&block)?;
         let bytes = vec![5u8; 60];
@@ -2054,7 +2020,7 @@ mod test {
 
     #[test]
     fn empty_block_gets_empty_checksum() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-empty");
+        let mut ds = checksum_data_set(true, "checksum-empty");
         let mut block = ExtendedBlock::with_mem(1, "100B")?;
         let finalized = write_and_finalize(&mut ds, &mut block, &[])?;
 
@@ -2066,7 +2032,7 @@ mod test {
 
     #[test]
     fn rewrite_replaces_checksum_sidecar() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-rewrite");
+        let mut ds = checksum_data_set(true, "checksum-rewrite");
         let mut block = ExtendedBlock::with_mem(1, "50B")?;
         let first = write_and_finalize(&mut ds, &mut block, &[1u8; 45])?;
         let active_path = block_file(&ds, &first)?;
@@ -2082,7 +2048,7 @@ mod test {
 
     #[test]
     fn rewrite_with_checksum_off_removes_stale_sidecar() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-rewrite-off");
+        let mut ds = checksum_data_set(true, "checksum-rewrite-off");
         let mut block = ExtendedBlock::with_mem(1, "50B")?;
         let first = write_and_finalize(&mut ds, &mut block, &[1u8; 40])?;
         let checksum_path = FileLayout::checksum_path_of(&block_file(&ds, &first)?);
@@ -2097,7 +2063,7 @@ mod test {
 
     #[test]
     fn sparse_rewrite_checksum_covers_materialized_tail() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-sparse-rewrite");
+        let mut ds = checksum_data_set(true, "checksum-sparse-rewrite");
         let mut block = ExtendedBlock::with_mem(1, "50B")?;
         write_and_finalize(&mut ds, &mut block, &[b'B'; 20])?;
 
@@ -2116,7 +2082,7 @@ mod test {
 
     #[test]
     fn failed_finalize_leaves_no_checksum_sidecar() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-failed-finalize");
+        let mut ds = checksum_data_set(true, "checksum-failed-finalize");
         let mut block = ExtendedBlock::with_mem(1, "100B")?;
         let writing = ds.open_block(&block)?;
         let staging_path = block_file(&ds, &writing)?;
@@ -2165,7 +2131,7 @@ mod test {
 
     #[test]
     fn verified_read_detects_flipped_byte_after_finalize() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-verify-flip");
+        let mut ds = checksum_data_set(true, "checksum-verify-flip");
         let mut block = ExtendedBlock::with_mem(1, "100B")?;
         let finalized = write_and_finalize(&mut ds, &mut block, &[4u8; 60])?;
         let verify = ChecksumVerify::RequireSidecar;
@@ -2203,7 +2169,7 @@ mod test {
 
     #[test]
     fn verified_read_rejects_bad_sidecar() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-verify-bad-sidecar");
+        let mut ds = checksum_data_set(true, "checksum-verify-bad-sidecar");
         let mut block = ExtendedBlock::with_mem(1, "100B")?;
         let finalized = write_and_finalize(&mut ds, &mut block, &[9u8; 30])?;
         let path = block_file(&ds, &finalized)?;
@@ -2260,7 +2226,7 @@ mod test {
 
     #[test]
     fn verified_read_has_no_false_positive_after_rewrites() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-verify-rewrites");
+        let mut ds = checksum_data_set(true, "checksum-verify-rewrites");
         let verify = ChecksumVerify::RequireSidecar;
         let mut block = ExtendedBlock::with_mem(1, "50B")?;
         write_and_finalize(&mut ds, &mut block, &[1u8; 45])?;
@@ -2284,7 +2250,7 @@ mod test {
     fn verified_read_pads_master_truncate_up_tail() -> CommonResult<()> {
         // Master-side truncate up: the logical length exceeds the committed
         // file, which is the length the sidecar covers.
-        let mut ds = checksum_data_set("checksum-verify-truncate-up");
+        let mut ds = checksum_data_set(true, "checksum-verify-truncate-up");
         let mut block = ExtendedBlock::with_mem(1, "50B")?;
         let finalized = write_and_finalize(&mut ds, &mut block, &[3u8; 20])?;
         let bytes = read_block(&ds, &finalized, 50, ChecksumVerify::RequireSidecar)?;
@@ -2295,7 +2261,7 @@ mod test {
 
     #[test]
     fn dataset_finalize_block_honors_checksum_switch() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-dataset-finalize");
+        let mut ds = checksum_data_set(true, "checksum-dataset-finalize");
         let mut block = ExtendedBlock::with_mem(1, "100B")?;
         let writing = ds.open_block(&block)?;
         std::fs::write(block_file(&ds, &writing)?, [6u8; 40])?;
@@ -2308,7 +2274,7 @@ mod test {
 
     #[test]
     fn recreated_block_with_checksum_off_drops_leftover_sidecar() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-recreate-off");
+        let mut ds = checksum_data_set(true, "checksum-recreate-off");
         let mut block = ExtendedBlock::with_mem(1, "50B")?;
         let first = write_and_finalize(&mut ds, &mut block, &[1u8; 40])?;
         let active_path = block_file(&ds, &first)?;
@@ -2329,7 +2295,7 @@ mod test {
 
     #[test]
     fn remove_block_deletes_checksum_sidecar() -> CommonResult<()> {
-        let mut ds = checksum_data_set("checksum-remove");
+        let mut ds = checksum_data_set(true, "checksum-remove");
         let mut block = ExtendedBlock::with_mem(1, "100B")?;
         let finalized = write_and_finalize(&mut ds, &mut block, &[5u8; 40])?;
         let active_path = block_file(&ds, &finalized)?;
@@ -2343,7 +2309,7 @@ mod test {
     #[test]
     fn scan_removes_untrusted_and_orphan_sidecars() -> CommonResult<()> {
         let name = "checksum-scan";
-        let mut ds = checksum_data_set(name);
+        let mut ds = checksum_data_set(true, name);
         let mut kept = ExtendedBlock::with_mem(1, "100B")?;
         let kept_meta = write_and_finalize(&mut ds, &mut kept, &[1u8; 30])?;
         let kept_path = block_file(&ds, &kept_meta)?;

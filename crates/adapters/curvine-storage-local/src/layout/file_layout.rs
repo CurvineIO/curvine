@@ -395,6 +395,14 @@ impl FileLayout {
 
         let active_path = Self::block_path(dir, &final_meta)?;
         let staging_checksum = if checksum {
+            let sidecar = Self::checksum_path_of(&staging_path);
+            // The sidecar is rewritten in place, so a marker left by an
+            // earlier attempt of this block id names another generation: it
+            // must be gone before the new sidecar exists, or a crash between
+            // the sidecar write and the marker write could pair this sidecar
+            // with that stale marker. A failing removal fails the prepare,
+            // which changes nothing on disk yet.
+            publish_marker::remove(&sidecar)?;
             let sidecar = Self::write_checksum(&staging_path, committed_len, incremental)?;
             // The marker must be durable before the block rename, so recovery
             // can pair the sidecar with the published generation (#1958). Its

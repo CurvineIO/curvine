@@ -104,6 +104,9 @@ pub fn decode(buf: &[u8]) -> Option<PublishMarker> {
     if u16::from_le_bytes(buf[4..6].try_into().ok()?) != MARKER_VERSION {
         return None;
     }
+    if buf[6..8] != [0, 0] {
+        return None;
+    }
     let crc = u32::from_le_bytes(buf[24..28].try_into().ok()?);
     if crc32c::crc32c(&buf[..24]) != crc {
         return None;
@@ -252,5 +255,34 @@ mod tests {
         let (block, sidecar) = temp_paths("blk_2");
         assert!(write(&sidecar, &block).is_err());
         assert!(!path_of(&sidecar).exists());
+    }
+
+    #[test]
+    fn write_failure_after_the_create_cleans_up() -> IOResult<()> {
+        let (block, sidecar) = temp_paths("blk_3");
+        fs::write(&block, [1u8; 8])?;
+        // A directory at the marker path fails the create, so the cleanup
+        // branch runs; it must not delete the obstacle itself.
+        let marker = path_of(&sidecar);
+        fs::create_dir(&marker)?;
+        assert!(write(&sidecar, &block).is_err());
+        assert!(marker.is_dir());
+
+        // With the obstacle gone a retry succeeds and leaves a marker that
+        // decodes, so the failed attempt cannot have left a torn record.
+        fs::remove_dir(&marker)?;
+        write(&sidecar, &block)?;
+        let metadata = fs::metadata(&block)?;
+        assert_eq!(
+            read(&sidecar),
+            Some(PublishMarker {
+                inode: metadata.ino(),
+                len: 8,
+            })
+        );
+
+        remove(&sidecar)?;
+        let _ = fs::remove_file(&block);
+        Ok(())
     }
 }
