@@ -117,6 +117,9 @@ not reachable from the public internet.
 | GET | `/api/mounts` | List UFS mounts without credentials | `200` |
 | POST | `/api/mounts` | Mount a UFS directory at a Curvine path | `200` |
 | DELETE | `/api/mounts/{mount_id}` | Unmount by id | `200` |
+| POST | `/api/mounts/resync` | Reconcile an fs_mode mount (or one subtree) with its UFS | `202` |
+| GET | `/api/mounts/resync` | List retained resync jobs, newest first | `200` |
+| GET | `/api/mounts/resync/{resync_id}` | One resync job's progress | `200` |
 | GET | `/api/fs/list` | List one Curvine mount-space directory | `200` |
 | POST | `/api/fs/free` | Release the cached copies under a Curvine path | `200` |
 
@@ -156,6 +159,64 @@ Answers `{"cv_path", "ufs_path"}`; a duplicate UFS mount or an invalid option is
 
 Unmounts by `mount_id` (the id `/api/mounts` reports), answering
 `{"mount_id": N}`; an unknown id is `400`.
+
+### `POST /api/mounts/resync`
+
+Starts the same reconciliation as `cv mount resync`, run by the master instead
+of the caller. Only an `fs_mode` mount is eligible: Curvine is the authority
+there and its metadata has to follow objects that changed in the UFS. A path at
+the mount point walks the whole mount; a path below it walks only that subtree.
+
+The walk can take minutes on a large tree, so the request answers `202` as soon
+as the job is registered; the work continues in the background.
+
+| Field | Type | Required | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `path` | string | Yes | — | A Curvine path at or below an `fs_mode` mount; `/` is refused |
+| `dry_run` | boolean | No | `false` | Count what would change without touching metadata |
+
+Response: one job object.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | string | Job id, used by the status endpoint |
+| `cv_path` | string | The requested Curvine path |
+| `ufs_path` | string | The UFS directory being walked (the mount root or the requested subpath) |
+| `mount_id` | integer | Mount that owns the path |
+| `dry_run` | boolean | Whether metadata was left alone |
+| `state` | string | `running`, `completed`, or `failed` |
+| `scanned` | integer | UFS files examined |
+| `skipped_unchanged` | integer | Already matched the UFS object |
+| `skipped_unflushed` | integer | Local writes the journal has not exported yet |
+| `skipped_writing` | integer | Files still open for writing |
+| `rewritten` | integer | Inodes re-pointed at a changed UFS object |
+| `created` | integer | Paths that existed only in the UFS |
+| `skipped_existing` | integer | The path gained a Curvine inode after the listing; left for the next pass |
+| `conflicts` | integer | Curvine and UFS disagree on the file type |
+| `failed` | integer | Per-file failures; the walk continues past them |
+| `error` | string or null | Why a `failed` job stopped |
+| `started_ms` | integer | Start time, milliseconds since epoch |
+| `finished_ms` | integer or null | Terminal time |
+
+A rewrite drops the stale Curvine copy and re-points the inode at the UFS
+object; unlike a delete it never writes back to the UFS. `path` must name an
+existing UFS directory or object: a prefix with no children is refused instead
+of creating an empty directory that would shadow an object. The start path is
+checked by the job, so a path that does not exist in the UFS is accepted with
+`202` and then reports `failed`. One resync per
+mount runs at a time: a second request answers `409`, and the message names the
+running job. `404` means no mount covers the path, and `400` means it is not
+`fs_mode`, is outside the mount, is `/`, or does not exist in the UFS. Jobs live
+on the active master only: a follower forwards the mutation and the status
+reads to the leader, and a job does not survive failover or a master restart --
+re-trigger it.
+
+```bash
+curl -X POST -H 'content-type: application/json' \
+  -d '{"path":"/data/s3/team","dry_run":true}' \
+  http://master:9001/api/mounts/resync
+curl http://master:9001/api/mounts/resync/resync-1764576000000-1
+```
 
 ### `GET /api/fs/list?path=<Curvine path>`
 

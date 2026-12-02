@@ -19,14 +19,16 @@ use curvine_error::{ErrorKind, FsError};
 use curvine_fs_api::{FileSystem, Path};
 use curvine_model::ProtoUtils;
 use curvine_model::{
-    is_sensitive_config_key, AccessMode, MountInfo, MountOptions, Provider, StorageType, TtlAction,
-    WriteType,
+    is_sensitive_config_key, plan_resync, resync_ufs_start, AccessMode, FileStatus, ListOptions,
+    MountInfo, MountOptions, Provider, ResyncAction, StorageType, TtlAction, WriteType,
+    MOUNT_RESYNC_CAPABILITY,
 };
 use curvine_proto::display::{
     access_mode_to_str, provider_to_str, storage_type_to_str, ttl_action_to_str, write_type_to_str,
 };
 use curvine_runtime::common::{ByteUnit, DurationUnit};
 use curvine_unified_fs::{UfsFileSystem, UnifiedFileSystem};
+use futures::StreamExt;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -142,7 +144,10 @@ struct ResyncStats {
     scanned: usize,
     skip_same_mtime: usize,
     skip_ufs_time_zero: usize,
+    skip_writing: usize,
+    skip_existing: usize,
     recreated: usize,
+    conflicts: usize,
     failed: usize,
 }
 
@@ -187,7 +192,10 @@ impl ResyncProgress {
             elapsed,
             stats.scanned,
             stats.recreated,
-            stats.skip_same_mtime + stats.skip_ufs_time_zero,
+            stats.skip_same_mtime
+                + stats.skip_ufs_time_zero
+                + stats.skip_writing
+                + stats.skip_existing,
             stats.failed,
             pending_dirs
         );
@@ -196,6 +204,21 @@ impl ResyncProgress {
             eprintln!();
         }
     }
+}
+
+fn print_resync_summary(stats: &ResyncStats) {
+    println!(
+        "resync summary: scanned={}, skip_same_mtime={}, skip_ufs_time_zero={}, \
+         skip_writing={}, skip_existing={}, recreated={}, conflicts={}, failed={}",
+        stats.scanned,
+        stats.skip_same_mtime,
+        stats.skip_ufs_time_zero,
+        stats.skip_writing,
+        stats.skip_existing,
+        stats.recreated,
+        stats.conflicts,
+        stats.failed
+    );
 }
 
 fn is_cv_dir_missing(err: &FsError) -> bool {
@@ -460,13 +483,104 @@ impl MountCommand {
                 write_type_str
             );
         }
+        // A rewrite replaces the inode through `sync_ufs_meta` on an
+        // overwrite. A master that predates this change ignores the flag,
+        // leaves an empty inode with a registered writer, and would export
+        // that empty inode over the UFS object. Creating metadata (the other
+        // half of a resync) is safe on an old master, so only rewrites are
+        // gated: an initial import still works during a rolling upgrade.
+        let can_rewrite = client
+            .handshake()
+            .await?
+            .capabilities()
+            .iter()
+            .any(|capability| capability == MOUNT_RESYNC_CAPABILITY);
 
+        // A resync may target one subtree: resolve the UFS directory the
+        // requested Curvine path maps to instead of always walking the mount
+        // root. `resync_ufs_start` returns the mount root for the mount point
+        // itself, so the untargeted form keeps its old scope.
         let ufs_root = Path::from_str(&mount.ufs_path)?;
+        let ufs_start = resync_ufs_start(&mount, cv_path)?;
         let ufs = UfsFileSystem::new(&ufs_root, mount.properties.clone(), mount.provider)?;
 
         let mut stats = ResyncStats::default();
-        let mut queue = VecDeque::from([ufs_root.clone()]);
         let mut progress = ResyncProgress::new(trigger);
+
+        // Refuse a path that is only a prefix: object stores answer an empty
+        // listing for any prefix, and turning it into a Curvine directory
+        // would shadow a real object (or a typo) and replay an UFS mkdir.
+        let start_status = match ufs.get_status(&ufs_start).await {
+            Ok(status) => Some(status),
+            Err(FsError::FileNotFound(_)) => None,
+            Err(err) => return Err(err.into()),
+        };
+        // A status that is not a directory but does have children is a
+        // slashless directory marker on some object stores: walk it instead
+        // of turning it into one empty file. Listing a real file is an error
+        // on some backends, which means "no children".
+        let start_is_file = match start_status.as_ref() {
+            Some(status) if !status.is_dir => {
+                match ufs.list_stream(&ufs_start, ListOptions::default()).await {
+                    Ok(mut stream) => stream.next().await.is_none(),
+                    Err(_) => true,
+                }
+            }
+            _ => false,
+        };
+        if let Some(status) = start_status.as_ref().filter(|_| start_is_file) {
+            // The request names one object, not a directory.
+            stats.scanned = 1;
+            let cv_path = mount.get_cv_path(&ufs_start)?;
+            let cv_status = match fs.cv().get_status(&cv_path).await {
+                Ok(status) => Some(status),
+                Err(FsError::FileNotFound(_)) => None,
+                Err(err) => return Err(err.into()),
+            };
+            if let Err(err) = self
+                .apply_resync_action(
+                    fs,
+                    &mount,
+                    &cv_path,
+                    cv_status.as_ref(),
+                    status,
+                    can_rewrite,
+                    &mut stats,
+                )
+                .await
+            {
+                stats.failed += 1;
+                eprintln!("[resync] failed to reconcile {}: {}", cv_path, err);
+            }
+            progress.finish(&stats);
+            print_resync_summary(&stats);
+            return Ok(());
+        }
+        if start_status.is_none() {
+            // Object stores have no directory objects: a prefix that lists
+            // children is a directory. An empty prefix is a typo, not a
+            // new empty directory.
+            let has_children = match ufs.list_stream(&ufs_start, ListOptions::default()).await {
+                Ok(mut stream) => stream.next().await.is_some(),
+                // OSS-HDFS has no list_stream; the walk pays the same scan.
+                Err(_) => !ufs.list_status(&ufs_start).await?.is_empty(),
+            };
+            if !has_children {
+                // A first mount of an empty prefix is legitimate (staging
+                // mounts are created before uploads), so the automatic pass
+                // treats it as nothing to do. An explicit resync of a path
+                // that does not exist is a mistake.
+                if trigger == "auto" {
+                    return Ok(());
+                }
+                return err_box!(
+                    "no UFS object or directory at {}; refusing to create an empty directory",
+                    ufs_start.full_path()
+                );
+            }
+        }
+
+        let mut queue = VecDeque::from([ufs_start]);
         progress.tick(&stats, queue.len());
 
         while let Some(ufs_dir) = queue.pop_front() {
@@ -481,11 +595,13 @@ impl MountCommand {
             };
 
             let cv_dir = mount.get_cv_path(&ufs_dir)?;
-            if let Err(e) = fs.cv().mkdir(&cv_dir, true).await {
-                stats.failed += 1;
-                eprintln!("[resync] failed to create cv dir {}: {}", cv_dir, e);
-                progress.tick(&stats, queue.len());
-                continue;
+            if !self.dry_run {
+                if let Err(e) = fs.cv().mkdir(&cv_dir, true).await {
+                    stats.failed += 1;
+                    eprintln!("[resync] failed to create cv dir {}: {}", cv_dir, e);
+                    progress.tick(&stats, queue.len());
+                    continue;
+                }
             }
 
             let cv_entries = match fs.cv().list_status(&cv_dir).await {
@@ -505,7 +621,7 @@ impl MountCommand {
             }
 
             for ufs_entry in ufs_entries {
-                let ufs_path = Path::from_str(ufs_entry.path)?;
+                let ufs_path = Path::from_str(&ufs_entry.path)?;
                 if ufs_entry.is_dir {
                     queue.push_back(ufs_path);
                     progress.tick(&stats, queue.len());
@@ -513,87 +629,125 @@ impl MountCommand {
                 }
 
                 stats.scanned += 1;
-                let ufs_mtime = ufs_entry.mtime;
-                let ufs_len = ufs_entry.len;
                 let cv_path = mount.get_cv_path(&ufs_path)?;
                 let cv_key = cv_path.full_path().to_string();
-
-                if let Some(cv_status) = cv_map.get(&cv_key) {
-                    let cv_ufs_mtime = cv_status.storage_policy.ufs_mtime;
-
-                    if cv_ufs_mtime == 0 {
-                        stats.skip_ufs_time_zero += 1;
-                        if self.verbose {
-                            println!("[resync] skip (ufs_time=0): {}", cv_path);
-                        }
-                        progress.tick(&stats, queue.len());
-                        continue;
-                    }
-
-                    if cv_ufs_mtime == ufs_mtime {
-                        stats.skip_same_mtime += 1;
-                        if self.verbose {
-                            println!("[resync] skip (same mtime): {}", cv_path);
-                        }
-                        progress.tick(&stats, queue.len());
-                        continue;
-                    }
-
-                    if self.verbose || self.dry_run {
-                        println!(
-                            "[resync] recreate {} (cv_ufs_mtime={}, ufs_mtime={})",
-                            cv_path, cv_ufs_mtime, ufs_mtime
-                        );
-                    }
-
-                    if self.dry_run {
-                        stats.recreated += 1;
-                        progress.tick(&stats, queue.len());
-                        continue;
-                    }
-
-                    if let Err(e) = client.delete_with_opts(&cv_path, false, true).await {
-                        stats.failed += 1;
-                        eprintln!("[resync] failed to delete {}: {}", cv_path, e);
-                        progress.tick(&stats, queue.len());
-                        continue;
-                    }
-                } else if self.verbose || self.dry_run {
-                    println!(
-                        "[resync] create metadata {} (ufs_mtime={})",
-                        cv_path, ufs_mtime
-                    );
-                }
-
-                if self.dry_run {
-                    stats.recreated += 1;
-                    progress.tick(&stats, queue.len());
-                    continue;
-                }
-
-                let create_opts = mount.get_sync_opts(&fs.conf().client, ufs_mtime, ufs_len);
-                if let Err(e) = client.create_with_opts(&cv_path, create_opts, false).await {
+                let cv_status = cv_map.get(&cv_key);
+                if let Err(e) = self
+                    .apply_resync_action(
+                        fs,
+                        &mount,
+                        &cv_path,
+                        cv_status,
+                        &ufs_entry,
+                        can_rewrite,
+                        &mut stats,
+                    )
+                    .await
+                {
                     stats.failed += 1;
-                    eprintln!("[resync] failed to create {}: {}", cv_path, e);
-                    progress.tick(&stats, queue.len());
-                    continue;
+                    eprintln!("[resync] failed to reconcile {}: {}", cv_path, e);
                 }
-
-                stats.recreated += 1;
                 progress.tick(&stats, queue.len());
             }
         }
 
         progress.finish(&stats);
-        println!(
-            "resync summary: scanned={}, skip_same_mtime={}, skip_ufs_time_zero={}, recreated={}, failed={}",
-            stats.scanned,
-            stats.skip_same_mtime,
-            stats.skip_ufs_time_zero,
-            stats.recreated,
-            stats.failed
-        );
+        print_resync_summary(&stats);
 
+        Ok(())
+    }
+
+    /// Applies one entry's resync plan. Errors are per entry: the caller
+    /// counts them and keeps walking.
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_resync_action(
+        &self,
+        fs: &UnifiedFileSystem,
+        mount: &MountInfo,
+        cv_path: &Path,
+        cv_status: Option<&FileStatus>,
+        ufs_status: &FileStatus,
+        can_rewrite: bool,
+        stats: &mut ResyncStats,
+    ) -> CommonResult<()> {
+        let client = fs.fs_client();
+        match plan_resync(cv_status, ufs_status) {
+            ResyncAction::SkipUnchanged => {
+                stats.skip_same_mtime += 1;
+                if self.verbose {
+                    println!("[resync] skip (same mtime/len): {}", cv_path);
+                }
+            }
+            ResyncAction::SkipUnflushed => {
+                stats.skip_ufs_time_zero += 1;
+                if self.verbose {
+                    println!("[resync] skip (not exported yet): {}", cv_path);
+                }
+            }
+            ResyncAction::SkipWriting => {
+                stats.skip_writing += 1;
+                if self.verbose {
+                    println!("[resync] skip (file is being written): {}", cv_path);
+                }
+            }
+            ResyncAction::Conflict => {
+                stats.conflicts += 1;
+                eprintln!(
+                    "[resync] skip (Curvine and UFS disagree on file type): {}",
+                    cv_path
+                );
+            }
+            ResyncAction::Rewrite { ufs_mtime, ufs_len } => {
+                if self.verbose || self.dry_run {
+                    println!(
+                        "[resync] rewrite {} (ufs_mtime={}, ufs_len={})",
+                        cv_path, ufs_mtime, ufs_len
+                    );
+                }
+                if self.dry_run {
+                    stats.recreated += 1;
+                    return Ok(());
+                }
+                if !can_rewrite {
+                    stats.failed += 1;
+                    eprintln!(
+                        "[resync] cannot rewrite {}: this master does not support the \
+                         metadata-only rewrite; upgrade the master",
+                        cv_path
+                    );
+                    return Ok(());
+                }
+                // Replace the stale Curvine copy with UFS-only metadata. An
+                // overwrite drops the blocks (and releases them from workers)
+                // and `sync_ufs_meta` records the new UFS snapshot instead of
+                // starting a writer, so this is one journal entry and never
+                // replays against the UFS.
+                let create_opts = mount.get_sync_opts(&fs.conf().client, ufs_mtime, ufs_len);
+                client.create_with_opts(cv_path, create_opts, true).await?;
+                stats.recreated += 1;
+            }
+            ResyncAction::Create { ufs_mtime, ufs_len } => {
+                if self.verbose || self.dry_run {
+                    println!(
+                        "[resync] create metadata {} (ufs_mtime={})",
+                        cv_path, ufs_mtime
+                    );
+                }
+                if self.dry_run {
+                    stats.recreated += 1;
+                    return Ok(());
+                }
+                let create_opts = mount.get_sync_opts(&fs.conf().client, ufs_mtime, ufs_len);
+                match client.create_with_opts(cv_path, create_opts, false).await {
+                    Ok(_) => stats.recreated += 1,
+                    // The inode appeared after the directory listing (or the
+                    // listing unfolded a glob). The next pass reconciles it;
+                    // this one must not overwrite it.
+                    Err(FsError::FileAlreadyExists(_)) => stats.skip_existing += 1,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
         Ok(())
     }
 

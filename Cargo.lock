@@ -2132,6 +2132,7 @@ dependencies = [
  "curvine-transfer-client",
  "curvine-ufs-api",
  "curvine-unified-fs",
+ "futures",
  "prost 0.11.9",
  "raft",
  "reqwest 0.12.25",

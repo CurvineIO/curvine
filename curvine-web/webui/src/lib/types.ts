@@ -188,34 +188,40 @@ export interface UmountResponse {
   unmounted: boolean
 }
 
-/** Body of `POST /api/resync`. */
+/** Body of `POST /api/mounts/resync`. */
 export interface ResyncRequest {
-  cv_path: string
+  /** A Curvine path at or below an fs_mode mount; a subpath narrows the walk. */
+  path: string
   dry_run?: boolean
 }
 
-export interface ResyncSubmitResponse {
-  started: boolean
-  cv_path: string
-}
-
-export interface ResyncStats {
-  scanned: number
-  skip_same_mtime: number
-  skip_ufs_time_zero: number
-  recreated: number
-  failed: number
-}
-
-export type ResyncState = 'running' | 'done' | 'failed'
-
-/** One resync task as returned by `GET /api/resync`. */
+/** One resync job as returned by the start and status endpoints. */
 export interface ResyncTask {
+  id: string
   cv_path: string
-  trigger: 'manual' | 'auto'
+  ufs_path: string
+  mount_id: number
+  dry_run: boolean
   state: ResyncState
-  stats: ResyncStats
-  started_at_ms: number
-  finished_at_ms: number | null
+  scanned: number
+  skipped_unchanged: number
+  skipped_unflushed: number
+  skipped_writing: number
+  rewritten: number
+  created: number
+  skipped_existing: number
+  conflicts: number
+  failed: number
   error: string | null
+  started_ms: number
+  finished_ms: number | null
 }
+
+export type ResyncSubmitResponse = ResyncTask
+
+export interface ResyncTasksResponse {
+  jobs: ResyncTask[]
+}
+
+/** `running` while the background walk is in flight, then terminal. */
+export type ResyncState = 'running' | 'completed' | 'failed'

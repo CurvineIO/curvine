@@ -253,7 +253,7 @@ assert_contains "$cache_ls" "b.txt|dir1" "cache-only should include nested entri
 log "scenario B: same mtime -> skip"
 out_b="$(run_cv mount resync "$CV_PATH" --verbose 2>&1)"
 echo "$out_b"
-assert_contains "$out_b" "skip \(same mtime\)" "expected same-mtime skips"
+assert_contains "$out_b" "skip \(same mtime/len\)" "expected same-mtime/len skips"
 
 log "scenario C: cv ufs_mtime=0 -> skip"
 # Ensure source object exists in UFS so ufs_time=0 skip assertion is stable.
@@ -262,17 +262,43 @@ run_cv fs rm --cache-only "$CV_PATH/a.txt" >/dev/null || true
 run_cv fs touch --cache-only "$CV_PATH/a.txt" >/dev/null
 out_c="$(run_cv mount resync "$CV_PATH" --verbose 2>&1)"
 echo "$out_c"
-assert_contains "$out_c" "skip \(ufs_time=0\): $CV_PATH/a.txt" "expected ufs_time=0 skip for a.txt"
+assert_contains "$out_c" "skip \(not exported yet\): $CV_PATH/a.txt" "expected unexported-inode skip for a.txt"
 
 log "scenario D: mtime mismatch -> recreate"
 echo "b2-mod" > "$TMP_DIR/b.txt"
 mc cp "$TMP_DIR/b.txt" "$b_mc_path" >/dev/null
 out_d="$(run_cv mount resync "$CV_PATH" --verbose 2>&1)"
 echo "$out_d"
-assert_contains "$out_d" "recreate $CV_PATH/dir1/b.txt" "expected recreate for dir1/b.txt"
+assert_contains "$out_d" "rewrite $CV_PATH/dir1/b.txt" "expected rewrite for dir1/b.txt"
 
 stat_b="$(run_cv fs stat --cache-only "$CV_PATH/dir1/b.txt" 2>&1)"
 assert_contains "$stat_b" "ufs_mtime: [1-9][0-9]+" "expected non-zero ufs_mtime in cache-only stat"
+# A resync follows the object, it must never delete it from the UFS.
+mc cat "$b_mc_path" | grep -q "b2-mod" || fail "resync removed the UFS object it was following"
+
+# Scenario H: resync of a subpath must only walk that subtree.
+SUB_TAG="$(date +%s)-$$"
+SUB_DIR="sub-${SUB_TAG}"
+OUTSIDE="outside-${SUB_TAG}.txt"
+mkdir -p "$TMP_DIR/$SUB_DIR"
+echo "inside" > "$TMP_DIR/$SUB_DIR/s.txt"
+echo "outside" > "$TMP_DIR/$OUTSIDE"
+mc cp "$TMP_DIR/$SUB_DIR/s.txt" "$MC_ALIAS/$BUCKET/$UFS_PREFIX/$SUB_DIR/s.txt" >/dev/null
+mc cp "$TMP_DIR/$OUTSIDE" "$MC_ALIAS/$BUCKET/$UFS_PREFIX/$OUTSIDE" >/dev/null
+
+out_h="$(run_cv mount resync "$CV_PATH/$SUB_DIR" --verbose 2>&1)"
+echo "$out_h"
+assert_contains "$out_h" "create metadata $CV_PATH/$SUB_DIR/s.txt" "subpath resync should create the nested file"
+h_scanned="$(get_last_resync_metric "$out_h" "scanned")"
+if [[ "$h_scanned" != "1" ]]; then
+  fail "subpath resync must scan one file, scanned=$h_scanned"
+fi
+run_cv fs stat --cache-only "$CV_PATH/$SUB_DIR/s.txt" >/dev/null 2>&1 \
+  || fail "subpath resync did not create the nested file metadata"
+if run_cv fs stat --cache-only "$CV_PATH/$OUTSIDE" >/dev/null 2>&1; then
+  fail "subpath resync created metadata outside its subtree: $CV_PATH/$OUTSIDE"
+fi
+log "scenario H: subpath resync stayed inside $CV_PATH/$SUB_DIR"
 
 # Scenario E: resync on cache_mode mount must fail with clear error
 CACHE_MODE_CV_PATH="${CV_PATH}-cache-mode"

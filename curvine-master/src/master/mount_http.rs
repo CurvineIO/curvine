@@ -35,7 +35,7 @@ use curvine_model::{AccessMode, FileStatus, ListOptions, MountInfo, MountOptions
 use curvine_unified_fs::UfsFileSystem;
 
 use crate::master::fs::MasterFilesystem;
-use crate::master::mount::MountManager;
+use crate::master::mount::{MountManager, ResyncManager};
 
 /// One listing page. A tree UI does not need a million keys in one response.
 const FS_LIST_MAX_ENTRIES: usize = 5000;
@@ -235,6 +235,50 @@ pub async fn fs_free(fs: &MasterFilesystem, body: FreeBody) -> Response {
             json_error(StatusCode::BAD_REQUEST, err.to_string())
         }
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+/// The body of `POST /api/mounts/resync`: which Curvine path to reconcile and
+/// whether to only report what would change.
+#[derive(Debug, serde::Deserialize)]
+pub struct ResyncBody {
+    /// A path at or below an fs_mode mount. A path below the mount root
+    /// narrows the walk to that subtree.
+    pub path: String,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// `POST /api/mounts/resync` — start a server-side resync of one fs_mode mount
+/// or one subtree of it.
+///
+/// The walk can take minutes on a large tree, so the request returns 202 with
+/// the job as soon as it is registered and the work continues in the
+/// background. Poll `GET /api/mounts/resync/:id` for the counters and the
+/// terminal state. Only one resync per mount runs at a time; a second request
+/// answers 409 with the running job's id.
+pub async fn mount_resync(
+    resync: &ResyncManager,
+    fs: &MasterFilesystem,
+    mount_manager: &std::sync::Arc<MountManager>,
+    body: ResyncBody,
+) -> Response {
+    match resync.start(fs, mount_manager, &body.path, body.dry_run) {
+        Ok(view) => (StatusCode::ACCEPTED, Json(view)).into_response(),
+        Err((status, message)) => json_error(status, message),
+    }
+}
+
+/// `GET /api/mounts/resync` — the retained resync jobs, newest first.
+pub fn mount_resync_jobs(resync: &ResyncManager) -> Response {
+    Json(json!({ "jobs": resync.list() })).into_response()
+}
+
+/// `GET /api/mounts/resync/:resync_id` — one resync job's progress.
+pub fn mount_resync_status(resync: &ResyncManager, id: &str) -> Response {
+    match resync.status(id) {
+        Some(view) => Json(view).into_response(),
+        None => json_error(StatusCode::NOT_FOUND, format!("no such resync job: {id}")),
     }
 }
 

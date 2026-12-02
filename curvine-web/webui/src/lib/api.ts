@@ -12,6 +12,7 @@ import type {
   ResyncRequest,
   ResyncSubmitResponse,
   ResyncTask,
+  ResyncTasksResponse,
   UmountRequest,
   UmountResponse,
   WorkersResponse,
@@ -197,9 +198,12 @@ export const api = {
   umount: (body: UmountRequest, options?: RequestOptions) =>
     request<UmountResponse>('/umount', { ...options, method: 'POST', body }),
   resyncSubmit: (body: ResyncRequest, options?: RequestOptions) =>
-    request<ResyncSubmitResponse>('/resync', { ...options, method: 'POST', body }),
-  /** Resync task table (read-only, no write gate). */
-  resyncStatus: (options?: RequestOptions) => request<ResyncTask[]>('/resync', options),
+    request<ResyncSubmitResponse>('/mounts/resync', { ...options, method: 'POST', body }),
+  /** Resync jobs live on the active master; followers forward the read. */
+  resyncStatus: (options?: RequestOptions) =>
+    request<ResyncTasksResponse>('/mounts/resync', options),
+  resyncTask: (id: string, options?: RequestOptions) =>
+    request<ResyncTask>(`/mounts/resync/${encodeURIComponent(id)}`, options),
 
   /** Transfer API, served by a standalone transfer process. */
   submitTransfer: (body: TransferSubmitRequest, options?: RequestOptions) =>
