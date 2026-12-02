@@ -577,8 +577,12 @@ impl MountCommand {
         if let Some(status) = start_status.as_ref() {
             if status.is_dir {
                 // `name` (object) and `name/` may coexist; stat prefers the
-                // directory for extensionless names.
-                if ufs_has_exact_object(&ufs, &ufs_start).await? {
+                // directory for extensionless names. The mount root is exempt:
+                // its parent prefix belongs to the bucket, which a
+                // mount-scoped credential may not list.
+                let at_mount_root = ufs_start.full_path().trim_end_matches('/')
+                    == ufs_root.full_path().trim_end_matches('/');
+                if !at_mount_root && ufs_has_exact_object(&ufs, &ufs_start).await? {
                     return err_box!(
                         "ambiguous UFS path {}: an object and a directory prefix both exist; \
                          resync the directory explicitly or remove one of them",
@@ -652,6 +656,13 @@ impl MountCommand {
             };
 
             let cv_dir = mount.get_cv_path(&ufs_dir)?;
+            match fs.fs_client().get_mount_info(&cv_dir).await? {
+                Some(current) if current == mount => {}
+                Some(_) => {
+                    return err_box!("mount {} changed during resync; re-run it", mount.cv_path)
+                }
+                None => return err_box!("mount {} disappeared during resync", mount.cv_path),
+            }
             if !self.dry_run {
                 if let Err(e) = fs.cv().mkdir(&cv_dir, true).await {
                     stats.failed += 1;
@@ -681,20 +692,62 @@ impl MountCommand {
                 cv_map.insert(entry.path.to_string(), entry);
             }
 
-            for ufs_entry in ufs_entries {
+            // `name` and `name/` can both appear; leave the ambiguous path and
+            // its subtree untouched instead of shadowing one of them.
+            let dir_paths: std::collections::HashSet<&str> = ufs_entries
+                .iter()
+                .filter(|entry| entry.is_dir)
+                .map(|entry| entry.path.as_str())
+                .collect();
+            let mut ambiguous_reported: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+
+            for ufs_entry in &ufs_entries {
                 let ufs_path = Path::from_str(&ufs_entry.path)?;
+                let both_object_and_dir =
+                    !ufs_entry.is_dir && dir_paths.contains(ufs_entry.path.as_str());
+                if both_object_and_dir {
+                    if ambiguous_reported.insert(ufs_entry.path.clone()) {
+                        stats.conflicts += 1;
+                        eprintln!(
+                            "[resync] skip (both an object and a directory prefix): {}",
+                            ufs_entry.path
+                        );
+                    }
+                    continue;
+                }
                 if ufs_entry.is_dir {
+                    if ufs_entries
+                        .iter()
+                        .any(|entry| !entry.is_dir && entry.path == ufs_entry.path)
+                    {
+                        continue;
+                    }
                     queue.push_back(ufs_path);
                     progress.tick(&stats, queue.len());
                     continue;
                 }
 
+                if stats.scanned % 256 == 0 {
+                    match fs.fs_client().get_mount_info(&cv_dir).await? {
+                        Some(current) if current == mount => {}
+                        Some(_) => {
+                            return err_box!(
+                                "mount {} changed during resync; re-run it",
+                                mount.cv_path
+                            )
+                        }
+                        None => {
+                            return err_box!("mount {} disappeared during resync", mount.cv_path)
+                        }
+                    }
+                }
                 stats.scanned += 1;
                 let cv_path = mount.get_cv_path(&ufs_path)?;
                 let cv_key = cv_path.full_path().to_string();
                 let cv_status = cv_map.get(&cv_key);
                 if let Err(e) = self
-                    .apply_resync_action(fs, &mount, &cv_path, cv_status, &ufs_entry, &mut stats)
+                    .apply_resync_action(fs, &mount, &cv_path, cv_status, ufs_entry, &mut stats)
                     .await
                 {
                     stats.failed += 1;

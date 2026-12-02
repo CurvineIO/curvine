@@ -318,8 +318,11 @@ pub async fn run_resync(
             // Object stores can hold both `name` (an object) and `name/`
             // (a prefix). `stat` prefers the directory for extensionless
             // names, so check for the exact object before walking a directory
-            // over it.
-            if ufs_has_exact_object(&ufs, start).await? {
+            // over it. The mount root is exempt: its parent prefix belongs to
+            // the bucket, which a mount-scoped credential may not list.
+            let at_mount_root = start.full_path().trim_end_matches('/')
+                == ufs_root.full_path().trim_end_matches('/');
+            if !at_mount_root && ufs_has_exact_object(&ufs, start).await? {
                 return err_box!(
                     "ambiguous UFS path {}: an object and a directory prefix both exist; \
                      resync the directory explicitly or remove one of them",
@@ -425,12 +428,48 @@ pub async fn run_resync(
             cv_map.insert(entry.path.clone(), entry);
         }
 
-        for ufs_entry in ufs_entries {
+        // A listing can return `name` (an object) and `name/` (a prefix) with
+        // the same path. Importing both would shadow one of them; leave the
+        // ambiguous path and its subtree untouched and report it.
+        let dir_paths: std::collections::HashSet<&str> = ufs_entries
+            .iter()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let mut ambiguous_reported: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        for ufs_entry in &ufs_entries {
             let ufs_path = UfsPath::from_str(&ufs_entry.path)?;
+            let both_object_and_dir =
+                !ufs_entry.is_dir && dir_paths.contains(ufs_entry.path.as_str());
+            if both_object_and_dir {
+                if ambiguous_reported.insert(ufs_entry.path.clone()) {
+                    stats.conflicts += 1;
+                    warn!(
+                        "mount resync: {} is both an object and a directory prefix; skipping it",
+                        ufs_entry.path
+                    );
+                    progress(&stats);
+                }
+                continue;
+            }
             if ufs_entry.is_dir {
+                if ufs_entries
+                    .iter()
+                    .any(|entry| !entry.is_dir && entry.path == ufs_entry.path)
+                {
+                    // Already counted when the file entry was visited; do not
+                    // descend into a path we refused to import.
+                    continue;
+                }
                 queue.push_back(ufs_path);
                 continue;
             }
+
+            // A mount change must abort the walk, not count one file and
+            // continue.
+            mount_still_current(mount_manager, mount, &cv_dir)?;
 
             if stats.scanned.is_multiple_of(256) {
                 // A flat prefix can hold a million keys; the loop must yield
@@ -448,7 +487,7 @@ pub async fn run_resync(
                 mount_manager,
                 mount,
                 &cv_path,
-                &ufs_entry,
+                ufs_entry,
                 cv_map.get(&cv_key),
                 dry_run,
                 client_conf,
