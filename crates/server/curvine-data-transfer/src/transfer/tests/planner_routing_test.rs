@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::cluster_cache::ClusterSnapshot;
-use super::planner::transfer_job_info;
+use super::planner::{transfer_job_info, PlanningProgressSink};
 use super::store_test::{job, task};
 use super::{
     ClusterMetadataCache, MemoryTransferStore, PlannedTransfer, PlannerContext, PlannerRegistry,
@@ -75,7 +75,12 @@ impl TransferPlannerPlugin for StubPlanner {
         TransferKind::Export
     }
 
-    async fn plan(&self, job: &TransferJobRecord, _: &PlannerContext) -> FsResult<PlannedTransfer> {
+    async fn plan(
+        &self,
+        job: &TransferJobRecord,
+        _: &PlannerContext,
+        _: Option<&PlanningProgressSink>,
+    ) -> FsResult<PlannedTransfer> {
         let mut task = task(job);
         task.task_id = "planned-by-stub".into();
         Ok(PlannedTransfer {
@@ -470,6 +475,7 @@ async fn scheduler_dispatches_only_to_workers_supporting_the_planner_task_type()
                 job_id: job.job_id.clone(),
                 page_size: Some(1),
                 page_token: None,
+                include_tasks: None,
             })
             .build();
         let status: GetTransferStatusResponse =

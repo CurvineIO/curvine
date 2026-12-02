@@ -15,8 +15,8 @@
 use curvine_error::FsResult;
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
-    TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
-    TransferTenantSummary,
+    TransferPlanningProgress, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
+    TransferTaskState, TransferTenantSummary,
 };
 
 /// Selection policy only; all modes share the existing atomic claim and capacity checks.
@@ -126,6 +126,9 @@ pub trait TransferStore: Send + Sync + 'static {
 
     fn update_transfer_state(&self, update: TransferStateUpdate) -> FsResult<bool>;
 
+    /// Update the last-seen planning counters without refreshing the lease.
+    fn update_planning_progress(&self, update: TransferPlanningProgress) -> FsResult<bool>;
+
     fn requeue_transfer(&self, update: TransferRequeueUpdate) -> FsResult<bool>;
 
     fn set_transfer_cv_metadata_epoch(
@@ -205,6 +208,10 @@ pub struct TransferPlannedTasks {
     pub owner: String,
     pub lease_epoch: u64,
     pub tasks: Vec<TransferTaskRecord>,
+    pub total_files: u64,
+    pub total_size: i64,
+    pub skipped_files: u64,
+    pub skipped_size: i64,
     pub message: String,
     pub now_ms: i64,
 }
