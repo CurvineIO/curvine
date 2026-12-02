@@ -300,6 +300,11 @@ impl TransferTaskRunner {
             return Ok(true);
         };
 
+        // The copy has returned, but metadata/commit failures below can still
+        // fail this attempt. Record the copied bytes before any of those paths
+        // so the scheduler can retry an otherwise completed data phase.
+        self.task.set_loaded_size(copied_bytes);
+
         let (cv_path, ufs_mtime) = if stream.final_path.is_cv() {
             // ufs -> cv
             (&stream.final_path, stream.reader.status().mtime)
@@ -1062,7 +1067,12 @@ impl TransferTaskRunner {
             .fanout_copy(&sink, source_path, &write_path, initial_source)
             .await
         {
-            Ok(FanoutOutcome::Written(written)) => written,
+            Ok(FanoutOutcome::Written(written)) => {
+                // Publishing and set_attr below can still fail this attempt;
+                // keep the copied byte count for the retry decision.
+                self.task.set_loaded_size(written);
+                written
+            }
             Ok(FanoutOutcome::Canceled) => {
                 self.remove_fanout_output(&sink, &write_path, target_path)
                     .await;
@@ -1561,7 +1571,7 @@ mod tests {
         SegmentContext, TransferTaskRunner, TEMP_OUTPUT_TTL_MS, TRANSFER_TEMP_XATTR,
     };
     use crate::common::UfsFactory;
-    use crate::worker::task::{ProgressReporter, TaskContext};
+    use crate::worker::task::{ProgressReporter, TaskContext, TaskOutcome};
     use curvine_client_core::file::CurvineFileSystem;
     use curvine_config::ClusterConf;
     use curvine_fs_api::{FileSystem, Path, Reader, Writer};
@@ -1671,6 +1681,54 @@ mod tests {
         let progress = task.set_failed("write failed");
         assert_eq!(progress.loaded_size, 3 * MB);
         assert_eq!(progress.state, curvine_model::WorkerTaskState::Failed);
+    }
+
+    #[test]
+    fn post_copy_metadata_failure_keeps_copied_bytes_for_retry() {
+        let dir = Scratch::new("post-copy-progress");
+        let source_bytes = payload(16 * MB as usize);
+        fs::write(dir.file("source.bin"), &source_bytes).unwrap();
+        let target = dir.file("target.bin");
+        let (runner, rt) = test_runner(task_info(
+            &dir,
+            &dir.uri("source.bin"),
+            &dir.uri("target.bin"),
+            1,
+            false,
+        ));
+
+        // Remove the published output after the copy opens it, before the
+        // post-copy get_status/set_attr calls. The writer keeps its open fd, so
+        // the copy still completes; the metadata phase then fails.
+        let remover = std::thread::spawn(move || {
+            for _ in 0..10_000_000 {
+                if fs::remove_file(&target).is_ok() {
+                    return true;
+                }
+                std::thread::yield_now();
+            }
+            false
+        });
+        let execution = rt.block_on(runner.run());
+        assert!(remover.join().unwrap(), "target was never created");
+
+        let progress = runner.task.progress();
+        assert!(
+            progress.loaded_size > 0,
+            "post-copy failure must keep copied bytes, got {}",
+            progress.loaded_size
+        );
+        assert!(
+            matches!(
+                &execution.outcome,
+                TaskOutcome::Failed {
+                    retryable: true,
+                    ..
+                }
+            ),
+            "post-copy failure must be retryable: {:?}",
+            execution.outcome
+        );
     }
 
     #[test]
