@@ -522,9 +522,11 @@ impl MasterReplicationManager {
             live
         };
         self.cancel_known_inactive_attempt(block_id, attempt_id);
-        if live != Some(false) {
+        if live == Some(true) {
             self.queue_block(block_id);
         }
+        // An inode-lookup failure (live == None) leaves the retained repair
+        // demand to retry with backoff instead of creating an immediate loop.
         Ok(())
     }
 
