@@ -397,18 +397,24 @@ impl MountInfo {
         } else {
             opts.write_cache.unwrap_or(source.write_cache)
         };
-        // An explicit write-type override carries its matching TTL action;
-        // otherwise the source action stays (the source's write type is kept).
-        let ttl_action = match opts.ttl_action {
-            Some(ttl_action) => ttl_action,
-            None if opts.write_type_explicit => {
-                if matches!(write_type, WriteType::FsMode) {
-                    TtlAction::Free
-                } else {
-                    TtlAction::Delete
+        // A view must keep the source's write type (the manager rejects a
+        // mismatch), and its TTL action must never turn an fs_mode export into
+        // a delete: freezing the source action for fs_mode keeps the TTL
+        // executor from deleting the UFS object.
+        let ttl_action = if matches!(source.write_type, WriteType::FsMode) {
+            source.ttl_action
+        } else {
+            match opts.ttl_action {
+                Some(ttl_action) => ttl_action,
+                None if opts.write_type_explicit => {
+                    if matches!(write_type, WriteType::FsMode) {
+                        TtlAction::Free
+                    } else {
+                        TtlAction::Delete
+                    }
                 }
+                None => source.ttl_action,
             }
-            None => source.ttl_action,
         };
 
         Ok(MountInfo {

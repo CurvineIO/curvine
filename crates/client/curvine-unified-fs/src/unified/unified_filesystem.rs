@@ -687,14 +687,17 @@ impl UnifiedFileSystem {
         // backing, and the UFS object itself has to be there already.
         mount.ufs()?.get_status(&ufs_path).await?;
 
+        // Normalize the Curvine side: `cv://authority/path` and `/path` are
+        // one job key, and the server normalizes the target but not the id.
+        let cv_target = cv_path.path();
         let mut command = TransferCommand {
             kind: TransferKind::Load,
             source_path: ufs_path.clone_uri(),
-            target_path: cv_path.clone_uri(),
+            target_path: cv_target.to_string(),
             client_request_id: TransferCommand::default_client_request_id(
                 TransferKind::Load,
                 ufs_path.clone_uri(),
-                cv_path.clone_uri(),
+                cv_target,
             ),
             submitter: "curvine-client".to_string(),
             tenant: String::new(),
@@ -1110,7 +1113,9 @@ impl UnifiedFileSystem {
                         ));
                     }
                     let Some((dst_ufs, dst_mount)) = dst_mount else {
-                        return err_ext!(FsError::unsupported(
+                        // Different filesystem (a plain Curvine path): EXDEV,
+                        // so `mv` falls back to copy+remove.
+                        return err_ext!(FsError::cross_device(
                             "rename to a path outside its unified mount"
                         ));
                     };
@@ -1121,7 +1126,7 @@ impl UnifiedFileSystem {
                         return Ok(true);
                     }
                     if dst_mount.info.mount_id != mount.info.mount_id {
-                        return err_ext!(FsError::unsupported("rename across unified mounts"));
+                        return err_ext!(FsError::cross_device("rename across unified mounts"));
                     }
                     let res = mount.ufs()?.rename(&src_ufs, &dst_ufs).await?;
 

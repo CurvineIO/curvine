@@ -380,6 +380,22 @@ impl TransferCommand {
                 storage_type.as_str_name().to_string(),
             );
         }
+        // The transfer store rejects a reused request id whose command differs
+        // (including a policy change after `mount --update`). Make the policy
+        // part of the identity when a view carries one; a source mount keeps
+        // its existing id, so old job records still dedup.
+        if mount.bind_of.is_some() {
+            let policy = format!(
+                "{}|{:?}|{:?}|{:?}|{:?}",
+                mount.ttl_ms,
+                mount.ttl_action,
+                mount.block_size,
+                mount.replicas,
+                mount.storage_type
+            );
+            let digest = Utils::md5(policy);
+            self.client_request_id = format!("{}_policy_{}", self.client_request_id, &digest[..12]);
+        }
     }
 }
 

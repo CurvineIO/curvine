@@ -374,9 +374,9 @@ impl MountTable {
         if source_is_view {
             return err_box!("bind source mount {} is itself a view", source_id);
         }
-        if info.access_mode.is_read_write() && info.write_type != source_write_type {
+        if info.write_type != source_write_type {
             return err_box!(
-                "bind view {} write type must match its source {} for read_write views",
+                "bind view {} write type must match its source {}",
                 info.cv_path,
                 source_id
             );

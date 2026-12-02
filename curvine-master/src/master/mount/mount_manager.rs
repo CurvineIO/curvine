@@ -201,13 +201,15 @@ impl MountManager {
         let mut info = MountInfo::to_bind_info(&source, assign_id, view_cv_path, mnt_opt)
             .map_err(|e| FsError::common(e.to_string()))?;
         Self::normalize_mount_config(&mut info, self.master_fs.conf.s3_allow_env_credentials)?;
-        // Master UFS write-back is selected by the canonical source mount, so a
-        // read_write view must not switch write_type: an fs_mode view over a
-        // cache_mode source would never export, and the reverse would double
-        // write. Read-only views may change it (reads only).
-        if info.access_mode.is_read_write() && info.write_type != source.write_type {
+        // Master UFS write-back and read validity are selected by the canonical
+        // source mount. A view must not switch write_type at all: an fs_mode
+        // view over a cache_mode source would never export, and the reverse
+        // would double write; even a read-only cache_mode view over an fs_mode
+        // source reads an unexported inode as if it were the UFS copy (and
+        // auto-cache can then replace it).
+        if info.write_type != source.write_type {
             return err_box!(
-                "bind view write type must match its source {} for read_write views",
+                "bind view write type must match its source {}",
                 source.cv_path
             );
         }
@@ -256,14 +258,13 @@ impl MountManager {
     /// source's. `merged` is either the updated view or the updated source
     /// (whose dependent views are then checked).
     fn check_bind_write_type(mount_table: &MountTable, merged: &MountInfo) -> FsResult<()> {
-        let incompatible = |view: &MountInfo, source: &MountInfo| {
-            view.access_mode.is_read_write() && view.write_type != source.write_type
-        };
+        let incompatible =
+            |view: &MountInfo, source: &MountInfo| view.write_type != source.write_type;
         if let Some(source_id) = merged.bind_of {
             let source = mount_table.get_mount_info_by_id(source_id)?;
             if incompatible(merged, &source) {
                 return err_box!(
-                    "bind view write type must match its source {} for read_write views",
+                    "bind view write type must match its source {}",
                     source.cv_path
                 );
             }
