@@ -347,9 +347,40 @@ fn classify_fd_watcher_poll(
         })
 }
 
-impl<T: FileSystem> FuseSession<T> {
-    pub const STATE_PATH: &'static str = "CURVINE_FUSE_STATE_PATH";
+/// Reload env var carrying the state file path to the hot-reload successor.
+pub const STATE_PATH: &str = "CURVINE_FUSE_STATE_PATH";
 
+/// Reload env var carrying the outgoing process's client name. The successor
+/// adopts it so file locks and writer sessions registered with the master
+/// under that name keep matching after the reload (#2693). Sibling of
+/// [`STATE_PATH`]: only set for a reload child, and only honored when
+/// `STATE_PATH` is also present.
+pub const STATE_CLIENT_NAME: &str = "CURVINE_FUSE_STATE_CLIENT_NAME";
+
+/// The client name a reload successor should adopt, read from the reload env
+/// handoff. `None` unless this process is a reload child (STATE_PATH set)
+/// whose predecessor published its client name.
+pub fn reload_client_name() -> Option<String> {
+    reload_client_name_from(
+        std::env::var(STATE_PATH).ok(),
+        std::env::var(STATE_CLIENT_NAME).ok(),
+    )
+}
+
+fn reload_client_name_from(
+    state_path: Option<String>,
+    client_name: Option<String>,
+) -> Option<String> {
+    // Only a genuine reload child adopts the forwarded name: STATE_PATH
+    // without STATE_CLIENT_NAME is a pre-#2693 successor (or a manual restore),
+    // and STATE_CLIENT_NAME without STATE_PATH must not leak a stale identity
+    // into a fresh mount.
+    state_path?;
+    let name = client_name?.trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+impl<T: FileSystem> FuseSession<T> {
     pub async fn new(rt: Arc<Runtime>, fs: T, conf: FuseConf) -> FuseResult<Self> {
         let enabled = conf.metrics_enabled;
         let result = Self::new_inner(rt, fs, conf).await;
@@ -695,7 +726,7 @@ impl<T: FileSystem> FuseSession<T> {
     }
 
     async fn setup_mnts(conf: &FuseConf, fs: &T) -> FuseResult<Vec<FuseMnt>> {
-        if let Ok(state_file) = std::env::var(Self::STATE_PATH) {
+        if let Ok(state_file) = std::env::var(STATE_PATH) {
             Self::restore(&state_file, conf, fs).await
         } else {
             let mut mnts = vec![];
@@ -776,7 +807,16 @@ impl<T: FileSystem> FuseSession<T> {
 
         // Set environment variable to pass state file path and start child process
         let mut env = HashMap::new();
-        env.insert(Self::STATE_PATH.to_owned(), writer.path().to_owned());
+        env.insert(STATE_PATH.to_owned(), writer.path().to_owned());
+        // Forward this process's client name so the reload successor adopts it
+        // and keeps owning the locks and writers registered under it (#2693).
+        if let Some(client_name) = self.fs.client_name() {
+            info!(
+                "persist: forwarding reload client name {} to the successor",
+                client_name
+            );
+            env.insert(STATE_CLIENT_NAME.to_owned(), client_name);
+        }
         CommonUtils::reload_param(env)?;
 
         Ok(())
@@ -1287,5 +1327,41 @@ mod teardown_orchestration_tests {
         guard.stop().await;
 
         assert!(guard.watcher.is_none(), "stop() must take the handle");
+    }
+}
+
+#[cfg(test)]
+mod reload_client_name_tests {
+    use super::reload_client_name_from;
+
+    fn state_path() -> Option<String> {
+        Some("/tmp/curvine_fuse_state_42.data".to_string())
+    }
+
+    #[test]
+    fn a_reload_child_adopts_the_forwarded_client_name() {
+        let name = reload_client_name_from(state_path(), Some("  client-1  ".to_string()));
+        assert_eq!(name.as_deref(), Some("client-1"));
+    }
+
+    #[test]
+    fn a_fresh_mount_ignores_a_client_name_var_without_state_path() {
+        // STATE_CLIENT_NAME alone must not leak a stale identity into a fresh
+        // mount: only a genuine reload child (STATE_PATH set) adopts it.
+        assert_eq!(
+            reload_client_name_from(None, Some("client-1".to_string())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_reload_child_without_a_usable_name_gets_none() {
+        // A pre-#2693 predecessor publishes no name: the successor falls back to
+        // a generated UUID instead of adopting a blank one.
+        assert_eq!(reload_client_name_from(state_path(), None), None);
+        assert_eq!(
+            reload_client_name_from(state_path(), Some("   ".to_string())),
+            None
+        );
     }
 }

@@ -113,10 +113,25 @@ impl CurvineFileSystem {
     }
 
     pub fn new(conf: ClusterConf, rt: Arc<Runtime>) -> FuseResult<Self> {
+        Self::new_with_client_name(conf, rt, None)
+    }
+
+    /// Build the FUSE filesystem that adopts `client_name` instead of a fresh
+    /// UUID.
+    ///
+    /// Called by the mount entry point with the client name inherited from the
+    /// previous process when starting as a hot-reload successor, so restored
+    /// file locks (and writers) still match their master-side records after the
+    /// reload (#2693).
+    pub fn new_with_client_name(
+        conf: ClusterConf,
+        rt: Arc<Runtime>,
+        client_name: Option<String>,
+    ) -> FuseResult<Self> {
         FuseMetrics::ensure_init()?;
 
         let fuse_conf = conf.fuse.clone();
-        let fs = UnifiedFileSystem::with_rt(conf, rt)?;
+        let fs = UnifiedFileSystem::with_rt_and_client_name(conf, rt, client_name)?;
         let state = Arc::new(NodeState::new(fs.clone())?);
 
         CleanerTask::start(fuse_conf.node_cache_ttl.as_millis() as u64, state.clone())?;
@@ -2560,6 +2575,10 @@ impl fs::FileSystem for CurvineFileSystem {
     async fn restore(&self, reader: &mut StateReader) -> FuseResult<()> {
         self.state.restore(reader).await
     }
+
+    fn client_name(&self) -> Option<String> {
+        Some(self.fs.fs_context().clone_client_name())
+    }
 }
 
 #[cfg(test)]
@@ -2586,6 +2605,50 @@ mod tests {
             pid,
             padding: 0,
         }
+    }
+
+    #[test]
+    fn new_with_client_name_adopts_the_reload_identity() {
+        use super::CurvineFileSystem;
+        use crate::fs::FileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let conf = ClusterConf::default();
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::new_with_client_name(
+            conf,
+            rt,
+            Some("reload-inherited-name".to_string()),
+        )
+        .unwrap();
+
+        // The master keys locks and writer sessions by this client id, so a
+        // hot-reload successor must keep its predecessor's identity (#2693).
+        assert_eq!(
+            fs.fs().fs_context().clone_client_name(),
+            "reload-inherited-name"
+        );
+        // The persist path forwards exactly this value to the successor.
+        assert_eq!(
+            FileSystem::client_name(&fs).as_deref(),
+            Some("reload-inherited-name")
+        );
+    }
+
+    #[test]
+    fn new_without_a_client_name_keeps_a_generated_identity() {
+        use super::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let conf = ClusterConf::default();
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::new(conf, rt).unwrap();
+
+        assert!(!fs.fs().fs_context().clone_client_name().is_empty());
     }
 
     #[test]
