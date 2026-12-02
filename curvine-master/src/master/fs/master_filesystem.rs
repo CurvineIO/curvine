@@ -219,6 +219,7 @@ pub struct LostWorkerLocationCleanup {
     pub replication_block_ids: Vec<i64>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum BlockInodeState {
     File,
     Missing,
@@ -2870,99 +2871,95 @@ impl MasterFilesystem {
         // A delete runs fs_dir.write() then remove_blocks under wm; without
         // the guard it can complete between the check above and the marker
         // set, leaving a marker for a dead block and dropping the delete it
-        // queued. Held only when the report carries a Quarantined item.
-        // TODO: held across the whole batch once taken, up to block_report_limit
-        // (100k) items with one inode read per Quarantined item; process the
-        // Quarantined items in BLOCK_REPORT_WRITE_CHUNK chunks instead.
-        let has_quarantined = checked
-            .iter()
-            .any(|(item, _)| item.status == BlockReportStatus::Quarantined);
-        let fs_dir_guard = has_quarantined.then(|| self.fs_dir.read());
-        let mut wm = self.worker_manager.write();
-        for (item, exists) in checked {
-            let loc = BlockLocation::new(list.worker_id, item.storage_type);
-            match item.status {
-                BlockReportStatus::Finalized | BlockReportStatus::Writing => {
-                    let state = match exists {
-                        Some(v) => v,
-                        None => {
-                            warn!(
-                                "block_report invariant violated: missing inode state for block {}",
-                                item.id
-                            );
-                            continue;
-                        }
-                    };
+        // queued. Chunk the batch so neither guard spans the whole report.
+        for checked_chunk in checked.chunks(Self::BLOCK_REPORT_WRITE_CHUNK) {
+            let has_quarantined = checked_chunk
+                .iter()
+                .any(|(item, _)| item.status == BlockReportStatus::Quarantined);
+            let fs_dir_guard = has_quarantined.then(|| self.fs_dir.read());
+            let mut wm = self.worker_manager.write();
+            for (item, exists) in checked_chunk {
+                let loc = BlockLocation::new(list.worker_id, item.storage_type);
+                match item.status {
+                    BlockReportStatus::Finalized | BlockReportStatus::Writing => {
+                        let state = match exists {
+                            Some(v) => v,
+                            None => {
+                                warn!(
+                                    "block_report invariant violated: missing inode state for block {}",
+                                    item.id
+                                );
+                                continue;
+                            }
+                        };
 
-                    // A live replica report supersedes any earlier quarantine.
-                    wm.release_quarantine(list.worker_id, item.id);
-                    match state {
-                        BlockInodeState::File => batch.push((true, item.id, loc)),
-                        BlockInodeState::Missing | BlockInodeState::NotFile => {
-                            batch.push((false, item.id, loc));
-                            wm.remove_block(list.worker_id, item.id);
-                        }
-                    }
-                }
-                BlockReportStatus::Deleted => {
-                    if item.corrupted {
-                        corrupt_blocks.push(item.id);
-                    }
-                    batch.push((false, item.id, loc));
-                    wm.deleted_block(list.worker_id, item.id);
-                    wm.release_quarantine(list.worker_id, item.id);
-                }
-                BlockReportStatus::Quarantined => {
-                    let state = match exists {
-                        Some(v) => v,
-                        None => {
-                            warn!(
-                                "block_report invariant violated: missing inode state for block {}",
-                                item.id
-                            );
-                            continue;
-                        }
-                    };
-                    batch.push((false, item.id, loc));
-                    let was_file = matches!(state, BlockInodeState::File);
-                    let recheck = match (state, fs_dir_guard.as_ref()) {
-                        (BlockInodeState::File, Some(fs_dir)) => {
-                            match fs_dir.block_inode_state(item.id) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    // Not reachable in-tree: only a RocksDB read/decode fault on the
-                                    // master fails this lookup; no report payload can (an unknown id
-                                    // is Ok(Missing)), and the classify loop already resolved this id.
-                                    warn!("block_report {item:?}: {e}");
-                                    continue;
-                                }
+                        // A live replica report supersedes any earlier quarantine.
+                        wm.release_quarantine(list.worker_id, item.id);
+                        match state {
+                            BlockInodeState::File => batch.push((true, item.id, loc)),
+                            BlockInodeState::Missing | BlockInodeState::NotFile => {
+                                batch.push((false, item.id, loc));
+                                wm.remove_block(list.worker_id, item.id);
                             }
                         }
-                        (state, _) => state,
-                    };
-                    match recheck {
-                        // Not a location. Repair is decided below by whether
-                        // this worker still held one, not by whether the marker is new.
-                        BlockInodeState::File => {
-                            wm.quarantine_block(list.worker_id, item.id);
-                            quarantine_candidates.push(item.id);
+                    }
+                    BlockReportStatus::Deleted => {
+                        if item.corrupted {
+                            corrupt_blocks.push(item.id);
                         }
-                        // File gone: no marker, no repair; delete is parked by the worker.
-                        BlockInodeState::Missing | BlockInodeState::NotFile => {
-                            wm.release_quarantine(list.worker_id, item.id);
-                            wm.remove_block(list.worker_id, item.id);
-                            // The classify loop above already queued the delete unless
-                            // the inode died between its check and this re-check.
-                            if was_file {
-                                delete_blocks.push(item.id);
+                        batch.push((false, item.id, loc));
+                        wm.deleted_block(list.worker_id, item.id);
+                        wm.release_quarantine(list.worker_id, item.id);
+                    }
+                    BlockReportStatus::Quarantined => {
+                        let state = match exists {
+                            Some(v) => v,
+                            None => {
+                                warn!(
+                                    "block_report invariant violated: missing inode state for block {}",
+                                    item.id
+                                );
+                                continue;
+                            }
+                        };
+                        batch.push((false, item.id, loc));
+                        let was_file = matches!(state, BlockInodeState::File);
+                        let recheck = match (state, fs_dir_guard.as_ref()) {
+                            (BlockInodeState::File, Some(fs_dir)) => {
+                                match fs_dir.block_inode_state(item.id) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        warn!("block_report {item:?}: {e}");
+                                        continue;
+                                    }
+                                }
+                            }
+                            (state, _) => *state,
+                        };
+                        match recheck {
+                            // Not a location. Repair is decided below by whether
+                            // this worker still held one, not by whether the marker is new.
+                            BlockInodeState::File => {
+                                wm.quarantine_block(list.worker_id, item.id);
+                                quarantine_candidates.push(item.id);
+                            }
+                            // File gone: no marker, no repair; delete is parked by the worker.
+                            BlockInodeState::Missing | BlockInodeState::NotFile => {
+                                wm.release_quarantine(list.worker_id, item.id);
+                                wm.remove_block(list.worker_id, item.id);
+                                // The classify loop above already queued the delete unless
+                                // the inode died between its check and this re-check.
+                                if was_file {
+                                    delete_blocks.push(item.id);
+                                }
                             }
                         }
                     }
                 }
             }
+            drop(wm);
+            drop(fs_dir_guard);
         }
-        drop(wm);
-        drop(fs_dir_guard);
 
         // Repair what this report removes: held before the apply, gone after.
         // Read after the marker so a racing commit is seen; a resend removes
@@ -6864,6 +6861,69 @@ mod tests {
         assert_eq!(location_ids(&fs, second), vec![100]);
         assert!(manager.has_pending_repair(second));
         assert!(!manager.has_pending_repair(first), "not repaired twice");
+    }
+
+    /// A 4097-item report keeps quarantined handling bounded to two chunks.
+    #[test]
+    fn quarantined_items_across_4097_report_are_applied_in_chunks() {
+        let fs = test_fs("quarantine-4097-chunks");
+        let first = replication_file(&fs, "/quarantine-4097-chunks-1.log");
+        let second = replication_file(&fs, "/quarantine-4097-chunks-2.log");
+        for id in [first, second] {
+            fs.fs_dir
+                .write()
+                .add_block_location(id, BlockLocation::with_id(200))
+                .unwrap();
+        }
+
+        let mut blocks = vec![BlockReportInfo::with_quarantined(
+            first,
+            StorageType::SpdkDisk,
+            0,
+        )];
+        blocks.extend(
+            (0..(MasterFilesystem::BLOCK_REPORT_WRITE_CHUNK - 1)).map(|i| {
+                BlockReportInfo::new(
+                    (910_000_i64 << 24) | i as i64,
+                    BlockReportStatus::Deleted,
+                    StorageType::SpdkDisk,
+                    0,
+                )
+            }),
+        );
+        blocks.push(BlockReportInfo::with_quarantined(
+            second,
+            StorageType::SpdkDisk,
+            0,
+        ));
+        assert_eq!(blocks.len(), 4097);
+
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: false,
+                    total_len: 0,
+                    blocks,
+                },
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(result.quarantined_blocks, vec![first, second]);
+        assert_eq!(location_ids(&fs, first), vec![100]);
+        assert_eq!(location_ids(&fs, second), vec![100]);
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(first),
+            vec![200]
+        );
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(second),
+            vec![200]
+        );
     }
 
     /// A Quarantined entry inside a full report sets the marker, and the
