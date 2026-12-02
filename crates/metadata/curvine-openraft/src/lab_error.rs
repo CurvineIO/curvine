@@ -15,6 +15,8 @@
 use std::collections::BTreeSet;
 use std::io;
 
+use bytes::{BufMut, BytesMut};
+use curvine_core_error::{CommonError, ErrorExt};
 use openraft_core::errors::ClientWriteError;
 use openraft_core::errors::Fatal;
 use openraft_core::errors::ForwardReason;
@@ -31,18 +33,14 @@ use crate::types::LabTypeConfig;
 
 type Config = LabTypeConfig;
 
-/// Lab counterpart of `curvine_raft::RaftError`.
+/// Lab counterpart of `curvine_raft::RaftError`: classifies the per-operation
+/// openraft API errors into retry-against-hinted-leader, retry-later, or
+/// give-up.
 ///
-/// openraft returns a different API error for each operation, so this type
-/// classifies them into the kinds a client routes on: retry against the hinted
-/// leader, retry later, or give up.
-///
-/// Classification treats every `ForwardReason` as "retry against the hinted
-/// leader", including `LeadershipTransfer`, whose target may not have
-/// established leadership yet. A client following the hint can bounce once
-/// more in that case. When the hint names a leader, the reason stays
-/// observable through [`LabError::forward_reason`]; an empty hint collapses to
-/// [`LabError::LeaderNotReady`] and drops it.
+/// Every [`ForwardReason`] routes to the hinted leader, including
+/// `LeadershipTransfer` whose target may not be leader yet. An empty hint
+/// collapses to [`LabError::LeaderNotReady`] and drops the reason; otherwise it
+/// stays observable through [`LabError::forward_reason`].
 #[derive(Debug, thiserror::Error)]
 pub enum LabError {
     /// The raft core stopped: storage failure, panic or shutdown.
@@ -50,9 +48,7 @@ pub enum LabError {
     Raft(#[from] Fatal<Config>),
 
     /// This node cannot serve the request; retry against the hinted leader.
-    ///
-    /// The full [`ForwardToLeader`] is kept, so `leader_id`, `leader_node` and
-    /// `reason` remain available.
+    /// The full [`ForwardToLeader`] is kept.
     #[error("not leader: {0}")]
     NotLeader(#[source] ForwardToLeader<Config>),
 
@@ -67,11 +63,9 @@ pub enum LabError {
         got: BTreeSet<NodeIdOf<Config>>,
     },
 
-    /// Local IO failure.
     #[error(transparent)]
     IO(#[from] io::Error),
 
-    /// Any other failure.
     #[error("{0}")]
     Other(String),
 }
@@ -89,7 +83,6 @@ impl LabError {
         Self::Other(error.to_string())
     }
 
-    /// Routing reason of a forwarded request, if this error carries one.
     pub fn forward_reason(&self) -> Option<ForwardReason> {
         match self {
             Self::NotLeader(error) => Some(error.reason),
@@ -102,6 +95,48 @@ impl LabError {
             self,
             Self::NotLeader(_) | Self::LeaderNotReady | Self::QuorumNotEnough { .. }
         )
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::IO(io::Error::new(io::ErrorKind::InvalidData, message.into()))
+    }
+
+    pub fn input(message: impl Into<String>) -> Self {
+        Self::IO(io::Error::new(io::ErrorKind::InvalidInput, message.into()))
+    }
+
+    pub fn io_kind(&self) -> io::ErrorKind {
+        match self {
+            Self::IO(e) => e.kind(),
+            _ => io::ErrorKind::Other,
+        }
+    }
+}
+
+impl ErrorExt for LabError {
+    /// Attaches the caller's `(file:line)` to the message; routing variants
+    /// keep their structured data untouched.
+    fn ctx(self, ctx: impl Into<String>) -> Self {
+        let ctx = ctx.into();
+        match self {
+            Self::IO(error) => Self::IO(io::Error::new(error.kind(), format!("{error}: {ctx}"))),
+            Self::Other(message) => Self::Other(format!("{message}: {ctx}")),
+            other => other,
+        }
+    }
+
+    fn encode(&self) -> BytesMut {
+        let mut buf = BytesMut::new();
+        buf.put_slice(self.to_string().as_bytes());
+        buf
+    }
+
+    fn decode(byte: BytesMut) -> Self {
+        Self::Other(String::from_utf8_lossy(&byte).into_owned())
+    }
+
+    fn should_retry(&self) -> bool {
+        self.retry_leader()
     }
 }
 
@@ -159,6 +194,43 @@ impl From<Infallible> for LabError {
 impl From<StorageError<Config>> for LabError {
     fn from(value: StorageError<Config>) -> Self {
         Self::Raft(Fatal::StorageError(value))
+    }
+}
+
+/// Storage backends such as `curvine-rocksdb` report `CommonError`, which is
+/// already `Send + Sync` and boxed.
+impl From<CommonError> for LabError {
+    fn from(value: CommonError) -> Self {
+        Self::IO(io::Error::other(value))
+    }
+}
+
+/// The raw RocksDB iterator reports `rocksdb::Error`, distinct from the boxed
+/// `CommonError` the engine methods return.
+impl From<curvine_rocksdb::Error> for LabError {
+    fn from(value: curvine_rocksdb::Error) -> Self {
+        Self::IO(io::Error::other(value))
+    }
+}
+
+impl From<prost::DecodeError> for LabError {
+    fn from(value: prost::DecodeError) -> Self {
+        Self::IO(io::Error::new(io::ErrorKind::InvalidData, value))
+    }
+}
+
+impl From<String> for LabError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+
+impl From<LabError> for io::Error {
+    fn from(value: LabError) -> Self {
+        match value {
+            LabError::IO(error) => error,
+            other => io::Error::new(other.io_kind(), other.to_string()),
+        }
     }
 }
 
@@ -299,5 +371,19 @@ mod tests {
             LabError::LeaderNotReady
         ));
         assert_eq!(LabError::other("boom").to_string(), "boom");
+    }
+
+    #[test]
+    fn ctx_appends_location_and_keeps_io_kind() {
+        let error = LabError::invalid("bad index").ctx("(lab.rs:1)");
+
+        assert_eq!(error.io_kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("(lab.rs:1)"));
+    }
+
+    #[test]
+    fn should_retry_mirrors_retry_leader() {
+        assert!(LabError::from(forward(2)).should_retry());
+        assert!(!LabError::from(io::Error::other("disk full")).should_retry());
     }
 }

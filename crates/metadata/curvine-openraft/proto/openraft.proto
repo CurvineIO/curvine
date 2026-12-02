@@ -1,0 +1,99 @@
+syntax = "proto3";
+
+package openraft_lab;
+
+message LogIdProto {
+    uint64 term = 1;
+    uint64 node_id = 2;
+    uint64 index = 3;
+}
+
+message VoteProto {
+    uint64 term = 1;
+    uint64 node_id = 2;
+    bool committed = 3;
+}
+
+message MembershipProto {
+    repeated MembershipConfig configs = 1;
+    repeated MembershipNode nodes = 2;
+}
+
+message MembershipConfig {
+    repeated uint64 node_ids = 1;
+}
+
+message MembershipNode {
+    uint64 node_id = 1;
+    string hostname = 2;
+    uint32 port = 3;
+}
+
+// Which payload arm a record carries.
+//
+// A flat kind tag plus one field per arm replaces a `oneof` on purpose:
+// prost turns a `oneof` into a nested `entry_proto` module, and this crate
+// keeps every wire type in one flat module. proto3 puts the default at zero,
+// so a record decoding to UNKNOWN is rejected instead of read as blank.
+enum EntryPayloadProto {
+    UNKNOWN = 0;
+    BLANK = 1;
+    NORMAL = 2;
+    MEMBERSHIP = 3;
+}
+
+// One replicated log record. The application payload stays opaque bytes;
+// decoding it belongs to the state machine, not to the log store.
+message EntryProto {
+    LogIdProto log_id = 1;
+    EntryPayloadProto payload_kind = 2;
+    // Set only when payload_kind is NORMAL.
+    bytes normal = 3;
+    // Set only when payload_kind is MEMBERSHIP.
+    MembershipProto membership = 4;
+}
+
+message StoredMembershipProto {
+    LogIdProto log_id = 1;
+    MembershipProto membership = 2;
+}
+
+message AppliedIndexProto {
+    uint64 term = 1;
+    uint64 index = 2;
+    uint64 op_id = 3;
+    int64 rpc_id = 4;
+}
+
+message ApplyStateProto {
+    AppliedIndexProto applied = 1;
+    AppliedIndexProto ufs_applied = 2;
+}
+
+message SnapshotFileInfoProto {
+    string path = 1;
+    uint64 mtime = 2;
+    uint64 ctime = 3;
+    uint64 len = 4;
+    uint64 checksum = 5;
+}
+
+message SnapshotFileListProto {
+    string dir = 1;
+    repeated SnapshotFileInfoProto files = 2;
+}
+
+message SnapshotDataProto {
+    uint64 node_id = 1;
+    uint64 create_time = 2;
+    optional bytes bytes_data = 3;
+    optional SnapshotFileListProto files_data = 4;
+    ApplyStateProto apply_state = 5;
+    optional uint64 bytes_checksum = 6;
+}
+
+message SnapshotProto {
+    LogIdProto last_log_id = 1;
+    StoredMembershipProto last_membership = 2;
+    SnapshotDataProto data = 3;
+}

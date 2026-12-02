@@ -2636,9 +2636,16 @@ name = "curvine-openraft"
 version = "0.6.1-alpha"
 dependencies = [
  "bincode",
+ "bytes",
+ "curvine-core-error",
+ "curvine-rocksdb",
+ "curvine-runtime",
  "openraft",
+ "prost 0.11.9",
+ "prost-build 0.11.9",
  "serde",
  "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
