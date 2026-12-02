@@ -71,6 +71,21 @@ impl Daemon {
         self.child.wait().unwrap();
     }
 
+    /// Kill the daemon unless it already exited on its own. An isolated
+    /// master aborts its journal pipeline once raft depose it, so a quorum
+    /// test cannot assume the leader process is still alive when it is time
+    /// to remove it (#1814).
+    #[allow(dead_code)] // Used by the serving gate failover test.
+    pub async fn kill_allow_dead(&mut self) {
+        if self.child.try_wait().unwrap().is_some() {
+            // The daemon already exited on its own: also a refusal to keep
+            // serving a lost quorum.
+            return;
+        }
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
     #[allow(dead_code)] // Used by the follower partition test.
     pub async fn terminate(&mut self) {
         self.assert_running();
