@@ -135,6 +135,20 @@ export function BrowsePage() {
     loadMeta()
   }, [loadMeta])
 
+  // A resync keeps running server-side after the POST returns, and the global
+  // auto-refresh is off by default, so poll the task table while anything is
+  // running to keep the panel current.
+  const resyncRunning = resyncTasks.some(task => task.state === 'running')
+  useEffect(() => {
+    if (!resyncRunning) {
+      return
+    }
+    const timer = window.setInterval(() => {
+      api.resyncStatus({ quiet: true }).then(setResyncTasks).catch(() => {})
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [resyncRunning])
+
   const refresh = useCallback(() => {
     load()
     loadMeta()
@@ -853,6 +867,7 @@ function ResyncTaskCard({ task }: { task: ResyncTask }) {
         <DetailRow label="Same mtime" value={formatCount(task.stats.skip_same_mtime)} />
         <DetailRow label="UFS time zero" value={formatCount(task.stats.skip_ufs_time_zero)} />
         <DetailRow label="Recreated" value={formatCount(task.stats.recreated)} />
+        <DetailRow label="Changed" value={formatCount(task.stats.skipped_changed)} />
         <DetailRow
           label="Failed"
           value={formatCount(task.stats.failed)}

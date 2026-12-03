@@ -204,6 +204,7 @@ export interface ResyncStats {
   skip_same_mtime: number
   skip_ufs_time_zero: number
   recreated: number
+  skipped_changed: number
   failed: number
 }
 
