@@ -5,7 +5,9 @@
 # that warning, it is closed automatically. Pull requests carrying the
 # `keep-open` label are exempt at every step. Closing removes the `stale` label,
 # so a reopened pull request goes through a fresh warning before it can be
-# closed again.
+# closed again. Pull requests already labeled `stale` keep being processed
+# toward closure even when younger than the threshold, so in-flight cycles
+# are not stranded by a threshold change.
 name: Stale PR Cleanup
 
 on:
@@ -96,8 +98,6 @@ jobs:
             const now = Date.now();
 
             for (const pr of openPrs) {
-              // The list is sorted by creation date, so every later entry is younger.
-              if (now - new Date(pr.created_at).getTime() < WARN_AFTER_MS) break;
               if (labelNames(pr.labels).includes(KEEP_OPEN_LABEL)) continue;
 
               // Re-read before acting so a concurrent merge, close, or keep-open
@@ -110,6 +110,14 @@ jobs:
               if (labels.includes(KEEP_OPEN_LABEL)) continue;
 
               if (!labels.includes(STALE_LABEL)) {
+                // The threshold gates only the start of a cycle. Cycles already
+                // in progress run to their close step regardless of age, so a
+                // threshold change never strands a warning past its grace.
+                if (
+                  now - new Date(current.created_at).getTime() < WARN_AFTER_MS
+                ) {
+                  continue;
+                }
                 await github.rest.issues.addLabels({
                   owner, repo, issue_number: pr.number, labels: [STALE_LABEL],
                 });
