@@ -216,6 +216,15 @@ jobs:
           echo "After codec and error tests, disk usage:"
           df -h
 
+      # `clippy --all-targets` only compiles the lab crate's tests, so without
+      # this step they run only in the daily coverage workflow.
+      - name: Run curvine-openraft lab unit tests
+        run: |
+          cargo test -p curvine-openraft --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+          echo "After openraft lab tests, disk usage:"
+          df -h
+
       # `clippy --all-targets` only compiles these tests, so without this step
       # they run only in the daily coverage workflow.
       - name: Run curvine-runtime and curvine-transfer-client unit tests
