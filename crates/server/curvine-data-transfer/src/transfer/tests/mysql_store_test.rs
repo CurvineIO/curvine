@@ -14,7 +14,9 @@
 
 use super::init_schema_with_timeout;
 use super::MysqlTransferStore;
-use crate::transfer::store_test::{assert_records, job, records_with_spec, task};
+use crate::transfer::store_test::{
+    assert_records, job, records_with_spec, task, verify_progress_page_walk,
+};
 use crate::transfer::task_result_test::verify_result_lifecycle;
 use crate::transfer::TransferStore;
 use curvine_model::{TransferKind, TransferListFilter, TransferTaskState};
@@ -104,6 +106,12 @@ fn mysql_migrates_v4_and_resumes_partial_migration() {
 fn mysql_report_result_lifecycle() {
     let Some(db) = TestDb::new() else { return };
     verify_result_lifecycle(std::sync::Arc::new(db.open()));
+}
+
+#[test]
+fn mysql_progress_page_walk() {
+    let Some(db) = TestDb::new() else { return };
+    verify_progress_page_walk(&db.open());
 }
 
 #[test]
