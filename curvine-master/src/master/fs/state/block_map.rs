@@ -108,6 +108,8 @@ impl BlockMap {
     /// Mark the replica quarantined and drop its pending delete (the worker
     /// parks it anyway). `remove_blocks` re-issues it when the block goes; that
     /// delete stays pending until the worker releases the extent.
+    /// Every observation advances the pair epoch, including a repeat of an
+    /// already-quarantined pair, so a stale reconcile answer can't match it.
     /// Returns true if the marker is new. The boolean is currently test-facing; production callers ignore whether the marker was new.
     pub fn quarantine_block(&mut self, worker_id: u32, block_id: i64) -> bool {
         let inserted = self
@@ -115,11 +117,9 @@ impl BlockMap {
             .entry(block_id)
             .or_default()
             .insert(worker_id);
-        if inserted {
-            self.advance_quarantine_epoch();
-            self.quarantine_epoch
-                .insert((block_id, worker_id), self.next_quarantine_epoch);
-        }
+        self.advance_quarantine_epoch();
+        self.quarantine_epoch
+            .insert((block_id, worker_id), self.next_quarantine_epoch);
         // BlockMap-level drop on purpose: the extent still uses space, so the
         // scheduled-bytes reservation is not settled here.
         self.deleted_block(worker_id, block_id);
@@ -380,18 +380,18 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_and_unrelated_quarantine_mutations_keep_pair_epoch_unchanged() {
+    fn duplicate_quarantine_report_advances_pair_epoch_unrelated_traffic_does_not() {
         let mut map = BlockMap::new();
 
         assert!(map.quarantine_block(200, 7));
         let pair_epoch = map.quarantine_epoch(200, 7);
 
         assert!(!map.quarantine_block(200, 7));
-        assert_eq!(
-            map.quarantine_epoch(200, 7),
-            pair_epoch,
-            "duplicate marker reports must not advance the pair epoch"
+        assert!(
+            map.quarantine_epoch(200, 7) > pair_epoch,
+            "a repeated marker report must advance the pair epoch"
         );
+        let pair_epoch = map.quarantine_epoch(200, 7);
 
         assert!(map.quarantine_block(300, 8));
         assert_eq!(

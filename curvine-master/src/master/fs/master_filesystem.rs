@@ -8117,6 +8117,55 @@ mod tests {
         );
     }
 
+    /// A duplicate report of an already-quarantined pair must advance the
+    /// epoch, so a stale captured epoch can't match a newer one.
+    #[test]
+    fn stale_confirm_does_not_release_a_marker_reconfirmed_by_a_duplicate_report() {
+        let fs = test_fs("quarantine-duplicate-report-confirm");
+        let block_id = replication_file(&fs, "/quarantine-duplicate-report-confirm.log");
+        let manager = replication_manager_for(&fs);
+        let attempt_id = manager.seed_inflight_attempt_for_test(block_id, 100, 200);
+        manager
+            .finish_replicated_block(ReportBlockReplicationRequest {
+                block_id,
+                attempt_id: Some(attempt_id.clone()),
+                storage_type: StorageType::SpdkDisk.into(),
+                success: false,
+                message: Some("lost".into()),
+            })
+            .unwrap_or_default();
+        assert!(manager.is_uncertain_attempt_for_test(block_id, &attempt_id));
+
+        // An existing marker is already present before the reconcile starts.
+        quarantine_on(&fs, 200, block_id);
+        let epoch = fs.worker_manager.read().quarantine_epoch(200, block_id);
+        assert_ne!(epoch, 0);
+
+        // Delayed Finalized answer after a duplicate report of the same pair.
+        quarantine_on(&fs, 200, block_id);
+
+        manager
+            .confirm_final_replica(
+                block_id,
+                &attempt_id,
+                200,
+                &manager.worker_session_for_test(200),
+                epoch,
+                StorageType::SpdkDisk.into(),
+            )
+            .unwrap();
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![200],
+            "the marker survives the duplicate-bumped epoch"
+        );
+        assert_eq!(location_ids(&fs, block_id), vec![100], "not published");
+        assert!(
+            manager.is_uncertain_attempt_for_test(block_id, &attempt_id),
+            "stays Uncertain; the next reconcile asks again"
+        );
+    }
+
     /// Unrelated quarantine traffic must not reject a live confirmation for
     /// the target pair whose marker snapshot is still unchanged.
     #[test]
