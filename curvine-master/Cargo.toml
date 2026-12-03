@@ -29,8 +29,9 @@ curvine-error = { workspace = true, features = ["axum-response"] }
 curvine-codec = { workspace = true }
 curvine-data-transfer = { workspace = true, features = ["opendal-s3", "transfer"] }
 curvine-transfer-client = { workspace = true }
-curvine-unified-fs = { workspace = true }
+curvine-unified-fs = { workspace = true, features = ["opendal-s3", "opendal-oss"] }
 curvine-ufs-api = { workspace = true }
+curvine-client-core = { workspace = true }
 curvine-web = { workspace = true }
 curvine-fault = { workspace = true }
 prost = { workspace = true }
@@ -41,6 +42,7 @@ once_cell = { workspace = true }
 tokio = { workspace = true }
 glob = { workspace = true }
 futures = { workspace = true }
+reqwest = { workspace = true }
 num_enum = { workspace = true }
 indexmap = { workspace = true }
 mini-moka = { workspace = true }
@@ -55,3 +57,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 bincode = { workspace = true }
+tower = { workspace = true, features = ["util"] }

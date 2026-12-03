@@ -200,6 +200,49 @@ impl ClusterMetadataCache {
         Ok(())
     }
 
+    /// Resolve the default Curvine target for a UFS source (or the default UFS
+    /// target for a Curvine source) from the mount table. Used by the HTTP
+    /// submit endpoint when the caller omits `target_path`.
+    pub fn target_path_for_source(&self, kind: TransferKind, source: &Path) -> FsResult<String> {
+        let mut snapshot = self.snapshot();
+        if self.check_snapshot_fresh(&snapshot).is_err() || snapshot.mounts.is_empty() {
+            let _guard = self.refresh_lock.lock();
+            snapshot = self.snapshot();
+            if self.check_snapshot_fresh(&snapshot).is_err() || snapshot.mounts.is_empty() {
+                self.refresh_blocking()?;
+                snapshot = self.snapshot();
+            }
+        }
+        if self.check_snapshot_fresh(&snapshot).is_err() || snapshot.mounts.is_empty() {
+            // The mount table is still unusable after refreshing (fresh
+            // cluster, master starting, metadata push in flight). That is a
+            // transient server-side condition, so it must not become the
+            // permanent 400 an unmounted source earns; a 4xx would stop the
+            // client from retrying.
+            return Err(FsError::common(
+                "Cluster mount snapshot is unavailable; retry shortly",
+            ));
+        }
+        let source_text = if source.is_cv() {
+            source.path()
+        } else {
+            source.full_path()
+        };
+        for mount in &snapshot.mounts {
+            if let Some(target) = target_path_from_mount(kind, source_text, mount) {
+                return Ok(target);
+            }
+        }
+        // The snapshot is present and simply does not cover the source: the
+        // caller chose an unmounted path, so surface it as an invalid argument
+        // so the HTTP layer can return 400 instead of 500.
+        Err(FsError::invalid_argument(format!(
+            "No mount found for {:?} source {}",
+            kind,
+            source.full_path()
+        )))
+    }
+
     pub fn find_mount(
         &self,
         kind: TransferKind,
@@ -224,6 +267,11 @@ impl ClusterMetadataCache {
         }
         self.check_snapshot_fresh(&snapshot)?;
         Self::matching_mount_snapshot(&snapshot, matches).ok_or_else(|| {
+            // Reached at dispatch, not submit: the job was accepted with a
+            // mount the snapshot no longer carries, so the failure is
+            // server-side and stays FsError::common (HTTP 500 in the submit
+            // handler). Submit-time resolution of the same text is
+            // invalid_argument because there the caller picked the path.
             FsError::common(format!(
                 "No mount found for {:?}: {} -> {}",
                 kind,
@@ -447,10 +495,48 @@ mod tests {
     }
 
     #[test]
+    fn source_mount_resolves_a_default_target_path() {
+        let mount = MountInfo {
+            ufs_path: "s3://bucket/dir".to_string(),
+            cv_path: "/data/dir".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            target_path_from_mount(TransferKind::Load, "s3://bucket/dir/sub/a.parquet", &mount)
+                .as_deref(),
+            Some("/data/dir/sub/a.parquet")
+        );
+        assert_eq!(
+            target_path_from_mount(TransferKind::Load, "s3://bucket/other/a", &mount),
+            None
+        );
+    }
+
+    #[test]
     fn legacy_worker_still_receives_load() {
         let legacy = worker(vec![TransferKind::Load, TransferKind::Export]);
         assert!(worker_supports_task(&legacy, TransferKind::Load));
     }
+}
+
+fn target_path_from_mount(kind: TransferKind, source: &str, mount: &MountInfo) -> Option<String> {
+    let (from, to) = match kind {
+        TransferKind::Load => (&mount.ufs_path, &mount.cv_path),
+        TransferKind::Export => (&mount.cv_path, &mount.ufs_path),
+    };
+    if !Path::has_prefix(source, from) {
+        return None;
+    }
+    let suffix = source
+        .strip_prefix(from)
+        .unwrap_or_default()
+        .trim_start_matches('/');
+    let target = to.trim_end_matches('/');
+    Some(if suffix.is_empty() {
+        target.to_string()
+    } else {
+        format!("{target}/{suffix}")
+    })
 }
 
 fn worker_counts(workers: &[WorkerInfo]) -> (usize, usize) {

@@ -87,6 +87,7 @@ impl ReplicationTarget {
                     .is_some_and(|f| f.has_uncertain_writes());
             // Close raw-device handles BEFORE releasing their allocations or lease.
             writer.file.take();
+            // Skipping abort for is_commit is safe: it covers successful commits and terminal aborted closes.
             if !writer.is_commit {
                 let result = if attempt.uncertain {
                     attempt

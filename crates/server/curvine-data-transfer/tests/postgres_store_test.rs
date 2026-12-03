@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use curvine_data_transfer::transfer::{
-    PostgresTransferStore, TransferPlannedTasks, TransferService, TransferStore,
+    AsyncPostgresWorker, PostgresTransferStore, SchedulingPriority, TransferPlanBatch,
+    TransferPlannedTasks, TransferService, TransferStore,
 };
 use curvine_model::{
     TaskAttemptStart, TransferJobRecord, TransferKind, TransferProgress, TransferState,
@@ -32,9 +33,14 @@ struct TestSchema {
 
 impl Drop for TestSchema {
     fn drop(&mut self) {
-        if let Ok(mut client) = admin_client(&self.url) {
-            let _ = client.batch_execute(&format!("drop schema if exists {} cascade", self.name));
-        }
+        let url = self.url.clone();
+        let name = self.name.clone();
+        let _ = std::thread::spawn(move || {
+            if let Ok(mut client) = admin_client(&url) {
+                let _ = client.batch_execute(&format!("drop schema if exists {name} cascade"));
+            }
+        })
+        .join();
     }
 }
 
@@ -264,12 +270,26 @@ fn postgres_store_persists_transfer_lifecycle() {
     task.spec_blob = vec![255, 0, 2];
     task.result_json = r#"{"count":42}"#.into();
     assert!(store
-        .persist_planned_tasks(TransferPlannedTasks {
+        .append_planned_tasks(TransferPlanBatch {
             job_id: job.job_id.clone(),
             run_id: job.run_id,
             owner: lease.owner.clone(),
             lease_epoch: lease.lease_epoch,
             tasks: vec![task.clone()],
+            now_ms: 3,
+        })
+        .unwrap());
+    assert!(store
+        .finish_planned_tasks(TransferPlannedTasks {
+            job_id: job.job_id.clone(),
+            run_id: job.run_id,
+            owner: lease.owner.clone(),
+            lease_epoch: lease.lease_epoch,
+            tasks: Vec::new(),
+            total_files: 1,
+            total_size: 100,
+            skipped_files: 0,
+            skipped_size: 0,
             message: "planned".to_string(),
             now_ms: 3,
         })
@@ -308,6 +328,7 @@ fn postgres_store_persists_transfer_lifecycle() {
             total_size: 42,
             update_time: 5,
             message: "completed".to_string(),
+            ..Default::default()
         },
         result_inline: Some(vec![0, 255, 42]),
         result_ref: None,
@@ -368,4 +389,177 @@ fn postgres_store_persists_transfer_lifecycle() {
             .sum::<usize>(),
         1
     );
+}
+
+/// Walk a run with `list_task_progress_page_after`: every task exactly once,
+/// nothing from another run, no result payload, empty after the last cursor.
+/// The IDs mix case so a non-"C" collation and byte order disagree; the walk
+/// must only rely on the predicate and the ordering using the same collation.
+fn verify_progress_page_walk(store: &impl TransferStore, suffix: &str) {
+    let job = transfer_job(suffix, &format!("/postgres-store-page/{suffix}"));
+    let job = store.create_or_get_by_request_id_checked(job).unwrap();
+    let ids = ["task-a", "Task-B", "task-c", "TASK-d", "task-E"];
+    let mut tasks = ids
+        .into_iter()
+        .map(|id| {
+            let mut task = transfer_task(&job);
+            task.task_id = id.to_string();
+            task.result_json = r#"{"count":1}"#.to_string();
+            task
+        })
+        .collect::<Vec<_>>();
+    let mut other_run = transfer_task(&job);
+    other_run.run_id = job.run_id + 1;
+    other_run.task_id = "task-other-run".to_string();
+    tasks.push(other_run);
+    store.insert_tasks(tasks).unwrap();
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = store
+            .list_task_progress_page_after(&job.job_id, job.run_id, cursor.as_deref(), 2)
+            .unwrap();
+        let Some(last) = page.last() else { break };
+        assert!(page.len() <= 2);
+        assert!(page.iter().all(|t| t.result_json.is_empty()));
+        cursor = Some(last.task_id.clone());
+        seen.extend(page.iter().map(|t| t.task_id.clone()));
+        assert!(seen.len() <= ids.len(), "walk repeated rows: {seen:?}");
+    }
+    let mut sorted = seen.clone();
+    sorted.sort();
+    let mut expected = ids.map(String::from).to_vec();
+    expected.sort();
+    assert_eq!(sorted, expected, "walk must cover the run exactly once");
+
+    let rest = store
+        .list_task_progress_page_after(&job.job_id, job.run_id, Some(&seen[1]), 10)
+        .unwrap();
+    assert_eq!(
+        rest.iter().map(|t| t.task_id.clone()).collect::<Vec<_>>(),
+        seen[2..]
+    );
+    assert!(store
+        .list_task_progress_page_after(&job.job_id, job.run_id, seen.last().map(|s| s.as_str()), 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn postgres_progress_page_walk() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping PostgreSQL page test");
+        return;
+    };
+    verify_progress_page_walk(&PostgresTransferStore::open(&url).unwrap(), "page-sync");
+    verify_progress_page_walk(&AsyncPostgresWorker::open(&url).unwrap(), "page-async");
+}
+
+#[tokio::test]
+async fn async_postgres_worker_works_inside_tokio() {
+    let Some((url, schema)) = tokio::task::spawn_blocking(test_store_url).await.unwrap() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping threaded store test");
+        return;
+    };
+    let store = AsyncPostgresWorker::open(&url).unwrap();
+    store.check_available().unwrap();
+    assert!(store.list_active_transfers().unwrap().is_empty());
+    let job = transfer_job(
+        &format!("threaded-{}", uuid::Uuid::new_v4()),
+        "/postgres-store-threaded",
+    );
+    let created = store.create_or_get_by_request_id_checked(job).unwrap();
+    assert_eq!(
+        store.get_transfer(&created.job_id).unwrap().unwrap().job_id,
+        created.job_id
+    );
+    assert!(store
+        .list_task_page(&created.job_id, created.run_id, 0, 16)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .list_task_progress(&created.job_id, created.run_id)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .acquire_runnable_transfer_with_priority(
+            "async-postgres-worker-test",
+            60_000,
+            2,
+            1,
+            SchedulingPriority::Admission,
+        )
+        .unwrap()
+        .is_some());
+    drop(store);
+    tokio::task::spawn_blocking(move || drop(schema))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn async_worker_serializes_duplicate_submission() {
+    let Some((url, schema)) = test_store_url() else {
+        eprintln!(
+            "CURVINE_TRANSFER_POSTGRES_URL is not set; skipping async worker concurrency test"
+        );
+        return;
+    };
+    let store = std::sync::Arc::new(AsyncPostgresWorker::open(&url).unwrap());
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let target = format!("/postgres-store-async-concurrent/{suffix}");
+    let handles = (0..8)
+        .map(|index| {
+            let store = store.clone();
+            let job = transfer_job(&format!("{suffix}-{index}"), &target);
+            std::thread::spawn(move || store.create_or_get_by_request_id_checked(job).is_ok())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap() as usize)
+            .sum::<usize>(),
+        1
+    );
+    drop(store);
+    drop(schema);
+}
+
+#[test]
+fn async_worker_reconnects_after_backend_termination() {
+    let Some((url, schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping reconnect test");
+        return;
+    };
+    let application_name = format!("curvine-reconnect-{}", uuid::Uuid::new_v4());
+    let store_url = format!("{url}&application_name={application_name}");
+    let store = AsyncPostgresWorker::open(&store_url).unwrap();
+    store.check_available().unwrap();
+    let mut admin = admin_client(&url).unwrap();
+    admin
+        .batch_execute(&format!(
+            "select pg_terminate_backend(pid)
+             from pg_stat_activity
+             where datname = current_database()
+               and application_name = '{application_name}'
+               and pid <> pg_backend_pid()"
+        ))
+        .unwrap();
+    let mut last_error = None;
+    for _ in 0..50 {
+        match store.check_available() {
+            Ok(()) => {
+                drop(store);
+                drop(schema);
+                return;
+            }
+            Err(err) => {
+                last_error = Some(err.to_string());
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+    panic!("PostgreSQL worker did not reconnect: {last_error:?}");
 }

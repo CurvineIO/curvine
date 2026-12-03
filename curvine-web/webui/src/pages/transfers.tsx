@@ -1,21 +1,24 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { ArrowLeftRight, RefreshCw, Users } from 'lucide-react'
+import { ArrowLeftRight, Plus, RefreshCw, Users } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Dialog } from '@/components/ui/dialog'
 import { TransferStateBadge } from '@/components/transfer-state-badge'
 import { api } from '@/lib/api'
 import { useAutoRefreshEffect } from '@/lib/auto-refresh'
-import { formatBytes, formatTimestamp } from '@/lib/format'
+import { formatBytes, formatDuration, formatTimestamp } from '@/lib/format'
 import {
   canCancel,
   canRetry,
+  deriveTransferTarget,
   displayState,
+  jobDurationMs,
   progressPercent,
   shortId,
   TRANSFER_STATES,
 } from '@/lib/transfer'
-import type { TransferJob, TransferKind, TransferState } from '@/lib/transfer-types'
+import type { TransferJob, TransferKind, TransferMount, TransferState, TransferSubmitResponse } from '@/lib/transfer-types'
 import { cn } from '@/lib/utils'
 
 interface Filters {
@@ -23,6 +26,7 @@ interface Filters {
   state: TransferState | ''
   submitter: string
   tenant: string
+  path: string
   limit: number
 }
 
@@ -31,6 +35,7 @@ const INITIAL_FILTERS: Filters = {
   state: '',
   submitter: '',
   tenant: '',
+  path: '',
   limit: 20,
 }
 
@@ -47,6 +52,8 @@ export function TransfersPage() {
   const [pageTokens, setPageTokens] = useState<(string | null)[]>([null])
   const [nextPageToken, setNextPageToken] = useState<string | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
+  const [submitOpen, setSubmitOpen] = useState(false)
+  const [mounts, setMounts] = useState<TransferMount[]>([])
 
   useEffect(() => {
     let cancelled = false
@@ -58,6 +65,7 @@ export function TransfersPage() {
         state: applied.state,
         submitter: applied.submitter,
         tenant: applied.tenant,
+        path: applied.path,
       })
       .then(data => {
         if (!cancelled) {
@@ -127,6 +135,25 @@ export function TransfersPage() {
     }
   }
 
+  const openSubmit = () => {
+    setSubmitOpen(true)
+    // Quiet: the target preview is optional. This page only renders in transfer
+    // mode (AppShell redirects transfer paths to /overview in master mode), so
+    // always use the transfer process's own sanitized mount list.
+    api.transferMounts({ quiet: true }).then(setMounts).catch(() => {})
+  }
+
+  const onSubmitted = (result: TransferSubmitResponse) => {
+    setSubmitOpen(false)
+    setNotice(
+      result.created
+        ? `Transfer ${result.job_id} created (${displayState(result.state)})`
+        : `Existing transfer ${result.job_id} returned (${displayState(result.state)})`,
+    )
+    resetPaging()
+    setRefreshKey(key => key + 1)
+  }
+
   const retry = async (job: TransferJob) => {
     if (!window.confirm(`Retry transfer ${job.job_id}? A new job will be created.`)) {
       return
@@ -153,6 +180,14 @@ export function TransfersPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={openSubmit}
+            className="inline-flex items-center gap-2 rounded-md bg-emerald-500/15 px-3 py-2 text-sm font-medium text-emerald-400 transition-colors hover:bg-emerald-500/25"
+          >
+            <Plus className="h-4 w-4" />
+            New Transfer
+          </button>
           <Link
             to="/transfer-tenants"
             className="inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
@@ -173,7 +208,7 @@ export function TransfersPage() {
 
       <Card>
         <CardContent className="py-4">
-          <form onSubmit={applyFilters} className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+          <form onSubmit={applyFilters} className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-7">
             <FilterField label="Kind">
               <select
                 value={filters.kind}
@@ -212,6 +247,14 @@ export function TransfersPage() {
                 value={filters.tenant}
                 onChange={event => updateFilter('tenant', event.target.value)}
                 placeholder="any"
+                className={inputClassName}
+              />
+            </FilterField>
+            <FilterField label="Target">
+              <input
+                value={filters.path}
+                onChange={event => updateFilter('path', event.target.value)}
+                placeholder="target path contains…"
                 className={inputClassName}
               />
             </FilterField>
@@ -255,7 +298,7 @@ export function TransfersPage() {
         </CardHeader>
         <CardContent className="p-0">
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[960px] text-sm">
+            <table className="w-full min-w-[1060px] text-sm">
               <thead>
                 <tr className="border-b bg-secondary/40 text-xs uppercase tracking-wider text-muted-foreground">
                   <th className="px-4 py-3 text-left">Job</th>
@@ -264,13 +307,14 @@ export function TransfersPage() {
                   <th className="px-4 py-3 text-left">Progress</th>
                   <th className="px-4 py-3 text-left">Submitter / Tenant</th>
                   <th className="px-4 py-3 text-left">Updated</th>
+                  <th className="px-4 py-3 text-left">Duration</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {jobs.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-4 py-16 text-center text-muted-foreground">
+                    <td colSpan={8} className="px-4 py-16 text-center text-muted-foreground">
                       {loaded ? 'No transfer jobs' : 'Loading transfer jobs…'}
                     </td>
                   </tr>
@@ -320,6 +364,9 @@ export function TransfersPage() {
                         <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-muted-foreground">
                           {formatTimestamp(job.updated_at)}
                         </td>
+                        <td className="whitespace-nowrap px-4 py-3 font-mono text-xs text-muted-foreground">
+                          {formatDuration(jobDurationMs(job))}
+                        </td>
                         <td className="whitespace-nowrap px-4 py-3 text-right">
                           {canCancel(job.state) && (
                             <button
@@ -368,6 +415,14 @@ export function TransfersPage() {
           </div>
         </CardContent>
       </Card>
+
+      {submitOpen && (
+        <SubmitTransferDialog
+          mounts={mounts}
+          onClose={() => setSubmitOpen(false)}
+          onSubmitted={onSubmitted}
+        />
+      )}
     </div>
   )
 }
@@ -378,5 +433,189 @@ function FilterField({ label, children }: { label: string; children: ReactNode }
       <span className="text-xs uppercase tracking-wide text-muted-foreground">{label}</span>
       {children}
     </label>
+  )
+}
+
+/** Load/export submission form mirroring `cv load` / `cv export`. The target
+ * path is derived from the mount table by the transfer service; the preview
+ * here mirrors that mapping (load: UFS -> Curvine, export: Curvine -> UFS). */
+function SubmitTransferDialog({
+  mounts,
+  onClose,
+  onSubmitted,
+}: {
+  mounts: TransferMount[]
+  onClose: () => void
+  onSubmitted: (result: TransferSubmitResponse) => void
+}) {
+  const [kind, setKind] = useState<TransferKind>('load')
+  const [sourcePath, setSourcePath] = useState('')
+  const [filesText, setFilesText] = useState('')
+  const [overwrite, setOverwrite] = useState(true)
+  const [submitter, setSubmitter] = useState('')
+  const [tenant, setTenant] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [submitError, setSubmitError] = useState('')
+
+  const source = sourcePath.trim()
+  const target = deriveTransferTarget(kind, source, mounts)
+
+  // Escape, the backdrop and the X button all route through Dialog.onClose;
+  // none of them may dismiss the form while a submit is in flight.
+  const requestClose = () => {
+    if (!busy) {
+      onClose()
+    }
+  }
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    if (!source || busy) {
+      return
+    }
+    setSubmitError('')
+    // Mirror the server's normalized_files: trim, drop blank lines and # comments.
+    const files =
+      kind === 'load'
+        ? filesText
+            .split('\n')
+            .map(line => line.trim())
+            .filter(line => line && !line.startsWith('#'))
+        : []
+    if (kind === 'load' && filesText.trim() && files.length === 0) {
+      setSubmitError('The file list has no valid entries: blank lines and # comments are ignored.')
+      return
+    }
+    setBusy(true)
+    try {
+      const result = await api.submitTransfer({
+        kind,
+        source_path: source,
+        files: files.length > 0 ? files : undefined,
+        overwrite,
+        submitter: submitter.trim() || undefined,
+        tenant: tenant.trim() || undefined,
+      })
+      onSubmitted(result)
+    } catch (error) {
+      // The dialog covers the shared banner, so show the failure inline too.
+      setSubmitError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog
+      open
+      onClose={requestClose}
+      title="New transfer"
+      className="max-w-xl"
+      footer={
+        <>
+          <button
+            type="button"
+            onClick={requestClose}
+            disabled={busy}
+            className="rounded-md bg-secondary px-4 py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="transfer-submit-form"
+            disabled={busy || !source}
+            className="rounded-md bg-sky-500/15 px-4 py-2 text-sm font-medium text-sky-400 transition-colors hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {busy ? 'Submitting…' : 'Submit transfer'}
+          </button>
+        </>
+      }
+    >
+      <form id="transfer-submit-form" onSubmit={submit}>
+        {submitError && (
+          <div
+            role="alert"
+            className="mb-4 rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-300"
+          >
+            {submitError}
+          </div>
+        )}
+        <fieldset disabled={busy} className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <FilterField label="Kind">
+              <select
+                value={kind}
+                onChange={event => setKind(event.target.value as TransferKind)}
+                className={inputClassName}
+              >
+                <option value="load">Load (UFS → Curvine)</option>
+                <option value="export">Export (Curvine → UFS)</option>
+              </select>
+            </FilterField>
+            <FilterField label="Submitter">
+              <input
+                value={submitter}
+                onChange={event => setSubmitter(event.target.value)}
+                placeholder="http-api (default)"
+                className={inputClassName}
+              />
+            </FilterField>
+          </div>
+          <FilterField label={kind === 'load' ? 'Source path (UFS)' : 'Source path (Curvine)'}>
+            <input
+              value={sourcePath}
+              onChange={event => setSourcePath(event.target.value)}
+              placeholder={kind === 'load' ? 's3://bucket/data or hdfs://namespace/dir' : '/data'}
+              className={inputClassName}
+            />
+          </FilterField>
+          <div className="rounded-md border bg-secondary/30 px-3 py-2 text-xs">
+            <span className="uppercase tracking-wide text-muted-foreground">Target (preview): </span>
+            {!source ? (
+              <span className="text-muted-foreground">enter a source path</span>
+            ) : target ? (
+              <span className="font-mono text-sky-400">{target}</span>
+            ) : mounts.length > 0 ? (
+              <span className="text-amber-300">no matching mount; the transfer service will reject this source</span>
+            ) : (
+              <span className="text-muted-foreground">derived by the transfer service</span>
+            )}
+          </div>
+          {kind === 'load' && (
+            <FilterField label="File list (optional)">
+              <textarea
+                value={filesText}
+                onChange={event => setFilesText(event.target.value)}
+                rows={4}
+                placeholder={
+                  'One file per line, relative to the source path.\nBlank lines and # comments are ignored.\nLeave empty to load everything under the source.'
+                }
+                className="w-full rounded-md border bg-secondary/40 px-3 py-2 font-mono text-xs outline-none placeholder:text-muted-foreground/70 focus:border-sky-500/60 focus:ring-2 focus:ring-sky-500/20"
+              />
+            </FilterField>
+          )}
+          <div className="grid gap-4 sm:grid-cols-2">
+            <FilterField label="Tenant">
+              <input
+                value={tenant}
+                onChange={event => setTenant(event.target.value)}
+                placeholder="default"
+                className={inputClassName}
+              />
+            </FilterField>
+            <label className="flex items-end gap-2 pb-2 text-sm text-muted-foreground">
+              <input
+                type="checkbox"
+                checked={overwrite}
+                onChange={event => setOverwrite(event.target.checked)}
+                className="h-3.5 w-3.5 accent-sky-500"
+              />
+              Overwrite existing files
+            </label>
+          </div>
+        </fieldset>
+      </form>
+    </Dialog>
   )
 }

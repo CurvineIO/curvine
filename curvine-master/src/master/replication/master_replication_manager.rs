@@ -16,12 +16,13 @@ use super::replication_tracker::{
     AckDisposition, InflightSnapshot, ReplicationAttempt, ReplicationState, ReplicationTracker,
     ReportDisposition, UncertainReconciliation,
 };
-use crate::master::fs::{BlockInodeState, MasterFilesystem};
+use crate::master::fs::{BlockInodeState, MasterFilesystem, ReplicaRole, WorkerManager};
+use crate::master::meta::ReplicationBlockState;
 use crate::master::{Master, MasterMetrics, SyncWorkerManager};
 use curvine_config::ClusterConf;
 use curvine_core_error::{err_box, CommonError, CommonResult};
 use curvine_fs_api::RpcCode;
-use curvine_model::{BlockLocation, ProtoUtils, WorkerAddress};
+use curvine_model::{BlockLocation, ProtoUtils, WorkerAddress, WorkerInfo};
 use curvine_proto::{
     PrepareReplicationRequest, PrepareReplicationResponse, ReconcileReplicationRequest,
     ReconcileReplicationResponse, ReportBlockReplicationRequest, SubmitBlockReplicationRequest,
@@ -119,6 +120,29 @@ struct WorkerEndpoint {
     session_id: String,
 }
 
+struct QuarantineEpochWatchGuard {
+    worker_manager: SyncWorkerManager,
+    worker_id: WorkerId,
+    block_id: BlockId,
+}
+
+impl Drop for QuarantineEpochWatchGuard {
+    fn drop(&mut self) {
+        self.worker_manager
+            .write()
+            .unwatch_quarantine_epoch(self.worker_id, self.block_id);
+    }
+}
+
+impl WorkerEndpoint {
+    fn from_worker(worker: &WorkerInfo) -> Self {
+        Self {
+            address: worker.address.clone(),
+            session_id: worker.worker_session_id.clone(),
+        }
+    }
+}
+
 impl MasterReplicationManager {
     pub fn new(
         fs: &MasterFilesystem,
@@ -206,24 +230,44 @@ impl MasterReplicationManager {
 
     fn worker_endpoint(&self, worker_id: WorkerId) -> Option<WorkerEndpoint> {
         let worker_manager = self.worker_manager.read();
-        let worker = worker_manager.get_worker(worker_id)?;
-        Some(WorkerEndpoint {
-            address: worker.address.clone(),
-            session_id: worker.worker_session_id.clone(),
-        })
+        worker_manager
+            .get_worker(worker_id)
+            .map(WorkerEndpoint::from_worker)
     }
 
-    fn source_endpoint(&self, locations: &[BlockLocation]) -> CommonResult<WorkerEndpoint> {
-        let worker_manager = self.worker_manager.read();
-        for location in locations {
-            if let Some(worker) = worker_manager.get_worker(location.worker_id) {
-                return Ok(WorkerEndpoint {
-                    address: worker.address.clone(),
-                    session_id: worker.worker_session_id.clone(),
-                });
+    fn source_endpoint(
+        workers: &WorkerManager,
+        locations: &[BlockLocation],
+    ) -> CommonResult<WorkerEndpoint> {
+        let mut fallback = None;
+        for worker in locations
+            .iter()
+            .filter_map(|loc| workers.get_worker(loc.worker_id))
+        {
+            match ReplicaRole::from(worker.status) {
+                ReplicaRole::Counted => return Ok(WorkerEndpoint::from_worker(worker)),
+                ReplicaRole::Fallback if fallback.is_none() => fallback = Some(worker),
+                _ => {}
             }
         }
-        err_box!("No live source worker found for locations: {:?}", locations)
+        match fallback {
+            Some(worker) => Ok(WorkerEndpoint::from_worker(worker)),
+            None => err_box!(
+                "No usable replication source for locations: {:?}",
+                locations
+            ),
+        }
+    }
+
+    /// Load the current block and check its Live count under the usual
+    /// namespace -> Worker lock order. A deleted or healthy block needs no repair.
+    fn under_replicated_block(
+        &self,
+        block_id: BlockId,
+    ) -> curvine_error::FsResult<Option<ReplicationBlockState>> {
+        let fs_dir = self.fs.fs_dir.read();
+        let state = fs_dir.replication_block_state(block_id)?;
+        Ok(state.filter(|state| state.needs_replica(&self.worker_manager.read())))
     }
 
     /// Current locations plus workers holding a quarantined replica (they refuse the open).
@@ -251,10 +295,7 @@ impl MasterReplicationManager {
                 worker_id
             );
         };
-        Ok(WorkerEndpoint {
-            address: worker.address.clone(),
-            session_id: worker.worker_session_id.clone(),
-        })
+        Ok(WorkerEndpoint::from_worker(worker))
     }
 
     fn worker_session_matches(&self, worker_id: WorkerId, expected_session: &str) -> bool {
@@ -353,10 +394,7 @@ impl MasterReplicationManager {
             };
             let generation = self.repairs.lock().blocks.get(&block_id).copied();
             // Never hold the demand mutex across filesystem reads or tracker operations.
-            let state = self.fs.fs_dir.read().replication_block_state(block_id);
-            if matches!(state, Ok(None))
-                || matches!(&state, Ok(Some(s)) if s.locations.len() >= s.replicas as usize)
-            {
+            if matches!(self.under_replicated_block(block_id), Ok(None)) {
                 self.repairs
                     .lock()
                     .retire_if_unchanged(block_id, generation, now_ms);
@@ -417,12 +455,7 @@ impl MasterReplicationManager {
         else {
             return Ok(());
         };
-        let state = self
-            .fs
-            .fs_dir
-            .read()
-            .replication_block_state(item.block_id)?;
-        if state.is_none() || state.is_some_and(|s| s.locations.len() >= s.replicas as usize) {
+        if self.under_replicated_block(item.block_id)?.is_none() {
             if self.remove_attempt(item.block_id, &item.attempt_id) {
                 self.release_target(item.block_id, &attempt);
             }
@@ -437,12 +470,17 @@ impl MasterReplicationManager {
             self.cancel_known_inactive_attempt(item.block_id, &item.attempt_id);
             return Ok(());
         }
-        // Captured before asking: a marker set while the answer is in flight
-        // is newer than the answer and must survive it.
-        let quarantine_epoch = self
-            .worker_manager
-            .read()
-            .quarantine_epoch(attempt.target_worker.worker_id, item.block_id);
+        // Captured before asking: a marker set or removed while the answer is
+        // in flight makes the pair epoch newer than the answer and must survive it.
+        let _watch_guard = QuarantineEpochWatchGuard {
+            worker_manager: self.worker_manager.clone(),
+            worker_id: attempt.target_worker.worker_id,
+            block_id: item.block_id,
+        };
+        let quarantine_epoch = {
+            let mut wm = self.worker_manager.write();
+            wm.watch_quarantine_epoch(attempt.target_worker.worker_id, item.block_id)
+        };
         let req = ReconcileReplicationRequest {
             block_id: item.block_id,
             attempt_id: item.attempt_id.clone(),
@@ -484,24 +522,52 @@ impl MasterReplicationManager {
         Ok(())
     }
 
-    /// Prepare refused (block quarantined, nothing reserved): mark the target,
-    /// drop the attempt, re-queue now instead of after the repair backoff.
-    /// Inode checked and marker set under the `fs_dir` writer (order fs_dir ->
-    /// worker_manager), which also serialises with client commits: the
-    /// refusal may land after a file delete (a dead block keeps its queued
-    /// delete, no marker) or after a commit published this worker (that
-    /// location is dropped here, as the report path would).
+    /// Handle a Prepare refusal for the matching worker session.
+    /// Check the inode and apply marker/location changes under `fs_dir -> worker_manager`.
     pub(crate) fn on_prepare_refused(
         &self,
         block_id: BlockId,
         attempt_id: &str,
         target_worker_id: WorkerId,
+        target_session_id: &str,
     ) -> CommonResult<()> {
-        // As block_report does before marking: a full inventory snapshotted
-        // before this refusal would otherwise prune the marker.
+        // Reject stale sessions before invalidating current full-report state.
+        if !self
+            .worker_manager
+            .read()
+            .get_worker(target_worker_id)
+            .is_some_and(|worker| worker.worker_session_id == target_session_id)
+        {
+            warn!(
+                "prepare refusal for block {} by worker {} ignored: target session changed",
+                block_id, target_worker_id
+            );
+            self.cancel_known_inactive_attempt(block_id, attempt_id);
+            return Ok(());
+        }
+
+        // Do this before fs_dir/worker_manager locks. reconcile_full_block_report
+        // holds full_block_reconciles first and may acquire those locks afterward.
         self.fs.invalidate_full_block_state(target_worker_id);
-        let live = {
+
+        let (live, removed_location) = {
             let mut fs_dir = self.fs.fs_dir.write();
+            let mut wm = self.worker_manager.write();
+            if !wm
+                .get_worker(target_worker_id)
+                .is_some_and(|worker| worker.worker_session_id == target_session_id)
+            {
+                drop(wm);
+                drop(fs_dir);
+                warn!(
+                    "prepare refusal for block {} by worker {} ignored: target session changed",
+                    block_id, target_worker_id
+                );
+                self.cancel_known_inactive_attempt(block_id, attempt_id);
+                return Ok(());
+            }
+
+            // The worker may re-register while invalidation waits for the reconcile lock.
             let live = match fs_dir.block_inode_state(block_id) {
                 Ok(BlockInodeState::File) => Some(true),
                 Ok(_) => Some(false),
@@ -513,7 +579,7 @@ impl MasterReplicationManager {
                     None
                 }
             };
-            let mut wm = self.worker_manager.write();
+            let mut removed_location = false;
             match live {
                 Some(true) => {
                     wm.quarantine_block(target_worker_id, block_id);
@@ -527,6 +593,7 @@ impl MasterReplicationManager {
                             block_id,
                             BlockLocation::with_id(target_worker_id),
                         )])?;
+                        removed_location = true;
                     }
                 }
                 Some(false) => {
@@ -536,12 +603,23 @@ impl MasterReplicationManager {
                 }
                 None => {}
             }
-            live
+            (live, removed_location)
         };
         self.cancel_known_inactive_attempt(block_id, attempt_id);
-        if live != Some(false) {
-            self.queue_block(block_id);
+        if live == Some(true) {
+            if removed_location {
+                let repair_blocks = self
+                    .fs
+                    .recover_removed_locations(target_worker_id, &[block_id]);
+                if !repair_blocks.is_empty() {
+                    self.report_under_replicated_blocks(target_worker_id, vec![block_id])?;
+                }
+            } else {
+                self.report_under_replicated_blocks(target_worker_id, vec![block_id])?;
+            }
         }
+        // An inode-lookup failure (live == None) leaves the retained repair
+        // demand to retry with backoff instead of creating an immediate loop.
         Ok(())
     }
 
@@ -566,12 +644,8 @@ impl MasterReplicationManager {
         self.tracker.is_queued(block_id)
     }
 
-    /// The live target confirmed the replica is final, which outranks a marker
-    /// set before the reconcile was issued. A marker set since (epoch moved) or
-    /// a changed session is newer than the answer: keep both and stay
-    /// Uncertain; the next reconcile asks again. Released before the commit:
-    /// if that fails the replica is still readable and the next full report
-    /// adds it.
+    /// Confirm a live finalized replica unless its session or quarantine epoch changed.
+    /// Marker/session changes keep the attempt Uncertain; release is attempted before commit.
     pub(crate) fn confirm_final_replica(
         &self,
         block_id: BlockId,
@@ -586,8 +660,8 @@ impl MasterReplicationManager {
             let same_session = wm
                 .get_worker(target_worker_id)
                 .is_some_and(|w| w.worker_session_id == target_session_id);
-            if !same_session || wm.quarantine_epoch(target_worker_id, block_id) != quarantine_epoch
-            {
+            let current_epoch = wm.quarantine_epoch(target_worker_id, block_id);
+            if !same_session || current_epoch != quarantine_epoch {
                 warn!(
                     "block {} on worker {}: quarantine evidence or session changed while the reconcile was in flight; keeping the attempt uncertain",
                     block_id, target_worker_id
@@ -610,29 +684,21 @@ impl MasterReplicationManager {
         block_id: BlockId,
         permit: OwnedSemaphorePermit,
     ) -> CommonResult<()> {
-        let block_state = {
-            let fs_dir = self.fs.fs_dir.read();
-            fs_dir.replication_block_state(block_id)?
-        };
-        let Some(block_state) = block_state else {
+        let Some(block_state) = self.under_replicated_block(block_id)? else {
             if self.tracker.cancel_queued(block_id) {
                 self.metrics.replication_staging_number.dec();
             }
-            info!("Skip obsolete replication request for block {}", block_id);
+            info!(
+                "Skip obsolete or already satisfied replication request for block {}",
+                block_id
+            );
             return Ok(());
         };
-        if block_state.locations.len() >= block_state.replicas as usize {
-            if self.tracker.cancel_queued(block_id) {
-                self.metrics.replication_staging_number.dec();
-            }
-            info!("Skip already replicated block {}", block_id);
-            return Ok(());
-        }
         if block_state.locations.is_empty() {
             return err_box!("missing source location for block {}", block_id);
         }
 
-        let source = self.source_endpoint(&block_state.locations)?;
+        let source = Self::source_endpoint(&self.worker_manager.read(), &block_state.locations)?;
         let target = match self.assign(self.excluded_targets(block_id, &block_state.locations)) {
             Ok(target) => target,
             Err(e) => {
@@ -735,9 +801,12 @@ impl MasterReplicationManager {
                     "replication target {} holds block {} quarantined, picking another: {}",
                     target.address.worker_id, block_id, e
                 );
-                if let Err(e) =
-                    self.on_prepare_refused(block_id, &attempt_id, target.address.worker_id)
-                {
+                if let Err(e) = self.on_prepare_refused(
+                    block_id,
+                    &attempt_id,
+                    target.address.worker_id,
+                    &target.session_id,
+                ) {
                     warn!(
                         "prepare refusal bookkeeping for block {} failed: {}",
                         block_id, e
@@ -1007,36 +1076,35 @@ impl MasterReplicationManager {
         let mut success = req.success;
         // A quarantined target is a benign race, warned above; not a failure.
         let mut quarantined = false;
-        if success
-            && !self.worker_session_matches(
-                snapshot.attempt.target_worker.worker_id,
-                &snapshot.attempt.target_worker_session_id,
-            )
-        {
-            success = false;
-            warn!(
-                "Ignoring successful replication result for block {} because target worker {} session changed",
-                block_id, snapshot.attempt.target_worker.worker_id
-            );
-        }
         if success {
             let location = BlockLocation::new(
                 snapshot.attempt.target_worker.worker_id,
                 req.storage_type.into(),
             );
-            match self.commit_replication_location(block_id, location) {
-                Ok(CommitOutcome::Added) => info!("Successfully replicated {}", block_id),
-                Ok(CommitOutcome::NotNeeded) => info!(
-                    "Replication result for block {} no longer needs a metadata update",
+            match self.commit_replication_location(
+                block_id,
+                location,
+                &snapshot.attempt.target_worker_session_id,
+            ) {
+                Ok(Some(CommitOutcome::Added)) => info!("Successfully replicated {}", block_id),
+                Ok(Some(CommitOutcome::NotNeeded)) => info!(
+                    "Replication result for block {} no longer needs a metadata update or its target is no longer Live",
                     block_id
                 ),
                 // Quarantined after Complete: unreadable, so park as on a
                 // session change instead of finishing as a success.
-                Ok(CommitOutcome::Quarantined) => {
+                Ok(Some(CommitOutcome::Quarantined)) => {
                     success = false;
                     quarantined = true;
                     warn!(
                         "Ignoring successful replication result for block {} because target worker {} holds it quarantined",
+                        block_id, snapshot.attempt.target_worker.worker_id
+                    );
+                }
+                Ok(None) => {
+                    success = false;
+                    warn!(
+                        "Ignoring replication result for block {} because target worker {} session is no longer current",
                         block_id, snapshot.attempt.target_worker.worker_id
                     );
                 }
@@ -1086,11 +1154,14 @@ impl MasterReplicationManager {
     /// as the client commit paths take their locks), so a `Quarantined` report cannot land
     /// between the check and the publish: it either set the marker before
     /// this lock, or it finds the location afterwards and removes it.
+    /// `None` means the target session is no longer current, so the attempt
+    /// still needs reconciliation rather than normal completion.
     fn commit_replication_location(
         &self,
         block_id: BlockId,
         location: BlockLocation,
-    ) -> curvine_error::FsResult<CommitOutcome> {
+        target_session: &str,
+    ) -> curvine_error::FsResult<Option<CommitOutcome>> {
         crate::fault_point! {
             sync,
             name: "master.replication.before_metadata_commit",
@@ -1106,21 +1177,26 @@ impl MasterReplicationManager {
             }
         }
         let mut fs_dir = self.fs.fs_dir.write();
-        if self
-            .worker_manager
-            .read()
+        let workers = self.worker_manager.read();
+        if !workers
+            .get_worker(location.worker_id)
+            .is_some_and(|worker| worker.worker_session_id == target_session)
+        {
+            return Ok(None);
+        }
+        if workers
             .quarantined_workers(block_id)
             .contains(&location.worker_id)
         {
-            return Ok(CommitOutcome::Quarantined);
+            return Ok(Some(CommitOutcome::Quarantined));
         }
-        Ok(
-            if fs_dir.add_replication_location_if_needed(block_id, location)? {
+        Ok(Some(
+            if fs_dir.add_replication_location_if_needed(block_id, location, &workers)? {
                 CommitOutcome::Added
             } else {
                 CommitOutcome::NotNeeded
             },
-        )
+        ))
     }
 
     /// Test-only: the next commit parks before `fs_dir` until the sender fires.
@@ -1221,6 +1297,48 @@ mod tests {
         let decoded = curvine_error::FsError::decode(worker_err.encode());
         let as_common: CommonError = decoded.into();
         assert!(is_quarantined_refusal(&as_common));
+    }
+
+    #[test]
+    fn replication_source_prefers_live_and_skips_unusable_locations() -> CommonResult<()> {
+        use curvine_model::WorkerStatus;
+
+        let mut workers = WorkerManager::new(&ClusterConf::default())?;
+        for (id, status) in [
+            (1, WorkerStatus::Blacklist),
+            (2, WorkerStatus::Lost), // Passive expiry can leave a Lost registration.
+            (3, WorkerStatus::Unknown),
+            (4, WorkerStatus::Decommission),
+            (5, WorkerStatus::Live),
+        ] {
+            workers.add_test_worker(WorkerInfo {
+                address: WorkerAddress {
+                    worker_id: id,
+                    ..Default::default()
+                },
+                status,
+                worker_session_id: format!("session-{id}"),
+                ..Default::default()
+            });
+        }
+        let locations = [6, 1, 2, 3, 4, 5].map(BlockLocation::with_id);
+        assert_eq!(workers.counted_replicas(&locations), 1);
+        let live = MasterReplicationManager::source_endpoint(&workers, &locations)?;
+        assert_eq!(live.address.worker_id, 5);
+        assert_eq!(live.session_id, "session-5");
+
+        assert_eq!(workers.counted_replicas(&locations[..5]), 0);
+        let fallback = MasterReplicationManager::source_endpoint(&workers, &locations[..5])?;
+        assert_eq!(fallback.address.worker_id, 4);
+        assert_eq!(fallback.session_id, "session-4");
+        assert!(MasterReplicationManager::source_endpoint(&workers, &locations[..4]).is_err());
+
+        // The lost map can retain a decommissioned host after eviction. It
+        // must not be used as a fallback regardless of its displayed status.
+        workers.remove_expired_worker(4).unwrap();
+        assert!(workers.get_known_worker(4).is_some());
+        assert!(MasterReplicationManager::source_endpoint(&workers, &locations[..5]).is_err());
+        Ok(())
     }
 
     #[test]

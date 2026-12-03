@@ -12,41 +12,66 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use curvine_error::FsError;
-use curvine_model::{TransferJobRecord, TransferState, TransferTaskCounts};
+use curvine_model::{
+    TransferCommand, TransferJobRecord, TransferKind, TransferState, TransferTaskCounts,
+};
 use curvine_proto::{
-    ListTransferTenantsRequest, ListTransfersRequest, TransferJobStatusProto, TransferKindProto,
-    TransferProgressProto, TransferStateProto, TransferTaskStateProto, TransferTaskStatusProto,
-    TransferTaskSummaryProto, TransferTenantSummaryProto,
+    ListTransferTenantsRequest, ListTransfersRequest, SubmitTransferRequest,
+    TransferJobStatusProto, TransferKindProto, TransferProgressProto, TransferStateProto,
+    TransferTaskStateProto, TransferTaskStatusProto, TransferTaskSummaryProto,
+    TransferTenantSummaryProto,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
 
-use super::service::job_to_proto;
+use super::service::{job_to_proto, reject_relative_segments};
 use super::{task_summary_to_proto, TransferService, TransferStore, TransferStoreBackend};
 
 const DEFAULT_JOB_PAGE_SIZE: u32 = 20;
 const DEFAULT_TASK_PAGE_SIZE: u32 = 50;
 const MAX_TASK_PAGE_SIZE: u32 = 1000;
+/// Upper bound on submits that can hold a Tokio blocking-pool thread at once.
+/// The data path shares that pool, so a submit storm must not take all of it.
+const MAX_CONCURRENT_SUBMITS: usize = 64;
+/// A submit still running after this is reported as unavailable; submits are
+/// idempotent by client_request_id, so the caller can safely retry.
+const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct RestState {
     service: TransferService<TransferStoreBackend>,
+    submit_slots: Arc<Semaphore>,
+}
+
+impl RestState {
+    fn new(service: TransferService<TransferStoreBackend>) -> Self {
+        Self {
+            service,
+            submit_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_SUBMITS)),
+        }
+    }
 }
 
 pub(crate) fn router(service: TransferService<TransferStoreBackend>) -> Router {
     Router::new()
-        .route("/api/transfer/jobs", get(list_jobs))
+        .route("/api/transfer/jobs", get(list_jobs).post(submit_job))
         .route("/api/transfer/jobs/:job_id", get(get_job))
         .route("/api/transfer/jobs/:job_id/tasks", get(list_tasks))
         .route("/api/transfer/jobs/:job_id/cancel", post(cancel_job))
         .route("/api/transfer/jobs/:job_id/retry", post(retry_job))
         .route("/api/transfer/tenants", get(list_tenants))
-        .with_state(RestState { service })
+        .route("/api/transfer/mounts", get(list_mounts))
+        .with_state(RestState::new(service))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -55,6 +80,7 @@ struct ListJobsQuery {
     state: Option<String>,
     submitter: Option<String>,
     tenant: Option<String>,
+    path: Option<String>,
     limit: Option<u32>,
     page_token: Option<String>,
 }
@@ -93,9 +119,27 @@ impl ApiError {
         }
     }
 
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+
+    fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+        }
+    }
+
     fn from_fs(err: FsError) -> Self {
         let status = match err {
             FsError::JobNotFound(_) => StatusCode::NOT_FOUND,
+            FsError::TransferTargetConflict(_) | FsError::TransferAlreadyRunning(_) => {
+                StatusCode::CONFLICT
+            }
+            FsError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self {
@@ -123,6 +167,10 @@ struct ProgressDto {
     total_size: i64,
     update_time: i64,
     message: String,
+    total_files: u64,
+    loaded_files: u64,
+    skipped_files: u64,
+    skipped_size: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -181,6 +229,15 @@ struct TenantDto {
     total: u64,
 }
 
+/// Sanitized mount entry for the target-path preview: paths only, never the
+/// mount properties, which may contain credentials.
+#[derive(Debug, Serialize)]
+struct MountDto {
+    mount_id: u32,
+    cv_path: String,
+    ufs_path: String,
+}
+
 #[derive(Debug, Serialize)]
 struct JobsResponse {
     jobs: Vec<JobDto>,
@@ -214,6 +271,249 @@ struct JobStateResponse {
     state: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SubmitJobBody {
+    #[serde(default)]
+    kind: Option<String>,
+    source_path: String,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    overwrite: Option<bool>,
+    #[serde(default)]
+    submitter: Option<String>,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SubmitJobResponse {
+    job_id: String,
+    run_id: u64,
+    state: String,
+    files: usize,
+    created: bool,
+}
+
+fn normalized_files(files: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    files
+        .into_iter()
+        .map(|file| file.trim().to_string())
+        .filter(|file| !file.is_empty() && !file.starts_with('#'))
+        .filter(|file| seen.insert(file.clone()))
+        .collect()
+}
+
+async fn submit_job(
+    State(state): State<RestState>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let mut file_list_body = false;
+    let body = if content_type.starts_with("application/json") {
+        serde_json::from_slice::<SubmitJobBody>(&body)
+            .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))?
+    } else {
+        file_list_body = true;
+        let source_path = params
+            .get("source_path")
+            .ok_or_else(|| ApiError::bad_request("source_path query parameter is required"))?
+            .clone();
+        let text = std::str::from_utf8(&body)
+            .map_err(|_| ApiError::bad_request("file list must be UTF-8 text"))?;
+        SubmitJobBody {
+            kind: params.get("kind").cloned(),
+            source_path,
+            files: text.lines().map(str::to_string).collect(),
+            overwrite: params.get("overwrite").map(|value| value != "false"),
+            submitter: params.get("submitter").cloned(),
+            tenant: params.get("tenant").cloned(),
+            force: params.get("force").is_some_and(|value| value != "false"),
+        }
+    };
+
+    let kind = match body
+        .kind
+        .as_deref()
+        .unwrap_or("load")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "load" => TransferKind::Load,
+        "export" => TransferKind::Export,
+        other => return Err(ApiError::bad_request(format!("invalid kind '{other}'"))),
+    };
+    if body.source_path.trim().is_empty() {
+        return Err(ApiError::bad_request("source_path is required"));
+    }
+    let files = normalized_files(body.files);
+    if file_list_body && files.is_empty() {
+        return Err(ApiError::bad_request("file list is empty"));
+    }
+    if kind != TransferKind::Load && !files.is_empty() {
+        return Err(ApiError::bad_request(
+            "files is supported for load jobs only",
+        ));
+    }
+    for file in &files {
+        let path = curvine_fs_api::Path::from_str(file)
+            .map_err(|_| ApiError::bad_request(format!("invalid file list path: {file}")))?;
+        reject_relative_segments(&path).map_err(|err| ApiError::bad_request(err.to_string()))?;
+    }
+    let source_path = body.source_path.trim().to_string();
+    let overwrite = body.overwrite.unwrap_or(true);
+    let submitter = body
+        .submitter
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "http-api".to_string());
+    let tenant = body.tenant.unwrap_or_default();
+    let force = body.force;
+    let file_count = files.len();
+    let service = state.service.clone();
+    let permit = match state.submit_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            // The blocking pool is the same one the data path uses, so a full
+            // submit queue is rejected instead of queueing indefinitely.
+            return Err(ApiError::unavailable(
+                "transfer submit queue is full; retry shortly",
+            ));
+        }
+    };
+
+    // SubmitTransfer is synchronous and may refresh the cluster snapshot or
+    // fetch a status through a blocking helper, so keep it off the Tokio
+    // worker threads. The blocking task cannot be cancelled: a client that
+    // gives up still leaves the job (or its retry) to complete, and the job
+    // exists once it is accepted.
+    let submitted = tokio::time::timeout(
+        SUBMIT_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            // Hold the slot until the blocking work really finishes, not just
+            // until the HTTP caller stops waiting.
+            let _permit = permit;
+            let target_path = service
+                .default_target_for_source(kind, &source_path)
+                .map_err(ApiError::from_fs)?;
+            let base_request_id = TransferCommand::default_client_request_id_with_overwrite(
+                kind,
+                &source_path,
+                target_path.trim(),
+                overwrite,
+            );
+            let mut command = TransferCommand {
+                kind,
+                source_path: source_path.clone(),
+                target_path: target_path.trim().to_string(),
+                client_request_id: base_request_id.clone(),
+                submitter: submitter.clone(),
+                tenant: tenant.clone(),
+                options: std::collections::BTreeMap::new(),
+                files,
+            };
+            if let Some(digest) = command.files_digest() {
+                command.client_request_id = format!(
+                    "{base_request_id}_files_{}_{digest}",
+                    TransferCommand::FILES_REQUEST_ID_VERSION
+                );
+            }
+            command.set_overwrite(overwrite);
+
+            let mut existing = service
+                .get_transfer_by_request(&submitter, &command.client_request_id)
+                .map_err(ApiError::from_fs)?;
+            if existing.is_none() {
+                if let Some(legacy_digest) = command.legacy_files_digest() {
+                    let legacy_request_id = format!("{base_request_id}_files_{legacy_digest}");
+                    let legacy_job = service
+                        .get_transfer_by_request(&submitter, &legacy_request_id)
+                        .map_err(ApiError::from_fs)?;
+                    if legacy_job.is_some() {
+                        // This retries a submit accepted before the digest was
+                        // versioned, so the row carries the unversioned request
+                        // id. Reuse it: submitting under the new id would create
+                        // a duplicate file-list transfer.
+                        log::info!(
+                            "transfer submit matched pre-upgrade request id {legacy_request_id} for submitter {submitter}"
+                        );
+                        command.client_request_id = legacy_request_id;
+                        existing = legacy_job;
+                    }
+                }
+            }
+            let command_bytes = serde_json::to_vec(&command)
+                .map_err(|err| ApiError::bad_request(format!("invalid command: {err}")))?;
+            let req = SubmitTransferRequest {
+                kind: kind as i32,
+                source_path: command.source_path.clone(),
+                target_path: command.target_path.clone(),
+                client_request_id: command.client_request_id.clone(),
+                submitter: command.submitter.clone(),
+                tenant: command.tenant.clone(),
+                command: command_bytes,
+                // Version 1 servers drop the files field and would load the whole root.
+                protocol_version: Some(if command.files.is_empty() { 1 } else { 2 }),
+            };
+            let mut job = service.submit_transfer(req).map_err(ApiError::from_fs)?;
+            let mut created = existing.is_none();
+            if force && job.state.is_terminal() {
+                job = service
+                    .retry_transfer(&job.job_id)
+                    .map_err(ApiError::from_fs)?;
+                created = true;
+            }
+            Ok::<_, ApiError>((job, created))
+        }),
+    )
+    .await;
+    let (job, created) = match submitted {
+        Ok(Ok(result)) => result?,
+        Ok(Err(err)) => {
+            // JoinError's Display carries the panic payload; log it instead of
+            // echoing internals to the client.
+            log::error!("transfer submit task failed: {err}");
+            let message = if err.is_panic() {
+                "transfer submit failed"
+            } else {
+                "transfer submit was cancelled"
+            };
+            return Err(ApiError::internal(message));
+        }
+        Err(_) => {
+            log::warn!("transfer submit timed out after {:?}", SUBMIT_TIMEOUT);
+            return Err(ApiError::unavailable(format!(
+                "transfer submit timed out after {}s; retry shortly",
+                SUBMIT_TIMEOUT.as_secs()
+            )));
+        }
+    };
+
+    let status = if created {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(SubmitJobResponse {
+            job_id: job.job_id,
+            run_id: job.run_id,
+            state: state_name(job.state as i32),
+            files: file_count,
+            created,
+        }),
+    )
+        .into_response())
+}
+
 async fn list_jobs(
     State(state): State<RestState>,
     Query(query): Query<ListJobsQuery>,
@@ -242,6 +542,20 @@ async fn list_tenants(
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<TenantsResponse>> {
     collect_tenants(&state.service, &query).map(Json)
+}
+
+async fn list_mounts(State(state): State<RestState>) -> ApiResult<Json<Vec<MountDto>>> {
+    let mounts = state.service.mount_table().map_err(ApiError::from_fs)?;
+    Ok(Json(
+        mounts
+            .iter()
+            .map(|mount| MountDto {
+                mount_id: mount.mount_id,
+                cv_path: mount.cv_path.clone(),
+                ufs_path: mount.ufs_path.clone(),
+            })
+            .collect(),
+    ))
 }
 
 async fn cancel_job(
@@ -274,6 +588,7 @@ fn collect_jobs<S: TransferStore>(
             page_token: query.page_token.clone(),
             submitter: query.submitter.clone(),
             tenant: query.tenant.clone(),
+            path: query.path.clone(),
         })
         .map_err(ApiError::from_fs)?;
 
@@ -440,6 +755,10 @@ fn progress_dto(progress: &TransferProgressProto) -> ProgressDto {
         total_size: progress.total_size,
         update_time: progress.update_time,
         message: progress.message.clone(),
+        total_files: progress.total_files.unwrap_or_default(),
+        loaded_files: progress.loaded_files.unwrap_or_default(),
+        skipped_files: progress.skipped_files.unwrap_or_default(),
+        skipped_size: progress.skipped_size.unwrap_or_default(),
     }
 }
 
@@ -597,6 +916,20 @@ mod tests {
     }
 
     #[test]
+    fn normalized_file_list_dedupes_and_filters_comments() {
+        assert_eq!(
+            normalized_files(vec![
+                " a.parquet ".into(),
+                "# comment".into(),
+                "a.parquet".into(),
+                "b.parquet".into(),
+                "".into(),
+            ]),
+            vec!["a.parquet".to_string(), "b.parquet".to_string()]
+        );
+    }
+
+    #[test]
     fn list_jobs_returns_empty_page() {
         let (_store, service) = test_service();
         let resp = collect_jobs(&service, &ListJobsQuery::default()).unwrap();
@@ -643,6 +976,71 @@ mod tests {
             &service,
             &ListJobsQuery {
                 tenant: Some("nobody".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(resp.jobs.is_empty());
+    }
+
+    #[test]
+    fn list_jobs_filters_by_path_substring() {
+        let (_store, service) = test_service();
+        let load = submit(&service, TransferKind::Load, "alice", "team-a", "r1");
+        let export = submit(&service, TransferKind::Export, "bob", "team-b", "r2");
+
+        // Case-insensitive substring match on the target path only.
+        // "S3://BUCKET" matches the export target s3://bucket/target-r2,
+        // but not the load target /cv/target-r1.
+        let resp = collect_jobs(
+            &service,
+            &ListJobsQuery {
+                path: Some("S3://BUCKET".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resp.jobs.len(), 1);
+        assert_eq!(resp.jobs[0].job_id, export);
+
+        let resp = collect_jobs(
+            &service,
+            &ListJobsQuery {
+                path: Some("target-r1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resp.jobs.len(), 1);
+        assert_eq!(resp.jobs[0].job_id, load);
+
+        let resp = collect_jobs(
+            &service,
+            &ListJobsQuery {
+                path: Some("target-r2".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resp.jobs.len(), 1);
+        assert_eq!(resp.jobs[0].job_id, export);
+
+        // Source paths are not searched.
+        let resp = collect_jobs(
+            &service,
+            &ListJobsQuery {
+                path: Some("source-r1".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(resp.jobs.is_empty());
+
+        // LIKE wildcards in the input are matched literally.
+        let resp = collect_jobs(
+            &service,
+            &ListJobsQuery {
+                path: Some("%".to_string()),
                 ..Default::default()
             },
         )
@@ -801,6 +1199,354 @@ mod tests {
         let err = collect_retry(&service, &job).unwrap_err();
         assert_eq!(err.status, StatusCode::CONFLICT);
         assert!(err.message.contains("running"));
+    }
+
+    #[tokio::test]
+    async fn submit_job_parses_json_derives_target_and_is_idempotent() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::MountInfo;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo {
+                ufs_path: "s3://bucket/dir".to_string(),
+                cv_path: "/data/dir".to_string(),
+                ..Default::default()
+            }],
+            workers: Vec::new(),
+            updated_at: 1,
+        });
+        let service = TransferService::with_cache(store.clone(), cache, Duration::from_secs(60));
+        let state = RestState::new(service);
+
+        let make_request = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                "application/json".parse().unwrap(),
+            );
+            let body = Bytes::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "source_path": "s3://bucket/dir/a.parquet",
+                    "submitter": "tester"
+                }))
+                .unwrap(),
+            );
+            (Query(StdHashMap::new()), headers, body)
+        };
+
+        let (query, headers, body) = make_request();
+        let response = submit_job(State(state.clone()), query, headers, body)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        let (query, headers, body) = make_request();
+        let response = submit_job(State(state.clone()), query, headers, body)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let jobs = store.list_active_transfers().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].target_path, "/data/dir/a.parquet");
+
+        // A submit storm that exhausts the blocking-pool budget is rejected
+        // instead of queueing indefinitely.
+        let held: Vec<_> = (0..MAX_CONCURRENT_SUBMITS)
+            .map(|_| state.submit_slots.clone().try_acquire_owned().unwrap())
+            .collect();
+        let (query, headers, body) = make_request();
+        let err = submit_job(State(state.clone()), query, headers, body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            err.message.contains("retry shortly"),
+            "unexpected message: {}",
+            err.message
+        );
+        drop(held);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain".parse().unwrap(),
+        );
+        let mut query = StdHashMap::new();
+        query.insert("source_path".to_string(), "s3://bucket/dir".to_string());
+        let err = submit_job(
+            State(state),
+            Query(query),
+            headers,
+            Bytes::from("# no files\n\n"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("file list is empty"));
+    }
+
+    #[tokio::test]
+    async fn submit_job_matches_a_pre_upgrade_file_list_request_id() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::MountInfo;
+        use curvine_runtime::common::Utils;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo {
+                ufs_path: "s3://bucket/dir".to_string(),
+                cv_path: "/data/dir".to_string(),
+                ..Default::default()
+            }],
+            workers: Vec::new(),
+            updated_at: 1,
+        });
+        let service = TransferService::with_cache(store.clone(), cache, Duration::from_secs(60));
+
+        // Reproduce a submit accepted before the digest was versioned: it
+        // persisted the request id built from the "\n"-joined digest.
+        let files = vec![
+            "s3://bucket/dir/a.parquet".to_string(),
+            "s3://bucket/dir/b.parquet".to_string(),
+        ];
+        let base_request_id = TransferCommand::default_client_request_id_with_overwrite(
+            TransferKind::Load,
+            "s3://bucket/dir",
+            "/data/dir",
+            true,
+        );
+        let legacy_request_id = format!("{base_request_id}_files_{}", Utils::md5(files.join("\n")));
+        let mut command = TransferCommand {
+            kind: TransferKind::Load,
+            source_path: "s3://bucket/dir".to_string(),
+            target_path: "/data/dir".to_string(),
+            client_request_id: legacy_request_id.clone(),
+            submitter: "tester".to_string(),
+            tenant: String::new(),
+            options: Default::default(),
+            files: files.clone(),
+        };
+        command.set_overwrite(true);
+        let old_job = service
+            .submit_transfer(SubmitTransferRequest {
+                kind: TransferKind::Load as i32,
+                source_path: command.source_path.clone(),
+                target_path: command.target_path.clone(),
+                client_request_id: legacy_request_id,
+                submitter: command.submitter.clone(),
+                tenant: command.tenant.clone(),
+                command: serde_json::to_vec(&command).unwrap(),
+                protocol_version: Some(2),
+            })
+            .unwrap();
+
+        let state = RestState::new(service);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let body = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "source_path": "s3://bucket/dir",
+                "submitter": "tester",
+                "files": files,
+            }))
+            .unwrap(),
+        );
+        let response = submit_job(State(state), Query(StdHashMap::new()), headers, body)
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let jobs = store.list_active_transfers().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, old_job.job_id);
+    }
+
+    #[tokio::test]
+    async fn submit_job_unmounted_source_returns_bad_request() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::MountInfo;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo {
+                ufs_path: "s3://bucket/dir".to_string(),
+                cv_path: "/data/dir".to_string(),
+                ..Default::default()
+            }],
+            workers: Vec::new(),
+            updated_at: 1,
+        });
+        let service = TransferService::with_cache(store, cache, Duration::from_secs(60));
+        let state = RestState::new(service);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let body = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "source_path": "s3://other-bucket/a.parquet",
+                "submitter": "tester"
+            }))
+            .unwrap(),
+        );
+
+        let err = submit_job(State(state), Query(StdHashMap::new()), headers, body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(
+            err.message.contains("No mount found"),
+            "unexpected message: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_job_with_an_unavailable_mount_snapshot_is_not_a_bad_request() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_net::net::InetAddr;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        // No snapshot yet and no reachable master: the refresh this triggers
+        // fails fast on the closed port, which is the transient case.
+        let mut conf = ClusterConf::default();
+        conf.client.master_addrs = vec![InetAddr::new("127.0.0.1", 1)];
+        conf.client.rpc_retry_max_duration_ms = 1;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(conf, rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        let service = TransferService::with_cache(store, cache, Duration::from_secs(60));
+        let state = RestState::new(service);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let body = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "source_path": "s3://bucket/a.parquet",
+                "submitter": "tester"
+            }))
+            .unwrap(),
+        );
+
+        let err = submit_job(State(state), Query(StdHashMap::new()), headers, body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            !err.message.contains("No mount found"),
+            "an unavailable snapshot must not be reported as an unmounted source: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn list_mounts_returns_paths_without_properties() {
+        use std::time::Duration;
+
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::MountInfo;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        let mut properties = std::collections::HashMap::new();
+        properties.insert("custom.property".to_string(), "property-value".to_string());
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo {
+                ufs_path: "s3://bucket/dir".to_string(),
+                cv_path: "/data/dir".to_string(),
+                mount_id: 7,
+                properties,
+                ..Default::default()
+            }],
+            workers: Vec::new(),
+            updated_at: 1,
+        });
+        let service = TransferService::with_cache(store, cache, Duration::from_secs(60));
+        let Json(mounts) = list_mounts(State(RestState::new(service))).await.unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].mount_id, 7);
+        assert_eq!(mounts[0].ufs_path, "s3://bucket/dir");
+        assert_eq!(mounts[0].cv_path, "/data/dir");
+        let json = serde_json::to_value(&mounts).unwrap();
+        assert!(json[0].get("properties").is_none());
+    }
+
+    #[tokio::test]
+    async fn list_mounts_without_cluster_cache_is_unavailable() {
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let service = TransferService::new(store);
+        let err = list_mounts(State(RestState::new(service)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]
