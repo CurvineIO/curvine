@@ -1796,7 +1796,8 @@ impl MasterFilesystem {
         // return above still hands out the existing block.
         let settle_blocks = WorkerManager::settle_snapshot(&commit_blocks);
         // Guard first: a rejected call must keep the block releasable.
-        let dropped = self.drop_quarantined_locations(&mut commit_blocks)?;
+        let dropped =
+            self.drop_quarantined_locations(&mut commit_blocks, file.replicas as usize)?;
         self.forget_pre_alloc(commit_blocks.iter().map(|v| v.block_id));
         let located = self.allocate_block(
             &mut fs_dir,
@@ -1934,7 +1935,13 @@ impl MasterFilesystem {
     /// reads; their later live report adds the location). Returns the blocks
     /// that lost one, for repair; a block left with none is rejected.
     /// Caller holds `fs_dir`; `worker_manager` is taken under it.
-    fn drop_quarantined_locations(&self, commit_blocks: &mut [CommitBlock]) -> FsResult<Vec<i64>> {
+    /// `min_replicas` is the file's configured replica count, reported as-is
+    /// on rejection.
+    fn drop_quarantined_locations(
+        &self,
+        commit_blocks: &mut [CommitBlock],
+        min_replicas: usize,
+    ) -> FsResult<Vec<i64>> {
         // TODO(perf): atomic marker count to skip the lock when nothing is quarantined.
         let wm = self.worker_manager.read();
         let mut dropped = Vec::new();
@@ -1943,26 +1950,31 @@ impl MasterFilesystem {
             if quarantined.is_empty() {
                 continue;
             }
-            let before = commit.locations.len();
+            let removed: Vec<u32> = commit
+                .locations
+                .iter()
+                .filter(|loc| quarantined.contains(&loc.worker_id))
+                .map(|loc| loc.worker_id)
+                .collect();
+            if removed.is_empty() {
+                continue;
+            }
             commit
                 .locations
                 .retain(|loc| !quarantined.contains(&loc.worker_id));
-            if commit.locations.len() == before {
-                continue;
-            }
             if commit.locations.is_empty() {
                 // Typed for a client retry policy.
                 return Err(
-                    FsError::min_replicas_not_met(1, 0, commit.block_id).ctx(format!(
+                    FsError::min_replicas_not_met(min_replicas, 0, commit.block_id).ctx(format!(
                         "committed only on quarantined workers {:?}",
-                        quarantined
+                        removed
                     )),
                 );
             }
             // Repeats per flush while the marker stands, so info.
             info!(
-                "commit of block {} named quarantined workers {:?}; locations not added",
-                commit.block_id, quarantined
+                "commit of block {} dropped quarantined workers {:?}; locations not added",
+                commit.block_id, removed
             );
             dropped.push(commit.block_id);
         }
@@ -2003,7 +2015,10 @@ impl MasterFilesystem {
         let mut inode = Self::resolve_file_inode(&fs_dir, path, inode_id)?;
         // Snapshot before the filter: a dropped worker still holds the bytes.
         let settle_blocks = WorkerManager::settle_snapshot(&commit_blocks);
-        let dropped = self.drop_quarantined_locations(&mut commit_blocks)?;
+        let dropped = self.drop_quarantined_locations(
+            &mut commit_blocks,
+            inode.as_file_ref()?.replicas as usize,
+        )?;
         if self.conf.read_cache_reservation_enabled {
             let mut tracker = self.cache_creation_tracker();
             // Complete/flush can update block metadata even on a closed inode.
