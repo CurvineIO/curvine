@@ -103,11 +103,10 @@ impl LsCommand {
                 if *path_only {
                     if *recursive {
                         for status in client.glob_status(&path).await? {
+                            println!("{}", status.path);
                             if status.is_dir {
                                 let dir = CurvineURI::new(&status.path)?;
                                 list_paths_recursive(&client, &dir).await?;
-                            } else {
-                                println!("{}", status.path);
                             }
                         }
                     } else {
@@ -140,11 +139,16 @@ impl LsCommand {
                 let mut files = if *recursive {
                     let mut out = Vec::new();
                     for status in client.glob_status(&path).await? {
-                        if status.is_dir {
-                            let dir = CurvineURI::new(&status.path)?;
-                            out.extend(list_files_recursive(&client, &dir).await?);
+                        let dir = if status.is_dir {
+                            Some(CurvineURI::new(&status.path)?)
                         } else {
-                            out.push(status);
+                            None
+                        };
+                        // The starting level is part of a recursive listing;
+                        // `list_files_recursive` only yields strict descendants.
+                        out.push(status);
+                        if let Some(dir) = dir {
+                            out.extend(list_files_recursive(&client, &dir).await?);
                         }
                     }
                     out
