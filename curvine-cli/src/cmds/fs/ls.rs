@@ -96,43 +96,79 @@ impl LsCommand {
                 long_format,
             } => {
                 let path = CurvineURI::new(path)?;
+                // Metacharacters mean a pattern; a literal name containing one
+                // is spelled with backslash escapes (`run\[1\]`).
 
-                // Handle path-only mode
+                // Handle path-only mode. `glob_status` treats a literal path
+                // as `list_status` (children) and a pattern as its matches.
                 if *path_only {
+                    let matched = client.glob_status(&path).await?;
                     if *recursive {
-                        // Recursive path-only listing
-                        list_paths_recursive(&client, &path).await?;
+                        for status in matched {
+                            if status.is_dir {
+                                let dir = CurvineURI::new(&status.path)?;
+                                list_paths_recursive(&client, &dir).await?;
+                            } else {
+                                println!("{}", status.path);
+                            }
+                        }
                     } else {
-                        // Single level path-only listing
-                        let files = client.list_status(&path).await?;
-                        for file in files {
+                        for file in matched {
                             println!("{}", file.path);
                         }
                     }
                     return Ok(());
                 }
 
-                // Handle directory-only mode (treat directories as files)
+                // Handle directory-only mode (treat directories as files).
+                // This is the only mode where a literal path and a pattern
+                // differ in *kind*: a literal path prints the entry itself,
+                // while `glob_status` would list its children.
                 if *directory {
-                    let status = client.get_status(&path).await?;
-                    if status.is_dir {
-                        let config = PrintConfig {
-                            human_readable: *human_readable,
-                            hide_non_printable: *hide_non_printable,
-                            atime: *atime,
-                            long_format: *long_format,
-                            display_path: status.path.clone(),
-                        };
-                        print_file_entry(&status, &path, &client, &config).await?;
+                    let raw = path.path();
+                    if curvine_fs_api::glob::is_glob_pattern(raw) {
+                        for status in client.glob_status(&path).await? {
+                            let config = PrintConfig {
+                                human_readable: *human_readable,
+                                hide_non_printable: *hide_non_printable,
+                                atime: *atime,
+                                long_format: *long_format,
+                                display_path: status.path.clone(),
+                            };
+                            print_file_entry(&status, &path, &client, &config).await?;
+                        }
+                    } else {
+                        let literal = CurvineURI::new(curvine_fs_api::glob::unescape_glob(raw))?;
+                        let status = client.get_status(&literal).await?;
+                        if status.is_dir {
+                            let config = PrintConfig {
+                                human_readable: *human_readable,
+                                hide_non_printable: *hide_non_printable,
+                                atime: *atime,
+                                long_format: *long_format,
+                                display_path: status.path.clone(),
+                            };
+                            print_file_entry(&status, &path, &client, &config).await?;
+                        }
                     }
                     return Ok(());
                 }
 
-                // Regular listing
+                // Regular listing. `glob_status` delegates a literal path to
+                // `list_status` (children), and expands a pattern.
                 let mut files = if *recursive {
-                    list_files_recursive(&client, &path).await?
+                    let mut out = Vec::new();
+                    for status in client.glob_status(&path).await? {
+                        if status.is_dir {
+                            let dir = CurvineURI::new(&status.path)?;
+                            out.extend(list_files_recursive(&client, &dir).await?);
+                        } else {
+                            out.push(status);
+                        }
+                    }
+                    out
                 } else {
-                    client.list_status(&path).await?
+                    client.glob_status(&path).await?
                 };
 
                 if files.is_empty() {

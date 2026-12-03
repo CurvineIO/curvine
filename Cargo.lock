@@ -2333,6 +2333,7 @@ dependencies = [
  "curvine-proto",
  "curvine-runtime",
  "futures",
+ "glob",
  "hyper 1.13.0",
  "libc",
  "num_enum",

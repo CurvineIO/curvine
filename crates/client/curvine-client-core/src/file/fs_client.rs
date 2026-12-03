@@ -526,6 +526,24 @@ impl FsClient {
         Ok(res)
     }
 
+    /// Expands a glob pattern into matching paths and lists every match.
+    pub async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        let header = ListStatusRequest {
+            path: path.encode(),
+            need_location: false,
+        };
+
+        let rep_header: ListStatusResponse = self.rpc(RpcCode::GlobStatus, header).await?;
+
+        let res = rep_header
+            .statuses
+            .into_iter()
+            .map(ProtoUtils::file_status_from_pb)
+            .collect();
+
+        Ok(res)
+    }
+
     pub async fn list_options(&self, path: &Path, options: ListOptions) -> FsResult<ListResult> {
         let header = ListOptionsRequest {
             path: path.encode(),

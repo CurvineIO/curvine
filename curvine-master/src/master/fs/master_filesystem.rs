@@ -32,7 +32,6 @@ use crate::master::meta::{
 use crate::master::fs::state::{monotonic_ms, ClientSession, SessionHeartbeat, SessionMap};
 use crate::master::fs::worker_manager::WorkerManager;
 use crate::master::fs::{DeleteResult, PurgeStop};
-use crate::master::meta::parse_glob_pattern;
 use crate::master::meta::store::OwnerKind;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
 use crate::master::{Master, MasterMonitor, SyncFsDir, SyncSessionMap, SyncWorkerManager};
@@ -1393,25 +1392,37 @@ impl MasterFilesystem {
         Ok(inp.get_last_inode().is_some())
     }
 
+    /// Lists a directory by its literal path. Glob metacharacters (`*`, `?`,
+    /// `[`) are file-name characters here; use [`Self::glob_status`] to expand
+    /// a pattern.
     pub fn list_status<T: AsRef<str>>(&self, path: T) -> FsResult<Vec<FileStatus>> {
         let fs_dir = self.fs_dir.read();
-        let (is_glob_pattern, _) = parse_glob_pattern(path.as_ref());
-        if is_glob_pattern {
-            let paths = Self::resolve_path_by_glob_pattern(&fs_dir, path.as_ref())?;
-            let mut all_statuses = Vec::new();
-            for path in &paths {
-                if trash::is_staging_path(path.path()) {
-                    continue;
-                }
-                let statuses = fs_dir.list_status(path)?;
-                all_statuses.extend(Self::hide_pending(path.path(), statuses));
-            }
-            Ok(all_statuses)
-        } else {
-            let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
-            let statuses = fs_dir.list_status(&inp)?;
-            Ok(Self::hide_pending(inp.path(), statuses))
+        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        let statuses = fs_dir.list_status(&inp)?;
+        Ok(Self::hide_pending(inp.path(), statuses))
+    }
+
+    /// Expands a glob pattern and lists every match. This is the explicit
+    /// pattern entry point; `list_status`/`list_options` stay literal. A path
+    /// without a pattern is exactly [`Self::list_status`], including its
+    /// `FileNotFound` for a missing path and an empty listing for an empty dir.
+    pub fn glob_status<T: AsRef<str>>(&self, path: T) -> FsResult<Vec<FileStatus>> {
+        let path = path.as_ref();
+        let (is_pattern, _, literal) = curvine_fs_api::glob::parse_glob(path);
+        if !is_pattern {
+            return self.list_status(literal);
         }
+        let fs_dir = self.fs_dir.read();
+        let paths = Self::resolve_path_by_glob_pattern(&fs_dir, path)?;
+        let mut all_statuses = Vec::new();
+        for path in &paths {
+            if trash::is_staging_path(path.path()) {
+                continue;
+            }
+            let statuses = fs_dir.list_status(path)?;
+            all_statuses.extend(Self::hide_pending(path.path(), statuses));
+        }
+        Ok(all_statuses)
     }
 
     fn list_options_at(
@@ -1442,31 +1453,16 @@ impl MasterFilesystem {
         Ok(ListResult { statuses, has_more })
     }
 
-    /// List a directory by its literal path. Unlike [`Self::list_status`], glob
-    /// metacharacters in `path` are file-name characters, not a pattern.
-    pub(crate) fn list_options_literal<T: AsRef<str>>(
-        &self,
-        path: T,
-        opts: ListOptions,
-    ) -> FsResult<ListResult> {
-        let fs_dir = self.fs_dir.read();
-        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
-        Self::list_options_at(&fs_dir, &inp, &opts)
-    }
-
     /// Lists one page plus whether more entries follow it. The page can be
     /// shorter than `limit` when `/.Trash` staging dirs were hidden, so callers
     /// cannot infer the end from its length; `has_more` answers it.
+    ///
+    /// Like [`Self::list_status`], the path is literal: glob metacharacters are
+    /// file-name characters, not a pattern (use [`Self::glob_status`]).
     pub fn list_options<T: AsRef<str>>(&self, path: T, opts: ListOptions) -> FsResult<ListResult> {
-        let path = path.as_ref();
         let fs_dir = self.fs_dir.read();
-        let (is_glob_pattern, _) = parse_glob_pattern(path);
-        if is_glob_pattern {
-            err_box!("list_options does not support glob pattern, path {}", path)
-        } else {
-            let inp = Self::resolve_path(&fs_dir, path)?;
-            Self::list_options_at(&fs_dir, &inp, &opts)
-        }
+        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        Self::list_options_at(&fs_dir, &inp, &opts)
     }
 
     /// Resolves a client-supplied path. `/.Trash/.pending` and
@@ -6564,17 +6560,26 @@ mod tests {
     }
 
     #[test]
-    fn list_options_literal_does_not_expand_glob() {
+    fn list_status_and_options_are_literal_but_glob_status_expands() {
         let fs = test_fs("literal-list");
         fs.mkdir("/data/run[1]", true).unwrap();
         fs.create("/data/run1/child.log", true).unwrap();
 
+        // `[` is a file-name character for the literal listing APIs.
+        assert!(fs.list_status("/data/run[1]").unwrap().is_empty());
         assert!(fs
-            .list_options_literal("/data/run[1]", ListOptions::default())
+            .list_options("/data/run[1]", ListOptions::default())
             .unwrap()
             .statuses
             .is_empty());
-        assert_eq!(fs.list_status("/data/run[1]").unwrap().len(), 1);
+
+        // The explicit glob entry point treats `[1]` as a character class.
+        let globbed = fs.glob_status("/data/run[1]").unwrap();
+        assert_eq!(globbed.len(), 1);
+        assert!(globbed[0].path.ends_with("run1/child.log"));
+
+        // An escaped metacharacter is the literal name: the empty `run[1]` dir.
+        assert!(fs.glob_status("/data/run\\[1\\]").unwrap().is_empty());
     }
 
     // A full `/.Trash` page must still return `limit` visible entries even though
@@ -7494,7 +7499,7 @@ mod tests {
                 .statuses,
         );
         assert_eq!(listed.len(), 1, "got {:?}", listed);
-        let globbed = names(fs.list_status("/.Trash/*").unwrap());
+        let globbed = names(fs.glob_status("/.Trash/*").unwrap());
         assert!(
             globbed.iter().all(|n| n != "a.log"),
             "glob must not descend into .pending: {:?}",

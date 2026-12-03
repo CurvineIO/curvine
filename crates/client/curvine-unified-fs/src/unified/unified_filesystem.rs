@@ -1500,6 +1500,23 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
         self.track("ListStatus", path.path(), "", fut).await
     }
 
+    /// Expands a glob pattern into matching Curvine paths. Mounted UFS paths
+    /// are listed literally (they were never globbed); a pattern under a mount
+    /// is an error instead of silently listing a literal object name.
+    async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        let fut = async {
+            match self.get_mount(path, RpcCode::ListStatus).await? {
+                None => self.cv.glob_status(path).await,
+                Some((ufs_path, _)) => err_box!(
+                    "glob patterns apply to Curvine paths; {} resolves to UFS path {}",
+                    path.path(),
+                    ufs_path.path()
+                ),
+            }
+        };
+        self.track("GlobStatus", path.path(), "", fut).await
+    }
+
     async fn list_status_bytes(&self, path: &Path) -> FsResult<BytesMut> {
         let fut = async {
             match self.get_mount_checked(path, RpcCode::ListStatus).await? {

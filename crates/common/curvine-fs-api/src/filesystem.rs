@@ -58,6 +58,12 @@ pub trait FileSystem<Writer, Reader> {
 
     fn list_status(&self, path: &Path) -> impl Future<Output = FsResult<Vec<FileStatus>>>;
 
+    /// Expands a glob pattern into matching paths. The default rejects it:
+    /// only filesystems with pattern support override this.
+    fn glob_status(&self, _path: &Path) -> impl Future<Output = FsResult<Vec<FileStatus>>> {
+        async move { err_box!("glob_status is not supported") }
+    }
+
     fn list_status_bytes(&self, path: &Path) -> impl Future<Output = FsResult<BytesMut>> {
         async move {
             let statuses = self.list_status(path).await?;

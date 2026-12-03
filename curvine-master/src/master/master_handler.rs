@@ -98,6 +98,7 @@ impl MasterHandler {
             code,
             RpcCode::FileStatus
                 | RpcCode::ListStatus
+                | RpcCode::GlobStatus
                 | RpcCode::Exists
                 | RpcCode::GetBlockLocations
                 | RpcCode::ListOptions
@@ -172,6 +173,7 @@ impl MasterHandler {
             RpcCode::OpenFile => self.retry_check_open_file(ctx),
             RpcCode::FileStatus => self.file_status(ctx),
             RpcCode::ListStatus => self.list_status(ctx),
+            RpcCode::GlobStatus => self.glob_status(ctx),
             RpcCode::Exists => self.exists(ctx),
             RpcCode::GetBlockLocations => self.get_block_locations(ctx),
             RpcCode::ListOptions => self.list_options(ctx),
@@ -710,6 +712,20 @@ impl MasterHandler {
 
     fn process_list_status(fs: MasterFilesystem, path: String) -> FsResult<Vec<FileStatus>> {
         fs.list_status(&path)
+    }
+
+    pub fn glob_status(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: ListStatusRequest = ctx.parse_header()?;
+        ctx.set_audit(Some(header.path.to_string()), None);
+
+        let list = self.fs.glob_status(&header.path)?;
+        let res = list
+            .into_iter()
+            .map(ProtoUtils::file_status_to_pb)
+            .collect();
+
+        let rep_header = ListStatusResponse { statuses: res };
+        ctx.response(rep_header)
     }
 
     // The add block internally determines whether it is a retry request.
@@ -1890,6 +1906,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::Free => self.retry_check_free(ctx),
                 RpcCode::Rename => self.retry_check_rename(ctx),
                 RpcCode::ListStatus => self.list_status(ctx),
+                RpcCode::GlobStatus => self.glob_status(ctx),
                 RpcCode::ListOptions => self.list_options(ctx),
                 RpcCode::GetBlockLocations => self.get_block_locations(ctx),
                 RpcCode::GetFileBlockDetails => self.get_file_block_details(ctx),
