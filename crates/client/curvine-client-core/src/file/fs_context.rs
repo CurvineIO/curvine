@@ -505,13 +505,12 @@ impl FsContext {
     }
 
     pub fn start_clean_task(context: &Arc<FsContext>, pool: Arc<BlockClientPool>) {
-        let metric_report_enable = context.conf.client.metric_report_enable;
         let interval = Duration::from_millis(context.conf.client.clean_task_interval_ms);
         let context = Arc::downgrade(context);
 
         if let Some(strong_context) = context.upgrade() {
             strong_context.clone_runtime().spawn(async move {
-                Self::run_clean_task(context, pool, metric_report_enable, interval).await;
+                Self::run_clean_task(context, pool, interval).await;
             });
         }
     }
@@ -519,7 +518,6 @@ impl FsContext {
     async fn run_clean_task(
         context: Weak<FsContext>,
         pool: Arc<BlockClientPool>,
-        metric_report_enable: bool,
         interval: std::time::Duration,
     ) {
         let mut interval = tokio::time::interval(interval);
@@ -528,19 +526,16 @@ impl FsContext {
 
             pool.clear_idle_conn();
 
-            if metric_report_enable {
-                let Some(context) = context.upgrade() else {
-                    return;
-                };
-                if let Err(e) = Self::metrics_report(&context).await {
-                    warn!("metrics report: {}", e);
-                }
-            } else if context.strong_count() == 0 {
+            if context.strong_count() == 0 {
                 return;
             }
         }
     }
 
+    // Client metric reporting is disabled because the master kept per-client
+    // gauge series, so its metric set grew with the client count (#2750). Kept
+    // for a future bounded re-enablement.
+    #[allow(dead_code)]
     async fn metrics_report(context: &Arc<FsContext>) -> FsResult<()> {
         let (metrics, watermarks) = ClientMetrics::encode()?;
         FsClient::new(context.clone())
