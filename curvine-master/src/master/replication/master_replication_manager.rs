@@ -495,6 +495,21 @@ impl MasterReplicationManager {
         target_worker_id: WorkerId,
         target_session_id: &str,
     ) -> CommonResult<()> {
+        // Reject stale sessions before invalidating current full-report state.
+        if !self
+            .worker_manager
+            .read()
+            .get_worker(target_worker_id)
+            .is_some_and(|worker| worker.worker_session_id == target_session_id)
+        {
+            warn!(
+                "prepare refusal for block {} by worker {} ignored: target session changed",
+                block_id, target_worker_id
+            );
+            self.cancel_known_inactive_attempt(block_id, attempt_id);
+            return Ok(());
+        }
+
         // Do this before fs_dir/worker_manager locks. reconcile_full_block_report
         // holds full_block_reconciles first and may acquire those locks afterward.
         self.fs.invalidate_full_block_state(target_worker_id);
@@ -516,8 +531,7 @@ impl MasterReplicationManager {
                 return Ok(());
             }
 
-            // Session/lock re-check follows the earlier invalidation: the worker
-            // may re-register while invalidation was acquiring the reconcile lock.
+            // The worker may re-register while invalidation waits for the reconcile lock.
             let live = match fs_dir.block_inode_state(block_id) {
                 Ok(BlockInodeState::File) => Some(true),
                 Ok(_) => Some(false),

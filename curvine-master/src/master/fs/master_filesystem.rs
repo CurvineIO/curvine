@@ -7518,8 +7518,8 @@ mod tests {
         );
     }
 
-    /// Prepare refusal invalidation must precede fs_dir/worker_manager lock
-    /// acquisition, so it cannot invert the reconcile generation lock order.
+    /// Refusal must invalidate before taking fs_dir/worker_manager locks;
+    /// a reintroduced lock-order deadlock must fail instead of hanging the test.
     #[test]
     fn prepare_refusal_invalidates_before_reconcile_lock_and_does_not_wait() {
         let fs = Arc::new(test_fs("prepare-refusal-lock-order"));
@@ -7549,21 +7549,35 @@ mod tests {
             std::thread::yield_now();
         }
 
+        let (done_tx, done_rx) = mpsc::channel();
         let manager_a = manager.clone();
         let refusal = std::thread::spawn(move || {
-            manager_a.on_prepare_refused(
+            let result = manager_a.on_prepare_refused(
                 block_id,
                 &attempt_id,
                 200,
                 &manager_a.worker_session_for_test(200),
-            )
+            );
+            // A deadlock prevents this send; recv_timeout turns it into a failure.
+            let _ = done_tx.send(result);
         });
+
+        // Let the refusal enter a possible lock cycle before releasing reconcile.
+        let poll_deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < poll_deadline {
+            if fs.fs_dir.try_write().is_err() || fs.worker_manager.try_write().is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         release.send(()).unwrap();
 
-        let joined = refusal.join();
-        assert!(joined.is_ok(), "Prepare refusal deadlocked or panicked");
-        joined.unwrap().unwrap();
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Prepare refusal deadlocked: on_prepare_refused never returned");
+        result.unwrap();
+        refusal.join().unwrap();
 
         reconcile.join().unwrap();
         assert_eq!(
