@@ -22,7 +22,7 @@ use curvine_error::FsResult;
 use curvine_fs_api::{self, CurvineURI, Path};
 use curvine_model::{MkdirOpts, MountInfo, MountOptions, WriteType};
 use curvine_ufs_api::S3Conf;
-use log::info;
+use log::{info, warn};
 use std::sync::Arc;
 
 pub struct MountManager {
@@ -231,6 +231,8 @@ impl MountManager {
             Self::check_bind_no_ufs_overrides(&update)?;
         }
         let existing_write_type = existing.write_type;
+        let existing_properties = existing.properties.clone();
+        let existing_provider = existing.provider;
         let mut merged = existing.merge_with(update);
         Self::normalize_mount_config(&mut merged, self.master_fs.conf.s3_allow_env_credentials)?;
         // A write-type change would strand the existing inode/cache policy
@@ -255,7 +257,28 @@ impl MountManager {
         // the merge, before the table changes.
         Self::check_bind_write_type(&self.mount_table, &merged)?;
 
-        self.mount_table.update_mount(merged)
+        self.mount_table.update_mount(merged.clone())?;
+        // A view copied the source's UFS connection when it was bound; a
+        // credential/provider rotation on the source must reach the views too,
+        // or every stat through them keeps presenting the revoked credentials.
+        if merged.bind_of.is_none()
+            && (merged.properties != existing_properties || merged.provider != existing_provider)
+        {
+            for view_id in self.mount_table.view_dependents(merged.mount_id)? {
+                let mut view = self.mount_table.get_mount_info_by_id(view_id)?;
+                if view.properties != merged.properties || view.provider != merged.provider {
+                    view.properties = merged.properties.clone();
+                    view.provider = merged.provider;
+                    if let Err(err) = self.mount_table.update_mount(view) {
+                        warn!(
+                            "updated source mount {}, but failed to refresh view {}: {}",
+                            merged.cv_path, view_id, err
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A bind view only overrides policy; its UFS connection is the source's.

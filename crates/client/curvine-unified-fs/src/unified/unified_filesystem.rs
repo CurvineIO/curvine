@@ -266,7 +266,30 @@ impl UnifiedFileSystem {
         rpc_code: RpcCode,
     ) -> FsResult<Option<(Path, Arc<MountValue>)>> {
         match self.get_mount(path, rpc_code).await? {
-            Some(v) if v.1.info.is_cache_mode() => Ok(Some(v)),
+            Some((ufs_path, mount)) if mount.info.is_cache_mode() => {
+                // A cache-mode mutation writes the UFS object directly, so the
+                // master's later rejection cannot undo it. When this op runs
+                // through a writable view, refresh the mount first: another
+                // client may have turned the view read-only, and the cached
+                // record would still allow the write.
+                if mount.info.bind_of.is_some() && mount.info.access_mode.is_read_write() {
+                    self.mount_cache.check_update(self, true).await?;
+                    match self.get_mount(path, rpc_code).await? {
+                        Some((fresh_path, fresh)) if fresh.info.is_cache_mode() => {
+                            if fresh.info.access_mode.is_read_only() {
+                                return err_ext!(FsError::read_only_msg(format!(
+                                    "write through read-only bind view {}",
+                                    fresh.info.cv_path
+                                )));
+                            }
+                            Ok(Some((fresh_path, fresh)))
+                        }
+                        _ => Ok(None),
+                    }
+                } else {
+                    Ok(Some((ufs_path, mount)))
+                }
+            }
             _ => Ok(None),
         }
     }

@@ -602,6 +602,7 @@ impl MasterFilesystem {
         mode: DeleteMode,
     ) -> FsResult<(DeleteResult, Option<String>)> {
         self.check_mount_write(path)?;
+        self.reject_bind_root_mutation(path)?;
         let inp = self.resolve_path(fs_dir, path)?;
 
         // Removing the root would orphan every trashed entry. Entries below it
@@ -996,6 +997,7 @@ impl MasterFilesystem {
 
     pub fn free<T: AsRef<str>>(&self, path: T, recursive: bool) -> FsResult<FreeResult> {
         self.check_mount_write(path.as_ref())?;
+        self.reject_bind_root_mutation(path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
         self.check_mount_write(path.as_ref())?;
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
@@ -1025,6 +1027,8 @@ impl MasterFilesystem {
         let mut fs_dir = self.fs_dir.write();
         self.check_mount_write(src)?;
         self.check_mount_write(dst)?;
+        self.reject_bind_root_mutation(src)?;
+        self.reject_bind_root_mutation(dst)?;
         let src_inp = self.resolve_path(&fs_dir, src)?;
         let dst_inp = self.resolve_path(&fs_dir, dst)?;
 
@@ -1573,6 +1577,28 @@ impl MasterFilesystem {
     /// Reject a mutation addressed through a read-only bind view. Keyed on the
     /// original path (before canonicalization), so a direct write to the source
     /// stays allowed and only the view's policy applies.
+    /// Deleting, renaming or freeing a bind view's root would operate on the
+    /// shared source tree (and, in fs_mode, its UFS root). Require unmounting
+    /// the view instead.
+    fn reject_bind_root_mutation(&self, path: &str) -> FsResult<()> {
+        let parsed = curvine_fs_api::Path::from_str(path)?;
+        if !parsed.is_cv() {
+            return Ok(());
+        }
+        let Some(mnt) = self.mount_table.covering_mount(&parsed)? else {
+            return Ok(());
+        };
+        if mnt.bind_of.is_some()
+            && curvine_fs_api::Path::from_str(&mnt.cv_path)?.path() == parsed.path()
+        {
+            return err_box!(
+                "{} is a bind view root; unmount the view instead",
+                mnt.cv_path
+            );
+        }
+        Ok(())
+    }
+
     fn check_mount_write(&self, path: &str) -> FsResult<()> {
         let parsed = curvine_fs_api::Path::from_str(path)?;
         if !parsed.is_cv() {
