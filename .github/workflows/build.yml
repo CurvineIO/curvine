@@ -540,6 +540,9 @@ jobs:
         run: |
           cargo test -p curvine-server --test follower_runtime_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
 
+      - name: Real io_uring worker reads and writes
+        run: bash curvine-tests/benchmark/test-worker-io-uring.sh
+
       # This suite is the only merge gate for the no-snapshot metadata rebuild;
       # without this step it runs only in the daily coverage workflow. Serial
       # execution keeps the restart cases from contending on the RocksDB lock.
