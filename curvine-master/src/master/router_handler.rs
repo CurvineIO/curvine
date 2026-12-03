@@ -766,7 +766,18 @@ fn free_path(instance: &MasterRouterHandler, path: &str, recursive: bool) -> FsR
         .get_mount_info(&FsPath::from_str(path)?)?;
     match mount {
         Some(mount) if mount.is_cache_mode() => free_cache_mode(instance, path, &mount, recursive),
-        _ => instance.fs.free(path, recursive),
+        _ => {
+            // Outside a cache-mode mount this only releases cached blocks, so a
+            // non-recursive directory free is a no-op that would report
+            // success. Reject it like `/api/fs/free` instead.
+            let status = instance.fs.file_status(path)?;
+            if status.is_dir && !recursive {
+                return Err(FsError::invalid_argument(
+                    "directory requires recursive=true",
+                ));
+            }
+            instance.fs.free(path, recursive)
+        }
     }
 }
 
@@ -902,7 +913,14 @@ async fn mount(
     if req.cv_path.trim().is_empty() {
         return err_box!("Curvine path cannot be empty");
     }
-    let cv_path = FsPath::from_str(&req.cv_path)?;
+    // The mount table is keyed by the exact string while every reader
+    // normalizes first, so store the canonical spelling: a non-canonical path
+    // would create a mount that no lookup can ever resolve.
+    let cv_path_text = normalize_cv_path(&req.cv_path).map_err(FsError::invalid_argument)?;
+    if cv_path_text == "/" {
+        return err_box!("refusing to mount at /");
+    }
+    let cv_path = FsPath::from_str(&cv_path_text)?;
     // Only a create needs a UFS path; an update keeps the stored one.
     let ufs_path_text = req.ufs_path.as_deref().unwrap_or("").trim();
 
@@ -915,7 +933,7 @@ async fn mount(
         let opts = mount_options(&req);
         instance
             .mount_manager
-            .mount(None, &req.cv_path, ufs_path_text, &opts)?;
+            .mount(None, &cv_path_text, ufs_path_text, &opts)?;
         let info = instance.mount_manager.get_mount_info(&cv_path)?;
         return Ok(Json(json!({ "mount": info.map(masked_mount_info) })));
     }
@@ -924,6 +942,8 @@ async fn mount(
         return err_box!("UFS path cannot be empty");
     }
     let ufs_path = FsPath::from_str(ufs_path_text)?;
+    // Same normalized spelling the sibling `/api/mounts` stores.
+    let ufs_uri = ufs_path.encode_uri();
     if req.check_path_consist.unwrap_or(true) && ufs_path.authority_path() != cv_path.path() {
         return err_box!(
             "UFS and Curvine paths must match (check_path_consist). UFS: {}, Curvine: {}",
@@ -936,7 +956,7 @@ async fn mount(
     // Canonicalize properties and apply the credential gate before probing, so
     // the probe uses the same configuration the stored mount will use and an
     // environment-resolved S3 credential is refused before any UFS access.
-    let mut probe_info = opts.clone().to_info(0, &req.cv_path, ufs_path_text);
+    let mut probe_info = opts.clone().to_info(0, &cv_path_text, &ufs_uri);
     instance
         .mount_manager
         .validate_mount_config(&mut probe_info)?;
@@ -965,7 +985,7 @@ async fn mount(
 
     instance
         .mount_manager
-        .mount(None, &req.cv_path, ufs_path_text, &opts)?;
+        .mount(None, &cv_path_text, &ufs_uri, &opts)?;
     let info = instance.mount_manager.get_mount_info(&cv_path)?;
     Ok(Json(json!({ "mount": info.map(masked_mount_info) })))
 }
@@ -1394,6 +1414,51 @@ worker_num{tag=\"lost\"} 1
         assert_eq!(response.status(), StatusCode::OK);
     }
 
+    #[tokio::test]
+    async fn free_rejects_a_non_recursive_directory() {
+        let handler = web_gate_handler(true);
+        handler.fs.create("/data/file.log", true).unwrap();
+        let router = handler.router();
+
+        // Outside a cache-mode mount this would only release the directory's
+        // own blocks, so it is rejected instead of reporting a no-op success.
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/free")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"/data"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        let text = value["message"].as_str().unwrap_or_default();
+        assert!(
+            text.starts_with("directory requires recursive=true"),
+            "{text}"
+        );
+        assert!(handler.fs.exists("/data").unwrap());
+
+        // Recursive is accepted and the metadata stays in this mode.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/free")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"/data","recursive":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(handler.fs.exists("/data").unwrap());
+    }
+
     #[test]
     fn write_allowed_requires_flag_and_leadership() {
         assert!(!write_allowed(false, false));
@@ -1795,6 +1860,31 @@ worker_num{tag=\"lost\"} 1
             .get_mount_info(&FsPath::from_str("/web-mnt-local").unwrap())
             .unwrap();
         assert!(stored.is_some());
+    }
+
+    #[tokio::test]
+    async fn mount_stores_the_canonical_curvine_path() {
+        use curvine_runtime::common::Utils;
+
+        let handler = test_handler(true, true);
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/mnt-canon-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A non-canonical spelling is accepted but stored under the same key
+        // every reader derives, so the mount stays resolvable.
+        let mut req = mount_request("/web-mnt-canon//", &format!("file://{dir}"));
+        req.check_path_consist = Some(false);
+        let Json(res) = call_mount(&handler, req).await.unwrap();
+        assert_eq!(res["mount"]["cv_path"], "/web-mnt-canon");
+
+        let stored = handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-mnt-canon").unwrap())
+            .unwrap();
+        assert!(stored.is_some(), "the canonical key must resolve the mount");
     }
 
     #[tokio::test]
