@@ -19,7 +19,8 @@ use curvine_error::{ErrorKind, FsError};
 use curvine_fs_api::{FileSystem, Path};
 use curvine_model::ProtoUtils;
 use curvine_model::{
-    AccessMode, MountInfo, MountOptions, Provider, StorageType, TtlAction, WriteType,
+    is_sensitive_config_key, AccessMode, MountInfo, MountOptions, Provider, StorageType, TtlAction,
+    WriteType,
 };
 use curvine_proto::display::{
     access_mode_to_str, provider_to_str, storage_type_to_str, ttl_action_to_str, write_type_to_str,
@@ -802,39 +803,6 @@ fn format_mount_detail(mount: &MountInfo) -> String {
     out
 }
 
-fn is_sensitive_config_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-
-    // Structural fields that live under the credential namespace but carry no secret. Showing them
-    // is useful (an operator can confirm which role a mount uses) and safe; anything not listed
-    // here still falls through to the patterns below and is masked.
-    const NON_SECRET: &[&str] = &[
-        "s3.credentials.type",
-        "s3.credentials.role_arn",
-        "s3.credentials.role_session_name",
-        "s3.credentials.external_id",
-        "s3.credentials.disable_config_load",
-        "s3.credentials.disable_ec2_metadata",
-    ];
-    if NON_SECRET.contains(&key.as_str()) {
-        return false;
-    }
-
-    key.contains("credential")
-        || key.contains("secret")
-        || key.contains("token")
-        || key.contains("password")
-        || key.contains("access_key")
-        || key.ends_with(".access")
-        || key.ends_with(".ak")
-        || key.ends_with(".sk")
-        // Credential values consumed by the OpenDAL adapter that do not match the generic
-        // patterns above.
-        || key.contains("api_key")
-        || key.ends_with(".service_account")
-        || key.ends_with(".account_key")
-}
-
 /// Keep an omitted `--read-verify-ufs` from clearing the stored setting on a
 /// master that predates the optional wire field.
 ///
@@ -865,7 +833,7 @@ fn s3_uses_environment_credential(properties: &HashMap<String, String>) -> bool 
 mod tests {
     use super::{
         display_config_value, fill_stored_read_verify_ufs, format_mount_detail,
-        is_sensitive_config_key, s3_uses_environment_credential, MountCommand,
+        s3_uses_environment_credential, MountCommand,
     };
     use clap::Parser;
     use curvine_model::{AccessMode, MountInfo, Provider, TtlAction, WriteType};
@@ -1235,7 +1203,6 @@ mod tests {
             "azure.account_key",
             "fs.adapter.api_key",
         ] {
-            assert!(is_sensitive_config_key(key), "{key} must be masked");
             assert_eq!(display_config_value(key, "value"), "******");
         }
     }
@@ -1251,7 +1218,6 @@ mod tests {
             "s3.credentials.disable_ec2_metadata",
             "s3.endpoint_url",
         ] {
-            assert!(!is_sensitive_config_key(key), "{key} must not be masked");
             assert_eq!(display_config_value(key, "value"), "value");
         }
     }
@@ -1260,7 +1226,7 @@ mod tests {
     fn unknown_credential_keys_stay_masked() {
         // Fail safe: a key the list does not know about is treated as a secret.
         for key in ["s3.credentials.foo", "s3.credentials.token_v2"] {
-            assert!(is_sensitive_config_key(key), "{key} must stay masked");
+            assert_eq!(display_config_value(key, "value"), "******");
         }
     }
 

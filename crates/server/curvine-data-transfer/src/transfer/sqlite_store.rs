@@ -31,8 +31,8 @@ use std::path::Path;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlannedTasks, TransferRequeueUpdate, TransferStore,
-    TransferTaskStateUpdate,
+    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
+    TransferStore, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
@@ -357,6 +357,46 @@ impl TransferStore for SqliteTransferStore {
             )
             .map_err(sqlite_err)?;
         collect_sqlite_rows(rows)
+    }
+
+    fn list_task_progress_page_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_task_id: Option<&str>,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let conn = self.conn.lock();
+        match after_task_id {
+            Some(after) => {
+                let mut stmt = conn.prepare("select job_id, run_id, task_id, attempt_id, source_path, target_path,
+                    worker_id, worker_session_id, source_read_plan_json, report_target_json, state, progress_json,
+                    retry_count, attempt_started_at, last_report_at, stale_deadline_at, updated_at, spec_blob, ''
+                    from transfer_tasks where job_id = ?1 and run_id = ?2 and task_id > ?3
+                    order by task_id limit ?4").map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![job_id, run_id as i64, after, limit as i64],
+                        sqlite_task_row,
+                    )
+                    .map_err(sqlite_err)?;
+                collect_sqlite_rows(rows)
+            }
+            None => {
+                let mut stmt = conn.prepare("select job_id, run_id, task_id, attempt_id, source_path, target_path,
+                    worker_id, worker_session_id, source_read_plan_json, report_target_json, state, progress_json,
+                    retry_count, attempt_started_at, last_report_at, stale_deadline_at, updated_at, spec_blob, ''
+                    from transfer_tasks where job_id = ?1 and run_id = ?2
+                    order by task_id limit ?3").map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![job_id, run_id as i64, limit as i64],
+                        sqlite_task_row,
+                    )
+                    .map_err(sqlite_err)?;
+                collect_sqlite_rows(rows)
+            }
+        }
     }
 
     fn request_cancel(&self, job_id: &str, run_id: u64, now_ms: i64) -> FsResult<bool> {
@@ -754,7 +794,7 @@ impl TransferStore for SqliteTransferStore {
         Ok(())
     }
 
-    fn persist_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+    fn finish_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(sqlite_err)?;
         let summary = transfer_progress_json(&TransferProgress {
@@ -788,7 +828,62 @@ impl TransferStore for SqliteTransferStore {
             tx.commit().map_err(sqlite_err)?;
             return Ok(false);
         }
-        for task in update.tasks {
+        tx.commit().map_err(sqlite_err)?;
+        Ok(true)
+    }
+
+    fn clear_planned_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        now_ms: i64,
+        limit: usize,
+    ) -> FsResult<Option<usize>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let valid_owner = select_job_by_id(&tx, job_id)?.is_some_and(|job| {
+            job.run_id == run_id
+                && job.owner == owner
+                && job.lease_epoch == lease_epoch
+                && job.lease_expire_at > now_ms
+                && job.state == TransferState::Planning
+        });
+        if !valid_owner {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(None);
+        }
+        let removed = tx
+            .execute(
+                "delete from transfer_tasks
+                 where rowid in (
+                     select rowid from transfer_tasks
+                     where job_id = ?1 and run_id = ?2
+                     limit ?3
+                 )",
+                params![job_id, run_id as i64, limit as i64],
+            )
+            .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(Some(removed))
+    }
+
+    fn append_planned_tasks(&self, batch: TransferPlanBatch) -> FsResult<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let valid_owner = select_job_by_id(&tx, &batch.job_id)?.is_some_and(|job| {
+            job.run_id == batch.run_id
+                && job.owner == batch.owner
+                && job.lease_epoch == batch.lease_epoch
+                && job.lease_expire_at > batch.now_ms
+                && job.state == TransferState::Planning
+        });
+        if !valid_owner {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(false);
+        }
+        for task in batch.tasks {
             insert_task(&tx, &task)?;
         }
         tx.commit().map_err(sqlite_err)?;
@@ -841,6 +936,9 @@ impl TransferStore for SqliteTransferStore {
             return Ok(false);
         }
 
+        if task.state == TransferTaskState::Failed && update.state == TransferTaskState::Pending {
+            task.retry_count = task.retry_count.saturating_add(1);
+        }
         if update.state == TransferTaskState::Pending {
             task.result_json.clear();
         }
@@ -996,6 +1094,41 @@ impl TransferStore for SqliteTransferStore {
         let rows = stmt
             .query_map(
                 params![job_id, run_id as i64, state as i32, limit as i64],
+                sqlite_task_row,
+            )
+            .map_err(sqlite_err)?;
+        collect_sqlite_rows(rows)
+    }
+
+    fn list_failed_tasks_updated_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_ms: i64,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "select job_id, run_id, task_id, attempt_id, source_path, target_path,
+                        worker_id, worker_session_id, source_read_plan_json, report_target_json,
+                        state, progress_json, retry_count, attempt_started_at, last_report_at,
+                        stale_deadline_at, updated_at, spec_blob, result_json
+                 from transfer_tasks
+                 where job_id = ?1 and run_id = ?2 and state = ?3 and updated_at > ?4
+                 order by updated_at asc
+                 limit ?5",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    job_id,
+                    run_id as i64,
+                    TransferTaskState::Failed as i32,
+                    after_ms,
+                    limit as i64
+                ],
                 sqlite_task_row,
             )
             .map_err(sqlite_err)?;
@@ -1354,6 +1487,8 @@ fn create_indexes(conn: &Connection) -> FsResult<()> {
             on transfer_jobs(submitter, state, updated_at);
         create index if not exists transfer_tasks_job_state_idx
             on transfer_tasks(job_id, run_id, state);
+        create index if not exists transfer_tasks_job_state_updated_idx
+            on transfer_tasks(job_id, run_id, state, updated_at);
         create index if not exists transfer_tasks_worker_idx
             on transfer_tasks(worker_id, worker_session_id, state);
         create index if not exists transfer_tasks_stale_idx
