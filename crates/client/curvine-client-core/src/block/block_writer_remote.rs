@@ -32,7 +32,6 @@ pub struct BlockWriterRemote {
     pending_header: Option<DataHeaderProto>,
     block_size: i64,
     actual_storage_type: StorageType,
-    finished: bool,
 }
 
 impl BlockWriterRemote {
@@ -61,25 +60,9 @@ impl BlockWriterRemote {
         if let Some(token) = token {
             client = client.with_replication_token(block.id, token);
         }
-        // Own the nonterminal session before crossing any await after acquire.
-        // A cancelled Open, malformed reply, or dropped partial-open batch must
-        // close this connection instead of returning a live write lease to pool.
-        let mut writer = Self {
-            block,
-            client,
-            pos,
-            seq_id,
-            req_id,
-            worker_address,
-            pending_header: None,
-            block_size,
-            actual_storage_type: StorageType::Disk,
-            finished: false,
-        };
-        let write_context = writer
-            .client
+        let write_context = client
             .write_block(
-                &writer.block,
+                &block,
                 pos,
                 block_size,
                 req_id,
@@ -90,8 +73,10 @@ impl BlockWriterRemote {
             )
             .await?;
         if block_size != write_context.block_size {
-            if rollback_on_failure(&writer.block, pos) {
-                let _ = writer.cancel().await;
+            if rollback_on_failure(&block, pos) {
+                let _ = client
+                    .write_commit(&block, pos, block_size, req_id, 1, true)
+                    .await;
             }
             return err_box!(
                 "Abnormal block size, expected length {}, actual length {}",
@@ -99,9 +84,18 @@ impl BlockWriterRemote {
                 write_context.block_size
             );
         }
-        writer.actual_storage_type = write_context.storage_type;
 
-        Ok(writer)
+        Ok(Self {
+            block,
+            client,
+            pos,
+            seq_id,
+            req_id,
+            worker_address,
+            pending_header: None,
+            block_size,
+            actual_storage_type: write_context.storage_type,
+        })
     }
 
     fn next_seq_id(&mut self) -> i32 {
@@ -164,7 +158,6 @@ impl BlockWriterRemote {
                 false,
             )
             .await?;
-        self.finished = true;
         Ok(())
     }
 
@@ -180,7 +173,6 @@ impl BlockWriterRemote {
                 true,
             )
             .await?;
-        self.finished = true;
         Ok(())
     }
 
@@ -229,13 +221,5 @@ impl BlockWriterRemote {
         });
 
         Ok(())
-    }
-}
-
-impl Drop for BlockWriterRemote {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.client.clear_pool();
-        }
     }
 }

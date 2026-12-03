@@ -161,8 +161,8 @@ fn dropped_unfinished_remote_writer_retires_idle_rpc_connection() {
     let env = TestEnv::new(false);
     env.context.clone_runtime().block_on(async {
         let writer = env.writer().await.unwrap();
-        // Open succeeded and its reply has been fully consumed. Only the
-        // writer's Drop guard knows that this idle RPC still owns a write lease.
+        // Open succeeded and its reply has been fully consumed. The
+        // BlockClient's lease state knows this idle RPC still owns a write lease.
         drop(writer);
         let mut next = env.writer().await.unwrap();
         env.assert_open_connections(&[0, 1]);

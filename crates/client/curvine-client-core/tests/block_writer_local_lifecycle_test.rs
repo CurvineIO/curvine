@@ -362,13 +362,17 @@ fn local_writer_updates_position_and_commits_after_successful_operations() {
         // A successfully completed session remains poolable.
         let mut next_writer = env.writer().await;
         next_writer.cancel().await.unwrap();
+        drop(next_writer);
+        // Acknowledged Cancel, not merely Complete, also restores reuse.
+        let mut third_writer = env.writer().await;
+        third_writer.cancel().await.unwrap();
         let observed = env.observed.lock().unwrap();
         let connections: Vec<_> = observed
             .iter()
             .filter(|(_, status)| *status == RequestStatus::Open)
             .map(|(connection, _)| *connection)
             .collect();
-        assert_eq!(connections, [0, 0]);
+        assert_eq!(connections, [0, 0, 0]);
         assert!(observed
             .iter()
             .any(|(_, status)| *status == RequestStatus::Complete));
@@ -567,4 +571,56 @@ fn rejected_local_complete_rpc_rejects_reuse() {
 #[test]
 fn rejected_local_cancel_rpc_rejects_reuse() {
     failed_terminal_rpc_retires_local_session(RequestStatus::Cancel, CommitFailure::Rejected);
+}
+
+#[test]
+fn dropped_unfinished_local_writer_retires_idle_rpc_connection() {
+    let env = TestEnv::new();
+    let rt = env.context.clone_runtime();
+    rt.block_on(async {
+        let writer = env.writer().await;
+        drop(writer);
+        let mut next = env.writer().await;
+        next.cancel().await.unwrap();
+        let connections: Vec<_> = env
+            .observed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, status)| *status == RequestStatus::Open)
+            .map(|(connection, _)| *connection)
+            .collect();
+        assert_eq!(connections, [0, 1]);
+    });
+}
+
+#[test]
+fn cancelled_local_io_after_terminal_ack_does_not_reuse_old_ack() {
+    let env = TestEnv::new();
+    let rt = env.context.clone_runtime();
+    rt.block_on(async {
+        let mut writer = env.writer().await;
+        writer.complete().await.unwrap();
+        let gate = BlockingGate::occupy(&rt).await;
+        let mut pending = Box::pin(writer.write(DataSlice::from_str("original")));
+        assert!(poll!(&mut pending).is_pending());
+        drop(pending);
+        drop(writer);
+        gate.drain(&rt).await;
+        let mut next = env.writer().await;
+        next.cancel().await.unwrap();
+        let connections: Vec<_> = env
+            .observed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, status)| *status == RequestStatus::Open)
+            .map(|(connection, _)| *connection)
+            .collect();
+        assert_eq!(
+            connections,
+            [0, 1],
+            "a terminal ack does not cover later local I/O"
+        );
+    });
 }

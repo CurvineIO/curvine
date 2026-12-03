@@ -25,46 +25,13 @@ use curvine_runtime::common::Utils;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use std::sync::Arc;
 
-// Own the already opened RPC session while the local file open is queued or
-// running. Cancelling the constructor must not return that session to the pool.
-struct LocalOpenSession(Option<BlockClient>);
-
-impl LocalOpenSession {
-    fn client(&self) -> &BlockClient {
-        self.0.as_ref().expect("local open session owns its client")
-    }
-
-    fn into_client(mut self) -> BlockClient {
-        self.0.take().expect("local open session owns its client")
-    }
-}
-
-impl Drop for LocalOpenSession {
-    fn drop(&mut self) {
-        if let Some(client) = &mut self.0 {
-            client.clear_pool();
-        }
-    }
-}
-
 // Keep the RPC write lease and file together. A detached blocking operation
 // must own both until it exits, rather than lending a pointer from its writer.
 struct LocalWriteSession {
-    client: BlockClient,
+    // Fields drop in declaration order: close the local descriptor before
+    // returning or closing the connection that owns the worker lease.
     file: LocalFile,
-    finished: bool,
-}
-
-impl Drop for LocalWriteSession {
-    fn drop(&mut self) {
-        if !self.finished {
-            // An Open with no acknowledged Complete/Cancel is not an idle
-            // session, even if its RPC outstanding-response count is zero.
-            // Dropping the unpooled client closes the connection only after
-            // the blocking task has stopped using the file.
-            self.client.clear_pool();
-        }
-    }
+    client: BlockClient,
 }
 
 pub struct BlockWriterLocal {
@@ -90,9 +57,8 @@ impl BlockWriterLocal {
     ) -> FsResult<Self> {
         let req_id = Utils::req_id();
         let seq_id = 0;
-        let opening = LocalOpenSession(Some(fs_context.acquire_write(&worker_address).await?));
+        let opening = fs_context.acquire_write(&worker_address).await?;
         let write_context = opening
-            .client()
             .write_block(
                 &block,
                 pos,
@@ -113,7 +79,6 @@ impl BlockWriterLocal {
                 // fallback during reopen must preserve committed replicas.
                 if rollback_on_failure(&block, pos) {
                     let _ = opening
-                        .client()
                         .write_commit(&block, pos, block_size, req_id, 0, true)
                         .await;
                 }
@@ -138,7 +103,6 @@ impl BlockWriterLocal {
                 // BlockWriter::new. Disconnect, never Cancel, a failed reopen.
                 if rollback_on_failure(&block, pos) {
                     let _ = opening
-                        .client()
                         .write_commit(&block, pos, block_size, req_id, 0, true)
                         .await;
                 }
@@ -149,9 +113,8 @@ impl BlockWriterLocal {
         let writer = Self {
             rt,
             session: Some(LocalWriteSession {
-                client: opening.into_client(),
+                client: opening,
                 file,
-                finished: false,
             }),
             block,
             worker_address,
@@ -184,7 +147,7 @@ impl BlockWriterLocal {
         let mut session = self.session.take().ok_or_else(|| {
             FsError::common("Local writer is unavailable after a cancelled or failed operation")
         })?;
-        session.finished = false;
+        session.client.begin_write_session();
         let (session, result) = self
             .rt
             .spawn_blocking(move || {
@@ -220,7 +183,7 @@ impl BlockWriterLocal {
         let mut session = self.session.take().ok_or_else(|| {
             FsError::common("Local writer is unavailable after a cancelled or failed operation")
         })?;
-        session.finished = false;
+        session.client.begin_write_session();
         session.file.write_all(chunk.as_slice())?;
         self.pos = session.file.pos();
         self.session = Some(session);
@@ -244,7 +207,7 @@ impl BlockWriterLocal {
         // The terminal RPC can release the worker lease before its reply is
         // received. Keep the file/session in the future, not in the writer,
         // until success is acknowledged; failure or cancellation retires both.
-        let mut session = self.session.take().expect("flush restored the session");
+        let session = self.session.take().expect("flush restored the session");
         session
             .client
             .write_commit(
@@ -256,7 +219,6 @@ impl BlockWriterLocal {
                 false,
             )
             .await?;
-        session.finished = true;
         self.session = Some(session);
         Ok(())
     }
@@ -266,10 +228,7 @@ impl BlockWriterLocal {
         // Its session owns the lease until the task exits and closes it.
         self.session_mut()?;
         let next_seq_id = self.next_seq_id();
-        let mut session = self.session.take().expect("session checked above");
-        // A previous acknowledged terminal operation must not make this
-        // in-flight session poolable if Cancel now fails or gets cancelled.
-        session.finished = false;
+        let session = self.session.take().expect("session checked above");
         session
             .client
             .write_commit(
@@ -281,7 +240,6 @@ impl BlockWriterLocal {
                 true,
             )
             .await?;
-        session.finished = true;
         self.session = Some(session);
         Ok(())
     }

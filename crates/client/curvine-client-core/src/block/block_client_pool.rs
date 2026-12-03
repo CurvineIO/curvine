@@ -142,7 +142,7 @@ impl BlockClientPool {
 
                 if !client.is_reusable() {
                     debug!(
-                        "connection for worker {} is closed or has outstanding replies, not returning to pool",
+                        "connection for worker {} has an unfinished write session, outstanding replies, or is closed; not returning to pool",
                         client.worker_addr()
                     );
                     client.clear_pool();
