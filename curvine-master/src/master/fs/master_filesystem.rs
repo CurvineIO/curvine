@@ -7518,6 +7518,60 @@ mod tests {
         );
     }
 
+    /// Prepare refusal invalidation must precede fs_dir/worker_manager lock
+    /// acquisition, so it cannot invert the reconcile generation lock order.
+    #[test]
+    fn prepare_refusal_invalidates_before_reconcile_lock_and_does_not_wait() {
+        let fs = Arc::new(test_fs("prepare-refusal-lock-order"));
+        let block_id = replication_file(&fs, "/prepare-refusal-lock-order.log");
+        let manager = replication_manager_with_concurrency(&fs, 0);
+        let attempt_id = manager.seed_inflight_attempt_for_test(block_id, 100, 200);
+
+        fs.full_block_reconciles.lock().insert(
+            200,
+            FullBlockReconcileState {
+                running: true,
+                generation: 1,
+                pending: None,
+            },
+        );
+        let (release, gate) = mpsc::channel();
+        *fs.reconcile_prune_gate.lock() = Some(gate);
+        let fs_a = fs.clone();
+        let reconcile = std::thread::spawn(move || {
+            fs_a.reconcile_full_block_report(200, 1, HashSet::new())
+                .unwrap()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs.reconcile_prune_gate.lock().is_some() {
+            assert!(Instant::now() < deadline, "reconcile never reached gate");
+            std::thread::yield_now();
+        }
+
+        let manager_a = manager.clone();
+        let refusal = std::thread::spawn(move || {
+            manager_a.on_prepare_refused(
+                block_id,
+                &attempt_id,
+                200,
+                &manager_a.worker_session_for_test(200),
+            )
+        });
+
+        release.send(()).unwrap();
+
+        let joined = refusal.join();
+        assert!(joined.is_ok(), "Prepare refusal deadlocked or panicked");
+        joined.unwrap().unwrap();
+
+        reconcile.join().unwrap();
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![200]
+        );
+    }
+
     /// A prepare refusal marks the target, drops the attempt and re-queues at
     /// once; the next pick excludes the refusing worker.
     #[test]

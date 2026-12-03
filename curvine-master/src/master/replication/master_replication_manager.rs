@@ -495,6 +495,10 @@ impl MasterReplicationManager {
         target_worker_id: WorkerId,
         target_session_id: &str,
     ) -> CommonResult<()> {
+        // Do this before fs_dir/worker_manager locks. reconcile_full_block_report
+        // holds full_block_reconciles first and may acquire those locks afterward.
+        self.fs.invalidate_full_block_state(target_worker_id);
+
         let (live, removed_location) = {
             let mut fs_dir = self.fs.fs_dir.write();
             let mut wm = self.worker_manager.write();
@@ -512,9 +516,8 @@ impl MasterReplicationManager {
                 return Ok(());
             }
 
-            // As block_report does before marking: a full inventory snapshotted
-            // before this refusal would otherwise prune the marker.
-            self.fs.invalidate_full_block_state(target_worker_id);
+            // Session/lock re-check follows the earlier invalidation: the worker
+            // may re-register while invalidation was acquiring the reconcile lock.
             let live = match fs_dir.block_inode_state(block_id) {
                 Ok(BlockInodeState::File) => Some(true),
                 Ok(_) => Some(false),
