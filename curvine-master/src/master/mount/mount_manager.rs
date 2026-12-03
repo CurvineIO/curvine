@@ -314,7 +314,7 @@ impl MountManager {
                 let view = mount_table.get_mount_info_by_id(view_id)?;
                 if incompatible(&view, merged) {
                     return err_box!(
-                        "mount {} has a read_write bind view {} whose write type differs; \
+                        "mount {} has a bind view {} whose write type differs; \
                          update the view first",
                         merged.cv_path,
                         view.cv_path
