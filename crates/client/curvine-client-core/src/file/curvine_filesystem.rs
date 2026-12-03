@@ -520,7 +520,9 @@ impl CurvineFileSystem {
     }
 
     // close fs. The SDK close path still calls this; client metric reporting is
-    // disabled, so there is nothing to flush.
+    // disabled because the master kept per-client gauge series, so its metric
+    // set grew with the client count (#2750). Nothing to flush; the reporting
+    // path is kept for a future bounded re-enablement.
     pub async fn cleanup(&self) {}
 
     pub async fn write_batch_string(&self, files: &[(Path, &str)]) -> FsResult<()> {

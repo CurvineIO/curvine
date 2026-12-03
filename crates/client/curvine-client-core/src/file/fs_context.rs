@@ -532,7 +532,10 @@ impl FsContext {
         }
     }
 
-    #[allow(dead_code)] // Client metric reporting is disabled; kept for a future re-enablement.
+    // Client metric reporting is disabled because the master kept per-client
+    // gauge series, so its metric set grew with the client count (#2750). Kept
+    // for a future bounded re-enablement.
+    #[allow(dead_code)]
     async fn metrics_report(context: &Arc<FsContext>) -> FsResult<()> {
         let (metrics, watermarks) = ClientMetrics::encode()?;
         FsClient::new(context.clone())
