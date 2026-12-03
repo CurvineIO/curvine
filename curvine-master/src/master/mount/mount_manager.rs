@@ -20,7 +20,7 @@ use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{self, CurvineURI, Path};
-use curvine_model::{MkdirOpts, MountInfo, MountOptions};
+use curvine_model::{MkdirOpts, MountInfo, MountOptions, WriteType};
 use curvine_ufs_api::S3Conf;
 use log::info;
 use std::sync::Arc;
@@ -176,14 +176,6 @@ impl MountManager {
         if self.master_fs.exists(view_cv_path)? {
             return err_box!("bind view path {} already exists", view_cv_path);
         }
-        // The view itself is a mount-table entry, not an inode, but its
-        // parent must exist in the inode tree or `ls /a/b` cannot reach it.
-        if let Some((parent, _)) = view_cv_path.rsplit_once('/') {
-            if !parent.is_empty() && !self.master_fs.exists(parent)? {
-                self.master_fs.mkdir(parent, true)?;
-            }
-        }
-
         let source = self.mount_table.get_mount_info_by_id(source_mount_id)?;
         if source.bind_of.is_some() {
             return err_box!("mount {} is already a bind view", source.cv_path);
@@ -213,6 +205,15 @@ impl MountManager {
                 source.cv_path
             );
         }
+        // The view itself is a mount-table entry, not an inode, but its
+        // parent must exist in the inode tree or `ls /a/b` cannot reach it.
+        // Create it only after every validation passed: a rejected bind must
+        // not leave a directory behind (or create one in an fs_mode UFS).
+        if let Some((parent, _)) = view_cv_path.rsplit_once('/') {
+            if !parent.is_empty() && !self.master_fs.exists(parent)? {
+                self.master_fs.mkdir(parent, true)?;
+            }
+        }
         self.mount_table.add_bind_mount(info)
     }
 
@@ -229,8 +230,25 @@ impl MountManager {
         if existing.bind_of.is_some() {
             Self::check_bind_no_ufs_overrides(&update)?;
         }
+        let existing_write_type = existing.write_type;
         let mut merged = existing.merge_with(update);
         Self::normalize_mount_config(&mut merged, self.master_fs.conf.s3_allow_env_credentials)?;
+        // A write-type change would strand the existing inode/cache policy
+        // (a cache-Delete mount turned fs_mode deletes the UFS object on
+        // expiry). Until a safe mount-and-inode migration exists, refuse it.
+        if merged.write_type != existing_write_type {
+            return err_box!(
+                "mount {} cannot change write type on update; unmount and mount it again",
+                cv_path
+            );
+        }
+        // A view must not turn an fs_mode export into a TTL delete.
+        if let Some(source_id) = merged.bind_of {
+            let source = self.mount_table.get_mount_info_by_id(source_id)?;
+            if matches!(source.write_type, WriteType::FsMode) {
+                merged.ttl_action = source.ttl_action;
+            }
+        }
         // Creation enforces that an RW view's write type matches its source.
         // An update can reach the same forbidden state from either side (flip
         // the view, or flip the source under an RW view), so re-check after

@@ -650,7 +650,15 @@ impl UnifiedFileSystem {
             .cache_transfer_command(&Path::from_str(source_path)?)
             .await?;
         let target_path = command.target_path.clone();
-        let rep = submit_transfer_with_backoff(&client, command).await?;
+        let rep = match submit_transfer_with_backoff(&client, command).await {
+            Ok(rep) => rep,
+            // A concurrent load of the same object (another alias or the
+            // source mount) already warms it; this async request is satisfied.
+            Err(FsError::TransferAlreadyRunning(_)) => {
+                return Ok(("SubmitTransfer".to_string(), String::new(), target_path));
+            }
+            Err(err) => return Err(err),
+        };
         Ok(("SubmitTransfer".to_string(), rep.job_id, target_path))
     }
 
@@ -704,7 +712,12 @@ impl UnifiedFileSystem {
             options: Default::default(),
             files: Vec::new(),
         };
-        command.apply_mount_policy(&mount.info);
+        // Only a view overrides policy. An ordinary mount's command keeps the
+        // pre-upgrade shape so a persisted request id still dedups (and the
+        // planner reads that mount's policy directly).
+        if mount.info.bind_of.is_some() {
+            command.apply_mount_policy(&mount.info);
+        }
         Ok(command)
     }
 
@@ -752,7 +765,16 @@ impl UnifiedFileSystem {
 
         let command = self.cache_transfer_command(path).await?;
         let client = TransferClient::with_context(self.fs_context())?;
-        let job = submit_transfer_with_backoff(&client, command).await?;
+        let job = match submit_transfer_with_backoff(&client, command).await {
+            Ok(job) => job,
+            // Another alias (or the source mount) is loading the same object
+            // with its own policy. Join it by waiting for the inode to become
+            // a valid cache copy instead of failing.
+            Err(FsError::TransferAlreadyRunning(_)) => {
+                return self.wait_cache_inode_loaded(path, fail_if_not_found).await;
+            }
+            Err(err) => return Err(err),
+        };
         wait_transfer_complete(
             &client,
             &job.job_id,
@@ -760,6 +782,57 @@ impl UnifiedFileSystem {
             fail_if_not_found,
         )
         .await
+    }
+
+    /// Polls until `path`'s Curvine inode is a complete, valid cache copy.
+    /// Used when another transfer (a different alias of the same object)
+    /// already owns the load, so this client cannot wait on its own job id.
+    async fn wait_cache_inode_loaded(&self, path: &Path, fail_if_not_found: bool) -> FsResult<()> {
+        let mount = self
+            .mount_cache
+            .get_mount(self, path)
+            .await?
+            .ok_or_else(|| FsError::common(format!("{} is not mounted", path)))?;
+        let cv_path = if path.is_cv() {
+            path.clone()
+        } else {
+            mount.get_cv_path(path)?
+        };
+        let cv_path = self.mount_cache.canonical_cv_path(&cv_path)?;
+        let client_conf = &self.cv.conf().client;
+        let timeout = Duration::from_millis(client_conf.max_sync_wait_timeout_ms);
+        let mut ticks = 0_u64;
+        let mut last_err: Option<FsError> = None;
+        let wait = async {
+            loop {
+                match self.cv.get_status(&cv_path).await {
+                    Ok(status) if status.is_complete() && status.cv_valid(None) => return Ok(()),
+                    Ok(_) => {}
+                    Err(err) if is_not_found(&err) && fail_if_not_found => return Err(err),
+                    Err(err) => last_err = Some(err),
+                }
+                ticks += 1;
+                let sleep_ms = client_conf
+                    .sync_check_interval_max_ms
+                    .min(client_conf.sync_check_interval_min_ms.saturating_mul(ticks));
+                time::sleep(Duration::from_millis(sleep_ms)).await;
+            }
+        };
+        match time::timeout(timeout, wait).await {
+            Ok(res) => res,
+            Err(_) => {
+                let reason = match &last_err {
+                    Some(err) => format!(", last error: {}", err),
+                    None => String::new(),
+                };
+                err_box!(
+                    "timed out after {} ms waiting for another load of {} to finish{}",
+                    timeout.as_millis(),
+                    path.path(),
+                    reason
+                )
+            }
+        }
     }
 
     /// Polls until the fs_mode write-back of `cv_path` is visible in `ufs_path`.
@@ -1119,13 +1192,16 @@ impl UnifiedFileSystem {
                             "rename to a path outside its unified mount"
                         ));
                     };
-                    // A bind view and its source share the inode and the UFS
-                    // object: renaming between the two names is a no-op, not a
-                    // UFS move of a literal path.
-                    if src_ufs.full_path() == dst_ufs.full_path() {
+                    // A bind view and its source share the inode tree: renaming
+                    // between the two names is a no-op, not a UFS move. Compare
+                    // the canonical source mounts, not the literal UFS path:
+                    // independent mounts may expose the same object.
+                    let src_source_id = mount.info.bind_of.unwrap_or(mount.info.mount_id);
+                    let dst_source_id = dst_mount.info.bind_of.unwrap_or(dst_mount.info.mount_id);
+                    if src_source_id == dst_source_id {
                         return Ok(true);
                     }
-                    if dst_mount.info.mount_id != mount.info.mount_id {
+                    if dst_source_id != src_source_id {
                         return err_ext!(FsError::cross_device("rename across unified mounts"));
                     }
                     let res = mount.ufs()?.rename(&src_ufs, &dst_ufs).await?;

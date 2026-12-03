@@ -496,6 +496,8 @@ impl MasterFilesystem {
     pub fn mkdir_with_opts<T: AsRef<str>>(&self, path: T, opts: MkdirOpts) -> FsResult<FileStatus> {
         self.check_mount_write(path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
+        // Re-check under the namespace lock: an update can install a read-only view between the early gate and here.
+        self.check_mount_write(path.as_ref())?;
         self.master_monitor.check_serving()?;
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         Self::check_not_reserved_path(inp.path())?;
@@ -995,6 +997,7 @@ impl MasterFilesystem {
     pub fn free<T: AsRef<str>>(&self, path: T, recursive: bool) -> FsResult<FreeResult> {
         self.check_mount_write(path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
+        self.check_mount_write(path.as_ref())?;
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         Self::check_not_reserved_path(inp.path())?;
 
@@ -1020,6 +1023,8 @@ impl MasterFilesystem {
         self.check_mount_write(dst)?;
 
         let mut fs_dir = self.fs_dir.write();
+        self.check_mount_write(src)?;
+        self.check_mount_write(dst)?;
         let src_inp = self.resolve_path(&fs_dir, src)?;
         let dst_inp = self.resolve_path(&fs_dir, dst)?;
 
@@ -1275,6 +1280,8 @@ impl MasterFilesystem {
         }
 
         let mut fs_dir = self.fs_dir.write();
+        // One snapshot: re-check the view gate under the namespace lock.
+        self.check_mount_write(path)?;
         self.master_monitor.check_serving()?;
         let inp = self.resolve_path(&fs_dir, path)?;
         Self::check_not_reserved_path(inp.path())?;
@@ -1340,6 +1347,7 @@ impl MasterFilesystem {
 
         self.check_mount_write(path)?;
         let mut fs_dir = self.fs_dir.write();
+        self.check_mount_write(path)?;
         let inp = self.resolve_path(&fs_dir, path)?;
         Self::check_not_reserved_path(inp.path())?;
 
@@ -1836,10 +1844,12 @@ impl MasterFilesystem {
         last_block: Option<ExtendedBlock>,
     ) -> FsResult<LocatedBlock> {
         let path = path.as_ref();
-        self.check_mount_write(path)?;
-        let (canonical_path, _) = self.canonical_for(path)?;
         let mut fs_dir = self.fs_dir.write();
+        self.check_mount_write(path)?;
         let inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
+        // Journal the inode's live path: a view alias may be unmounted, and
+        // the fs_mode export selects its UFS target from the journaled path.
+        let canonical_path = fs_dir.get_inode_path(inode.id())?;
         let file = inode.as_file_ref()?;
         self.forget_pre_alloc(commit_blocks.iter().map(|v| v.block_id));
 
@@ -1996,10 +2006,10 @@ impl MasterFilesystem {
         options: CompleteFileOptions,
     ) -> FsResult<Option<FileBlocks>> {
         let path = path.as_ref();
-        self.check_mount_write(path)?;
-        let (canonical_path, _) = self.canonical_for(path)?;
         let mut fs_dir = self.fs_dir.write();
+        self.check_mount_write(path)?;
         let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
+        let canonical_path = fs_dir.get_inode_path(inode.id())?;
         if self.conf.read_cache_reservation_enabled {
             let mut tracker = self.cache_creation_tracker();
             // Complete/flush can update block metadata even on a closed inode.
@@ -3937,6 +3947,7 @@ impl MasterFilesystem {
     pub fn set_attr<T: AsRef<str>>(&self, path: T, opts: SetAttrOpts) -> FsResult<FileStatus> {
         self.check_mount_write(path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
+        self.check_mount_write(path.as_ref())?;
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         Self::check_not_reserved_path(inp.path())?;
         Self::check_not_internal_x_attr(&opts)?;
@@ -3997,6 +4008,7 @@ impl MasterFilesystem {
     ) -> FsResult<()> {
         self.check_mount_write(link.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
+        self.check_mount_write(link.as_ref())?;
         let target = target.as_ref().to_string();
         let link = self.resolve_path(&fs_dir, link.as_ref())?;
         Self::check_not_reserved_path(link.path())?;
@@ -4007,6 +4019,8 @@ impl MasterFilesystem {
         self.check_mount_write(src_path.as_ref())?;
         self.check_mount_write(dst_path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
+        self.check_mount_write(src_path.as_ref())?;
+        self.check_mount_write(dst_path.as_ref())?;
         let src_path = self.resolve_path(&fs_dir, src_path.as_ref())?;
         let dst_path = self.resolve_path(&fs_dir, dst_path.as_ref())?;
         Self::check_not_reserved_path(src_path.path())?;
@@ -4054,6 +4068,7 @@ impl MasterFilesystem {
 
         let (del_res, inode_id) = {
             let mut fs_dir = self.fs_dir.write();
+            self.check_mount_write(path)?;
             let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
             if inode_id.is_some() {
                 // A by-id request may carry a stale path, so also check where
@@ -4107,9 +4122,10 @@ impl MasterFilesystem {
         exclude_workers: Vec<u32>,
     ) -> FsResult<LocatedBlock> {
         let path = path.as_ref();
-        self.check_mount_write(path)?;
         let mut fs_dir = self.fs_dir.write();
+        self.check_mount_write(path)?;
         let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
+        let journal_path = fs_dir.get_inode_path(inode.id())?;
 
         let file = inode.as_file_ref()?;
         self.invalidate_cache_completion(file);
@@ -4119,7 +4135,12 @@ impl MasterFilesystem {
             let wm = self.worker_manager.read();
             wm.workers_have_spdk(&choose_workers)
         };
-        let block = match fs_dir.assign_worker_inode(path, &mut inode, block.id, &choose_workers) {
+        let block = match fs_dir.assign_worker_inode(
+            &journal_path,
+            &mut inode,
+            block.id,
+            &choose_workers,
+        ) {
             Ok((block, assigned)) => {
                 // Another writer is now writing this block: a pending release
                 // from its creator must not drop it.
@@ -4168,6 +4189,7 @@ impl MasterFilesystem {
 
         let validity = self.lock_validity();
         let fs_dir = self.fs_dir.write();
+        self.check_mount_write(path)?;
         let inp = self.resolve_path(&fs_dir, path)?;
 
         fs_dir.set_lock(inp, lock, &validity)

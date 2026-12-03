@@ -1445,7 +1445,17 @@ impl FsDir {
         self.store.store.add_mountpoint(info.mount_id, &info)?;
 
         if send_log {
-            self.journal_writer.log_mount(self, info)?;
+            if let Err(err) = self.journal_writer.log_mount(self, info.clone()) {
+                // The journal is the source of truth; a rejected entry must
+                // not stay in RocksDB and reappear on restore.
+                if let Err(undo) = self.store.store.remove_mountpoint(info.mount_id) {
+                    warn!(
+                        "failed to roll back mount {} after journal error: {}",
+                        info.mount_id, undo
+                    );
+                }
+                return Err(err);
+            }
         }
 
         Ok(())
@@ -1455,7 +1465,15 @@ impl FsDir {
         self.store.store.add_mountpoint(info.mount_id, &info)?;
 
         if send_log {
-            self.journal_writer.log_bind_mount(self, info)?;
+            if let Err(err) = self.journal_writer.log_bind_mount(self, info.clone()) {
+                if let Err(undo) = self.store.store.remove_mountpoint(info.mount_id) {
+                    warn!(
+                        "failed to roll back bind mount {} after journal error: {}",
+                        info.mount_id, undo
+                    );
+                }
+                return Err(err);
+            }
         }
 
         Ok(())
@@ -1472,8 +1490,20 @@ impl FsDir {
     }
 
     pub fn unmount(&mut self, id: u32) -> FsResult<()> {
+        let info = self.store.get_mount_point(id)?;
         self.store.store.remove_mountpoint(id)?;
-        self.journal_writer.log_unmount(self, id)?;
+        if let Err(err) = self.journal_writer.log_unmount(self, id) {
+            // Journal failed: put the row back so memory and RocksDB agree.
+            if let Some(info) = info {
+                if let Err(undo) = self.store.store.add_mountpoint(id, &info) {
+                    warn!(
+                        "failed to restore mount {} after journal error: {}",
+                        id, undo
+                    );
+                }
+            }
+            return Err(err);
+        }
         Ok(())
     }
 

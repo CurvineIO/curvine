@@ -215,6 +215,15 @@ impl MountTable {
         Ok(Self::exists_locked(&inner, ufs_path))
     }
 
+    /// Put `old` back into every index an update replaced it in.
+    fn restore_entry_locked(inner: &mut MountTableInner, old: &MountInfo) {
+        inner.mountid2entry.insert(old.mount_id, old.clone());
+        inner.mountpath2id.insert(old.cv_path.clone(), old.mount_id);
+        if old.bind_of.is_none() {
+            inner.ufs2mountid.insert(old.ufs_path.clone(), old.mount_id);
+        }
+    }
+
     fn exists_locked(inner: &MountTableInner, ufs_path: &str) -> bool {
         inner.ufs2mountid.contains_key(ufs_path)
     }
@@ -249,7 +258,8 @@ impl MountTable {
     }
 
     pub fn unprotected_add_mount(&self, info: MountInfo) -> FsResult<()> {
-        info!("add mount: {:?}", info);
+        // The properties map can hold UFS credentials; log identifiers only.
+        info!("add mount: id={} path={}", info.mount_id, info.cv_path);
         if info.bind_of.is_some() {
             return err_box!(
                 "bind mount {} must be journaled as BindMount, not Mount",
@@ -272,7 +282,10 @@ impl MountTable {
     /// Insert a bind view during journal replay. A view never owns the UFS
     /// index: the source keeps its `ufs_path` mapping.
     pub fn unprotected_add_bind_mount(&self, info: MountInfo) -> FsResult<()> {
-        info!("add bind mount: {:?}", info);
+        info!(
+            "add bind mount: id={} path={} source={:?}",
+            info.mount_id, info.cv_path, info.bind_of
+        );
 
         let source_id = match info.bind_of {
             Some(id) => id,
@@ -382,31 +395,29 @@ impl MountTable {
             );
         }
 
-        inner
-            .mountpath2id
-            .insert(info.cv_path.clone(), info.mount_id);
-        inner.mountid2entry.insert(info.mount_id, info.clone());
-
         let mut fs_dir = self.fs_dir.write();
         // The manager checks `exists` before taking this lock; a create that
         // landed in between would be shadowed by the view and unreachable.
-        // Re-resolve under the fs_dir lock so the check and the insert share
-        // one critical section.
+        // Resolve BEFORE inserting into the indexes: a resolution error must
+        // not publish a view that was never persisted or journaled.
         let view_inp = crate::master::meta::inode::InodePath::resolve(
             fs_dir.root_ptr(),
             &info.cv_path,
             &fs_dir.store,
         )?;
         if view_inp.get_last_inode().is_some() {
-            inner.mountpath2id.remove(&info.cv_path);
-            inner.mountid2entry.remove(&info.mount_id);
             return err_box!("bind view path {} already exists", info.cv_path);
         }
+        inner
+            .mountpath2id
+            .insert(info.cv_path.clone(), info.mount_id);
+        inner.mountid2entry.insert(info.mount_id, info.clone());
         if let Err(err) = fs_dir.store_bind_mount(info.clone(), true) {
             inner.mountpath2id.remove(&info.cv_path);
             inner.mountid2entry.remove(&info.mount_id);
             return Err(err);
         }
+        drop(inner);
         Ok(())
     }
 
@@ -436,11 +447,16 @@ impl MountTable {
         inner.mountid2entry.insert(info.mount_id, info.clone());
 
         let mut fs_dir = self.fs_dir.write();
-        if info.bind_of.is_some() {
-            fs_dir.store_bind_mount(info, true)?;
+        let stored = if info.bind_of.is_some() {
+            fs_dir.store_bind_mount(info.clone(), true)
         } else {
-            fs_dir.store_mount(info, true)?;
+            fs_dir.store_mount(info.clone(), true)
+        };
+        if let Err(err) = stored {
+            Self::restore_entry_locked(&mut inner, &old);
+            return Err(err);
         }
+        drop(inner);
         Ok(())
     }
 
@@ -477,15 +493,28 @@ impl MountTable {
             return err_box!("mount {} has bind views; unmount them first", entry.cv_path);
         }
 
-        if entry.bind_of.is_none() && inner.ufs2mountid.get(&entry.ufs_path) == Some(&mount_id) {
+        let had_ufs =
+            entry.bind_of.is_none() && inner.ufs2mountid.get(&entry.ufs_path) == Some(&mount_id);
+        if had_ufs {
             inner.ufs2mountid.remove(&entry.ufs_path);
         }
         inner.mountpath2id.remove(&entry.cv_path);
         inner.mountid2entry.remove(&mount_id);
 
         let mut fs_dir = self.fs_dir.write();
-        fs_dir.unmount(mount_id)?;
-
+        if let Err(err) = fs_dir.unmount(mount_id) {
+            inner.mountid2entry.insert(entry.mount_id, entry.clone());
+            inner
+                .mountpath2id
+                .insert(entry.cv_path.clone(), entry.mount_id);
+            if had_ufs {
+                inner
+                    .ufs2mountid
+                    .insert(entry.ufs_path.clone(), entry.mount_id);
+            }
+            return Err(err);
+        }
+        drop(inner);
         Ok(())
     }
 
