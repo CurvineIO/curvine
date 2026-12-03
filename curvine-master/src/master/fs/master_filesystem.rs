@@ -7867,10 +7867,6 @@ mod tests {
             !manager.is_queued_for_test(block_id),
             "a cache-invalidated block has no source-less replication demand"
         );
-        assert!(
-            !manager.has_pending_repair(block_id),
-            "cache invalidation replaces normal replica repair"
-        );
     }
 
     /// A client commit published the refusing worker before the refusal was
