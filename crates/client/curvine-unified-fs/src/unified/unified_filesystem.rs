@@ -1517,11 +1517,12 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
         self.track("GlobStatus", path.path(), "", fut).await
     }
 
-    /// Expands a glob pattern into the matched entries themselves. A mounted
-    /// UFS path has no pattern support and resolves the unescaped literal.
+    /// Expands a glob pattern into the matched entries themselves. As with
+    /// [`FileSystem::get_status`], only a cache_mode mount resolves the entry
+    /// in UFS; an fs_mode mount uses the Curvine tree.
     async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
         let fut = async {
-            match self.get_mount(path, RpcCode::ListStatus).await? {
+            match self.get_mount_checked(path, RpcCode::GlobStatus).await? {
                 None => self.cv.glob_entries(path).await,
                 Some((_, mount)) => {
                     let literal = Path::from_str(curvine_fs_api::glob::unescape_glob(path.path()))?;
