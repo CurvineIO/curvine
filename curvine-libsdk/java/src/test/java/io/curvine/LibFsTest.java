@@ -23,6 +23,14 @@ import java.io.File;
 
 public class LibFsTest {
     @Test
+    public void writeBatchChunksIsOptIn() throws Exception {
+        Configuration conf = new Configuration(false);
+        Assert.assertTrue(new FilesystemConf(conf).toToml().contains("write_batch_chunks = 1\n"));
+        conf.setInt("fs.cv.write_batch_chunks", 4);
+        Assert.assertTrue(new FilesystemConf(conf).toToml().contains("write_batch_chunks = 4\n"));
+    }
+
+    @Test
     public void defaultMasterConnPoolSizeIsOne() throws Exception {
         FilesystemConf filesystemConf = new FilesystemConf(new Configuration());
         Assert.assertEquals(1, filesystemConf.master_conn_pool_size);

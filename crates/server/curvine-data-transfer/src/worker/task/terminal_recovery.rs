@@ -238,6 +238,7 @@ mod tests {
             target_path: "t".into(),
             create_time: 0,
             source_read_plan_json: String::new(),
+            source_meta: Default::default(),
             transfer_report: Some(TransferTaskReportInfo {
                 run_id: 1,
                 attempt_id: attempt,
@@ -761,6 +762,7 @@ mod tests {
                     total_size: progress.total_size,
                     update_time: progress.update_time,
                     message: progress.message.clone(),
+                    ..Default::default()
                 },
                 result_inline: None,
                 result_ref: None,

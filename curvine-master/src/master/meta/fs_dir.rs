@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::master::fs::{BlockInodeState, DeleteResult};
+use crate::master::fs::{BlockInodeState, DeleteResult, ReplicaRole, WorkerManager};
 use crate::master::journal::{JournalEntry, JournalWriter};
 use crate::master::meta::inode::ttl::TtlBucketList;
 use crate::master::meta::inode::InodeView::{Dir, File, FileEntry};
@@ -26,14 +26,16 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     BlockLocation, CommitBlock, CreateFileOpts, ExtendedBlock, FileAllocOpts, FileLock, FileStatus,
-    FreeResult, LeaderSnapshotInfo, ListOptions, MkdirOpts, MountInfo, RenameFlags, SetAttrOpts,
-    TrashEntry, TtlAction, WorkerAddress, INTERNAL_CTIME_XATTR,
+    FreeResult, LeaderSnapshotInfo, ListOptions, ListResult, MkdirOpts, MountInfo, RenameFlags,
+    SetAttrOpts, TrashEntry, TtlAction, WorkerAddress, INTERNAL_CTIME_XATTR,
 };
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::sync::AtomicCounter;
 use log::{debug, info, warn};
 use std::collections::{HashMap, HashSet, LinkedList};
 use std::mem;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const MODE_SETGID: u32 = 0o2000;
@@ -52,6 +54,8 @@ pub struct FsDir {
     preapply_epoch: AtomicCounter,
     /// Width of the `/.Trash/<checkpoint>` directories new entries land in.
     pub(crate) trash_checkpoint_ms: i64,
+    #[cfg(test)]
+    pub(crate) force_inode_lookup_failure: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -109,6 +113,12 @@ pub(crate) struct ReplicationBlockState {
     pub locations: Vec<BlockLocation>,
 }
 
+impl ReplicationBlockState {
+    pub(crate) fn needs_replica(&self, workers: &WorkerManager) -> bool {
+        workers.counted_replicas(&self.locations) < usize::from(self.replicas)
+    }
+}
+
 /// One bounded page of a low-cost trash scan. Only expired entry paths are
 /// materialized; `next_after` is the cursor for the next page, or `None` when
 /// the bin has been fully scanned.
@@ -143,6 +153,8 @@ impl FsDir {
                 .master
                 .trash_checkpoint_interval_ms()
                 .min(i64::MAX as u64) as i64,
+            #[cfg(test)]
+            force_inode_lookup_failure: Arc::new(AtomicBool::new(false)),
         };
         fs_dir.update_last_inode_id(last_inode_id)?;
 
@@ -983,7 +995,7 @@ impl FsDir {
         vec![status]
     }
 
-    pub fn list_options(&self, inp: &InodePath, opts: &ListOptions) -> FsResult<Vec<FileStatus>> {
+    pub fn list_options(&self, inp: &InodePath, opts: &ListOptions) -> FsResult<ListResult> {
         let inode = match inp.get_last_inode() {
             Some(v) => v,
             None => return err_ext!(FsError::file_not_found(inp.path())),
@@ -992,13 +1004,16 @@ impl FsDir {
         match inode.as_ref() {
             File(_) => {
                 let status = inode.to_file_status(inp.path())?;
-                Ok(Self::list_single_file(status, opts))
+                Ok(ListResult {
+                    statuses: Self::list_single_file(status, opts),
+                    has_more: false,
+                })
             }
 
             Dir(d) => {
-                let children = d.list_options(opts);
-                let res = self.store.batched_get_inodes(inp, children)?;
-                Ok(res)
+                let (children, has_more) = d.list_options(opts);
+                let statuses = self.store.batched_get_inodes(inp, children)?;
+                Ok(ListResult { statuses, has_more })
             }
 
             FileEntry(e) => {
@@ -1006,7 +1021,10 @@ impl FsDir {
                 match inode_opt {
                     Some(inode_view) => {
                         let status = inode_view.to_file_status(inp.path())?;
-                        Ok(Self::list_single_file(status, opts))
+                        Ok(ListResult {
+                            statuses: Self::list_single_file(status, opts),
+                            has_more: false,
+                        })
                     }
                     None => err_ext!(FsError::file_not_found(inp.path())),
                 }
@@ -1125,27 +1143,24 @@ impl FsDir {
         }))
     }
 
-    /// Adds a replication result only if the block is still current and still needs a replica.
-    /// The caller holds the filesystem write lock, so validation and insertion are atomic with
-    /// respect to overwrite and deletion.
+    /// Adds a result only if the block is still current, the target is eligible,
+    /// and a Live replica is still needed. Hold the Worker read guard acquired
+    /// under the filesystem write lock through validation and insertion.
     pub(crate) fn add_replication_location_if_needed(
         &mut self,
         block_id: i64,
         location: BlockLocation,
+        workers: &WorkerManager,
     ) -> FsResult<bool> {
-        let inode_id = InodeId::get_id(block_id);
-        let Some(File(file)) = self.store.get_inode(inode_id, None)? else {
+        let Some(state) = self.replication_block_state(block_id)? else {
             return Ok(false);
         };
-        if !file.blocks.iter().any(|block| block.id == block_id) {
-            return Ok(false);
-        }
-
-        let locations = self.store.get_block_locations(block_id)?;
-        if locations
-            .iter()
-            .any(|current| current.worker_id == location.worker_id)
-            || locations.len() >= file.replicas as usize
+        if workers.replica_role(location.worker_id) != ReplicaRole::Counted
+            || state
+                .locations
+                .iter()
+                .any(|loc| loc.worker_id == location.worker_id)
+            || !state.needs_replica(workers)
         {
             return Ok(false);
         }
@@ -1188,6 +1203,10 @@ impl FsDir {
     }
 
     pub(crate) fn block_inode_state(&self, block_id: i64) -> FsResult<BlockInodeState> {
+        #[cfg(test)]
+        if self.force_inode_lookup_failure.load(Ordering::Acquire) {
+            return err_box!("injected inode lookup failure for block {block_id}");
+        }
         let file_id = InodeId::get_id(block_id);
         let inode = self.store.get_inode(file_id, None)?;
         match inode {
@@ -1460,6 +1479,17 @@ impl FsDir {
 
     pub fn get_mount_table(&self) -> CommonResult<Vec<MountInfo>> {
         self.store.get_mount_table()
+    }
+
+    /// True when `path` is the root of a mount. Mount roots are removed by
+    /// unmounting, never by a filesystem delete: dropping the inode would leave
+    /// a mount table entry that can no longer be resolved.
+    pub fn is_mount_root(&self, path: &str) -> FsResult<bool> {
+        Ok(self
+            .store
+            .get_mount_table()?
+            .iter()
+            .any(|info| info.cv_path == path))
     }
 
     pub fn get_mount_point(&self, id: u32) -> CommonResult<Option<MountInfo>> {

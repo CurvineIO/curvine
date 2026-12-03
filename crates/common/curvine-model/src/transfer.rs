@@ -17,8 +17,15 @@ use curvine_runtime::common::Utils;
 use num_enum::{FromPrimitive, IntoPrimitive, TryFromPrimitive};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 pub const TRANSFER_TEMP_PATH_MARKER: &str = ".curvine-transfer-tmp-";
+
+/// Inode marker written when a transfer temp output is created. It lets the
+/// master TTL executor recognize a temp output that was renamed into place
+/// before its attributes could be replaced, and therefore must not be deleted
+/// by the temporary 24h policy.
+pub const TRANSFER_TEMP_XATTR: &str = "curvine.transfer.temp";
 
 /// Prefix of the failure message [`transfer_failure_message`] reports when an
 /// export's source is gone.
@@ -179,14 +186,51 @@ pub struct TransferCommand {
     pub submitter: String,
     pub tenant: String,
     pub options: BTreeMap<String, String>,
+    /// Explicit file list for a load job. Empty means "use source_path".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 impl TransferCommand {
     pub const OVERWRITE_OPTION: &'static str = "overwrite";
     pub const REPLICAS_OPTION: &'static str = "replicas";
+    /// Version stamped into file-list request ids. Bump it together with any
+    /// change to [`Self::files_digest`] so request ids persisted by an older
+    /// build stay distinguishable.
+    pub const FILES_REQUEST_ID_VERSION: &'static str = "v2";
 
     pub fn job_key(&self) -> String {
-        format!("{:?}:{}:{}", self.kind, self.source_path, self.target_path)
+        let key = format!("{:?}:{}:{}", self.kind, self.source_path, self.target_path);
+        match self.files_digest() {
+            Some(digest) => format!("{key}:files={digest}"),
+            None => key,
+        }
+    }
+
+    pub fn files_digest(&self) -> Option<String> {
+        if self.files.is_empty() {
+            return None;
+        }
+        // Length-prefix every entry: joining with "\n" would give ["a\nb"] and
+        // ["a", "b"] the same digest, collapsing two different submissions
+        // into one idempotency key. REST request ids stamp this digest with
+        // FILES_REQUEST_ID_VERSION; legacy_files_digest keeps the pre-upgrade
+        // encoding so a retry spanning the upgrade still resolves.
+        let mut canonical = String::new();
+        for file in &self.files {
+            let _ = write!(canonical, "{}:{}", file.len(), file);
+        }
+        Some(Utils::md5(canonical))
+    }
+
+    /// The file-list digest older builds produced (entries joined with "\n").
+    /// Used only to resolve a retry of a submit accepted before the digest was
+    /// versioned; never use it for new request ids.
+    pub fn legacy_files_digest(&self) -> Option<String> {
+        if self.files.is_empty() {
+            return None;
+        }
+        Some(Utils::md5(self.files.join("\n")))
     }
 
     pub fn default_client_request_id(
@@ -280,6 +324,17 @@ impl TransferCommand {
 pub struct TransferProgress {
     pub loaded_size: i64,
     pub total_size: i64,
+    /// Files that need transferring (planned tasks), excluding skipped ones.
+    #[serde(default)]
+    pub total_files: u64,
+    /// Planned files that have completed.
+    #[serde(default)]
+    pub loaded_files: u64,
+    /// Files skipped by an incremental plan (`--refresh`), not part of `total_files`.
+    #[serde(default)]
+    pub skipped_files: u64,
+    #[serde(default)]
+    pub skipped_size: i64,
     pub update_time: i64,
     pub message: String,
 }
@@ -362,67 +417,91 @@ pub struct TransferTaskCounts {
     pub completed_size: i64,
 }
 
+/// Incremental task summary so callers can aggregate task rows page by page
+/// without materializing a whole job's task table in memory.
+#[derive(Clone, Debug)]
+pub struct TransferSummaryAccumulator {
+    summary: TransferTaskSummary,
+    first_error: String,
+    last_message: String,
+}
+
+impl TransferSummaryAccumulator {
+    pub fn new(update_time: i64) -> Self {
+        Self {
+            summary: TransferTaskSummary {
+                progress: TransferProgress {
+                    update_time,
+                    ..Default::default()
+                },
+                counts: TransferTaskCounts::default(),
+                has_task: false,
+                has_failed: false,
+                all_completed: true,
+            },
+            first_error: String::new(),
+            last_message: String::new(),
+        }
+    }
+
+    pub fn push(&mut self, task: &TransferTaskRecord) {
+        self.summary.has_task = true;
+        self.summary.has_failed |= task.state == TransferTaskState::Failed;
+        self.summary.all_completed &= task.state == TransferTaskState::Completed;
+        self.summary.progress.loaded_size += task.progress.loaded_size;
+        self.summary.progress.total_size += task.progress.total_size;
+
+        match task.state {
+            TransferTaskState::Pending => self.summary.counts.pending += 1,
+            TransferTaskState::Running => self.summary.counts.running += 1,
+            TransferTaskState::Completed => {
+                self.summary.counts.completed += 1;
+                self.summary.counts.completed_size += task.progress.loaded_size.max(0);
+            }
+            TransferTaskState::Failed => self.summary.counts.failed += 1,
+            TransferTaskState::Canceled => self.summary.counts.canceled += 1,
+            TransferTaskState::Stale => self.summary.counts.stale += 1,
+        }
+
+        if !task.progress.message.is_empty() {
+            self.last_message = task.progress.message.clone();
+        }
+        if task.state == TransferTaskState::Failed
+            && self.first_error.is_empty()
+            && !task.progress.message.is_empty()
+        {
+            self.first_error = task.progress.message.clone();
+        }
+    }
+
+    pub fn finish(mut self) -> TransferTaskSummary {
+        if self.summary.counts.failed > 0 {
+            let first_error = if self.first_error.is_empty() {
+                "transfer task failed".to_string()
+            } else {
+                self.first_error
+            };
+            self.summary.progress.message = format!(
+                "{} transfer task(s) failed: {}",
+                self.summary.counts.failed,
+                normalize_summary_message(&first_error)
+            );
+        } else {
+            self.summary.progress.message = self.last_message;
+        }
+        self.summary
+    }
+}
+
 pub fn summarize_transfer_tasks<'a>(
     tasks: impl IntoIterator<Item = &'a TransferTaskRecord>,
     update_time: i64,
 ) -> TransferTaskSummary {
-    let mut summary = TransferTaskSummary {
-        progress: TransferProgress {
-            update_time,
-            ..Default::default()
-        },
-        counts: TransferTaskCounts::default(),
-        has_task: false,
-        has_failed: false,
-        all_completed: true,
-    };
-    let mut failed_count = 0;
-    let mut first_error = String::new();
-    let mut last_message = String::new();
-
+    let mut accumulator = TransferSummaryAccumulator::new(update_time);
     for task in tasks {
-        summary.has_task = true;
-        summary.has_failed |= task.state == TransferTaskState::Failed;
-        summary.all_completed &= task.state == TransferTaskState::Completed;
-        summary.progress.loaded_size += task.progress.loaded_size;
-        summary.progress.total_size += task.progress.total_size;
-
-        match task.state {
-            TransferTaskState::Pending => summary.counts.pending += 1,
-            TransferTaskState::Running => summary.counts.running += 1,
-            TransferTaskState::Completed => {
-                summary.counts.completed += 1;
-                summary.counts.completed_size += task.progress.loaded_size.max(0);
-            }
-            TransferTaskState::Failed => summary.counts.failed += 1,
-            TransferTaskState::Canceled => summary.counts.canceled += 1,
-            TransferTaskState::Stale => summary.counts.stale += 1,
-        }
-
-        if !task.progress.message.is_empty() {
-            last_message = task.progress.message.clone();
-        }
-        if task.state == TransferTaskState::Failed {
-            failed_count += 1;
-            if first_error.is_empty() && !task.progress.message.is_empty() {
-                first_error = task.progress.message.clone();
-            }
-        }
+        accumulator.push(task);
     }
-
-    if failed_count > 0 {
-        if first_error.is_empty() {
-            first_error = "transfer task failed".to_string();
-        }
-        summary.progress.message = format!(
-            "{} transfer task(s) failed: {}",
-            failed_count,
-            normalize_summary_message(&first_error)
-        );
-    } else {
-        summary.progress.message = last_message;
-    }
-    summary
+    accumulator.finish()
 }
 
 fn normalize_summary_message(message: &str) -> String {
@@ -452,6 +531,17 @@ pub struct TransferStateUpdate {
     pub from_states: Vec<TransferState>,
     pub to_state: TransferState,
     pub message: String,
+    pub now_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferPlanningProgress {
+    pub job_id: String,
+    pub run_id: u64,
+    pub owner: String,
+    pub lease_epoch: u64,
+    pub discovered_files: u64,
+    pub discovered_size: i64,
     pub now_ms: i64,
 }
 
@@ -515,6 +605,8 @@ pub struct TransferListFilter {
     pub state: Option<TransferState>,
     pub submitter: Option<String>,
     pub tenant: Option<String>,
+    /// Case-insensitive substring match on target_path.
+    pub path: Option<String>,
     pub limit: usize,
     pub offset: usize,
 }
@@ -576,6 +668,57 @@ mod tests {
         );
 
         assert_ne!(overwrite, no_overwrite);
+    }
+
+    #[test]
+    fn files_digest_does_not_confuse_newline_boundaries() {
+        let single_multiline = TransferCommand {
+            files: vec!["a\nb".to_string()],
+            ..Default::default()
+        };
+        let two_entries = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+
+        assert_ne!(single_multiline.files_digest(), two_entries.files_digest());
+    }
+
+    #[test]
+    fn files_digest_is_stable_but_order_sensitive() {
+        let forward = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+        let same = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+        let reversed = TransferCommand {
+            files: vec!["b".to_string(), "a".to_string()],
+            ..Default::default()
+        };
+
+        assert_eq!(forward.files_digest(), same.files_digest());
+        assert_ne!(forward.files_digest(), reversed.files_digest());
+        assert_eq!(TransferCommand::default().files_digest(), None);
+    }
+
+    #[test]
+    fn files_digest_is_versioned_against_the_legacy_encoding() {
+        use curvine_runtime::common::Utils;
+
+        let two_entries = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+
+        assert_eq!(two_entries.legacy_files_digest(), Some(Utils::md5("a\nb")));
+        assert_ne!(
+            two_entries.files_digest(),
+            two_entries.legacy_files_digest()
+        );
+        assert_eq!(TransferCommand::default().legacy_files_digest(), None);
     }
 }
 

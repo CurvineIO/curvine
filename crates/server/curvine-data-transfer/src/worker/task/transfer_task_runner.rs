@@ -22,8 +22,9 @@ use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{FileSystem, FsKind, Path, Reader, Writer};
 use curvine_model::transfer_failure_message;
 use curvine_model::{
-    CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileBlocks, FileStatus, SetAttrOpts,
-    SetAttrOptsBuilder, WorkerTaskProgress, WorkerTaskState, TRANSFER_TEMP_PATH_MARKER,
+    CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileStatus, SetAttrOpts,
+    SetAttrOptsBuilder, TtlAction, WorkerTaskProgress, WorkerTaskState, TRANSFER_TEMP_PATH_MARKER,
+    TRANSFER_TEMP_XATTR,
 };
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::runtime::{JoinHandle, RpcRuntime};
@@ -42,6 +43,12 @@ const TRANSFER_COMMIT_RUN_ID_XATTR: &str = "curvine.transfer.run_id";
 const TRANSFER_COMMIT_TASK_ID_XATTR: &str = "curvine.transfer.task_id";
 const TRANSFER_COMMIT_SOURCE_PATH_XATTR: &str = "curvine.transfer.source_path";
 const TRANSFER_COMMIT_TARGET_PATH_XATTR: &str = "curvine.transfer.target_path";
+
+/// Temp outputs are reaped by the master: an attempt killed hard (OOM,
+/// SIGKILL, reboot) never runs the cancel/error cleanup, and its
+/// `<target>.__transfer_tmp.…` inode would otherwise stay in dataset listings
+/// and quota forever.
+const TEMP_OUTPUT_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 pub struct TransferTaskRunner {
     task: Arc<TaskContext>,
@@ -139,10 +146,13 @@ impl TransferTaskRunner {
             Ok(remove_task) => {
                 let outcome = match self.task.get_state() {
                     WorkerTaskState::Canceled => TaskOutcome::Canceled,
-                    WorkerTaskState::Failed => TaskOutcome::Failed {
-                        retryable: false,
-                        message: self.task.progress().message,
-                    },
+                    WorkerTaskState::Failed => {
+                        let progress = self.task.progress();
+                        TaskOutcome::Failed {
+                            retryable: progress.loaded_size > 0,
+                            message: progress.message,
+                        }
+                    }
                     _ => TaskOutcome::Completed,
                 };
                 TaskExecution {
@@ -182,6 +192,7 @@ impl TransferTaskRunner {
                         &self.task.info.target_path,
                         &e,
                     ));
+                    let loaded_size = progress.loaded_size;
                     let message = progress.message.clone();
                     let remove_task = match self.report_progress(progress).await {
                         Ok(()) => true,
@@ -196,7 +207,7 @@ impl TransferTaskRunner {
                     };
                     TaskExecution {
                         outcome: TaskOutcome::Failed {
-                            retryable: false,
+                            retryable: loaded_size > 0,
                             message,
                         },
                         remove_task,
@@ -280,6 +291,7 @@ impl TransferTaskRunner {
             (match self.copy_and_commit_stream(&mut stream).await {
                 Ok(result) => result,
                 Err(err) => {
+                    self.task.set_loaded_size(stream.writer.pos());
                     self.cleanup_failed_stream(&stream).await;
                     return Err(err);
                 }
@@ -287,6 +299,11 @@ impl TransferTaskRunner {
         else {
             return Ok(true);
         };
+
+        // The copy has returned, but metadata/commit failures below can still
+        // fail this attempt. Record the copied bytes before any of those paths
+        // so the scheduler can retry an otherwise completed data phase.
+        self.task.set_loaded_size(copied_bytes);
 
         let (cv_path, ufs_mtime) = if stream.final_path.is_cv() {
             // ufs -> cv
@@ -768,15 +785,23 @@ impl TransferTaskRunner {
     }
 
     /// Create options for a Curvine output (cache target or transfer temp).
-    fn cv_create_opts(&self) -> CreateFileOpts {
-        CreateFileOptsBuilder::new()
+    fn cv_create_opts(&self, temp_output: bool) -> CreateFileOpts {
+        let (ttl_ms, ttl_action) = if temp_output {
+            (TEMP_OUTPUT_TTL_MS, TtlAction::Delete)
+        } else {
+            (self.task.info.job.ttl_ms, self.task.info.job.ttl_action)
+        };
+        let mut builder = CreateFileOptsBuilder::new()
             .create_parent(true)
             .replicas(self.task.info.job.replicas)
             .block_size(self.task.info.job.block_size)
             .storage_type(self.task.info.job.storage_type)
-            .ttl_ms(self.task.info.job.ttl_ms)
-            .ttl_action(self.task.info.job.ttl_action)
-            .build()
+            .ttl_ms(ttl_ms)
+            .ttl_action(ttl_action);
+        if temp_output {
+            builder = builder.x_attr(TRANSFER_TEMP_XATTR.to_string(), vec![1]);
+        }
+        builder.build()
     }
 
     /// Attributes applied to the committed Curvine output: the source UFS mtime
@@ -785,6 +810,13 @@ impl TransferTaskRunner {
     fn cv_commit_attr_opts(&self, ufs_mtime: i64, mark_transfer_output: bool) -> SetAttrOpts {
         let mut attr_builder = SetAttrOptsBuilder::new().ufs_mtime(ufs_mtime);
         if mark_transfer_output {
+            // The committed inode was created as a temp output (24h reap TTL);
+            // give it the mount/job lifetime now that it is the real target.
+            // Exports and replays update an existing source: keep its TTL.
+            attr_builder = attr_builder
+                .ttl_ms(self.task.info.job.ttl_ms)
+                .ttl_action(self.task.info.job.ttl_action)
+                .remove_x_attr(TRANSFER_TEMP_XATTR);
             if let Some(report) = &self.task.info.transfer_report {
                 attr_builder = attr_builder
                     .add_x_attr(
@@ -817,7 +849,7 @@ impl TransferTaskRunner {
             let reader = if self.task.info.source_read_plan_json.is_empty() {
                 self.fs.open(path).await?
             } else {
-                let file_blocks: FileBlocks =
+                let plan: curvine_model::TransferSourcePlan =
                     serde_json::from_str(&self.task.info.source_read_plan_json).map_err(|err| {
                         FsError::common(format!(
                             "Invalid CV source read plan for task {} path {}: {}",
@@ -826,7 +858,12 @@ impl TransferTaskRunner {
                             err
                         ))
                     })?;
-                FsReader::new(path.clone(), self.fs.fs_context(), file_blocks)?
+                match plan.blocks {
+                    Some(file_blocks) => {
+                        FsReader::new(path.clone(), self.fs.fs_context(), file_blocks)?
+                    }
+                    None => self.fs.open(path).await?,
+                }
             };
             Ok(UnifiedReader::Cv(reader))
         } else {
@@ -838,7 +875,7 @@ impl TransferTaskRunner {
 
     async fn create_unified(&self, path: &Path) -> FsResult<UnifiedWriter> {
         if path.is_cv() {
-            let opts = self.cv_create_opts();
+            let opts = self.cv_create_opts(path.full_path().contains(TRANSFER_TEMP_PATH_MARKER));
 
             let overwrite = self.task.info.job.overwrite.unwrap_or(false);
             let writer = self.fs.create_with_opts(path, opts, overwrite).await?;
@@ -1022,7 +1059,7 @@ impl TransferTaskRunner {
         };
         let sink = CvFanoutSink::new(
             self.fs.clone(),
-            self.cv_create_opts(),
+            self.cv_create_opts(write_path.full_path().contains(TRANSFER_TEMP_PATH_MARKER)),
             self.task.info.job.overwrite.unwrap_or(false),
         );
 
@@ -1030,7 +1067,12 @@ impl TransferTaskRunner {
             .fanout_copy(&sink, source_path, &write_path, initial_source)
             .await
         {
-            Ok(FanoutOutcome::Written(written)) => written,
+            Ok(FanoutOutcome::Written(written)) => {
+                // Publishing and set_attr below can still fail this attempt;
+                // keep the copied byte count for the retry decision.
+                self.task.set_loaded_size(written);
+                written
+            }
             Ok(FanoutOutcome::Canceled) => {
                 self.remove_fanout_output(&sink, &write_path, target_path)
                     .await;
@@ -1191,15 +1233,21 @@ impl TransferTaskRunner {
                     self.update_progress(done, src_len, false).await;
                 }
                 Ok(Err(e)) => {
+                    let done = Self::parallel_progress(copied.load(Ordering::Relaxed), src_len);
+                    self.task.set_loaded_size(done);
                     Self::abort_remaining(&handles, idx + 1);
                     return Err(e);
                 }
                 Err(e) => {
+                    let done = Self::parallel_progress(copied.load(Ordering::Relaxed), src_len);
+                    self.task.set_loaded_size(done);
                     Self::abort_remaining(&handles, idx + 1);
                     return err_box!("parallel load join error: {}", e);
                 }
             }
             if spend.used_ms() > self.task_timeout_ms {
+                let done = Self::parallel_progress(copied.load(Ordering::Relaxed), src_len);
+                self.task.set_loaded_size(done);
                 Self::abort_remaining(&handles, idx + 1);
                 return err_box!(
                     "Task {} exceed timeout {} ms",
@@ -1520,10 +1568,10 @@ fn xattr_equals(status: &FileStatus, key: &str, expected: &[u8]) -> bool {
 mod tests {
     use super::{
         commit_mode_for, rename_ufs_output, BoxFut, CommitMode, FanoutOutcome, FanoutSink,
-        SegmentContext, TransferTaskRunner,
+        SegmentContext, TransferTaskRunner, TEMP_OUTPUT_TTL_MS, TRANSFER_TEMP_XATTR,
     };
     use crate::common::UfsFactory;
-    use crate::worker::task::{ProgressReporter, TaskContext};
+    use crate::worker::task::{ProgressReporter, TaskContext, TaskOutcome};
     use curvine_client_core::file::CurvineFileSystem;
     use curvine_config::ClusterConf;
     use curvine_fs_api::{FileSystem, Path, Reader, Writer};
@@ -1615,6 +1663,72 @@ mod tests {
                 assert_eq!(*off % block_size, 0, "segment start not block-aligned");
             }
         }
+    }
+
+    #[test]
+    fn failure_progress_keeps_bytes_before_first_report() {
+        let dir = Scratch::new("failure-progress");
+        let task = TaskContext::new(task_info(
+            &dir,
+            "file:///source",
+            "file:///target",
+            1,
+            false,
+        ));
+        task.update_state(curvine_model::WorkerTaskState::Loading, "loading");
+        task.set_loaded_size(3 * MB);
+
+        let progress = task.set_failed("write failed");
+        assert_eq!(progress.loaded_size, 3 * MB);
+        assert_eq!(progress.state, curvine_model::WorkerTaskState::Failed);
+    }
+
+    #[test]
+    fn post_copy_metadata_failure_keeps_copied_bytes_for_retry() {
+        let dir = Scratch::new("post-copy-progress");
+        let source_bytes = payload(16 * MB as usize);
+        fs::write(dir.file("source.bin"), &source_bytes).unwrap();
+        let target = dir.file("target.bin");
+        let (runner, rt) = test_runner(task_info(
+            &dir,
+            &dir.uri("source.bin"),
+            &dir.uri("target.bin"),
+            1,
+            false,
+        ));
+
+        // Remove the published output after the copy opens it, before the
+        // post-copy get_status/set_attr calls. The writer keeps its open fd, so
+        // the copy still completes; the metadata phase then fails.
+        let remover = std::thread::spawn(move || {
+            for _ in 0..10_000_000 {
+                if fs::remove_file(&target).is_ok() {
+                    return true;
+                }
+                std::thread::yield_now();
+            }
+            false
+        });
+        let execution = rt.block_on(runner.run());
+        assert!(remover.join().unwrap(), "target was never created");
+
+        let progress = runner.task.progress();
+        assert!(
+            progress.loaded_size > 0,
+            "post-copy failure must keep copied bytes, got {}",
+            progress.loaded_size
+        );
+        assert!(
+            matches!(
+                &execution.outcome,
+                TaskOutcome::Failed {
+                    retryable: true,
+                    ..
+                }
+            ),
+            "post-copy failure must be retryable: {:?}",
+            execution.outcome
+        );
     }
 
     #[test]
@@ -1738,6 +1852,7 @@ mod tests {
             target_path: target.to_string(),
             create_time: 0,
             source_read_plan_json: String::new(),
+            source_meta: Default::default(),
             transfer_report: report.then(|| TransferTaskReportInfo {
                 run_id: 7,
                 attempt_id: 1,
@@ -2118,5 +2233,31 @@ mod tests {
         assert_eq!(TransferTaskRunner::parallel_progress(2048, 1024), 1024);
         assert_eq!(TransferTaskRunner::parallel_progress(-1, 1024), 0);
         assert_eq!(TransferTaskRunner::parallel_progress(7, 0), 0);
+    }
+
+    #[test]
+    fn commit_attrs_restore_the_job_ttl_only_for_published_outputs() {
+        let dir = Scratch::new("commit-ttl");
+        let mut info = task_info(&dir, "file:///src", "file:///dst", 1, true);
+        info.job.ttl_ms = 60 * 60 * 1000;
+        info.job.ttl_action = TtlAction::Delete;
+        let (runner, _rt) = test_runner(info);
+
+        let temp = runner.cv_create_opts(true);
+        assert!(temp.x_attr.contains_key(TRANSFER_TEMP_XATTR));
+        assert_eq!(temp.storage_policy.ttl_ms, TEMP_OUTPUT_TTL_MS);
+
+        let output = runner.cv_commit_attr_opts(7, true);
+        assert_eq!(output.ttl_ms, Some(60 * 60 * 1000));
+        assert_eq!(output.ttl_action, Some(TtlAction::Delete));
+        assert!(output
+            .remove_x_attr
+            .iter()
+            .any(|key| key == TRANSFER_TEMP_XATTR));
+
+        // Exports and replays update an existing source: keep its own TTL.
+        let source = runner.cv_commit_attr_opts(7, false);
+        assert_eq!(source.ttl_ms, None);
+        assert_eq!(source.ttl_action, None);
     }
 }

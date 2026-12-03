@@ -36,6 +36,10 @@ message TransferProgressProto {
   required int64 total_size = 2;
   required int64 update_time = 3;
   required string message = 4;
+  optional uint64 total_files = 5 [default = 0];
+  optional uint64 loaded_files = 6 [default = 0];
+  optional uint64 skipped_files = 7 [default = 0];
+  optional int64 skipped_size = 8 [default = 0];
 }
 
 message TransferTaskStatusProto {
@@ -104,6 +108,8 @@ message GetTransferStatusRequest {
   required string job_id = 1;
   optional uint32 page_size = 2;
   optional string page_token = 3;
+  // Status-only poll: skip task enumeration/sorting and task_summary.
+  optional bool include_tasks = 4 [default = true];
 }
 
 message GetTransferStatusResponse {
@@ -134,6 +140,12 @@ message ListTransfersRequest {
   optional string page_token = 4;
   optional string submitter = 5;
   optional string tenant = 6;
+  // Substring match on target_path, the job's destination root and the
+  // identity operators track; source paths are not searched. Case folding
+  // follows the active store (Unicode lowercase in memory and SQLite, server
+  // collation in MySQL and PostgreSQL), so non-ASCII matches are not portable
+  // across backends.
+  optional string path = 7;
 }
 
 message ListTransfersResponse {
