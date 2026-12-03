@@ -8167,6 +8167,7 @@ mod tests {
     /// published and the attempt remains Uncertain for the next reconcile.
     #[test]
     fn stale_confirm_does_not_release_a_newer_quarantine_marker() {
+        let _metric_serial = Master::metric_test_serial();
         let fs = test_fs("quarantine-newer-marker-confirm");
         let block_id = replication_file(&fs, "/quarantine-newer-marker-confirm.log");
         let manager = replication_manager_for(&fs);
@@ -8215,6 +8216,7 @@ mod tests {
     /// epoch, so a stale captured epoch can't match a newer one.
     #[test]
     fn stale_confirm_does_not_release_a_marker_reconfirmed_by_a_duplicate_report() {
+        let _metric_serial = Master::metric_test_serial();
         let fs = test_fs("quarantine-duplicate-report-confirm");
         let block_id = replication_file(&fs, "/quarantine-duplicate-report-confirm.log");
         let manager = replication_manager_for(&fs);
@@ -8313,6 +8315,7 @@ mod tests {
     /// reconcile confirmation: the tombstone must reject publication.
     #[test]
     fn capture_zero_mark_then_deleted_rejects_confirm() {
+        let _metric_serial = Master::metric_test_serial();
         let fs = test_fs("quarantine-mark-delete-confirm-tombstone");
         let block_id = replication_file(&fs, "/quarantine-mark-delete-confirm-tombstone.log");
         let manager = replication_manager_for(&fs);
@@ -8408,6 +8411,7 @@ mod tests {
     /// omission: the stale confirmation must use the watched removal tombstone.
     #[test]
     fn capture_zero_mark_then_full_report_prune_rejects_confirm() {
+        let _metric_serial = Master::metric_test_serial();
         let fs = test_fs("quarantine-mark-prune-confirm-tombstone");
         let block_id = replication_file(&fs, "/quarantine-mark-prune-confirm-tombstone.log");
         let manager = replication_manager_for(&fs);
@@ -8457,6 +8461,7 @@ mod tests {
     /// Worker-loss cleanup cannot make a newer marker match an older snapshot.
     #[test]
     fn worker_loss_and_same_session_rejoin_keep_new_quarantine_marker() {
+        let _metric_serial = Master::metric_test_serial();
         let fs = test_fs("quarantine-worker-loss-rejoin-confirm");
         let block_id = replication_file(&fs, "/quarantine-worker-loss-rejoin-confirm.log");
         let manager = replication_manager_for(&fs);
@@ -8833,6 +8838,7 @@ mod tests {
     /// to remove (queues nothing), so the commit itself must refuse to publish.
     #[test]
     fn replication_commit_racing_quarantine_report_is_not_published() {
+        let _metric_serial = Master::metric_test_serial();
         let fs = test_fs("quarantine-commit-race");
         let block_id = replication_file(&fs, "/quarantine-commit-race.log");
         let manager = replication_manager_for(&fs);
