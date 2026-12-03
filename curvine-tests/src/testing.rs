@@ -69,7 +69,19 @@ impl Testing {
     }
 
     /// Start the cluster using the prepared configuration, and persist to active_cluster_conf.
+    ///
+    /// A `Testing` starts one cluster. The recorded one is returned before any
+    /// work below runs, because that work targets the recorded cluster's state:
+    /// the deletions would remove the directories its master has open and the
+    /// config write would replace its ports with the new cluster's.
     pub fn start_cluster(&self) -> CommonResult<Arc<MiniCluster>> {
+        if let Some(cluster) = self.cluster.get() {
+            log::warn!(
+                "Testing::start_cluster called twice; returning the cluster already recorded"
+            );
+            return Ok(cluster.clone());
+        }
+
         // Ensure parent dir exists
         FileUtils::create_parent_dir(&self.active_cluster_conf_path, true)?;
 
@@ -111,18 +123,9 @@ impl Testing {
 
         cluster.start_cluster();
         let cluster = Arc::new(cluster);
-        if self.cluster.set(cluster.clone()).is_err() {
-            // A cluster is already recorded for this Testing: the one just
-            // started would be a second set of servers on new ports, so it is
-            // stopped when this local handle drops and callers keep the
-            // recorded cluster, which is the one they have been observed with.
-            log::warn!("Testing::start_cluster called twice; keeping the cluster already recorded");
-            return Ok(self
-                .cluster
-                .get()
-                .expect("a recorded cluster must be readable")
-                .clone());
-        }
+        // Only a caller racing this one can still be recorded first. That loser
+        // returns the cluster it started, which stops when its handle drops.
+        let _ = self.cluster.set(cluster.clone());
         Ok(cluster)
     }
 
