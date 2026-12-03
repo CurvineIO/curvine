@@ -33,10 +33,8 @@ impl RawClient {
     pub async fn new(addr: &InetAddr, conf: &ClientConf) -> IOResult<Self> {
         let stream = Self::conn(addr, conf).await?;
         let sock_ref = SockRef::from(&stream);
-        // @todo Whether to set the network timeout time, follow-up research.
         sock_ref.set_tcp_nodelay(true)?;
         sock_ref.set_keepalive(true)?;
-
         let local_addr = stream.local_addr()?.into();
         let frame = RpcFrame::with_client(stream, conf.buffer_size);
         let client = Self {

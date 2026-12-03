@@ -72,16 +72,10 @@ impl BlockWriterRemote {
                 Vec::new(),
             )
             .await?;
-
         if block_size != write_context.block_size {
-            // write_block already succeeded on the worker. Only abort when
-            // this is a freshly allocated block: for a committed reopen the
-            // SPDK layout reuses the extent without preserving the committed
-            // state, and an abort would free an extent the master still
-            // references (see rollback_on_failure in block_writer.rs).
             if rollback_on_failure(&block, pos) {
                 let _ = client
-                    .write_commit(&block, pos, block_size, req_id, 0, true)
+                    .write_commit(&block, pos, block_size, req_id, 1, true)
                     .await;
             }
             return err_box!(
@@ -91,7 +85,7 @@ impl BlockWriterRemote {
             );
         }
 
-        let writer = Self {
+        Ok(Self {
             block,
             client,
             pos,
@@ -101,9 +95,7 @@ impl BlockWriterRemote {
             pending_header: None,
             block_size,
             actual_storage_type: write_context.storage_type,
-        };
-
-        Ok(writer)
+        })
     }
 
     fn next_seq_id(&mut self) -> i32 {
@@ -166,7 +158,8 @@ impl BlockWriterRemote {
                 next_seq_id,
                 true,
             )
-            .await
+            .await?;
+        Ok(())
     }
 
     // Get the number of bytes left to writable in the current block.

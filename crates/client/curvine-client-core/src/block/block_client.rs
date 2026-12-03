@@ -36,12 +36,16 @@ use curvine_proto::{
 use curvine_rpc::client::RpcClient;
 use curvine_rpc::message::{Builder, Message, RequestStatus};
 use curvine_runtime::common::LocalTime;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 pub struct BlockClient {
     replication_token: Option<(i64, String)>,
     client: Option<RpcClient>,
+    // RPC idleness does not mean that a worker write lease has ended.
+    // Set before opening/mutating a session, clear only after terminal success.
+    write_session_pending: AtomicBool,
     client_name: String,
     timeout: Duration,
     pool: Option<Arc<BlockClientPool>>,
@@ -59,6 +63,7 @@ impl BlockClient {
         Self {
             replication_token: None,
             client: Some(client),
+            write_session_pending: AtomicBool::new(false),
             client_name: context.clone_client_name(),
             timeout: context.conf.client.data_timeout(),
             pool: None,
@@ -99,6 +104,38 @@ impl BlockClient {
         self.client
             .as_ref()
             .is_some_and(|client| client.is_active())
+    }
+
+    /// Ready for a new pool owner: live, with no outstanding raw responses
+    /// and no write session awaiting an acknowledged Complete/Cancel.
+    pub fn is_reusable(&self) -> bool {
+        !self.write_session_pending.load(Ordering::Relaxed)
+            && self
+                .client
+                .as_ref()
+                .is_some_and(|client| client.is_reusable())
+    }
+
+    // Local disk tasks use the same lease state as remote/batch RPC writers.
+    // Relaxed atomics supply interior mutability for the existing &self interface;
+    // it does not make a raw connection safe for concurrent operations.
+    pub(crate) fn begin_write_session(&self) {
+        self.write_session_pending.store(true, Ordering::Relaxed);
+    }
+
+    fn finish_write_session(
+        &self,
+        response: &Message,
+        code: RpcCode,
+        status: RequestStatus,
+    ) -> FsResult<()> {
+        if response.code() != i8::from(code) || response.request_status() != status {
+            return Err(FsError::common(
+                "Worker did not acknowledge the terminal write operation",
+            ));
+        }
+        self.write_session_pending.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn with_replication_token(mut self, block_id: i64, token: String) -> Self {
@@ -186,6 +223,7 @@ impl BlockClient {
         short_circuit: bool,
         pipeline_stream: Vec<WorkerAddress>,
     ) -> FsResult<CreateBlockContext> {
+        self.begin_write_session();
         let pipeline_stream = pipeline_stream
             .iter()
             .map(ProtoUtils::worker_address_to_pb)
@@ -230,6 +268,7 @@ impl BlockClient {
         seq_id: i32,
         header: Option<DataHeaderProto>,
     ) -> CommonResult<()> {
+        self.begin_write_session();
         let mut builder = Builder::new()
             .code(RpcCode::WriteBlock)
             .request(RequestStatus::Running)
@@ -247,6 +286,7 @@ impl BlockClient {
     }
 
     pub async fn write_flush(&self, pos: i64, req_id: i64, seq_id: i32) -> CommonResult<()> {
+        self.begin_write_session();
         let header = DataHeaderProto {
             offset: pos,
             flush: true,
@@ -274,6 +314,7 @@ impl BlockClient {
         seq_id: i32,
         cancel: bool,
     ) -> FsResult<()> {
+        self.begin_write_session();
         let header = BlockWriteRequest {
             block: ProtoUtils::extend_block_to_pb(block.clone()),
             off,
@@ -297,8 +338,13 @@ impl BlockClient {
             .proto_header(header)
             .build();
 
-        let _ = FsContext::metrics_track("WriteCommitBlock", self.rpc(msg)).await?;
-        Ok(())
+        let response = FsContext::metrics_track("WriteCommitBlock", self.rpc(msg)).await?;
+        let code = if self.replication_token.is_some() {
+            RpcCode::WriteReplicationBlock
+        } else {
+            RpcCode::WriteBlock
+        };
+        self.finish_write_session(&response, code, status)
     }
 
     // Open a block.
@@ -372,6 +418,7 @@ impl BlockClient {
         chunk_size: i32,
         short_circuit: bool,
     ) -> FsResult<CreateBatchBlockContext> {
+        self.begin_write_session();
         let blocks_pb: Vec<_> = blocks
             .iter()
             .map(|block| ProtoUtils::extend_block_to_pb(block.clone()))
@@ -424,6 +471,7 @@ impl BlockClient {
         seq_id: i32,
         cancel: bool,
     ) -> FsResult<()> {
+        self.begin_write_session();
         // Convert blocks to protobuf
         let blocks_pb: Vec<_> = blocks
             .iter()
@@ -454,8 +502,8 @@ impl BlockClient {
             .proto_header(header)
             .build();
 
-        let _ = self.rpc(msg).await?;
-        Ok(())
+        let response = self.rpc(msg).await?;
+        self.finish_write_session(&response, RpcCode::WriteBlocksBatch, status)
     }
 
     pub async fn write_files_batch(
@@ -464,6 +512,7 @@ impl BlockClient {
         req_id: i64,
         seq_id: i32,
     ) -> CommonResult<()> {
+        self.begin_write_session();
         let file_data: Vec<_> = files
             .iter()
             .map(|(path, content)| FileWriteData {
@@ -502,6 +551,9 @@ impl Drop for BlockClient {
                 let client = BlockClient {
                     replication_token: None,
                     client: Some(moved_client),
+                    write_session_pending: AtomicBool::new(
+                        self.write_session_pending.load(Ordering::Relaxed),
+                    ),
                     client_name: std::mem::take(&mut self.client_name),
                     timeout: self.timeout,
                     pool: Some(pool.clone()),
