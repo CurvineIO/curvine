@@ -272,6 +272,10 @@ pub struct FuseConf {
     /// Linux only; on other platforms the value is accepted but has no effect.
     pub max_readahead_kb: Option<u32>,
 
+    /// Limit Curvine SDK prefetch to the requested range after a FUSE seek.
+    /// The first contiguous read restores prefetch up to the file length.
+    pub limit_prefetch_on_seek: bool,
+
     /// The following are some time types, which are initialized only after init is called.
     #[serde(skip_serializing, skip_deserializing)]
     pub attr_ttl: Duration,
@@ -763,6 +767,7 @@ impl Default for FuseConf {
             state_dir: std::env::temp_dir().to_string_lossy().to_string(),
 
             max_readahead_kb: None,
+            limit_prefetch_on_seek: false,
             attr_ttl: Default::default(),
             entry_ttl: Default::default(),
             negative_ttl: Default::default(),
@@ -803,6 +808,13 @@ mod tests {
     #[test]
     fn async_delete_is_opt_in() {
         assert!(!FuseConf::default().async_delete);
+    }
+
+    #[test]
+    fn limit_prefetch_on_seek_is_opt_in() {
+        assert!(!FuseConf::default().limit_prefetch_on_seek);
+        let conf: FuseConf = toml::from_str("io_threads = 1").unwrap();
+        assert!(!conf.limit_prefetch_on_seek);
     }
 
     #[test]
