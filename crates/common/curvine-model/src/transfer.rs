@@ -359,7 +359,10 @@ impl TransferCommand {
     /// view and its source share one job key. Without this the load would use
     /// the source's policy even when it was triggered through a view; the
     /// command's options are the per-job overrides that keep the view's policy
-    /// on a shared job.
+    /// on a shared job. The policy is deliberately **not** part of the request
+    /// id: a source and its views must share one job key, and a concurrent
+    /// load with a different policy is joined by waiting on the inode (see
+    /// `UnifiedFileSystem::wait_job_complete`).
     pub fn apply_mount_policy(&mut self, mount: &MountInfo) {
         self.options
             .insert(Self::TTL_MS_OPTION.to_string(), mount.ttl_ms.to_string());
@@ -379,22 +382,6 @@ impl TransferCommand {
                 Self::STORAGE_TYPE_OPTION.to_string(),
                 storage_type.as_str_name().to_string(),
             );
-        }
-        // The transfer store rejects a reused request id whose command differs
-        // (including a policy change after `mount --update`). Make the policy
-        // part of the identity when a view carries one; a source mount keeps
-        // its existing id, so old job records still dedup.
-        if mount.bind_of.is_some() {
-            let policy = format!(
-                "{}|{:?}|{:?}|{:?}|{:?}",
-                mount.ttl_ms,
-                mount.ttl_action,
-                mount.block_size,
-                mount.replicas,
-                mount.storage_type
-            );
-            let digest = Utils::md5(policy);
-            self.client_request_id = format!("{}_policy_{}", self.client_request_id, &digest[..12]);
         }
     }
 }
@@ -745,9 +732,13 @@ mod tests {
             kind: TransferKind::Load,
             source_path: "s3://bucket/a".to_string(),
             target_path: "/data/a".to_string(),
+            client_request_id: "job_shared".to_string(),
             ..Default::default()
         };
         command.apply_mount_policy(&mount);
+        // The policy is a per-job override, not part of the job identity: a
+        // source and its view must keep the same key.
+        assert_eq!(command.client_request_id, "job_shared");
         assert_eq!(command.ttl_ms(), Some(3_600_000));
         assert_eq!(command.ttl_action(), Some(crate::TtlAction::Free));
         assert_eq!(command.block_size(), Some(8 * 1024 * 1024));

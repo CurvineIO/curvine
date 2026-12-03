@@ -1436,7 +1436,7 @@ impl MasterFilesystem {
     /// a pattern.
     pub fn list_status<T: AsRef<str>>(&self, path: T) -> FsResult<Vec<FileStatus>> {
         let fs_dir = self.fs_dir.read();
-        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         let statuses = fs_dir.list_status(&inp)?;
         Ok(Self::hide_pending(inp.path(), statuses))
     }
@@ -1532,7 +1532,7 @@ impl MasterFilesystem {
     /// file-name characters, not a pattern (use [`Self::glob_status`]).
     pub fn list_options<T: AsRef<str>>(&self, path: T, opts: ListOptions) -> FsResult<ListResult> {
         let fs_dir = self.fs_dir.read();
-        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         Self::list_options_at(&fs_dir, &inp, &opts)
     }
 
@@ -9245,8 +9245,11 @@ mod tests {
         assert!(matches!(err.kind(), ErrorKind::InvalidArgument));
 
         fs.create("/data/glob.log", true).unwrap();
-        let listed = fs.list_status("/view/*.log").unwrap();
+        let listed = fs.glob_status("/view/*.log").unwrap();
         assert!(listed.iter().any(|status| status.path == "/view/glob.log"));
+        let entries = fs.glob_entries("/view/*.log").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "/view/glob.log");
 
         let fs_mode = MountOptions::builder()
             .access_mode(curvine_model::AccessMode::ReadWrite)
