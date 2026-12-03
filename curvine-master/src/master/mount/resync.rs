@@ -32,19 +32,22 @@ use curvine_runtime::common::LocalTime;
 use curvine_unified_fs::UfsFileSystem;
 use serde::Serialize;
 
-use crate::master::fs::{DeleteMode, MasterFilesystem};
+use crate::master::fs::MasterFilesystem;
+use crate::master::mount::MountManager;
 
 /// Counters collected while walking the UFS tree of a mount point.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct ResyncStats {
-    /// UFS entries examined (files and directories).
+    /// UFS files examined (directories are walked, not counted).
     pub scanned: usize,
     /// Files whose cached mtime already matches the UFS mtime.
     pub skip_same_mtime: usize,
     /// Files whose UFS mtime is 0 and therefore cannot be compared.
     pub skip_ufs_time_zero: usize,
-    /// Files deleted and re-created (or created when missing) in Curvine.
+    /// Files refreshed (or created when missing) in Curvine.
     pub recreated: usize,
+    /// Stale entries skipped because they changed after the directory listing.
+    pub skipped_changed: usize,
     /// Entries that could not be processed; the walk continues past them.
     pub failed: usize,
 }
@@ -159,6 +162,7 @@ fn is_cv_dir_missing(err: &FsError) -> bool {
 /// the whole task.
 pub async fn run_resync(
     fs: &MasterFilesystem,
+    mount_manager: &MountManager,
     mount: &MountInfo,
     defaults: &ClientConf,
     dry_run: bool,
@@ -173,12 +177,23 @@ pub async fn run_resync(
     }
 
     let ufs_root = Path::from_str(&mount.ufs_path)?;
+    let cv_root = Path::from_str(&mount.cv_path)?;
     let ufs = UfsFileSystem::new(&ufs_root, mount.properties.clone(), mount.provider)?;
 
     let mut queue = VecDeque::from([ufs_root.clone()]);
     while let Some(ufs_dir) = queue.pop_front() {
         if !fs.master_monitor.is_active() {
             return err_box!("resync aborted: this master is no longer the active leader");
+        }
+        // A mount can be updated or removed while the walk runs. Importing into
+        // the captured configuration would create entries the mount no longer
+        // serves, so stop as soon as the table disagrees with what we started
+        // with.
+        if mount_manager.get_mount_info(&cv_root)?.as_ref() != Some(mount) {
+            return err_box!(
+                "resync aborted: mount {} changed while the walk was running",
+                mount.cv_path
+            );
         }
 
         let ufs_entries = match ufs.list_status(&ufs_dir).await {
@@ -191,13 +206,15 @@ pub async fn run_resync(
         };
 
         let cv_dir = mount.get_cv_path(&ufs_dir)?;
-        if let Err(e) = fs.mkdir(cv_dir.full_path(), true) {
-            stats.failed += 1;
-            log::warn!("[resync] failed to create cv dir {}: {}", cv_dir, e);
-            continue;
+        if !dry_run {
+            if let Err(e) = fs.mkdir(cv_dir.full_path(), true) {
+                stats.failed += 1;
+                log::warn!("[resync] failed to create cv dir {}: {}", cv_dir, e);
+                continue;
+            }
         }
 
-        let cv_entries = match fs.list_status(cv_dir.full_path()) {
+        let cv_entries = match fs.list_status_literal(cv_dir.full_path()) {
             Ok(v) => v,
             Err(e) if is_cv_dir_missing(&e) => vec![],
             Err(e) => {
@@ -220,6 +237,11 @@ pub async fn run_resync(
             }
 
             stats.scanned += 1;
+            // A single huge directory would otherwise hold the async worker for
+            // the whole inner loop without ever yielding.
+            if stats.scanned.is_multiple_of(256) {
+                tokio::task::yield_now().await;
+            }
             let ufs_mtime = ufs_entry.mtime;
             let ufs_len = ufs_entry.len;
             let cv_path = mount.get_cv_path(&ufs_path)?;
@@ -241,18 +263,26 @@ pub async fn run_resync(
                     continue;
                 }
 
-                // SkipTrash, non-recursive: only the stale metadata entry is
-                // replaced, matching the CLI delete_with_opts(path, false, true).
-                // Leader-fenced like the mkdir/create writes: an election can
-                // land between the loop-top check and this delete, so re-check
-                // serving under the namespace lock and abort rather than mutate
-                // metadata on a follower.
-                match fs.delete_with_mode_if_active(
+                // Refresh in place instead of delete + create: `OverwriteFile`
+                // is metadata-only, while a journaled delete would make the UFS
+                // loader replay a delete of the backing object. The id/mtime
+                // guard keeps a client write that landed after the listing from
+                // being replaced by this stale snapshot.
+                let create_opts = mount.get_sync_opts(defaults, ufs_mtime, ufs_len);
+                match fs.overwrite_file_if_match(
                     cv_path.full_path(),
-                    false,
-                    DeleteMode::SkipTrash,
+                    cv_status.id,
+                    cv_status.mtime,
+                    create_opts,
                 ) {
-                    Ok(Some(_)) => {}
+                    Ok(Some(true)) => stats.recreated += 1,
+                    Ok(Some(false)) => {
+                        stats.skipped_changed += 1;
+                        log::warn!(
+                            "[resync] skipped {}: it changed after the directory listing",
+                            cv_path
+                        );
+                    }
                     Ok(None) => {
                         return err_box!(
                             "resync aborted: this master is no longer the active leader"
@@ -260,10 +290,10 @@ pub async fn run_resync(
                     }
                     Err(e) => {
                         stats.failed += 1;
-                        log::warn!("[resync] failed to delete {}: {}", cv_path, e);
-                        continue;
+                        log::warn!("[resync] failed to refresh {}: {}", cv_path, e);
                     }
                 }
+                continue;
             }
 
             if dry_run {
@@ -445,8 +475,10 @@ mod tests {
         mount: &MountInfo,
         dry_run: bool,
     ) -> FsResult<ResyncStats> {
+        let manager = MountManager::new(fs.clone());
+        manager.unprotected_add_mount(mount.clone())?;
         let mut stats = ResyncStats::default();
-        run_resync(fs, mount, &conf.client, dry_run, &mut stats).await?;
+        run_resync(fs, &manager, mount, &conf.client, dry_run, &mut stats).await?;
         Ok(stats)
     }
 
@@ -460,7 +492,8 @@ mod tests {
             .to_info(1, "/mnt-cache", &format!("file://{dir}"));
 
         let mut stats = ResyncStats::default();
-        let err = run_resync(&fs, &mount, &conf.client, false, &mut stats)
+        let manager = MountManager::new(fs.clone());
+        let err = run_resync(&fs, &manager, &mount, &conf.client, false, &mut stats)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("fs_mode"), "{err}");
@@ -550,6 +583,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resync_dry_run_does_not_create_directories() {
+        let (fs, conf) = test_fs(true);
+        let dir = ufs_dir(&[("sub/nested.txt", "n")]);
+        let mount = fs_mode_mount("/mnt-dry-dir", &dir);
+
+        let stats = run(&fs, &conf, &mount, true).await.unwrap();
+        assert_eq!(stats.recreated, 1);
+        assert!(fs.file_status("/mnt-dry-dir").is_err());
+        assert!(fs.file_status("/mnt-dry-dir/sub").is_err());
+    }
+
+    #[tokio::test]
+    async fn resync_lists_literal_directory_names() {
+        let (fs, conf) = test_fs(true);
+        let dir = ufs_dir(&[("part[1]/a.txt", "hello")]);
+        let mount = fs_mode_mount("/mnt-literal", &dir);
+
+        let stats = run(&fs, &conf, &mount, false).await.unwrap();
+        assert_eq!(stats.recreated, 1);
+        assert!(fs.file_status("/mnt-literal/part[1]/a.txt").is_ok());
+    }
+
+    #[tokio::test]
     async fn resync_walks_nested_directories() {
         let (fs, conf) = test_fs(true);
         let dir = ufs_dir(&[
@@ -569,13 +625,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resync_aborts_when_the_mount_changed_mid_walk() {
+        let (fs, conf) = test_fs(true);
+        let dir = ufs_dir(&[("a.txt", "hello")]);
+        let mount = fs_mode_mount("/mnt-changed", &dir);
+        let manager = MountManager::new(fs.clone());
+        manager.unprotected_add_mount(mount.clone()).unwrap();
+        // Remounting the same Curvine path with another UFS replaces the entry
+        // the walk captured.
+        let other = ufs_dir(&[("b.txt", "world")]);
+        manager
+            .unprotected_add_mount(fs_mode_mount("/mnt-changed", &other))
+            .unwrap();
+
+        let mut stats = ResyncStats::default();
+        let err = run_resync(&fs, &manager, &mount, &conf.client, false, &mut stats)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("changed while the walk was running"),
+            "{err}"
+        );
+        assert!(fs.file_status("/mnt-changed/a.txt").is_err());
+    }
+
+    #[tokio::test]
     async fn resync_aborts_on_standby() {
         let (fs, conf) = test_fs(false);
         let dir = ufs_dir(&[("a.txt", "hello")]);
         let mount = fs_mode_mount("/mnt-standby", &dir);
 
         let mut stats = ResyncStats::default();
-        let err = run_resync(&fs, &mount, &conf.client, false, &mut stats)
+        let manager = MountManager::new(fs.clone());
+        let err = run_resync(&fs, &manager, &mount, &conf.client, false, &mut stats)
             .await
             .unwrap_err();
         assert!(

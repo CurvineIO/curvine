@@ -581,6 +581,45 @@ impl MasterFilesystem {
         Ok(Some(delete_res))
     }
 
+    /// Replace the metadata of an existing file only when it is still the entry
+    /// the caller observed: same inode id and mtime, and no active writers.
+    /// Returns `Ok(None)` when this master no longer serves writes,
+    /// `Ok(Some(false))` when the entry changed and was left alone, and
+    /// `Ok(Some(true))` after the in-place overwrite.
+    ///
+    /// The overwrite is journaled as `OverwriteFile` (metadata only), so a mount
+    /// resync never emits a `DeleteEntry` that the UFS loader would replay as a
+    /// delete of the backing object.
+    pub fn overwrite_file_if_match<T: AsRef<str>>(
+        &self,
+        path: T,
+        expected_id: i64,
+        expected_mtime: i64,
+        opts: CreateFileOpts,
+    ) -> FsResult<Option<bool>> {
+        let mut fs_dir = self.fs_dir.write();
+        if !self.master_monitor.is_serving() {
+            return Ok(None);
+        }
+        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        Self::check_not_reserved_path(inp.path())?;
+        let Some(inode) = inp.get_last_inode() else {
+            return Ok(Some(false));
+        };
+        if !inode.is_file() {
+            return Ok(Some(false));
+        }
+        let status = inode.to_file_status(inp.path())?;
+        if status.id != expected_id
+            || status.mtime != expected_mtime
+            || !inode.writer_clients().is_empty()
+        {
+            return Ok(Some(false));
+        }
+        self.truncate(&mut fs_dir, &inp, opts)?;
+        Ok(Some(true))
+    }
+
     /// Returns the delete result and, when the subtree was staged for a bounded
     /// purge, the `/.Trash/.purging` path the caller must purge after releasing
     /// the namespace lock.
@@ -1412,6 +1451,15 @@ impl MasterFilesystem {
             let statuses = fs_dir.list_status(&inp)?;
             Ok(Self::hide_pending(inp.path(), statuses))
         }
+    }
+
+    /// Like `list_status`, but always treats `path` as a literal directory: a
+    /// name containing glob metacharacters (`part[1]`) is not expanded.
+    pub fn list_status_literal<T: AsRef<str>>(&self, path: T) -> FsResult<Vec<FileStatus>> {
+        let fs_dir = self.fs_dir.read();
+        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        let statuses = fs_dir.list_status(&inp)?;
+        Ok(Self::hide_pending(inp.path(), statuses))
     }
 
     fn list_options_at(
@@ -8587,6 +8635,39 @@ mod tests {
             mount_id,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn overwrite_file_if_match_guards_against_stale_snapshots() {
+        let fs = test_fs("overwrite-if-match");
+        fs.create("/ow/a.log", true).unwrap();
+        // Close the writer opened by `create`; an entry with an active writer is
+        // deliberately left alone.
+        fs.complete_file("/ow/a.log", None, 0, vec![], "", false, None)
+            .unwrap();
+        let status = fs.file_status("/ow/a.log").unwrap();
+        let opts = || CreateFileOptsBuilder::new().create_parent(true).build();
+
+        // A different inode or mtime means the entry changed after the caller
+        // listed it: leave it alone.
+        assert_eq!(
+            fs.overwrite_file_if_match("/ow/a.log", status.id + 1, status.mtime, opts())
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            fs.overwrite_file_if_match("/ow/a.log", status.id, status.mtime + 1, opts())
+                .unwrap(),
+            Some(false)
+        );
+
+        // The observed entry is overwritten in place, keeping its inode id.
+        assert_eq!(
+            fs.overwrite_file_if_match("/ow/a.log", status.id, status.mtime, opts())
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(fs.file_status("/ow/a.log").unwrap().id, status.id);
     }
 
     #[test]

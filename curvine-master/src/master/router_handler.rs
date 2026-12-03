@@ -188,12 +188,14 @@ impl MasterRouterHandler {
     fn spawn_resync(&self, mount: &MountInfo, trigger: &str, dry_run: bool) -> FsResult<()> {
         self.resync.try_start(&mount.cv_path, trigger)?;
         let fs = self.fs.clone();
+        let mount_manager = self.mount_manager.clone();
         let defaults = self.conf.client.clone();
         let resync = self.resync.clone();
         let mount = mount.clone();
         tokio::spawn(async move {
             let mut stats = ResyncStats::default();
-            let result = run_resync(&fs, &mount, &defaults, dry_run, &mut stats).await;
+            let result =
+                run_resync(&fs, &mount_manager, &mount, &defaults, dry_run, &mut stats).await;
             resync.finish(&mount.cv_path, stats, result.err().map(|e| e.to_string()));
         });
         Ok(())
@@ -526,7 +528,7 @@ fn is_web_mutation(method: &Method, path: &str) -> bool {
             || path.starts_with("/api/mounts/")
             || matches!(
                 path,
-                "/api/fs/free" | "/api/free" | "/api/mount" | "/api/umount"
+                "/api/fs/free" | "/api/free" | "/api/mount" | "/api/umount" | "/api/resync"
             ))
 }
 
