@@ -1568,20 +1568,13 @@ mod tests {
     use curvine_error::{ErrorKind, FsError};
     use curvine_fs_api::{Path, RpcCode};
     use curvine_model::{AccessMode, MountInfo, WriteType};
-    use curvine_net::net::{ConnState, NetUtils};
-    use curvine_proto::{
-        GetTransferStatusRequest, GetTransferStatusResponse, TransferProgressProto,
-        TransferStateProto,
-    };
-    use curvine_rpc::handler::{HandlerService, MessageHandler};
-    use curvine_rpc::message::{Message, MessageBuilder};
-    use curvine_rpc::server::{RpcServer, ServerConf};
+    use curvine_proto::{transfer_service_server::TransferServiceServer, *};
     use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
     use curvine_transfer_client::TransferClient;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use tonic::{Request, Response, Status};
 
     #[test]
     fn async_cache_pending_enforces_capacity_and_releases_slots() {
@@ -1723,27 +1716,69 @@ mod tests {
         responses: Arc<Mutex<VecDeque<GetTransferStatusResponse>>>,
     }
 
-    impl HandlerService for SummaryOnlyTransferMaster {
-        type Item = Self;
-
-        fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
-            self.clone()
-        }
-    }
-
-    impl MessageHandler for SummaryOnlyTransferMaster {
-        type Error = FsError;
-
-        fn handle(&self, msg: &Message) -> Result<Message, FsError> {
-            assert_eq!(msg.code(), RpcCode::GetTransferStatus as i8);
-            self.requests.lock().unwrap().push(msg.parse_header()?);
+    #[tonic::async_trait]
+    impl transfer_service_server::TransferService for SummaryOnlyTransferMaster {
+        async fn get_transfer_status(
+            &self,
+            request: Request<GetTransferStatusRequest>,
+        ) -> Result<Response<GetTransferStatusResponse>, Status> {
+            self.requests.lock().unwrap().push(request.into_inner());
             let response = self
                 .responses
                 .lock()
                 .unwrap()
                 .pop_front()
                 .expect("the waiter polled more often than the stub was fed");
-            Ok(MessageBuilder::success_with_header(msg, response).build())
+            Ok(Response::new(response))
+        }
+
+        async fn submit_transfer(
+            &self,
+            _: Request<SubmitTransferRequest>,
+        ) -> Result<Response<SubmitTransferResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
+        async fn retry_transfer(
+            &self,
+            _: Request<RetryTransferRequest>,
+        ) -> Result<Response<SubmitTransferResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
+        async fn list_transfers(
+            &self,
+            _: Request<ListTransfersRequest>,
+        ) -> Result<Response<ListTransfersResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
+        async fn list_transfer_tenants(
+            &self,
+            _: Request<ListTransferTenantsRequest>,
+        ) -> Result<Response<ListTransferTenantsResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
+        async fn watch_transfer(
+            &self,
+            _: Request<WatchTransferRequest>,
+        ) -> Result<Response<WatchTransferResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
+        async fn cancel_transfer(
+            &self,
+            _: Request<CancelTransferRequest>,
+        ) -> Result<Response<CancelTransferResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
+        async fn report_transfer_task(
+            &self,
+            _: Request<TransferTaskReportRequest>,
+        ) -> Result<Response<TransferTaskReportResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
         }
     }
 
@@ -1767,26 +1802,25 @@ mod tests {
         let master = SummaryOnlyTransferMaster::default();
         master.responses.lock().unwrap().extend(responses);
 
-        let server = RpcServer::new(
-            ServerConf::with_hostname("127.0.0.1", NetUtils::hold_available_port()),
-            master.clone(),
-        );
-        let stop = server.stop_handle();
-        let endpoint = format!("127.0.0.1:{}", server.bind_addr().port);
-        let server_rt = server.clone_rt();
-        let mut listener = server.start();
-        server_rt
-            .block_on(listener.wait_startup())
-            .expect("the stub transfer master must start");
-
+        let rt = AsyncRuntime::single();
+        let incoming = rt.block_on(async {
+            tonic::transport::server::TcpIncoming::bind(([127, 0, 0, 1], 0).into()).unwrap()
+        });
+        let endpoint = incoming.local_addr().unwrap().to_string();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let service = TransferServiceServer::new(master.clone());
+        let server = rt.spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming_shutdown(incoming, async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
         let stop_master = move || {
-            stop.notify_one();
-            server_rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), listener.wait_stop())
-                    .await
-                    .expect("the stub transfer master must stop within 5s")
-                    .expect("the stub transfer master must stop cleanly")
-            });
+            stop.send(()).unwrap();
+            rt.block_on(server).unwrap();
         };
         (master, endpoint, stop_master)
     }
