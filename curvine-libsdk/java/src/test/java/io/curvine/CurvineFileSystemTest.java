@@ -203,9 +203,6 @@ public class CurvineFileSystemTest {
         }
 
         assert stat.length == 3;
-
-        FileStatus[] globbed = fs.globStatus(new Path("/list-status/*.log"));
-        assert globbed.length == 2 : "globStatus returned " + globbed.length;
     }
 
     public void listFiles() throws IOException {

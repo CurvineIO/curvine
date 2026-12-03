@@ -251,17 +251,6 @@ pub unsafe extern "C" fn Java_io_curvine_CurvineNative_listStatus(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn Java_io_curvine_CurvineNative_globStatus(
-    mut env: JNIEnv,
-    _this: JObject,
-    fs_ptr: *mut JavaFilesystem,
-    path: JString,
-) -> jarray {
-    let fs = &*fs_ptr;
-    java_err2!(env, fs.glob_status(&mut env, path))
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn Java_io_curvine_CurvineNative_rename(
     mut env: JNIEnv,
     _this: JObject,

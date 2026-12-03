@@ -436,26 +436,6 @@ public class CurvineFileSystem extends FileSystem {
     }
 
     /**
-     * Expands a glob pattern into the matched entries (Hadoop's {@code globStatus} contract).
-     */
-    @Override
-    public FileStatus[] globStatus(Path pathPattern) throws IOException {
-        if (statistics != null) {
-            statistics.incrementReadOps(1);
-        }
-
-        String pattern = formatPath(pathPattern);
-        byte[] bytes = libFs.globStatus(pattern);
-        ListStatusResponse proto = ListStatusResponse.parseFrom(bytes);
-        FileStatus[] statuses = new FileStatus[proto.getStatusesList().size()];
-        for (int i = 0; i < statuses.length; i++) {
-            FileStatusProto status = proto.getStatuses(i);
-            statuses[i] = toHadoop(status, new Path(status.getPath()));
-        }
-        return statuses;
-    }
-
-    /**
      * Update file or directory attributes using the native {@code set_attr} RPC.
      *
      * @return updated Hadoop {@link FileStatus} for the target path
