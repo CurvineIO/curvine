@@ -474,7 +474,7 @@ impl MasterFilesystem {
                     Ok(())
                 }
             } else {
-                err_box!("Parent directory doesn't exist: {}", path.get_parent_path())
+                err_ext!(FsError::file_not_found(path.get_parent_path()))
             }
         } else {
             Ok(())
@@ -5286,6 +5286,25 @@ mod tests {
             "decoded error collapsed away from FileNotFound: {}",
             decoded
         );
+    }
+
+    #[test]
+    fn missing_parent_surfaces_file_not_found_for_create_and_mkdir() {
+        let fs = test_fs("check-parent-missing");
+
+        // A missing parent must surface FileNotFound (ENOENT) instead of the
+        // generic EIO, and the kind must survive wire encoding so the client
+        // can classify the failure as a namespace race.
+        let err = fs.create("/no_such_dir/file.log", false).unwrap_err();
+        assert_file_not_found_roundtrip(&err);
+
+        let err = fs.mkdir("/no_such_dir/sub", false).unwrap_err();
+        assert_file_not_found_roundtrip(&err);
+
+        // Negative control: with the parent present both calls succeed, so the
+        // branch cannot collapse into a blanket not-found for every create.
+        fs.mkdir("/ok", false).unwrap();
+        fs.create("/ok/file.log", false).unwrap();
     }
 
     #[test]

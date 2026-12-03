@@ -250,9 +250,6 @@ pub struct ClientConf {
     #[client_cli(octal)]
     pub umask: u32,
 
-    #[client_cli]
-    pub metric_report_enable: bool,
-
     // Cleanup task interval, in milliseconds.
     #[serde(alias = "clean_task_interval")]
     #[client_cli]
@@ -271,9 +268,6 @@ pub struct ClientConf {
     #[serde(alias = "heartbeat_interval")]
     #[client_cli]
     pub heartbeat_interval_ms: u64,
-
-    #[client_cli]
-    pub close_timeout_secs: u64,
 
     #[client_cli(skip)]
     pub metadata_operation_buckets: Vec<f64>,
@@ -364,8 +358,6 @@ impl ClientConf {
     /// Lowest accepted heartbeat cadence; 0 means "disabled" rather than "as fast
     /// as possible".
     pub const MIN_HEARTBEAT_INTERVAL_MS: u64 = 100;
-
-    pub const DEFAULT_CLOSE_TIMEOUT_SECS: u64 = 5;
 
     /// 5 minutes: the data path uses one fixed deadline everywhere (worker data
     /// RPC and client buffer handshake), so the value must be large enough for
@@ -595,13 +587,9 @@ impl Default for ClientConf {
 
             umask: Self::DEFAULT_FILE_SYSTEM_UMASK,
 
-            metric_report_enable: true,
-
             clean_task_interval_ms: Self::DEFAULT_CLEAN_TASK_INTERVAL_MS,
 
             heartbeat_interval_ms: Self::DEFAULT_HEARTBEAT_INTERVAL_MS,
-
-            close_timeout_secs: Self::DEFAULT_CLOSE_TIMEOUT_SECS,
 
             metadata_operation_buckets: vec![
                 10.0, 50.0, 100.0, 500.0, 1000.0, 5000.0, 10000.0, 50000.0, 100000.0,

@@ -12,7 +12,7 @@ Secrets are referenced by name only. Configure them under
 
 | Workflow | Name | Trigger | Purpose | Secrets |
 | -------- | ---- | ------- | ------- | ------- |
-| [`build.yml`](build.yml) | Compile and Smoke Test | push (`main`, `release/**`), pull_request (`**`), dispatch | Compile the Rust workspace, run `cargo fmt`/Clippy (deny), and run the POSIX smoke test. | — |
+| [`build.yml`](build.yml) | Compile and Smoke Test | push (`main`, `release/**`), pull_request (`**`), dispatch | Compile the Rust workspace, run `cargo fmt`/Clippy (deny), the unit and cluster test suites, and the POSIX smoke test. Split into parallel jobs (`meta`, `clippy`, `build`, `test-unit`, `test-services`, `cluster-tests`). | — |
 | [`java-sdk-unit-test.yml`](java-sdk-unit-test.yml) | Java SDK Unit Test | pull_request / push on Java SDK & proto paths, dispatch | Run the Java SDK unit tests when the SDK or protobuf definitions change. | — |
 | [`fluid-config-test.yml`](fluid-config-test.yml) | Fluid Config Test | pull_request / push on `curvine-docker/fluid/**`, dispatch | Run the Fluid runtime script tests with the Python of both runtime images. | — |
 | [`csi-unit-test.yml`](csi-unit-test.yml) | CSI Unit Test | pull_request / push on `curvine-csi/**`, dispatch | Run `gofmt` and the CSI driver unit tests when the driver changes. | — |
@@ -39,10 +39,12 @@ Secrets are referenced by name only. Configure them under
 
 These run automatically on pull requests:
 
-- **[`build.yml`](build.yml)** — compiles the workspace, runs `cargo fmt` and
-  Clippy (level `deny`), runs the unit tests of selected crates and the
-  `build/tests` launch and packaging script tests, and runs the POSIX smoke
-  test. Also runs on pushes to `main` and `release/**`.
+- **[`build.yml`](build.yml)** — runs `cargo fmt`, Clippy (level `deny`) and
+  the dependency-boundary guards, compiles the workspace, runs the unit tests
+  of selected crates, the cluster integration suites, the `build/tests` launch
+  and packaging script tests, and the POSIX smoke test. The jobs run in
+  parallel and share only the rust-cache dependency entry. Also runs on pushes
+  to `main` and `release/**`.
 - **[`java-sdk-unit-test.yml`](java-sdk-unit-test.yml)** — runs the Java SDK
   unit tests, but only when files under `curvine-libsdk/java/**`,
   `crates/common/curvine-proto/proto/**`, or the workflow itself change.
