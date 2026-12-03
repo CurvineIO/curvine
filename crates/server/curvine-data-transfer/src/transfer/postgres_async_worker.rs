@@ -528,7 +528,7 @@ impl TransferStore for AsyncPostgresWorker {
         self.call(move |store| store.list_task_page(&job_id, run_id, offset, limit))
     }
 
-    fn list_task_page_after(
+    fn list_task_progress_page_after(
         &self,
         job_id: &str,
         run_id: u64,
@@ -538,7 +538,7 @@ impl TransferStore for AsyncPostgresWorker {
         let job_id = job_id.to_owned();
         let after_task_id = after_task_id.map(str::to_owned);
         self.call(move |store| {
-            store.list_task_page_after(&job_id, run_id, after_task_id.as_deref(), limit)
+            store.list_task_progress_page_after(&job_id, run_id, after_task_id.as_deref(), limit)
         })
     }
 }

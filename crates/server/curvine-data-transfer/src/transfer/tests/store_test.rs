@@ -331,39 +331,78 @@ fn requeueing_failed_task_increments_retry_count() {
     assert_eq!(pending[0].retry_count, 1);
 }
 
-#[test]
-fn list_task_page_after_walks_task_ids_in_order() {
+/// Walk a job with `list_task_progress_page_after` and check the contract every
+/// store must keep: each task of the run exactly once, nothing from another
+/// run, no result payload, and an empty page after the last cursor. The IDs mix
+/// case so byte order and a database collation can disagree; the walk must not
+/// depend on which order the store uses.
+pub(super) fn verify_progress_page_walk(store: &impl TransferStore) {
     let job = job(TransferKind::Load);
-    let store = MemoryTransferStore::new();
     store.create_or_get_by_request_id(job.clone()).unwrap();
-    let tasks = ["task-a", "task-b", "task-c", "task-d"]
+    let ids = ["task-a", "Task-B", "task-c", "TASK-d", "task-E"];
+    let mut tasks = ids
         .into_iter()
         .map(|id| {
             let mut record = task(&job);
             record.task_id = id.to_string();
+            record.result_json = r#"{"count":1}"#.into();
             record
         })
         .collect::<Vec<_>>();
+    let mut other_run = task(&job);
+    other_run.run_id = job.run_id + 1;
+    other_run.task_id = "task-other-run".into();
+    tasks.push(other_run);
     store.insert_tasks(tasks).unwrap();
 
-    let page = store
-        .list_task_page_after(&job.job_id, job.run_id, None, 2)
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let page = store
+            .list_task_progress_page_after(&job.job_id, job.run_id, cursor.as_deref(), 2)
+            .unwrap();
+        let Some(last) = page.last() else { break };
+        assert!(page.len() <= 2, "page exceeds limit: {}", page.len());
+        assert!(
+            page.iter().all(|t| t.result_json.is_empty()),
+            "progress pages must not carry result payloads"
+        );
+        cursor = Some(last.task_id.clone());
+        seen.extend(page.iter().map(|t| t.task_id.clone()));
+        pages += 1;
+        assert!(pages <= ids.len(), "walk did not terminate: {seen:?}");
+    }
+    assert_eq!(pages, 3, "5 tasks in pages of 2: {seen:?}");
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        seen.len(),
+        "a task was returned twice: {seen:?}"
+    );
+    let mut expected = ids.map(String::from).to_vec();
+    expected.sort();
+    assert_eq!(sorted, expected, "walk must cover the run exactly");
+
+    // A middle cursor resumes after it, and a cursor at the last task is empty.
+    let rest = store
+        .list_task_progress_page_after(&job.job_id, job.run_id, Some(&seen[1]), 10)
         .unwrap();
     assert_eq!(
-        page.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
-        ["task-a", "task-b"]
+        rest.iter().map(|t| t.task_id.clone()).collect::<Vec<_>>(),
+        seen[2..]
     );
-    let page = store
-        .list_task_page_after(&job.job_id, job.run_id, Some("task-b"), 2)
+    let after_last = store
+        .list_task_progress_page_after(&job.job_id, job.run_id, seen.last().map(|s| s.as_str()), 10)
         .unwrap();
-    assert_eq!(
-        page.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
-        ["task-c", "task-d"]
-    );
-    let page = store
-        .list_task_page_after(&job.job_id, job.run_id, Some("task-d"), 2)
-        .unwrap();
-    assert!(page.is_empty());
+    assert!(after_last.is_empty());
+}
+
+#[test]
+fn memory_progress_page_walk() {
+    verify_progress_page_walk(&MemoryTransferStore::new());
 }
 
 #[cfg(feature = "transfer-store-sqlite")]
@@ -398,39 +437,9 @@ mod sqlite {
     }
 
     #[test]
-    fn sqlite_list_task_page_after_walks_task_ids_in_order() {
+    fn sqlite_progress_page_walk() {
         let db = TestDb::new();
-        let store = db.open();
-        let job = job(TransferKind::Load);
-        store.create_or_get_by_request_id(job.clone()).unwrap();
-        let tasks = ["task-a", "task-b", "task-c"]
-            .into_iter()
-            .map(|id| {
-                let mut record = task(&job);
-                record.task_id = id.to_string();
-                record
-            })
-            .collect::<Vec<_>>();
-        store.insert_tasks(tasks).unwrap();
-
-        let page = store
-            .list_task_page_after(&job.job_id, job.run_id, None, 2)
-            .unwrap();
-        assert_eq!(
-            page.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
-            ["task-a", "task-b"]
-        );
-        let page = store
-            .list_task_page_after(&job.job_id, job.run_id, Some("task-b"), 2)
-            .unwrap();
-        assert_eq!(
-            page.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
-            ["task-c"]
-        );
-        let page = store
-            .list_task_page_after(&job.job_id, job.run_id, Some("task-c"), 2)
-            .unwrap();
-        assert!(page.is_empty());
+        verify_progress_page_walk(&db.open());
     }
 
     #[test]

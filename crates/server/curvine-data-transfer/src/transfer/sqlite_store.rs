@@ -359,7 +359,7 @@ impl TransferStore for SqliteTransferStore {
         collect_sqlite_rows(rows)
     }
 
-    fn list_task_page_after(
+    fn list_task_progress_page_after(
         &self,
         job_id: &str,
         run_id: u64,
@@ -371,7 +371,7 @@ impl TransferStore for SqliteTransferStore {
             Some(after) => {
                 let mut stmt = conn.prepare("select job_id, run_id, task_id, attempt_id, source_path, target_path,
                     worker_id, worker_session_id, source_read_plan_json, report_target_json, state, progress_json,
-                    retry_count, attempt_started_at, last_report_at, stale_deadline_at, updated_at, spec_blob, result_json
+                    retry_count, attempt_started_at, last_report_at, stale_deadline_at, updated_at, spec_blob, ''
                     from transfer_tasks where job_id = ?1 and run_id = ?2 and task_id > ?3
                     order by task_id limit ?4").map_err(sqlite_err)?;
                 let rows = stmt
@@ -385,7 +385,7 @@ impl TransferStore for SqliteTransferStore {
             None => {
                 let mut stmt = conn.prepare("select job_id, run_id, task_id, attempt_id, source_path, target_path,
                     worker_id, worker_session_id, source_read_plan_json, report_target_json, state, progress_json,
-                    retry_count, attempt_started_at, last_report_at, stale_deadline_at, updated_at, spec_blob, result_json
+                    retry_count, attempt_started_at, last_report_at, stale_deadline_at, updated_at, spec_blob, ''
                     from transfer_tasks where job_id = ?1 and run_id = ?2
                     order by task_id limit ?3").map_err(sqlite_err)?;
                 let rows = stmt

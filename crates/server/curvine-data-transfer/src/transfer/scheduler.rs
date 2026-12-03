@@ -1275,7 +1275,7 @@ where
         let mut retried = false;
         let mut after_task_id: Option<String> = None;
         loop {
-            let page = self.store.list_task_page_after(
+            let page = self.store.list_task_progress_page_after(
                 &job.job_id,
                 job.run_id,
                 after_task_id.as_deref(),
@@ -1342,7 +1342,7 @@ where
         let now = now_ms();
         let mut after_task_id: Option<String> = None;
         loop {
-            let page = self.store.list_task_page_after(
+            let page = self.store.list_task_progress_page_after(
                 &job.job_id,
                 job.run_id,
                 after_task_id.as_deref(),

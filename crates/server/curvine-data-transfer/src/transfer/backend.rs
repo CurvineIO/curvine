@@ -266,22 +266,28 @@ impl TransferStore for TransferStoreBackend {
         })
     }
 
-    fn list_task_page_after(
+    fn list_task_progress_page_after(
         &self,
         job_id: &str,
         run_id: u64,
         after_task_id: Option<&str>,
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>> {
-        self.record_store_operation("list_task_page_after", || match self {
-            Self::Memory(store) => store.list_task_page_after(job_id, run_id, after_task_id, limit),
+        self.record_store_operation("list_task_progress_page_after", || match self {
+            Self::Memory(store) => {
+                store.list_task_progress_page_after(job_id, run_id, after_task_id, limit)
+            }
             #[cfg(feature = "transfer-store-sqlite")]
-            Self::Sqlite(store) => store.list_task_page_after(job_id, run_id, after_task_id, limit),
+            Self::Sqlite(store) => {
+                store.list_task_progress_page_after(job_id, run_id, after_task_id, limit)
+            }
             #[cfg(feature = "transfer-store-mysql")]
-            Self::Mysql(store) => store.list_task_page_after(job_id, run_id, after_task_id, limit),
+            Self::Mysql(store) => {
+                store.list_task_progress_page_after(job_id, run_id, after_task_id, limit)
+            }
             #[cfg(feature = "transfer-store-postgres")]
             Self::Postgres(store) => {
-                store.list_task_page_after(job_id, run_id, after_task_id, limit)
+                store.list_task_progress_page_after(job_id, run_id, after_task_id, limit)
             }
         })
     }

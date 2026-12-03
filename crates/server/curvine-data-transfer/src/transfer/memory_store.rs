@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use super::SchedulingPriority;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 
 use curvine_error::FsError;
 use curvine_error::FsResult;
@@ -39,7 +40,34 @@ pub struct MemoryTransferStore {
 struct MemoryTransferState {
     jobs: HashMap<String, TransferJobRecord>,
     request_index: HashMap<(String, String), String>,
-    tasks: HashMap<(String, u64, String), TransferTaskRecord>,
+    // Ordered by (job_id, run_id, task_id) so a whole-job walk reads one
+    // bounded key range per page instead of scanning every task.
+    tasks: BTreeMap<(String, u64, String), TransferTaskRecord>,
+}
+
+/// A copy of `t` without its result payload, as `list_task_progress` returns.
+fn progress_record(t: &TransferTaskRecord) -> TransferTaskRecord {
+    TransferTaskRecord {
+        job_id: t.job_id.clone(),
+        run_id: t.run_id,
+        task_id: t.task_id.clone(),
+        attempt_id: t.attempt_id,
+        source_path: t.source_path.clone(),
+        target_path: t.target_path.clone(),
+        worker_id: t.worker_id,
+        worker_session_id: t.worker_session_id.clone(),
+        source_read_plan_json: t.source_read_plan_json.clone(),
+        report_target_json: t.report_target_json.clone(),
+        state: t.state,
+        progress: t.progress.clone(),
+        retry_count: t.retry_count,
+        attempt_started_at: t.attempt_started_at,
+        last_report_at: t.last_report_at,
+        stale_deadline_at: t.stale_deadline_at,
+        updated_at: t.updated_at,
+        spec_blob: t.spec_blob.clone(),
+        result_json: String::new(),
+    }
 }
 
 impl MemoryTransferStore {
@@ -302,27 +330,7 @@ impl TransferStore for MemoryTransferStore {
             .tasks
             .values()
             .filter(|t| t.job_id == job_id && t.run_id == run_id)
-            .map(|t| TransferTaskRecord {
-                job_id: t.job_id.clone(),
-                run_id: t.run_id,
-                task_id: t.task_id.clone(),
-                attempt_id: t.attempt_id,
-                source_path: t.source_path.clone(),
-                target_path: t.target_path.clone(),
-                worker_id: t.worker_id,
-                worker_session_id: t.worker_session_id.clone(),
-                source_read_plan_json: t.source_read_plan_json.clone(),
-                report_target_json: t.report_target_json.clone(),
-                state: t.state,
-                progress: t.progress.clone(),
-                retry_count: t.retry_count,
-                attempt_started_at: t.attempt_started_at,
-                last_report_at: t.last_report_at,
-                stale_deadline_at: t.stale_deadline_at,
-                updated_at: t.updated_at,
-                spec_blob: t.spec_blob.clone(),
-                result_json: String::new(),
-            })
+            .map(progress_record)
             .collect())
     }
 
@@ -348,25 +356,25 @@ impl TransferStore for MemoryTransferStore {
             .collect())
     }
 
-    fn list_task_page_after(
+    fn list_task_progress_page_after(
         &self,
         job_id: &str,
         run_id: u64,
         after_task_id: Option<&str>,
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>> {
+        let start = match after_task_id {
+            Some(after) => Bound::Excluded((job_id.to_string(), run_id, after.to_string())),
+            None => Bound::Included((job_id.to_string(), run_id, String::new())),
+        };
         let inner = self.inner.lock();
-        let mut tasks: Vec<_> = inner
+        Ok(inner
             .tasks
-            .values()
-            .filter(|t| {
-                t.job_id == job_id
-                    && t.run_id == run_id
-                    && after_task_id.is_none_or(|after| t.task_id.as_str() > after)
-            })
-            .collect();
-        tasks.sort_unstable_by(|a, b| a.task_id.cmp(&b.task_id));
-        Ok(tasks.into_iter().take(limit).cloned().collect())
+            .range((start, Bound::Unbounded))
+            .take_while(|((job, run, _), _)| job == job_id && *run == run_id)
+            .take(limit)
+            .map(|(_, t)| progress_record(t))
+            .collect())
     }
 
     fn request_cancel(&self, job_id: &str, run_id: u64, now_ms: i64) -> FsResult<bool> {

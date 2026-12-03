@@ -329,28 +329,33 @@ impl TransferStore for MysqlTransferStore {
         rows.into_iter().map(decode_task).collect()
     }
 
-    fn list_task_page_after(
+    fn list_task_progress_page_after(
         &self,
         job_id: &str,
         run_id: u64,
         after_task_id: Option<&str>,
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>> {
+        // No result payload, and no `binary`/`collate` cast: the cursor
+        // predicate and the order use the column collation, so both follow
+        // the primary key and each page is an index range read. Keyset paging
+        // only needs them to agree; unlike list_task_page, this order is never
+        // compared with another store's.
         let mut conn = self.conn()?;
         let rows: Vec<TaskRow> = match after_task_id {
             Some(after) => conn
                 .exec(
-                    "select record_json, spec_blob, result_json from transfer_tasks
-                     where job_id = :job_id and run_id = :run_id and binary task_id > :after
-                     order by binary task_id limit :limit",
+                    "select record_json, spec_blob, null from transfer_tasks
+                     where job_id = :job_id and run_id = :run_id and task_id > :after
+                     order by task_id limit :limit",
                     params! {"job_id" => job_id, "run_id" => run_id, "after" => after, "limit" => limit as u64},
                 )
                 .map_err(mysql_err)?,
             None => conn
                 .exec(
-                    "select record_json, spec_blob, result_json from transfer_tasks
+                    "select record_json, spec_blob, null from transfer_tasks
                      where job_id = :job_id and run_id = :run_id
-                     order by binary task_id limit :limit",
+                     order by task_id limit :limit",
                     params! {"job_id" => job_id, "run_id" => run_id, "limit" => limit as u64},
                 )
                 .map_err(mysql_err)?,

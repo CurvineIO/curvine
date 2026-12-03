@@ -1172,25 +1172,30 @@ impl TransferStore for PostgresTransferStore {
         rows.iter().map(task_from_row).collect()
     }
 
-    fn list_task_page_after(
+    fn list_task_progress_page_after(
         &self,
         job_id: &str,
         run_id: u64,
         after_task_id: Option<&str>,
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>> {
+        // No result payload, and no `binary`/`collate` cast: the cursor
+        // predicate and the order use the column collation, so both follow
+        // the primary key and each page is an index range read. Keyset paging
+        // only needs them to agree; unlike list_task_page, this order is never
+        // compared with another store's.
         let conn = self.conn()?;
         let rows = match after_task_id {
             Some(after) => conn.query(
-                "select record_json, spec_blob, result_json from transfer_tasks
-                 where job_id = $1 and run_id = $2 and task_id collate \"C\" > $3
-                 order by task_id collate \"C\" limit $4",
+                "select record_json, spec_blob from transfer_tasks
+                 where job_id = $1 and run_id = $2 and task_id > $3
+                 order by task_id limit $4",
                 &[&job_id, &db_u64(run_id)?, &after, &db_limit(limit)?],
             ),
             None => conn.query(
-                "select record_json, spec_blob, result_json from transfer_tasks
+                "select record_json, spec_blob from transfer_tasks
                  where job_id = $1 and run_id = $2
-                 order by task_id collate \"C\" limit $3",
+                 order by task_id limit $3",
                 &[&job_id, &db_u64(run_id)?, &db_limit(limit)?],
             ),
         }
