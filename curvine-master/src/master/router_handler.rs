@@ -902,7 +902,10 @@ fn mount_options(req: &MountRequest) -> MountOptions {
             block_size: req.block_size,
             replicas: req.replicas,
             remove_properties: Vec::new(),
+            // An update never changes the write type: absent means "keep the
+            // stored one" (`MountManager::update_mount` rejects any change).
             write_type: req.write_type.unwrap_or(WriteType::FsMode),
+            write_type_explicit: req.write_type.is_some(),
             provider: req.provider,
             auto_cache: req.auto_cache,
             access_mode: req.access_mode,
@@ -920,6 +923,7 @@ fn mount_options(req: &MountRequest) -> MountOptions {
         replicas: req.replicas,
         remove_properties: Vec::new(),
         write_type: req.write_type.unwrap_or(WriteType::FsMode),
+        write_type_explicit: req.write_type.is_some(),
         provider: req.provider,
         auto_cache: req.auto_cache.or(defaults.auto_cache),
         access_mode: req.access_mode.or(defaults.access_mode),
