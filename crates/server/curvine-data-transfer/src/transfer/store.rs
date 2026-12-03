@@ -91,6 +91,30 @@ pub trait TransferStore: Send + Sync + 'static {
         Ok(tasks.into_iter().skip(offset).take(limit).collect())
     }
 
+    /// Up to `limit` task records after `after_task_id`, like
+    /// [`Self::list_task_progress`]: `result_json` is left empty.
+    ///
+    /// Keyset pagination over the `(job_id, run_id, task_id)` primary key keeps
+    /// whole-job scans bounded by `limit` instead of loading every row at once.
+    /// The order is the store's own `task_id` index order, which need not be
+    /// byte order; pass the last returned `task_id` back as the cursor and do
+    /// not compare cursors across stores.
+    fn list_task_progress_page_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_task_id: Option<&str>,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let mut tasks = self.list_task_progress(job_id, run_id)?;
+        tasks.sort_unstable_by(|a, b| a.task_id.cmp(&b.task_id));
+        Ok(tasks
+            .into_iter()
+            .filter(|task| after_task_id.is_none_or(|after| task.task_id.as_str() > after))
+            .take(limit)
+            .collect())
+    }
+
     fn request_cancel(&self, job_id: &str, run_id: u64, now_ms: i64) -> FsResult<bool>;
 
     fn acquire_runnable_transfer(
@@ -143,7 +167,28 @@ pub trait TransferStore: Send + Sync + 'static {
 
     fn insert_tasks(&self, tasks: Vec<TransferTaskRecord>) -> FsResult<()>;
 
-    fn persist_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool>;
+    /// Publish a fully written plan: one short transaction that flips the job
+    /// to `Dispatching` and records the plan summary. Tasks are already
+    /// persisted through `append_planned_tasks`.
+    fn finish_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool>;
+
+    /// Delete up to `limit` tasks written by an earlier attempt to plan this
+    /// job/run. `None` means the planning lease is stale and the caller must
+    /// stop; `Some(n)` is the number of rows removed.
+    fn clear_planned_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        now_ms: i64,
+        limit: usize,
+    ) -> FsResult<Option<usize>>;
+
+    /// Append one batch of planned tasks while the job is still `Planning`.
+    /// This is intentionally a short transaction: the job row is only held for
+    /// this batch, never for the whole plan.
+    fn append_planned_tasks(&self, batch: TransferPlanBatch) -> FsResult<bool>;
 
     fn update_task_state(&self, update: TransferTaskStateUpdate) -> FsResult<bool>;
 
@@ -181,6 +226,16 @@ pub trait TransferStore: Send + Sync + 'static {
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>>;
 
+    /// Failed task rows updated after `after_ms`, oldest first. The scheduler
+    /// uses this watermark so permanent failures are not re-read every tick.
+    fn list_failed_tasks_updated_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_ms: i64,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>>;
+
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool>;
 
     fn has_recoverable_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool>;
@@ -213,6 +268,15 @@ pub struct TransferPlannedTasks {
     pub skipped_files: u64,
     pub skipped_size: i64,
     pub message: String,
+    pub now_ms: i64,
+}
+
+pub struct TransferPlanBatch {
+    pub job_id: String,
+    pub run_id: u64,
+    pub owner: String,
+    pub lease_epoch: u64,
+    pub tasks: Vec<TransferTaskRecord>,
     pub now_ms: i64,
 }
 

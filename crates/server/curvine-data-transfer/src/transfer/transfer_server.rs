@@ -30,7 +30,7 @@ use log::info;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::transfer::{
-    ClusterMetadataCache, MemoryTransferStore, MysqlTransferStore, PostgresTransferStore,
+    AsyncPostgresWorker, ClusterMetadataCache, MemoryTransferStore, MysqlTransferStore,
     SqliteTransferStore, TransferHandler, TransferMetrics, TransferPlanner, TransferRouterHandler,
     TransferScheduler, TransferService, TransferStoreBackend,
 };
@@ -134,7 +134,7 @@ impl TransferServer {
                 conf.transfer.mysql_store_url(),
             )?),
             TransferStoreType::Postgres => TransferStoreBackend::Postgres(
-                PostgresTransferStore::open(conf.transfer.postgres_store_url())?,
+                AsyncPostgresWorker::open(conf.transfer.postgres_store_url())?,
             ),
         });
         let store_backend = store.backend_label();

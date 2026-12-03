@@ -16,28 +16,51 @@ use super::SchedulingPriority;
 use crate::common::UfsFactory;
 use crate::transfer::{
     is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
-    TaskDispatchContext, TaskPayloadBuilder, TransferPlannedTasks, TransferPlanner,
-    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    TaskDispatchContext, TaskPayloadBuilder, TransferPlanBatch, TransferPlannedTasks,
+    TransferPlanner, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 use curvine_config::TransferConf;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
-    summarize_transfer_tasks, TaskAttemptStart, TransferJobRecord, TransferKind, TransferLease,
-    TransferPlanningProgress, TransferProgress, TransferState, TransferStateUpdate,
-    TransferTaskRecord, TransferTaskReport, TransferTaskState, WorkerInfo,
+    TaskAttemptStart, TransferJobRecord, TransferKind, TransferLease, TransferPlanningProgress,
+    TransferProgress, TransferState, TransferStateUpdate, TransferSummaryAccumulator,
+    TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTaskSummary, WorkerInfo,
 };
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::RpcRuntime;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use log::{debug, error, info, warn};
-use std::collections::HashSet;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
 const PLANNING_REQUEUE_DELAY_MS: i64 = 1_000;
+/// Planned-task rows written per metadata-store transaction. A million-file
+/// plan is thousands of short transactions instead of one huge one.
+const PLAN_PERSIST_BATCH: usize = 5_000;
+/// Task rows read per page when a whole-job scan (finalize, cancel) cannot
+/// avoid walking every task. Bounds the scan memory for large jobs.
+const TASK_SCAN_PAGE: usize = 5_000;
+
+fn failed_task_can_retry(task: &TransferTaskRecord, max_retries: usize) -> bool {
+    task.state == TransferTaskState::Failed
+        && task.progress.loaded_size > 0
+        && (task.retry_count as usize) < max_retries
+}
+
+fn terminal_state_for_summary(summary: &TransferTaskSummary) -> TransferState {
+    if summary.counts.failed == 0 {
+        TransferState::Completed
+    } else if summary.counts.completed > 0 {
+        TransferState::PartialSuccess
+    } else {
+        TransferState::Failed
+    }
+}
 
 /// Delay between two ticks of a scheduler worker loop.
 const SCHEDULER_TICK_INTERVAL: Duration = Duration::from_millis(200);
@@ -65,6 +88,7 @@ pub struct TransferScheduler<S> {
     worker_cursor: Arc<AtomicUsize>,
     admission_turn: Arc<AtomicBool>,
     last_cleanup_ms: Arc<AtomicU64>,
+    failed_scan_watermarks: Arc<Mutex<HashMap<(String, u64), i64>>>,
 }
 
 impl<S> Clone for TransferScheduler<S> {
@@ -80,6 +104,7 @@ impl<S> Clone for TransferScheduler<S> {
             worker_cursor: self.worker_cursor.clone(),
             admission_turn: self.admission_turn.clone(),
             last_cleanup_ms: self.last_cleanup_ms.clone(),
+            failed_scan_watermarks: self.failed_scan_watermarks.clone(),
         }
     }
 }
@@ -184,6 +209,7 @@ where
             worker_cursor: Arc::new(AtomicUsize::new(0)),
             admission_turn: Arc::new(AtomicBool::new(true)),
             last_cleanup_ms: Arc::new(AtomicU64::new(0)),
+            failed_scan_watermarks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -326,6 +352,130 @@ where
         Ok(())
     }
 
+    /// Keep store calls off the runtime worker that also serves `/healthz`; on a
+    /// current-thread runtime (tests) there is no replacement worker, so call
+    /// directly. Each call is one short transaction.
+    fn store_call<T>(&self, call: impl FnOnce() -> FsResult<T>) -> FsResult<T> {
+        if tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            tokio::task::block_in_place(call)
+        } else {
+            call()
+        }
+    }
+
+    fn renew_planned_lease(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+    ) -> FsResult<bool> {
+        let now = now_ms();
+        self.store_call(|| {
+            self.store.renew_lease(
+                job_id,
+                run_id,
+                owner,
+                lease_epoch,
+                duration_ms(self.conf.lease_timeout),
+                now,
+            )
+        })
+    }
+
+    /// Persist a plan in short, independent transactions while the job stays in
+    /// `Planning`. Tasks are not visible to dispatchers until the final
+    /// transition to `Dispatching`, so a crash can only leave rows that the
+    /// next planning attempt clears before writing again.
+    ///
+    /// `lease_epoch` doubles as the plan generation: acquiring a job increments
+    /// it, so a planner that lost the lease cannot append after a newer planner
+    /// has started.
+    fn persist_planned(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+        let TransferPlannedTasks {
+            job_id,
+            run_id,
+            owner,
+            lease_epoch,
+            tasks,
+            total_files,
+            total_size,
+            skipped_files,
+            skipped_size,
+            message,
+            now_ms: update_at,
+        } = update;
+
+        // A previous attempt may have been interrupted mid-plan. Remove its
+        // rows before writing this attempt's tasks.
+        loop {
+            if !self.renew_planned_lease(&job_id, run_id, &owner, lease_epoch)? {
+                return Ok(false);
+            }
+            let removed = self.store_call(|| {
+                self.store.clear_planned_tasks(
+                    &job_id,
+                    run_id,
+                    &owner,
+                    lease_epoch,
+                    now_ms(),
+                    PLAN_PERSIST_BATCH,
+                )
+            })?;
+            match removed {
+                Some(0) => break,
+                Some(_) => continue,
+                None => return Ok(false),
+            }
+        }
+
+        let mut tasks = tasks.into_iter();
+        loop {
+            let batch: Vec<_> = tasks.by_ref().take(PLAN_PERSIST_BATCH).collect();
+            if batch.is_empty() {
+                break;
+            }
+            if !self.renew_planned_lease(&job_id, run_id, &owner, lease_epoch)? {
+                return Ok(false);
+            }
+            let appended = self.store_call(|| {
+                self.store.append_planned_tasks(TransferPlanBatch {
+                    job_id: job_id.clone(),
+                    run_id,
+                    owner: owner.clone(),
+                    lease_epoch,
+                    tasks: batch,
+                    now_ms: now_ms(),
+                })
+            })?;
+            if !appended {
+                return Ok(false);
+            }
+        }
+
+        if !self.renew_planned_lease(&job_id, run_id, &owner, lease_epoch)? {
+            return Ok(false);
+        }
+        // The final short transaction publishes the complete plan.
+        self.store_call(|| {
+            self.store.finish_planned_tasks(TransferPlannedTasks {
+                job_id,
+                run_id,
+                owner,
+                lease_epoch,
+                tasks: Vec::new(),
+                total_files,
+                total_size,
+                skipped_files,
+                skipped_size,
+                message,
+                now_ms: update_at.max(now_ms()),
+            })
+        })
+    }
+
     async fn plan_transfer(&self, job: TransferJobRecord, lease: TransferLease) -> FsResult<()> {
         if !self.transition(
             &job,
@@ -353,24 +503,16 @@ where
         // lower counter within this lease; a later lease may legitimately
         // start its discovery count again. No separate monotonic column is
         // needed.
-        let (progress_tx, mut progress_rx) =
+        let (progress_tx, progress_rx) =
             tokio::sync::mpsc::unbounded_channel::<TransferPlanningProgress>();
-        let progress_store = self.store.clone();
         let progress_owner = lease.owner.clone();
         let progress_lease = lease.clone();
-        let progress_task = tokio::spawn(async move {
-            while let Some(mut update) = progress_rx.recv().await {
-                while let Ok(next) = progress_rx.try_recv() {
-                    update = next;
-                }
-                if let Err(err) = progress_store.update_planning_progress(update.clone()) {
-                    warn!(
-                        "planning transfer {} could not persist discovery progress: {}",
-                        update.job_id, err
-                    );
-                }
-            }
-        });
+        let progress_task = {
+            let store = self.store.clone();
+            tokio::spawn(drain_planning_progress(progress_rx, move |update| {
+                store.update_planning_progress(update)
+            }))
+        };
         let progress: PlanningProgressSink = Arc::new(move |progress: PlanningProgress| {
             let update = TransferPlanningProgress {
                 job_id: progress_lease.job_id.clone(),
@@ -409,7 +551,7 @@ where
                         Err(err) => {
                             // A transient store error must not discard a plan
                             // that still owns a valid lease. Retry on the next
-                            // tick; persist_planned_tasks remains fenced.
+                            // tick; plan persistence remains fenced.
                             warn!(
                                 "planning transfer {} could not re-read its lease: {}; retrying",
                                 lease.job_id, err
@@ -512,7 +654,7 @@ where
                 "incremental transfer complete: skipped_files={} skipped_size={}",
                 planned.skipped_files, planned.skipped_size
             );
-            let persisted = self.store.persist_planned_tasks(TransferPlannedTasks {
+            let persisted = self.persist_planned(TransferPlannedTasks {
                 job_id: job.job_id.clone(),
                 run_id: job.run_id,
                 owner: lease.owner.clone(),
@@ -554,7 +696,7 @@ where
         let total_size = planned.total_size;
         let skipped_files = planned.skipped_files;
         let skipped_size = planned.skipped_size;
-        let persisted = self.store.persist_planned_tasks(TransferPlannedTasks {
+        let persisted = self.persist_planned(TransferPlannedTasks {
             job_id: job.job_id.clone(),
             run_id: job.run_id,
             owner: lease.owner.clone(),
@@ -666,7 +808,6 @@ where
                 .store
                 .claim_pending_tasks(&job.job_id, job.run_id, 1)?
                 .is_empty()
-            && !self.store.has_failed_tasks(&job.job_id, job.run_id)?
             && self
                 .store
                 .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Running, 1)?
@@ -805,9 +946,8 @@ where
                 })? {
                     return Ok(());
                 }
-                self.finish_failed_transfer(&job, &lease).await?;
                 record_metric(|metrics| metrics.inc_stale_retry("exhausted"));
-                return Ok(());
+                continue;
             }
             if !self.store.update_task_state(TransferTaskStateUpdate {
                 job_id: task.job_id.clone(),
@@ -825,10 +965,7 @@ where
             record_metric(|metrics| metrics.inc_stale_retry("scheduled"));
         }
 
-        if self.store.has_failed_tasks(&job.job_id, job.run_id)? {
-            self.finish_failed_transfer(&job, &lease).await?;
-            return Ok(());
-        }
+        self.retry_failed_tasks_with_progress(&job, &lease, now)?;
 
         if !self
             .store
@@ -840,7 +977,7 @@ where
                 &lease,
                 &[TransferState::Running],
                 TransferState::Dispatching,
-                "redispatch stale tasks",
+                "redispatch pending tasks",
             )?;
             self.dispatch_pending_tasks(job, lease).await?;
             return Ok(());
@@ -859,14 +996,7 @@ where
                 metrics.inc_lease_renew(if renewed { "success" } else { "stale" })
             });
         } else {
-            let _ = self.transition(
-                &job,
-                &lease,
-                &[TransferState::Running],
-                TransferState::Completed,
-                "all tasks completed",
-            )?;
-            record_metric(|metrics| metrics.inc_terminal("completed", "all_tasks_completed"));
+            self.finalize_transfer(&job, &lease).await?;
         }
         Ok(())
     }
@@ -1039,57 +1169,164 @@ where
             "transfer canceled",
         )?;
         if transitioned {
+            self.clear_failed_scan_watermark(job);
             record_metric(|metrics| metrics.inc_terminal("canceled", "cancel_requested"));
         }
         Ok(())
     }
 
-    async fn finish_failed_transfer(
+    fn clear_failed_scan_watermark(&self, job: &TransferJobRecord) {
+        self.failed_scan_watermarks
+            .lock()
+            .remove(&(job.job_id.clone(), job.run_id));
+    }
+
+    fn requeue_failed_task(
+        &self,
+        task: &TransferTaskRecord,
+        lease: &TransferLease,
+        now: i64,
+    ) -> FsResult<bool> {
+        if !failed_task_can_retry(task, self.conf.task_max_retries) {
+            return Ok(false);
+        }
+        let retry_count = task.retry_count.saturating_add(1);
+        if !self.store.update_task_state(TransferTaskStateUpdate {
+            job_id: task.job_id.clone(),
+            run_id: task.run_id,
+            owner: lease.owner.clone(),
+            lease_epoch: lease.lease_epoch,
+            task_id: task.task_id.clone(),
+            from_states: vec![TransferTaskState::Failed],
+            state: TransferTaskState::Pending,
+            message: format!(
+                "retrying failed task after receiving {} bytes",
+                task.progress.loaded_size
+            ),
+            now_ms: now,
+        })? {
+            return Ok(false);
+        }
+        info!(
+            "retrying failed transfer task after partial data: job={} run={} task={} loaded={} retry={}/{}",
+            task.job_id,
+            task.run_id,
+            task.task_id,
+            task.progress.loaded_size,
+            retry_count,
+            self.conf.task_max_retries,
+        );
+        Ok(true)
+    }
+
+    fn retry_failed_tasks_with_progress(
+        &self,
+        job: &TransferJobRecord,
+        lease: &TransferLease,
+        now: i64,
+    ) -> FsResult<()> {
+        if !self.store.has_failed_tasks(&job.job_id, job.run_id)? {
+            return Ok(());
+        }
+        let key = (job.job_id.clone(), job.run_id);
+        let after_ms = self
+            .failed_scan_watermarks
+            .lock()
+            .get(&key)
+            .copied()
+            .unwrap_or(i64::MIN);
+        let tasks = self.store.list_failed_tasks_updated_after(
+            &job.job_id,
+            job.run_id,
+            after_ms,
+            self.conf.max_tasks_per_transfer,
+        )?;
+        let mut watermark = after_ms;
+        for task in tasks {
+            watermark = watermark.max(task.updated_at);
+            let _ = self.requeue_failed_task(&task, lease, now)?;
+        }
+        if watermark > after_ms {
+            self.failed_scan_watermarks.lock().insert(key, watermark);
+        }
+        Ok(())
+    }
+
+    async fn finalize_transfer(
         &self,
         job: &TransferJobRecord,
         lease: &TransferLease,
     ) -> FsResult<()> {
-        self.stop_recoverable_tasks(job, lease, "transfer stopped after a task failed")
-            .await?;
-        if self.store.has_recoverable_tasks(&job.job_id, job.run_id)? {
+        if !self.store.has_failed_tasks(&job.job_id, job.run_id)? {
+            if self.transition(
+                job,
+                lease,
+                &[TransferState::Running],
+                TransferState::Completed,
+                "all tasks completed",
+            )? {
+                self.clear_failed_scan_watermark(job);
+                record_metric(|metrics| metrics.inc_terminal("completed", "all_tasks_completed"));
+            }
+            return Ok(());
+        }
+        let now = now_ms();
+        let mut summary = TransferSummaryAccumulator::new(now);
+        let mut retried = false;
+        let mut after_task_id: Option<String> = None;
+        loop {
+            let page = self.store.list_task_progress_page_after(
+                &job.job_id,
+                job.run_id,
+                after_task_id.as_deref(),
+                TASK_SCAN_PAGE,
+            )?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after_task_id = Some(last.task_id.clone());
+            for task in &page {
+                summary.push(task);
+                retried |= self.requeue_failed_task(task, lease, now)?;
+            }
+        }
+        if retried {
             let renewed = self.store.renew_lease(
                 &lease.job_id,
                 lease.run_id,
                 &lease.owner,
                 lease.lease_epoch,
                 duration_ms(self.conf.lease_timeout),
-                now_ms(),
+                now,
             )?;
             record_metric(|metrics| {
                 metrics.inc_lease_renew(if renewed { "success" } else { "stale" })
             });
             return Ok(());
         }
-        let tasks = self.store.list_task_progress(&job.job_id, job.run_id)?;
-        let summary = summarize_transfer_tasks(&tasks, now_ms());
-        let state = if summary.counts.completed > 0 {
-            TransferState::PartialSuccess
-        } else {
-            TransferState::Failed
-        };
-        let message = if state == TransferState::PartialSuccess {
-            format!(
+        let summary = summary.finish();
+        let state = terminal_state_for_summary(&summary);
+        let message = match state {
+            TransferState::Completed => "all tasks completed".to_string(),
+            TransferState::PartialSuccess => format!(
                 "{}; {} file(s) completed and remain cached",
                 summary.progress.message, summary.counts.completed
-            )
-        } else {
-            summary.progress.message
+            ),
+            _ => summary.progress.message,
         };
         if self.transition(job, lease, &[TransferState::Running], state, message)? {
-            record_metric(|metrics| {
-                metrics.inc_terminal(
-                    if state == TransferState::PartialSuccess {
-                        "partial_success"
-                    } else {
-                        "failed"
-                    },
-                    "task_failed",
-                )
+            self.failed_scan_watermarks
+                .lock()
+                .remove(&(job.job_id.clone(), job.run_id));
+            record_metric(|metrics| match state {
+                TransferState::Completed => {
+                    metrics.inc_terminal("completed", "all_tasks_completed")
+                }
+                TransferState::PartialSuccess => {
+                    metrics.inc_terminal("partial_success", "task_failed")
+                }
+                TransferState::Failed => metrics.inc_terminal("failed", "task_failed"),
+                _ => {}
             });
         }
         Ok(())
@@ -1101,33 +1338,47 @@ where
         lease: &TransferLease,
         message: &str,
     ) -> FsResult<()> {
-        let tasks = self.store.list_task_progress(&job.job_id, job.run_id)?;
         let mut workers = HashSet::new();
         let now = now_ms();
-        for task in tasks {
-            if !matches!(
-                task.state,
-                TransferTaskState::Pending | TransferTaskState::Running | TransferTaskState::Stale
-            ) {
-                continue;
-            }
-            if task.state == TransferTaskState::Pending
-                || task.state == TransferTaskState::Stale
-                || (task.state == TransferTaskState::Running && task.stale_deadline_at <= now)
-            {
-                let _ = self.store.update_task_state(TransferTaskStateUpdate {
-                    job_id: task.job_id.clone(),
-                    run_id: task.run_id,
-                    owner: lease.owner.clone(),
-                    lease_epoch: lease.lease_epoch,
-                    task_id: task.task_id,
-                    from_states: vec![task.state],
-                    state: TransferTaskState::Canceled,
-                    message: message.to_string(),
-                    now_ms: now,
-                })?;
-            } else if task.worker_id != 0 {
-                workers.insert((task.worker_id, task.worker_session_id));
+        let mut after_task_id: Option<String> = None;
+        loop {
+            let page = self.store.list_task_progress_page_after(
+                &job.job_id,
+                job.run_id,
+                after_task_id.as_deref(),
+                TASK_SCAN_PAGE,
+            )?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after_task_id = Some(last.task_id.clone());
+            for task in &page {
+                if !matches!(
+                    task.state,
+                    TransferTaskState::Pending
+                        | TransferTaskState::Running
+                        | TransferTaskState::Stale
+                ) {
+                    continue;
+                }
+                if task.state == TransferTaskState::Pending
+                    || task.state == TransferTaskState::Stale
+                    || (task.state == TransferTaskState::Running && task.stale_deadline_at <= now)
+                {
+                    let _ = self.store.update_task_state(TransferTaskStateUpdate {
+                        job_id: task.job_id.clone(),
+                        run_id: task.run_id,
+                        owner: lease.owner.clone(),
+                        lease_epoch: lease.lease_epoch,
+                        task_id: task.task_id.clone(),
+                        from_states: vec![task.state],
+                        state: TransferTaskState::Canceled,
+                        message: message.to_string(),
+                        now_ms: now,
+                    })?;
+                } else if task.worker_id != 0 {
+                    workers.insert((task.worker_id, task.worker_session_id.clone()));
+                }
             }
         }
 
@@ -1210,7 +1461,9 @@ where
     ) -> FsResult<()> {
         let message = message.into();
         error!("transfer {} failed: {}", job.job_id, message);
-        let _ = self.transition(job, lease, from_states, TransferState::Failed, message)?;
+        if self.transition(job, lease, from_states, TransferState::Failed, message)? {
+            self.clear_failed_scan_watermark(job);
+        }
         record_metric(|metrics| metrics.inc_terminal("failed", "error"));
         Ok(())
     }
@@ -1422,9 +1675,437 @@ fn planning_renew_interval(lease_timeout: Duration) -> Duration {
     // subsecond lease must be renewed before it expires.
     Duration::from_millis((duration_ms(lease_timeout) / 3).max(1) as u64)
 }
+
+/// Persist discovery progress updates from the coalescing channel. The store
+/// drivers are synchronous, so each persist runs on the blocking pool: a SQL
+/// round trip must not park a worker of the runtime shared with the RPC and
+/// web servers (same rule as the submit path).
+async fn drain_planning_progress<F>(
+    mut progress_rx: tokio::sync::mpsc::UnboundedReceiver<TransferPlanningProgress>,
+    persist: F,
+) where
+    F: Fn(TransferPlanningProgress) -> FsResult<bool> + Send + Sync + 'static,
+{
+    let persist = Arc::new(persist);
+    while let Some(mut update) = progress_rx.recv().await {
+        while let Ok(next) = progress_rx.try_recv() {
+            update = next;
+        }
+        let job_id = update.job_id.clone();
+        let persist = persist.clone();
+        let persisted = tokio::task::spawn_blocking(move || persist(update)).await;
+        match persisted {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => warn!(
+                "planning transfer {} could not persist discovery progress: {}",
+                job_id, err
+            ),
+            Err(err) => warn!(
+                "planning transfer {} discovery progress persist task failed: {}",
+                job_id, err
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::UfsFactory;
+    use crate::transfer::{ClusterMetadataCache, MemoryTransferStore};
+    use curvine_client_core::file::CurvineFileSystem;
+    use curvine_config::{ClusterConf, LoadTransferDefaults};
+    use curvine_model::summarize_transfer_tasks;
+    use curvine_runtime::runtime::AsyncRuntime;
+
+    fn task(state: TransferTaskState, loaded_size: i64, retry_count: u32) -> TransferTaskRecord {
+        TransferTaskRecord {
+            job_id: "job".to_string(),
+            run_id: 1,
+            task_id: format!("task-{state:?}-{loaded_size}-{retry_count}"),
+            attempt_id: 1,
+            source_path: "s3://source".to_string(),
+            target_path: "/target".to_string(),
+            worker_id: 0,
+            worker_session_id: String::new(),
+            source_read_plan_json: String::new(),
+            report_target_json: String::new(),
+            state,
+            progress: TransferProgress {
+                loaded_size,
+                ..Default::default()
+            },
+            retry_count,
+            attempt_started_at: 0,
+            last_report_at: 0,
+            stale_deadline_at: 0,
+            updated_at: 0,
+            spec_blob: Vec::new(),
+            result_json: String::new(),
+        }
+    }
+
+    fn named_task(
+        id: &str,
+        state: TransferTaskState,
+        loaded_size: i64,
+        retry_count: u32,
+    ) -> TransferTaskRecord {
+        let mut task = task(state, loaded_size, retry_count);
+        task.task_id = id.to_string();
+        task
+    }
+
+    fn running_job() -> TransferJobRecord {
+        let now = LocalTime::mills() as i64;
+        TransferJobRecord {
+            job_key: "job".to_string(),
+            job_id: "job".to_string(),
+            run_id: 1,
+            kind: TransferKind::Load,
+            spec_version: 0,
+            spec_blob: Vec::new(),
+            source_path: "s3://source".to_string(),
+            target_path: "/target".to_string(),
+            command_json: String::new(),
+            mount_snapshot_json: "{}".to_string(),
+            secret_ref_json: String::new(),
+            cluster_snapshot_version: 1,
+            cv_metadata_epoch: None,
+            state: TransferState::Running,
+            owner: "owner".to_string(),
+            lease_epoch: 1,
+            lease_expire_at: now + 60_000,
+            cancel_requested: false,
+            summary: TransferProgress::default(),
+            client_request_id: "request".to_string(),
+            submitter: "test".to_string(),
+            tenant: "test".to_string(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn test_lease(job: &TransferJobRecord) -> TransferLease {
+        TransferLease {
+            job_id: job.job_id.clone(),
+            run_id: job.run_id,
+            owner: job.owner.clone(),
+            lease_epoch: job.lease_epoch,
+        }
+    }
+
+    fn test_scheduler(store: Arc<MemoryTransferStore>) -> TransferScheduler<MemoryTransferStore> {
+        let mut conf = ClusterConf::default();
+        // ClusterConf::default() is not parsed through validate(), so the
+        // Duration field is zero. Planning persistence renews the lease and
+        // needs a real timeout, matching the parsed default.
+        conf.transfer.lease_timeout = Duration::from_secs(30);
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
+        let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
+        let cache = ClusterMetadataCache::new(fs.clone());
+        let planner = TransferPlanner::new(
+            fs,
+            factory.clone(),
+            cache.clone(),
+            conf.client.clone(),
+            100,
+            1,
+            LoadTransferDefaults::from_job(&conf.job),
+        );
+        TransferScheduler::new(
+            store,
+            planner,
+            cache,
+            factory,
+            "owner".to_string(),
+            Vec::new(),
+            conf.transfer,
+        )
+    }
+
+    #[test]
+    fn failed_task_retries_only_after_receiving_data() {
+        assert!(failed_task_can_retry(
+            &task(TransferTaskState::Failed, 1, 0),
+            3
+        ));
+        assert!(!failed_task_can_retry(
+            &task(TransferTaskState::Failed, 0, 0),
+            3
+        ));
+        assert!(!failed_task_can_retry(
+            &task(TransferTaskState::Failed, 1, 3),
+            3
+        ));
+        assert!(!failed_task_can_retry(
+            &task(TransferTaskState::Completed, 1, 0),
+            3
+        ));
+    }
+
+    #[test]
+    fn terminal_state_keeps_completed_tasks_as_partial_success() {
+        let completed = task(TransferTaskState::Completed, 10, 0);
+        let failed = task(TransferTaskState::Failed, 0, 0);
+        let summary = summarize_transfer_tasks([&completed, &failed], 1);
+        assert_eq!(
+            terminal_state_for_summary(&summary),
+            TransferState::PartialSuccess
+        );
+
+        let failed_only = summarize_transfer_tasks([&failed], 1);
+        assert_eq!(
+            terminal_state_for_summary(&failed_only),
+            TransferState::Failed
+        );
+
+        let completed_only = summarize_transfer_tasks([&completed], 1);
+        assert_eq!(
+            terminal_state_for_summary(&completed_only),
+            TransferState::Completed
+        );
+    }
+
+    #[test]
+    fn retry_scan_finds_failed_task_beyond_probe_window() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = running_job();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let mut tasks = (0..64)
+            .map(|index| {
+                named_task(
+                    &format!("failed-without-data-{index}"),
+                    TransferTaskState::Failed,
+                    0,
+                    0,
+                )
+            })
+            .collect::<Vec<_>>();
+        tasks.push(named_task(
+            "failed-with-data",
+            TransferTaskState::Failed,
+            1,
+            0,
+        ));
+        store.insert_tasks(tasks).unwrap();
+        let scheduler = test_scheduler(store.clone());
+        scheduler
+            .retry_failed_tasks_with_progress(&job, &test_lease(&job), LocalTime::mills() as i64)
+            .unwrap();
+
+        let pending = store
+            .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 100)
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].task_id, "failed-with-data");
+        assert_eq!(pending[0].retry_count, 1);
+    }
+
+    #[test]
+    fn failed_scan_watermark_skips_seen_rows_and_picks_new_ones() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = running_job();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let mut old = named_task("old", TransferTaskState::Failed, 0, 0);
+        old.updated_at = 10;
+        store.insert_tasks(vec![old]).unwrap();
+        let scheduler = test_scheduler(store.clone());
+        let lease = test_lease(&job);
+        let now = LocalTime::mills() as i64;
+        scheduler
+            .retry_failed_tasks_with_progress(&job, &lease, now)
+            .unwrap();
+
+        let mut new = named_task("new", TransferTaskState::Failed, 1, 0);
+        new.updated_at = 20;
+        store.insert_tasks(vec![new]).unwrap();
+        scheduler
+            .retry_failed_tasks_with_progress(&job, &lease, now)
+            .unwrap();
+
+        let pending = store
+            .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].task_id, "new");
+        assert_eq!(pending[0].retry_count, 1);
+    }
+
+    #[tokio::test]
+    async fn finalize_retries_partial_failed_task_instead_of_terminal() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = running_job();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        store
+            .insert_tasks(vec![
+                named_task("completed", TransferTaskState::Completed, 10, 0),
+                named_task("failed", TransferTaskState::Failed, 10, 0),
+            ])
+            .unwrap();
+        let scheduler = test_scheduler(store.clone());
+        scheduler
+            .finalize_transfer(&job, &test_lease(&job))
+            .await
+            .unwrap();
+
+        let current = store.get_transfer(&job.job_id).unwrap().unwrap();
+        assert_eq!(current.state, TransferState::Running);
+        let pending = store
+            .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].task_id, "failed");
+        assert_eq!(pending[0].retry_count, 1);
+    }
+
+    #[tokio::test]
+    async fn finalize_requeues_failed_task_beyond_first_page() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = running_job();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let mut tasks: Vec<_> = (0..TASK_SCAN_PAGE)
+            .map(|index| {
+                named_task(
+                    &format!("task-{index:06}"),
+                    TransferTaskState::Completed,
+                    1,
+                    0,
+                )
+            })
+            .collect();
+        tasks.push(named_task(
+            "zz-failed-with-data",
+            TransferTaskState::Failed,
+            1,
+            0,
+        ));
+        store.insert_tasks(tasks).unwrap();
+        let scheduler = test_scheduler(store.clone());
+        scheduler
+            .finalize_transfer(&job, &test_lease(&job))
+            .await
+            .unwrap();
+
+        let current = store.get_transfer(&job.job_id).unwrap().unwrap();
+        assert_eq!(current.state, TransferState::Running);
+        let pending = store
+            .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].task_id, "zz-failed-with-data");
+        assert_eq!(pending[0].retry_count, 1);
+    }
+
+    #[tokio::test]
+    async fn finalize_summarizes_completed_tasks_beyond_first_page() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = running_job();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let mut tasks: Vec<_> = (0..TASK_SCAN_PAGE)
+            .map(|index| {
+                named_task(
+                    &format!("task-{index:06}"),
+                    TransferTaskState::Completed,
+                    1,
+                    0,
+                )
+            })
+            .collect();
+        tasks.push(named_task("zz-failed", TransferTaskState::Failed, 0, 0));
+        store.insert_tasks(tasks).unwrap();
+        let scheduler = test_scheduler(store.clone());
+        scheduler
+            .finalize_transfer(&job, &test_lease(&job))
+            .await
+            .unwrap();
+
+        let current = store.get_transfer(&job.job_id).unwrap().unwrap();
+        assert_eq!(current.state, TransferState::PartialSuccess);
+        let completed = format!("{TASK_SCAN_PAGE} file(s) completed");
+        assert!(
+            current.summary.message.contains(&completed),
+            "{}",
+            current.summary.message
+        );
+        assert!(
+            current
+                .summary
+                .message
+                .contains("1 transfer task(s) failed"),
+            "{}",
+            current.summary.message
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_recoverable_tasks_beyond_first_page() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = running_job();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let tasks = (0..=TASK_SCAN_PAGE)
+            .map(|index| {
+                named_task(
+                    &format!("task-{index:06}"),
+                    TransferTaskState::Pending,
+                    0,
+                    0,
+                )
+            })
+            .collect::<Vec<_>>();
+        store.insert_tasks(tasks).unwrap();
+        let scheduler = test_scheduler(store.clone());
+        scheduler
+            .stop_recoverable_tasks(&job, &test_lease(&job), "cancelled")
+            .await
+            .unwrap();
+
+        let canceled = store
+            .list_tasks_by_state(
+                &job.job_id,
+                job.run_id,
+                TransferTaskState::Canceled,
+                TASK_SCAN_PAGE + 1,
+            )
+            .unwrap();
+        assert_eq!(canceled.len(), TASK_SCAN_PAGE + 1);
+    }
+
+    #[tokio::test]
+    async fn failed_task_does_not_cancel_pending_siblings() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = running_job();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        store
+            .insert_tasks(vec![
+                named_task("failed", TransferTaskState::Failed, 0, 0),
+                named_task("pending", TransferTaskState::Pending, 0, 0),
+            ])
+            .unwrap();
+        let scheduler = test_scheduler(store.clone());
+        scheduler
+            .check_running_transfer(job.clone(), test_lease(&job))
+            .await
+            .unwrap();
+
+        let current = store.get_transfer(&job.job_id).unwrap().unwrap();
+        assert!(!current.state.is_terminal());
+        assert_eq!(
+            store
+                .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Failed, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     #[test]
     fn scheduling_flag_defaults_to_legacy_and_shares_enabled_turns() {
@@ -1843,6 +2524,96 @@ mod tests {
         assert_eq!(
             planning_renew_interval(Duration::from_secs(120)),
             Duration::from_secs(40)
+        );
+    }
+
+    fn planning_update(job_id: &str) -> TransferPlanningProgress {
+        TransferPlanningProgress {
+            job_id: job_id.to_string(),
+            run_id: 1,
+            owner: "test-owner".to_string(),
+            lease_epoch: 1,
+            discovered_files: 7,
+            discovered_size: 7 * 1024,
+            now_ms: now_ms(),
+        }
+    }
+
+    // A single-worker runtime is the point: a persist that blocks the caller
+    // thread holds the only worker, so the ticker cannot advance at all. The
+    // store sleep is a plain thread sleep, exactly what the synchronous
+    // drivers do on a slow round trip.
+    #[tokio::test(flavor = "current_thread")]
+    async fn planning_progress_persist_does_not_block_the_runtime() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(planning_update("job-1")).unwrap();
+        drop(tx);
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = {
+            let ticks = ticks.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+
+        drain_planning_progress(rx, |update| {
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(update.job_id, "job-1");
+            Ok(true)
+        })
+        .await;
+
+        let ticks_during = ticks.load(Ordering::SeqCst);
+        ticker.abort();
+        assert!(
+            ticks_during >= 10,
+            "the runtime advanced only {ticks_during} ticks while a 300 ms persist ran"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn persist_planned_writes_more_than_one_batch() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let mut job = running_job();
+        job.state = TransferState::Planning;
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let scheduler = test_scheduler(store.clone());
+        let lease = test_lease(&job);
+        let task_count = PLAN_PERSIST_BATCH + 1;
+        let tasks = (0..task_count)
+            .map(|index| named_task(&format!("task-{index}"), TransferTaskState::Pending, 0, 0))
+            .collect();
+
+        assert!(scheduler
+            .persist_planned(TransferPlannedTasks {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: lease.owner.clone(),
+                lease_epoch: lease.lease_epoch,
+                tasks,
+                total_files: task_count as u64,
+                total_size: 0,
+                skipped_files: 0,
+                skipped_size: 0,
+                message: "planned".into(),
+                now_ms: LocalTime::mills() as i64,
+            })
+            .unwrap());
+
+        assert_eq!(
+            store
+                .list_transfer_tasks(&job.job_id, job.run_id)
+                .unwrap()
+                .len(),
+            task_count
+        );
+        assert_eq!(
+            store.get_transfer(&job.job_id).unwrap().unwrap().state,
+            TransferState::Dispatching
         );
     }
 }
