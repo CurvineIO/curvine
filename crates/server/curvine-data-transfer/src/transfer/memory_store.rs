@@ -348,6 +348,27 @@ impl TransferStore for MemoryTransferStore {
             .collect())
     }
 
+    fn list_task_page_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_task_id: Option<&str>,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let inner = self.inner.lock();
+        let mut tasks: Vec<_> = inner
+            .tasks
+            .values()
+            .filter(|t| {
+                t.job_id == job_id
+                    && t.run_id == run_id
+                    && after_task_id.is_none_or(|after| t.task_id.as_str() > after)
+            })
+            .collect();
+        tasks.sort_unstable_by(|a, b| a.task_id.cmp(&b.task_id));
+        Ok(tasks.into_iter().take(limit).cloned().collect())
+    }
+
     fn request_cancel(&self, job_id: &str, run_id: u64, now_ms: i64) -> FsResult<bool> {
         let mut inner = self.inner.lock();
         let Some(job) = inner.jobs.get_mut(job_id) else {

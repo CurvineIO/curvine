@@ -1172,6 +1172,32 @@ impl TransferStore for PostgresTransferStore {
         rows.iter().map(task_from_row).collect()
     }
 
+    fn list_task_page_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_task_id: Option<&str>,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let conn = self.conn()?;
+        let rows = match after_task_id {
+            Some(after) => conn.query(
+                "select record_json, spec_blob, result_json from transfer_tasks
+                 where job_id = $1 and run_id = $2 and task_id collate \"C\" > $3
+                 order by task_id collate \"C\" limit $4",
+                &[&job_id, &db_u64(run_id)?, &after, &db_limit(limit)?],
+            ),
+            None => conn.query(
+                "select record_json, spec_blob, result_json from transfer_tasks
+                 where job_id = $1 and run_id = $2
+                 order by task_id collate \"C\" limit $3",
+                &[&job_id, &db_u64(run_id)?, &db_limit(limit)?],
+            ),
+        }
+        .map_err(postgres_err)?;
+        rows.iter().map(task_from_row).collect()
+    }
+
     fn request_cancel(&self, job_id: &str, run_id: u64, now_ms: i64) -> FsResult<bool> {
         self.transaction(|tx| {
             let mut job = match select_job_by_id_for_update(tx, job_id)? {

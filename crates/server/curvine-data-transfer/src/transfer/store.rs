@@ -91,6 +91,26 @@ pub trait TransferStore: Send + Sync + 'static {
         Ok(tasks.into_iter().skip(offset).take(limit).collect())
     }
 
+    /// Read only the task rows ordered after `after_task_id`, ordered by task ID.
+    ///
+    /// Keyset pagination over the `(job_id, run_id, task_id)` primary key keeps
+    /// whole-job scans bounded by `limit` instead of loading every row at once.
+    fn list_task_page_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_task_id: Option<&str>,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let mut tasks = self.list_transfer_tasks(job_id, run_id)?;
+        tasks.sort_unstable_by(|a, b| a.task_id.cmp(&b.task_id));
+        Ok(tasks
+            .into_iter()
+            .filter(|task| after_task_id.is_none_or(|after| task.task_id.as_str() > after))
+            .take(limit)
+            .collect())
+    }
+
     fn request_cancel(&self, job_id: &str, run_id: u64, now_ms: i64) -> FsResult<bool>;
 
     fn acquire_runnable_transfer(

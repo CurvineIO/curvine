@@ -331,6 +331,41 @@ fn requeueing_failed_task_increments_retry_count() {
     assert_eq!(pending[0].retry_count, 1);
 }
 
+#[test]
+fn list_task_page_after_walks_task_ids_in_order() {
+    let job = job(TransferKind::Load);
+    let store = MemoryTransferStore::new();
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let tasks = ["task-a", "task-b", "task-c", "task-d"]
+        .into_iter()
+        .map(|id| {
+            let mut record = task(&job);
+            record.task_id = id.to_string();
+            record
+        })
+        .collect::<Vec<_>>();
+    store.insert_tasks(tasks).unwrap();
+
+    let page = store
+        .list_task_page_after(&job.job_id, job.run_id, None, 2)
+        .unwrap();
+    assert_eq!(
+        page.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
+        ["task-a", "task-b"]
+    );
+    let page = store
+        .list_task_page_after(&job.job_id, job.run_id, Some("task-b"), 2)
+        .unwrap();
+    assert_eq!(
+        page.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
+        ["task-c", "task-d"]
+    );
+    let page = store
+        .list_task_page_after(&job.job_id, job.run_id, Some("task-d"), 2)
+        .unwrap();
+    assert!(page.is_empty());
+}
+
 #[cfg(feature = "transfer-store-sqlite")]
 mod sqlite {
     use super::*;
@@ -360,6 +395,42 @@ mod sqlite {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn sqlite_list_task_page_after_walks_task_ids_in_order() {
+        let db = TestDb::new();
+        let store = db.open();
+        let job = job(TransferKind::Load);
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let tasks = ["task-a", "task-b", "task-c"]
+            .into_iter()
+            .map(|id| {
+                let mut record = task(&job);
+                record.task_id = id.to_string();
+                record
+            })
+            .collect::<Vec<_>>();
+        store.insert_tasks(tasks).unwrap();
+
+        let page = store
+            .list_task_page_after(&job.job_id, job.run_id, None, 2)
+            .unwrap();
+        assert_eq!(
+            page.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
+            ["task-a", "task-b"]
+        );
+        let page = store
+            .list_task_page_after(&job.job_id, job.run_id, Some("task-b"), 2)
+            .unwrap();
+        assert_eq!(
+            page.iter().map(|t| t.task_id.as_str()).collect::<Vec<_>>(),
+            ["task-c"]
+        );
+        let page = store
+            .list_task_page_after(&job.job_id, job.run_id, Some("task-c"), 2)
+            .unwrap();
+        assert!(page.is_empty());
     }
 
     #[test]
