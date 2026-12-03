@@ -436,6 +436,11 @@ pub async fn run_resync(
             .filter(|entry| entry.is_dir)
             .map(|entry| entry.path.as_str())
             .collect();
+        let file_paths: std::collections::HashSet<&str> = ufs_entries
+            .iter()
+            .filter(|entry| !entry.is_dir)
+            .map(|entry| entry.path.as_str())
+            .collect();
         let mut ambiguous_reported: std::collections::HashSet<String> =
             std::collections::HashSet::new();
 
@@ -455,12 +460,10 @@ pub async fn run_resync(
                 continue;
             }
             if ufs_entry.is_dir {
-                if ufs_entries
-                    .iter()
-                    .any(|entry| !entry.is_dir && entry.path == ufs_entry.path)
-                {
+                if file_paths.contains(ufs_entry.path.as_str()) {
                     // Already counted when the file entry was visited; do not
-                    // descend into a path we refused to import.
+                    // descend into a path we refused to import. Hash lookup,
+                    // not a rescan of the listing.
                     continue;
                 }
                 queue.push_back(ufs_path);

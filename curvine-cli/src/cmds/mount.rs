@@ -699,6 +699,11 @@ impl MountCommand {
                 .filter(|entry| entry.is_dir)
                 .map(|entry| entry.path.as_str())
                 .collect();
+            let file_paths: std::collections::HashSet<&str> = ufs_entries
+                .iter()
+                .filter(|entry| !entry.is_dir)
+                .map(|entry| entry.path.as_str())
+                .collect();
             let mut ambiguous_reported: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
 
@@ -717,10 +722,7 @@ impl MountCommand {
                     continue;
                 }
                 if ufs_entry.is_dir {
-                    if ufs_entries
-                        .iter()
-                        .any(|entry| !entry.is_dir && entry.path == ufs_entry.path)
-                    {
+                    if file_paths.contains(ufs_entry.path.as_str()) {
                         continue;
                     }
                     queue.push_back(ufs_path);
