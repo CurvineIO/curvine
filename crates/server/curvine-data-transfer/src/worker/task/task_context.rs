@@ -110,6 +110,17 @@ impl TaskContext {
         Ok(())
     }
 
+    /// Record bytes that reached the writer before a failure freezes progress.
+    /// This is local state only; the terminal report carries it.
+    pub fn set_loaded_size(&self, loaded_size: i64) {
+        let mut lock = self.progress_lock();
+        if self.get_state().is_finish() || self.is_cancel() {
+            return;
+        }
+        lock.progress.loaded_size = lock.progress.loaded_size.max(loaded_size);
+        lock.progress.update_time = LocalTime::mills() as i64;
+    }
+
     pub fn set_failed(&self, message: impl Into<String>) -> WorkerTaskProgress {
         let mut lock = self.progress_lock();
         if self.get_state().is_finish() {

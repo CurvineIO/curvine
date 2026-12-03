@@ -27,8 +27,8 @@ use super::sql_record::{job_record_json, task_record_json, SCHEMA_LOCK_WAIT_SECS
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlannedTasks, TransferRequeueUpdate, TransferStore,
-    TransferTaskStateUpdate,
+    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
+    TransferStore, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 5;
@@ -326,6 +326,40 @@ impl TransferStore for MysqlTransferStore {
         let rows: Vec<TaskRow> = self.conn()?.exec("select record_json, spec_blob, result_json from transfer_tasks
             where job_id = :job_id and run_id = :run_id order by binary task_id limit :limit offset :offset",
             params! {"job_id" => job_id, "run_id" => run_id, "limit" => limit as u64, "offset" => offset as u64}).map_err(mysql_err)?;
+        rows.into_iter().map(decode_task).collect()
+    }
+
+    fn list_task_progress_page_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_task_id: Option<&str>,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        // No result payload, and no `binary`/`collate` cast: the cursor
+        // predicate and the order use the column collation, so both follow
+        // the primary key and each page is an index range read. Keyset paging
+        // only needs them to agree; unlike list_task_page, this order is never
+        // compared with another store's.
+        let mut conn = self.conn()?;
+        let rows: Vec<TaskRow> = match after_task_id {
+            Some(after) => conn
+                .exec(
+                    "select record_json, spec_blob, null from transfer_tasks
+                     where job_id = :job_id and run_id = :run_id and task_id > :after
+                     order by task_id limit :limit",
+                    params! {"job_id" => job_id, "run_id" => run_id, "after" => after, "limit" => limit as u64},
+                )
+                .map_err(mysql_err)?,
+            None => conn
+                .exec(
+                    "select record_json, spec_blob, null from transfer_tasks
+                     where job_id = :job_id and run_id = :run_id
+                     order by task_id limit :limit",
+                    params! {"job_id" => job_id, "run_id" => run_id, "limit" => limit as u64},
+                )
+                .map_err(mysql_err)?,
+        };
         rows.into_iter().map(decode_task).collect()
     }
 
@@ -681,7 +715,7 @@ impl TransferStore for MysqlTransferStore {
         Ok(())
     }
 
-    fn persist_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
+    fn finish_planned_tasks(&self, update: TransferPlannedTasks) -> FsResult<bool> {
         let mut conn = self.conn()?;
         let mut tx = conn
             .start_transaction(TxOpts::default())
@@ -701,9 +735,6 @@ impl TransferStore for MysqlTransferStore {
                 return Ok(false);
             }
         };
-        for task in update.tasks {
-            insert_task(&mut tx, &task)?;
-        }
         job.state = TransferState::Dispatching;
         job.summary.total_files = update.total_files;
         job.summary.total_size = update.total_size;
@@ -716,6 +747,69 @@ impl TransferStore for MysqlTransferStore {
         let updated = exec_update_job(&mut tx, &job)?;
         tx.commit().map_err(mysql_err)?;
         Ok(updated)
+    }
+
+    fn clear_planned_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        now_ms: i64,
+        limit: usize,
+    ) -> FsResult<Option<usize>> {
+        let mut conn = self.conn()?;
+        let mut tx = conn
+            .start_transaction(TxOpts::default())
+            .map_err(mysql_err)?;
+        let valid_owner = select_job_by_id_for_update(&mut tx, job_id)?.is_some_and(|job| {
+            job.run_id == run_id
+                && job.owner == owner
+                && job.lease_epoch == lease_epoch
+                && job.lease_expire_at > now_ms
+                && job.state == TransferState::Planning
+        });
+        if !valid_owner {
+            tx.commit().map_err(mysql_err)?;
+            return Ok(None);
+        }
+        let removed = exec_affected(
+            &mut tx,
+            &format!(
+                "delete from transfer_tasks
+                 where job_id = :job_id and run_id = :run_id
+                 limit {limit}"
+            ),
+            params! {
+                "job_id" => job_id,
+                "run_id" => run_id,
+            },
+        )?;
+        tx.commit().map_err(mysql_err)?;
+        Ok(Some(removed as usize))
+    }
+
+    fn append_planned_tasks(&self, batch: TransferPlanBatch) -> FsResult<bool> {
+        let mut conn = self.conn()?;
+        let mut tx = conn
+            .start_transaction(TxOpts::default())
+            .map_err(mysql_err)?;
+        let valid_owner = select_job_by_id_for_update(&mut tx, &batch.job_id)?.is_some_and(|job| {
+            job.run_id == batch.run_id
+                && job.owner == batch.owner
+                && job.lease_epoch == batch.lease_epoch
+                && job.lease_expire_at > batch.now_ms
+                && job.state == TransferState::Planning
+        });
+        if !valid_owner {
+            tx.commit().map_err(mysql_err)?;
+            return Ok(false);
+        }
+        for task in batch.tasks {
+            insert_task(&mut tx, &task)?;
+        }
+        tx.commit().map_err(mysql_err)?;
+        Ok(true)
     }
 
     fn update_task_state(&self, update: TransferTaskStateUpdate) -> FsResult<bool> {
@@ -753,6 +847,9 @@ impl TransferStore for MysqlTransferStore {
         if !update.from_states.is_empty() && !update.from_states.contains(&task.state) {
             tx.commit().map_err(mysql_err)?;
             return Ok(false);
+        }
+        if task.state == TransferTaskState::Failed && update.state == TransferTaskState::Pending {
+            task.retry_count = task.retry_count.saturating_add(1);
         }
         if update.state == TransferTaskState::Pending {
             task.result_json.clear();
@@ -877,6 +974,33 @@ impl TransferStore for MysqlTransferStore {
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>> {
         select_tasks(&mut self.conn()?, job_id, run_id, Some(state), Some(limit))
+    }
+
+    fn list_failed_tasks_updated_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_ms: i64,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let rows: Vec<TaskRow> = self
+            .conn()?
+            .exec(
+                "select record_json, spec_blob, result_json from transfer_tasks
+                 where job_id = :job_id and run_id = :run_id and state = :state
+                   and updated_at > :after_ms
+                 order by updated_at asc
+                 limit :limit",
+                params! {
+                    "job_id" => job_id,
+                    "run_id" => run_id,
+                    "state" => TransferTaskState::Failed as i32,
+                    "after_ms" => after_ms,
+                    "limit" => limit as u64,
+                },
+            )
+            .map_err(mysql_err)?;
+        rows.into_iter().map(decode_task).collect()
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {
@@ -1129,11 +1253,13 @@ fn init_locked_schema(conn: &mut Conn) -> FsResult<()> {
             result_json longtext null,
             primary key(job_id, run_id, task_id),
             key transfer_tasks_job_state_idx(job_id, run_id, state),
+            key transfer_tasks_job_state_updated_idx(job_id, run_id, state, updated_at),
             key transfer_tasks_worker_idx(worker_id, worker_session_id, state),
             key transfer_tasks_stale_idx(state, stale_deadline_at)
         )",
     )
     .map_err(mysql_err)?;
+    create_mysql_task_updated_index(conn)?;
     Ok(())
 }
 
@@ -1242,6 +1368,22 @@ fn create_mysql_target_index(conn: &mut Conn) -> FsResult<()> {
     conn.query_drop(
         "create index transfer_jobs_target_state_idx
          on transfer_jobs(target_path(255), state)",
+    )
+    .or_else(|err| {
+        if mysql_error_code(&err) == Some(1061) {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    })
+    .map_err(mysql_err)?;
+    Ok(())
+}
+
+fn create_mysql_task_updated_index(conn: &mut Conn) -> FsResult<()> {
+    conn.query_drop(
+        "create index transfer_tasks_job_state_updated_idx
+         on transfer_tasks(job_id, run_id, state, updated_at)",
     )
     .or_else(|err| {
         if mysql_error_code(&err) == Some(1061) {
