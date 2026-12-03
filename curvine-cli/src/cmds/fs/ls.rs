@@ -96,38 +96,22 @@ impl LsCommand {
                 long_format,
             } => {
                 let path = CurvineURI::new(path)?;
-                // An unescaped `*`/`?`/`[` means a pattern; a literal name
-                // containing one is spelled with backslash escapes
-                // (`run\[1\]`).
-                let raw = path.path().to_string();
-                let is_glob = curvine_fs_api::glob::is_glob_pattern(&raw);
-                let literal = if is_glob {
-                    None
-                } else {
-                    Some(CurvineURI::new(curvine_fs_api::glob::unescape_glob(&raw))?)
-                };
 
-                // Handle path-only mode
+                // Every mode goes through the glob entry points: they delegate
+                // a literal path to `list_status` and expand a pattern, so no
+                // client-side pattern test is needed.
                 if *path_only {
-                    if is_glob {
-                        if *recursive {
-                            for status in client.glob_status(&path).await? {
-                                if status.is_dir {
-                                    let dir = CurvineURI::new(&status.path)?;
-                                    list_paths_recursive(&client, &dir).await?;
-                                } else {
-                                    println!("{}", status.path);
-                                }
-                            }
-                        } else {
-                            for file in client.glob_status(&path).await? {
-                                println!("{}", file.path);
+                    if *recursive {
+                        for status in client.glob_status(&path).await? {
+                            if status.is_dir {
+                                let dir = CurvineURI::new(&status.path)?;
+                                list_paths_recursive(&client, &dir).await?;
+                            } else {
+                                println!("{}", status.path);
                             }
                         }
-                    } else if *recursive {
-                        list_paths_recursive(&client, literal.as_ref().unwrap()).await?;
                     } else {
-                        for file in client.list_status(literal.as_ref().unwrap()).await? {
+                        for file in client.glob_status(&path).await? {
                             println!("{}", file.path);
                         }
                     }
@@ -135,49 +119,37 @@ impl LsCommand {
                 }
 
                 // Handle directory-only mode (treat directories as files).
-                // A pattern prints the matched entries themselves; `-d /dir`
-                // prints the directory entry, not its children.
+                // `glob_entries` returns the entries themselves for a literal
+                // path as well as for a pattern, so `-d /dir` prints the
+                // directory, not its children.
                 if *directory {
-                    let statuses = if is_glob {
-                        client.glob_entries(&path).await?
-                    } else {
-                        vec![client.get_status(literal.as_ref().unwrap()).await?]
-                    };
-                    for status in statuses {
-                        if is_glob || status.is_dir {
-                            let config = PrintConfig {
-                                human_readable: *human_readable,
-                                hide_non_printable: *hide_non_printable,
-                                atime: *atime,
-                                long_format: *long_format,
-                                display_path: status.path.clone(),
-                            };
-                            print_file_entry(&status, &path, &client, &config).await?;
-                        }
+                    for status in client.glob_entries(&path).await? {
+                        let config = PrintConfig {
+                            human_readable: *human_readable,
+                            hide_non_printable: *hide_non_printable,
+                            atime: *atime,
+                            long_format: *long_format,
+                            display_path: status.path.clone(),
+                        };
+                        print_file_entry(&status, &path, &client, &config).await?;
                     }
                     return Ok(());
                 }
 
                 // Regular listing
                 let mut files = if *recursive {
-                    if is_glob {
-                        let mut out = Vec::new();
-                        for status in client.glob_status(&path).await? {
-                            if status.is_dir {
-                                let dir = CurvineURI::new(&status.path)?;
-                                out.extend(list_files_recursive(&client, &dir).await?);
-                            } else {
-                                out.push(status);
-                            }
+                    let mut out = Vec::new();
+                    for status in client.glob_status(&path).await? {
+                        if status.is_dir {
+                            let dir = CurvineURI::new(&status.path)?;
+                            out.extend(list_files_recursive(&client, &dir).await?);
+                        } else {
+                            out.push(status);
                         }
-                        out
-                    } else {
-                        list_files_recursive(&client, literal.as_ref().unwrap()).await?
                     }
-                } else if is_glob {
-                    client.glob_status(&path).await?
+                    out
                 } else {
-                    client.list_status(literal.as_ref().unwrap()).await?
+                    client.glob_status(&path).await?
                 };
 
                 if files.is_empty() {
