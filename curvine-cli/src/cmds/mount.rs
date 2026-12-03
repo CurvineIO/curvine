@@ -82,7 +82,7 @@ pub struct MountCommand {
 
     #[arg(
         long,
-        help = "Write type: cache_mode, fs_mode. Default for a new regular mount: fs_mode; a bind view inherits the source unless set. Cannot be changed on update: unmount and mount it again."
+        help = "Write type: cache_mode, fs_mode. Default for a new regular mount: fs_mode. A bind view always inherits the source's write type; a bind whose write type differs is rejected. Cannot be changed on update: unmount and mount it again."
     )]
     write_type: Option<String>,
 
