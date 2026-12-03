@@ -92,6 +92,18 @@ impl LibFilesystem {
             .block_on(async { self.inner().list_status_bytes(&path).await })
     }
 
+    pub fn glob_status(&self, path: impl AsRef<str>) -> FsResult<BytesMut> {
+        let path = Path::from_str(path)?;
+        self.rt()
+            .block_on(async { self.inner().glob_status_bytes(&path).await })
+    }
+
+    pub fn glob_entries(&self, path: impl AsRef<str>) -> FsResult<BytesMut> {
+        let path = Path::from_str(path)?;
+        self.rt()
+            .block_on(async { self.inner().glob_entries_bytes(&path).await })
+    }
+
     pub fn open(&self, path: impl AsRef<str>) -> FsResult<LibFsReader> {
         let path = Path::from_str(path)?;
         let reader = self

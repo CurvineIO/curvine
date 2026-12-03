@@ -69,6 +69,16 @@ impl FileSystemClient {
         self.unified().list_status_bytes(&path).await
     }
 
+    pub async fn glob_status(&self, path: impl AsRef<str>) -> FsResult<BytesMut> {
+        let path = Path::from_str(path)?;
+        self.unified().glob_status_bytes(&path).await
+    }
+
+    pub async fn glob_entries(&self, path: impl AsRef<str>) -> FsResult<BytesMut> {
+        let path = Path::from_str(path)?;
+        self.unified().glob_entries_bytes(&path).await
+    }
+
     pub async fn open(&self, path: impl AsRef<str>) -> FsResult<UnifiedReader> {
         let path = Path::from_str(path)?;
         self.unified().open(&path).await

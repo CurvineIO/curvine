@@ -83,6 +83,35 @@ pub trait FileSystem<Writer, Reader> {
         }
     }
 
+    /// Serialized [`Self::glob_entries`] for the native SDKs (Hadoop's
+    /// `globStatus` returns the matched entries themselves).
+    fn glob_entries_bytes(&self, path: &Path) -> impl Future<Output = FsResult<BytesMut>> {
+        async move {
+            let statuses = self.glob_entries(path).await?;
+            let statuses = statuses
+                .into_iter()
+                .map(ProtoUtils::file_status_to_pb)
+                .collect::<Vec<_>>();
+
+            let rep = ListStatusResponse { statuses };
+            Ok(ProtoUtils::encode(rep)?)
+        }
+    }
+
+    /// Serialized [`Self::glob_status`] for the native SDKs.
+    fn glob_status_bytes(&self, path: &Path) -> impl Future<Output = FsResult<BytesMut>> {
+        async move {
+            let statuses = self.glob_status(path).await?;
+            let statuses = statuses
+                .into_iter()
+                .map(ProtoUtils::file_status_to_pb)
+                .collect::<Vec<_>>();
+
+            let rep = ListStatusResponse { statuses };
+            Ok(ProtoUtils::encode(rep)?)
+        }
+    }
+
     fn set_attr(&self, path: &Path, opts: SetAttrOpts) -> impl Future<Output = FsResult<()>>;
 
     /// One page of a directory listing. The page may be shorter than

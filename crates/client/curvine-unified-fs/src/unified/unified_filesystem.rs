@@ -1735,6 +1735,59 @@ mod tests {
     }
 
     #[test]
+    fn glob_status_lists_a_cache_mode_mount_literally() {
+        use curvine_fs_api::FileSystem;
+
+        let dir = std::env::temp_dir().join(format!(
+            "curvine-glob-mount-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+
+        let mut conf = ClusterConf::default();
+        conf.client.mount_update_ttl_ms = 60_000;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+        fs.mount_cache
+            .insert_mount_for_test(MountInfo {
+                mount_id: 1,
+                cv_path: "/mnt".to_string(),
+                ufs_path: format!("file://{}", dir.display()),
+                write_type: WriteType::CacheMode,
+                access_mode: AccessMode::ReadWrite,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let statuses = rt
+            .block_on(fs.glob_status(&Path::from_str("/mnt").unwrap()))
+            .expect("list the mounted directory");
+        assert_eq!(statuses.len(), 2, "{statuses:?}");
+        assert!(statuses.iter().any(|s| s.name == "a.txt"));
+        assert!(statuses.iter().any(|s| s.name == "b.txt"));
+
+        let entries = rt
+            .block_on(fs.glob_entries(&Path::from_str("/mnt/a.txt").unwrap()))
+            .expect("list the mounted file entry");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "a.txt");
+
+        // A pattern under a cache_mode mount is not expanded; it is a literal
+        // (missing) name, matching list_status.
+        assert!(rt
+            .block_on(fs.glob_status(&Path::from_str("/mnt/*.txt").unwrap()))
+            .is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn ensure_restore_dst_supported_rejects_cache_mode_mounts() {
         let dst = Path::from_str("/mnt/cache/a.log").unwrap();
         assert!(ensure_restore_dst_supported(&dst, None).is_ok());

@@ -135,6 +135,14 @@ impl JavaFilesystem {
         Ok(byte_arr)
     }
 
+    pub fn glob_status(&self, env: &mut JNIEnv, path: JString) -> FsResult<jarray> {
+        let path = JavaUtils::jstring_to_string(env, &path)?;
+        let status = self.inner.glob_entries(path)?;
+
+        let byte_arr = JavaUtils::new_jarray(env, &status)?;
+        Ok(byte_arr)
+    }
+
     pub fn rename(&self, env: &mut JNIEnv, src: JString, dst: JString) -> FsResult<bool> {
         let src = JavaUtils::jstring_to_string(env, &src)?;
         let dst = JavaUtils::jstring_to_string(env, &dst)?;

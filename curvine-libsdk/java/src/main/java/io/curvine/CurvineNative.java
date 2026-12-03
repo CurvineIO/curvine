@@ -373,6 +373,9 @@ public class CurvineNative {
 
     public static native byte[] listStatus(long nativeHandle, String path) throws IOException;
 
+    /** Expand a glob pattern; returns serialized {@code ListStatusResponse} bytes. */
+    public static native byte[] globStatus(long nativeHandle, String path) throws IOException;
+
     public static native long rename(long nativeHandle, String src, String dst) throws IOException;
 
     public static native long delete(long nativeHandle, String path, boolean recursive) throws IOException;
