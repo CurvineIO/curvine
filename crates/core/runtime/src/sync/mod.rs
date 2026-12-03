@@ -21,6 +21,9 @@ pub use self::count_down_latch::CountDownLatch;
 mod state_monitor;
 pub use self::state_monitor::*;
 
+mod stop_signal;
+pub use self::stop_signal::StopSignal;
+
 mod lock;
 pub use self::lock::*;
 

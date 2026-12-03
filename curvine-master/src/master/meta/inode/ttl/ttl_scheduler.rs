@@ -113,9 +113,9 @@ impl LoopTask for TtlHeartbeatChecker {
     }
 
     fn terminate(&self) -> bool {
-        // TTL manager is always ready after creation, so we never terminate
-        // unless the entire system is shutting down
-        false
+        // A TTL manager is always ready after creation, so the loop ends only
+        // when the master itself exits.
+        self.ttl_manager.is_stop()
     }
 }
 

@@ -28,7 +28,7 @@ use curvine_tests::Testing;
 use std::env;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-fn get_fs() -> UnifiedFileSystem {
+fn get_fs() -> (Testing, UnifiedFileSystem) {
     let testing = Testing::builder().workers(1).build().unwrap();
     // Check if UFS configuration is available, if not, skip the test
     if env::var("UFS_TEST_PATH").is_err() {
@@ -37,10 +37,11 @@ fn get_fs() -> UnifiedFileSystem {
 
     testing.start_cluster().unwrap();
     let rt = Arc::new(AsyncRuntime::single());
-    testing.get_unified_fs_with_rt(rt.clone()).unwrap()
+    let fs = testing.get_unified_fs_with_rt(rt.clone()).unwrap();
+    (testing, fs)
 }
 
-fn get_fs_with_trash() -> UnifiedFileSystem {
+fn get_fs_with_trash() -> (Testing, UnifiedFileSystem) {
     let testing = Testing::builder()
         .workers(1)
         .mutate_conf(|conf| conf.master.trash_enabled = true)
@@ -52,12 +53,13 @@ fn get_fs_with_trash() -> UnifiedFileSystem {
 
     testing.start_cluster().unwrap();
     let rt = Arc::new(AsyncRuntime::single());
-    testing.get_unified_fs_with_rt(rt.clone()).unwrap()
+    let fs = testing.get_unified_fs_with_rt(rt.clone()).unwrap();
+    (testing, fs)
 }
 
 #[test]
 fn test_cache_mode() {
-    let fs = get_fs();
+    let (_testing, fs) = get_fs();
     let rt = fs.clone_runtime();
     rt.block_on(async move {
         mount(&fs, WriteType::CacheMode).await;
@@ -301,7 +303,7 @@ async fn test_cache_read(fs: &UnifiedFileSystem, path: &Path) {
 
 #[test]
 fn test_fs_mode() {
-    let fs = get_fs();
+    let (_testing, fs) = get_fs();
     let rt = fs.clone_runtime();
     rt.block_on(async move {
         mount(&fs, WriteType::FsMode).await;
@@ -346,7 +348,7 @@ fn test_fs_mode() {
 
 #[test]
 fn test_fs_mode_delete_with_trash_enabled_purges_ufs() {
-    let fs = get_fs_with_trash();
+    let (_testing, fs) = get_fs_with_trash();
     let rt = fs.clone_runtime();
     rt.block_on(async move {
         mount(&fs, WriteType::FsMode).await;
@@ -394,7 +396,7 @@ fn test_fs_mode_delete_with_trash_enabled_purges_ufs() {
 
 #[test]
 fn test_cache_mode_free() {
-    let fs = get_fs();
+    let (_testing, fs) = get_fs();
     let rt = fs.clone_runtime();
     rt.block_on(async move {
         mount(&fs, WriteType::CacheMode).await;
@@ -447,7 +449,7 @@ fn test_cache_mode_free() {
 
 #[test]
 fn test_cache_mode_free_with_trash_enabled() {
-    let fs = get_fs_with_trash();
+    let (_testing, fs) = get_fs_with_trash();
     let rt = fs.clone_runtime();
     rt.block_on(async move {
         mount(&fs, WriteType::CacheMode).await;
@@ -498,7 +500,7 @@ fn test_cache_mode_free_with_trash_enabled() {
 
 #[test]
 fn test_cache_mode_free_child_with_unified_disabled() {
-    let mut fs = get_fs();
+    let (_testing, mut fs) = get_fs();
     let rt = fs.clone_runtime();
     rt.block_on(async move {
         mount(&fs, WriteType::CacheMode).await;
@@ -543,7 +545,7 @@ fn test_cache_mode_free_child_with_unified_disabled() {
 
 #[test]
 fn test_fs_mode_free() {
-    let fs = get_fs();
+    let (_testing, fs) = get_fs();
     let rt = fs.clone_runtime();
     rt.block_on(async move {
         mount(&fs, WriteType::FsMode).await;
@@ -581,7 +583,7 @@ async fn prepare_fs_mode_file_then_free(fs: &UnifiedFileSystem, path: &Path, dat
 
 #[test]
 fn test_fs_mode_ufs_write_overwrite() {
-    let fs = get_fs();
+    let (_testing, fs) = get_fs();
     let rt = fs.clone_runtime();
     rt.block_on(async move {
         mount(&fs, WriteType::FsMode).await;
@@ -613,7 +615,7 @@ fn test_fs_mode_ufs_write_overwrite() {
 
 #[test]
 fn test_fs_mode_ufs_write_append() {
-    let fs = get_fs();
+    let (_testing, fs) = get_fs();
     let rt = fs.clone_runtime();
     rt.block_on(async move {
         mount(&fs, WriteType::FsMode).await;
@@ -645,7 +647,7 @@ fn test_fs_mode_ufs_write_append() {
 
 #[test]
 fn test_fs_mode_ufs_write_random() {
-    let fs = get_fs();
+    let (_testing, fs) = get_fs();
     let rt = fs.clone_runtime();
     rt.block_on(async move {
         mount(&fs, WriteType::FsMode).await;
@@ -698,7 +700,7 @@ fn test_fs_mode_ufs_write_random() {
 /// rejects that with `TransferAlreadyRunning` while the journal's export runs).
 #[test]
 fn test_fs_mode_wait_job_complete_waits_for_journal_write_back() {
-    let fs = get_fs();
+    let (_testing, fs) = get_fs();
     let rt = fs.clone_runtime();
     rt.block_on(async move {
         mount(&fs, WriteType::FsMode).await;

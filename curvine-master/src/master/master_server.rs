@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use once_cell::sync::OnceCell;
 
@@ -28,9 +29,11 @@ use curvine_runtime::common::{LocalTime, Logger};
 use curvine_runtime::runtime::{AsyncRuntime, GroupExecutor, RpcRuntime, Runtime};
 use curvine_web::server::{WebHandlerService, WebServer};
 use log::{error, info};
+use tokio::sync::Notify;
 
 use crate::master::fs::{FsRetryCache, MasterActor, MasterFilesystem};
-use crate::master::journal::JournalSystem;
+use crate::master::journal::{JournalLoader, JournalSystem, JournalWriter};
+use crate::master::quota::QuotaManager;
 use crate::master::replication::master_replication_manager::MasterReplicationManager;
 use crate::master::router_handler::MasterRouterHandler;
 use crate::master::{MasterHandler, MountManager};
@@ -170,6 +173,62 @@ pub struct Master {
     mount_manager: Arc<MountManager>,
     replication_manager: Arc<MasterReplicationManager>,
     embedded_transfer: Option<Arc<EmbeddedTransfer>>,
+    shutdown: MasterShutdown,
+}
+
+/// Stops a started master from outside its start thread.
+///
+/// `start` consumes the `Master` and moves its journal and servers away, so a
+/// host that only keeps the started thread takes this handle first. Every field
+/// is a clone of a handle the running master already holds.
+#[derive(Clone)]
+pub struct MasterShutdown {
+    rt: Arc<Runtime>,
+    monitor: MasterMonitor,
+    rpc: Arc<Notify>,
+    web: Arc<Notify>,
+    raft_rpc: Arc<Notify>,
+    journal_writer: Arc<JournalWriter>,
+    journal_loader: JournalLoader,
+    replication_manager: Arc<MasterReplicationManager>,
+    quota_manager: Arc<QuotaManager>,
+}
+
+impl MasterShutdown {
+    /// Shuts the master down, in the order the resources depend on each other.
+    ///
+    /// Loops stop first: they hold the filesystem, and with it both RocksDB
+    /// handles, so a listener-only stop would leave those open. Listeners go
+    /// next, which runs the rpc shutdown hooks, and the journal apply loop last.
+    /// Idempotent; a second call is a no-op for every step.
+    pub fn shutdown(&self) {
+        // Ask the writer to flush its last batch and exit before raft is told to
+        // leave. The request is only observed on the sender's next poll, so that
+        // flush is best effort: nothing below waits on it, and a send that fails
+        // against a retiring raft is logged rather than fatal.
+        self.journal_writer.stop();
+        self.monitor.request_exit();
+        self.replication_manager.shutdown();
+        self.quota_manager.shutdown();
+
+        self.raft_rpc.notify_one();
+        self.rpc.notify_one();
+        self.web.notify_one();
+
+        // The apply loop and the UFS replayer only exit on an explicit message.
+        // Bound the wait: a node that already gave up its journal must not hang
+        // the caller. A caller that is itself driving a runtime must not block
+        // on this one, so it hands the message over instead.
+        let loader = self.journal_loader.clone();
+        let stop = async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), loader.shutdown()).await;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.rt.spawn(stop);
+        } else {
+            self.rt.block_on(stop);
+        }
+    }
 }
 
 impl Master {
@@ -231,6 +290,18 @@ impl Master {
         let web_conf = conf.master_web_conf();
         let web_server = WebServer::new(web_conf, service);
 
+        let shutdown = MasterShutdown {
+            rt,
+            monitor: journal_system.master_monitor(),
+            rpc: rpc_server.stop_handle(),
+            web: web_server.stop_handle(),
+            raft_rpc: journal_system.raft_rpc_stop_handle(),
+            journal_writer: journal_system.journal_writer(),
+            journal_loader: journal_system.journal_loader(),
+            replication_manager: replication_manager.clone(),
+            quota_manager: actor.quota_manager.clone(),
+        };
+
         Ok(Self {
             start_time: LocalTime::mills(),
             rpc_server: Some(rpc_server),
@@ -240,6 +311,7 @@ impl Master {
             mount_manager,
             replication_manager,
             embedded_transfer,
+            shutdown,
         })
     }
 
@@ -378,6 +450,11 @@ impl Master {
     /// Embedded transfer service, when this master is configured for it.
     pub fn embedded_transfer(&self) -> Option<Arc<EmbeddedTransfer>> {
         self.embedded_transfer.clone()
+    }
+
+    /// Handle that shuts this master down after `start` has consumed it.
+    pub fn shutdown_handle(&self) -> MasterShutdown {
+        self.shutdown.clone()
     }
 }
 

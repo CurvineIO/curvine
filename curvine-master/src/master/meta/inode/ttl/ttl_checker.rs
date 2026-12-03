@@ -53,6 +53,10 @@ impl InodeTtlChecker {
         self.action_executor.is_serving()
     }
 
+    pub fn is_stop(&self) -> bool {
+        self.action_executor.is_stop()
+    }
+
     pub fn cleanup_once(&self) -> FsResult<i64> {
         let start_time = LocalTime::mills() as i64;
         let expired_buckets = self.bucket_list.get_expired_buckets_at(start_time);
