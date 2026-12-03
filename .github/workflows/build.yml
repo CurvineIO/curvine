@@ -222,6 +222,10 @@ jobs:
           cache-targets: true
           save-if: ${{ github.event_name != 'pull_request' }}
 
+      # C/C++ object cache for the build scripts (librocksdb-sys); see
+      # .github/actions/sccache-cxx for why rust-cache cannot cover it.
+      - uses: ./.github/actions/sccache-cxx
+
       - name: Run clippy
         env:
           CLIPPY_LEVEL: deny
@@ -273,6 +277,10 @@ jobs:
           cache-targets: true
           save-if: ${{ github.event_name != 'pull_request' }}
 
+      # C/C++ object cache for the build scripts (librocksdb-sys); see
+      # .github/actions/sccache-cxx for why rust-cache cannot cover it.
+      - uses: ./.github/actions/sccache-cxx
+
       - name: Build
         run: |
           echo "Disk usage before build:"
@@ -282,6 +290,22 @@ jobs:
 
           echo "After build, disk usage:"
           df -h
+
+      - name: C/C++ compile cache statistics
+        run: sccache --show-stats
+
+      # Single writer, non-PR only -- the same policy as `save-if` on
+      # rust-cache above. The store is content-addressed and its key is
+      # immutable, so letting all five jobs (or PR runs) write it would only
+      # spend quota and let whichever job finishes first freeze the entry.
+      # The key comes from the action, which folds in Cargo.lock and the
+      # compiler identity.
+      - name: Save C/C++ object cache
+        if: github.event_name != 'pull_request'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/sccache
+          key: ${{ env.SCCACHE_CACHE_KEY }}
 
       - name: Minimal client artifact dependency guardrails
         run: |
@@ -406,6 +430,10 @@ jobs:
           # would only race it (Actions refuses to overwrite an existing key).
           save-if: "false"
 
+      # C/C++ object cache for the build scripts (librocksdb-sys); see
+      # .github/actions/sccache-cxx for why rust-cache cannot cover it.
+      - uses: ./.github/actions/sccache-cxx
+
       # `clippy --all-targets` only compiles these tests. The codec's
       # frozen-byte golden tests and the FsError wire round-trip tests pin
       # formats that the default-member build never runs.
@@ -457,6 +485,10 @@ jobs:
           cache-all-crates: false
           cache-targets: true
           save-if: "false"
+
+      # C/C++ object cache for the build scripts (librocksdb-sys); see
+      # .github/actions/sccache-cxx for why rust-cache cannot cover it.
+      - uses: ./.github/actions/sccache-cxx
 
       - name: Run etcd service discovery tests
         run: |
@@ -535,6 +567,10 @@ jobs:
           cache-all-crates: false
           cache-targets: true
           save-if: "false"
+
+      # C/C++ object cache for the build scripts (librocksdb-sys); see
+      # .github/actions/sccache-cxx for why rust-cache cannot cover it.
+      - uses: ./.github/actions/sccache-cxx
 
       - name: Follower reads with static master addresses
         run: |
