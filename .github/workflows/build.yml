@@ -13,10 +13,20 @@ on:
 permissions:
   contents: read
 
+# Pushing again to a PR must not leave the previous run burning a 4-vCPU runner
+# for half an hour; the old run's result is worthless the moment HEAD moves.
+# Pushes to main/release keep running to completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   # Tune build parallelism: 4 uses more CPU on standard 4-vCPU runner; set to 2 if OOM
   CARGO_BUILD_JOBS: 4
+  # Do not set CARGO_INCREMENTAL here: rust-cache already exports it as 0
+  # whenever it caches target/ (its restore step), and setting it yourself only
+  # changes the profile hash, which rewrites every unit fingerprint.
   CVTEST_REPO: CurvineIO/cvtest
   CVTEST_REF: 5d7ea3052e7a812289d1a8e57aeddda0cb7af425
   MOUNT_PATH: /curvine-fuse
@@ -26,33 +36,57 @@ jobs:
   # Containers share the runner; you cannot set CPU/memory in workflow. Options: use larger
   # runners (org enables "larger runners", then runs-on: labels: ubuntu-24.04-8core etc.), or
   # self-hosted runners with more cores.
-  cleanup:
+  #
+  # This workflow used to be a single `build` job: format, clippy, build, every
+  # unit test, then the POSIX smoke, all serial on one runner. A representative
+  # run took 34 minutes, of which ~6 min was clippy, ~6 min the workspace build,
+  # ~10 min the test steps and 8:42 the rust-cache save. It is now split into
+  # independent jobs that share only the immutable `curvine-build` cache entry:
+  #
+  #   meta           fmt + dependency-boundary guards
+  #   clippy         clippy (deny), own cache key
+  #   build          link every binary, guardrail, POSIX smoke
+  #   test-unit      codec/error, runtime, master, oss-hdfs
+  #   test-services  etcd, transfer, s3 gateway, cli, ufs, script tests
+  #   cluster-tests  follower reads, journal rebuild, replication
+  #
+  # Each job restores the third-party dependency artifacts (~1:15) and compiles
+  # only the workspace crates it needs, so the jobs overlap instead of queueing
+  # behind one workspace build. Three runs of this branch (two cold, one warm)
+  # took 13:59, 15:35 and 14:55 against 33:56 for the single job.
+  #
+  # The floor is not this split but librocksdb-sys: every job recompiles its
+  # C++ tree (~9 minutes) because the restored build output is not reused (the
+  # cache entry for this lockfile is ~1 GB smaller than the ones that do carry
+  # it, and rewinding source mtimes changes nothing), and the old single job
+  # paid that twice (once for clippy, once for build). It is a pre-existing
+  # cost of the crate plus rust-cache, not something these jobs introduce;
+  # fixing it (a complete cache entry, or a C++ compiler cache) is a separate
+  # change.
+  #
+  # Shipping `target/` between jobs through an artifact was evaluated and
+  # rejected: a round-trip of the workspace output (~5 GB) costs about the same
+  # upload / download time as the parallel window it buys back, and it makes the
+  # handoff job the critical path. Caching workspace crates instead of just
+  # dependencies does not work either: a fresh checkout stamps every source file
+  # with the current time, so Cargo treats each cached workspace artifact as
+  # stale.
+  #
+  # Only pushes to main/release save the rust cache. A PR run's save cost ~8
+  # minutes (compressing and uploading the ~3.5 GB dependency artifacts) and
+  # buys nothing: the cache key is derived from Cargo.lock, so the entry a PR
+  # would write is either already present (keys are immutable, the save is
+  # skipped) or holds the PR's own recompiled sources, which the next run
+  # rebuilds regardless. Skipping that save is the single largest win here, so
+  # do not drop `save-if`.
+  meta:
     runs-on: ubuntu-latest
-    steps:
-      - name: Clean hostedtoolcache to free disk space on host
-        run: |
-          echo "Disk usage before cleanup:"
-          df -h
-          
-          # Remove GitHub Actions pre-installed toolchain cache on host machine
-          sudo rm -rf /opt/hostedtoolcache || true
-          
-          echo "Disk usage after cleanup:"
-          df -h
-
-  build:
-    runs-on: ubuntu-latest
-    needs: cleanup
-    timeout-minutes: 90
-    # curvine-tests extends curvine-compile:rocky9 and includes the build tools,
-    # FUSE userspace packages, and pinned LTP used by the PR POSIX smoke test.
+    timeout-minutes: 60
     container:
       image: ghcr.io/curvineio/curvine-tests:rocky9
-      options: --privileged --device /dev/fuse
-    
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      
+
       - name: Setup Rust toolchain
         run: |
           export PATH="/root/.cargo/bin:$PATH"
@@ -62,22 +96,26 @@ jobs:
           rustc --version
           cargo --version
 
+      # Registry only, no target/: the guardrails just need the index and the
+      # crate sources to resolve, and the lancedb check builds into its own
+      # throwaway CARGO_TARGET_DIR below. This keeps that rarely-run check from
+      # re-downloading the whole registry on every dependabot bump.
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "curvine-build"
+          shared-key: "curvine-registry"
           cache-all-crates: false
-          # Cache target/ so release build and smoke tests can reuse artifacts (much faster on cache hit)
-          cache-targets: true
-      
+          cache-targets: false
+          save-if: ${{ github.event_name != 'pull_request' }}
+
       - name: Run fmt
         run: |
           echo "Running fmt check (fastest, no compilation needed)"
           cargo fmt --check
-          
-          echo "After fmt, disk usage:"
-          df -h
 
+      # The guardrails here are static (manifest/import checks); they need no
+      # build. `check-minimal-artifact-deps` stays in the build job because it
+      # inspects the binaries `cargo build` produces.
       - name: Dependency boundary guardrails
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -87,34 +125,16 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           make check-api-crate-deps
-        
-      - name: Run clippy
-        env:
-          CLIPPY_LEVEL: deny 
-        run: |
-          echo "Running clippy (static code analysis)"
-          # Run clippy in debug mode to match build
-          cargo clippy --all-targets --jobs ${{ env.CARGO_BUILD_JOBS }} -- --${CLIPPY_LEVEL}=warnings --allow clippy::uninlined-format-args
-
-          echo "Running etcd service discovery clippy"
-          cargo clippy -p curvine-service-discovery --features etcd --tests --jobs ${{ env.CARGO_BUILD_JOBS }} -- --${CLIPPY_LEVEL}=warnings --allow clippy::uninlined-format-args
-          
-          echo "After clippy, disk usage:"
-          df -h
-      
-      - name: Clean after clippy
-        run: |
-          # Free disk by removing only clippy's incremental data; keep .rlib/.rmeta so
-          # Rust Cache (cache-targets) can reuse them for the release build
-          rm -rf target/debug/incremental || true
-          echo "After clippy cleanup, disk usage:"
-          df -h
 
       # curvine-lancedb is excluded from default-members, so `clippy --all-targets`
       # and `cargo build` never compile it. Dependabot's lance bumps broke the crate
       # from 11-20 to 11-29 while every PR stayed green (#2648); only the daily
       # workspace build saw it. Path-gating keeps the heavy Lance build off PRs
       # that cannot affect the crate while covering every manifest change.
+      #
+      # This check compiles Lance from scratch (no cache: it is rare, and its
+      # artifact set must not evict the dependency cache the other jobs use), so
+      # it lives here rather than in the build job's critical path.
       - name: Check curvine-lancedb when dependency manifests change
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -173,129 +193,95 @@ jobs:
             echo "No dependency manifest, toolchain, or curvine-lancedb change; skipping"
           fi
 
+  # Clippy only needs compiler metadata, never codegen, so it gets its own
+  # cache key: sharing `curvine-build` would let whichever job saves first
+  # leave the other one with an artifact set it cannot reuse (a clippy target/
+  # holds `.rmeta` but no `.rlib`, and vice versa).
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/curvineio/curvine-tests:rocky9
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust toolchain
+        run: |
+          export PATH="/root/.cargo/bin:$PATH"
+          unset RUSTUP_UPDATE_ROOT
+          unset RUSTUP_DIST_SERVER
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "curvine-clippy"
+          cache-all-crates: false
+          cache-targets: true
+          save-if: ${{ github.event_name != 'pull_request' }}
+
+      - name: Run clippy
+        env:
+          CLIPPY_LEVEL: deny
+        run: |
+          echo "Running clippy (static code analysis)"
+          # Run clippy in debug mode to match build
+          cargo clippy --all-targets --jobs ${{ env.CARGO_BUILD_JOBS }} -- --${CLIPPY_LEVEL}=warnings --allow clippy::uninlined-format-args
+
+          echo "Running etcd service discovery clippy"
+          cargo clippy -p curvine-service-discovery --features etcd --tests --jobs ${{ env.CARGO_BUILD_JOBS }} -- --${CLIPPY_LEVEL}=warnings --allow clippy::uninlined-format-args
+
+          echo "After clippy, disk usage:"
+          df -h
+
+  # The build gate: every binary in the workspace is linked here (curvine-libsdk
+  # is a cdylib, the CLI/gateway/bench bins are not covered by any test target),
+  # then the minimal-artifact guardrail inspects the result, then the POSIX smoke
+  # runs against curvine-server + curvine-fuse.
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # curvine-tests extends curvine-compile:rocky9 and includes the build tools,
+    # FUSE userspace packages, and pinned LTP used by the PR POSIX smoke test.
+    container:
+      image: ghcr.io/curvineio/curvine-tests:rocky9
+      options: --privileged --device /dev/fuse
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust toolchain
+        run: |
+          export PATH="/root/.cargo/bin:$PATH"
+          unset RUSTUP_UPDATE_ROOT
+          unset RUSTUP_DIST_SERVER
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "curvine-build"
+          cache-all-crates: false
+          # Cache target/ so the build, the cache-hit path and the smoke test can
+          # reuse dependency artifacts. Workspace crates are always recompiled
+          # from a fresh checkout (Cargo treats a source newer than its artifact
+          # as dirty, and a checkout stamps every file with the current time),
+          # so `cache-workspace-crates` stays at its default of false.
+          cache-targets: true
+          save-if: ${{ github.event_name != 'pull_request' }}
+
       - name: Build
         run: |
-          echo "Starting final build, disk usage:"
+          echo "Disk usage before build:"
           df -h
-          
-          cargo build --verbose --jobs ${{ env.CARGO_BUILD_JOBS }}
-          cargo build -p curvine-service-discovery --features etcd --tests --verbose --jobs ${{ env.CARGO_BUILD_JOBS }}
-          
+
+          cargo build --jobs ${{ env.CARGO_BUILD_JOBS }}
+
           echo "After build, disk usage:"
           df -h
-
-      - name: Run etcd service discovery tests
-        run: |
-          echo "Running feature-gated etcd service discovery unit tests"
-          cargo test -p curvine-service-discovery --features etcd --jobs ${{ env.CARGO_BUILD_JOBS }}
-
-          echo "After etcd service discovery tests, disk usage:"
-          df -h
-
-      - name: Follower reads with static master addresses
-        run: |
-          cargo test -p curvine-server --test follower_runtime_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
-
-      # This suite is the only merge gate for the no-snapshot metadata rebuild;
-      # without this step it runs only in the daily coverage workflow. Serial
-      # execution keeps the restart cases from contending on the RocksDB lock.
-      - name: Journal rebuild consistency tests
-        run: |
-          cargo test -p curvine-server --test journal_consistency_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
-
-          echo "After journal consistency tests, disk usage:"
-          df -h
-
-      # `clippy --all-targets` only compiles these tests. The codec's
-      # frozen-byte golden tests and the FsError wire round-trip tests pin
-      # formats that the default-member build never runs.
-      - name: Run curvine-codec and curvine-error unit tests
-        run: |
-          cargo test -p curvine-codec -p curvine-error --jobs ${{ env.CARGO_BUILD_JOBS }}
-
-          echo "After codec and error tests, disk usage:"
-          df -h
-
-      # `clippy --all-targets` only compiles these tests, so without this step
-      # they run only in the daily coverage workflow.
-      - name: Run curvine-runtime and curvine-transfer-client unit tests
-        run: |
-          cargo test -p curvine-runtime -p curvine-transfer-client --jobs ${{ env.CARGO_BUILD_JOBS }}
-
-      # The `transfer` module of curvine-data-transfer is behind a feature, so a
-      # plain `cargo test -p curvine-data-transfer` only runs the worker tests
-      # and would let a regression in the scheduler/planner/store land green.
-      # Enable the bundled SQLite backend to exercise its migration tests too.
-      - name: Run curvine-data-transfer transfer unit tests
-        run: |
-          cargo test -p curvine-data-transfer --features transfer,transfer-store-sqlite --jobs ${{ env.CARGO_BUILD_JOBS }}
-
-      # The master's own tests (namespace, trash, delete, metrics)
-      # otherwise run only in the daily coverage workflow.
-      - name: Run curvine-master tests
-        run: |
-          cargo test -p curvine-master --jobs ${{ env.CARGO_BUILD_JOBS }}
-
-          echo "After curvine-master tests, disk usage:"
-          df -h
-      # `clippy --all-targets` only compiles these tests. Without this step an
-      # auth or multipart regression in the gateway would land green and only
-      # surface in the daily coverage workflow.
-      - name: Run S3 gateway unit tests
-        run: |
-          echo "Running curvine-s3-gateway unit tests"
-          cargo test -p curvine-s3-gateway --jobs ${{ env.CARGO_BUILD_JOBS }}
-
-          echo "After S3 gateway tests, disk usage:"
-          df -h
-
-      # `clippy --all-targets` only compiles these tests. Without this step a
-      # mount command regression (arg parsing, masking, detail rendering)
-      # would land green and only surface in the daily coverage workflow.
-      - name: Run curvine-cli unit tests
-        run: |
-          echo "Running curvine-cli unit tests"
-          cargo test -p curvine-cli --jobs ${{ env.CARGO_BUILD_JOBS }}
-
-          echo "After curvine-cli tests, disk usage:"
-          df -h
-
-      # `cargo test` over the whole workspace (the daily coverage workflow)
-      # links this crate's unit-test harness without the `oss-hdfs` feature,
-      # so without JindoSDK. Linking it here keeps that from breaking again.
-      - name: Link curvine-ufs-oss-hdfs without JindoSDK
-        run: |
-          cargo test -p curvine-ufs-oss-hdfs --jobs ${{ env.CARGO_BUILD_JOBS }}
-
-      - name: S3 UFS credential tests
-        run: |
-          # S3OperatorSettings and tests/s3_sts_wire.rs live behind `opendal-s3`, which the default
-          # build never enables, so without this step dropping the session token from the operator
-          # builder would keep every gate green. The wire test targets a loopback S3 stand-in and
-          # the pre-existing s3_fs.rs self-skips without credentials, so no cloud access is needed.
-          cargo test -p curvine-ufs-api --jobs ${{ env.CARGO_BUILD_JOBS }}
-          cargo test -p curvine-ufs-opendal --features opendal-s3 --tests --jobs ${{ env.CARGO_BUILD_JOBS }}
-
-          echo "After S3 UFS credential tests, disk usage:"
-          df -h
-
-      - name: Replication lifecycle regression tests
-        run: |
-          # Exercise the real Master/Worker submit, dropped-report, reaper and
-          # destination-fencing chain; these tests require the explicit feature.
-          cargo test -p curvine-tests --features fault-injection --test replication_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
-
-      # These check the launch scripts and packaging helpers against stub
-      # binaries, so they need no cluster; no other workflow ran them. The
-      # release-version scripts already run in prepare-release.yml.
-      # test_restart_all_stop.sh is left out: restart-all.sh finds services
-      # with `ps -ef`, and this image has no procps.
-      - name: Launch and packaging script tests
-        run: |
-          for name in launch_process_start systemd_units curvine_fuse package_version; do
-            echo "== build/tests/test_${name}.sh"
-            bash "build/tests/test_${name}.sh"
-          done
 
       - name: Minimal client artifact dependency guardrails
         run: |
@@ -389,34 +375,180 @@ jobs:
             fi
           done
 
-      # - name: Run unit tests (skip UFS-dependent tests in CI)
-      #   env:
-      #     NEXTEST_CI_NO_UFS: "1"
-      #   run: |
-      #     export PATH="/root/.cargo/bin:$PATH"
-      #     cd "$GITHUB_WORKSPACE"
-      #     python3 curvine-tests/regression/build-server.py \
-      #       -p "$GITHUB_WORKSPACE" \
-      #       -r "$GITHUB_WORKSPACE/test_results" \
-      #       --nextest-profile ci-no-ufs \
-      #       --run-once \
-      #       --unit-only \
-      #       --summary-to-markdown "$GITHUB_STEP_SUMMARY"
-        # On failure, summary is written to GitHub Step Summary; step exits non-zero so pipeline fails.
+  # These suites run in isolation on their own runner: the master suite sleeps
+  # through TTL/trash timing paths, and the timing-sensitive TTL scheduler tests
+  # (#2290) must not contend with another test suite for the 4 vCPUs.
+  test-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/curvineio/curvine-tests:rocky9
+      options: --privileged --device /dev/fuse
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Final cleanup before cache save
-        if: always()
+      - name: Setup Rust toolchain
         run: |
-          echo "Final cleanup before cache save"
-          
-          # Clean all temporary files
-          rm -rf target/release/incremental || true
-          rm -rf target/release/.fingerprint || true
-          find target -name "*.d" -delete || true
-          
-          # Clean cargo cache
-          rm -rf ~/.cargo/registry/cache || true
-          rm -rf ~/.cargo/.package-cache || true
-          
-          echo "Final disk usage:"
-          df -h
+          export PATH="/root/.cargo/bin:$PATH"
+          unset RUSTUP_UPDATE_ROOT
+          unset RUSTUP_DIST_SERVER
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "curvine-build"
+          cache-all-crates: false
+          cache-targets: true
+          # The build job owns the cache write for this key; a second writer
+          # would only race it (Actions refuses to overwrite an existing key).
+          save-if: "false"
+
+      # `clippy --all-targets` only compiles these tests. The codec's
+      # frozen-byte golden tests and the FsError wire round-trip tests pin
+      # formats that the default-member build never runs.
+      - name: Run curvine-codec and curvine-error unit tests
+        run: |
+          cargo test -p curvine-codec -p curvine-error --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      # `clippy --all-targets` only compiles these tests, so without this step
+      # they run only in the daily coverage workflow.
+      - name: Run curvine-runtime and curvine-transfer-client unit tests
+        run: |
+          cargo test -p curvine-runtime -p curvine-transfer-client --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      # The master's own tests (namespace, trash, delete, metrics)
+      # otherwise run only in the daily coverage workflow.
+      - name: Run curvine-master tests
+        run: |
+          cargo test -p curvine-master --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      # `cargo test` over the whole workspace (the daily coverage workflow)
+      # links this crate's unit-test harness without the `oss-hdfs` feature,
+      # so without JindoSDK. Linking it here keeps that from breaking again.
+      - name: Link curvine-ufs-oss-hdfs without JindoSDK
+        run: |
+          cargo test -p curvine-ufs-oss-hdfs --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+  test-services:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/curvineio/curvine-tests:rocky9
+      options: --privileged --device /dev/fuse
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust toolchain
+        run: |
+          export PATH="/root/.cargo/bin:$PATH"
+          unset RUSTUP_UPDATE_ROOT
+          unset RUSTUP_DIST_SERVER
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "curvine-build"
+          cache-all-crates: false
+          cache-targets: true
+          save-if: "false"
+
+      - name: Run etcd service discovery tests
+        run: |
+          echo "Running feature-gated etcd service discovery unit tests"
+          cargo test -p curvine-service-discovery --features etcd --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      # The `transfer` module of curvine-data-transfer is behind a feature, so a
+      # plain `cargo test -p curvine-data-transfer` only runs the worker tests
+      # and would let a regression in the scheduler/planner/store land green.
+      # Enable the bundled SQLite backend to exercise its migration tests too.
+      - name: Run curvine-data-transfer transfer unit tests
+        run: |
+          cargo test -p curvine-data-transfer --features transfer,transfer-store-sqlite --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      # `clippy --all-targets` only compiles these tests. Without this step an
+      # auth or multipart regression in the gateway would land green and only
+      # surface in the daily coverage workflow.
+      - name: Run S3 gateway unit tests
+        run: |
+          echo "Running curvine-s3-gateway unit tests"
+          cargo test -p curvine-s3-gateway --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      # `clippy --all-targets` only compiles these tests. Without this step a
+      # mount command regression (arg parsing, masking, detail rendering)
+      # would land green and only surface in the daily coverage workflow.
+      - name: Run curvine-cli unit tests
+        run: |
+          echo "Running curvine-cli unit tests"
+          cargo test -p curvine-cli --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      - name: S3 UFS credential tests
+        run: |
+          # S3OperatorSettings and tests/s3_sts_wire.rs live behind `opendal-s3`, which the default
+          # build never enables, so without this step dropping the session token from the operator
+          # builder would keep every gate green. The wire test targets a loopback S3 stand-in and
+          # the pre-existing s3_fs.rs self-skips without credentials, so no cloud access is needed.
+          cargo test -p curvine-ufs-api --jobs ${{ env.CARGO_BUILD_JOBS }}
+          cargo test -p curvine-ufs-opendal --features opendal-s3 --tests --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      # These check the launch scripts and packaging helpers against stub
+      # binaries, so they need no cluster; no other workflow ran them. The
+      # release-version scripts already run in prepare-release.yml.
+      # test_restart_all_stop.sh is left out: restart-all.sh finds services
+      # with `ps -ef`, and this image has no procps.
+      - name: Launch and packaging script tests
+        run: |
+          for name in launch_process_start systemd_units curvine_fuse package_version; do
+            echo "== build/tests/test_${name}.sh"
+            bash "build/tests/test_${name}.sh"
+          done
+
+  # Each of these starts a real master/worker pair inside the runner, so they run
+  # in series here and away from the unit suites' CPU pressure.
+  cluster-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/curvineio/curvine-tests:rocky9
+      options: --privileged --device /dev/fuse
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust toolchain
+        run: |
+          export PATH="/root/.cargo/bin:$PATH"
+          unset RUSTUP_UPDATE_ROOT
+          unset RUSTUP_DIST_SERVER
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "curvine-build"
+          cache-all-crates: false
+          cache-targets: true
+          save-if: "false"
+
+      - name: Follower reads with static master addresses
+        run: |
+          cargo test -p curvine-server --test follower_runtime_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
+
+      # This suite is the only merge gate for the no-snapshot metadata rebuild;
+      # without this step it runs only in the daily coverage workflow. Serial
+      # execution keeps the restart cases from contending on the RocksDB lock.
+      - name: Journal rebuild consistency tests
+        run: |
+          cargo test -p curvine-server --test journal_consistency_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
+
+      - name: Replication lifecycle regression tests
+        run: |
+          # Exercise the real Master/Worker submit, dropped-report, reaper and
+          # destination-fencing chain; these tests require the explicit feature.
+          cargo test -p curvine-tests --features fault-injection --test replication_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
