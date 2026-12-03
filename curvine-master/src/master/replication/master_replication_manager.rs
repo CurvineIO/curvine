@@ -486,13 +486,8 @@ impl MasterReplicationManager {
         Ok(())
     }
 
-    /// Prepare refused (block quarantined, nothing reserved): mark the target,
-    /// drop the attempt, re-queue now instead of after the repair backoff.
-    /// Inode checked and marker set under the `fs_dir` writer (order fs_dir ->
-    /// worker_manager), which also serialises with client commits: the
-    /// refusal may land after a file delete (a dead block keeps its queued
-    /// delete, no marker) or after a commit published this worker (that
-    /// location is dropped here, as the report path would).
+    /// Handle a Prepare refusal for the matching worker session.
+    /// Check the inode and apply marker/location changes under `fs_dir -> worker_manager`.
     pub(crate) fn on_prepare_refused(
         &self,
         block_id: BlockId,
@@ -596,12 +591,8 @@ impl MasterReplicationManager {
         self.tracker.is_queued(block_id)
     }
 
-    /// The live target confirmed the replica is final, which outranks a marker
-    /// set before the reconcile was issued. A marker set since (epoch moved) or
-    /// a changed session is newer than the answer: keep both and stay
-    /// Uncertain; the next reconcile asks again. Released before the commit:
-    /// if that fails the replica is still readable and the next full report
-    /// adds it.
+    /// Confirm a live finalized replica unless its session or quarantine epoch changed.
+    /// Marker/session changes keep the attempt Uncertain; release is attempted before commit.
     pub(crate) fn confirm_final_replica(
         &self,
         block_id: BlockId,
