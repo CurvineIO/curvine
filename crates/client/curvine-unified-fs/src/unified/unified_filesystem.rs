@@ -1217,15 +1217,19 @@ impl UnifiedFileSystem {
                     };
                     // A bind view and its source share the inode tree: renaming
                     // between the two names is a no-op, not a UFS move. Compare
-                    // the canonical source mounts, not the literal UFS path:
-                    // independent mounts may expose the same object.
+                    // the canonical source mounts first: independent mounts may
+                    // expose the same object and must stay cross-device.
                     let src_source_id = mount.info.bind_of.unwrap_or(mount.info.mount_id);
                     let dst_source_id = dst_mount.info.bind_of.unwrap_or(dst_mount.info.mount_id);
-                    if src_source_id == dst_source_id {
-                        return Ok(true);
-                    }
-                    if dst_source_id != src_source_id {
+                    if src_source_id != dst_source_id {
                         return err_ext!(FsError::cross_device("rename across unified mounts"));
+                    }
+                    // Same filesystem: a real rename is only a no-op when both
+                    // names resolve to the same inode (view/source aliases).
+                    let src_canonical = self.mount_cache.canonical_cv_path(src)?;
+                    let dst_canonical = self.mount_cache.canonical_cv_path(dst)?;
+                    if src_canonical == dst_canonical {
+                        return Ok(true);
                     }
                     let res = mount.ufs()?.rename(&src_ufs, &dst_ufs).await?;
 
