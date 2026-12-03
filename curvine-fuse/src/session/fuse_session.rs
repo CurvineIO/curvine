@@ -298,6 +298,84 @@ fn forced_exit_result(worker_result: CommonResult<()>, cause: &str) -> CommonRes
     }
 }
 
+/// Body of the SIGTERM arm: record the cause, ask the workers to stop, then
+/// tear down within a bounded window.
+///
+/// Kept as a seam so tests exercise the arm wiring (record cause -> broadcast
+/// shutdown -> bounded drain -> verdict) rather than only the error formatter.
+async fn terminate_session(
+    run_all: &mut tokio::task::JoinHandle<CommonResult<()>>,
+    force_tx: &watch::Sender<bool>,
+    shutdown_tx: &watch::Sender<bool>,
+    shutdown_once: &ShutdownOnce,
+    grace: Duration,
+    warn_interval: Duration,
+) -> CommonResult<()> {
+    let _ = shutdown_once.record(ShutdownCause::TermSignal);
+    let _ = shutdown_tx.send(true);
+    // Same bounded teardown as the device-lost path: a worker that ignores the
+    // graceful request must not hang SIGTERM (#2718). A real worker failure
+    // during shutdown still fails the session.
+    let outcome = drain_run_all(
+        run_all,
+        force_tx,
+        "the termination signal",
+        grace,
+        warn_interval,
+    )
+    .await;
+    teardown_exit_result(outcome, "fuse received the termination signal")
+}
+
+/// Body of the SIGUSR1 arm: record the intent, ask the workers to stop, and
+/// make the persist decision explicit in every branch.
+///
+/// `persist` is a future built from the mount state by the caller; it is only
+/// awaited on a clean drain, never after a forced teardown. Kept as a seam for
+/// the same reason as [`terminate_session`]: the branch wiring is what has to
+/// be tested, not just the error text.
+async fn persist_session<P>(
+    run_all: &mut tokio::task::JoinHandle<CommonResult<()>>,
+    force_tx: &watch::Sender<bool>,
+    shutdown_tx: &watch::Sender<bool>,
+    shutdown_once: &ShutdownOnce,
+    persist: P,
+    grace: Duration,
+    warn_interval: Duration,
+) -> CommonResult<()>
+where
+    P: std::future::Future<Output = CommonResult<()>>,
+{
+    // Record the shutdown intent BEFORE persist: sigusr1_persist denotes intent,
+    // not a completed unmount (persist success/failure is a separate
+    // state_persist_total{status}).
+    let _ = shutdown_once.record(ShutdownCause::User1Persist);
+    let _ = shutdown_tx.send(true);
+
+    // Same bounded teardown as the device-lost path (#2718).
+    match drain_run_all(run_all, force_tx, "the user signal", grace, warn_interval).await {
+        DrainOutcome::Completed(Err(err)) => {
+            error!(
+                "run_all failed during SIGUSR1 shutdown; refusing to persist state: {:?}",
+                err
+            );
+            Err(err)
+        }
+        // `persist` errors also flow out through `run_result` so the common
+        // unmount path below always runs.
+        DrainOutcome::Completed(Ok(())) => persist.await,
+        DrainOutcome::Forced(worker_result) => {
+            // `Forced` is only reached after `supervise_workers` aborted and
+            // joined every worker, so nothing is mutating state here. What
+            // makes this snapshot unsafe is that an aborted request may have
+            // left handles it never released, so the persisted handle map would
+            // be an interrupted-request view. Skip it and say so.
+            error!("SIGUSR1 teardown was forced; skipping state persist");
+            forced_exit_result(worker_result, "fuse received the user signal")
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 enum FdWatcherPollResult {
@@ -478,20 +556,15 @@ impl<T: FileSystem> FuseSession<T> {
                     }
                 }
 
-                let _ = shutdown_once.record(ShutdownCause::TermSignal);
-                let _ = self.shutdown_tx.send(true);
-                // Same bounded teardown as the device-lost path: a worker that
-                // ignores the graceful request must not hang SIGTERM (#2718).
-                // A real worker failure during shutdown still fails the session.
-                let outcome = drain_run_all(
+                terminate_session(
                     &mut run_all_handle,
                     &force_tx,
-                    "the termination signal",
+                    &self.shutdown_tx,
+                    &shutdown_once,
                     TEARDOWN_GRACE,
                     FORCE_WARN_INTERVAL,
                 )
-                .await;
-                teardown_exit_result(outcome, "fuse received the termination signal")
+                .await
             }
 
             signal_result = SignalWatch::wait_one(SignalKind::User1) => {
@@ -504,41 +577,16 @@ impl<T: FileSystem> FuseSession<T> {
                     }
                 }
 
-                // Record the shutdown intent BEFORE persist: sigusr1_persist denotes intent,
-                // not a completed unmount (persist success/failure is a separate
-                // state_persist_total{status}).
-                let _ = shutdown_once.record(ShutdownCause::User1Persist);
-                let _ = self.shutdown_tx.send(true);
-                // Same bounded teardown as the device-lost path (#2718); the
-                // persist decision stays explicit in every branch.
-                let outcome = drain_run_all(
+                persist_session(
                     &mut run_all_handle,
                     &force_tx,
-                    "the user signal",
+                    &self.shutdown_tx,
+                    &shutdown_once,
+                    self.persist(mnts),
                     TEARDOWN_GRACE,
                     FORCE_WARN_INTERVAL,
                 )
-                .await;
-                match outcome {
-                    DrainOutcome::Completed(Err(e)) => {
-                        error!(
-                            "run_all failed during SIGUSR1 shutdown; refusing to persist state: {:?}",
-                            e
-                        );
-                        Err(e)
-                    }
-                    // `persist` errors also flow out through `run_result` so the
-                    // common unmount path below always runs.
-                    DrainOutcome::Completed(Ok(())) => self.persist(mnts).await,
-                    DrainOutcome::Forced(worker_result) => {
-                        // A forced teardown means a worker ignored the graceful
-                        // stop, so the state would be snapshotted mid-flight;
-                        // skip the persist and say so instead of persisting
-                        // whatever is left after an unbounded wait.
-                        error!("SIGUSR1 teardown was forced; skipping state persist");
-                        forced_exit_result(worker_result, "fuse received the user signal")
-                    }
-                }
+                .await
             }
 
             // The watcher fired, so the fd is gone. A normal umount closes the
@@ -1023,7 +1071,7 @@ mod run_all_shutdown_result_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod device_lost_tests {
-    use super::{forced_exit_result, teardown_exit_result, DeviceLostEvent, DrainOutcome};
+    use super::{teardown_exit_result, DeviceLostEvent, DrainOutcome};
 
     fn stalled_event() -> DeviceLostEvent {
         DeviceLostEvent {
@@ -1089,26 +1137,6 @@ mod device_lost_tests {
         assert!(err.to_string().contains("without a verdict"), "got: {err}");
     }
 
-    #[test]
-    fn a_forced_signal_teardown_names_the_trigger() {
-        // SIGTERM/SIGUSR1 reuse the bounded teardown: a session that cannot
-        // stop on a signal fails with a verdict that names the trigger (#2718).
-        let err = forced_exit_result(Ok(()), "fuse received the termination signal")
-            .expect_err("a session that cannot stop on SIGTERM must fail");
-
-        assert!(err.to_string().contains("termination signal"), "got: {err}");
-        assert!(err.to_string().contains("force-cancelled"), "got: {err}");
-
-        let err = forced_exit_result(
-            Err(std::io::Error::other("receiver failed").into()),
-            "fuse received the user signal",
-        )
-        .expect_err("a forced teardown with a worker error must fail");
-
-        // The worker root cause still outranks the forced-teardown verdict.
-        assert!(err.to_string().contains("receiver failed"), "got: {err}");
-    }
-
     #[tokio::test]
     async fn the_watcher_hands_the_verdict_of_a_dead_fd_to_the_session() {
         use super::{watch_fuse_fds, ShutdownOnce};
@@ -1156,10 +1184,14 @@ mod device_lost_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod teardown_orchestration_tests {
-    use super::{drain_run_all, supervise_workers, DrainOutcome, RunCleanupGuard};
+    use super::{
+        drain_run_all, persist_session, supervise_workers, terminate_session, DrainOutcome,
+        RunCleanupGuard,
+    };
+    use crate::fuse_metrics::{ShutdownCause, ShutdownOnce};
     use crate::FuseError;
     use curvine_core_error::CommonError;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::watch;
@@ -1167,6 +1199,24 @@ mod teardown_orchestration_tests {
 
     fn worker_error(message: &'static str) -> FuseError {
         FuseError::from_errno_msg(libc::EIO, std::io::Error::other(message).into())
+    }
+
+    /// Stand-in for `run_all` whose workers ignore the graceful shutdown
+    /// request: it only finishes once the persistent force state is set.
+    fn stalled_session() -> (
+        watch::Sender<bool>,
+        JoinHandle<curvine_core_error::CommonResult<()>>,
+    ) {
+        let (force_tx, mut force_rx) = watch::channel(false);
+        let run_all = tokio::spawn(async move {
+            while !*force_rx.borrow() {
+                if force_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            Err::<(), CommonError>(std::io::Error::other("force-cancelled").into())
+        });
+        (force_tx, run_all)
     }
 
     fn cancellation_flag() -> (Arc<AtomicBool>, impl Fn() -> bool) {
@@ -1281,18 +1331,7 @@ mod teardown_orchestration_tests {
 
     #[tokio::test]
     async fn drain_forces_a_stalled_session() {
-        // Stand-in for run_all: only exits once force is set, like a session
-        // whose workers ignore the graceful shutdown request.
-        let (force_tx, mut force_rx) = watch::channel(false);
-        let mut run_all: JoinHandle<curvine_core_error::CommonResult<()>> =
-            tokio::spawn(async move {
-                while !*force_rx.borrow() {
-                    if force_rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-                Err::<(), CommonError>(std::io::Error::other("force-cancelled").into())
-            });
+        let (force_tx, mut run_all) = stalled_session();
 
         let started = std::time::Instant::now();
         let outcome = drain_run_all(
@@ -1313,6 +1352,197 @@ mod teardown_orchestration_tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "the forced path must be bounded"
+        );
+    }
+
+    /// The SIGTERM arm itself must stay bounded: reverting it to
+    /// `flatten_run_all_result(run_all_handle.await)` has to fail this test.
+    #[tokio::test]
+    async fn sigterm_arm_fails_bounded_when_a_worker_ignores_shutdown() {
+        let (force_tx, mut run_all) = stalled_session();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let shutdown_once = ShutdownOnce::new(false);
+        let started = std::time::Instant::now();
+
+        let err = terminate_session(
+            &mut run_all,
+            &force_tx,
+            &shutdown_tx,
+            &shutdown_once,
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("a worker that ignores shutdown must fail the SIGTERM arm");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the SIGTERM arm must be bounded"
+        );
+        let message = err.to_string();
+        assert!(message.contains("termination signal"), "got: {message}");
+        assert!(message.contains("force-cancelled"), "got: {message}");
+        assert!(
+            *shutdown_rx.borrow_and_update(),
+            "the arm must broadcast the shutdown request"
+        );
+        assert_eq!(shutdown_once.cause(), ShutdownCause::TermSignal);
+    }
+
+    #[tokio::test]
+    async fn sigterm_arm_keeps_a_clean_shutdown_successful() {
+        let (force_tx, _force_rx) = watch::channel(false);
+        let mut run_all: JoinHandle<curvine_core_error::CommonResult<()>> =
+            tokio::spawn(async { Ok(()) });
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let shutdown_once = ShutdownOnce::new(false);
+
+        let result = terminate_session(
+            &mut run_all,
+            &force_tx,
+            &shutdown_tx,
+            &shutdown_once,
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "a clean SIGTERM shutdown must keep exit code 0: {:?}",
+            result.err()
+        );
+        assert_eq!(shutdown_once.cause(), ShutdownCause::TermSignal);
+    }
+
+    #[tokio::test]
+    async fn sigterm_arm_keeps_a_worker_error() {
+        let (force_tx, _force_rx) = watch::channel(false);
+        let mut run_all: JoinHandle<curvine_core_error::CommonResult<()>> = tokio::spawn(async {
+            Err::<(), CommonError>(std::io::Error::other("receiver failed").into())
+        });
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let shutdown_once = ShutdownOnce::new(false);
+
+        let err = terminate_session(
+            &mut run_all,
+            &force_tx,
+            &shutdown_tx,
+            &shutdown_once,
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("a worker failure during SIGTERM shutdown must fail the session");
+
+        assert!(err.to_string().contains("receiver failed"), "got: {err}");
+    }
+
+    /// The SIGUSR1 arm must not persist after a forced teardown: the aborted
+    /// requests may have left handles behind, so the map would be an
+    /// interrupted-request view.
+    #[tokio::test]
+    async fn sigusr1_arm_skips_persist_when_the_teardown_is_forced() {
+        let (force_tx, mut run_all) = stalled_session();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let shutdown_once = ShutdownOnce::new(false);
+        let persist_calls = Arc::new(AtomicUsize::new(0));
+        let calls = persist_calls.clone();
+
+        let err = persist_session(
+            &mut run_all,
+            &force_tx,
+            &shutdown_tx,
+            &shutdown_once,
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("a forced SIGUSR1 teardown must fail the session");
+
+        assert_eq!(
+            persist_calls.load(Ordering::SeqCst),
+            0,
+            "a forced teardown must not persist state"
+        );
+        let message = err.to_string();
+        assert!(message.contains("user signal"), "got: {message}");
+        assert!(message.contains("force-cancelled"), "got: {message}");
+        assert_eq!(shutdown_once.cause(), ShutdownCause::User1Persist);
+    }
+
+    #[tokio::test]
+    async fn sigusr1_arm_persists_after_a_clean_drain() {
+        let (force_tx, _force_rx) = watch::channel(false);
+        let mut run_all: JoinHandle<curvine_core_error::CommonResult<()>> =
+            tokio::spawn(async { Ok(()) });
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let shutdown_once = ShutdownOnce::new(false);
+        let persist_calls = Arc::new(AtomicUsize::new(0));
+        let calls = persist_calls.clone();
+
+        let result = persist_session(
+            &mut run_all,
+            &force_tx,
+            &shutdown_tx,
+            &shutdown_once,
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "a clean SIGUSR1 shutdown must succeed: {:?}",
+            result.err()
+        );
+        assert_eq!(
+            persist_calls.load(Ordering::SeqCst),
+            1,
+            "a clean drain must persist the state exactly once"
+        );
+        assert_eq!(shutdown_once.cause(), ShutdownCause::User1Persist);
+    }
+
+    #[tokio::test]
+    async fn sigusr1_arm_refuses_persist_after_a_worker_error() {
+        let (force_tx, _force_rx) = watch::channel(false);
+        let mut run_all: JoinHandle<curvine_core_error::CommonResult<()>> = tokio::spawn(async {
+            Err::<(), CommonError>(std::io::Error::other("receiver failed").into())
+        });
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let shutdown_once = ShutdownOnce::new(false);
+        let persist_calls = Arc::new(AtomicUsize::new(0));
+        let calls = persist_calls.clone();
+
+        let err = persist_session(
+            &mut run_all,
+            &force_tx,
+            &shutdown_tx,
+            &shutdown_once,
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("a worker failure during SIGUSR1 shutdown must fail the session");
+
+        assert!(err.to_string().contains("receiver failed"), "got: {err}");
+        assert_eq!(
+            persist_calls.load(Ordering::SeqCst),
+            0,
+            "a failed drain must not persist state"
         );
     }
 
