@@ -715,10 +715,14 @@ impl MasterHandler {
     }
 
     pub fn glob_status(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: ListStatusRequest = ctx.parse_header()?;
+        let header: GlobStatusRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let list = self.fs.glob_status(&header.path)?;
+        let list = if header.entries_only.unwrap_or(false) {
+            self.fs.glob_entries(&header.path)?
+        } else {
+            self.fs.glob_status(&header.path)?
+        };
         let res = list
             .into_iter()
             .map(ProtoUtils::file_status_to_pb)

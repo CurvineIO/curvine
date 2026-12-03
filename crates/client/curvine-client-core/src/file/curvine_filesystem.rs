@@ -292,6 +292,11 @@ impl CurvineFileSystem {
         self.fs_client.glob_status(path).await
     }
 
+    /// Expands a glob pattern and returns the matched entries themselves.
+    pub async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        self.fs_client.glob_entries(path).await
+    }
+
     pub async fn get_cv_metadata_snapshot_page(
         &self,
         page_token: Option<String>,

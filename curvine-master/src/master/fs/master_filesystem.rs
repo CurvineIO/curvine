@@ -1402,6 +1402,26 @@ impl MasterFilesystem {
         Ok(Self::hide_pending(inp.path(), statuses))
     }
 
+    /// Expands a glob pattern and returns the matched entries themselves
+    /// (not their children). A literal path returns its own status.
+    pub fn glob_entries<T: AsRef<str>>(&self, path: T) -> FsResult<Vec<FileStatus>> {
+        let path = path.as_ref();
+        let (is_pattern, _, literal) = curvine_fs_api::glob::parse_glob(path);
+        if !is_pattern {
+            return Ok(vec![self.file_status(literal)?]);
+        }
+        let fs_dir = self.fs_dir.read();
+        let paths = Self::resolve_path_by_glob_pattern(&fs_dir, path)?;
+        let mut entries = Vec::new();
+        for p in &paths {
+            if trash::is_staging_path(p.path()) {
+                continue;
+            }
+            entries.push(fs_dir.file_status(p)?);
+        }
+        Ok(entries)
+    }
+
     /// Expands a glob pattern and lists every match. This is the explicit
     /// pattern entry point; `list_status`/`list_options` stay literal. A path
     /// without a pattern is exactly [`Self::list_status`], including its
@@ -6580,6 +6600,26 @@ mod tests {
 
         // An escaped metacharacter is the literal name: the empty `run[1]` dir.
         assert!(fs.glob_status("/data/run\\[1\\]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn glob_entries_returns_matches_not_children() {
+        let fs = test_fs("glob-entries");
+        fs.mkdir("/data/run1", true).unwrap();
+        fs.create("/data/run1/child.log", true).unwrap();
+        fs.mkdir("/data/run[1]", true).unwrap();
+
+        // A matched directory is returned as the entry itself, not its children.
+        let entries = fs.glob_entries("/data/run[1]").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_dir);
+        assert!(entries[0].path.ends_with("run1"));
+
+        // A literal path returns its own status.
+        let literal = fs.glob_entries("/data/run\\[1\\]").unwrap();
+        assert_eq!(literal.len(), 1);
+        assert!(literal[0].is_dir);
+        assert!(literal[0].path.ends_with("run[1]"));
     }
 
     // A full `/.Trash` page must still return `limit` visible entries even though
