@@ -153,12 +153,16 @@ export interface FreeResponse {
  * a new mount, or the stored values when `update` is set. */
 export interface MountRequest {
   cv_path: string
-  ufs_path: string
+  /** Required for a new mount; ignored when `update` is set (the stored UFS
+   * path is kept). */
+  ufs_path?: string
   update?: boolean
   properties?: Record<string, string>
   check_path_consist?: boolean
+  /** Mirrors `cv mount --skip-ufs-probe`: store the mount without probing UFS
+   * reachability. The credential gate still runs. */
+  skip_ufs_probe?: boolean
   ttl_ms?: number
-  ttl_action?: TtlAction
   read_verify_ufs?: boolean
   storage_type?: StorageType
   block_size?: number

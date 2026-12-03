@@ -467,7 +467,7 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"message": message.into()}))).into_response()
 }
 
-fn normalize_cv_path(raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_cv_path(raw: &str) -> Result<String, String> {
     if !raw.starts_with('/') && !raw.is_empty() {
         return Err(format!("Curvine path must be absolute: {raw}"));
     }
