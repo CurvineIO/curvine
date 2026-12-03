@@ -214,6 +214,13 @@ fn all_variant_batch() -> JournalBatch {
                 ino: 110,
                 client: "client-x".to_string(),
             }),
+            JournalEntry::Decommission(DecommissionEntry {
+                op_id: 21,
+                rpc_id: 21,
+                op: DecommissionOp::Pause,
+                hosts: vec!["worker-a".to_string(), "worker-b".to_string()],
+                op_ms: 21,
+            }),
         ],
     }
 }
@@ -225,9 +232,9 @@ fn protobuf_batch_round_trips_all_entry_variants() {
 
     let decoded = JournalBatch::decode(&bytes).unwrap();
     assert_eq!(decoded.seq_id, 900);
-    assert_eq!(decoded.len(), 20);
+    assert_eq!(decoded.len(), 21);
     let op_ids: Vec<u64> = decoded.batch.iter().map(JournalEntry::op_id).collect();
-    assert_eq!(op_ids, (1..=20).collect::<Vec<_>>());
+    assert_eq!(op_ids, (1..=21).collect::<Vec<_>>());
 
     // Spot-check the shared protobuf models and the codec-backed inode list:
     // a field dropped symmetrically by encode and decode would not change the
@@ -406,6 +413,14 @@ fn protobuf_batch_round_trips_all_entry_variants() {
         }
         other => panic!("unexpected release writer entry: {:?}", other),
     }
+    match &decoded.batch[20] {
+        JournalEntry::Decommission(e) => {
+            assert_eq!(e.op, DecommissionOp::Pause);
+            assert_eq!(e.hosts, ["worker-a", "worker-b"]);
+            assert_eq!(e.op_ms, 21);
+        }
+        other => panic!("unexpected decommission entry: {:?}", other),
+    }
 
     // Re-encoding must reproduce the same bytes, so every field (including
     // the codec-backed inode/block payloads) survives the round trip.
@@ -488,4 +503,54 @@ fn bincode_record_is_rejected() {
     // field number 0, which is never a valid tag.
     let legacy = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     assert!(JournalBatch::decode(&legacy).is_err());
+}
+
+#[test]
+fn decommission_entries_round_trip_every_op() {
+    let mut batch = JournalBatch::new(47);
+    for op in [
+        DecommissionOp::Add,
+        DecommissionOp::Remove,
+        DecommissionOp::Pause,
+        DecommissionOp::Resume,
+    ] {
+        batch.push(JournalEntry::Decommission(DecommissionEntry {
+            op_id: 0,
+            rpc_id: 0,
+            op,
+            hosts: vec!["worker-a".into()],
+            op_ms: 42,
+        }));
+    }
+    let decoded = JournalBatch::decode(&batch.encode().unwrap()).unwrap();
+    let ops: Vec<_> = decoded
+        .batch
+        .iter()
+        .map(|entry| match entry {
+            JournalEntry::Decommission(e) => e.op,
+            other => panic!("unexpected entry: {:?}", other),
+        })
+        .collect();
+    assert_eq!(
+        ops,
+        [
+            DecommissionOp::Add,
+            DecommissionOp::Remove,
+            DecommissionOp::Pause,
+            DecommissionOp::Resume,
+        ]
+    );
+}
+
+#[test]
+fn decommission_record_round_trips_through_metadata_codec() {
+    let record = DecommissionRecord {
+        hostname: "worker-a".into(),
+        paused: true,
+        created_ms: 10,
+        updated_ms: 11,
+    };
+    let bytes = crate::master::MetadataCodec::encode(&record).unwrap();
+    let decoded: DecommissionRecord = crate::master::MetadataCodec::decode(&bytes).unwrap();
+    assert_eq!(decoded, record);
 }

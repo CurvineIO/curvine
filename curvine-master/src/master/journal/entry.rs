@@ -15,6 +15,7 @@
 use crate::master::meta::inode::{InodeDir, InodeFile, InodeView};
 use crate::master::meta::BlockMeta;
 use crate::master::MetadataCodec;
+use curvine_codec::{CodecResult, Decode, Encode, Reader, Writer};
 use curvine_core_error::{err_box, try_err, CommonResult};
 use curvine_model::{CommitBlock, FileLock, MountInfo, ProtoUtils, SetAttrOpts, StorageType};
 use curvine_proto::*;
@@ -213,6 +214,31 @@ pub struct SnapshotEntry {
     pub(crate) dir: String,
 }
 
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecommissionOp {
+    Add,
+    Remove,
+    Pause,
+    Resume,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct DecommissionEntry {
+    pub(crate) op_id: u64,
+    pub(crate) rpc_id: i64,
+    pub(crate) op: DecommissionOp,
+    pub(crate) hosts: Vec<String>,
+    pub(crate) op_ms: u64,
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecommissionRecord {
+    pub(crate) hostname: String,
+    pub(crate) paused: bool,
+    pub(crate) created_ms: u64,
+    pub(crate) updated_ms: u64,
+}
+
 /// One durable metadata mutation.
 ///
 /// Entries travel as the `JournalEntryProto` oneof in
@@ -250,6 +276,7 @@ pub enum JournalEntry {
     /// a client that was writing a file is gone; the journal entry is what makes
     /// "the file is complete again" durable and replayable.
     ReleaseWriter(ReleaseWriterEntry),
+    Decommission(DecommissionEntry),
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -355,6 +382,7 @@ impl JournalEntry {
             JournalEntry::Snapshot(e) => e.op_id,
             JournalEntry::TrashPurge(e) => e.op_id,
             JournalEntry::ReleaseWriter(e) => e.op_id,
+            JournalEntry::Decommission(e) => e.op_id,
         }
     }
 
@@ -380,6 +408,7 @@ impl JournalEntry {
             JournalEntry::Snapshot(e) => e.rpc_id,
             JournalEntry::TrashPurge(e) => e.rpc_id,
             JournalEntry::ReleaseWriter(e) => e.rpc_id,
+            JournalEntry::Decommission(e) => e.rpc_id,
         }
     }
 
@@ -573,6 +602,14 @@ impl JournalEntry {
                 ino: e.ino,
                 client: e.client.clone(),
             }),
+
+            JournalEntry::Decommission(e) => PbEntry::Decommission(DecommissionEntryProto {
+                op_id: e.op_id,
+                rpc_id: e.rpc_id,
+                op: DecommissionOpProto::from(e.op) as i32,
+                hosts: e.hosts.clone(),
+                op_ms: e.op_ms,
+            }),
         };
 
         Ok(JournalEntryProto { entry: Some(entry) })
@@ -746,6 +783,62 @@ impl JournalEntry {
                 ino: e.ino,
                 client: e.client,
             }),
+
+            PbEntry::Decommission(e) => {
+                let op = match DecommissionOpProto::from_i32(e.op) {
+                    Some(op) => DecommissionOp::from(op),
+                    None => return err_box!("unknown decommission op {}", e.op),
+                };
+                JournalEntry::Decommission(DecommissionEntry {
+                    op_id: e.op_id,
+                    rpc_id: e.rpc_id,
+                    op,
+                    hosts: e.hosts,
+                    op_ms: e.op_ms,
+                })
+            }
+        })
+    }
+}
+
+impl From<DecommissionOp> for DecommissionOpProto {
+    fn from(op: DecommissionOp) -> Self {
+        match op {
+            DecommissionOp::Add => Self::DecommissionOpAdd,
+            DecommissionOp::Remove => Self::DecommissionOpRemove,
+            DecommissionOp::Pause => Self::DecommissionOpPause,
+            DecommissionOp::Resume => Self::DecommissionOpResume,
+        }
+    }
+}
+
+impl From<DecommissionOpProto> for DecommissionOp {
+    fn from(op: DecommissionOpProto) -> Self {
+        match op {
+            DecommissionOpProto::DecommissionOpAdd => Self::Add,
+            DecommissionOpProto::DecommissionOpRemove => Self::Remove,
+            DecommissionOpProto::DecommissionOpPause => Self::Pause,
+            DecommissionOpProto::DecommissionOpResume => Self::Resume,
+        }
+    }
+}
+
+impl Encode for DecommissionRecord {
+    fn encode(&self, writer: &mut Writer) -> CodecResult<()> {
+        Encode::encode(&self.hostname, writer)?;
+        writer.put_bool(self.paused)?;
+        writer.put_u64(self.created_ms)?;
+        writer.put_u64(self.updated_ms)
+    }
+}
+
+impl Decode for DecommissionRecord {
+    fn decode(reader: &mut Reader<'_>) -> CodecResult<Self> {
+        Ok(Self {
+            hostname: <String as Decode>::decode(reader)?,
+            paused: reader.get_bool()?,
+            created_ms: reader.get_u64()?,
+            updated_ms: reader.get_u64()?,
         })
     }
 }

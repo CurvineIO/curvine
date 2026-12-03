@@ -15,7 +15,7 @@
 #![allow(unused)]
 use crate::master::fs::MasterFilesystem;
 use crate::master::mount::MountTable;
-use crate::master::{self, SyncFsDir};
+use crate::master::{self, SyncFsDir, SyncWorkerManager};
 use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
@@ -40,6 +40,10 @@ impl MountManager {
             mount_table: MountTable::new(fs_dir),
             update_lock: std::sync::Mutex::new(()),
         }
+    }
+
+    pub(crate) fn worker_manager(&self) -> SyncWorkerManager {
+        self.master_fs.worker_manager.clone()
     }
 
     /// recovery mount points from store

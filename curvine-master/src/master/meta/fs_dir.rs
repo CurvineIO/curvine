@@ -52,6 +52,9 @@ pub struct FsDir {
     preapply_epoch: AtomicCounter,
     /// Width of the `/.Trash/<checkpoint>` directories new entries land in.
     pub(crate) trash_checkpoint_ms: i64,
+    // Highest local snapshot op ID that may predate a committed decommission
+    // change. Accessed while holding the namespace lock.
+    pub(crate) decommission_snapshot_barrier: u64,
 }
 
 #[derive(Default)]
@@ -150,6 +153,7 @@ impl FsDir {
                 .master
                 .trash_checkpoint_interval_ms()
                 .min(i64::MAX as u64) as i64,
+            decommission_snapshot_barrier: 0,
         };
         fs_dir.update_last_inode_id(last_inode_id)?;
 
