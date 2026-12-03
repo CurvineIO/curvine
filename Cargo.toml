@@ -174,7 +174,7 @@ async-stream = "0.3.6"
 tokio-util = { version = "0.7.12", features = ["codec"] }
 bytes = "1.9.0"
 serde = { version = "1.0.215", features = ["derive"] }
-rocksdb = { version = "0.22.0", default-features = false, features = ["lz4"] }
+rocksdb = { version = "0.25.0", default-features = false, features = ["lz4", "bindgen-runtime"] }
 raft = { version = "0.7.0", features = ["prost-codec"], default-features = false }
 trait-variant = "0.1.2"
 nix = { version = "0.31.3", features = ["ioctl", "user", "event"] }
@@ -183,9 +183,8 @@ rusqlite = { version = "0.32.1", features = ["bundled"] }
 mysql = "26.0.1"
 native-tls = "0.2.18"
 postgres = "0.19.13"
+tokio-postgres = "0.7.18"
 postgres-native-tls = "0.5.3"
-r2d2 = "0.8.10"
-r2d2_postgres = "0.18.2"
 
 # The most important library end
 
@@ -231,8 +230,8 @@ memchr = "2.6.4"
 smallvec = "1.11.2"
 
 axum = "0.7.4"
-tower = "0.4.13"
-tower-http = "0.5.2"
+tower = "0.5.2"
+tower-http = "0.6.8"
 
 thiserror = "1.0.58"
 mini-moka = "0.10.3"

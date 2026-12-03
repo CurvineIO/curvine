@@ -80,8 +80,9 @@ impl TaskExecCtx {
 pub enum TaskOutcome {
     /// The task completed successfully.
     Completed,
-    /// The task failed. `retryable` tells the scheduler whether another
-    /// attempt may be useful.
+    /// The task failed. `retryable` is a local hint for the owning job
+    /// runtime; the transfer terminal report carries progress instead, and
+    /// the transfer scheduler derives retryability from received bytes.
     Failed { retryable: bool, message: String },
     /// The task observed a cancellation request and stopped.
     Canceled,
