@@ -21,9 +21,9 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::Path;
 use curvine_model::{
-    summarize_transfer_tasks, FileStatus, TransferCommand, TransferJobRecord, TransferKind,
-    TransferListFilter, TransferProgress, TransferState, TransferTaskCounts, TransferTaskRecord,
-    TransferTaskReport, TransferTaskState,
+    summarize_transfer_tasks, FileStatus, MountInfo, TransferCommand, TransferJobRecord,
+    TransferKind, TransferListFilter, TransferProgress, TransferState, TransferTaskCounts,
+    TransferTaskRecord, TransferTaskReport, TransferTaskState,
 };
 use curvine_proto::{
     ListTransferTenantsRequest, ListTransferTenantsResponse, ListTransfersRequest,
@@ -426,6 +426,16 @@ where
             FsError::common("Cluster metadata is unavailable; target_path is required")
         })?;
         cache.target_path_for_source(kind, &Path::from_str(source)?)
+    }
+
+    /// Mount table snapshot behind target derivation. The REST layer exposes
+    /// only the path fields; mount properties may contain credentials.
+    pub fn mount_table(&self) -> FsResult<Vec<MountInfo>> {
+        let cache = self
+            .cache
+            .as_ref()
+            .ok_or_else(|| FsError::common("Cluster metadata is unavailable; retry shortly"))?;
+        Ok(cache.snapshot().mounts)
     }
 
     pub fn get_transfer_by_request(

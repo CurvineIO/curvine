@@ -417,67 +417,91 @@ pub struct TransferTaskCounts {
     pub completed_size: i64,
 }
 
+/// Incremental task summary so callers can aggregate task rows page by page
+/// without materializing a whole job's task table in memory.
+#[derive(Clone, Debug)]
+pub struct TransferSummaryAccumulator {
+    summary: TransferTaskSummary,
+    first_error: String,
+    last_message: String,
+}
+
+impl TransferSummaryAccumulator {
+    pub fn new(update_time: i64) -> Self {
+        Self {
+            summary: TransferTaskSummary {
+                progress: TransferProgress {
+                    update_time,
+                    ..Default::default()
+                },
+                counts: TransferTaskCounts::default(),
+                has_task: false,
+                has_failed: false,
+                all_completed: true,
+            },
+            first_error: String::new(),
+            last_message: String::new(),
+        }
+    }
+
+    pub fn push(&mut self, task: &TransferTaskRecord) {
+        self.summary.has_task = true;
+        self.summary.has_failed |= task.state == TransferTaskState::Failed;
+        self.summary.all_completed &= task.state == TransferTaskState::Completed;
+        self.summary.progress.loaded_size += task.progress.loaded_size;
+        self.summary.progress.total_size += task.progress.total_size;
+
+        match task.state {
+            TransferTaskState::Pending => self.summary.counts.pending += 1,
+            TransferTaskState::Running => self.summary.counts.running += 1,
+            TransferTaskState::Completed => {
+                self.summary.counts.completed += 1;
+                self.summary.counts.completed_size += task.progress.loaded_size.max(0);
+            }
+            TransferTaskState::Failed => self.summary.counts.failed += 1,
+            TransferTaskState::Canceled => self.summary.counts.canceled += 1,
+            TransferTaskState::Stale => self.summary.counts.stale += 1,
+        }
+
+        if !task.progress.message.is_empty() {
+            self.last_message = task.progress.message.clone();
+        }
+        if task.state == TransferTaskState::Failed
+            && self.first_error.is_empty()
+            && !task.progress.message.is_empty()
+        {
+            self.first_error = task.progress.message.clone();
+        }
+    }
+
+    pub fn finish(mut self) -> TransferTaskSummary {
+        if self.summary.counts.failed > 0 {
+            let first_error = if self.first_error.is_empty() {
+                "transfer task failed".to_string()
+            } else {
+                self.first_error
+            };
+            self.summary.progress.message = format!(
+                "{} transfer task(s) failed: {}",
+                self.summary.counts.failed,
+                normalize_summary_message(&first_error)
+            );
+        } else {
+            self.summary.progress.message = self.last_message;
+        }
+        self.summary
+    }
+}
+
 pub fn summarize_transfer_tasks<'a>(
     tasks: impl IntoIterator<Item = &'a TransferTaskRecord>,
     update_time: i64,
 ) -> TransferTaskSummary {
-    let mut summary = TransferTaskSummary {
-        progress: TransferProgress {
-            update_time,
-            ..Default::default()
-        },
-        counts: TransferTaskCounts::default(),
-        has_task: false,
-        has_failed: false,
-        all_completed: true,
-    };
-    let mut failed_count = 0;
-    let mut first_error = String::new();
-    let mut last_message = String::new();
-
+    let mut accumulator = TransferSummaryAccumulator::new(update_time);
     for task in tasks {
-        summary.has_task = true;
-        summary.has_failed |= task.state == TransferTaskState::Failed;
-        summary.all_completed &= task.state == TransferTaskState::Completed;
-        summary.progress.loaded_size += task.progress.loaded_size;
-        summary.progress.total_size += task.progress.total_size;
-
-        match task.state {
-            TransferTaskState::Pending => summary.counts.pending += 1,
-            TransferTaskState::Running => summary.counts.running += 1,
-            TransferTaskState::Completed => {
-                summary.counts.completed += 1;
-                summary.counts.completed_size += task.progress.loaded_size.max(0);
-            }
-            TransferTaskState::Failed => summary.counts.failed += 1,
-            TransferTaskState::Canceled => summary.counts.canceled += 1,
-            TransferTaskState::Stale => summary.counts.stale += 1,
-        }
-
-        if !task.progress.message.is_empty() {
-            last_message = task.progress.message.clone();
-        }
-        if task.state == TransferTaskState::Failed {
-            failed_count += 1;
-            if first_error.is_empty() && !task.progress.message.is_empty() {
-                first_error = task.progress.message.clone();
-            }
-        }
+        accumulator.push(task);
     }
-
-    if failed_count > 0 {
-        if first_error.is_empty() {
-            first_error = "transfer task failed".to_string();
-        }
-        summary.progress.message = format!(
-            "{} transfer task(s) failed: {}",
-            failed_count,
-            normalize_summary_message(&first_error)
-        );
-    } else {
-        summary.progress.message = last_message;
-    }
-    summary
+    accumulator.finish()
 }
 
 fn normalize_summary_message(message: &str) -> String {

@@ -1544,11 +1544,10 @@ impl MasterHandler {
     }
 
     fn metrics_report(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: MetricsReportRequest = ctx.parse_header()?;
-
-        let metrics = ProtoUtils::metrics_report_from_pb(header.metrics);
-        Master::get_metrics()?.metrics_report(&header.instance, metrics)?;
-
+        // Client metric ingestion is disabled: per-client gauge series made the
+        // master's metric set grow with the number of clients. Accept the report
+        // so older clients keep advancing their watermarks instead of logging an
+        // error on every interval, but do not decode or register anything.
         ctx.response(MetricsReportResponse {})
     }
 
@@ -2038,9 +2037,12 @@ impl MessageHandler for MasterHandler {
 mod tests {
     use super::*;
     use crate::master::journal::JournalSystem;
-    use curvine_model::{TrashEntry, WorkerAddress};
+    use bytes::BytesMut;
+    use curvine_metrics::Metrics;
+    use curvine_model::{MetricType, MetricValue, TrashEntry, WorkerAddress};
     use curvine_rpc::message::{Builder, WORKER_MIRROR_SEQ_ID};
     use curvine_runtime::common::Utils;
+    use std::collections::HashMap;
 
     #[test]
     fn passive_worker_rpc_gate_requires_explicit_marker_and_allowlists_codes() {
@@ -2908,6 +2910,92 @@ mod tests {
     fn test_metrics() -> &'static MasterMetrics {
         Master::init_test_metrics();
         Master::get_metrics().unwrap()
+    }
+
+    /// A handler backed by a real master service so RPC handlers can be
+    /// exercised through `RpcContext` without the network layer.
+    fn test_rpc_handler(name: &str) -> (Master, MasterHandler) {
+        use curvine_config::JournalConf;
+        use curvine_rpc::handler::HandlerService;
+
+        Master::init_test_metrics();
+        let mut conf = ClusterConf {
+            testing: true,
+            format_master: true,
+            ..Default::default()
+        };
+        conf.master.meta_dir = Utils::test_sub_dir(format!("rpc-handler/meta-{name}"));
+        conf.journal = JournalConf::with_test();
+        conf.journal.journal_dir = Utils::test_sub_dir(format!("rpc-handler/journal-{name}"));
+        let master = Master::with_conf(conf).expect("test master must build");
+        let handler = master.service().get_message_handler(None);
+        (master, handler)
+    }
+
+    #[test]
+    fn metrics_report_acknowledges_a_header_it_cannot_decode() {
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+
+        // Garbage header: the handler must not decode reports any more, so an
+        // older client keeps advancing its watermarks instead of failing every
+        // interval. The old body returned a parse error here.
+        let msg = Builder::new_rpc(RpcCode::MetricsReport as i8)
+            .header(BytesMut::from(&b"not-protobuf"[..]))
+            .build();
+        let mut ctx = RpcContext::new(&msg);
+        let response = handler
+            .metrics_report(&mut ctx)
+            .expect("a garbage report header must still be acknowledged");
+
+        let decoded: MetricsReportResponse = response
+            .parse_header()
+            .expect("the acknowledgement must decode as MetricsReportResponse");
+        assert_eq!(decoded, MetricsReportResponse {});
+    }
+
+    #[test]
+    fn metrics_report_registers_no_per_instance_series() {
+        // The registry is process-global; serialize against the tests that
+        // assert exact gauge state.
+        let _metric_serial = Master::metric_test_serial();
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+
+        let gauge = "test_handler_reported_client_gauge";
+        for instance in ["handler-report-a", "handler-report-b"] {
+            let req = MetricsReportRequest {
+                instance: instance.to_string(),
+                source: String::new(),
+                metrics: ProtoUtils::metrics_report_to_pb(vec![MetricValue {
+                    metric_type: MetricType::Gauge,
+                    name: gauge.to_string(),
+                    value: 1.0,
+                    tags: HashMap::new(),
+                }]),
+            };
+            let msg = Builder::new_rpc(RpcCode::MetricsReport as i8)
+                .proto_header(req)
+                .build();
+            let mut ctx = RpcContext::new(&msg);
+            handler
+                .metrics_report(&mut ctx)
+                .expect("a valid report must still be acknowledged");
+        }
+
+        // This is the cardinality fix itself: restoring ingestion for any
+        // instance must fail here.
+        let leaked = Metrics::registry().gather().iter().any(|family| {
+            family.get_metric().iter().any(|metric| {
+                metric.get_label().iter().any(|label| {
+                    label.get_name() == MasterMetrics::INSTANCE_LABEL
+                        && matches!(label.get_value(), "handler-report-a" | "handler-report-b")
+                })
+            })
+        });
+        assert!(!leaked, "reports must not register per-instance series");
+        assert!(
+            Metrics::get(gauge).is_none(),
+            "the reported gauge family must not be registered"
+        );
     }
 
     fn trash_entry(path: &str, delete_ms: i64) -> TrashEntry {
