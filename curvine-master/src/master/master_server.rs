@@ -202,8 +202,10 @@ impl MasterShutdown {
     /// next, which runs the rpc shutdown hooks, and the journal apply loop last.
     /// Idempotent; a second call is a no-op for every step.
     pub fn shutdown(&self) {
-        // Flush the writer while raft still answers: its batch would otherwise
-        // fail to propose against a node that has already left.
+        // Ask the writer to flush its last batch and exit before raft is told to
+        // leave. The request is only observed on the sender's next poll, so that
+        // flush is best effort: nothing below waits on it, and a send that fails
+        // against a retiring raft is logged rather than fatal.
         self.journal_writer.stop();
         self.monitor.request_exit();
         self.replication_manager.shutdown();
