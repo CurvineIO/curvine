@@ -40,8 +40,9 @@ type Config = LabTypeConfig;
 /// Classification treats every `ForwardReason` as "retry against the hinted
 /// leader", including `LeadershipTransfer`, whose target may not have
 /// established leadership yet. A client following the hint can bounce once
-/// more in that case; the reason itself stays observable through
-/// [`LabError::forward_reason`].
+/// more in that case. When the hint names a leader, the reason stays
+/// observable through [`LabError::forward_reason`]; an empty hint collapses to
+/// [`LabError::LeaderNotReady`] and drops it.
 #[derive(Debug, thiserror::Error)]
 pub enum LabError {
     /// The raft core stopped: storage failure, panic or shutdown.
