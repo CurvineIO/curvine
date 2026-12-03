@@ -1500,18 +1500,19 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
         self.track("ListStatus", path.path(), "", fut).await
     }
 
-    /// Expands a glob pattern into matching Curvine paths. Mounted UFS paths
-    /// are listed literally (they were never globbed); a pattern under a mount
-    /// is an error instead of silently listing a literal object name.
+    /// Expands a glob pattern into matching Curvine paths. As with
+    /// [`FileSystem::list_status`], only a cache_mode mount reads UFS, and it
+    /// does so literally (the unescaped name): a pattern under a mount is not
+    /// expanded. An fs_mode mount lists the Curvine tree.
     async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
         let fut = async {
-            match self.get_mount(path, RpcCode::ListStatus).await? {
+            match self.get_mount_checked(path, RpcCode::GlobStatus).await? {
                 None => self.cv.glob_status(path).await,
-                Some((ufs_path, _)) => err_box!(
-                    "glob patterns apply to Curvine paths; {} resolves to UFS path {}",
-                    path.path(),
-                    ufs_path.path()
-                ),
+                Some((_, mount)) => {
+                    let literal = Path::from_str(curvine_fs_api::glob::unescape_glob(path.path()))?;
+                    let ufs_path = mount.get_ufs_path(&literal)?;
+                    mount.ufs()?.list_status(&ufs_path).await
+                }
             }
         };
         self.track("GlobStatus", path.path(), "", fut).await
