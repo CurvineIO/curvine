@@ -23,8 +23,8 @@ use curvine_config::TransferConf;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
-    summarize_transfer_tasks, TaskAttemptStart, TransferJobRecord, TransferKind, TransferLease,
-    TransferPlanningProgress, TransferProgress, TransferState, TransferStateUpdate,
+    TaskAttemptStart, TransferJobRecord, TransferKind, TransferLease, TransferPlanningProgress,
+    TransferProgress, TransferState, TransferStateUpdate, TransferSummaryAccumulator,
     TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTaskSummary, WorkerInfo,
 };
 use curvine_runtime::common::LocalTime;
@@ -42,6 +42,9 @@ const PLANNING_REQUEUE_DELAY_MS: i64 = 1_000;
 /// Planned-task rows written per metadata-store transaction. A million-file
 /// plan is thousands of short transactions instead of one huge one.
 const PLAN_PERSIST_BATCH: usize = 5_000;
+/// Task rows read per page when a whole-job scan (finalize, cancel) cannot
+/// avoid walking every task. Bounds the scan memory for large jobs.
+const TASK_SCAN_PAGE: usize = 5_000;
 
 fn failed_task_can_retry(task: &TransferTaskRecord, max_retries: usize) -> bool {
     task.state == TransferTaskState::Failed
@@ -1391,11 +1394,25 @@ where
             }
             return Ok(());
         }
-        let tasks = self.store.list_task_progress(&job.job_id, job.run_id)?;
         let now = now_ms();
+        let mut summary = TransferSummaryAccumulator::new(now);
         let mut retried = false;
-        for task in &tasks {
-            retried |= self.requeue_failed_task(task, lease, now)?;
+        let mut after_task_id: Option<String> = None;
+        loop {
+            let page = self.store.list_task_progress_page_after(
+                &job.job_id,
+                job.run_id,
+                after_task_id.as_deref(),
+                TASK_SCAN_PAGE,
+            )?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after_task_id = Some(last.task_id.clone());
+            for task in &page {
+                summary.push(task);
+                retried |= self.requeue_failed_task(task, lease, now)?;
+            }
         }
         if retried {
             let renewed = self.store.renew_lease(
@@ -1411,7 +1428,7 @@ where
             });
             return Ok(());
         }
-        let summary = summarize_transfer_tasks(&tasks, now);
+        let summary = summary.finish();
         let state = terminal_state_for_summary(&summary);
         let message = match state {
             TransferState::Completed => "all tasks completed".to_string(),
@@ -1445,33 +1462,47 @@ where
         lease: &TransferLease,
         message: &str,
     ) -> FsResult<()> {
-        let tasks = self.store.list_task_progress(&job.job_id, job.run_id)?;
         let mut workers = HashSet::new();
         let now = now_ms();
-        for task in tasks {
-            if !matches!(
-                task.state,
-                TransferTaskState::Pending | TransferTaskState::Running | TransferTaskState::Stale
-            ) {
-                continue;
-            }
-            if task.state == TransferTaskState::Pending
-                || task.state == TransferTaskState::Stale
-                || (task.state == TransferTaskState::Running && task.stale_deadline_at <= now)
-            {
-                let _ = self.store.update_task_state(TransferTaskStateUpdate {
-                    job_id: task.job_id.clone(),
-                    run_id: task.run_id,
-                    owner: lease.owner.clone(),
-                    lease_epoch: lease.lease_epoch,
-                    task_id: task.task_id,
-                    from_states: vec![task.state],
-                    state: TransferTaskState::Canceled,
-                    message: message.to_string(),
-                    now_ms: now,
-                })?;
-            } else if task.worker_id != 0 {
-                workers.insert((task.worker_id, task.worker_session_id));
+        let mut after_task_id: Option<String> = None;
+        loop {
+            let page = self.store.list_task_progress_page_after(
+                &job.job_id,
+                job.run_id,
+                after_task_id.as_deref(),
+                TASK_SCAN_PAGE,
+            )?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after_task_id = Some(last.task_id.clone());
+            for task in &page {
+                if !matches!(
+                    task.state,
+                    TransferTaskState::Pending
+                        | TransferTaskState::Running
+                        | TransferTaskState::Stale
+                ) {
+                    continue;
+                }
+                if task.state == TransferTaskState::Pending
+                    || task.state == TransferTaskState::Stale
+                    || (task.state == TransferTaskState::Running && task.stale_deadline_at <= now)
+                {
+                    let _ = self.store.update_task_state(TransferTaskStateUpdate {
+                        job_id: task.job_id.clone(),
+                        run_id: task.run_id,
+                        owner: lease.owner.clone(),
+                        lease_epoch: lease.lease_epoch,
+                        task_id: task.task_id.clone(),
+                        from_states: vec![task.state],
+                        state: TransferTaskState::Canceled,
+                        message: message.to_string(),
+                        now_ms: now,
+                    })?;
+                } else if task.worker_id != 0 {
+                    workers.insert((task.worker_id, task.worker_session_id.clone()));
+                }
             }
         }
 
@@ -1808,6 +1839,7 @@ mod tests {
     use crate::transfer::{ClusterMetadataCache, MemoryTransferStore};
     use curvine_client_core::file::CurvineFileSystem;
     use curvine_config::{ClusterConf, LoadTransferDefaults};
+    use curvine_model::summarize_transfer_tasks;
     use curvine_runtime::runtime::AsyncRuntime;
 
     fn task(state: TransferTaskState, loaded_size: i64, retry_count: u32) -> TransferTaskRecord {
@@ -2050,6 +2082,118 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].task_id, "failed");
         assert_eq!(pending[0].retry_count, 1);
+    }
+
+    #[tokio::test]
+    async fn finalize_requeues_failed_task_beyond_first_page() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = running_job();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let mut tasks: Vec<_> = (0..TASK_SCAN_PAGE)
+            .map(|index| {
+                named_task(
+                    &format!("task-{index:06}"),
+                    TransferTaskState::Completed,
+                    1,
+                    0,
+                )
+            })
+            .collect();
+        tasks.push(named_task(
+            "zz-failed-with-data",
+            TransferTaskState::Failed,
+            1,
+            0,
+        ));
+        store.insert_tasks(tasks).unwrap();
+        let scheduler = test_scheduler(store.clone());
+        scheduler
+            .finalize_transfer(&job, &test_lease(&job))
+            .await
+            .unwrap();
+
+        let current = store.get_transfer(&job.job_id).unwrap().unwrap();
+        assert_eq!(current.state, TransferState::Running);
+        let pending = store
+            .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].task_id, "zz-failed-with-data");
+        assert_eq!(pending[0].retry_count, 1);
+    }
+
+    #[tokio::test]
+    async fn finalize_summarizes_completed_tasks_beyond_first_page() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = running_job();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let mut tasks: Vec<_> = (0..TASK_SCAN_PAGE)
+            .map(|index| {
+                named_task(
+                    &format!("task-{index:06}"),
+                    TransferTaskState::Completed,
+                    1,
+                    0,
+                )
+            })
+            .collect();
+        tasks.push(named_task("zz-failed", TransferTaskState::Failed, 0, 0));
+        store.insert_tasks(tasks).unwrap();
+        let scheduler = test_scheduler(store.clone());
+        scheduler
+            .finalize_transfer(&job, &test_lease(&job))
+            .await
+            .unwrap();
+
+        let current = store.get_transfer(&job.job_id).unwrap().unwrap();
+        assert_eq!(current.state, TransferState::PartialSuccess);
+        let completed = format!("{TASK_SCAN_PAGE} file(s) completed");
+        assert!(
+            current.summary.message.contains(&completed),
+            "{}",
+            current.summary.message
+        );
+        assert!(
+            current
+                .summary
+                .message
+                .contains("1 transfer task(s) failed"),
+            "{}",
+            current.summary.message
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_recoverable_tasks_beyond_first_page() {
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = running_job();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let tasks = (0..=TASK_SCAN_PAGE)
+            .map(|index| {
+                named_task(
+                    &format!("task-{index:06}"),
+                    TransferTaskState::Pending,
+                    0,
+                    0,
+                )
+            })
+            .collect::<Vec<_>>();
+        store.insert_tasks(tasks).unwrap();
+        let scheduler = test_scheduler(store.clone());
+        scheduler
+            .stop_recoverable_tasks(&job, &test_lease(&job), "cancelled")
+            .await
+            .unwrap();
+
+        let canceled = store
+            .list_tasks_by_state(
+                &job.job_id,
+                job.run_id,
+                TransferTaskState::Canceled,
+                TASK_SCAN_PAGE + 1,
+            )
+            .unwrap();
+        assert_eq!(canceled.len(), TASK_SCAN_PAGE + 1);
     }
 
     #[tokio::test]

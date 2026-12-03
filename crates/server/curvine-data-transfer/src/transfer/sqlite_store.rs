@@ -359,6 +359,46 @@ impl TransferStore for SqliteTransferStore {
         collect_sqlite_rows(rows)
     }
 
+    fn list_task_progress_page_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_task_id: Option<&str>,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let conn = self.conn.lock();
+        match after_task_id {
+            Some(after) => {
+                let mut stmt = conn.prepare("select job_id, run_id, task_id, attempt_id, source_path, target_path,
+                    worker_id, worker_session_id, source_read_plan_json, report_target_json, state, progress_json,
+                    retry_count, attempt_started_at, last_report_at, stale_deadline_at, updated_at, spec_blob, ''
+                    from transfer_tasks where job_id = ?1 and run_id = ?2 and task_id > ?3
+                    order by task_id limit ?4").map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![job_id, run_id as i64, after, limit as i64],
+                        sqlite_task_row,
+                    )
+                    .map_err(sqlite_err)?;
+                collect_sqlite_rows(rows)
+            }
+            None => {
+                let mut stmt = conn.prepare("select job_id, run_id, task_id, attempt_id, source_path, target_path,
+                    worker_id, worker_session_id, source_read_plan_json, report_target_json, state, progress_json,
+                    retry_count, attempt_started_at, last_report_at, stale_deadline_at, updated_at, spec_blob, ''
+                    from transfer_tasks where job_id = ?1 and run_id = ?2
+                    order by task_id limit ?3").map_err(sqlite_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![job_id, run_id as i64, limit as i64],
+                        sqlite_task_row,
+                    )
+                    .map_err(sqlite_err)?;
+                collect_sqlite_rows(rows)
+            }
+        }
+    }
+
     fn request_cancel(&self, job_id: &str, run_id: u64, now_ms: i64) -> FsResult<bool> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(sqlite_err)?;

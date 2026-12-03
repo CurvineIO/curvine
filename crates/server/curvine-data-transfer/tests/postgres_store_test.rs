@@ -357,6 +357,71 @@ fn postgres_store_persists_transfer_lifecycle() {
     );
 }
 
+/// Walk a run with `list_task_progress_page_after`: every task exactly once,
+/// nothing from another run, no result payload, empty after the last cursor.
+/// The IDs mix case so a non-"C" collation and byte order disagree; the walk
+/// must only rely on the predicate and the ordering using the same collation.
+fn verify_progress_page_walk(store: &impl TransferStore, suffix: &str) {
+    let job = transfer_job(suffix, &format!("/postgres-store-page/{suffix}"));
+    let job = store.create_or_get_by_request_id_checked(job).unwrap();
+    let ids = ["task-a", "Task-B", "task-c", "TASK-d", "task-E"];
+    let mut tasks = ids
+        .into_iter()
+        .map(|id| {
+            let mut task = transfer_task(&job);
+            task.task_id = id.to_string();
+            task.result_json = r#"{"count":1}"#.to_string();
+            task
+        })
+        .collect::<Vec<_>>();
+    let mut other_run = transfer_task(&job);
+    other_run.run_id = job.run_id + 1;
+    other_run.task_id = "task-other-run".to_string();
+    tasks.push(other_run);
+    store.insert_tasks(tasks).unwrap();
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = store
+            .list_task_progress_page_after(&job.job_id, job.run_id, cursor.as_deref(), 2)
+            .unwrap();
+        let Some(last) = page.last() else { break };
+        assert!(page.len() <= 2);
+        assert!(page.iter().all(|t| t.result_json.is_empty()));
+        cursor = Some(last.task_id.clone());
+        seen.extend(page.iter().map(|t| t.task_id.clone()));
+        assert!(seen.len() <= ids.len(), "walk repeated rows: {seen:?}");
+    }
+    let mut sorted = seen.clone();
+    sorted.sort();
+    let mut expected = ids.map(String::from).to_vec();
+    expected.sort();
+    assert_eq!(sorted, expected, "walk must cover the run exactly once");
+
+    let rest = store
+        .list_task_progress_page_after(&job.job_id, job.run_id, Some(&seen[1]), 10)
+        .unwrap();
+    assert_eq!(
+        rest.iter().map(|t| t.task_id.clone()).collect::<Vec<_>>(),
+        seen[2..]
+    );
+    assert!(store
+        .list_task_progress_page_after(&job.job_id, job.run_id, seen.last().map(|s| s.as_str()), 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn postgres_progress_page_walk() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping PostgreSQL page test");
+        return;
+    };
+    verify_progress_page_walk(&PostgresTransferStore::open(&url).unwrap(), "page-sync");
+    verify_progress_page_walk(&AsyncPostgresWorker::open(&url).unwrap(), "page-async");
+}
+
 #[tokio::test]
 async fn async_postgres_worker_works_inside_tokio() {
     let Some((url, schema)) = tokio::task::spawn_blocking(test_store_url).await.unwrap() else {

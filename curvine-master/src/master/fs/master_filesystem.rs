@@ -475,7 +475,7 @@ impl MasterFilesystem {
                     Ok(())
                 }
             } else {
-                err_box!("Parent directory doesn't exist: {}", path.get_parent_path())
+                err_ext!(FsError::file_not_found(path.get_parent_path()))
             }
         } else {
             Ok(())
@@ -599,6 +599,19 @@ impl MasterFilesystem {
             return err_ext!(FsError::invalid_argument(
                 "the recycle bin root cannot be deleted"
             ));
+        }
+
+        // A mount root is removed by unmounting, never by a filesystem delete:
+        // dropping the inode would leave a mount table entry that can no longer
+        // be resolved. Mount roots are always directories, so the per-file
+        // delete path never pays for this mount-table lookup.
+        if matches!(inp.get_last_inode(), Some(inode) if inode.is_dir())
+            && fs_dir.is_mount_root(inp.path())?
+        {
+            return err_ext!(FsError::invalid_argument(format!(
+                "cannot delete mount point root: {}",
+                inp.path()
+            )));
         }
 
         // Entries already inside /.Trash are always purged permanently, so the
@@ -5260,6 +5273,25 @@ mod tests {
     }
 
     #[test]
+    fn missing_parent_surfaces_file_not_found_for_create_and_mkdir() {
+        let fs = test_fs("check-parent-missing");
+
+        // A missing parent must surface FileNotFound (ENOENT) instead of the
+        // generic EIO, and the kind must survive wire encoding so the client
+        // can classify the failure as a namespace race.
+        let err = fs.create("/no_such_dir/file.log", false).unwrap_err();
+        assert_file_not_found_roundtrip(&err);
+
+        let err = fs.mkdir("/no_such_dir/sub", false).unwrap_err();
+        assert_file_not_found_roundtrip(&err);
+
+        // Negative control: with the parent present both calls succeed, so the
+        // branch cannot collapse into a blanket not-found for every create.
+        fs.mkdir("/ok", false).unwrap();
+        fs.create("/ok/file.log", false).unwrap();
+    }
+
+    #[test]
     fn fallocate_rejects_growth_larger_than_available_capacity() {
         let opts = FileAllocOpts::with_alloc(200, FileAllocMode::DEFAULT);
         let err = MasterFilesystem::validate_alloc_capacity(20, 2, &opts, 359).unwrap_err();
@@ -8574,6 +8606,32 @@ mod tests {
             mount_id,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn mount_root_cannot_be_deleted_through_the_filesystem() {
+        let fs = test_fs("mount-root-delete");
+        fs.create("/mnt/data", true).unwrap();
+        fs.fs_dir()
+            .write()
+            .unprotected_store_mount(local_mount(std::path::Path::new("/tmp"), "/mnt", 9))
+            .unwrap();
+
+        // `delete_with_mode` callers pass normalized paths (the Web API
+        // normalizes before calling), so the mount-table lookup sees the same
+        // spelling the mount was created with.
+        let err = fs
+            .delete_with_mode("/mnt", true, DeleteMode::Mounted)
+            .unwrap_err();
+        assert!(matches!(err, FsError::InvalidArgument(_)), "{err}");
+        assert!(fs.exists("/mnt").unwrap());
+        assert!(fs.exists("/mnt/data").unwrap());
+
+        // Entries below the mount root stay deletable.
+        let res = fs
+            .delete_with_mode("/mnt/data", true, DeleteMode::Mounted)
+            .unwrap();
+        assert_eq!(res.inodes, 1);
     }
 
     async fn list_response(

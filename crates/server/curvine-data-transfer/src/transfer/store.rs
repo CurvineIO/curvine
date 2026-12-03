@@ -95,6 +95,30 @@ pub trait TransferStore: Send + Sync + 'static {
         Ok(tasks.into_iter().skip(offset).take(limit).collect())
     }
 
+    /// Up to `limit` task records after `after_task_id`, like
+    /// [`Self::list_task_progress`]: `result_json` is left empty.
+    ///
+    /// Keyset pagination over the `(job_id, run_id, task_id)` primary key keeps
+    /// whole-job scans bounded by `limit` instead of loading every row at once.
+    /// The order is the store's own `task_id` index order, which need not be
+    /// byte order; pass the last returned `task_id` back as the cursor and do
+    /// not compare cursors across stores.
+    fn list_task_progress_page_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_task_id: Option<&str>,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        let mut tasks = self.list_task_progress(job_id, run_id)?;
+        tasks.sort_unstable_by(|a, b| a.task_id.cmp(&b.task_id));
+        Ok(tasks
+            .into_iter()
+            .filter(|task| after_task_id.is_none_or(|after| task.task_id.as_str() > after))
+            .take(limit)
+            .collect())
+    }
+
     fn request_cancel(&self, job_id: &str, run_id: u64, now_ms: i64) -> FsResult<bool>;
 
     fn acquire_runnable_transfer(
