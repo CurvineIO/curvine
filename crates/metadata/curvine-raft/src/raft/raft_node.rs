@@ -69,9 +69,10 @@ struct PendingRoleChange {
 }
 
 /// A store role change issued by the driver, plus the channel the pump task
-/// answers on. The pump calls the store strictly in issue order, so the store
-/// sees the same sequence of transitions it saw when the driver awaited each
-/// call inline.
+/// answers on. The pump calls `role_change` strictly in issue order. The
+/// demotion's completion-time reinstall (reset + scan) is issued separately
+/// by the driver from `complete_role_change`, so it is not part of this
+/// sequence.
 type RoleChangeJob = (StateRole, oneshot::Sender<RaftResult<()>>);
 
 fn is_leader_contact_message(message_type: MessageType) -> bool {
@@ -1008,10 +1009,10 @@ where
     }
 
     /// Hand a role transition to the store without blocking the driver loop
-    /// (#1930). The pump task calls `role_change` strictly in issue order, so
-    /// the store sees the same sequence of transitions it saw when the driver
-    /// awaited each call inline; the completion is observed by `run0`, which
-    /// keeps ticking, answering peers and applying entries in the meantime.
+    /// (#1930). The pump task calls `role_change` strictly in issue order; the
+    /// completion is observed by `run0`, which keeps ticking, answering peers
+    /// and applying entries in the meantime. The demotion's reset + replay
+    /// runs at completion time and is issued by the driver, not by the pump.
     fn begin_role_change(&mut self, ss: SoftState, demoted: bool) {
         let pump = match self.role_change_pump.as_ref() {
             Some(pump) => pump.clone(),
@@ -1092,6 +1093,9 @@ where
             return Ok(());
         }
 
+        // Deliberately evaluated at completion, not at issue: the ack is the
+        // point where the store has caught up, so what publishes is the
+        // node's real role at that moment.
         if !self.recovery.active {
             self.role_monitor.advance_role(&pending.soft_state);
         }
