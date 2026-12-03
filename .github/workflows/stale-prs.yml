@@ -80,7 +80,8 @@ jobs:
                   new Date(c.created_at).getTime() >= cycleStart.getTime(),
               );
 
-            // Create the labels up front so maintainers can apply them from the UI.
+            // Create the labels up front so maintainers can apply them from the UI,
+            // and keep the color and description of existing labels in sync.
             for (const [name, color, description] of [
               [STALE_LABEL, "ededed", "Pull request unmerged for more than 30 days"],
               [KEEP_OPEN_LABEL, "0e8a16", "Exempt from automatic stale closure"],
@@ -89,6 +90,7 @@ jobs:
                 await github.rest.issues.createLabel({ owner, repo, name, color, description });
               } catch (error) {
                 if (error.status !== 422) throw error; // 422: label already exists
+                await github.rest.issues.updateLabel({ owner, repo, name, color, description });
               }
             }
 
