@@ -1,6 +1,6 @@
-# Close pull requests that stay unmerged for two weeks.
+# Close pull requests that stay unmerged for 30 days.
 #
-# A pull request created more than 14 days ago and still unmerged is labeled
+# A pull request created more than 30 days ago and still unmerged is labeled
 # `stale` and receives a warning comment. If it is still unmerged 3 days after
 # that warning, it is closed automatically. Pull requests carrying the
 # `keep-open` label are exempt at every step. Closing removes the `stale` label,
@@ -35,14 +35,14 @@ jobs:
             const { owner, repo } = context.repo;
             const STALE_LABEL = "stale";
             const KEEP_OPEN_LABEL = "keep-open";
-            const WARN_AFTER_MS = 14 * 24 * 60 * 60 * 1000;
+            const WARN_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
             const CLOSE_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
             const WARN_MARKER = "<!-- stale-pr-warning -->";
             const CLOSE_MARKER = "<!-- stale-pr-close -->";
 
             const warningBody =
               `${WARN_MARKER}\n` +
-              "This pull request has been open for more than 14 days without being " +
+              "This pull request has been open for more than 30 days without being " +
               "merged, so it has been labeled `stale`. It will be closed " +
               "automatically if it is still unmerged 3 days after this warning.\n\n" +
               "If the work is still in progress, push an update or leave a comment, " +
@@ -51,7 +51,7 @@ jobs:
             const closeBody =
               `${CLOSE_MARKER}\n` +
               "This pull request is being closed automatically: it stayed unmerged for " +
-              "more than 14 days, plus a 3-day warning period, without the `keep-open` " +
+              "more than 30 days, plus a 3-day warning period, without the `keep-open` " +
               "label.\n\n" +
               "Reopen it or open a new pull request when you resume this work. " +
               "A maintainer can add the `keep-open` label to prevent stale pull " +
@@ -80,7 +80,7 @@ jobs:
 
             // Create the labels up front so maintainers can apply them from the UI.
             for (const [name, color, description] of [
-              [STALE_LABEL, "ededed", "Pull request unmerged for more than 14 days"],
+              [STALE_LABEL, "ededed", "Pull request unmerged for more than 30 days"],
               [KEEP_OPEN_LABEL, "0e8a16", "Exempt from automatic stale closure"],
             ]) {
               try {
