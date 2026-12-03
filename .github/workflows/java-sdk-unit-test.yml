@@ -10,6 +10,7 @@ on:
       - 'curvine-libsdk/java/**'
       - 'crates/common/curvine-proto/proto/**'
       - '.github/workflows/java-sdk-unit-test.yml'
+      - 'build/check-java-test-class.py'
   push:
     branches:
       - 'main'
@@ -17,6 +18,7 @@ on:
       - 'curvine-libsdk/java/**'
       - 'crates/common/curvine-proto/proto/**'
       - '.github/workflows/java-sdk-unit-test.yml'
+      - 'build/check-java-test-class.py'
   workflow_dispatch:
 
 permissions:
@@ -25,9 +27,59 @@ permissions:
 jobs:
   unit-test:
     runs-on: ubuntu-latest
+    # A test class belongs in PURE_JAVA_TESTS only if it is pure Java: it never loads
+    # the native library (no CurvineNative calls, no System.loadLibrary) and needs no
+    # running cluster, so it passes on a plain JDK with no Rust build. Add new classes
+    # that meet this rule here. Classes that need JNI or a cluster (for example
+    # LibFsTest, CurvineFileSystemTest, BenchTest, ShellTest) must stay out.
+    env:
+      PURE_JAVA_TESTS: >-
+        CurvineFileSystemLifecycleTest,
+        CurvineFileSystemMkdirsTest,
+        CurvineFileSystemMountCacheKeyTest,
+        CurvineFileSystemRenameTest,
+        CurvineFileSystemToHadoopTest,
+        CurvineFileSystemAppendTest,
+        CurvineFsStatTest,
+        CurvineJavaUtilsTest,
+        CurvineMountClientTest,
+        CurvineNativeLibraryResolverTest,
+        FreeResultTest,
+        MountRequestTest,
+        SetAttrOptsTest,
+        TransferClientTest
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Surefire skips a -Dtest name that matches no class and only fails when none
+      # match, so a renamed, deleted or gutted class would silently stop running.
+      # Fail here instead: the file must exist and the listed class must still
+      # declare a test method. build/check-java-test-class.py ignores comments and
+      # string literals; it is a smoke gate, not a Java parser, and a class whose
+      # tests are all @Ignore'd deliberately passes.
+      - name: Check every listed test class exists and has tests
+        working-directory: curvine-libsdk/java
+        run: |
+          missing=0
+          for cls in ${PURE_JAVA_TESTS//,/ }; do
+            f="src/test/java/io/curvine/$cls.java"
+            if [ ! -f "$f" ]; then
+              echo "::error::$cls is listed in PURE_JAVA_TESTS but $f does not exist"
+              missing=1
+            else
+              rc=0
+              python3 "$GITHUB_WORKSPACE/build/check-java-test-class.py" "$f" "$cls" || rc=$?
+              if [ "$rc" -eq 1 ]; then
+                echo "::error::$cls is listed in PURE_JAVA_TESTS but declares no test method in $f"
+                missing=1
+              elif [ "$rc" -ne 0 ]; then
+                echo "::error::could not check $cls in $f (exit $rc); see the message above"
+                missing=1
+              fi
+            fi
+          done
+          exit "$missing"
 
       - name: Set up JDK 8
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -36,28 +88,6 @@ jobs:
           java-version: '8'
           cache: maven
 
-      # A test class belongs in PURE_JAVA_TESTS only if it is pure Java: it never loads
-      # the native library (no CurvineNative calls, no System.loadLibrary) and needs no
-      # running cluster, so it passes on a plain JDK with no Rust build. Add new classes
-      # that meet this rule here. Classes that need JNI or a cluster (for example
-      # LibFsTest, CurvineFileSystemTest, BenchTest, ShellTest) must stay out.
       - name: Run unit tests
         working-directory: curvine-libsdk/java
-        env:
-          PURE_JAVA_TESTS: >-
-            CurvineFileSystemLifecycleTest,
-            CurvineFileSystemMkdirsTest,
-            CurvineFileSystemMountCacheKeyTest,
-            CurvineFileSystemRenameTest,
-            CurvineFileSystemToHadoopTest,
-            CurvineFileSystemAppendTest,
-            CurvineFsStatTest,
-            CurvineJavaUtilsTest,
-            CurvineMountClientTest,
-            CurvineNativeLibraryResolverTest,
-            ExportJobClientTest,
-            FreeResultTest,
-            LoadJobClientTest,
-            MountRequestTest,
-            SetAttrOptsTest
         run: mvn -B protobuf:compile test -Dtest="$PURE_JAVA_TESTS"

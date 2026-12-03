@@ -331,6 +331,44 @@ impl MountInfo {
     }
 }
 
+/// Whether a mount property key names a secret that read APIs and the CLI must
+/// never echo back. Shared by the master Web API masking and `cv mount` display
+/// so the browser and the terminal see the same redacted view; keeping one
+/// definition means a credential key added for one surface is masked on both.
+pub fn is_sensitive_config_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+
+    // Structural fields that live under the credential namespace but carry no secret.
+    // Showing them is useful (an operator can confirm which role a mount uses) and
+    // safe; anything not listed here still falls through to the patterns below and
+    // is masked.
+    const NON_SECRET: &[&str] = &[
+        "s3.credentials.type",
+        "s3.credentials.role_arn",
+        "s3.credentials.role_session_name",
+        "s3.credentials.external_id",
+        "s3.credentials.disable_config_load",
+        "s3.credentials.disable_ec2_metadata",
+    ];
+    if NON_SECRET.contains(&key.as_str()) {
+        return false;
+    }
+
+    key.contains("credential")
+        || key.contains("secret")
+        || key.contains("token")
+        || key.contains("password")
+        || key.contains("access_key")
+        || key.ends_with(".access")
+        || key.ends_with(".ak")
+        || key.ends_with(".sk")
+        // Credential values consumed by the OpenDAL adapter that do not match the
+        // generic patterns above.
+        || key.contains("api_key")
+        || key.ends_with(".service_account")
+        || key.ends_with(".account_key")
+}
+
 #[derive(Debug, Clone)]
 pub struct MountOptions {
     pub update: bool,
@@ -595,7 +633,8 @@ impl Decode for WriteType {
 #[cfg(test)]
 mod tests {
     use crate::state::{
-        AccessMode, MountInfo, MountOptions, Provider, StorageType, TtlAction, WriteType,
+        is_sensitive_config_key, AccessMode, MountInfo, MountOptions, Provider, StorageType,
+        TtlAction, WriteType,
     };
     use crate::CurvinePath;
     use curvine_codec::{Codec, Decode, Encode, Reader, Writer};
@@ -651,6 +690,45 @@ mod tests {
         assert_eq!(Provider::try_from("cosn").unwrap(), Provider::Cosn);
         assert_eq!(Provider::try_from("oss-hdfs").unwrap(), Provider::OssHdfs);
         assert!(Provider::try_from("nope").is_err());
+    }
+
+    #[test]
+    fn sensitive_mount_keys_are_masked() {
+        for key in [
+            "s3.credentials.access",
+            "s3.credentials.secret",
+            "s3.credentials.token",
+            "s3.session_token",
+            "s3.security_token",
+            "gcs.service_account",
+            "azure.account_key",
+            "fs.adapter.api_key",
+        ] {
+            assert!(is_sensitive_config_key(key), "{key} must be masked");
+        }
+    }
+
+    #[test]
+    fn non_secret_mount_keys_are_not_masked() {
+        for key in [
+            "s3.credentials.type",
+            "s3.credentials.role_arn",
+            "s3.credentials.role_session_name",
+            "s3.credentials.external_id",
+            "s3.credentials.disable_config_load",
+            "s3.credentials.disable_ec2_metadata",
+            "s3.endpoint_url",
+        ] {
+            assert!(!is_sensitive_config_key(key), "{key} must not be masked");
+        }
+    }
+
+    #[test]
+    fn unknown_credential_keys_stay_masked() {
+        // Fail safe: a key the allowlist does not know about is treated as a secret.
+        for key in ["s3.credentials.foo", "s3.credentials.token_v2"] {
+            assert!(is_sensitive_config_key(key), "{key} must stay masked");
+        }
     }
 
     #[test]

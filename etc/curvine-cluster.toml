@@ -110,6 +110,13 @@ meta_dir = "testing/meta"
 # affected. Enable only where the mount RPC is restricted to trusted operators.
 # s3_allow_env_credentials = false
 
+# Web write APIs. The master's Web port has no authentication, so the mutating
+# web routes (POST /api/mounts, DELETE /api/mounts/:mount_id, POST /api/fs/free)
+# are off by default and answer 403 while this flag is false. Enabling this
+# exposes namespace-mutating APIs to anyone who can reach web_port; turn it on
+# only where the Web port is restricted to trusted operators.
+# web_write_enabled = false
+
 # Client session lease. Every client (FUSE, SDK, CLI) registers a session with
 # ClientHeartbeat; a session whose lease lapses is reaped together with the locks
 # and writer markers it owns. client_session_timeout is that lease (default 60s)
