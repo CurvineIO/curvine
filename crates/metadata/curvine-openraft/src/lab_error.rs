@@ -12,10 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeSet;
 use std::io;
 
 use openraft_core::errors::ClientWriteError;
 use openraft_core::errors::Fatal;
+use openraft_core::errors::ForwardReason;
 use openraft_core::errors::ForwardToLeader;
 use openraft_core::errors::Infallible;
 use openraft_core::errors::InitializeError;
@@ -34,6 +36,12 @@ type Config = LabTypeConfig;
 /// openraft returns a different API error for each operation, so this type
 /// classifies them into the kinds a client routes on: retry against the hinted
 /// leader, retry later, or give up.
+///
+/// Classification treats every `ForwardReason` as "retry against the hinted
+/// leader", including `LeadershipTransfer`, whose target may not have
+/// established leadership yet. A client following the hint can bounce once
+/// more in that case; the reason itself stays observable through
+/// [`LabError::forward_reason`].
 #[derive(Debug, thiserror::Error)]
 pub enum LabError {
     /// The raft core stopped: storage failure, panic or shutdown.
@@ -41,12 +49,22 @@ pub enum LabError {
     Raft(#[from] Fatal<Config>),
 
     /// This node cannot serve the request; retry against the hinted leader.
+    ///
+    /// The full [`ForwardToLeader`] is kept, so `leader_id`, `leader_node` and
+    /// `reason` remain available.
     #[error("not leader: {0}")]
     NotLeader(#[source] ForwardToLeader<Config>),
 
     /// No leader is ready yet; retry later.
     #[error("leader not ready")]
     LeaderNotReady,
+
+    /// The leader cannot confirm a write quorum yet; retry later.
+    #[error("quorum not enough: expected {cluster}, answered {got:?}")]
+    QuorumNotEnough {
+        cluster: String,
+        got: BTreeSet<NodeIdOf<Config>>,
+    },
 
     /// Local IO failure.
     #[error(transparent)]
@@ -58,14 +76,6 @@ pub enum LabError {
 }
 
 impl LabError {
-    pub fn raft(error: Fatal<Config>) -> Self {
-        Self::Raft(error)
-    }
-
-    pub fn io(error: io::Error) -> Self {
-        Self::IO(error)
-    }
-
     pub fn not_leader(leader_id: NodeIdOf<Config>, node: LabNode) -> Self {
         Self::NotLeader(ForwardToLeader::new(leader_id, node))
     }
@@ -78,12 +88,19 @@ impl LabError {
         Self::Other(error.to_string())
     }
 
-    pub fn retry_leader(&self) -> bool {
-        matches!(self, Self::NotLeader(_) | Self::LeaderNotReady)
+    /// Routing reason of a forwarded request, if this error carries one.
+    pub fn forward_reason(&self) -> Option<ForwardReason> {
+        match self {
+            Self::NotLeader(error) => Some(error.reason),
+            _ => None,
+        }
     }
 
-    pub fn should_retry(&self) -> bool {
-        self.retry_leader()
+    pub fn retry_leader(&self) -> bool {
+        matches!(
+            self,
+            Self::NotLeader(_) | Self::LeaderNotReady | Self::QuorumNotEnough { .. }
+        )
     }
 }
 
@@ -117,7 +134,11 @@ impl From<LinearizableReadError<Config>> for LabError {
         match value {
             LinearizableReadError::ForwardToLeader(error) => error.into(),
             // The leader cannot confirm a write quorum yet; retrying later may succeed.
-            LinearizableReadError::QuorumNotEnough(_) => Self::LeaderNotReady,
+            // Keep the quorum description for logs and metrics.
+            LinearizableReadError::QuorumNotEnough(error) => Self::QuorumNotEnough {
+                cluster: error.cluster,
+                got: error.got,
+            },
         }
     }
 }
@@ -154,8 +175,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use openraft_core::errors::QuorumNotEnough;
     use openraft_core::type_config::TypeConfigExt;
 
@@ -170,9 +189,20 @@ mod tests {
         let error = LabError::from(forward(2));
 
         assert!(matches!(&error, LabError::NotLeader(f) if f.leader_id == Some(2)));
+        assert_eq!(error.forward_reason(), Some(ForwardReason::NotLeader));
         assert!(error.retry_leader());
-        assert!(error.should_retry());
         assert!(error.to_string().contains("not leader"));
+    }
+
+    #[test]
+    fn leadership_transfer_keeps_its_reason() {
+        let error = LabError::from(forward(2).with_reason(ForwardReason::LeadershipTransfer));
+
+        assert_eq!(
+            error.forward_reason(),
+            Some(ForwardReason::LeadershipTransfer)
+        );
+        assert!(error.retry_leader());
     }
 
     #[test]
@@ -180,6 +210,7 @@ mod tests {
         let error = LabError::from(ForwardToLeader::<Config>::empty());
 
         assert!(matches!(&error, LabError::LeaderNotReady));
+        assert_eq!(error.forward_reason(), None);
         assert!(error.retry_leader());
     }
 
@@ -189,7 +220,6 @@ mod tests {
 
         assert!(matches!(&error, LabError::Raft(_)));
         assert!(!error.retry_leader());
-        assert!(!error.should_retry());
         assert_eq!(error.to_string(), "raft stopped");
     }
 
@@ -230,8 +260,13 @@ mod tests {
             }));
         let error = LabError::from(error);
 
-        assert!(matches!(&error, LabError::LeaderNotReady));
+        assert!(matches!(
+            &error,
+            LabError::QuorumNotEnough { cluster, got }
+                if cluster == "1,2,3" && got == &BTreeSet::from([1, 2])
+        ));
         assert!(error.retry_leader());
+        assert!(error.to_string().contains("1,2,3"));
     }
 
     #[test]
@@ -241,7 +276,7 @@ mod tests {
         )));
 
         assert!(matches!(&error, LabError::Raft(Fatal::StorageError(_))));
-        assert!(!error.should_retry());
+        assert!(!error.retry_leader());
     }
 
     #[test]

@@ -14,8 +14,7 @@
 
 //! Standalone openraft capability lab.
 //!
-//! The crate is a workspace member but intentionally excluded from
-//! `default-members`, so normal workspace builds do not compile it.
+//! Built as part of the default workspace members.
 
 mod lab_error;
 pub use lab_error::LabError;

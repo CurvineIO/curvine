@@ -31,7 +31,6 @@ members = [
     "crates/adapters/curvine-rocksdb",
     "crates/adapters/curvine-service-discovery",
     "crates/metadata/curvine-raft",
-    # Opt-in openraft capability lab; not part of default-members.
     "crates/metadata/curvine-openraft",
     "crates/adapters/curvine-storage-local",
     "crates/adapters/curvine-storage-spdk",
@@ -90,6 +89,7 @@ default-members = [
     "crates/core/curvine-io",
     "crates/adapters/curvine-service-discovery",
     "crates/metadata/curvine-raft",
+    "crates/metadata/curvine-openraft",
     "crates/adapters/curvine-storage-local",
     "crates/server/curvine-data-transfer",
     "curvine-mds",

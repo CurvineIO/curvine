@@ -34,7 +34,7 @@ impl LabNode {
 
 impl fmt::Display for LabNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&format!("{}:{}", self.hostname, self.port))
+        write!(f, "{}:{}", self.hostname, self.port)
     }
 }
 
