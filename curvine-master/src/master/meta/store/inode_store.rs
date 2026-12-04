@@ -898,7 +898,8 @@ impl InodeStore {
 
     /// Reads the inodes column family with one thread per id range. Ranges are
     /// disjoint and ordered, so concatenating their files keeps them sorted by
-    /// id for the binary search in the tree build.
+    /// id for the binary search in the tree build. A negative id breaks that:
+    /// keys are big-endian, so it scans after every positive id.
     fn load_inodes(&self) -> CommonResult<LoadedInodes> {
         let Some((first, last)) = self.store.inode_id_bounds()? else {
             return Ok((HashMap::new(), Vec::new()));
@@ -932,6 +933,9 @@ impl InodeStore {
         for (part_dirs, part_files) in parts {
             dirs.extend(part_dirs);
             files.extend(part_files);
+        }
+        if !files.is_sorted_by_key(|(id, _)| *id) {
+            files.sort_unstable_by_key(|(id, _)| *id);
         }
         Ok((dirs, files))
     }
@@ -1909,6 +1913,37 @@ mod tests {
         // Every file carries a TTL; directories do not.
         assert_eq!(store.get_ttl_bucket_list().total_inodes(), 900);
 
+        Ok(())
+    }
+
+    // Big-endian keys scan a negative id after every positive one, so the file
+    // records leave the scan out of numeric order. Every file must still be
+    // found, not repaired away as an orphan.
+    #[test]
+    fn create_tree_finds_files_with_negative_ids() -> CommonResult<()> {
+        let store = new_store("negative-ids")?;
+        let root = FsDir::create_root();
+        let ids = [-2i64, -1, 1_001, 1_002];
+        {
+            let mut batch = store.new_batch();
+            batch.write_inode(&root)?;
+            for id in ids {
+                let name = format!("f{id}");
+                batch.write_inode(&ttl_file(&name, id, 60_000))?;
+                batch.add_child(ROOT_INODE_ID, &name, id)?;
+            }
+            batch.commit()?;
+        }
+
+        let (_, restored) = store.create_tree()?;
+        let mut names: Vec<&str> = restored.children().into_iter().map(|c| c.name()).collect();
+        names.sort();
+        assert_eq!(names, vec!["f-1", "f-2", "f1001", "f1002"]);
+        assert_eq!(store.get_file_counts(), (0, 4));
+
+        // The edges survive: a second restore sees the same files.
+        let (_, again) = store.create_tree()?;
+        assert_eq!(again.children().len(), 4);
         Ok(())
     }
 
