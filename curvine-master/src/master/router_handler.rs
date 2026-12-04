@@ -2094,6 +2094,41 @@ worker_num{tag=\"lost\"} 1
     }
 
     #[tokio::test]
+    async fn umount_resolves_a_raw_spelling_stored_through_the_rpc_path() {
+        use curvine_runtime::common::Utils;
+        let handler = test_handler(true, true);
+
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/umount-raw-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The RPC Mount handler hands the caller's cv_path to the manager
+        // untouched; storage must still key on the canonical spelling.
+        let opts = MountOptions::builder().build();
+        handler
+            .mount_manager
+            .mount(None, "/web-umount-raw/", &format!("file://{dir}"), &opts)
+            .unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-umount-raw").unwrap())
+            .unwrap()
+            .is_some());
+
+        // The raw spelling resolves through umount too.
+        let _ = call_umount(&handler, umount_by_path("/web-umount-raw/"))
+            .await
+            .unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-umount-raw").unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn umount_rejects_missing_mount() {
         let handler = test_handler(true, true);
         let err = call_umount(&handler, umount_by_path("/no-such-mount"))
