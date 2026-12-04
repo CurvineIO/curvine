@@ -35,6 +35,7 @@ jobs:
     env:
       PURE_JAVA_TESTS: >-
         CurvineFileSystemLifecycleTest,
+        CurvineFilesystemProviderTest,
         CurvineFileSystemMkdirsTest,
         CurvineFileSystemMountCacheKeyTest,
         CurvineFileSystemRenameTest,
@@ -45,6 +46,7 @@ jobs:
         CurvineMountClientTest,
         CurvineNativeLibraryResolverTest,
         FreeResultTest,
+        HdfsProxyFileSystemTest,
         MountRequestTest,
         SetAttrOptsTest,
         TransferClientTest
