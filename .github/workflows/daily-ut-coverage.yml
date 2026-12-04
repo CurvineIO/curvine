@@ -12,6 +12,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep the unittest build small enough that the subsequent instrumented
+  # coverage build fits on a standard runner disk (#2719).
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   daily-ut-coverage:
