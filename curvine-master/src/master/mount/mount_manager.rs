@@ -220,7 +220,8 @@ impl MountManager {
     }
 
     pub fn umount(&self, cv_path: &str) -> FsResult<()> {
-        self.mount_table.umount(cv_path)
+        let path = Path::from_str(cv_path)?;
+        self.mount_table.umount(path.path())
     }
 
     pub fn unmount_by_id(&self, id: u32) -> FsResult<()> {

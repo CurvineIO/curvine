@@ -2068,6 +2068,32 @@ worker_num{tag=\"lost\"} 1
     }
 
     #[tokio::test]
+    async fn umount_accepts_a_non_canonical_path_spelling() {
+        use curvine_runtime::common::Utils;
+        let handler = test_handler(true, true);
+
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/umount-slash-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut req = mount_request("/web-umount-slash", &format!("file://{dir}"));
+        req.check_path_consist = Some(false);
+        let _ = call_mount(&handler, req).await.unwrap();
+
+        // The mount table keys on the canonical path; a trailing/doubled slash
+        // spelling must still resolve to the same entry as `mount`/`free` do.
+        let _ = call_umount(&handler, umount_by_path("/web-umount-slash///"))
+            .await
+            .unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-umount-slash").unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn umount_rejects_missing_mount() {
         let handler = test_handler(true, true);
         let err = call_umount(&handler, umount_by_path("/no-such-mount"))
