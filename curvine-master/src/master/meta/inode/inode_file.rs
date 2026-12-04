@@ -365,6 +365,9 @@ impl InodeFile {
         client_name: impl AsRef<str>,
         only_flush: bool,
     ) -> FsResult<()> {
+        if len > MAX_FILE_SIZE {
+            return err_ext!(FsError::file_too_large(len));
+        }
         for block in commit_blocks {
             let meta = self.search_block_mut_check(block.block_id)?;
             meta.commit(block);

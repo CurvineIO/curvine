@@ -4696,6 +4696,15 @@ mod tests {
                 ufs_status.nlink = 0;
                 let attr = fs.attr_for_status(ufs_ino, &ufs_status).unwrap();
                 assert_eq!(attr.nlink, 1, "UFS-origin rows keep the 0 -> 1 clamp");
+
+                // A buffered UFS open (and the read-only CREATE path) repoints
+                // `status.id` at the FUSE ino before keep_cache; the synthetic
+                // id must not turn the still-linked file into nlink 0.
+                let mut opened = ufs_status.clone();
+                opened.id = ufs_ino as i64;
+                fs.state.keep_cache(ufs_ino, &opened);
+                let attr = fs.attr_for_status(ufs_ino, &opened).unwrap();
+                assert_eq!(attr.nlink, 1, "UFS open must not report nlink 0");
             });
         }
     }

@@ -14,16 +14,16 @@
 
 use curvine_config::{ClusterConf, MasterConf};
 use curvine_core_error::CommonResult;
-use curvine_error::FsError;
+use curvine_error::{FsError, MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 use curvine_fs_api::RpcCode;
 use curvine_fs_api::{CurvineURI, Path};
 use curvine_model::MountOptions;
 use curvine_model::ProtoUtils;
 use curvine_model::{
     BlockLocation, BlockReportInfo, BlockReportList, BlockReportStatus, ClientAddress, CommitBlock,
-    CreateFileOpts, CreateFileOptsBuilder, DeleteResult, FileAllocOpts, HeartbeatStatus,
-    LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress, WorkerCommand,
-    WorkerInfo, WorkerStatus, WriteType,
+    CreateFileOpts, CreateFileOptsBuilder, DeleteResult, ExtendedBlock, FileAllocOpts, FileType,
+    HeartbeatStatus, LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress,
+    WorkerCommand, WorkerInfo, WorkerStatus, WriteType,
 };
 use curvine_model::{OpenFlags, RenameFlags, SetAttrOptsBuilder};
 use curvine_proto::{
@@ -4047,6 +4047,56 @@ fn resize_rejects_extreme_file_size() {
 
     let status = fs.file_status("/extreme.log").unwrap();
     assert_eq!(status.len, 0);
+}
+
+#[test]
+fn append_past_block_cap_is_rejected() {
+    let _serial = master_fs_test_serial();
+    let fs = new_fs(true, "block-cap-append");
+    let block_size = 1 << 20; // 1 MiB keeps the 262144-block cap at 256 GiB
+    let opts = CreateFileOptsBuilder::new().block_size(block_size).build();
+    fs.create_with_opts(
+        "/cap.log",
+        opts,
+        OpenFlags::new_create().set_overwrite(true),
+    )
+    .unwrap();
+
+    let cap_len = MAX_FILE_BLOCKS * block_size;
+    let file_id = fs.file_status("/cap.log").unwrap().id;
+    fs.resize("/cap.log", FileAllocOpts::with_truncate(cap_len))
+        .unwrap();
+
+    // One append would need block 262145; the resize guard must not be the only
+    // enforcement point for ordinary writes.
+    let last_id = InodeId::create_block_id(file_id, MAX_FILE_BLOCKS - 1).unwrap();
+    let last = ExtendedBlock::new(last_id, block_size, StorageType::Disk, FileType::File);
+    let err = fs
+        .add_block(
+            "/cap.log",
+            None,
+            ClientAddress::default(),
+            vec![],
+            vec![],
+            cap_len,
+            Some(last),
+        )
+        .unwrap_err();
+    assert!(matches!(err, FsError::InvalidFileSize(_)));
+
+    // A client length beyond the cap must be rejected before commit mutations.
+    let err = fs
+        .complete_file(
+            "/cap.log",
+            None,
+            MAX_FILE_SIZE + block_size,
+            vec![],
+            "",
+            false,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, FsError::InvalidFileSize(_)));
 }
 
 #[test]

@@ -1346,6 +1346,44 @@ mod test {
         assert_eq!(survivor_path, "/lnk", "{survivor_path}");
     }
 
+    /// Rename over one of three hard links, then unlink the one the survivor
+    /// was repointed to: the canonical path must still name a real link.
+    #[test]
+    fn rename_over_then_unlink_keeps_survivor_path_real() {
+        let mut t = DirTree::default();
+        let a = t
+            .lookup(FUSE_ROOT_ID, "a", file_st("a", 0), true)
+            .unwrap()
+            .ino;
+        let mut st = file_st("b", a as i64);
+        st.nlink = 2;
+        t.link(a, FUSE_ROOT_ID, "b", st).unwrap();
+        let mut st = file_st("c", a as i64);
+        st.nlink = 3;
+        t.link(a, FUSE_ROOT_ID, "c", st).unwrap();
+        let src = t
+            .lookup(FUSE_ROOT_ID, "x", file_st("x", 0), true)
+            .unwrap()
+            .ino;
+
+        t.rename(FUSE_ROOT_ID, "x", FUSE_ROOT_ID, "a").unwrap();
+        assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("a")), Some(src));
+        let after_rename = t.get_path(a).unwrap().full_path().to_string();
+        assert_ne!(after_rename, "/a", "survivor must leave the replaced name");
+
+        let repointed_name = after_rename.trim_start_matches('/').to_string();
+        t.unlink(FUSE_ROOT_ID, &repointed_name, true).unwrap();
+
+        let survivor_path = t.get_path(a).unwrap().full_path().to_string();
+        assert_ne!(survivor_path, "/a", "{survivor_path}");
+        let name = survivor_path.trim_start_matches('/');
+        assert_eq!(
+            t.get_ino(FUSE_ROOT_ID, Some(name)),
+            Some(a),
+            "canonical {survivor_path} must resolve to the survivor"
+        );
+    }
+
     /// Hard links must not rewrite the inode's canonical parent/name; get_path
     /// needs a stable source path for subsequent linkat calls.
     #[test]

@@ -155,7 +155,10 @@ impl NodeState {
     pub fn master_backed_nlink(&self, ino: u64) -> Option<u32> {
         self.dir_read()
             .get_inode(ino, None)
-            .filter(|inode| inode.master_id.is_some())
+            // A buffered UFS open rewrites `status.id` to the FUSE ino before
+            // `keep_cache`, which records that synthetic id as `master_id`.
+            // Only an actually unlinked inode may override the UFS nlink clamp.
+            .filter(|inode| inode.master_id.is_some() && inode.is_unlinked())
             .map(|inode| inode.nlink)
     }
 

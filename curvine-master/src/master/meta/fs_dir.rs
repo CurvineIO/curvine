@@ -24,6 +24,7 @@ use curvine_config::ClusterConf;
 use curvine_core_error::{err_box, err_ext, try_option, CommonResult};
 use curvine_error::FsError;
 use curvine_error::FsResult;
+use curvine_error::{MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 use curvine_model::{
     BlockLocation, CommitBlock, CreateFileOpts, ExtendedBlock, FileAllocOpts, FileLock, FileStatus,
     FreeResult, LeaderSnapshotInfo, ListOptions, ListResult, MkdirOpts, MountInfo, RenameFlags,
@@ -1035,6 +1036,13 @@ impl FsDir {
         file_len: i64,
     ) -> FsResult<ExtendedBlock> {
         let file = inode.as_file_mut()?;
+
+        // Writes append one block at a time, so the resize guard alone would let
+        // a file truncated to the block cap grow past it. Reject before the
+        // completion/add mutations so the inode stays a legal journal entry.
+        if file.blocks.len() as i64 >= MAX_FILE_BLOCKS || file_len >= MAX_FILE_SIZE {
+            return err_ext!(FsError::file_too_large(file_len));
+        }
 
         let new_block_id = file.next_block_id()?;
 
