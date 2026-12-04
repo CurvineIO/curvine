@@ -130,25 +130,31 @@ async fn supervise_workers(
     }
 }
 
+/// How a bounded drain of `run_all` ended.
+#[derive(Debug)]
+enum Drained {
+    /// `run_all` finished within the grace window.
+    Completed(CommonResult<()>),
+    /// The grace window expired and the workers had to be force-cancelled.
+    /// The result keeps any real failure a worker reported while being cancelled.
+    Forced(CommonResult<()>),
+}
+
 /// Graceful window first, then a persistent force signal; resources are only
-/// released by the caller once `run_all` has joined every worker.
-async fn drain_after_device_lost(
+/// released by the caller once `run_all` has joined every worker. `reason` names
+/// what started the teardown, for the log.
+async fn drain_run_all(
     run_all: &mut tokio::task::JoinHandle<CommonResult<()>>,
     force_tx: &watch::Sender<bool>,
-    event: DeviceLostEvent,
+    reason: &str,
     grace: Duration,
     warn_interval: Duration,
-) -> CommonResult<()> {
+) -> Drained {
     match tokio::time::timeout(grace, &mut *run_all).await {
-        Ok(joined) => {
-            return session_exit_result(DeviceLostTeardown::Completed(flatten_run_all_result(
-                joined,
-            )))
-        }
+        Ok(joined) => return Drained::Completed(flatten_run_all_result(joined)),
         Err(_) => warn!(
             "fuse session did not drain within {:?} after {}; forcing worker cancellation",
-            grace,
-            event.describe()
+            grace, reason
         ),
     }
 
@@ -157,15 +163,68 @@ async fn drain_after_device_lost(
     loop {
         tokio::select! {
             joined = &mut *run_all => {
-                return session_exit_result(DeviceLostTeardown::Forced {
-                    worker_result: flatten_run_all_result(joined),
-                    event,
-                });
+                return Drained::Forced(flatten_run_all_result(joined));
             }
             _ = tokio::time::sleep(warn_interval) => {
                 warn!("fuse workers are still draining after a forced cancel; keeping mounts alive");
             }
         }
+    }
+}
+
+async fn drain_after_device_lost(
+    run_all: &mut tokio::task::JoinHandle<CommonResult<()>>,
+    force_tx: &watch::Sender<bool>,
+    event: DeviceLostEvent,
+    grace: Duration,
+    warn_interval: Duration,
+) -> CommonResult<()> {
+    let teardown =
+        match drain_run_all(run_all, force_tx, &event.describe(), grace, warn_interval).await {
+            Drained::Completed(result) => DeviceLostTeardown::Completed(result),
+            Drained::Forced(worker_result) => DeviceLostTeardown::Forced {
+                worker_result,
+                event,
+            },
+        };
+    session_exit_result(teardown)
+}
+
+/// Bounded teardown for SIGTERM and SIGUSR1: the same grace-then-force drain as
+/// the device-lost path, so a worker that never observes shutdown cannot keep
+/// the signal arm waiting forever. `signal` names the signal for the log and
+/// the error.
+async fn drain_after_signal(
+    run_all: &mut tokio::task::JoinHandle<CommonResult<()>>,
+    force_tx: &watch::Sender<bool>,
+    signal: &'static str,
+    grace: Duration,
+    warn_interval: Duration,
+) -> Drained {
+    drain_run_all(
+        run_all,
+        force_tx,
+        &format!("{} was received", signal),
+        grace,
+        warn_interval,
+    )
+    .await
+}
+
+/// Decide what a signal teardown reports. A forced teardown is always an error:
+/// the session did not stop on its own, and a worker error raised while it was
+/// being cancelled stays the reported cause.
+fn signal_exit_result(drained: Drained, signal: &'static str, grace: Duration) -> CommonResult<()> {
+    match drained {
+        Drained::Completed(result) => result,
+        Drained::Forced(Err(err)) => {
+            curvine_core_error::err_box!("{} teardown was forced: {}", signal, err)
+        }
+        Drained::Forced(Ok(())) => curvine_core_error::err_box!(
+            "{} teardown was forced: workers did not stop within {:?}",
+            signal,
+            grace
+        ),
     }
 }
 
@@ -227,6 +286,10 @@ fn flatten_run_all_result(
 /// How long a session may take to drain after the device disappeared before its
 /// workers are aborted and the loss is reported as an error.
 const DEVICE_LOST_TEARDOWN_GRACE: Duration = Duration::from_secs(10);
+
+/// How long SIGTERM / SIGUSR1 wait for the workers to stop before they are
+/// force-cancelled. Same window as the device-lost path.
+const SIGNAL_TEARDOWN_GRACE: Duration = Duration::from_secs(10);
 
 /// How often a forced teardown logs that workers are still draining. Resources
 /// are kept alive until they are joined; the supervisor decides when to kill.
@@ -491,8 +554,18 @@ impl<T: FileSystem> FuseSession<T> {
 
                 let _ = shutdown_once.record(ShutdownCause::TermSignal);
                 let _ = self.shutdown_tx.send(true);
-                // A real worker failure during shutdown still fails the session.
-                flatten_run_all_result(run_all_handle.await)
+                // A real worker failure during shutdown still fails the session,
+                // and a worker that never stops is force-cancelled after the grace
+                // window instead of keeping the process alive.
+                let drained = drain_after_signal(
+                    &mut run_all_handle,
+                    &force_tx,
+                    "SIGTERM",
+                    SIGNAL_TEARDOWN_GRACE,
+                    FORCE_WARN_INTERVAL,
+                )
+                .await;
+                signal_exit_result(drained, "SIGTERM", SIGNAL_TEARDOWN_GRACE)
             }
 
             signal_result = SignalWatch::wait_one(SignalKind::User1) => {
@@ -510,7 +583,25 @@ impl<T: FileSystem> FuseSession<T> {
                 // state_persist_total{status}).
                 let _ = shutdown_once.record(ShutdownCause::User1Persist);
                 let _ = self.shutdown_tx.send(true);
-                match flatten_run_all_result(run_all_handle.await) {
+                //
+                // Persist only a state that quiesced on its own. When the workers had
+                // to be force-cancelled, in-flight requests were aborted mid-way, so
+                // the snapshot could pair a handle with a half-finished operation;
+                // restoring that is worse than a clean remount, so it is skipped.
+                let drained = drain_after_signal(
+                    &mut run_all_handle,
+                    &force_tx,
+                    "SIGUSR1",
+                    SIGNAL_TEARDOWN_GRACE,
+                    FORCE_WARN_INTERVAL,
+                )
+                .await;
+                if matches!(drained, Drained::Forced(_)) {
+                    error!(
+                        "SIGUSR1 teardown had to be forced; refusing to persist state captured after a forced cancel"
+                    );
+                }
+                match signal_exit_result(drained, "SIGUSR1", SIGNAL_TEARDOWN_GRACE) {
                     Err(e) => {
                         error!(
                             "run_all failed during SIGUSR1 shutdown; refusing to persist state: {:?}",
@@ -1114,7 +1205,10 @@ mod device_lost_tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod teardown_orchestration_tests {
-    use super::{drain_after_device_lost, supervise_workers, DeviceLostEvent, RunCleanupGuard};
+    use super::{
+        drain_after_device_lost, drain_after_signal, signal_exit_result, supervise_workers,
+        DeviceLostEvent, Drained, RunCleanupGuard,
+    };
     use crate::FuseError;
     use curvine_core_error::CommonError;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1273,6 +1367,98 @@ mod teardown_orchestration_tests {
             started.elapsed() < Duration::from_secs(2),
             "the forced path must be bounded"
         );
+    }
+
+    /// Stand-in for `run_all` whose workers ignore the graceful request: it only
+    /// exits once the force signal is set.
+    fn stalled_run_all() -> (
+        JoinHandle<curvine_core_error::CommonResult<()>>,
+        watch::Sender<bool>,
+    ) {
+        let (force_tx, mut force_rx) = watch::channel(false);
+        let run_all = tokio::spawn(async move {
+            while !*force_rx.borrow() {
+                if force_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+            Ok::<(), CommonError>(())
+        });
+        (run_all, force_tx)
+    }
+
+    #[tokio::test]
+    async fn a_signal_teardown_forces_a_worker_that_never_stops() {
+        let (mut run_all, force_tx) = stalled_run_all();
+        let grace = Duration::from_millis(50);
+
+        let started = std::time::Instant::now();
+        let drained = drain_after_signal(
+            &mut run_all,
+            &force_tx,
+            "SIGTERM",
+            grace,
+            Duration::from_millis(20),
+        )
+        .await;
+        let err = signal_exit_result(drained, "SIGTERM", grace)
+            .expect_err("a forced SIGTERM teardown must fail");
+
+        assert!(err.to_string().contains("SIGTERM"), "got: {err}");
+        assert!(err.to_string().contains("forced"), "got: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the signal arm must be bounded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forced_signal_teardown_keeps_the_worker_error() {
+        let (force_tx, mut force_rx) = watch::channel(false);
+        let mut run_all: JoinHandle<curvine_core_error::CommonResult<()>> =
+            tokio::spawn(async move {
+                while !*force_rx.borrow() {
+                    if force_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Err::<(), CommonError>(std::io::Error::other("sender failed").into())
+            });
+        let grace = Duration::from_millis(50);
+
+        let drained = drain_after_signal(
+            &mut run_all,
+            &force_tx,
+            "SIGUSR1",
+            grace,
+            Duration::from_millis(20),
+        )
+        .await;
+
+        assert!(matches!(drained, Drained::Forced(_)));
+        let err = signal_exit_result(drained, "SIGUSR1", grace).expect_err("must fail");
+        assert!(err.to_string().contains("sender failed"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_clean_signal_teardown_is_not_forced() {
+        let (force_tx, _force_rx) = watch::channel(false);
+        let mut run_all: JoinHandle<curvine_core_error::CommonResult<()>> =
+            tokio::spawn(async { Ok::<(), CommonError>(()) });
+        let grace = Duration::from_secs(2);
+
+        let drained = drain_after_signal(
+            &mut run_all,
+            &force_tx,
+            "SIGTERM",
+            grace,
+            Duration::from_millis(20),
+        )
+        .await;
+
+        assert!(matches!(drained, Drained::Completed(Ok(()))));
+        assert!(signal_exit_result(drained, "SIGTERM", grace).is_ok());
+        assert!(!*force_tx.borrow(), "a clean teardown must not set force");
     }
 
     #[tokio::test]
