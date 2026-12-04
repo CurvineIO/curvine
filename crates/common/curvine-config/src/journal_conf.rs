@@ -411,7 +411,11 @@ impl Default for JournalConf {
 
             conn_size: 1,
 
-            raft_tick_interval_ms: 1000,
+            // Elections after 3-9 s, heartbeats every 0.9 s. Shorter ticks let a
+            // leader stall of ~1-2 s (fsync jitter, CPU throttling) trigger an
+            // election, and a Curvine election is expensive: the old leader
+            // reinstalls its snapshot and in-memory job state moves.
+            raft_tick_interval_ms: 300,
             raft_election_tick: 10,
             raft_heartbeat_tick: 3,
             raft_min_election_ticks: 10,
