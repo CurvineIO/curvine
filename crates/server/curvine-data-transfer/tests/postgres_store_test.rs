@@ -182,6 +182,115 @@ fn postgres_migrates_v1_and_reopens_without_rewriting_legacy_rows() {
 }
 
 #[test]
+fn postgres_ancestor_conflicts_preserve_path_and_request_semantics() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let deep = "/data/a_b%/2026/12/02/shard/part/clip/file";
+    let mut root = transfer_job("root", "/");
+    root.state = TransferState::Completed;
+    store.create_or_get_by_request_id_checked(root).unwrap();
+    let parent = transfer_job("parent", "/data/a_b%");
+    store
+        .create_or_get_by_request_id_checked(parent.clone())
+        .unwrap();
+    let find = |path: &str, request: &str| {
+        store
+            .find_conflicting_active_transfer(path, &parent.submitter, request)
+            .unwrap()
+            .map(|job| job.job_id)
+    };
+    assert_eq!(find(deep, "other"), Some(parent.job_id.clone()));
+    assert_eq!(find(deep, &parent.client_request_id), None);
+    assert_eq!(find("/data/a_b%2/child", "other"), None);
+    assert_eq!(find("/", "other"), Some(parent.job_id));
+
+    // Seed overlapping active ancestors to check which conflict is reported.
+    // Normal submissions reject this combination.
+    let mut db = admin_client(&url).unwrap();
+    let active_root = transfer_job("root", "/");
+    db.execute(
+        "update transfer_jobs set state = $1, record_json = $2 where job_id = $3",
+        &[
+            &(active_root.state as i32),
+            &serde_json::to_string(&active_root).unwrap(),
+            &active_root.job_id,
+        ],
+    )
+    .unwrap();
+    assert_eq!(find(deep, "other"), Some(active_root.job_id));
+}
+
+#[test]
+fn postgres_gate_metric_counts_submit_and_acquire() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let count = |operation: &str| -> u64 {
+        let prefix = format!(
+            "transfer_postgres_gate_acquire_duration_us_count{{operation=\"{operation}\"}} "
+        );
+        curvine_metrics::Metrics::text_output()
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .map_or(0, |value| value.parse().unwrap())
+    };
+    let submits = count("submit");
+    let acquires = count("acquire");
+    store
+        .create_or_get_by_request_id_checked(transfer_job("parent", "/a"))
+        .unwrap();
+    assert!(matches!(
+        store.create_or_get_by_request_id_checked(transfer_job("child", "/a/b")),
+        Err(curvine_error::FsError::TransferTargetConflict(_))
+    ));
+    store
+        .acquire_runnable_transfer("worker", 60_000, 2, 1)
+        .unwrap()
+        .unwrap();
+    // Other test threads may also increment these process-wide histograms.
+    assert!(count("submit") >= submits + 2);
+    assert!(count("acquire") > acquires);
+}
+
+#[test]
+fn postgres_concurrent_parent_and_child_only_admit_one_job() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let peer = PostgresTransferStore::open(&url).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let parent = transfer_job("parent", "/a/b/c/d/e/f/g/h");
+    let child = transfer_job("child", "/a/b/c/d/e/f/g/h/i/j");
+    let submit = |store: &PostgresTransferStore, job| {
+        barrier.wait();
+        store.create_or_get_by_request_id_checked(job)
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| submit(&store, parent));
+        let second = submit(&peer, child);
+        (first.join().unwrap(), second)
+    });
+    let winner = match (a, b) {
+        (Ok(job), Err(curvine_error::FsError::TransferTargetConflict(_)))
+        | (Err(curvine_error::FsError::TransferTargetConflict(_)), Ok(job)) => job,
+        other => panic!("expected one committed job and one path conflict: {other:?}"),
+    };
+    assert_eq!(store.count_active_transfers().unwrap(), 1);
+    // Replay after the losing transaction has rolled back.
+    assert_eq!(
+        peer.create_or_get_by_request_id_checked(winner.clone())
+            .unwrap()
+            .job_id,
+        winner.job_id
+    );
+}
+
+#[test]
 fn postgres_store_persists_transfer_lifecycle() {
     let Some((url, _schema)) = test_store_url() else {
         eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping PostgreSQL store test");
