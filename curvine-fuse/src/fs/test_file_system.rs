@@ -158,4 +158,10 @@ impl FileSystem for TestFileSystem {
 
         Ok(attr)
     }
+
+    // This filesystem keeps no cached state, so a reload has nothing to put in
+    // the state file and nothing to restore from it.
+    async fn restore(&self, _reader: &mut curvine_fs_api::StateReader) -> FuseResult<()> {
+        Ok(())
+    }
 }

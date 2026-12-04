@@ -215,6 +215,63 @@ impl Drop for RunCleanupGuard {
     }
 }
 
+/// Deletes the state file this process created for a reload unless the
+/// successor was started.
+///
+/// A persist can fail after the file exists (a write error such as `ENOSPC`, a
+/// failing fd setup, a spawn that never happens). Nothing else would ever read
+/// or remove that file, so the guard removes it on every failure path. Once
+/// `reload_param` returns, the file is the child's only input: `hand_over`
+/// keeps it alive until the successor's restore finishes with it.
+struct PersistStateFile {
+    path: String,
+    handed_over: bool,
+}
+
+impl PersistStateFile {
+    fn new(path: String) -> Self {
+        Self {
+            path,
+            handed_over: false,
+        }
+    }
+
+    /// The successor owns the file from here on; it removes it after restoring.
+    fn hand_over(&mut self) {
+        self.handed_over = true;
+    }
+}
+
+impl Drop for PersistStateFile {
+    fn drop(&mut self) {
+        if self.handed_over {
+            return;
+        }
+        if let Err(e) = remove_state_file(&self.path) {
+            warn!(
+                "persist: failed to remove the state file of a failed reload, path={}, err={}",
+                self.path, e
+            );
+        }
+    }
+}
+
+/// Removes a state file that is no longer needed, reporting the removal.
+///
+/// The caller decides whether a failure is fatal: a leftover file wastes space,
+/// but it must never cost a running mount.
+fn remove_state_file(path: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            info!("removed fuse state file, path={}", path);
+            Ok(())
+        }
+        // Already gone: another actor cleaned it up, the goal is reached.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn close_out_health<F: FnOnce(bool)>(enabled: bool, set_health: F) {
     if enabled {
         set_health(false);
@@ -793,6 +850,8 @@ impl<T: FileSystem> FuseSession<T> {
 
     async fn persist_inner(&self, mnts: Vec<FuseMnt>, enabled: bool) -> CommonResult<()> {
         let mut writer = StateWriter::create_private(self.state_file())?;
+        // The file exists from here on; every early return below must delete it.
+        let mut state_file = PersistStateFile::new(writer.path().to_owned());
         let ts = TimeSpent::new();
         info!("persist: task started, path={}", writer.path());
 
@@ -848,6 +907,8 @@ impl<T: FileSystem> FuseSession<T> {
         let mut env = HashMap::new();
         env.insert(Self::STATE_PATH.to_owned(), writer.path().to_owned());
         CommonUtils::reload_param(env)?;
+        // The successor is running: it deletes the file once its restore succeeds.
+        state_file.hand_over();
 
         Ok(())
     }
@@ -862,6 +923,17 @@ impl<T: FileSystem> FuseSession<T> {
                 STATE_STATUS_ERROR
             };
             FuseMetrics::with(|m| m.record_state_total(false, status));
+        }
+        // The state file only exists for the duration of a reload. A failure
+        // keeps it: it is the old process's only record and the mount is gone.
+        // A removal failure must not fail the restore: the session is serving.
+        if result.is_ok() {
+            if let Err(e) = remove_state_file(file) {
+                warn!(
+                    "restore: restored successfully but the state file could not be removed, path={}, err={}",
+                    file, e
+                );
+            }
         }
         result
     }
@@ -1033,6 +1105,134 @@ mod cleanup_guard_tests {
         set.set(None);
         super::close_out_health(false, |h| set.set(Some(h)));
         assert_eq!(set.get(), None, "disabled => does not touch health");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod state_file_lifecycle_tests {
+    use super::remove_state_file;
+    use crate::fs::TestFileSystem;
+    use crate::session::FuseSession;
+    use curvine_config::FuseConf;
+    use curvine_fs_api::StateWriter;
+    use curvine_runtime::common::Utils;
+    use curvine_sys::RawIO;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    fn state_file_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "curvine-state-{label}-{}-{:016x}.data",
+            std::process::id(),
+            Utils::rand_id()
+        ))
+    }
+
+    fn write_state_file(path: &Path, fds: &HashMap<RawIO, String>) {
+        let mut writer = StateWriter::create_private(path.to_string_lossy()).unwrap();
+        writer.write_struct(fds).unwrap();
+        writer.flush().unwrap();
+    }
+
+    fn test_conf() -> FuseConf {
+        // Keep the process-global metrics untouched in unit tests.
+        FuseConf {
+            metrics_enabled: false,
+            ..Default::default()
+        }
+    }
+
+    // A persist that fails before the successor runs owns the file it created.
+    #[test]
+    fn failed_persist_guard_removes_the_state_file() {
+        let path = state_file_path("persist-failed");
+        write_state_file(&path, &HashMap::new());
+        assert!(path.exists());
+
+        {
+            let _guard = super::PersistStateFile::new(path.to_string_lossy().to_string());
+        }
+
+        assert!(
+            !path.exists(),
+            "a persist that never started a successor must delete its state file"
+        );
+    }
+
+    // A successful spawn hands the file to the successor, which removes it.
+    #[test]
+    fn handed_over_guard_keeps_the_state_file() {
+        let path = state_file_path("persist-handover");
+        write_state_file(&path, &HashMap::new());
+
+        {
+            let mut guard = super::PersistStateFile::new(path.to_string_lossy().to_string());
+            guard.hand_over();
+        }
+
+        assert!(
+            path.exists(),
+            "the successor still needs the file, so the spawner must not remove it"
+        );
+        remove_state_file(&path.to_string_lossy()).unwrap();
+    }
+
+    #[test]
+    fn remove_of_a_missing_state_file_is_not_an_error() {
+        let path = state_file_path("missing");
+
+        assert!(remove_state_file(&path.to_string_lossy()).is_ok());
+    }
+
+    // The successor removes the file once it serves from the restored state.
+    #[tokio::test]
+    async fn successful_restore_removes_the_state_file() {
+        let path = state_file_path("restore-ok");
+        let mut pipe_fds: [RawIO; 2] = [0; 2];
+        // SAFETY: pipe(2) writes two descriptors into a buffer of that size.
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let mut fds = HashMap::new();
+        fds.insert(pipe_fds[0], path.to_string_lossy().to_string());
+        write_state_file(&path, &fds);
+
+        let conf = test_conf();
+        let fs = TestFileSystem::new(conf.clone());
+        let mnts = FuseSession::<TestFileSystem>::restore(&path.to_string_lossy(), &conf, &fs)
+            .await
+            .expect("restore must succeed with an inherited fd");
+
+        assert!(
+            !path.exists(),
+            "a successful restore must remove the state file"
+        );
+
+        drop(mnts);
+        for fd in pipe_fds {
+            // SAFETY: the descriptors were created above and are still open.
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    // A failed restore is the only record of the old process: keep it.
+    #[tokio::test]
+    async fn failed_restore_keeps_the_state_file() {
+        let path = state_file_path("restore-failed");
+        write_state_file(&path, &HashMap::new());
+
+        let conf = test_conf();
+        let fs = TestFileSystem::new(conf.clone());
+        let result =
+            FuseSession::<TestFileSystem>::restore(&path.to_string_lossy(), &conf, &fs).await;
+
+        assert!(
+            result.is_err(),
+            "a state file without fds cannot be restored"
+        );
+        assert!(
+            path.exists(),
+            "a failed restore must keep the state file for the next attempt"
+        );
+        remove_state_file(&path.to_string_lossy()).unwrap();
     }
 }
 
