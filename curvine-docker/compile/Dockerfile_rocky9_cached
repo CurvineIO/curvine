@@ -235,11 +235,13 @@ RUN rm -rf \
 WORKDIR /workspace
 
 # Compile images must provide GCC >= 11 (native dependencies need C++17/20) and
-# the pinned CMake, so fail the build early if a base image drifts.
+# the pinned CMake, so fail the build early if a base image drifts. Every check
+# runs inside `test "$(...)"`: /bin/sh has no pipefail, so a bare
+# `g++ --version | head -n1` would report head's status and could never fail.
 RUN gcc --version | head -n1 && \
-    g++ --version | head -n1 && \
     test "$(gcc -dumpversion | cut -d. -f1)" -ge 11 && \
-    cmake --version | head -n1
+    test "$(g++ -dumpversion | cut -d. -f1)" -ge 11 && \
+    test "$(cmake --version | head -n1)" = "cmake version ${CMAKE_VERSION}"
 
 # Verify toolchains. Do not `npm install -g npm@latest`: it replaces distro npm and can leave broken deps (e.g. MODULE_NOT_FOUND promise-retry).
 RUN rustc --version && cargo --version && protoc --version && mvn --version && node --version && \
