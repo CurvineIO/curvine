@@ -54,6 +54,9 @@ pub use self::block_io_context::{BlockReadContext, BlockWriteContext};
 pub mod write_watermark;
 pub use self::write_watermark::WATERMARK_FILE_SUFFIX;
 
+pub mod publish_marker;
+pub use self::publish_marker::MARKER_FILE_SUFFIX;
+
 mod vfs_dataset;
 pub use self::vfs_dataset::VfsDataset;
 
