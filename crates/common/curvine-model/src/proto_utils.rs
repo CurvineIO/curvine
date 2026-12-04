@@ -460,6 +460,7 @@ impl ProtoUtils {
             .filter_map(|&code| match TransferKindProto::from_i32(code)? {
                 TransferKindProto::TransferLoad => Some(TransferKind::Load),
                 TransferKindProto::TransferExport => Some(TransferKind::Export),
+                TransferKindProto::TransferResync => Some(TransferKind::Resync),
             })
             .collect();
         types.sort_unstable_by_key(|kind| i32::from(*kind));

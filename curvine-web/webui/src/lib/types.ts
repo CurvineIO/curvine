@@ -110,7 +110,7 @@ export type ConfigMap = Record<string, unknown>
 
 /**
  * Mount enums mirror the Rust serde output: PascalCase variant names (the
- * enums have no `rename_all`). `ResyncState` is the exception (lowercase).
+ * enums have no `rename_all`).
  */
 export type WriteType = 'CacheMode' | 'FsMode'
 export type AccessMode = 'ReadOnly' | 'ReadWrite'
@@ -188,40 +188,3 @@ export interface UmountResponse {
   unmounted: boolean
 }
 
-/** Body of `POST /api/mounts/resync`. */
-export interface ResyncRequest {
-  /** A Curvine path at or below an fs_mode mount; a subpath narrows the walk. */
-  path: string
-  dry_run?: boolean
-}
-
-/** One resync job as returned by the start and status endpoints. */
-export interface ResyncTask {
-  id: string
-  cv_path: string
-  ufs_path: string
-  mount_id: number
-  dry_run: boolean
-  state: ResyncState
-  scanned: number
-  skipped_unchanged: number
-  skipped_unflushed: number
-  skipped_writing: number
-  rewritten: number
-  created: number
-  skipped_existing: number
-  conflicts: number
-  failed: number
-  error: string | null
-  started_ms: number
-  finished_ms: number | null
-}
-
-export type ResyncSubmitResponse = ResyncTask
-
-export interface ResyncTasksResponse {
-  jobs: ResyncTask[]
-}
-
-/** `running` while the background walk is in flight, then terminal. */
-export type ResyncState = 'running' | 'completed' | 'failed'

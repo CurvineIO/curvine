@@ -12,23 +12,69 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Decision logic shared by the `cv mount resync` CLI and the master web API.
+//! Decision logic of a mount resync, shared by the transfer planner and the
+//! worker that executes each resync task.
 //!
 //! A resync walks a UFS subtree and reconciles the Curvine metadata with what
-//! the UFS actually holds. Only the *decision* lives here: the CLI executes it
-//! over RPCs, the master over its own filesystem. Keeping it in one place is
-//! what stops the two entry points from disagreeing about which files are
-//! rewritten.
+//! the UFS actually holds. The planner decides from its listing which entries
+//! need a task; the worker decides again from the Curvine status it reads just
+//! before writing. Keeping the decision in one place is what stops the two from
+//! disagreeing about which files are rewritten.
 
 use crate::{CurvinePath, FileStatus, MountInfo};
 use curvine_core_error::{err_box, CommonResult};
+use serde::{Deserialize, Serialize};
 
-/// Capability a master advertises when its overwrite path honours
-/// `CreateFileOpts::sync_ufs_meta`. A CLI must not rewrite an inode against a
-/// master that lacks it: the old overwrite clears the inode, registers a
-/// writer, and never records the UFS snapshot, so the next release would
-/// export an empty object over the UFS one.
-pub const MOUNT_RESYNC_CAPABILITY: &str = "mount-resync-sync-ufs-meta";
+/// Input of one resync task, carried in the task's source plan.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResyncTaskPlan {
+    /// The UFS entry as the planner listed it.
+    pub ufs: FileStatus,
+    /// The Curvine entry the planner decided against; `None` when it did not
+    /// exist. The listing can be minutes old by the time a worker runs the
+    /// task, so the worker only acts if the entry is still in this state.
+    #[serde(default)]
+    pub cv: Option<ResyncCvSnapshot>,
+    /// Set when the planner already found that the entry needs a human (a
+    /// type conflict, a shared inode, an ambiguous object/prefix, an unlistable
+    /// directory). The worker fails the task with this reason and changes
+    /// nothing, so the job reports it instead of hiding it in a log.
+    #[serde(default)]
+    pub refuse: Option<String>,
+}
+
+/// What identifies a Curvine entry's UFS state: the snapshot it was imported
+/// or exported at, and its length. The master's rewrite CAS checks the same
+/// pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResyncCvSnapshot {
+    pub ufs_mtime: i64,
+    pub len: i64,
+}
+
+impl ResyncCvSnapshot {
+    pub fn of(status: &FileStatus) -> Self {
+        Self {
+            ufs_mtime: status.storage_policy.ufs_mtime,
+            len: status.len,
+        }
+    }
+}
+
+/// Whether the Curvine entry changed since the planner decided: it appeared,
+/// disappeared, or carries another snapshot. A worker must not apply a stale
+/// decision: it would re-point an entry a client just exported, or recreate
+/// metadata for an object the journal is deleting.
+pub fn resync_plan_is_stale(
+    planned: Option<ResyncCvSnapshot>,
+    current: Option<&FileStatus>,
+) -> bool {
+    match (planned, current) {
+        (None, None) => false,
+        (Some(planned), Some(current)) => ResyncCvSnapshot::of(current) != planned,
+        _ => true,
+    }
+}
 
 /// What a resync has to do for one UFS file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +294,21 @@ mod tests {
         // A string prefix that is not a path prefix must not pass either.
         let path = TestPath::from_str("/mnt-other/a").unwrap();
         assert!(resync_ufs_start(&mount, &path).is_err());
+    }
+
+    #[test]
+    fn a_plan_is_stale_once_the_curvine_entry_moves() {
+        let planned = cv_with_ufs(10, 5);
+        let snapshot = Some(ResyncCvSnapshot::of(&planned));
+        assert!(!resync_plan_is_stale(snapshot, Some(&planned)));
+        assert!(!resync_plan_is_stale(None, None));
+
+        // A client rewrote and exported the file after the listing.
+        assert!(resync_plan_is_stale(snapshot, Some(&cv_with_ufs(11, 7))));
+        // Planned as absent, created since.
+        assert!(resync_plan_is_stale(None, Some(&planned)));
+        // Planned as present, deleted since: never recreate it.
+        assert!(resync_plan_is_stale(snapshot, None));
     }
 
     #[test]

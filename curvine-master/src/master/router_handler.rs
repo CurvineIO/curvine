@@ -82,8 +82,6 @@ pub struct MasterRouterHandler {
     /// Serializes the rendering of the metrics text output, so that concurrent
     /// scrapes never interleave partially observed values.
     render_lock: Arc<Mutex<()>>,
-    /// Leader-local resync jobs started through `POST /api/mounts/resync`.
-    resync: Arc<crate::master::mount::ResyncManager>,
 }
 
 impl MasterRouterHandler {
@@ -96,10 +94,6 @@ impl MasterRouterHandler {
         journal_store: RocksLogStorage,
         rt: Arc<Runtime>,
     ) -> Self {
-        let resync = Arc::new(crate::master::mount::ResyncManager::new(
-            rt.clone(),
-            conf.client.clone(),
-        ));
         // `/api/overview` is polled by the UI every few seconds. Do not inherit
         // the 60-second metadata retry budget here: a leader outage must reach
         // the local fallback promptly instead of stacking overlapping requests.
@@ -132,7 +126,6 @@ impl MasterRouterHandler {
             journal_store,
             standby_client,
             render_lock: Arc::new(Mutex::new(())),
-            resync,
         }
     }
 
@@ -516,14 +509,6 @@ fn is_web_mutation(method: &Method, path: &str) -> bool {
             ))
 }
 
-/// Reads that must follow the leader because the state they report is
-/// leader-local. Resync jobs live in the leader's registry, so a follower
-/// would answer 404 for a job that is running right next to it.
-fn is_leader_local_read(method: &Method, path: &str) -> bool {
-    method == Method::GET
-        && (path == "/api/mounts/resync" || path.starts_with("/api/mounts/resync/"))
-}
-
 /// Reject the mutating web routes while `master.web_write_enabled` is off.
 /// The flag used to be echoed by `/api/overview` only, so a default cluster
 /// advertised writes as disabled while still accepting them.
@@ -584,10 +569,7 @@ async fn forward_mutation_to_leader(
     req: Request,
     next: Next,
 ) -> Response {
-    let path = req.uri().path();
-    if !(is_web_mutation(req.method(), path) || is_leader_local_read(req.method(), path))
-        || instance.fs.master_monitor.is_serving()
-    {
+    if !is_web_mutation(req.method(), req.uri().path()) || instance.fs.master_monitor.is_serving() {
         return next.run(req).await;
     }
 
@@ -1069,35 +1051,6 @@ impl RouterHandler for MasterRouterHandler {
                 ),
             )
             .route(
-                "/api/mounts/resync",
-                post(
-                    |Extension(instance): Extension<Arc<MasterRouterHandler>>,
-                     Json(body): Json<crate::master::mount_http::ResyncBody>| async move {
-                        crate::master::mount_http::mount_resync(
-                            &instance.resync,
-                            &instance.fs,
-                            &instance.mount_manager,
-                            body,
-                        )
-                        .await
-                    },
-                )
-                .get(
-                    |Extension(instance): Extension<Arc<MasterRouterHandler>>| async move {
-                        crate::master::mount_http::mount_resync_jobs(&instance.resync)
-                    },
-                ),
-            )
-            .route(
-                "/api/mounts/resync/:resync_id",
-                get(
-                    |Extension(instance): Extension<Arc<MasterRouterHandler>>,
-                     Path(resync_id): Path<String>| async move {
-                        crate::master::mount_http::mount_resync_status(&instance.resync, &resync_id)
-                    },
-                ),
-            )
-            .route(
                 "/api/fs/list",
                 get(
                     |Extension(instance): Extension<Arc<MasterRouterHandler>>,
@@ -1342,10 +1295,6 @@ worker_num{tag=\"lost\"} 1
             journal_store: RocksLogStorage::from_conf(&conf.journal, true),
             standby_client: None,
             render_lock: Arc::new(Mutex::new(())),
-            resync: Arc::new(crate::master::mount::ResyncManager::new(
-                Arc::new(Runtime::new("web-gate-resync", 1, 1)),
-                conf.client.clone(),
-            )),
         }
     }
 
@@ -1368,11 +1317,6 @@ worker_num{tag=\"lost\"} 1
             ),
             (Method::POST, "/api/free", r#"{"path":"/data"}"#),
             (Method::POST, "/api/umount", r#"{"cv_path":"/staging/x"}"#),
-            (
-                Method::POST,
-                "/api/mounts/resync",
-                r#"{"path":"/staging/x"}"#,
-            ),
         ] {
             let response = router
                 .clone()
@@ -1400,20 +1344,6 @@ worker_num{tag=\"lost\"} 1
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn resync_status_reads_follow_the_leader() {
-        // Job state is leader-local, so the status endpoint must be forwarded
-        // instead of answered by a follower as 404. A serving master keeps the
-        // request local.
-        assert!(is_leader_local_read(
-            &Method::GET,
-            "/api/mounts/resync/resync-1"
-        ));
-        assert!(is_leader_local_read(&Method::GET, "/api/mounts/resync"));
-        assert!(!is_leader_local_read(&Method::POST, "/api/mounts/resync"));
-        assert!(is_web_mutation(&Method::POST, "/api/mounts/resync"));
     }
 
     #[tokio::test]

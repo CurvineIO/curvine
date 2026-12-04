@@ -218,6 +218,7 @@ export function TransfersPage() {
                 <option value="">All</option>
                 <option value="load">Load</option>
                 <option value="export">Export</option>
+                <option value="resync">Resync</option>
               </select>
             </FilterField>
             <FilterField label="State">

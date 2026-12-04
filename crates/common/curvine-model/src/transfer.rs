@@ -58,6 +58,9 @@ pub enum TransferKind {
     #[default]
     Load = 1,
     Export = 2,
+    /// Reconcile an fs_mode mount's Curvine metadata with its UFS (UFS source,
+    /// Curvine target). Tasks rewrite metadata only; no data is copied.
+    Resync = 3,
 }
 
 impl TransferKind {
@@ -65,6 +68,7 @@ impl TransferKind {
         match self {
             Self::Load => "load",
             Self::Export => "export",
+            Self::Resync => "resync",
         }
     }
 
@@ -72,6 +76,7 @@ impl TransferKind {
         match name {
             "load" => Some(Self::Load),
             "export" => Some(Self::Export),
+            "resync" => Some(Self::Resync),
             _ => None,
         }
     }
@@ -194,6 +199,8 @@ pub struct TransferCommand {
 impl TransferCommand {
     pub const OVERWRITE_OPTION: &'static str = "overwrite";
     pub const REPLICAS_OPTION: &'static str = "replicas";
+    /// Resync only: plan and count without changing Curvine metadata.
+    pub const DRY_RUN_OPTION: &'static str = "dry_run";
     /// Version stamped into file-list request ids. Bump it together with any
     /// change to [`Self::files_digest`] so request ids persisted by an older
     /// build stay distinguishable.
@@ -317,6 +324,41 @@ impl TransferCommand {
     pub fn set_replicas(&mut self, replicas: i32) {
         self.options
             .insert(Self::REPLICAS_OPTION.to_string(), replicas.to_string());
+    }
+
+    pub fn dry_run(&self) -> bool {
+        self.options
+            .get(Self::DRY_RUN_OPTION)
+            .and_then(|value| value.parse::<bool>().ok())
+            .unwrap_or(false)
+    }
+
+    /// A resync of the UFS directory (or object) `ufs_path` into `cv_path`.
+    ///
+    /// Every call gets a fresh request id: a resync reconciles the state of
+    /// the UFS *now*, so a finished run must never be replayed for a new
+    /// request. A second submission while one is still active for the same
+    /// paths is refused by the job-key check instead.
+    pub fn resync(
+        ufs_path: impl Into<String>,
+        cv_path: impl Into<String>,
+        dry_run: bool,
+        submitter: impl Into<String>,
+    ) -> Self {
+        let mut options = BTreeMap::new();
+        if dry_run {
+            options.insert(Self::DRY_RUN_OPTION.to_string(), "true".to_string());
+        }
+        Self {
+            kind: TransferKind::Resync,
+            source_path: ufs_path.into(),
+            target_path: cv_path.into(),
+            client_request_id: format!("resync_{}", Utils::uuid()),
+            submitter: submitter.into(),
+            tenant: String::new(),
+            options,
+            files: Vec::new(),
+        }
     }
 }
 
@@ -736,7 +778,9 @@ pub fn transfer_failure_message(
     match err.kind() {
         ErrorKind::FileNotFound | ErrorKind::Expired => match kind {
             TransferKind::Export => format!("{SOURCE_NOT_FOUND_MARKER} {source_path}"),
-            TransferKind::Load => format!("source object not found: {source_path}"),
+            TransferKind::Load | TransferKind::Resync => {
+                format!("source object not found: {source_path}")
+            }
         },
         ErrorKind::FileAlreadyExists => format!("target already exists: {target_path}"),
         ErrorKind::ParentNotDir | ErrorKind::NotADirectory => {

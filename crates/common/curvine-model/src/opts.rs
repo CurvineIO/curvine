@@ -202,14 +202,6 @@ impl CreateFileOptsBuilder {
         self
     }
 
-    /// Require the inode to still carry this UFS snapshot when the overwrite
-    /// runs. Mount resync sets it from the listing it planned against.
-    pub fn expect_snapshot(mut self, ufs_mtime: i64, len: i64) -> Self {
-        self.expected_ufs_mtime = Some(ufs_mtime);
-        self.expected_len = Some(len);
-        self
-    }
-
     pub fn mode(mut self, mode: u32) -> Self {
         self.mode = mode;
         self

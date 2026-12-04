@@ -47,20 +47,6 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-/// The version the master advertises in its handshake.
-///
-/// Higher layers gate on capabilities, not release versions, so a feature the
-/// master implements has to be named here: the CLI refuses the metadata-only
-/// mount resync rewrite unless the master says it understands
-/// `sync_ufs_meta` on an overwrite.
-pub(crate) fn master_component_version() -> curvine_sys::version::ComponentVersion {
-    let mut version = curvine_sys::version::component_version("master");
-    version
-        .capabilities
-        .push(curvine_model::MOUNT_RESYNC_CAPABILITY.to_string());
-    version
-}
-
 pub struct MasterHandler {
     pub(crate) fs: MasterFilesystem,
     pub(crate) retry_cache: Option<FsRetryCache>,
@@ -262,7 +248,7 @@ impl MasterHandler {
         metrics.active_connections.inc();
         // Build the master's compatibility payload once; GetFilesystemInfo can
         // be hot (statfs) and the underlying version metadata is immutable.
-        let master_version = master_component_version();
+        let master_version = curvine_sys::version::component_version("master");
         // The advertised contract and the enforcement policy both come from
         // the configured compatibility section; defaults are lenient diagnose
         // with no bounds, so old components are never rejected by default.
@@ -2579,19 +2565,6 @@ mod tests {
             .expect_err("empty client_name must be rejected");
         assert!(err.to_string().contains("non-empty client_name"));
         assert!(fs.session_map.read().is_empty());
-    }
-
-    #[test]
-    fn master_version_advertises_the_mount_resync_capability() {
-        let version = master_component_version();
-        assert!(
-            version
-                .capabilities
-                .iter()
-                .any(|capability| capability == curvine_model::MOUNT_RESYNC_CAPABILITY),
-            "capabilities: {:?}",
-            version.capabilities
-        );
     }
 
     #[test]
