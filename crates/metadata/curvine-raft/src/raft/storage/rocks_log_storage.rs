@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::conf::JournalConf;
+use crate::conf::{JournalConf, JournalConfExt};
 use crate::proto::raft::SnapshotData;
 use crate::raft::storage::{LogStorage, RocksStorageCore};
 use crate::raft::{LibRaftResult, RaftError, RaftResult};
@@ -30,6 +30,8 @@ pub struct RocksLogStorage {
     core: Arc<RwLock<RocksStorageCore>>,
     compact_retain_entries: u64,
     snapshot_catchup_entries: u64,
+    /// This node's raft id; `0` (unknown) turns the snapshot redirect off.
+    local_node_id: u64,
 }
 
 impl RocksLogStorage {
@@ -38,6 +40,7 @@ impl RocksLogStorage {
             core: Arc::new(RwLock::new(core)),
             compact_retain_entries: 0,
             snapshot_catchup_entries: 0,
+            local_node_id: 0,
         }
     }
 
@@ -48,6 +51,7 @@ impl RocksLogStorage {
             compact_retain_entries: (conf.retain_checkpoint_num as u64)
                 .saturating_mul(conf.snapshot_entries),
             snapshot_catchup_entries: conf.snapshot_catchup_entries,
+            local_node_id: conf.node_id().unwrap_or(0),
         }
     }
 
@@ -83,8 +87,16 @@ impl RocksLogStorage {
 
     /// Snapshot index to ship instead of the log when an append to a follower
     /// would replay at least `snapshot_catchup_entries` entries the latest
-    /// snapshot already covers. Never redirects to a snapshot the follower owns:
-    /// a wiped member cannot install its own copy, so it keeps the log path.
+    /// snapshot already covers. Only an append to a follower may fetch
+    /// asynchronously, which is how that caller is recognised.
+    ///
+    /// The redirect only uses a snapshot this node owns and whose UFS replay
+    /// watermark reaches its index. Otherwise the follower keeps the log path:
+    /// - a follower installing it downloads the checkpoint from its owner, so
+    ///   only the sending leader is sure to be up to serve it (and a wiped
+    ///   member could never install a copy it owns itself);
+    /// - the checkpoint does not carry entries above `ufs_applied`, and UFS
+    ///   replay reads them from the log if the follower is promoted.
     fn snapshot_instead_of_log(
         &self,
         core: &RocksStorageCore,
@@ -92,33 +104,20 @@ impl RocksLogStorage {
         context: &GetEntriesContext,
     ) -> LibRaftResult<Option<u64>> {
         let lag = core.last_index().saturating_sub(low);
-        if self.snapshot_catchup_entries == 0 || lag < self.snapshot_catchup_entries {
+        if self.snapshot_catchup_entries == 0
+            || self.local_node_id == 0
+            || lag < self.snapshot_catchup_entries
+            || !context.can_async()
+        {
             return Ok(None);
         }
-        let Some(target) = append_target(context) else {
-            return Ok(None);
-        };
         let covering = core
             .snapshot_covering(low, self.snapshot_catchup_entries)
             .map_err(Self::lib_error)?;
-        Ok(covering.and_then(|(index, owner)| (owner != target).then_some(index)))
+        Ok(covering
+            .filter(|s| s.owner == self.local_node_id && s.ufs_applied >= s.index)
+            .map(|s| s.index))
     }
-}
-
-/// The follower an append is for. raft-rs keeps it private in
-/// `GetEntriesContext`; its `Debug` output is the only place it shows. Any
-/// other caller, or a format this cannot read, yields `None`, which keeps the
-/// log path.
-fn append_target(context: &GetEntriesContext) -> Option<u64> {
-    if !context.can_async() {
-        return None;
-    }
-    let text = format!("{context:?}");
-    let rest = text.split_once("SendAppend { to: ")?.1;
-    rest.split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
 }
 
 impl LogStorage for RocksLogStorage {
@@ -566,8 +565,8 @@ mod tests {
         assert_eq!(all.len(), 50);
     }
 
-    fn snapshot_data(index: u64, owner: u64) -> SnapshotData {
-        let applied = crate::proto::raft::AppliedIndex {
+    fn snapshot_data(index: u64, owner: u64, ufs_applied: u64) -> SnapshotData {
+        let applied = |index| crate::proto::raft::AppliedIndex {
             term: 1,
             index,
             op_id: 0,
@@ -580,29 +579,32 @@ mod tests {
             bytes_data: None,
             files_data: None,
             fsm_state: crate::proto::raft::FsmState {
-                applied: applied.clone(),
-                ufs_applied: applied,
+                applied: applied(index),
+                ufs_applied: applied(ufs_applied),
             },
         }
     }
 
+    /// A registered snapshot: index, owner node, UFS replay watermark.
+    type SnapshotSpec = (u64, u64, u64);
+
     /// Node 1 leading a 3-member group, built with the production raft config
-    /// from `conf`, over a log of `entries` with a registered snapshot at
-    /// `snapshot.0` owned by node `snapshot.1`.
+    /// from `conf`, over a log of `entries` with an optional registered
+    /// snapshot.
     fn leader_over(
         name: &str,
         mut conf: JournalConf,
         entries: Vec<Entry>,
-        snapshot: Option<(u64, u64)>,
+        snapshot: Option<SnapshotSpec>,
     ) -> raft::RawNode<RocksLogStorage> {
-        use crate::conf::JournalConfExt;
         use raft::eraftpb::{Message, MessageType};
 
         conf.journal_dir =
             Utils::test_sub_dir(format!("rocks-catchup-{}-{}", name, Utils::rand_id()));
         FileUtils::delete_path(&conf.journal_dir, true).unwrap();
         let last = entries.last().map_or(0, |e| e.index);
-        let store = RocksLogStorage::from_conf(&conf, true);
+        let mut store = RocksLogStorage::from_conf(&conf, true);
+        store.local_node_id = 1;
         store
             .set_conf_state(&ConfState {
                 voters: vec![1, 2, 3],
@@ -617,8 +619,10 @@ mod tests {
                 commit: last,
             })
             .unwrap();
-        if let Some((index, owner)) = snapshot {
-            store.create_snapshot(snapshot_data(index, owner)).unwrap();
+        if let Some((index, owner, ufs_applied)) = snapshot {
+            store
+                .create_snapshot(snapshot_data(index, owner, ufs_applied))
+                .unwrap();
         }
 
         let config = conf.new_raft_conf(1, last);
@@ -669,20 +673,14 @@ mod tests {
     fn catch_up_follower_2(
         name: &str,
         last: u64,
-        snapshot_index: u64,
-        owner: u64,
+        snapshot: SnapshotSpec,
         catchup_entries: u64,
     ) -> Vec<raft::eraftpb::Message> {
         let conf = JournalConf {
             snapshot_catchup_entries: catchup_entries,
             ..Default::default()
         };
-        let mut node = leader_over(
-            name,
-            conf,
-            indexed_entries(1, last),
-            Some((snapshot_index, owner)),
-        );
+        let mut node = leader_over(name, conf, indexed_entries(1, last), Some(snapshot));
         follower_2_is_empty(&mut node)
     }
 
@@ -739,32 +737,58 @@ mod tests {
     #[test]
     fn far_behind_follower_gets_the_snapshot_instead_of_the_log() {
         use raft::eraftpb::MessageType;
-        let msgs = catch_up_follower_2("far", 2_000, 1_500, 3, 1_000);
+        let msgs = catch_up_follower_2("far", 2_000, (1_500, 1, 1_500), 1_000);
         assert_eq!(kinds(&msgs), vec![MessageType::MsgSnapshot]);
         assert_eq!(msgs[0].get_snapshot().get_metadata().index, 1_500);
     }
 
-    // A wiped member cannot install a snapshot it owns (its files are gone), so
-    // it must keep receiving the log.
-    #[test]
-    fn follower_is_not_sent_a_snapshot_it_owns() {
-        use raft::eraftpb::MessageType;
-        let msgs = catch_up_follower_2("own", 2_000, 1_500, 2, 1_000);
-        assert_eq!(kinds(&msgs), vec![MessageType::MsgAppend]);
+    fn assert_log_from_empty(msgs: &[raft::eraftpb::Message]) {
+        assert_eq!(kinds(msgs), vec![raft::eraftpb::MessageType::MsgAppend]);
         assert_eq!(
             msgs[0].index, 0,
             "append starts from the follower's empty log"
         );
     }
 
+    // The follower would download the checkpoint from its owner. Only the
+    // sending leader is sure to be up, and a wiped member cannot install a copy
+    // it owns itself, so another node's snapshot keeps the log path.
+    #[test]
+    fn a_snapshot_owned_by_another_node_is_not_shipped() {
+        assert_log_from_empty(&catch_up_follower_2(
+            "owner-3",
+            2_000,
+            (1_500, 3, 1_500),
+            1_000,
+        ));
+        assert_log_from_empty(&catch_up_follower_2(
+            "owner-2",
+            2_000,
+            (1_500, 2, 1_500),
+            1_000,
+        ));
+    }
+
+    // Entries above the snapshot's UFS watermark are not in the checkpoint; a
+    // promoted follower must still find them in its log for UFS replay.
+    #[test]
+    fn a_snapshot_with_owed_ufs_replay_is_not_shipped() {
+        assert_log_from_empty(&catch_up_follower_2(
+            "ufs-owed",
+            2_000,
+            (1_500, 1, 1_499),
+            1_000,
+        ));
+    }
+
     #[test]
     fn small_lag_or_zero_threshold_keeps_the_log_path() {
         use raft::eraftpb::MessageType;
         // The snapshot covers fewer entries than the threshold.
-        let msgs = catch_up_follower_2("small", 2_000, 500, 3, 1_000);
+        let msgs = catch_up_follower_2("small", 2_000, (500, 1, 500), 1_000);
         assert_eq!(kinds(&msgs), vec![MessageType::MsgAppend]);
         // Zero turns the redirect off.
-        let msgs = catch_up_follower_2("off", 2_000, 1_500, 3, 0);
+        let msgs = catch_up_follower_2("off", 2_000, (1_500, 1, 1_500), 0);
         assert_eq!(kinds(&msgs), vec![MessageType::MsgAppend]);
     }
 }

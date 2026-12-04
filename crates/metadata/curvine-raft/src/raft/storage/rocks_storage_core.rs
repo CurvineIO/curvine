@@ -23,6 +23,18 @@ use raft::{GetEntriesContext, RaftState};
 use std::collections::HashMap;
 use std::{cmp, mem};
 
+/// The latest snapshot, as `RocksStorageCore::snapshot_covering` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoveringSnapshot {
+    pub index: u64,
+    /// Node whose checkpoint files back the snapshot; a follower that installs
+    /// it downloads them from this node.
+    pub owner: u64,
+    /// UFS replay watermark recorded in the snapshot. Entries above it that the
+    /// snapshot covers are not part of the checkpoint.
+    pub ufs_applied: u64,
+}
+
 pub struct RocksStorageCore {
     pub(crate) raft_state: RaftState,
     pub(crate) snapshot_metadata: SnapshotMetadata,
@@ -380,11 +392,15 @@ impl RocksStorageCore {
         }
     }
 
-    /// `(index, owner node)` of the latest snapshot when it already covers at
-    /// least `min_covered` entries starting at `low`, so shipping it beats
-    /// replaying those entries. Reads the snapshot record only when the log tail
-    /// is far enough ahead of `low` for the answer to be yes.
-    pub fn snapshot_covering(&self, low: u64, min_covered: u64) -> RaftResult<Option<(u64, u64)>> {
+    /// The latest snapshot when it already covers at least `min_covered`
+    /// entries starting at `low`, so shipping it beats replaying those entries.
+    /// Reads the snapshot record only when the log tail is far enough ahead of
+    /// `low` for the answer to be yes.
+    pub fn snapshot_covering(
+        &self,
+        low: u64,
+        min_covered: u64,
+    ) -> RaftResult<Option<CoveringSnapshot>> {
         if min_covered == 0 || self.last_index().saturating_sub(low) < min_covered {
             return Ok(None);
         }
@@ -396,8 +412,12 @@ impl RocksStorageCore {
         if index < low || index - low + 1 < min_covered {
             return Ok(None);
         }
-        let owner = SnapshotData::decode(snapshot.get_data())?.node_id;
-        Ok(Some((index, owner)))
+        let data = SnapshotData::decode(snapshot.get_data())?;
+        Ok(Some(CoveringSnapshot {
+            index,
+            owner: data.node_id,
+            ufs_applied: data.fsm_state.ufs_applied.index,
+        }))
     }
 
     pub fn compact(&mut self, compact_index: u64) -> RaftResult<()> {
