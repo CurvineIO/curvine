@@ -5,6 +5,41 @@ use curvine_model::FileStatus;
 use curvine_runtime::common::{ByteUnit, DurationUnit};
 use curvine_unified_fs::UnifiedFileSystem;
 
+/// True when the user-supplied path contains an unescaped glob metacharacter.
+///
+/// The check runs on the raw CLI argument so a backslash can quote a literal
+/// `*`, `?` or `[` (the client stores the escaped form in `CurvineURI`).
+fn is_glob_pattern(raw: &str) -> bool {
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
+            continue;
+        }
+        if matches!(c, '*' | '?' | '[') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Maps the escape sequences the CLI accepts back to the literal path, so
+/// `'/data/run\[1\]'` names the entry `run[1]`.
+fn unescape_glob(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Configuration for printing file entries
 #[derive(Debug)]
 struct PrintConfig {
@@ -95,14 +130,28 @@ impl LsCommand {
                 atime,
                 long_format,
             } => {
-                let path = CurvineURI::new(path)?;
+                let raw = path.clone();
+                let glob = is_glob_pattern(&raw);
+                // A pattern keeps its escapes for the master's glob parser; a
+                // literal is sent to list_status/get_status as the real name.
+                let path = if glob {
+                    CurvineURI::new(&raw)?
+                } else {
+                    CurvineURI::new(unescape_glob(&raw))?
+                };
 
-                // Every mode goes through the glob entry points: they delegate
-                // a literal path to `list_status` and expand a pattern, so no
-                // client-side pattern test is needed.
+                // Choose the RPC on the client: old masters do not know the
+                // glob code, and a literal path needs no glob expansion. A
+                // pattern uses `glob_status`/`glob_entries`; a literal uses
+                // `list_status`/`get_status` (both handle mounts).
                 if *path_only {
                     if *recursive {
-                        for status in client.glob_status(&path).await? {
+                        let roots = if glob {
+                            client.glob_status(&path).await?
+                        } else {
+                            client.list_status(&path).await?
+                        };
+                        for status in roots {
                             println!("{}", status.path);
                             if status.is_dir {
                                 let dir = CurvineURI::new(&status.path)?;
@@ -110,7 +159,12 @@ impl LsCommand {
                             }
                         }
                     } else {
-                        for file in client.glob_status(&path).await? {
+                        let entries = if glob {
+                            client.glob_status(&path).await?
+                        } else {
+                            client.list_status(&path).await?
+                        };
+                        for file in entries {
                             println!("{}", file.path);
                         }
                     }
@@ -122,7 +176,12 @@ impl LsCommand {
                 // path as well as for a pattern, so `-d /dir` prints the
                 // directory, not its children.
                 if *directory {
-                    for status in client.glob_entries(&path).await? {
+                    let entries = if glob {
+                        client.glob_entries(&path).await?
+                    } else {
+                        vec![client.get_status(&path).await?]
+                    };
+                    for status in entries {
                         let config = PrintConfig {
                             human_readable: *human_readable,
                             hide_non_printable: *hide_non_printable,
@@ -138,7 +197,12 @@ impl LsCommand {
                 // Regular listing
                 let mut files = if *recursive {
                     let mut out = Vec::new();
-                    for status in client.glob_status(&path).await? {
+                    let roots = if glob {
+                        client.glob_status(&path).await?
+                    } else {
+                        client.list_status(&path).await?
+                    };
+                    for status in roots {
                         let dir = if status.is_dir {
                             Some(CurvineURI::new(&status.path)?)
                         } else {
@@ -152,8 +216,10 @@ impl LsCommand {
                         }
                     }
                     out
-                } else {
+                } else if glob {
                     client.glob_status(&path).await?
+                } else {
+                    client.list_status(&path).await?
                 };
 
                 if files.is_empty() {
