@@ -287,7 +287,7 @@ pub async fn fs_list(
 
     // Existing Curvine entries. List the literal path: `[` and `*` are legal
     // Curvine file-name characters, not glob syntax.
-    match fs.list_options_literal(&path, ListOptions::with_limit(list_limit)) {
+    match fs.list_options(&path, ListOptions::with_limit(list_limit)) {
         Ok(result) => {
             source_truncated |= result.has_more;
             for status in result.statuses {

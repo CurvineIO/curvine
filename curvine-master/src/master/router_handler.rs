@@ -373,9 +373,18 @@ async fn browse(
     let fs = &instance.fs;
     let root_path = fs.fs_dir.read().root_dir().name().to_string();
     let path = params.get("path").unwrap_or(&root_path);
-    let files = match browse_list_options(path, &params)? {
-        Some(opts) => fs.list_options(path, opts)?.take(),
-        None => fs.list_status(path)?,
+    let files = if parse_glob_pattern(path).0 {
+        // Glob paths keep the historical "expand and return the full listing"
+        // behavior; `list_options` cannot paginate a pattern.
+        fs.glob_status(path)?
+    } else {
+        // The listing APIs are literal: an escaped metacharacter in the name
+        // must be unescaped before the lookup.
+        let literal = curvine_fs_api::glob::unescape_glob(path);
+        match browse_list_options(path, &params)? {
+            Some(opts) => fs.list_options(&literal, opts)?.take(),
+            None => fs.list_status(&literal)?,
+        }
     };
     Ok(Json(files))
 }

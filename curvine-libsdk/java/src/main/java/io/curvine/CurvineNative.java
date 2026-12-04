@@ -372,7 +372,6 @@ public class CurvineNative {
             long nativeHandle, String path, byte[] setAttrOptions) throws IOException;
 
     public static native byte[] listStatus(long nativeHandle, String path) throws IOException;
-
     public static native long rename(long nativeHandle, String src, String dst) throws IOException;
 
     public static native long delete(long nativeHandle, String path, boolean recursive) throws IOException;
