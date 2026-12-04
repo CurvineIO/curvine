@@ -17,7 +17,9 @@ use crate::raw::fuse_abi::fuse_attr;
 use crate::{err_fuse, FuseResult, FuseUtils, FUSE_PATH_SEPARATOR, FUSE_ROOT_ID};
 use curvine_config::FuseConf;
 use curvine_core_error::try_option_mut;
-use curvine_model::{FileStatus, LocatedBlock, SetAttrOpts, SetAttrOptsBuilder};
+use curvine_model::{
+    FileStatus, LocatedBlock, SetAttrOpts, SetAttrOptsBuilder, INTERNAL_CTIME_XATTR,
+};
 use curvine_runtime::common::LocalTime;
 use serde::{Deserialize, Serialize};
 use std::ops::{Deref, DerefMut};
@@ -110,6 +112,16 @@ pub struct Inode {
     /// originally unlinked file even after a FUSE restart (#1395).
     #[serde(default)]
     pub master_id: Option<i64>,
+
+    /// Lower bound for `mtime`/`ctime` applied to backend status refreshes.
+    ///
+    /// A deferred unlink (last name of an open file) only updates the parent
+    /// directory's times on the master when the last handle closes. Bumping the
+    /// cached parent immediately keeps the POSIX-visible times correct; this
+    /// floor keeps a refresh from the not-yet-updated master from moving them
+    /// backwards.
+    #[serde(default)]
+    pub status_time_floor: Option<i64>,
 }
 
 impl Inode {
@@ -204,6 +216,49 @@ impl Inode {
         );
     }
 
+    /// Raise the cached mtime/ctime to at least `time`.
+    fn raise_status_time(&mut self, time: i64) {
+        if time > self.status.mtime {
+            self.status.mtime = time;
+        }
+        if time > self.status.ctime() {
+            self.status.x_attr.insert(
+                INTERNAL_CTIME_XATTR.to_string(),
+                time.to_le_bytes().to_vec(),
+            );
+        }
+    }
+
+    /// Bump the cached directory times for a namespace change the master will
+    /// only apply later (deferred unlink), and keep them monotonic across
+    /// subsequent status refreshes.
+    pub fn bump_dir_times(&mut self, time: i64) {
+        self.status_time_floor = Some(self.status_time_floor.map_or(time, |f| f.max(time)));
+        self.raise_status_time(time);
+    }
+
+    /// Apply the deferred-namespace time floor to a status that is about to be
+    /// returned to the kernel (cache-miss path included).
+    pub fn apply_time_floor(&self, status: &mut FileStatus) {
+        let Some(floor) = self.status_time_floor else {
+            return;
+        };
+        if status.mtime < floor {
+            status.mtime = floor;
+        }
+        if status.ctime() < floor {
+            status.x_attr.insert(
+                INTERNAL_CTIME_XATTR.to_string(),
+                floor.to_le_bytes().to_vec(),
+            );
+        }
+    }
+
+    /// Drop the floor, e.g. when the caller explicitly sets the mtime.
+    pub fn clear_time_floor(&mut self) {
+        self.status_time_floor = None;
+    }
+
     pub fn update_dirty_len(&mut self, len: i64) -> FuseResult<()> {
         if self.is_dirty() && !self.is_dir {
             self.len = len;
@@ -242,9 +297,19 @@ impl Inode {
         // Preserve the local count across status refreshes (e.g. SETATTR on an
         // open fd after unlink) instead of resurrecting the master's value.
         let deferred_nlink = self.mark_delete.then_some(self.status.nlink);
+        let backend_mtime = status.mtime;
+        let backend_ctime = status.ctime();
         self.status = status;
         if let Some(nlink) = deferred_nlink {
             self.status.nlink = nlink;
+        }
+        if let Some(floor) = self.status_time_floor {
+            if backend_mtime >= floor && backend_ctime >= floor {
+                // The master has caught up with the deferred namespace change.
+                self.status_time_floor = None;
+            } else {
+                self.raise_status_time(floor);
+            }
         }
 
         self.lifecycle = Lifecycle::Cached;
@@ -483,6 +548,62 @@ mod tests {
 
         assert_eq!(inode.clone_status().nlink, 0);
         assert!(inode.is_unlinked());
+    }
+
+    fn dir_status(mtime: i64) -> FileStatus {
+        FileStatus {
+            is_dir: true,
+            mtime,
+            ..Default::default()
+        }
+    }
+
+    /// A deferred unlink bumps the parent's cached times before the master does
+    /// (last close); a later status refresh must not move them backwards.
+    #[test]
+    fn deferred_dir_times_survive_status_refresh() {
+        let mut inode = Inode::with_status(9, 1, "d", dir_status(1_000), 1);
+
+        inode.bump_dir_times(2_000);
+
+        let bumped = inode.clone_status();
+        assert_eq!(bumped.mtime, 2_000);
+        assert_eq!(bumped.ctime(), 2_000);
+
+        inode.update_status(dir_status(1_000));
+
+        let after = inode.clone_status();
+        assert_eq!(after.mtime, 2_000);
+        assert_eq!(after.ctime(), 2_000);
+    }
+
+    #[test]
+    fn time_floor_applies_to_backend_status_until_cleared() {
+        let mut inode = Inode::with_status(9, 1, "d", dir_status(1_000), 1);
+        inode.bump_dir_times(2_000);
+
+        let mut backend = dir_status(1_000);
+        inode.apply_time_floor(&mut backend);
+        assert_eq!(backend.mtime, 2_000);
+        assert_eq!(backend.ctime(), 2_000);
+
+        inode.clear_time_floor();
+        let mut fresh = dir_status(1_000);
+        inode.apply_time_floor(&mut fresh);
+        assert_eq!(fresh.mtime, 1_000);
+    }
+
+    /// Once the master applies the deferred change, the floor must drop so a
+    /// later backend status (or an explicit past utimensat) is not overridden.
+    #[test]
+    fn time_floor_clears_once_backend_catches_up() {
+        let mut inode = Inode::with_status(9, 1, "d", dir_status(1_000), 1);
+        inode.bump_dir_times(2_000);
+
+        inode.update_status(dir_status(3_000));
+
+        assert_eq!(inode.clone_status().mtime, 3_000);
+        assert_eq!(inode.status_time_floor, None);
     }
 
     #[test]

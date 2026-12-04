@@ -284,6 +284,29 @@ impl DirTree {
         self.get_inode_mut_check(ino, None)
     }
 
+    /// Point `ino`'s canonical `(parent, name)` at another surviving dentry.
+    ///
+    /// Used after unlink/rename removed one of several hard-link names: the
+    /// canonical path must not keep naming the removed entry, or the next
+    /// backend status refresh resolves a different file (or ENOENT).
+    fn repoint_to_surviving_link(&mut self, ino: u64) -> bool {
+        let replacement = self.inodes.iter().find_map(|(parent_ino, parent_inode)| {
+            parent_inode.dir.as_ref().and_then(|entry| {
+                entry.children.iter().find_map(|(child_name, child_ino)| {
+                    (*child_ino == ino).then(|| (*parent_ino, child_name.clone()))
+                })
+            })
+        });
+        if let Some((new_parent, new_name)) = replacement {
+            if let Some(inode) = self.get_inode_mut(ino, None) {
+                inode.parent = new_parent;
+                inode.name = new_name;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn unlink(
         &mut self,
         parent: u64,
@@ -322,19 +345,7 @@ impl DirTree {
         // was removed, repoint it at one of the surviving hard-link names.
         let mut repointed = false;
         if !last_link && was_canonical {
-            let replacement = self.inodes.iter().find_map(|(parent_ino, parent_inode)| {
-                parent_inode.dir.as_ref().and_then(|entry| {
-                    entry.children.iter().find_map(|(child_name, child_ino)| {
-                        (*child_ino == ino).then(|| (*parent_ino, child_name.clone()))
-                    })
-                })
-            });
-            if let Some((new_parent, new_name)) = replacement {
-                let inode = self.get_inode_mut_check(ino, None)?;
-                inode.parent = new_parent;
-                inode.name = new_name;
-                repointed = true;
-            }
+            repointed = self.repoint_to_surviving_link(ino);
         }
 
         if should_remove && !mark_delete {
@@ -506,24 +517,23 @@ impl DirTree {
         let old_ino = self.get_ino_check(old_id, Some(old_name))?;
 
         // If the target exists, unlink it first to avoid inode leaks.
+        let mut replaced_survivor: Option<(u64, bool)> = None;
         // Same inode (rename-in-place / hard-link corner cases): POSIX requires success with no-op.
         if let Some(existing_ino) = self.get_ino(new_id, Some(new_name)) {
             if existing_ino == old_ino {
                 return Ok(());
             }
-            let should_remove = {
+            let (should_remove, was_canonical) = {
                 let inode = self.get_inode_mut_check(existing_ino, None)?;
+                let was_canonical = inode.parent == new_id && inode.name == new_name;
                 inode.sub_ref(1);
                 inode.sub_link(1);
-                // The master bumps the surviving inode's ctime when one of its
-                // links is replaced by rename. Bump the cached copy too: the
-                // canonical (parent, name) may point at the replaced entry, so
-                // invalidating would make the next stat resolve a dead path.
-                inode.bump_status_ctime(LocalTime::mills() as i64);
-                inode.should_unref()
+                (inode.should_unref(), was_canonical)
             };
             if should_remove {
                 self.remove_inode(existing_ino);
+            } else {
+                replaced_survivor = Some((existing_ino, was_canonical));
             }
         }
 
@@ -538,6 +548,19 @@ impl DirTree {
         let inode = self.get_inode_mut_check(old_ino, None)?;
         inode.parent = new_id;
         inode.name = new_name.to_string();
+
+        if let Some((survivor, was_canonical)) = replaced_survivor {
+            if was_canonical {
+                // The replaced name now points at the renamed source. Repoint
+                // the survivor only after the new entry is in place, otherwise
+                // the search still finds the entry that is about to be replaced.
+                self.repoint_to_surviving_link(survivor);
+            }
+            if let Some(inode) = self.get_inode_mut(survivor, None) {
+                inode.bump_status_ctime(LocalTime::mills() as i64);
+                inode.invalid_cache();
+            }
+        }
 
         Ok(())
     }
@@ -1317,6 +1340,10 @@ mod test {
         assert_eq!(inode.nlink, 1);
         assert!(inode.clone_status().ctime() > before);
         assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("dst")), Some(src));
+        // The survivor must resolve through the remaining name, not through
+        // the path now owned by the renamed source.
+        let survivor_path = t.get_path(dst).unwrap().full_path().to_string();
+        assert_eq!(survivor_path, "/lnk", "{survivor_path}");
     }
 
     /// Hard links must not rewrite the inode's canonical parent/name; get_path

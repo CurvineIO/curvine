@@ -159,6 +159,33 @@ impl NodeState {
             .map(|inode| inode.nlink)
     }
 
+    /// POSIX requires a successful unlink to update the parent directory's
+    /// times. A deferred delete reaches the master only at last close, so bump
+    /// the cached parent now; `Inode::status_time_floor` keeps a later refresh
+    /// from moving the times back.
+    fn bump_parent_times(&self, parent: u64) {
+        let mut dir = self.dir_write();
+        if let Some(inode) = dir.get_inode_mut(parent, None) {
+            inode.bump_dir_times(LocalTime::mills() as i64);
+        }
+    }
+
+    /// Apply the deferred-namespace time floor to a status about to be returned
+    /// from a cache-miss path.
+    fn apply_time_floor(&self, ino: u64, name: Option<&str>, status: &mut FileStatus) {
+        let dir = self.dir_read();
+        if let Some(inode) = dir.get_inode(ino, name) {
+            inode.apply_time_floor(status);
+        }
+    }
+
+    /// Drop the deferred time floor when the caller explicitly sets mtime.
+    pub fn clear_time_floor(&self, ino: u64) {
+        if let Some(inode) = self.dir_write().get_inode_mut(ino, None) {
+            inode.clear_time_floor();
+        }
+    }
+
     pub fn update_status(&self, ino: u64, name: Option<&str>, status: &FileStatus) -> bool {
         let mut lock = self.dir_write();
         let inode = match lock.get_inode_mut(ino, name) {
@@ -883,6 +910,7 @@ impl NodeState {
 
         if has_handles {
             debug!("unlink ino={}, path={}: open handles, deferring", ino, path);
+            self.bump_parent_times(parent);
             self.set_deferred_delete_path(ino, &path);
             return Ok(());
         }
@@ -893,6 +921,7 @@ impl NodeState {
                 "unlink ino={}, path={}: handle appeared, deferring",
                 ino, path
             );
+            self.bump_parent_times(parent);
             self.set_deferred_delete_path(ino, &path);
             return Ok(());
         }
@@ -1290,7 +1319,8 @@ impl NodeState {
             StatProbe::Hit(status) => return Ok(status),
             StatProbe::Miss { path, snapshot } => (path, snapshot),
         };
-        let status = self.fs.get_status(&path).await?;
+        let mut status = self.fs.get_status(&path).await?;
+        self.apply_time_floor(ino, name, &mut status);
 
         self.cache_resolved_status(ino, name, &status, snapshot);
 
@@ -1312,7 +1342,7 @@ impl NodeState {
         if let Some(status) = self.unlinked_status(ino) {
             return Ok(status);
         }
-        let status = match self.fs.get_status(&path).await {
+        let mut status = match self.fs.get_status(&path).await {
             Ok(status) => status,
             Err(e) => {
                 if let Some(status) = self.unlinked_status(ino) {
@@ -1324,6 +1354,7 @@ impl NodeState {
         if let Some(status) = self.unlinked_status(ino) {
             return Ok(status);
         }
+        self.apply_time_floor(ino, None, &mut status);
         // No-op for non-root inodes; the root refresh is required because
         // fs_lookup serves `.`/`..` to the root inode without a cache gate.
         self.cache_resolved_status(ino, None, &status, snapshot);
@@ -1431,6 +1462,7 @@ impl NodeState {
 
     pub async fn fs_set_attr(&self, ino: u64, opts: SetAttrOpts) -> FuseResult<FileStatus> {
         let mtime = opts.mtime;
+        let explicit_mtime = mtime.is_some();
         let path = self.get_path_common(ino, None)?;
         let status = if let Some(mtime) = mtime {
             let fs = self.fs.clone();
@@ -1467,6 +1499,11 @@ impl NodeState {
                 None => self.fs.get_status(&path).await?,
             }
         };
+        if explicit_mtime {
+            // A caller-set mtime (including a deliberately past one) wins over
+            // the deferred-namespace floor.
+            self.clear_time_floor(ino);
+        }
         let _ = self.update_status(ino, None, &status);
 
         Ok(status)
