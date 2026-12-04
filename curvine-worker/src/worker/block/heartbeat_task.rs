@@ -166,6 +166,19 @@ impl HeartbeatTask {
         }
     }
 
+    /// Report newly quarantined blocks so the master drops the location.
+    pub(crate) fn report_quarantined_task(
+        store: &BlockStore,
+        report_blocks: &DashMap<i64, BlockReportInfo>,
+    ) {
+        for meta in store.take_quarantined_blocks() {
+            report_blocks.insert(
+                meta.id,
+                BlockReportInfo::with_quarantined(meta.id, meta.storage_type(), meta.len),
+            );
+        }
+    }
+
     /// Re-check blocks whose reads failed a chunk CRC or found the file
     /// truncated. A block whose damage is confirmed is removed and reported as
     /// a corrupted deletion, so master drops the location and restores the
@@ -263,9 +276,11 @@ impl LoopTask for HeartbeatTask {
     type Error = FsError;
 
     fn run(&self) -> FsResult<()> {
-        // Retry pending quarantines before the delete commands and the block
-        // report below can see the block.
+        // Retry pending quarantines, then queue every block quarantined since
+        // the last tick (including one the retry just landed) for this
+        // heartbeat's incremental report.
         self.store.retry_uncertain_unquarantined();
+        Self::report_quarantined_task(&self.store, &self.report_blocks);
         // Perform heartbeat sending.
         let mut proof = self.capacity_proof.lock().unwrap();
         if let Err(error) = proof.recover(|| {

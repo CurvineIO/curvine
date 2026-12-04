@@ -1475,11 +1475,7 @@ impl FsDir {
     /// unmounting, never by a filesystem delete: dropping the inode would leave
     /// a mount table entry that can no longer be resolved.
     pub fn is_mount_root(&self, path: &str) -> FsResult<bool> {
-        Ok(self
-            .store
-            .get_mount_table()?
-            .iter()
-            .any(|info| info.cv_path == path))
+        Ok(self.store.is_mount_root(path)?)
     }
 
     pub fn get_mount_point(&self, id: u32) -> CommonResult<Option<MountInfo>> {
