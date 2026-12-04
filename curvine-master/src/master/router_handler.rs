@@ -1404,6 +1404,7 @@ worker_num{tag=\"lost\"} 1
             ),
             (Method::POST, "/api/free", r#"{"path":"/data"}"#),
             (Method::POST, "/api/umount", r#"{"cv_path":"/staging/x"}"#),
+            (Method::POST, "/api/resync", r#"{"cv_path":"/staging/x"}"#),
         ] {
             let response = router
                 .clone()

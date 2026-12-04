@@ -279,7 +279,7 @@ pub async fn run_resync(
                     Ok(Some(false)) => {
                         stats.skipped_changed += 1;
                         log::warn!(
-                            "[resync] skipped {}: it changed after the directory listing",
+                            "[resync] skipped {}: id, mtime, or writer state changed after the listing",
                             cv_path
                         );
                     }
@@ -549,9 +549,28 @@ mod tests {
         assert_eq!(stats.recreated, 1);
         assert_eq!(stats.skip_same_mtime, 0);
         assert_eq!(stats.failed, 0);
-        // The re-created entry carries the UFS mtime again, not the stale one.
+
+        // The refreshed entry must mirror the UFS snapshot: its mtime, its
+        // length, and no leftover writer that would block the next resync.
+        let ufs_root = Path::from_str(&mount.ufs_path).unwrap();
+        let ufs = UfsFileSystem::new(&ufs_root, mount.properties.clone(), mount.provider).unwrap();
+        let ufs_entry = ufs
+            .list_status(&ufs_root)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.path.ends_with("a.txt"))
+            .unwrap();
+
         let status = fs.file_status("/mnt-drift/a.txt").unwrap();
-        assert_ne!(status.storage_policy.ufs_mtime, 1);
+        assert_eq!(status.storage_policy.ufs_mtime, ufs_entry.mtime);
+        assert_eq!(status.len, ufs_entry.len);
+        assert!(status.is_complete);
+
+        let fs_dir = fs.fs_dir.read();
+        let inode =
+            MasterFilesystem::resolve_file_inode(&fs_dir, "/mnt-drift/a.txt", None).unwrap();
+        assert!(inode.writer_clients().is_empty());
     }
 
     #[tokio::test]
