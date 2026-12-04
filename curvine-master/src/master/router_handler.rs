@@ -45,8 +45,7 @@ use futures::future::BoxFuture;
 
 use crate::master::fs::{DeleteMode, MasterFilesystem, SessionSummary};
 use crate::master::meta::parse_glob_pattern;
-use crate::master::mount::MountManager;
-use crate::master::mount_http::normalize_cv_path;
+use crate::master::mount::{normalize_cv_path, MountManager};
 use crate::master::MasterMetrics;
 // Aliased: `axum::extract::Path` (the mount-id extractor) keeps the plain name.
 use curvine_fs_api::{FileSystem, Path as FsPath};
@@ -2065,6 +2064,99 @@ worker_num{tag=\"lost\"} 1
             .get_mount_info(&FsPath::from_str("/web-umount-id").unwrap())
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn umount_accepts_a_non_canonical_path_spelling() {
+        use curvine_runtime::common::Utils;
+        let handler = test_handler(true, true);
+
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/umount-slash-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut req = mount_request("/web-umount-slash", &format!("file://{dir}"));
+        req.check_path_consist = Some(false);
+        let _ = call_mount(&handler, req).await.unwrap();
+
+        // The mount table keys on the canonical path; a trailing/doubled slash
+        // spelling must still resolve to the same entry as `mount`/`free` do.
+        let _ = call_umount(&handler, umount_by_path("/web-umount-slash///"))
+            .await
+            .unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-umount-slash").unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn umount_resolves_a_raw_spelling_stored_through_the_rpc_path() {
+        use curvine_runtime::common::Utils;
+        let handler = test_handler(true, true);
+
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/umount-raw-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The RPC Mount handler hands the caller's cv_path to the manager
+        // untouched; storage must still key on the canonical spelling.
+        let opts = MountOptions::builder().build();
+        handler
+            .mount_manager
+            .mount(None, "/web-umount-raw/", &format!("file://{dir}"), &opts)
+            .unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-umount-raw").unwrap())
+            .unwrap()
+            .is_some());
+
+        // The raw spelling resolves through umount too.
+        let _ = call_umount(&handler, umount_by_path("/web-umount-raw/"))
+            .await
+            .unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-umount-raw").unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn umount_by_id_removes_a_legacy_raw_spelling_entry() {
+        use curvine_runtime::common::Utils;
+        let handler = test_handler(true, true);
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/umount-raw-by-id-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // An entry stored before the mount side canonicalized (or restored
+        // from the journal) keeps its raw key. By-id removal must still reach
+        // it: `unmount_by_id` operates on the exact stored key, and
+        // `UnMountRequest` carries only cv_path so no other path reaches it.
+        let info =
+            MountOptions::builder()
+                .build()
+                .to_info(7, "/web-raw-by-id/", &format!("file://{dir}"));
+        handler.mount_manager.unprotected_add_mount(info).unwrap();
+
+        let _ = call_umount(
+            &handler,
+            UmountRequest {
+                cv_path: None,
+                mount_id: Some(7),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!handler.mount_manager.has_mounted(7).unwrap());
     }
 
     #[tokio::test]

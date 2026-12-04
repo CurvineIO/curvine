@@ -35,7 +35,7 @@ use curvine_model::{AccessMode, FileStatus, ListOptions, MountInfo, MountOptions
 use curvine_unified_fs::UfsFileSystem;
 
 use crate::master::fs::MasterFilesystem;
-use crate::master::mount::MountManager;
+use crate::master::mount::{normalize_cv_path, MountManager};
 
 /// One listing page. A tree UI does not need a million keys in one response.
 const FS_LIST_MAX_ENTRIES: usize = 5000;
@@ -467,25 +467,6 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"message": message.into()}))).into_response()
 }
 
-pub(crate) fn normalize_cv_path(raw: &str) -> Result<String, String> {
-    if !raw.starts_with('/') && !raw.is_empty() {
-        return Err(format!("Curvine path must be absolute: {raw}"));
-    }
-    let mut parts = Vec::new();
-    for part in raw.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => return Err("path must not contain '..'".to_string()),
-            part => parts.push(part),
-        }
-    }
-    if parts.is_empty() {
-        Ok("/".to_string())
-    } else {
-        Ok(format!("/{}", parts.join("/")))
-    }
-}
-
 fn cv_join(parent: &str, name: &str) -> String {
     if parent == "/" {
         format!("/{name}")
@@ -629,19 +610,6 @@ mod tests {
         assert!(value.get("properties").is_none());
         assert_eq!(value["cv_path"], "/data/s3/datasets");
         assert_eq!(value["ufs_path"], "s3://datasets");
-    }
-
-    #[test]
-    fn normalizes_curvine_paths() {
-        assert_eq!(normalize_cv_path("").unwrap(), "/");
-        assert_eq!(normalize_cv_path("/").unwrap(), "/");
-        assert_eq!(normalize_cv_path("/data//s3/").unwrap(), "/data/s3");
-        assert_eq!(
-            normalize_cv_path("/data/reports ").unwrap(),
-            "/data/reports "
-        );
-        assert!(normalize_cv_path("data").is_err());
-        assert!(normalize_cv_path("/data/../s3").is_err());
     }
 
     #[test]
