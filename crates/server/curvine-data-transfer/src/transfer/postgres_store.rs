@@ -389,6 +389,8 @@ fn select_pending_runnable(
     // The ends of the partial index identify a single Pending tenant. Its
     // first job then wins the fair ordering if eligible. Probe and lock in one
     // snapshot since requeue can add a Pending job without the admission gate.
+    // No row means the queue is empty. A NULL candidate triggers the fair
+    // query. A non-NULL job_id identifies the head we locked.
     let Some(row) = conn
         .query_opt(
             "select candidate.job_id, candidate.run_id, candidate.lease_epoch, candidate.state
@@ -415,8 +417,8 @@ fn select_pending_runnable(
             row.get(3),
         )));
     }
-    // Mixed tenants or a delayed/withdrawn head: preserve the fair selection
-    // without walking a potentially large prefix of jobs in retry backoff.
+    // Mixed tenants or a delayed/withdrawn head use the existing fair query.
+    // Keep its Pending-state and lease-expiry checks in sync with the probe.
     select_lease_candidate(
         conn,
         "select pending.job_id, pending.run_id, pending.lease_epoch, pending.state
