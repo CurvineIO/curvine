@@ -2578,6 +2578,7 @@ dependencies = [
  "curvine-runtime",
  "curvine-sys",
  "indexmap 2.14.2",
+ "libc",
  "log",
  "num_enum",
  "prost 0.11.9",
