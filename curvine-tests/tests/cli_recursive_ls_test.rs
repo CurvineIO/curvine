@@ -100,11 +100,57 @@ fn test_recursive_ls_lists_the_first_level_directories() -> CommonResult<()> {
     Ok(())
 }
 
+fn test_escaped_literal_ls() -> CommonResult<()> {
+    let testing = Testing::builder()
+        .workers(1)
+        .mutate_conf(|conf| conf.cli.log.log_dir = "stderr".to_string())
+        .build()?;
+    let _cluster = testing.start_cluster()?;
+
+    let base = format!("/cli-escape-ls-{}", std::process::id());
+    let file = format!("{base}/run[1]");
+
+    for args in [
+        vec!["fs", "mkdir", "-p", base.as_str()],
+        vec!["fs", "touch", file.as_str()],
+    ] {
+        let output = run_child(&testing, &args);
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // The shell-visible spelling of the file quotes the `[` and `]`.
+    let escaped = format!("{base}/run\\[1\\]");
+    for args in [
+        vec!["fs", "ls", base.as_str()],
+        vec!["fs", "ls", escaped.as_str()],
+        vec!["fs", "ls", "-d", escaped.as_str()],
+    ] {
+        let output = run_child(&testing, &args);
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("run[1]"),
+            "{args:?} missing run[1] in stdout:\n{stdout}"
+        );
+    }
+
+    Ok(())
+}
+
 fn main() {
     let result = if std::env::var_os(CHILD_MODE).is_some() {
         child_main()
     } else {
         test_recursive_ls_lists_the_first_level_directories()
+            .and_then(|()| test_escaped_literal_ls())
     };
 
     if let Err(error) = result {
