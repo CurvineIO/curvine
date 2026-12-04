@@ -608,7 +608,7 @@ impl<'a> ResyncWalk<'a> {
         Ok(entries)
     }
 
-    /// The Curvine directory, keyed by path. The listing is literal: a
+    /// The Curvine directory, keyed by path. `list_options` is literal: a
     /// directory named `run[1]` is a name, not a pattern.
     async fn list_cv(&self, dir: &Path) -> FsResult<HashMap<String, FileStatus>> {
         let fs = self.context.filesystem();
@@ -619,7 +619,7 @@ impl<'a> ResyncWalk<'a> {
                 limit: Some(CV_LIST_PAGE_SIZE),
                 start_after: start_after.clone(),
             };
-            let mut page = match fs.list_options_literal(dir, options).await {
+            let mut page = match fs.list_options(dir, options).await {
                 Ok(page) => page,
                 Err(FsError::FileNotFound(_)) => break,
                 Err(err) => return Err(err),

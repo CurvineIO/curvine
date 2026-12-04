@@ -554,29 +554,9 @@ impl FsClient {
     }
 
     pub async fn list_options(&self, path: &Path, options: ListOptions) -> FsResult<ListResult> {
-        self.list_options0(path, options, false).await
-    }
-
-    /// List a directory whose name may contain glob metacharacters.
-    /// `list_options` rejects such paths; resync needs the literal listing.
-    pub async fn list_options_literal(
-        &self,
-        path: &Path,
-        options: ListOptions,
-    ) -> FsResult<ListResult> {
-        self.list_options0(path, options, true).await
-    }
-
-    async fn list_options0(
-        &self,
-        path: &Path,
-        options: ListOptions,
-        literal: bool,
-    ) -> FsResult<ListResult> {
         let header = ListOptionsRequest {
             path: path.encode(),
             options: ProtoUtils::list_options_to_pb(options),
-            literal: Some(literal),
         };
 
         let rep_header: ListOptionsResponse = self.rpc(RpcCode::ListOptions, header).await?;
@@ -602,7 +582,6 @@ impl FsClient {
         let header = ListOptionsRequest {
             path: path.encode(),
             options: ProtoUtils::list_options_to_pb(options),
-            literal: None,
         };
 
         self.rpc_bytes(RpcCode::ListOptions, header).await

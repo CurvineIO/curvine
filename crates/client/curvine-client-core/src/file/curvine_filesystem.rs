@@ -312,15 +312,6 @@ impl CurvineFileSystem {
         self.fs_client.list_options(path, opts).await
     }
 
-    /// Literal variant for a directory name that may contain glob characters.
-    pub async fn list_options_literal(
-        &self,
-        path: &Path,
-        opts: ListOptions,
-    ) -> FsResult<ListResult> {
-        self.fs_client.list_options_literal(path, opts).await
-    }
-
     pub async fn list_stream(&self, path: &Path, options: ListOptions) -> FsResult<ListStream> {
         let fs = self.clone();
         let path = path.clone();

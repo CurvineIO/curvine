@@ -510,10 +510,6 @@ message SetLockResponse {
 message ListOptionsRequest {
     required string path = 1;
     required ListOptionsProto options = 2;
-    // List `path` literally, even when it contains glob metacharacters. A
-    // directory named `run[1]` is not a pattern; resync uses this so a literal
-    // UFS directory name is never expanded.
-    optional bool literal = 3 [default = false];
 }
 
 message ListOptionsResponse {
