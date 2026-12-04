@@ -35,10 +35,9 @@ const DECAY_MS: isize = 1_000;
 /// Leaves everything alone when `MALLOC_CONF` / `_RJEM_MALLOC_CONF` already
 /// sets `background_thread` or a decay. Returns whether it changed anything.
 pub fn enable_background_purge() -> Result<bool, String> {
-    let operator_chose = ["MALLOC_CONF", "_RJEM_MALLOC_CONF"].iter().any(|key| {
-        std::env::var(key)
-            .is_ok_and(|conf| conf.contains("background_thread") || conf.contains("decay_ms"))
-    });
+    let operator_chose = ["MALLOC_CONF", "_RJEM_MALLOC_CONF"]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|conf| sets_purge_option(&conf)));
     if operator_chose {
         return Ok(false);
     }
@@ -57,6 +56,19 @@ pub fn enable_background_purge() -> Result<bool, String> {
     }
     write(c"background_thread", true)?;
     Ok(true)
+}
+
+/// Whether a jemalloc `name:value,...` option string sets one of the options
+/// `enable_background_purge` would. Names are matched whole, so for instance
+/// `max_background_threads` does not count as `background_thread`.
+fn sets_purge_option(conf: &str) -> bool {
+    conf.split(',').any(|option| {
+        let name = option.split(':').next().unwrap_or_default().trim();
+        matches!(
+            name,
+            "background_thread" | "dirty_decay_ms" | "muzzy_decay_ms"
+        )
+    })
 }
 
 fn write<T>(name: &CStr, mut value: T) -> Result<(), String> {
@@ -110,5 +122,15 @@ mod tests {
         assert_eq!(read::<isize>(c"arenas.dirty_decay_ms").unwrap(), DECAY_MS);
         assert_eq!(read::<isize>(c"arenas.muzzy_decay_ms").unwrap(), DECAY_MS);
         assert_eq!(read::<isize>(c"arena.0.dirty_decay_ms").unwrap(), DECAY_MS);
+    }
+
+    #[test]
+    fn only_whole_purge_option_names_leave_the_settings_alone() {
+        assert!(sets_purge_option("background_thread:false"));
+        assert!(sets_purge_option("narenas:4, dirty_decay_ms:5000"));
+        assert!(sets_purge_option("prof:true,muzzy_decay_ms:0"));
+        assert!(!sets_purge_option("max_background_threads:1"));
+        assert!(!sets_purge_option("narenas:4,abort_conf:true"));
+        assert!(!sets_purge_option(""));
     }
 }
