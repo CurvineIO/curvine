@@ -685,6 +685,28 @@ impl DirTree {
             .and_then(|inode| inode.deferred_delete_master_id)
     }
 
+    /// The master-side file id captured when `ino` was materialized, before
+    /// `status.id` is re-stamped with the FUSE ino (#1395).
+    pub fn master_id(&self, ino: u64) -> Option<i64> {
+        self.get_inode(ino, None).and_then(|inode| inode.master_id)
+    }
+
+    /// Overwrite the master file id recorded for `ino` (#2692).
+    ///
+    /// `fs_create` feeds `lookup` a handle snapshot already re-stamped with
+    /// the FUSE ino, so an inode first materialized by that lookup records the
+    /// ino instead of the backend file id. The create caller passes the id from
+    /// the backend status it just opened, which is authoritative for that
+    /// path.
+    pub fn set_master_id(&mut self, ino: u64, master_id: i64) {
+        if master_id <= 0 {
+            return;
+        }
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.master_id = Some(master_id);
+        }
+    }
+
     pub fn persist(&self, writer: &mut StateWriter) -> FuseResult<()> {
         writer.write_len(self.id_creator.get())?;
         writer.write_len(self.inodes.len() as u64)?;
