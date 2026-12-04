@@ -6559,6 +6559,87 @@ mod tests {
         );
     }
 
+    /// A Quarantined report removes the worker as a location and does not
+    /// add it back; the committed replica elsewhere is untouched.
+    #[test]
+    fn quarantined_report_drops_location() {
+        let fs = test_fs("quarantined-report-drops-location");
+        let block_id = replication_file(&fs, "/quarantined-report-drops-location.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: false,
+                    total_len: 0,
+                    batch_index: None,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+
+        assert!(result.delete_blocks.is_empty(), "the file is live");
+        let locations = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        assert_eq!(
+            locations.iter().map(|l| l.worker_id).collect::<Vec<_>>(),
+            vec![100],
+            "the quarantined worker is no longer a location"
+        );
+    }
+
+    /// Quarantined report for a block whose file is gone: the worker is told
+    /// to delete (it parks the command until the extent is released).
+    #[test]
+    fn quarantined_report_for_deleted_inode_schedules_delete() {
+        let fs = test_fs("quarantined-deleted-inode");
+        let block_id = replication_file(&fs, "/quarantined-deleted-inode.log");
+        fs.delete("/quarantined-deleted-inode.log", false).unwrap();
+        assert!(matches!(
+            fs.block_inode_state(block_id).unwrap(),
+            BlockInodeState::Missing
+        ));
+
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: true,
+                    total_len: 1,
+                    batch_index: None,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(result.delete_blocks, vec![block_id]);
+        let cmds = fs.worker_manager.write().block_map.handle_heartbeat(200);
+        let pending: Vec<i64> = cmds
+            .into_iter()
+            .flat_map(|cmd| match cmd {
+                WorkerCommand::DeleteBlock(cmd) => cmd.blocks,
+            })
+            .collect();
+        assert_eq!(pending, vec![block_id], "the worker must be told to delete");
+    }
+
     #[test]
     fn replication_location_update_rechecks_live_count_and_preserves_existing_locations() {
         let fs = test_fs("replication-location-guard");
