@@ -23,6 +23,18 @@ use std::time::Instant;
 
 static TRANSFER_METRICS: OnceCell<TransferMetrics> = OnceCell::new();
 
+const STORE_LATENCY_BUCKETS_US: &[f64] = &[
+    100.0,
+    500.0,
+    1_000.0,
+    5_000.0,
+    10_000.0,
+    50_000.0,
+    100_000.0,
+    500_000.0,
+    1_000_000.0,
+];
+
 pub struct TransferMetrics {
     submit_total: CounterVec,
     report_total: CounterVec,
@@ -39,6 +51,8 @@ pub struct TransferMetrics {
     stale_retry_total: CounterVec,
     terminal_total: CounterVec,
     store_operation_duration_us: HistogramVec,
+    #[cfg(feature = "transfer-store-postgres")]
+    postgres_gate_acquire_duration_us: HistogramVec,
     store_operation_total: CounterVec,
     store_unavailable: GaugeVec,
     store_unavailable_total: CounterVec,
@@ -144,17 +158,15 @@ impl TransferMetrics {
                 "transfer_store_operation_duration_us",
                 "TransferStore operation latency in microseconds",
                 &["backend", "operation", "result"],
-                &[
-                    100.0,
-                    500.0,
-                    1_000.0,
-                    5_000.0,
-                    10_000.0,
-                    50_000.0,
-                    100_000.0,
-                    500_000.0,
-                    1_000_000.0,
-                ],
+                STORE_LATENCY_BUCKETS_US,
+            )
+            .map_err(|err| FsError::common(err.to_string()))?,
+            #[cfg(feature = "transfer-store-postgres")]
+            postgres_gate_acquire_duration_us: m::new_histogram_vec_with_buckets(
+                "transfer_postgres_gate_acquire_duration_us",
+                "PostgreSQL round-trip time to acquire the shared transfer gate successfully, in microseconds",
+                &["operation"],
+                STORE_LATENCY_BUCKETS_US,
             )
             .map_err(|err| FsError::common(err.to_string()))?,
             store_operation_total: m::new_counter_vec(
@@ -326,6 +338,13 @@ impl TransferMetrics {
         self.terminal_total
             .with_label_values(&[state, reason])
             .inc();
+    }
+
+    #[cfg(feature = "transfer-store-postgres")]
+    pub(super) fn observe_postgres_gate_acquire(&self, operation: &str, elapsed_us: u128) {
+        self.postgres_gate_acquire_duration_us
+            .with_label_values(&[operation])
+            .observe(elapsed_us as f64);
     }
 
     pub fn observe_store_operation(
