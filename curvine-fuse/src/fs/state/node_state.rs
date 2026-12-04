@@ -19,8 +19,8 @@ use crate::fs::state::{DirTreeLock, DirTreeReadGuard, DirTreeWriteGuard};
 use crate::fs::{FuseReader, FuseWriter};
 use crate::fuse_metrics::{
     StateStageTimer, CACHE_RESULT_HIT, CACHE_RESULT_MISS, CACHE_RESULT_PUT, CACHE_STATUS,
-    INVAL_REASON_RMDIR, STATE_KIND_DIR_HANDLES, STATE_KIND_FILE_HANDLES, STATE_KIND_NODE_MAP,
-    STATE_STAGE_DIR_HANDLES, STATE_STAGE_FILE_HANDLES, STATE_STAGE_NODE_MAP,
+    INVAL_REASON_RMDIR, INVAL_REASON_UNLINK, STATE_KIND_DIR_HANDLES, STATE_KIND_FILE_HANDLES,
+    STATE_KIND_NODE_MAP, STATE_STAGE_DIR_HANDLES, STATE_STAGE_FILE_HANDLES, STATE_STAGE_NODE_MAP,
 };
 use crate::raw::fuse_abi::{fuse_attr, fuse_forget_one};
 use crate::{
@@ -147,6 +147,16 @@ impl NodeState {
             let has_parent = name.is_some() || ino != FUSE_ROOT_ID;
             FuseMetrics::with(|m| m.record_invalidation(reason, has_parent));
         }
+    }
+
+    /// The dcache link count for a master-backed inode. `None` for entries
+    /// that only exist in a UFS listing: those statuses may legitimately carry
+    /// nlink 0, which `status_to_attr` must keep clamping to 1.
+    pub fn master_backed_nlink(&self, ino: u64) -> Option<u32> {
+        self.dir_read()
+            .get_inode(ino, None)
+            .filter(|inode| inode.master_id.is_some())
+            .map(|inode| inode.nlink)
     }
 
     pub fn update_status(&self, ino: u64, name: Option<&str>, status: &FileStatus) -> bool {
@@ -864,6 +874,9 @@ impl NodeState {
                     return Err(e.into());
                 }
             }
+            // The survivor's ctime changed on the master; drop the cached copy
+            // (after the delete succeeded, so a failed unlink cannot invent one).
+            self.invalid_cache(ino, None, INVAL_REASON_UNLINK);
             self.clear_unlink_state(ino, parent, name)?;
             return Ok(());
         }
@@ -1340,10 +1353,7 @@ impl NodeState {
             let Some(inode) = dir.get_inode_mut(ino, name) else {
                 return;
             };
-            if inode.mark_delete
-                || inode.is_unlinked()
-                || snapshot.nlink.is_some_and(|nlink| nlink != inode.nlink)
-            {
+            if inode.is_unlinked() || snapshot.nlink.is_some_and(|nlink| nlink != inode.nlink) {
                 return;
             }
             inode.update_status(status.clone());

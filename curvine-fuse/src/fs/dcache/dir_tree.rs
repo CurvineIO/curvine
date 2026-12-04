@@ -515,6 +515,11 @@ impl DirTree {
                 let inode = self.get_inode_mut_check(existing_ino, None)?;
                 inode.sub_ref(1);
                 inode.sub_link(1);
+                // The master bumps the surviving inode's ctime when one of its
+                // links is replaced by rename. Bump the cached copy too: the
+                // canonical (parent, name) may point at the replaced entry, so
+                // invalidating would make the next stat resolve a dead path.
+                inode.bump_status_ctime(LocalTime::mills() as i64);
                 inode.should_unref()
             };
             if should_remove {
@@ -1286,6 +1291,32 @@ mod test {
         assert_eq!(t.get_inode_check(f, None).unwrap().ref_ctr, n_ref + 1);
         assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup(), n_lookup + 1);
         assert_eq!(t.get_inode(400, Some("hard")).unwrap().ino, f);
+    }
+
+    /// Renaming over one name of a multiply-linked inode removes that link. The
+    /// surviving names must see nlink-1 and the master-bumped ctime.
+    #[test]
+    fn rename_over_surviving_link_bumps_ctime_and_nlink() {
+        let mut t = DirTree::default();
+        let dst = t
+            .lookup(FUSE_ROOT_ID, "dst", file_st("dst", 0), true)
+            .unwrap()
+            .ino;
+        let mut linked = file_st("lnk", dst as i64);
+        linked.nlink = 2;
+        t.link(dst, FUSE_ROOT_ID, "lnk", linked).unwrap();
+        let src = t
+            .lookup(FUSE_ROOT_ID, "src", file_st("src", 0), true)
+            .unwrap()
+            .ino;
+        let before = t.get_inode_check(dst, None).unwrap().clone_status().ctime();
+
+        t.rename(FUSE_ROOT_ID, "src", FUSE_ROOT_ID, "dst").unwrap();
+
+        let inode = t.get_inode_check(dst, None).unwrap();
+        assert_eq!(inode.nlink, 1);
+        assert!(inode.clone_status().ctime() > before);
+        assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("dst")), Some(src));
     }
 
     /// Hard links must not rewrite the inode's canonical parent/name; get_path

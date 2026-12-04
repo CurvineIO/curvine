@@ -190,6 +190,20 @@ impl Inode {
         status
     }
 
+    /// Bump the cached ctime (stored as the master-owned `INTERNAL_CTIME_XATTR`).
+    ///
+    /// Namespace mutations that rename over one of this inode's names update its
+    /// ctime on the master; the cached status must agree or a stat served from
+    /// the dcache reports the old value. We bump locally instead of invalidating
+    /// because the canonical `(parent, name)` may point at the entry that was
+    /// just replaced.
+    pub fn bump_status_ctime(&mut self, time: i64) {
+        self.status.x_attr.insert(
+            curvine_model::INTERNAL_CTIME_XATTR.to_string(),
+            time.to_le_bytes().to_vec(),
+        );
+    }
+
     pub fn update_dirty_len(&mut self, len: i64) -> FuseResult<()> {
         if self.is_dirty() && !self.is_dir {
             self.len = len;
@@ -223,7 +237,15 @@ impl Inode {
         // it once for the release-time deferred-delete identity check (#1395).
         self.record_master_id(status.id);
         status.id = self.ino as i64;
+        // Deferred delete: the master entry still reports nlink 1 until the
+        // last handle closes, but POSIX requires the unlinked file to report 0.
+        // Preserve the local count across status refreshes (e.g. SETATTR on an
+        // open fd after unlink) instead of resurrecting the master's value.
+        let deferred_nlink = self.mark_delete.then_some(self.status.nlink);
         self.status = status;
+        if let Some(nlink) = deferred_nlink {
+            self.status.nlink = nlink;
+        }
 
         self.lifecycle = Lifecycle::Cached;
         self.last_access = LocalTime::mills();
@@ -266,15 +288,20 @@ impl Inode {
     }
 
     pub fn is_unlinked(&self) -> bool {
-        self.ref_ctr == 0 && !self.is_root()
+        // `ref_ctr == 0` means the dcache dropped every dentry. `mark_delete`
+        // covers the deferred-delete window: the last name is gone but the
+        // kernel still holds the nodeid for open files, and POSIX requires
+        // fstat to report nlink 0 there even though the master entry (and its
+        // nlink=1) only disappears at last close.
+        !self.is_root() && (self.ref_ctr == 0 || self.mark_delete)
     }
 
     pub fn sub_link(&mut self, v: u32) {
-        self.nlink = self.nlink.saturating_sub(v);
+        self.status.nlink = self.status.nlink.saturating_sub(v);
     }
 
     pub fn add_link(&mut self, v: u32) {
-        self.nlink = self.nlink.saturating_add(v);
+        self.status.nlink = self.status.nlink.saturating_add(v);
     }
 
     pub fn ensure_dir_empty(&self) -> FuseResult<()> {
@@ -420,5 +447,51 @@ mod tests {
         let restored: Inode = serde_json::from_value(json).unwrap();
         assert_eq!(restored.n_lookup(), 5);
         assert_eq!(restored.clone().n_lookup(), 5);
+    }
+
+    fn status_with_nlink(nlink: u32) -> FileStatus {
+        FileStatus {
+            nlink,
+            ..Default::default()
+        }
+    }
+
+    /// `sub_link`/`add_link` are the only writers of the cached link count.
+    #[test]
+    fn link_helpers_track_status_nlink() {
+        let mut inode = Inode::with_status(7, 1, "f", status_with_nlink(2), 1);
+
+        inode.sub_link(1);
+        assert_eq!(inode.clone_status().nlink, 1);
+
+        inode.add_link(1);
+        assert_eq!(inode.clone_status().nlink, 2);
+    }
+
+    /// A status refresh after a deferred unlink (SETATTR/GETATTR on the open fd
+    /// still runs after `unlink`) must not resurrect the master's nlink=1.
+    /// `ref_ctr > 0` keeps the inode addressable by nodeid for the open file.
+    #[test]
+    fn status_refresh_preserves_deferred_unlink_nlink() {
+        let mut inode = Inode::with_status(7, 1, "f", status_with_nlink(1), 1);
+        inode.add_ref(1);
+        inode.mark_delete = true;
+        inode.sub_link(1);
+        assert_eq!(inode.clone_status().nlink, 0);
+
+        inode.update_status(status_with_nlink(1));
+
+        assert_eq!(inode.clone_status().nlink, 0);
+        assert!(inode.is_unlinked());
+    }
+
+    #[test]
+    fn bump_status_ctime_updates_cached_ctime() {
+        let mut inode = Inode::with_status(7, 1, "f", status_with_nlink(1), 1);
+        let before = inode.clone_status().ctime();
+
+        inode.bump_status_ctime(before + 1_000);
+
+        assert_eq!(inode.clone_status().ctime(), before + 1_000);
     }
 }
