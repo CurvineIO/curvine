@@ -2895,7 +2895,6 @@ dependencies = [
  "bytes",
  "curvine-runtime",
  "fs2",
- "futures",
  "libc",
  "log",
  "nix",

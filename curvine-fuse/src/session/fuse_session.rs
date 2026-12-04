@@ -35,7 +35,7 @@ use curvine_runtime::common::{ByteUnit, TimeSpent, Utils};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_sys as sys;
 use curvine_sys::version::GIT_VERSION;
-use curvine_sys::{RawIO, SignalKind, SignalWatch};
+use curvine_sys::{RawIO, SignalEvent, SignalKind, SignalWatch};
 use libc::{EAGAIN, EINTR, ENODEV, ENOENT};
 use log::{debug, error, info, warn};
 use std::collections::HashMap;
@@ -487,7 +487,7 @@ impl<T: FileSystem> FuseSession<T> {
         )
     }
 
-    pub async fn run(&mut self) -> CommonResult<()> {
+    pub async fn run(&mut self, mut signals: SignalWatch) -> CommonResult<()> {
         info!("fuse session started running");
         let channels = std::mem::take(&mut self.channels);
         let mnts = std::mem::take(&mut self.mnts);
@@ -546,47 +546,50 @@ impl<T: FileSystem> FuseSession<T> {
                 }
             }
 
-            signal_result = SignalWatch::wait_quit() => {
-                match signal_result {
-                    Ok(kind) => {
+            event = signals.next() => {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(e) => {
+                        // A broken signal stream would leave the session running
+                        // with no way to stop it: treat it as a termination.
+                        error!("error waiting for signal: {:?}", e);
+                        SignalEvent::Quit(SignalKind::Terminate)
+                    }
+                };
+
+                match event {
+                    SignalEvent::Quit(kind) => {
                         info!("received termination signal {}, initiating graceful shutdown of FUSE session...", kind);
+
+                        terminate_session(
+                            &mut run_all_handle,
+                            &force_tx,
+                            &self.shutdown_tx,
+                            &shutdown_once,
+                            TEARDOWN_GRACE,
+                            FORCE_WARN_INTERVAL,
+                        )
+                        .await
                     }
-                    Err(e) => {
-                        error!("error waiting for signal: {:?}", e);
+
+                    // Signals buffered while the session was starting (a hot-restart
+                    // successor reopening its state, typically) are handled here like
+                    // any other, once the session can act on them.
+                    SignalEvent::User1 => {
+                        info!("received user signal {}, initiating graceful shutdown and persisting FUSE session state...", SignalKind::User1);
+
+                        persist_session(
+                            &mut run_all_handle,
+                            &force_tx,
+                            &self.shutdown_tx,
+                            &shutdown_once,
+                            self.persist(mnts),
+                            TEARDOWN_GRACE,
+                            FORCE_WARN_INTERVAL,
+                        )
+                        .await
                     }
                 }
-
-                terminate_session(
-                    &mut run_all_handle,
-                    &force_tx,
-                    &self.shutdown_tx,
-                    &shutdown_once,
-                    TEARDOWN_GRACE,
-                    FORCE_WARN_INTERVAL,
-                )
-                .await
-            }
-
-            signal_result = SignalWatch::wait_one(SignalKind::User1) => {
-                match signal_result {
-                    Ok(kind) => {
-                        info!("received user signal {}, initiating graceful shutdown and persisting FUSE session state...", kind);
-                    }
-                    Err(e) => {
-                        error!("error waiting for signal: {:?}", e);
-                    }
-                }
-
-                persist_session(
-                    &mut run_all_handle,
-                    &force_tx,
-                    &self.shutdown_tx,
-                    &shutdown_once,
-                    self.persist(mnts),
-                    TEARDOWN_GRACE,
-                    FORCE_WARN_INTERVAL,
-                )
-                .await
             }
 
             // The watcher fired, so the fd is gone. A normal umount closes the
