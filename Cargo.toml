@@ -266,7 +266,7 @@ reqwest = { version = "0.11", features = ["json", "rustls-tls"], default-feature
 # other, so both must link the same releases; declare them once here. Keep them on
 # what the `lance` release pinned in curvine-lancedb/Cargo.toml uses.
 lance-io = { version = "4.0.0", default-features = false }
-object_store = "0.12.5"
+object_store = "0.14.2"
 arrow-array = "57.2"
 arrow-schema = "57.2"
 
