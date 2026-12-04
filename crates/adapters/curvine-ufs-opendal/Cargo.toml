@@ -19,7 +19,7 @@ bytes = { workspace = true }
 futures = { workspace = true }
 log = { workspace = true }
 tokio = { workspace = true }
-opendal = { version = "0.55" }
+opendal = { version = "0.57" }
 [dependencies.curvine-hdfs-jni]
 workspace = true
 optional = true
