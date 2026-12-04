@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::master::journal::{AddBlockEntry, JournalBatch, JournalEntry, JournalRecord};
+use crate::master::journal::{
+    AddBlockEntry, CommitTracker, JournalBatch, JournalEntry, JournalRecord,
+};
 use crate::master::meta::{BlockMeta, InodeId};
 use crate::master::{Master, MasterMetrics};
 use curvine_config::JournalConf;
@@ -23,6 +25,7 @@ use curvine_raft::raft::RaftClient;
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::sync::channel::BlockingReceiver;
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -38,6 +41,12 @@ pub struct SenderTask {
     /// were not pre-applied and must be replayed. Only meaningful while the
     /// batch is non-empty.
     pub(crate) batch_origin: Option<u64>,
+    /// Highest commit-watermark sequence in the batch. Published to the
+    /// [`CommitTracker`] when the batch's propose is confirmed, so a mutating
+    /// RPC can answer only after a raft majority owns its records (#1814).
+    pub(crate) batch_max_seq: u64,
+    /// Shared with the `JournalWriter` that enqueues into this task.
+    pub(crate) commit_tracker: Arc<CommitTracker>,
     pub(crate) flush_batch_ms: u64,
     pub(crate) flush_batch_size: u64,
     pub(crate) flush_batch_bytes: u64,
@@ -59,12 +68,15 @@ impl SenderTask {
         conf: &JournalConf,
         batch_seq_id: u64,
         proposer_id: u64,
+        commit_tracker: Arc<CommitTracker>,
     ) -> CommonResult<Self> {
         let sender = Self {
             client,
             proposer_id,
             batch: JournalBatch::new(batch_seq_id),
             batch_origin: None,
+            batch_max_seq: 0,
+            commit_tracker,
             flush_batch_ms: conf.writer_flush_batch_ms,
             flush_batch_size: conf.writer_flush_batch_size,
             flush_batch_bytes: conf.writer_flush_batch_bytes,
@@ -124,7 +136,11 @@ impl SenderTask {
     }
 
     pub fn handle(&mut self, record: Option<JournalRecord>) -> FsResult<()> {
-        let force = if let Some((entry, epoch)) = record {
+        let force = if let Some(record) = record {
+            let seq = record.seq;
+            let entry = record.entry;
+            let epoch = record.preapply_epoch;
+
             // One propose, one origin: the receiver decides skip-or-replay for
             // the whole batch, so an entry carrying another restore epoch must
             // not join the pending one.
@@ -141,6 +157,9 @@ impl SenderTask {
             let pending = match self.fold_add_block_tail(entry, budgeted)? {
                 Some(v) => v,
                 None => {
+                    // The record folded into the tail, so its sequence joins
+                    // the batch before the due-flush check can ship it.
+                    self.batch_max_seq = self.batch_max_seq.max(seq);
                     self.metrics.journal_queue_len.dec();
                     return self.flush_if_due(force);
                 }
@@ -161,6 +180,10 @@ impl SenderTask {
                 self.tail_bytes = size;
             }
             self.batch_origin = epoch;
+            // Only now does the record belong to the batch: earlier flushes
+            // published the previous batch's own high-water mark, never this
+            // record's sequence (#1814).
+            self.batch_max_seq = self.batch_max_seq.max(seq);
             self.batch.push(pending);
             self.metrics.journal_queue_len.dec();
             force
@@ -263,8 +286,20 @@ impl SenderTask {
             context: {"node" => self.proposer_id as i64, "entries" => entries},
         }
         let bytes = JournalBatch::encode(&self.batch)?;
-        self.client
-            .block_on_send_propose_from(bytes, Some(self.proposer_id), self.batch_origin)?;
+        let batch_max_seq = self.batch_max_seq;
+        // A propose reply is only sent after the leader committed and applied
+        // the entries, so a confirmed flush advances the commit watermark for
+        // every record the batch carried. A failed propose must release the
+        // waiters instead of leaving them to time out: the records were not
+        // confirmed committed by a majority.
+        if let Err(e) =
+            self.client
+                .block_on_send_propose_from(bytes, Some(self.proposer_id), self.batch_origin)
+        {
+            self.commit_tracker.publish_failed(batch_max_seq);
+            return Err(e.into());
+        }
+        self.commit_tracker.publish_committed(batch_max_seq);
         crate::fault_point! {
             sync,
             name: "master.journal.after_flush",
@@ -273,6 +308,7 @@ impl SenderTask {
         }
         self.batch_bytes = 0;
         self.tail_bytes = 0;
+        self.batch_max_seq = 0;
         self.batch_origin = None;
 
         self.metrics.journal_flush_count.inc();
@@ -385,7 +421,8 @@ mod tests {
 
         let rt = conf.create_runtime();
         let client = RaftClient::from_conf(rt, &conf);
-        let mut task = SenderTask::new(client, &conf, 0, 1).expect("sender");
+        let mut task = SenderTask::new(client, &conf, 0, 1, Arc::new(CommitTracker::new(false)))
+            .expect("sender");
         task.coalesce_add_block = coalesce;
         task
     }
@@ -393,7 +430,12 @@ mod tests {
     /// A journal record with no pre-apply origin; these tests only exercise
     /// batch assembly, not the replay decision the origin feeds.
     fn rec(entry: JournalEntry) -> Option<JournalRecord> {
-        Some((entry, None))
+        // seq 0 keeps these batch-composition tests out of the watermark's way.
+        Some(JournalRecord {
+            entry,
+            preapply_epoch: None,
+            seq: 0,
+        })
     }
 
     fn add_block(
@@ -430,6 +472,46 @@ mod tests {
             .iter()
             .map(|entry| entry.encode_size().expect("encode_size") as u64)
             .sum()
+    }
+
+    // The commit watermark a flush publishes must cover exactly the records
+    // the batch carries: an incoming record's sequence joins `batch_max_seq`
+    // only after the pre-push flushes shipped the previous batch (#1814).
+    #[test]
+    fn batch_max_seq_joins_the_batch_only_after_its_flushes() {
+        let a = prealloc(0);
+        let mut task = idle_sender(true, 4 << 20);
+
+        // Two ops of one inode fold; the merged record carries the newer seq.
+        task.handle(Some(JournalRecord {
+            entry: add_block(1, vec![a.clone()], Vec::new()),
+            preapply_epoch: None,
+            seq: 3,
+        }))
+        .expect("handle");
+        task.handle(Some(JournalRecord {
+            entry: add_block(2, vec![a.clone(), prealloc(1)], Vec::new()),
+            preapply_epoch: None,
+            seq: 5,
+        }))
+        .expect("handle");
+        assert_eq!(task.batch.len(), 1, "one inode run folds");
+        assert_eq!(task.batch_max_seq, 5, "the folded record must carry seq 5");
+
+        // An epoch change must flush the pending batch first; the failed
+        // propose to the unreachable peer must publish the pending batch's own
+        // high-water mark, never the incoming record's sequence.
+        task.handle(Some(JournalRecord {
+            entry: add_block(3, vec![prealloc(2)], Vec::new()),
+            preapply_epoch: Some(9),
+            seq: 7,
+        }))
+        .expect_err("the epoch change must flush the pending batch first");
+        assert_eq!(
+            task.batch_max_seq, 5,
+            "the incoming record never joined the failed batch"
+        );
+        assert_eq!(task.batch.len(), 1, "the failed flush must keep the batch");
     }
 
     #[test]
@@ -660,12 +742,17 @@ mod tests {
         let b1 = prealloc(1);
         let mut task = idle_sender(true, 4 << 20);
 
-        task.handle(Some((add_block(10, vec![b0.clone()], Vec::new()), Some(3))))
-            .expect("handle");
-        task.handle(Some((
-            add_block(20, vec![b0.clone(), b1.clone()], Vec::new()),
-            Some(3),
-        )))
+        task.handle(Some(JournalRecord {
+            entry: add_block(10, vec![b0.clone()], Vec::new()),
+            preapply_epoch: Some(3),
+            seq: 0,
+        }))
+        .expect("handle");
+        task.handle(Some(JournalRecord {
+            entry: add_block(20, vec![b0.clone(), b1.clone()], Vec::new()),
+            preapply_epoch: Some(3),
+            seq: 0,
+        }))
         .expect("handle");
         assert_eq!(task.batch.len(), 1, "the same epoch still coalesces");
         assert_eq!(task.batch_origin, Some(3));
@@ -674,7 +761,11 @@ mod tests {
         // observable sign the pre-push flush fired, and the pending record
         // must be retained for the retry with its original origin.
         let err = task
-            .handle(Some((add_block(30, vec![b1.clone()], Vec::new()), Some(4))))
+            .handle(Some(JournalRecord {
+                entry: add_block(30, vec![b1.clone()], Vec::new()),
+                preapply_epoch: Some(4),
+                seq: 0,
+            }))
             .expect_err("the epoch change must flush the pending batch first");
         assert!(!err.to_string().is_empty());
         assert_eq!(

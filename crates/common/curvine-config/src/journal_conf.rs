@@ -62,6 +62,14 @@ pub struct JournalConf {
     // it off for A/B comparison or rollback without a rebuild.
     pub coalesce_add_block: bool,
 
+    // How long a metadata-mutating RPC waits for its journal entries to be
+    // committed by a raft majority before the master answers. A success ACK
+    // then implies the write is durable across failover (#1814); a leader
+    // that cannot reach a quorum answers NotLeader instead of acknowledging
+    // a write the next majority would lose. 0 disables the wait and restores
+    // the fire-and-forget behaviour.
+    pub writer_commit_timeout_ms: u64,
+
     // Follower time trigger for creating a snapshot. Entry count can also
     // request one, but `snapshot_min_interval` still allows only one snapshot
     // inside that window. The follower timer never fires while
@@ -390,6 +398,7 @@ impl Default for JournalConf {
             writer_flush_batch_ms: 10,
             writer_flush_batch_bytes: 4 * 1024 * 1024,
             coalesce_add_block: true,
+            writer_commit_timeout_ms: 5_000,
             snapshot_interval: "6h".to_string(),
             snapshot_min_interval: DurationUnit::new(10 * DurationUnit::MINUTE),
             leader_create_snapshot: None,

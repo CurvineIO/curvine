@@ -296,6 +296,101 @@ fn new_handler_with_role(
     )
 }
 
+/// A leader handler whose journal is enabled but whose entries stop in the
+/// testing receiver: no SenderTask proposes them, so the test decides when a
+/// quorum commit is confirmed. Returns the filesystem so tests can reach the
+/// journal writer.
+fn new_leader_handler_with_journal(test_name: &str) -> (MasterHandler, MasterFilesystem) {
+    Master::init_test_metrics();
+
+    let test_id = Utils::rand_str(8);
+    let mut conf = ClusterConf::format();
+    conf.testing = true;
+    conf.journal.enable = true;
+    // Keep the unconfirmed-commit wait short: the test below measures that
+    // the ACK is withheld, not that it is withheld for long.
+    conf.journal.writer_commit_timeout_ms = 150;
+    conf.master.meta_dir =
+        Utils::test_sub_dir(format!("master-fs-test/meta-{test_name}-{test_id}"));
+    conf.journal.journal_dir =
+        Utils::test_sub_dir(format!("master-fs-test/journal-{test_name}-{test_id}"));
+
+    let journal_system = JournalSystem::from_conf(&conf).unwrap();
+    let fs = MasterFilesystem::with_js(&conf, &journal_system);
+    fs.master_monitor.set_role_for_test(RoleState::Leader);
+    fs.add_test_worker(WorkerInfo::default());
+    let retry_cache = FsRetryCache::with_conf(&conf.master)
+        .expect("test master retry cache configuration should be valid");
+
+    let mount_manager = journal_system.mount_manager();
+    let rt = Arc::new(AsyncRuntime::single());
+    let replication_manager =
+        MasterReplicationManager::new(&fs, &conf, &rt, &journal_system.worker_manager())
+            .expect("test master replication manager should initialize");
+    let control_rpc_executor = Arc::new(GroupExecutor::new("master-handler-test", 1, 16));
+    let handler = MasterHandler::new(
+        &conf,
+        fs.clone(),
+        retry_cache,
+        None,
+        mount_manager,
+        control_rpc_executor,
+        replication_manager,
+        rt,
+        Master::get_metrics().expect("test master metrics should initialize"),
+    );
+    (handler, fs)
+}
+
+#[test]
+fn mkdir_rpc_withholds_the_ack_until_the_journal_commit_is_confirmed() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (handler, fs) = new_leader_handler_with_journal("commit-wait");
+
+    // The testing writer disables commit tracking (nothing would ever publish
+    // a commit); the test drives the watermark itself.
+    let writer = fs.journal_writer();
+    writer.set_commit_tracking_for_test(true);
+
+    // No quorum confirms the first mkdir: the master must answer
+    // NotLeaderMaster instead of a success the next majority would lose
+    // (#1814).
+    let first = Builder::new_rpc(RpcCode::Mkdir)
+        .proto_header(MkdirRequest {
+            path: "/commit-wait-first".to_string(),
+            ..Default::default()
+        })
+        .build();
+    let response = handler.handle(&first)?;
+    assert!(!response.is_success(), "an unconfirmed mkdir must not ACK");
+    let err = response.check_error_ext::<FsError>().unwrap_err();
+    assert!(
+        matches!(err, FsError::NotLeaderMaster(_)),
+        "expected NotLeaderMaster, got {}",
+        err
+    );
+    assert!(err.to_string().contains("commit not confirmed"));
+
+    // The record entered the queue (seq 1) and a second mkdir enqueues seq 2.
+    // Publishing the commit watermark for both lets the second request answer
+    // with success, proving the wait releases on a confirmed commit.
+    writer.publish_committed_for_test(2);
+    let second = Builder::new_rpc(RpcCode::Mkdir)
+        .proto_header(MkdirRequest {
+            path: "/commit-wait-second".to_string(),
+            ..Default::default()
+        })
+        .build();
+    let response = handler.handle(&second)?;
+    assert!(
+        response.is_success(),
+        "a confirmed mkdir must ACK: {}",
+        response.to_error_msg()
+    );
+
+    Ok(())
+}
+
 #[cfg(feature = "fault-injection")]
 #[test]
 fn test_master_sync_and_async_rpc_points_follow_dispatch_paths() -> CommonResult<()> {

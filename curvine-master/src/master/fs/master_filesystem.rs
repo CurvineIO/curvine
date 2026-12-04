@@ -20,7 +20,7 @@ use crate::master::fs::full_block_report::{
     FullReportInventory, FullReportProgress, FullReportTracker,
 };
 use crate::master::fs::policy::ChooseContext;
-use crate::master::journal::JournalSystem;
+use crate::master::journal::{JournalSystem, JournalWriter};
 use crate::master::meta::inode::{
     InodeFile, InodePath, InodePtr, InodeView, PATH_SEPARATOR, ROOT_INODE_ID,
 };
@@ -2296,6 +2296,12 @@ impl MasterFilesystem {
 
     pub fn fs_dir(&self) -> ArcRwLock<FsDir> {
         self.fs_dir.clone()
+    }
+
+    /// The journal writer, shared with the fs dir. Mutating RPC handlers use
+    /// it to wait for a quorum commit before they answer (#1814).
+    pub fn journal_writer(&self) -> Arc<JournalWriter> {
+        self.fs_dir.read().journal_writer.clone()
     }
 
     pub fn create_leader_snapshot(&self, force: bool) -> FsResult<LeaderSnapshotInfo> {

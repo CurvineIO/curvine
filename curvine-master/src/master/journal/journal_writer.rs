@@ -30,12 +30,18 @@ use curvine_runtime::common::{FileUtils, LocalTime, TimeSpent};
 use curvine_runtime::sync::channel::{BlockingChannel, BlockingReceiver, BlockingSender};
 use curvine_runtime::sync::{AtomicBool, AtomicCounter};
 use log::{debug, info, warn};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// A journal entry plus the metadata-restore epoch its handler observed while
-/// mutating the tree. `None` means the entry was not pre-applied locally and
+/// mutating the tree, and the queue sequence the commit watermark waits on.
+/// `preapply_epoch == None` means the entry was not pre-applied locally and
 /// must always be replayed.
-pub type JournalRecord = (JournalEntry, Option<u64>);
+pub struct JournalRecord {
+    pub entry: JournalEntry,
+    pub preapply_epoch: Option<u64>,
+    /// Commit-watermark sequence assigned by `JournalWriter::send_inner`.
+    pub seq: u64,
+}
 
 // Write metadata operation logs.
 pub struct JournalWriter {
@@ -44,6 +50,12 @@ pub struct JournalWriter {
     sender: BlockingSender<JournalRecord>,
     metrics: &'static MasterMetrics,
     receiver: Option<Mutex<BlockingReceiver<JournalRecord>>>,
+    commit_tracker: Arc<CommitTracker>,
+    commit_timeout_ms: u64,
+    /// Serialises sequence assignment with the channel enqueue in
+    /// `send_inner`, so assign order == channel order and a published commit
+    /// watermark provably covers every lower sequence (#1814 review).
+    enqueue_lock: Mutex<()>,
 
     snapshot_in_flight: AtomicBool,
 
@@ -60,9 +72,14 @@ impl JournalWriter {
         let metrics = Master::get_metrics()?;
         let (sender, receiver) = BlockingChannel::new(conf.writer_channel_size).split();
 
+        // The testing writer keeps its receiver in-process and has no
+        // SenderTask to publish commits, so the commit watermark stays
+        // disabled: a wait would only ever time out.
+        let commit_tracker = Arc::new(CommitTracker::new(!testing));
+
         let receiver = if !testing {
             // Start the send log thread.
-            let task = SenderTask::new(client, conf, 0, node_id)?;
+            let task = SenderTask::new(client, conf, 0, node_id, commit_tracker.clone())?;
             task.spawn(receiver)?;
             None
         } else {
@@ -75,6 +92,9 @@ impl JournalWriter {
             sender,
             metrics,
             receiver,
+            commit_tracker,
+            commit_timeout_ms: conf.writer_commit_timeout_ms,
+            enqueue_lock: Mutex::new(()),
             snapshot_in_flight: AtomicBool::new(false),
             leader_create_snapshot: conf.leader_creates_snapshot(),
             snapshot_entries: conf.snapshot_entries,
@@ -94,7 +114,27 @@ impl JournalWriter {
             description: "After the handler mutated metadata, before the entry enters the journal queue",
             context: {"node" => self.node_id as i64, "op_id" => op_id as i64},
         }
-        self.sender.send((entry, epoch))?;
+        // Assignment and enqueue must be atomic: handler threads run
+        // concurrently, and a record whose sequence was assigned earlier but
+        // enqueued later would let a published watermark skip over it. The
+        // lock is held only across the counter and the channel push (lock
+        // order: fs_dir -> enqueue_lock; nobody takes fs_dir while holding it).
+        let enqueue_guard = match self.enqueue_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let seq = self.commit_tracker.next_seq();
+        if let Err(e) = self.sender.send(JournalRecord {
+            entry,
+            preapply_epoch: epoch,
+            seq,
+        }) {
+            // The record never reached the queue, so no commit can ever
+            // confirm it: fail the sequence instead of stalling waiters.
+            self.commit_tracker.publish_failed(seq);
+            return Err(e.into());
+        }
+        drop(enqueue_guard);
         self.metrics.journal_queue_len.inc();
         crate::fault_point! {
             sync,
@@ -103,6 +143,32 @@ impl JournalWriter {
             context: {"node" => self.node_id as i64, "op_id" => op_id as i64},
         }
         Ok(())
+    }
+
+    /// Wait until every journal record enqueued so far is committed by the raft
+    /// majority (#1814). Called by a mutating RPC handler after its entries
+    /// are enqueued, so its success response implies the write is durable
+    /// across failover. Instant when the wait is disabled, the journal is
+    /// disabled (nothing is ever enqueued) or the commit is already confirmed.
+    pub fn wait_pending_committed(&self) -> FsResult<()> {
+        self.commit_tracker
+            .wait_committed(self.commit_tracker.enqueued_seq(), self.commit_timeout_ms)
+    }
+
+    /// Test-only override of the commit-watermark tracking that the testing
+    /// writer disables, mirroring `MasterMonitor::set_role_for_test`.
+    #[doc(hidden)]
+    pub fn set_commit_tracking_for_test(&self, tracking: bool) {
+        if tracking {
+            self.commit_tracker.enable_for_test();
+        }
+    }
+
+    /// Test-only access to the watermark, mirroring
+    /// `MasterMonitor::set_role_for_test`.
+    #[doc(hidden)]
+    pub fn publish_committed_for_test(&self, seq: u64) {
+        self.commit_tracker.publish_committed(seq)
     }
 
     /// `fs_dir` is passed by every mutating caller while it still holds the
@@ -480,10 +546,7 @@ impl JournalWriter {
             term,
             index,
         };
-        self.metrics.journal_queue_len.inc();
-        // The UFS watermark is advanced by the replayer, never by a handler
-        // mutation, so it must always be replayed and carries no epoch.
-        self.sender.send((JournalEntry::UfsApplied(entry), None))?;
+        self.send_inner(JournalEntry::UfsApplied(entry), None)?;
 
         Ok(())
     }
@@ -527,8 +590,8 @@ impl JournalWriter {
                 return entries;
             }
         };
-        while let Ok((v, _)) = receiver.try_recv() {
-            entries.push(v);
+        while let Ok(record) = receiver.try_recv() {
+            entries.push(record.entry);
         }
         entries
     }
@@ -644,7 +707,7 @@ mod tests {
 
         writer.maybe_emit_snapshot(&fs_dir)?;
 
-        let (entry, epoch) = writer
+        let record = writer
             .receiver
             .as_ref()
             .expect("testing writer should retain its receiver")
@@ -654,11 +717,11 @@ mod tests {
             .expect("snapshot entry should be enqueued");
 
         assert_eq!(
-            epoch,
+            record.preapply_epoch,
             Some(fs_dir.preapply_epoch()),
             "a snapshot entry must carry the restore epoch it captures"
         );
-        match entry {
+        match record.entry {
             JournalEntry::Snapshot(entry) => {
                 assert!(
                     Path::new(&entry.dir).exists(),
@@ -805,7 +868,7 @@ mod tests {
         let info = writer.create_snapshot(&fs_dir, false)?;
 
         assert!(Path::new(&info.dir).exists(), "checkpoint should be kept");
-        let (entry, _epoch) = writer
+        let record = writer
             .receiver
             .as_ref()
             .expect("testing writer should retain its receiver")
@@ -814,7 +877,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("snapshot entry should be enqueued");
 
-        match entry {
+        match record.entry {
             JournalEntry::Snapshot(entry) => {
                 assert_eq!(entry.dir, info.dir);
                 assert_eq!(entry.node_id, conf.journal.node_id()?);
