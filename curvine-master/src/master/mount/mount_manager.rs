@@ -14,6 +14,7 @@
 
 #![allow(unused)]
 use crate::master::fs::MasterFilesystem;
+use crate::master::mount::normalize_cv_path;
 use crate::master::mount::MountTable;
 use crate::master::{self, SyncFsDir};
 use curvine_core_error::err_box;
@@ -136,18 +137,28 @@ impl MountManager {
         ufs_path: &str,
         mnt_opt: &MountOptions,
     ) -> FsResult<()> {
+        // The mount table keys on the exact stored string (`mountpath2id`, the
+        // `is_mount_root` delete guard, and the umount lookup all compare it),
+        // so every mount enters storage canonicalized, whatever the caller
+        // sent: the web handler, the RPC handler and the CLI included.
+        let mount_path = normalize_cv_path(mount_path).map_err(FsError::invalid_argument)?;
+        // `normalize_cv_path` maps an empty input to `/`; a root mount would
+        // shadow every path, and the web API already refuses it.
+        if mount_path == "/" {
+            return err_box!("refusing to mount at /");
+        }
         let assign_id = match mnt_id {
             Some(id) => id,
             None => self.mount_table.assign_mount_id()?,
         };
-        let mut mount = mnt_opt.clone().to_info(assign_id, mount_path, ufs_path);
+        let mut mount = mnt_opt.clone().to_info(assign_id, &mount_path, ufs_path);
         Self::normalize_mount_config(&mut mount, self.master_fs.conf.s3_allow_env_credentials)?;
-        let _ = self.create_mount_point(mount_path)?;
+        let _ = self.create_mount_point(&mount_path)?;
 
         let mut normalized_options = mnt_opt.clone();
         normalized_options.add_properties = mount.properties;
         self.mount_table
-            .add_mount(assign_id, mount_path, ufs_path, &normalized_options)
+            .add_mount(assign_id, &mount_path, ufs_path, &normalized_options)
     }
 
     fn update_mount(&self, cv_path: &str, mnt_opt: &MountOptions) -> FsResult<()> {
@@ -219,13 +230,24 @@ impl MountManager {
         self.mount_table.unprotected_add_mount(info)
     }
 
+    /// Unmounts by path. The input is canonicalized with the same
+    /// `normalize_cv_path` the mount side uses, so a spelling variant of a
+    /// live mount (trailing or doubled slash) resolves to its entry, and a
+    /// scheme-qualified input is rejected instead of silently dropping its
+    /// authority.
     pub fn umount(&self, cv_path: &str) -> FsResult<()> {
-        self.mount_table.umount(cv_path)
+        let path = normalize_cv_path(cv_path).map_err(FsError::invalid_argument)?;
+        self.mount_table.umount(&path)
     }
 
     pub fn unmount_by_id(&self, id: u32) -> FsResult<()> {
         let info = self.mount_table.get_mount_info_by_id(id)?;
-        self.umount(&info.cv_path)
+        // The stored cv_path is the table key; going through `umount` would
+        // canonicalize it and miss an entry stored under a raw legacy spelling.
+        // By-id is the only removal path for such pre-fix entries: the mount
+        // RPC (`UnMountRequest`) carries only cv_path, so the web umount
+        // handler is the escape hatch that can reach them.
+        self.mount_table.umount(&info.cv_path)
     }
 
     pub fn unprotected_umount_by_id(&self, id: u32) -> FsResult<()> {
