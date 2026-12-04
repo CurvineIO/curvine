@@ -89,7 +89,7 @@ Each page loads its data through `src/lib/api.ts`:
 | Transfer detail | `transferJob`, `transferTasks`, `cancelTransfer`, `retryTransfer` | `GET /api/transfer/jobs/:id`, `GET /api/transfer/jobs/:id/tasks`, `POST /api/transfer/jobs/:id/cancel`, `POST /api/transfer/jobs/:id/retry` |
 | Tenants | `transferTenants` | `GET /api/transfer/tenants` |
 
-`api.ts` also types the mount-lifecycle write methods (`free`, `mount`, `umount`, `resyncSubmit`, `resyncStatus`) ahead of their server endpoints: deliberate client-first stacking, the server halves land in the follow-up write slices. `mountInfo` reads `GET /api/mount_info`, served by the master.
+`api.ts` also types the mount-lifecycle write methods (`free`, `mount`, `umount`, `resyncSubmit`, `resyncStatus`), all served by the master and gated by `master.web_write_enabled`. `mountInfo` reads `GET /api/mount_info`, served by the master.
 
 ## Troubleshooting
 
