@@ -14,8 +14,8 @@
 
 #![allow(unused)]
 use crate::master::fs::MasterFilesystem;
+use crate::master::mount::normalize_cv_path;
 use crate::master::mount::MountTable;
-use crate::master::mount_http::normalize_cv_path;
 use crate::master::{self, SyncFsDir};
 use curvine_core_error::err_box;
 use curvine_error::FsError;
@@ -244,6 +244,9 @@ impl MountManager {
         let info = self.mount_table.get_mount_info_by_id(id)?;
         // The stored cv_path is the table key; going through `umount` would
         // canonicalize it and miss an entry stored under a raw legacy spelling.
+        // By-id is the only removal path for such pre-fix entries: the mount
+        // RPC (`UnMountRequest`) carries only cv_path, so the web umount
+        // handler is the escape hatch that can reach them.
         self.mount_table.umount(&info.cv_path)
     }
 

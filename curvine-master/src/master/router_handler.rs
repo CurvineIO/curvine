@@ -45,8 +45,7 @@ use futures::future::BoxFuture;
 
 use crate::master::fs::{DeleteMode, MasterFilesystem, SessionSummary};
 use crate::master::meta::parse_glob_pattern;
-use crate::master::mount::MountManager;
-use crate::master::mount_http::normalize_cv_path;
+use crate::master::mount::{normalize_cv_path, MountManager};
 use crate::master::MasterMetrics;
 // Aliased: `axum::extract::Path` (the mount-id extractor) keeps the plain name.
 use curvine_fs_api::{FileSystem, Path as FsPath};
@@ -2126,6 +2125,38 @@ worker_num{tag=\"lost\"} 1
             .get_mount_info(&FsPath::from_str("/web-umount-raw").unwrap())
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn umount_by_id_removes_a_legacy_raw_spelling_entry() {
+        use curvine_runtime::common::Utils;
+        let handler = test_handler(true, true);
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/umount-raw-by-id-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // An entry stored before the mount side canonicalized (or restored
+        // from the journal) keeps its raw key. By-id removal must still reach
+        // it: `unmount_by_id` operates on the exact stored key, and
+        // `UnMountRequest` carries only cv_path so no other path reaches it.
+        let info =
+            MountOptions::builder()
+                .build()
+                .to_info(7, "/web-raw-by-id/", &format!("file://{dir}"));
+        handler.mount_manager.unprotected_add_mount(info).unwrap();
+
+        let _ = call_umount(
+            &handler,
+            UmountRequest {
+                cv_path: None,
+                mount_id: Some(7),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!handler.mount_manager.has_mounted(7).unwrap());
     }
 
     #[tokio::test]
