@@ -887,10 +887,31 @@ pub(crate) fn transfer_job_info(
             .and_then(|command| command.replicas())
             .or(mount.replicas)
             .unwrap_or(client_conf.replicas),
-        block_size: mount.block_size.unwrap_or(client_conf.block_size),
-        storage_type: mount.storage_type.unwrap_or(client_conf.storage_type),
-        ttl_ms: mount.ttl_ms,
-        ttl_action: mount.ttl_action,
+        block_size: command
+            .as_ref()
+            .and_then(|command| command.block_size())
+            .or(mount.block_size)
+            .unwrap_or(client_conf.block_size),
+        storage_type: command
+            .as_ref()
+            .and_then(|command| command.storage_type())
+            .or(mount.storage_type)
+            .unwrap_or(client_conf.storage_type),
+        ttl_ms: command
+            .as_ref()
+            .and_then(|command| command.ttl_ms())
+            .unwrap_or(mount.ttl_ms),
+        // A command option must never turn an fs_mode mount's export into a
+        // delete: the TTL executor journals a Delete and the UFS replay would
+        // delete the object. Only a cache-mode mount may carry Delete.
+        ttl_action: if mount.write_type == curvine_model::WriteType::FsMode {
+            mount.ttl_action
+        } else {
+            command
+                .as_ref()
+                .and_then(|command| command.ttl_action())
+                .unwrap_or(mount.ttl_action)
+        },
         mount_info: mount.clone(),
         create_time: job.created_at,
         overwrite: Some(overwrite),

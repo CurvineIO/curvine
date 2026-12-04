@@ -135,6 +135,69 @@ fn load_replicas_override_mount_and_service_defaults() {
 }
 
 #[test]
+fn transfer_job_info_prefers_the_command_policy_over_the_mount() {
+    // A cache load through a bind view submits the canonical target so it
+    // shares the source's job key, but carries the view's policy on the
+    // command; the planner must use it for the created inode.
+    let mut command = TransferCommand {
+        kind: TransferKind::Load,
+        source_path: "s3://bucket/source".to_string(),
+        target_path: "/target".to_string(),
+        ..Default::default()
+    };
+    command.apply_mount_policy(&MountInfo {
+        ttl_ms: 3_600_000,
+        ttl_action: curvine_model::TtlAction::Free,
+        block_size: Some(8 * 1024 * 1024),
+        replicas: Some(3),
+        storage_type: Some(curvine_model::StorageType::Ssd),
+        ..Default::default()
+    });
+    let job = TransferJobRecord {
+        job_key: command.job_key(),
+        job_id: "job-1".to_string(),
+        run_id: 1,
+        kind: TransferKind::Load,
+        source_path: command.source_path.clone(),
+        target_path: command.target_path.clone(),
+        command_json: serde_json::to_string(&command).unwrap(),
+        spec_version: 0,
+        spec_blob: Vec::new(),
+        mount_snapshot_json: "{}".to_string(),
+        secret_ref_json: "{}".to_string(),
+        cluster_snapshot_version: 0,
+        cv_metadata_epoch: None,
+        state: TransferState::Pending,
+        owner: String::new(),
+        lease_epoch: 0,
+        lease_expire_at: 0,
+        cancel_requested: false,
+        summary: TransferProgress::default(),
+        client_request_id: "request-1".to_string(),
+        submitter: "test".to_string(),
+        tenant: String::new(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    // The source mount the service resolved has different policy values.
+    let mount = MountInfo {
+        ttl_ms: 0,
+        ttl_action: curvine_model::TtlAction::Delete,
+        block_size: Some(64 * 1024 * 1024),
+        replicas: Some(1),
+        storage_type: Some(curvine_model::StorageType::Disk),
+        ..Default::default()
+    };
+
+    let info = transfer_job_info(&job, &mount, &ClientConf::default());
+    assert_eq!(info.ttl_ms, 3_600_000);
+    assert_eq!(info.ttl_action, curvine_model::TtlAction::Free);
+    assert_eq!(info.block_size, 8 * 1024 * 1024);
+    assert_eq!(info.replicas, 3);
+    assert_eq!(info.storage_type, curvine_model::StorageType::Ssd);
+}
+
+#[test]
 fn transfer_jobs_carry_the_configured_transfer_tuning() {
     // The transfer service plans its own jobs, so the `[job]` tuning has to be
     // injected here as well; without it these loads keep reading objects with
