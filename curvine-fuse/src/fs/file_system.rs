@@ -205,4 +205,14 @@ pub trait FileSystem: Send + Sync + 'static {
     fn restore(&self, _reader: &mut StateReader) -> impl Future<Output = FuseResult<()>> + Send {
         async move { err_fuse!(libc::ENOSYS, "restore") }
     }
+
+    /// This mount's master-side client id, when the file system has one.
+    ///
+    /// The session persist path forwards it to the hot-reload successor, which
+    /// adopts the same client name so the locks and writer sessions registered
+    /// under it keep matching after the reload (#2693). `None` for test or
+    /// local file systems with no cluster client identity.
+    fn client_name(&self) -> Option<String> {
+        None
+    }
 }
