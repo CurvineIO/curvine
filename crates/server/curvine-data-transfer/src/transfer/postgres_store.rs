@@ -259,6 +259,8 @@ fn init_schema(conn: &mut PgConnection) -> FsResult<()> {
             on transfer_jobs(target_path, state);
         create index if not exists transfer_jobs_state_lease_idx
             on transfer_jobs(state, lease_expire_at);
+        create index if not exists transfer_jobs_pending_tenant_order_idx
+            on transfer_jobs(tenant, updated_at, job_id) where state = 1;
         create index if not exists transfer_jobs_owner_state_updated_idx
             on transfer_jobs(owner, state, updated_at);
         create index if not exists transfer_jobs_tenant_state_updated_idx
@@ -384,6 +386,37 @@ fn select_pending_runnable(
     conn: &mut impl GenericClient,
     now_ms: i64,
 ) -> FsResult<Option<(String, u64, u64, i32)>> {
+    // The ends of the partial index identify a single Pending tenant. Its
+    // first job then wins the fair ordering if eligible. Probe and lock in one
+    // snapshot since requeue can add a Pending job without the admission gate.
+    let Some(row) = conn
+        .query_opt(
+            "select candidate.job_id, candidate.run_id, candidate.lease_epoch, candidate.state
+             from (select job_id, tenant from transfer_jobs where state = 1
+                   order by tenant, updated_at, job_id limit 1) head
+             left join lateral (
+                 select job_id, run_id, lease_epoch, state from transfer_jobs
+                 where job_id = head.job_id and state = 1 and lease_expire_at <= $1
+                   and head.tenant = (select tenant from transfer_jobs where state = 1
+                                      order by tenant desc, updated_at desc, job_id desc limit 1)
+                 for update
+             ) candidate on true",
+            &[&now_ms],
+        )
+        .map_err(postgres_err)?
+    else {
+        return Ok(None);
+    };
+    if let Some(job_id) = row.get::<_, Option<String>>(0) {
+        return Ok(Some((
+            job_id,
+            read_u64(&row, 1)?,
+            read_u64(&row, 2)?,
+            row.get(3),
+        )));
+    }
+    // Mixed tenants or a delayed/withdrawn head: preserve the fair selection
+    // without walking a potentially large prefix of jobs in retry backoff.
     select_lease_candidate(
         conn,
         "select pending.job_id, pending.run_id, pending.lease_epoch, pending.state
