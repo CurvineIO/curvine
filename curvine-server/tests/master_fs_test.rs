@@ -2239,6 +2239,48 @@ fn test_hardlink_creation_and_nlink_counting() -> CommonResult<()> {
     Ok(())
 }
 
+/// Special inodes (fifo/socket/device) are hard-linkable like regular files.
+/// The second link goes through a hard-link name (FileEntry source), and the
+/// leader must agree with a journal replay on nlink and file type.
+#[test]
+fn test_hardlink_special_file_types_and_replay() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (fs, js, loader, _js2, fs2) = setup_pair("link_special");
+
+    for (path, file_type) in [
+        ("/fifo", curvine_model::FileType::Fifo),
+        ("/socket", curvine_model::FileType::Socket),
+    ] {
+        let opts = CreateFileOptsBuilder::new().file_type(file_type).build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())?;
+    }
+
+    fs.link("/fifo", "/fifo2")?;
+    fs.link("/fifo2", "/fifo3")?;
+    fs.link("/socket", "/socket2")?;
+    replay_all_then_duplicate_last(&js, &loader)?;
+
+    for (f, tag) in [(&fs, "leader"), (&fs2, "replay")] {
+        for path in ["/fifo", "/fifo2", "/fifo3"] {
+            let st = f.file_status(path)?;
+            assert_eq!(st.nlink, 3, "{tag} {path} nlink");
+            assert_eq!(
+                st.file_type,
+                curvine_model::FileType::Fifo,
+                "{tag} {path} type"
+            );
+        }
+        let socket = f.file_status("/socket2")?;
+        assert_eq!(socket.nlink, 2, "{tag} socket nlink");
+        assert_eq!(socket.file_type, curvine_model::FileType::Socket);
+    }
+
+    fs.delete("/fifo", false)?;
+    assert!(!fs.exists("/fifo")?);
+    assert_eq!(fs.file_status("/fifo2")?.nlink, 2);
+    Ok(())
+}
+
 fn state(fs: &MasterFilesystem) -> CommonResult<()> {
     fs.mkdir("/a/b", true)?;
     fs.mkdir("/a/c", true)?;

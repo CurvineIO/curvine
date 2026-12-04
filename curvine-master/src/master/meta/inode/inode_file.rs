@@ -17,11 +17,11 @@ use crate::master::meta::inode::{Inode, EMPTY_PARENT_ID};
 use crate::master::meta::store::InodeStore;
 use crate::master::meta::{BlockMeta, InodeId};
 use curvine_codec::{CodecResult, Decode, Encode, Reader, Writer};
-use curvine_core_error::{err_box, CommonResult};
-use curvine_error::FsResult;
+use curvine_core_error::{err_box, err_ext, CommonResult};
+use curvine_error::{FsError, FsResult};
 use curvine_model::{
     is_special_file_type, BlockLocation, CommitBlock, CreateFileOpts, ExtendedBlock, FileAllocOpts,
-    FileType, StoragePolicy, INTERNAL_CTIME_XATTR,
+    FileType, StoragePolicy, INTERNAL_CTIME_XATTR, MAX_FILE_BLOCKS, MAX_FILE_SIZE,
 };
 use curvine_runtime::common::LocalTime;
 use serde::{Deserialize, Serialize};
@@ -480,6 +480,20 @@ impl InodeFile {
     fn extend(&mut self, opts: FileAllocOpts) -> FsResult<()> {
         let expect_len = opts.len;
         let block_size = self.block_size as i64;
+        if block_size <= 0 {
+            return err_ext!(FsError::invalid_argument(
+                "cannot extend a file whose block size is zero"
+            ));
+        }
+        // Every block boundary becomes a `BlockMeta` in this inode, and the whole
+        // inode is one raft entry. Refuse sizes whose live block count would
+        // overflow the replication frame before allocating anything: a
+        // `truncate(1e15)` used to build ~7.4M blocks (a ~536 MiB frame) that no
+        // follower could accept, and the leader wedged retrying it forever.
+        let total_blocks = (expect_len + block_size - 1) / block_size;
+        if expect_len > MAX_FILE_SIZE || total_blocks > MAX_FILE_BLOCKS {
+            return err_ext!(FsError::file_too_large(expect_len));
+        }
         let mut start = self.last_block_start_off();
 
         // Only the existing tail block can overlap the extension boundary.
@@ -740,6 +754,59 @@ mod tests {
         let mut opts = CreateFileOpts::with_create(false);
         opts.block_size = block_size;
         InodeFile::with_opts(1, 0, opts)
+    }
+
+    /// A truncate whose live block count would exceed `MAX_FILE_BLOCKS` must
+    /// fail with EFBIG before allocating any block metadata: one `BlockMeta`
+    /// per block is journaled as a single raft entry, and the oversized entry
+    /// used to wedge the leader instead of returning an error.
+    #[test]
+    fn extend_rejects_more_blocks_than_max() {
+        let block_size = 1 << 20;
+        let mut file = test_file(block_size);
+        let too_many = (MAX_FILE_BLOCKS + 1) * block_size;
+
+        let err = file
+            .resize(FileAllocOpts::with_truncate(too_many))
+            .unwrap_err();
+
+        assert!(matches!(err, FsError::InvalidFileSize(_)), "{err:?}");
+        assert_eq!(file.len, 0);
+        assert!(file.blocks.is_empty());
+    }
+
+    #[test]
+    fn extend_rejects_size_above_max_file_size() {
+        let mut file = test_file(128 << 20);
+
+        let err = file
+            .resize(FileAllocOpts::with_truncate(MAX_FILE_SIZE + 1))
+            .unwrap_err();
+
+        assert!(matches!(err, FsError::InvalidFileSize(_)), "{err:?}");
+        assert_eq!(file.len, 0);
+    }
+
+    /// The guard must be off-by-one safe: exactly `MAX_FILE_BLOCKS` blocks pass.
+    #[test]
+    fn extend_accepts_exactly_max_blocks() {
+        let block_size = 1 << 20;
+        let mut file = test_file(block_size);
+        let max_len = MAX_FILE_BLOCKS * block_size;
+
+        file.resize(FileAllocOpts::with_truncate(max_len)).unwrap();
+
+        assert_eq!(file.len, max_len);
+        assert_eq!(file.blocks.len() as i64, MAX_FILE_BLOCKS);
+    }
+
+    #[test]
+    fn extend_rejects_zero_block_size() {
+        let mut file = test_file(0);
+
+        let err = file.resize(FileAllocOpts::with_truncate(1)).unwrap_err();
+
+        assert!(matches!(err, FsError::InvalidArgument(_)), "{err:?}");
     }
 
     #[test]

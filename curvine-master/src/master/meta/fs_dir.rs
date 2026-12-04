@@ -1650,16 +1650,20 @@ impl FsDir {
         let (original_inode_id, mut original_inode_ptr) = match src_path.get_last_inode() {
             Some(inode) => match inode.as_ref() {
                 File(file) => {
-                    // Hard links to regular files and symlinks are valid; directories are not.
-                    if !matches!(
-                        file.file_type,
-                        curvine_model::FileType::File | curvine_model::FileType::Link
-                    ) {
-                        return err_ext!(FsError::common("Cannot create link to non-regular file"));
+                    // POSIX allows hard links to every non-directory inode,
+                    // including fifo/socket/char/block nodes. Rejecting them
+                    // here surfaced as EIO at the FUSE layer (pjdfstest
+                    // link/00, rename/00, unlink/00).
+                    let file_type = file.file_type;
+                    if file_type == curvine_model::FileType::Dir {
+                        return err_ext!(FsError::common("Cannot create link to directory"));
                     }
                     (file.id, Some(inode.clone()))
                 }
-                FileEntry(e) => (e.id, None), // FileEntry already points to an inode
+                // Unresolved FileEntry: `InodePath::resolve` hydrates entries into a
+                // `File` through the store before this point, so in-memory nlink is
+                // not touched here; `store.apply_link` below is the nlink authority.
+                FileEntry(e) => (e.id, None),
                 Dir(_) => return err_ext!(FsError::common("Cannot create link to directory")),
             },
             None => return err_ext!(FsError::file_not_found(src_path.path())),
