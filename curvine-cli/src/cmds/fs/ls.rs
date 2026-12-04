@@ -1,44 +1,10 @@
 use clap::Subcommand;
 use curvine_core_error::CommonResult;
+use curvine_fs_api::glob::{is_glob_pattern, unescape_glob};
 use curvine_fs_api::{CurvineURI, FileSystem};
 use curvine_model::FileStatus;
 use curvine_runtime::common::{ByteUnit, DurationUnit};
 use curvine_unified_fs::UnifiedFileSystem;
-
-/// True when the user-supplied path contains an unescaped glob metacharacter.
-///
-/// The check runs on the raw CLI argument so a backslash can quote a literal
-/// `*`, `?` or `[` (the client stores the escaped form in `CurvineURI`).
-fn is_glob_pattern(raw: &str) -> bool {
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            chars.next();
-            continue;
-        }
-        if matches!(c, '*' | '?' | '[') {
-            return true;
-        }
-    }
-    false
-}
-
-/// Maps the escape sequences the CLI accepts back to the literal path, so
-/// `'/data/run\[1\]'` names the entry `run[1]`.
-fn unescape_glob(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
 
 /// Configuration for printing file entries
 #[derive(Debug)]
@@ -130,15 +96,7 @@ impl LsCommand {
                 atime,
                 long_format,
             } => {
-                let raw = path.clone();
-                let glob = is_glob_pattern(&raw);
-                // A pattern keeps its escapes for the master's glob parser; a
-                // literal is sent to list_status/get_status as the real name.
-                let path = if glob {
-                    CurvineURI::new(&raw)?
-                } else {
-                    CurvineURI::new(unescape_glob(&raw))?
-                };
+                let (path, glob) = ls_target(path)?;
 
                 // Choose the RPC on the client: old masters do not know the
                 // glob code, and a literal path needs no glob expansion. A
@@ -489,9 +447,39 @@ fn write_listing_summary(items: usize, out: &mut impl std::io::Write) -> std::io
     writeln!(out, "Found {} items", items)
 }
 
+/// Resolves an `ls` argument: whether it is a pattern (sent to the glob
+/// RPCs, which only newer masters serve) and the path to send. A pattern keeps
+/// its escapes for the master's glob parser; a literal is sent to
+/// `list_status`/`get_status` under its real name, so older masters keep
+/// working and `run\[1\]` names the entry `run[1]`.
+fn ls_target(raw: &str) -> CommonResult<(CurvineURI, bool)> {
+    if is_glob_pattern(raw) {
+        Ok((CurvineURI::new(raw)?, true))
+    } else {
+        Ok((CurvineURI::new(unescape_glob(raw))?, false))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::write_listing_summary;
+    use super::{ls_target, write_listing_summary};
+
+    #[test]
+    fn only_an_unescaped_pattern_takes_the_glob_rpc() {
+        let (path, glob) = ls_target("/data/run[1]").unwrap();
+        assert!(glob);
+        assert_eq!(path.path(), "/data/run[1]");
+
+        // An escaped metacharacter is a literal name: the old-master-safe
+        // list_status/get_status path, asked for under its real spelling.
+        let (path, glob) = ls_target("/data/run\\[1\\]").unwrap();
+        assert!(!glob);
+        assert_eq!(path.path(), "/data/run[1]");
+
+        let (path, glob) = ls_target("/data/dir").unwrap();
+        assert!(!glob);
+        assert_eq!(path.path(), "/data/dir");
+    }
 
     #[test]
     fn summary_reports_the_number_of_listed_entries() {
