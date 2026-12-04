@@ -239,15 +239,15 @@ Use a general PR comment only for cross-file or high-level issues.
 After the code review (Steps 3-4), write a local analysis block in the chat explaining the PR in Chinese. Output it before the findings table, using this template:
 
 ```markdown
-## PR 分析（中文）
+## PR Analysis
 
-- **解决的问题**: what the PR fixes, and why the problem exists
-- **实现的功能**: what behavior or capability is added or changed
-- **上下文**: linked issue, related PRs, affected layers/crates, constraints and background
-- **解决方式**: how the change solves it — key mechanisms, data flow, design choices
+- **Problem**: <what the PR fixes, and why the problem exists>
+- **Feature**: <what behavior or capability is added or changed>
+- **Context**: <linked issue, related PRs, affected layers/crates, constraints and background>
+- **Approach**: <how the change solves it - key mechanisms, data flow, design choices>
 ```
 
-Base the analysis on the reconstructed intent plus the code actually read — do not copy the PR description. Keep each section to a few sentences. Write the prose in Chinese; keep code identifiers, paths, and SHAs verbatim. This block is for the local chat only and must never be posted to GitHub.
+Base the analysis on the reconstructed intent plus the code actually read — do not copy the PR description. Keep each section to a few sentences. Write the prose in Chinese, and translate the headings and labels into Chinese as well (this file stays English; only the chat output is Chinese). Keep code identifiers, paths, and SHAs verbatim. This block is PR-level and is written once, before the findings table; the closing Wrap-up Summary is the per-comment record, so do not duplicate its content here. This block is for the local chat only and must never be posted to GitHub.
 
 ## Step 6: Build a Local Draft Checklist
 
