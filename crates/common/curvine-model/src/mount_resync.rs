@@ -41,6 +41,11 @@ pub struct ResyncTaskPlan {
     /// nothing, so the job reports it instead of hiding it in a log.
     #[serde(default)]
     pub refuse: Option<String>,
+    /// Set on an entry the planner creates when the job asked for its data
+    /// (`TransferCommand::LOAD_OPTION`): the worker loads the object instead of
+    /// writing UFS-only metadata. Absent in plans from older planners.
+    #[serde(default)]
+    pub load: bool,
 }
 
 /// What identifies a Curvine entry's UFS state: the snapshot it was imported

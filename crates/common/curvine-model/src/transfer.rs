@@ -201,6 +201,9 @@ impl TransferCommand {
     pub const REPLICAS_OPTION: &'static str = "replicas";
     /// Resync only: plan and count without changing Curvine metadata.
     pub const DRY_RUN_OPTION: &'static str = "dry_run";
+    /// Resync only: copy the data of every entry the resync creates, instead
+    /// of leaving it as UFS-only metadata to be read through on first access.
+    pub const LOAD_OPTION: &'static str = "load";
     /// Version stamped into file-list request ids. Bump it together with any
     /// change to [`Self::files_digest`] so request ids persisted by an older
     /// build stay distinguishable.
@@ -331,6 +334,24 @@ impl TransferCommand {
             .get(Self::DRY_RUN_OPTION)
             .and_then(|value| value.parse::<bool>().ok())
             .unwrap_or(false)
+    }
+
+    pub fn load(&self) -> bool {
+        self.options
+            .get(Self::LOAD_OPTION)
+            .and_then(|value| value.parse::<bool>().ok())
+            .unwrap_or(false)
+    }
+
+    /// Resync only: also load the data of the entries the resync creates.
+    pub fn with_load(mut self, load: bool) -> Self {
+        if load {
+            self.options
+                .insert(Self::LOAD_OPTION.to_string(), "true".to_string());
+        } else {
+            self.options.remove(Self::LOAD_OPTION);
+        }
+        self
     }
 
     /// A resync of the UFS directory (or object) `ufs_path` into `cv_path`.

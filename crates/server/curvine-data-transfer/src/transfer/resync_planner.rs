@@ -70,7 +70,7 @@ impl TransferPlannerPlugin for ResyncPlanner {
             ));
         }
         for (key, value) in &command.options {
-            if key != TransferCommand::DRY_RUN_OPTION {
+            if key != TransferCommand::DRY_RUN_OPTION && key != TransferCommand::LOAD_OPTION {
                 return Err(FsError::invalid_argument(format!(
                     "resync does not support option {key}"
                 )));
@@ -145,8 +145,9 @@ impl TransferPlannerPlugin for ResyncPlanner {
         progress: Option<&PlanningProgressSink>,
     ) -> FsResult<PlannedTransfer> {
         let mount = job_mount_snapshot(job, context.cluster_cache())?;
-        let dry_run = transfer_command(job)?.dry_run();
-        ResyncWalk::new(job, context, &mount, dry_run, progress)
+        let command = transfer_command(job)?;
+        ResyncWalk::new(job, context, &mount, command.dry_run(), progress)
+            .load(command.load())
             .run()
             .await
     }
@@ -156,11 +157,14 @@ impl TransferPlannerPlugin for ResyncPlanner {
         job: &TransferJobRecord,
         context: &PlannerContext,
     ) -> FsResult<TaskPayloadBuilder> {
-        // The raw mount, without the copy tuning load applies: a resync task
-        // copies no data, and the worker compares this record with the live
-        // mount before it writes.
+        // The raw mount, without the copy tuning load applies: the worker
+        // compares this record with the live mount before it writes, and a
+        // created entry that loads its data falls back to the default stream
+        // count. A loading entry must never replace something that appeared
+        // after the plan, so the load commit runs with overwrite=false.
         let mount = job_mount_snapshot(job, context.cluster_cache())?;
-        let job_info = transfer_job_info(job, &mount, context.client_conf());
+        let mut job_info = transfer_job_info(job, &mount, context.client_conf());
+        job_info.overwrite = Some(false);
         Ok(Box::new(move |dispatch| {
             let task = dispatch.task;
             let worker = dispatch.worker;
@@ -233,6 +237,8 @@ struct ResyncWalk<'a> {
     context: &'a PlannerContext,
     mount: &'a MountInfo,
     dry_run: bool,
+    /// Created entries load their data (`TransferCommand::LOAD_OPTION`).
+    load: bool,
     progress: Option<&'a PlanningProgressSink>,
     tasks: Vec<TransferTaskRecord>,
     counts: ResyncCounts,
@@ -255,6 +261,7 @@ impl<'a> ResyncWalk<'a> {
             context,
             mount,
             dry_run,
+            load: false,
             progress,
             tasks: Vec::new(),
             counts: ResyncCounts::default(),
@@ -262,6 +269,11 @@ impl<'a> ResyncWalk<'a> {
             last_progress: Instant::now(),
             truncated: false,
         }
+    }
+
+    fn load(mut self, load: bool) -> Self {
+        self.load = load;
+        self
     }
 
     async fn run(mut self) -> FsResult<PlannedTransfer> {
@@ -502,7 +514,16 @@ impl<'a> ResyncWalk<'a> {
             self.truncated = true;
             return false;
         }
-        let plan = ResyncTaskPlan { ufs, cv, refuse };
+        // Only an entry the resync creates carries its data: a rewrite
+        // re-points an existing inode, and the master's CAS on the planned
+        // snapshot is what keeps it safe.
+        let load = self.load && cv.is_none() && refuse.is_none();
+        let plan = ResyncTaskPlan {
+            ufs,
+            cv,
+            refuse,
+            load,
+        };
         let task = self.task_record(ufs_path.clone_uri(), cv_path.clone_uri(), &plan);
         self.tasks.push(task);
         true
@@ -542,6 +563,9 @@ impl<'a> ResyncWalk<'a> {
     fn finish(mut self) -> PlannedTransfer {
         self.report_progress(true);
         let mut message = self.counts.message(self.dry_run);
+        if self.load && self.counts.create > 0 {
+            message = format!("{message}; created entries load their data");
+        }
         if self.truncated {
             // One task beyond the limit on purpose: it fails with the reason,
             // so the job does not report a complete resync.
@@ -557,6 +581,7 @@ impl<'a> ResyncWalk<'a> {
                     .unwrap_or_default(),
                 cv: None,
                 refuse: Some(reason),
+                load: false,
             };
             let marker = self.task_record(
                 self.job.source_path.clone(),
@@ -696,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_boolean_dry_run_option_is_accepted() {
+    fn only_boolean_dry_run_and_load_options_are_accepted() {
         let planner = ResyncPlanner;
         assert!(planner.validate_options(&command(&[])).is_ok());
         assert!(planner
@@ -705,7 +730,13 @@ mod tests {
         assert!(planner
             .validate_options(&command(&[("dry_run", "yes")]))
             .is_err());
-        // Load options must not silently ride along on a resync.
+        assert!(planner
+            .validate_options(&command(&[("load", "true"), ("dry_run", "false")]))
+            .is_ok());
+        assert!(planner
+            .validate_options(&command(&[("load", "1")]))
+            .is_err());
+        // Load-job options such as overwrite must not silently ride along.
         assert!(planner
             .validate_options(&command(&[("overwrite", "false")]))
             .is_err());
@@ -735,5 +766,9 @@ mod tests {
         assert_eq!(first.job_key(), second.job_key());
         assert!(!first.dry_run());
         assert!(TransferCommand::resync("s3://bucket/a", "/mnt/a", true, "test").dry_run());
+        let loading =
+            TransferCommand::resync("s3://bucket/a", "/mnt/a", false, "test").with_load(true);
+        assert!(loading.load());
+        assert!(!loading.with_load(false).load());
     }
 }

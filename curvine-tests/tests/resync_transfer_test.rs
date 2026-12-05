@@ -51,6 +51,10 @@ async fn resync(
 ) -> Finished {
     let command =
         TransferCommand::resync(ufs_path.clone_uri(), cv_path.clone_uri(), dry_run, "test");
+    run_resync(client, command).await
+}
+
+async fn run_resync(client: &TransferClient, command: TransferCommand) -> Finished {
     let job_id = client.submit(command).await.unwrap().job_id;
     for _ in 0..600 {
         let status = client.status_summary(&job_id).await.unwrap();
@@ -226,6 +230,40 @@ fn resync_runs_as_a_transfer_job() {
         let sub_cv = Path::from_str("/resync-e2e/sub").unwrap();
         let status = resync(&client, &sub_ufs, &sub_cv, true).await;
         assert_completed(&status, "rewrite=0 create=0 refused=0 unchanged=1");
+
+        // With load, a created entry carries its data; a rewrite in the same
+        // run still only re-points the inode at the changed object.
+        let c = Path::from_str(format!("{ufs_base}/resync-e2e/sub/c.txt")).unwrap();
+        write_ufs(&ufs, &c, "cccccc").await;
+        write_ufs(&ufs, &b, "bbbbb").await;
+        let status = run_resync(
+            &client,
+            TransferCommand::resync(sub_ufs.clone_uri(), sub_cv.clone_uri(), false, "test")
+                .with_load(true),
+        )
+        .await;
+        // The planner's summary is replaced by the completion message, so the
+        // entries themselves are the proof.
+        assert_completed(&status, "2 entries reconciled");
+        let loaded = cv_status(&fs, "/resync-e2e/sub/c.txt").await.unwrap();
+        assert_eq!(loaded.len, 6);
+        assert!(loaded.is_complete);
+        assert!(
+            loaded.storage_policy.both_exists(),
+            "a loaded entry holds its data: {:?}",
+            loaded.storage_policy
+        );
+        assert_eq!(
+            loaded.storage_policy.ufs_mtime,
+            ufs.get_status(&c).await.unwrap().mtime
+        );
+        let rewritten = cv_status(&fs, "/resync-e2e/sub/b.txt").await.unwrap();
+        assert_eq!(rewritten.len, 5);
+        assert!(
+            rewritten.storage_policy.ufs_only(),
+            "a rewrite stays metadata only: {:?}",
+            rewritten.storage_policy
+        );
 
         // A first resync of an empty mount has nothing to do.
         let empty_ufs = Path::from_str(format!("{ufs_base}/resync-empty")).unwrap();

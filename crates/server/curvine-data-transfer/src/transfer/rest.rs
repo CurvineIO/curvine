@@ -289,6 +289,9 @@ struct SubmitJobBody {
     /// Resync only: count what would change without touching metadata.
     #[serde(default)]
     dry_run: bool,
+    /// Resync only: load the data of every entry the resync creates.
+    #[serde(default)]
+    load: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -306,6 +309,7 @@ fn resync_command(
     service: &TransferService<TransferStoreBackend>,
     path: &str,
     dry_run: bool,
+    load: bool,
     submitter: String,
     tenant: String,
 ) -> ApiResult<TransferCommand> {
@@ -330,7 +334,8 @@ fn resync_command(
             .map_err(unmounted)?;
         (path.to_string(), cv_path)
     };
-    let mut command = TransferCommand::resync(ufs_path.trim(), cv_path.trim(), dry_run, submitter);
+    let mut command = TransferCommand::resync(ufs_path.trim(), cv_path.trim(), dry_run, submitter)
+        .with_load(load);
     command.tenant = tenant;
     Ok(command)
 }
@@ -408,6 +413,7 @@ async fn submit_job(
             tenant: params.get("tenant").cloned(),
             force: params.get("force").is_some_and(|value| value != "false"),
             dry_run: params.get("dry_run").is_some_and(|value| value != "false"),
+            load: params.get("load").is_some_and(|value| value != "false"),
         }
     };
 
@@ -426,6 +432,11 @@ async fn submit_job(
     if body.dry_run && kind != TransferKind::Resync {
         return Err(ApiError::bad_request(
             "dry_run is supported for resync jobs only",
+        ));
+    }
+    if body.load && kind != TransferKind::Resync {
+        return Err(ApiError::bad_request(
+            "load is supported for resync jobs only",
         ));
     }
     if body.source_path.trim().is_empty() {
@@ -454,6 +465,7 @@ async fn submit_job(
     let tenant = body.tenant.unwrap_or_default();
     let force = body.force;
     let dry_run = body.dry_run;
+    let load = body.load;
     let file_count = files.len();
     let service = state.service.clone();
     let permit = match state.submit_slots.clone().try_acquire_owned() {
@@ -479,7 +491,8 @@ async fn submit_job(
             // until the HTTP caller stops waiting.
             let _permit = permit;
             if kind == TransferKind::Resync {
-                let command = resync_command(&service, &source_path, dry_run, submitter, tenant)?;
+                let command =
+                    resync_command(&service, &source_path, dry_run, load, submitter, tenant)?;
                 return submit_command(&service, command, None, false);
             }
             let target_path = service

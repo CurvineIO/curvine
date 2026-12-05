@@ -79,14 +79,15 @@ Response:
 
 A resync reconciles the Curvine metadata of an `fs_mode` mount (or one subtree
 of it) with what the UFS holds: objects that exist only in the UFS get UFS-only
-metadata, and inodes whose UFS object changed are re-pointed at it. No data is
-copied, and a rewrite never writes back to the UFS.
+metadata, and inodes whose UFS object changed are re-pointed at it. By default
+no data is copied, and a rewrite never writes back to the UFS.
 
 ```json
 {
   "kind": "resync",
   "source_path": "/data/s3/team",
   "dry_run": false,
+  "load": false,
   "submitter": "clusterboard"
 }
 ```
@@ -96,6 +97,10 @@ copied, and a rewrite never writes back to the UFS.
   walks the whole mount; a path below it walks only that subtree.
 - `dry_run`: plan and count without changing metadata. The job completes with no
   tasks and the counts in `progress.message`.
+- `load`: an entry the resync creates also loads its data, with the same copy
+  and commit (temp output, rename, `overwrite=false`) a load job uses, so it is
+  cached when the job completes instead of read through on first access.
+  Rewrites stay metadata only. A dry run ignores it.
 - `files`, `overwrite` and `force` do not apply. Every submission starts a new
   run; while one is active for the same paths a second one answers `409`.
 
@@ -124,7 +129,7 @@ curl -X POST "http://transfer:9011/api/transfer/jobs" \
   --data '{"kind": "resync", "source_path": "/data/s3/team", "dry_run": true}'
 ```
 
-`cv mount resync <cv_path> [--dry-run] [--watch]` submits the same job over the
+`cv mount resync <cv_path> [--dry-run] [--load] [--watch]` submits the same job over the
 transfer RPC; follow or cancel it with `cv transfer status|cancel <job_id>`.
 
 ## Progress and files

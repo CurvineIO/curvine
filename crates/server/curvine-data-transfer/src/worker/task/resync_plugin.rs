@@ -21,13 +21,18 @@
 //! snapshot) the task changes nothing and the next resync decides afresh.
 //! Otherwise [`plan_resync`] decides once more, and a rewrite carries the
 //! planned snapshot so the master refuses it if the inode changes in between.
-//! No data is copied: the inode is re-pointed at the UFS object
+//! No data is copied for a rewrite: the inode is re-pointed at the UFS object
 //! (`sync_ufs_meta`), which is one journal entry and never replays to the UFS.
+//! A created entry is metadata only as well, unless the job asked for its data
+//! (`ResyncTaskPlan::load`): then the task runs the load copy for that object,
+//! with the same commit protocol a load job uses.
 
 use super::{
     JobExecutor, JobFuture, JobPlugin, ProgressReporter, ResourceClass, TaskContext, TaskExecCtx,
     TaskExecution, TaskOutcome, TaskTerminalReport,
 };
+use crate::common::UfsFactory;
+use crate::worker::task::transfer_task_runner::TransferTaskRunner;
 use curvine_client_core::file::CurvineFileSystem;
 use curvine_error::{ErrorKind, FsError, FsResult};
 use curvine_fs_api::Path;
@@ -40,11 +45,24 @@ use std::sync::Arc;
 
 pub struct ResyncPlugin {
     fs: CurvineFileSystem,
+    factory: Arc<UfsFactory>,
+    progress_interval_ms: u64,
+    task_timeout_ms: u64,
 }
 
 impl ResyncPlugin {
-    pub fn new(fs: CurvineFileSystem) -> Self {
-        Self { fs }
+    pub fn new(
+        fs: CurvineFileSystem,
+        factory: Arc<UfsFactory>,
+        progress_interval_ms: u64,
+        task_timeout_ms: u64,
+    ) -> Self {
+        Self {
+            fs,
+            factory,
+            progress_interval_ms,
+            task_timeout_ms,
+        }
     }
 }
 
@@ -58,7 +76,8 @@ impl JobPlugin for ResyncPlugin {
     }
 
     fn resource_class(&self) -> ResourceClass {
-        // Two master RPCs per task; no UFS or block I/O.
+        // Two master RPCs per metadata task; a created entry that loads its
+        // data also copies the object (see `ResyncTaskPlan::load`).
         ResourceClass::Remote
     }
 
@@ -70,7 +89,10 @@ impl JobPlugin for ResyncPlugin {
         Ok(Box::new(ResyncExecutor {
             task,
             fs: self.fs.clone(),
+            factory: self.factory.clone(),
             reporter,
+            progress_interval_ms: self.progress_interval_ms,
+            task_timeout_ms: self.task_timeout_ms,
         }))
     }
 }
@@ -78,7 +100,10 @@ impl JobPlugin for ResyncPlugin {
 struct ResyncExecutor {
     task: Arc<TaskContext>,
     fs: CurvineFileSystem,
+    factory: Arc<UfsFactory>,
     reporter: ProgressReporter,
+    progress_interval_ms: u64,
+    task_timeout_ms: u64,
 }
 
 impl JobExecutor for ResyncExecutor {
@@ -93,6 +118,8 @@ enum Reconciled {
     /// The entry needs a human (or a re-run); the task fails with the reason.
     Refused(String),
     Canceled,
+    /// A created entry whose data the job asked for: run the load copy.
+    Load,
 }
 
 impl ResyncExecutor {
@@ -121,6 +148,24 @@ impl ResyncExecutor {
                 self.finish(TaskOutcome::Canceled, progress)
             }
             Ok(Reconciled::Refused(message)) => self.fail(message),
+            Ok(Reconciled::Load) => {
+                info!(
+                    "resync task {} of job {}: loading {}",
+                    self.task.info.task_id, self.task.info.job.job_id, self.task.info.target_path
+                );
+                // The load runner owns the copy, its commit (temp output and
+                // rename, overwrite=false), progress and terminal report.
+                TransferTaskRunner::new(
+                    self.task.clone(),
+                    self.fs.clone(),
+                    self.factory.clone(),
+                    self.reporter,
+                    self.progress_interval_ms,
+                    self.task_timeout_ms,
+                )
+                .run()
+                .await
+            }
             Err(err) => self.fail(err.to_string()),
         }
     }
@@ -211,6 +256,7 @@ impl ResyncExecutor {
                 client.create_with_opts(&cv_path, opts, true).await?;
                 format!("rewritten: {path} (ufs_mtime={ufs_mtime}, len={ufs_len})")
             }
+            ResyncAction::Create { .. } if plan.load => return Ok(Reconciled::Load),
             ResyncAction::Create { ufs_mtime, ufs_len } => {
                 let opts = mount.get_sync_opts(&self.fs.conf().client, ufs_mtime, ufs_len);
                 match client.create_with_opts(&cv_path, opts, false).await {
@@ -258,6 +304,7 @@ mod tests {
             ufs: FileStatus::default(),
             cv: None,
             refuse: Some(reason.to_string()),
+            load: false,
         };
         TransferTaskInfo {
             job: TransferJobInfo {
@@ -294,7 +341,11 @@ mod tests {
             "Curvine and UFS disagree on the file type of /mnt/a/f",
         )));
         let reporter = ProgressReporter::new(task.clone(), &fs, None, usize::MAX).unwrap();
-        let executor = ResyncPlugin::new(fs)
+        let factory = Arc::new(crate::common::UfsFactory::with_rt(
+            &ClusterConf::default().client,
+            rt.clone(),
+        ));
+        let executor = ResyncPlugin::new(fs, factory, 60_000, 60_000)
             .create_executor(task.clone(), reporter)
             .unwrap();
 

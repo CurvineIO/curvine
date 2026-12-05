@@ -128,6 +128,12 @@ pub struct MountCommand {
     #[arg(long, default_value_t = false)]
     dry_run: bool,
 
+    /// Resync only: also load the data of every entry the resync creates.
+    /// Without it a created entry is UFS-only metadata and its data is read
+    /// through from the UFS on first access.
+    #[arg(long, default_value_t = false)]
+    load: bool,
+
     /// Follow the resync transfer job until it finishes (`cv mount resync`, and
     /// the automatic resync of a first fs_mode mount).
     #[arg(long, short = 'w', default_value_t = false)]
@@ -415,13 +421,17 @@ impl MountCommand {
             cv_path.clone_uri(),
             self.dry_run,
             "curvine-cli",
-        );
+        )
+        .with_load(self.load);
         let rep = transfer_client.submit(command).await?;
         println!("Resync job: {}", rep.job_id);
         println!("UFS path: {}", ufs_path.full_path());
         println!("Curvine path: {}", cv_path.path());
         if self.dry_run {
             println!("Dry run: the job counts what would change and changes nothing.");
+        }
+        if self.load {
+            println!("Load: entries the resync creates also load their data.");
         }
         println!("State: {:?}", TransferState::from(rep.state));
         if !self.watch {

@@ -258,7 +258,12 @@ impl TaskManager {
         );
         let mut registry = JobRegistry::new();
         registry.register(transfer_plugin)?;
-        registry.register(ResyncPlugin::new(fs.clone()))?;
+        registry.register(ResyncPlugin::new(
+            fs.clone(),
+            factory.clone(),
+            conf.job.task_report_interval.as_millis() as u64,
+            conf.job.task_timeout.as_millis() as u64,
+        ))?;
         let registry = Arc::new(registry);
         let (inflight_gate, probe) = if conf.job.adaptive_concurrency.enabled {
             info!(
