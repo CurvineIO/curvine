@@ -26,8 +26,10 @@ use curvine_proto::{
     CancelTransferRequest, CancelTransferResponse, GetTransferStatusRequest,
     GetTransferStatusResponse, ListTransferTenantsRequest, ListTransferTenantsResponse,
     ListTransfersRequest, ListTransfersResponse, RetryTransferRequest, SubmitTransferRequest,
-    SubmitTransferResponse, TransferProgressProto, TransferTaskReportRequest,
-    TransferTaskReportResponse, WatchTransferRequest, WatchTransferResponse,
+    SubmitTransferResponse, SyncTransferWorkerRequest, SyncTransferWorkerResponse,
+    TransferConcurrencyRequest, TransferConcurrencyResponse, TransferProgressProto,
+    TransferTaskReportRequest, TransferTaskReportResponse, WatchTransferRequest,
+    WatchTransferResponse,
 };
 use curvine_rpc::client::ClusterConnector;
 use curvine_runtime::runtime::Runtime;
@@ -273,6 +275,27 @@ impl TransferClient {
             .proto_rpc::<_, TransferTaskReportResponse, FsError>(RpcCode::ReportTransferTask, req)
             .await?;
         Ok(response.accepted)
+    }
+
+    /// Report this worker's transfer admission state and receive its quota.
+    pub async fn sync_worker(
+        &self,
+        req: SyncTransferWorkerRequest,
+    ) -> FsResult<SyncTransferWorkerResponse> {
+        self.connector
+            .proto_rpc::<_, SyncTransferWorkerResponse, FsError>(RpcCode::SyncTransferWorker, req)
+            .await
+    }
+
+    /// Read the cluster-wide transfer budget; a request with fields set
+    /// changes those limits first.
+    pub async fn concurrency(
+        &self,
+        req: TransferConcurrencyRequest,
+    ) -> FsResult<TransferConcurrencyResponse> {
+        self.connector
+            .proto_rpc::<_, TransferConcurrencyResponse, FsError>(RpcCode::TransferConcurrency, req)
+            .await
     }
 }
 

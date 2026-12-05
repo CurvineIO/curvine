@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use curvine_error::{FsError, FsResult};
@@ -28,6 +28,12 @@ pub struct TaskContext {
     // Only the attempt's execution-permit waiter subscribes to this signal.
     cancel_notify: Notify,
     progress: Mutex<TaskProgress>,
+    /// Bytes copied so far, updated as they are written. `progress.loaded_size`
+    /// only moves at the report interval, which is too coarse to measure
+    /// goodput over a few seconds.
+    live_bytes: AtomicI64,
+    /// The attempt found its output already published and copied nothing.
+    nothing_copied: AtomicBool,
     // Probe-only results remain charged until the last owner releases this context.
     probe_retention: parking_lot::Mutex<Option<OwnedSemaphorePermit>>,
 }
@@ -46,6 +52,8 @@ impl TaskContext {
             cancel_requested: AtomicBool::new(false),
             cancel_notify: Notify::new(),
             progress: Mutex::new(TaskProgress::default()),
+            live_bytes: AtomicI64::new(0),
+            nothing_copied: AtomicBool::new(false),
             probe_retention: parking_lot::Mutex::new(None),
         }
     }
@@ -108,6 +116,29 @@ impl TaskContext {
         lock.progress = progress.clone();
         lock.result = Some(result);
         Ok(())
+    }
+
+    pub fn set_live_bytes(&self, bytes: i64) {
+        self.live_bytes.fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    pub fn add_live_bytes(&self, bytes: i64) {
+        self.live_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// The attempt reports progress for bytes an earlier attempt moved; they
+    /// are not goodput of this one.
+    pub fn set_nothing_copied(&self) {
+        self.nothing_copied.store(true, Ordering::Relaxed);
+    }
+
+    /// Bytes copied so far, never behind the reported progress.
+    pub fn live_bytes(&self) -> i64 {
+        let live = self.live_bytes.load(Ordering::Relaxed);
+        if self.nothing_copied.load(Ordering::Relaxed) {
+            return live;
+        }
+        live.max(self.progress_lock().progress.loaded_size)
     }
 
     /// Record bytes that reached the writer before a failure freezes progress.

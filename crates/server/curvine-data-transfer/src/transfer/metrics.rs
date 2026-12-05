@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::concurrency::ControllerSnapshot;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_metrics::{Counter, CounterVec, Gauge, GaugeVec, HistogramVec, Metrics as m};
@@ -66,6 +67,16 @@ pub struct TransferMetrics {
     cluster_snapshot_capable_workers: Gauge,
     cluster_snapshot_refresh_total: CounterVec,
     cluster_snapshot_refresh_duration_us: HistogramVec,
+    concurrency_bytes: GaugeVec,
+    concurrency_streams: GaugeVec,
+    concurrency_goodput: Gauge,
+    concurrency_workers: Gauge,
+    concurrency_state: GaugeVec,
+    concurrency_windows_total: CounterVec,
+    concurrency_congestion_total: CounterVec,
+    /// Totals already published, to turn the controller's totals into counter
+    /// increments.
+    concurrency_published: Mutex<ControllerSnapshot>,
 }
 
 impl TransferMetrics {
@@ -262,6 +273,47 @@ impl TransferMetrics {
                 ],
             )
             .map_err(|err| FsError::common(err.to_string()))?,
+            concurrency_bytes: m::new_gauge_vec(
+                "transfer_concurrency_bytes",
+                "Cluster-wide in-flight byte budget: target, granted to workers, in flight (used), queued on workers, and the dispatch horizon",
+                &["kind"],
+            )
+            .map_err(|err| FsError::common(err.to_string()))?,
+            concurrency_streams: m::new_gauge_vec(
+                "transfer_concurrency_streams",
+                "Cluster-wide in-flight UFS requests (used) and the connection cap in force (cap, -1 when unlimited)",
+                &["kind"],
+            )
+            .map_err(|err| FsError::common(err.to_string()))?,
+            concurrency_goodput: m::new_gauge(
+                "transfer_concurrency_goodput_bytes_per_sec",
+                "Cluster goodput of the last probe window",
+            )
+            .map_err(|err| FsError::common(err.to_string()))?,
+            concurrency_workers: m::new_gauge(
+                "transfer_concurrency_workers",
+                "Workers syncing with the cluster-wide budget",
+            )
+            .map_err(|err| FsError::common(err.to_string()))?,
+            concurrency_state: m::new_gauge_vec(
+                "transfer_concurrency_state",
+                "1 when the named condition holds: a probe phase, paused, or conflict (another transfer service is running)",
+                &["state"],
+            )
+            .map_err(|err| FsError::common(err.to_string()))?,
+            concurrency_windows_total: m::new_counter_vec(
+                "transfer_concurrency_windows_total",
+                "Probe windows by outcome: evaluated, or dropped as warmup, idle or app_limited",
+                &["result"],
+            )
+            .map_err(|err| FsError::common(err.to_string()))?,
+            concurrency_congestion_total: m::new_counter_vec(
+                "transfer_concurrency_congestion_total",
+                "Retried UFS requests reported by workers (retried_requests) and budget cuts they caused (cuts)",
+                &["kind"],
+            )
+            .map_err(|err| FsError::common(err.to_string()))?,
+            concurrency_published: Mutex::new(ControllerSnapshot::default()),
         };
         for backend in ["memory", "sqlite", "mysql", "postgres"] {
             metrics
@@ -302,6 +354,100 @@ impl TransferMetrics {
         self.active_jobs.set(active as i64);
         self.executing_jobs.set(executing as i64);
         self.pending_jobs.set(pending as i64);
+    }
+
+    /// Publish the state of the cluster-wide in-flight budget.
+    pub fn set_concurrency(&self, snapshot: &ControllerSnapshot) {
+        for (kind, value) in [
+            ("target", snapshot.target_bytes),
+            ("granted", snapshot.granted_bytes),
+            ("used", snapshot.used_bytes),
+            ("queued", snapshot.queued_bytes),
+            ("horizon", snapshot.horizon_bytes),
+        ] {
+            self.concurrency_bytes.with_label_values(&[kind]).set(value);
+        }
+        self.concurrency_streams
+            .with_label_values(&["used"])
+            .set(snapshot.used_streams);
+        self.concurrency_streams
+            .with_label_values(&["cap"])
+            .set(snapshot.connection_cap);
+        self.concurrency_goodput
+            .set(snapshot.goodput_bytes_per_sec.min(i64::MAX as u64) as i64);
+        self.concurrency_workers.set(snapshot.workers as i64);
+        for state in ["startup", "steady", "probe_down", "probe_up"] {
+            self.concurrency_state
+                .with_label_values(&[state])
+                .set((snapshot.phase == state) as i64);
+        }
+        self.concurrency_state
+            .with_label_values(&["paused"])
+            .set(snapshot.paused as i64);
+        self.concurrency_state
+            .with_label_values(&["conflict"])
+            .set(snapshot.conflict as i64);
+
+        let mut published = self
+            .concurrency_published
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        // A new controller starts its totals from zero.
+        if published.controller_id != snapshot.controller_id {
+            *published = ControllerSnapshot {
+                controller_id: snapshot.controller_id.clone(),
+                ..ControllerSnapshot::default()
+            };
+        }
+        // Every scheduler worker publishes, each with a snapshot it took
+        // before waiting for this lock: an older one arriving late must not
+        // move the published totals back, or its successor counts twice.
+        let published = &mut *published;
+        let windows = &self.concurrency_windows_total;
+        let congestion = &self.concurrency_congestion_total;
+        for (counter, label, now, before) in [
+            (
+                windows,
+                "evaluated",
+                snapshot.windows_evaluated,
+                &mut published.windows_evaluated,
+            ),
+            (
+                windows,
+                "warmup",
+                snapshot.windows_dropped_warmup,
+                &mut published.windows_dropped_warmup,
+            ),
+            (
+                windows,
+                "idle",
+                snapshot.windows_dropped_idle,
+                &mut published.windows_dropped_idle,
+            ),
+            (
+                windows,
+                "app_limited",
+                snapshot.windows_dropped_app_limited,
+                &mut published.windows_dropped_app_limited,
+            ),
+            (
+                congestion,
+                "cuts",
+                snapshot.congestion_cuts,
+                &mut published.congestion_cuts,
+            ),
+            (
+                congestion,
+                "retried_requests",
+                snapshot.congestion_errors,
+                &mut published.congestion_errors,
+            ),
+        ] {
+            counter
+                .with_label_values(&[label])
+                .inc_by(now.saturating_sub(*before) as i64);
+            *before = (*before).max(now);
+        }
     }
 
     pub fn inc_cleanup_purged(&self, value: usize) {

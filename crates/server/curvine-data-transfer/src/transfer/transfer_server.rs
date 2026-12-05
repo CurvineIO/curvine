@@ -195,6 +195,8 @@ impl TransferServer {
             curvine_config::LoadTransferDefaults::from_job(&conf.job),
         );
         let planners = planner.registry();
+        let concurrency =
+            crate::concurrency::ConcurrencyController::from_cluster_conf(&conf, &owner);
         let scheduler = TransferScheduler::new(
             store.clone(),
             planner,
@@ -203,7 +205,8 @@ impl TransferServer {
             owner,
             report_endpoints,
             conf.transfer.clone(),
-        );
+        )
+        .with_concurrency(concurrency.clone());
 
         let ready = Arc::new(AtomicBool::new(false));
         let service = TransferRpcService::new(
@@ -215,7 +218,8 @@ impl TransferServer {
                 conf.transfer.worker_threads,
             )?
             .with_enabled_kinds(enabled_kinds)
-            .with_planner_registry(planners),
+            .with_planner_registry(planners)
+            .with_concurrency(concurrency),
             ready.clone(),
             store_backend,
             cache.clone(),

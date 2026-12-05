@@ -36,6 +36,7 @@ use log::{info, warn};
 use parking_lot::Mutex;
 
 use crate::common::UfsFactory;
+use crate::concurrency::ConcurrencyController;
 use crate::transfer::scheduler::SchedulerRun;
 use crate::transfer::{
     ClusterMetadataCache, MemoryTransferStore, TransferHandler, TransferMetrics, TransferPlanner,
@@ -193,6 +194,8 @@ pub struct EmbeddedTransfer {
     /// not repeat the same warning on every poll; the flag is reset on each new
     /// generation (and whenever a draining generation finally exits).
     drain_warned: Arc<AtomicBool>,
+    /// The cluster-wide budget, shared by the scheduler and the service.
+    concurrency: Option<Arc<ConcurrencyController>>,
 }
 
 impl EmbeddedTransfer {
@@ -262,6 +265,7 @@ impl EmbeddedTransfer {
             conf.transfer.ufs_max_concurrency_per_endpoint,
             LoadTransferDefaults::from_job(&conf.job),
         );
+        let concurrency = ConcurrencyController::from_cluster_conf(conf, &owner);
         let scheduler = TransferScheduler::new(
             store.clone(),
             planner,
@@ -270,7 +274,9 @@ impl EmbeddedTransfer {
             owner,
             report_endpoints,
             conf.transfer.clone(),
-        );
+        )
+        .with_concurrency(concurrency.clone());
+        let controller = concurrency.clone();
         let service = TransferService::with_cache_and_report_queue(
             store,
             cache.clone(),
@@ -278,7 +284,8 @@ impl EmbeddedTransfer {
             conf.transfer.task_report_queue_size(),
             conf.transfer.worker_threads,
         )?
-        .with_enabled_kinds(conf.transfer.parsed_enabled_kinds()?);
+        .with_enabled_kinds(conf.transfer.parsed_enabled_kinds()?)
+        .with_concurrency(concurrency);
 
         Ok(Self {
             service,
@@ -292,6 +299,7 @@ impl EmbeddedTransfer {
             started: Arc::new(AtomicBool::new(false)),
             scheduler_run: Arc::new(Mutex::new(None)),
             drain_warned: Arc::new(AtomicBool::new(false)),
+            concurrency: controller,
         })
     }
 
@@ -356,6 +364,7 @@ impl EmbeddedTransfer {
     }
 
     async fn supervise_leadership(&self) {
+        let mut served_before = false;
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 break;
@@ -363,12 +372,24 @@ impl EmbeddedTransfer {
             let serving = (self.is_serving)();
             let scheduler = self.scheduler.clone();
             let rt = self.rt.clone();
+            let concurrency = self.concurrency.clone();
             let outcome = poll_scheduler_slot(
                 &self.scheduler_run,
                 serving,
                 SCHEDULER_STOP_TIMEOUT,
                 &self.drain_warned,
-                || Arc::new(scheduler.start(rt, Arc::new(AtomicBool::new(false)))),
+                || {
+                    // The controller lives as long as the process, a term of
+                    // leadership does not: begin a later term as a restarted
+                    // service would, not with the limits, the pause and the
+                    // ledger an earlier term left behind.
+                    if std::mem::replace(&mut served_before, true) {
+                        if let Some(controller) = &concurrency {
+                            controller.restart(std::time::Instant::now());
+                        }
+                    }
+                    Arc::new(scheduler.start(rt, Arc::new(AtomicBool::new(false))))
+                },
             )
             .await;
             match outcome {
