@@ -138,3 +138,26 @@ message ReportSnapshotRequest {
 message ReportSnapshotResponse {
     required bool accepted = 1;
 }
+// Asks a peer for the latest snapshot it has registered, so an empty member
+// can install it before it starts replicating.
+message LatestSnapshotRequest {
+}
+
+message LatestSnapshotResponse {
+    // Absent when the peer has no snapshot.
+    optional eraftpb.Snapshot snapshot = 1;
+}
+
+// Reads committed log entries in [low, high) from a peer, stopping once their
+// encoded size passes max_size (at least one entry is returned). An empty
+// member seeded from a snapshot needs the entries above the snapshot's UFS
+// replay watermark, which its checkpoint does not carry.
+message ReadEntriesRequest {
+    required uint64 low = 1;
+    required uint64 high = 2;
+    required uint64 max_size = 3;
+}
+
+message ReadEntriesResponse {
+    repeated eraftpb.Entry entries = 1;
+}

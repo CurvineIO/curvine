@@ -125,6 +125,29 @@ member-recovery-in-progress
 清空目标成员重新恢复时，可以保留这个已知 marker；启动目录检查会忽略 journal 根目录中
 精确匹配的 marker，但 meta 中的 marker 或任何其他未知文件仍会被拒绝。
 
+## 空成员从 peer 快照起步（`journal.snapshot_seed_from_peers`，默认开）
+
+Leader 保留 `retain_checkpoint_num * snapshot_entries` 条日志（默认 300 万），空成员若只靠
+Append 追赶要重放全部历史。成员启动时 journal 既无快照也无日志、且 voter 不少于 3 个时，
+在 Raft 启动前先尝试从 peer 快照起步：
+
+1. 向其他成员发 `LatestSnapshot`，取各自已登记的最新快照，按 index 从新到旧排序；
+   文件归本机所有的快照（丢失的正是这些文件）跳过。没有 peer 回答（新集群、旧版本 peer
+   不支持该 RPC、peer 未启动）时直接按原流程复制日志。
+2. 有可用快照即进入成员恢复（写 marker），之后与上文的恢复流程一致：不投票、不竞选，
+   追平后由 `finish()` 退出。
+3. 快照的 `ufs_applied` 低于其 index 时，checkpoint 不含 `(ufs_applied, index]` 这段日志，
+   而 UFS 回放在本成员当选 Leader 后需要它们：先用 `ReadEntries` 从登记该快照的成员分批读取
+   并写入本地（不移动日志区间）。
+4. 从快照文件的所有者下载 checkpoint（长度 + checksum 校验），把本机登记为所有者后写入
+   快照记录。这一步是提交点：之后重启会从本地副本安装，不再重新起步。
+5. 照常执行启动安装；Leader 探测到本成员已到快照 index，只补之后的日志。
+
+所有者宕机、checkpoint 在下载途中被轮转清理、peer 缺少欠 UFS 的日志等失败只会换下一个
+快照或下一轮（共 3 轮）重试，最终仍失败则按原流程复制日志。成员登记的快照都不超过其
+commit，所以起步用的是已提交状态，与成员从自己的快照重启等价。下载期间 Raft 端口尚未
+监听，startup probe 的预算需覆盖 checkpoint 下载时间。
+
 ## 观察与验收
 
 - 不再出现 `to_commit ... out of range` panic。

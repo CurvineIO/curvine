@@ -467,6 +467,18 @@ impl RocksStorageCore {
         Ok(())
     }
 
+    /// Writes `entries` without touching the log range or the snapshot record.
+    /// See `LogStorage::put_covered_entries`.
+    pub fn put_covered_entries(&self, entries: &[Entry]) -> RaftResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut batch = StoreWriteBatch::new(&self.db);
+        batch.append_entry(entries)?;
+        batch.commit()?;
+        Ok(())
+    }
+
     pub fn trigger_snap_unavailable(&mut self) {
         self.trigger_snap_unavailable = true;
     }

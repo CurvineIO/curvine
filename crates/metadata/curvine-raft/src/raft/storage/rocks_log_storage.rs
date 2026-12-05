@@ -121,6 +121,10 @@ impl LogStorage for RocksLogStorage {
         Ok(())
     }
 
+    fn put_covered_entries(&self, entries: &[Entry]) -> RaftResult<()> {
+        self.read().put_covered_entries(entries)
+    }
+
     fn compact(&self, index: u64) -> RaftResult<()> {
         let index = index.saturating_sub(self.compact_retain_entries);
         let mut store = self.write();
