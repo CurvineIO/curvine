@@ -272,7 +272,7 @@ jobs:
             
             ### JAR Downloads
             - **curvine-hadoop-${{ needs.package-jar.outputs.version }}.jar** - Base JAR
-            - **curvine-hadoop-${{ needs.package-jar.outputs.version }}-client.jar** - Single-JAR cv:// deployment package for Hadoop hosts; embeds relocated Protobuf and Curvine runtime dependencies
+            - **curvine-hadoop-${{ needs.package-jar.outputs.version }}-client.jar** - Single-JAR deployment package for Hadoop hosts; embeds relocated Protobuf, Curvine runtime dependencies and the s3a/cosn acceleration proxies (host must provide `hadoop-aws`/`hadoop-cos` and Curator/ZooKeeper to use acceleration)
             - **curvine-hadoop-${{ needs.package-jar.outputs.version }}-shade.jar** - Fully shaded JAR
             
             ### Supported Platforms
