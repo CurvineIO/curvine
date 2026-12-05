@@ -65,6 +65,32 @@ impl InodeFile {
     /// Largest replica count an inode can store: `replicas` is a `u8`.
     pub(crate) const MAX_REPLICAS: u16 = u8::MAX as u16;
 
+    /// Reject create or overwrite options this inode cannot store, instead of
+    /// letting the `as` casts in `with_opts` and `overwrite` wrap them.
+    ///
+    /// Callers run it before they change anything, on every path that ends in
+    /// one of those two: `create_with_opts` and the O_TRUNC branch of
+    /// `open_file`.
+    pub(crate) fn check_storable(opts: &CreateFileOpts) -> FsResult<()> {
+        if opts.replicas > Self::MAX_REPLICAS {
+            return err_box!(
+                "The replica number {} exceeds the {} an inode can store",
+                opts.replicas,
+                Self::MAX_REPLICAS
+            );
+        }
+
+        if opts.block_size > Self::MAX_BLOCK_SIZE {
+            return err_box!(
+                "Block size {} exceeds the {} an inode can store",
+                opts.block_size,
+                Self::MAX_BLOCK_SIZE
+            );
+        }
+
+        Ok(())
+    }
+
     pub fn new(id: i64, time: i64) -> Self {
         Self {
             id,

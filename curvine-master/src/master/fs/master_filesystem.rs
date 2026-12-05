@@ -1205,6 +1205,9 @@ impl MasterFilesystem {
     }
 
     fn truncate(&self, fs_dir: &mut FsDir, inp: &InodePath, opts: CreateFileOpts) -> FsResult<()> {
+        // `open_file` with O_TRUNC reaches `InodeFile::overwrite` without going
+        // through `create_with_opts`, so the stored-width check must run here too.
+        InodeFile::check_storable(&opts)?;
         if let Some(inode) = inp.get_last_inode() {
             self.invalidate_cache_completion(inode.as_file_ref()?);
         }
@@ -1249,23 +1252,8 @@ impl MasterFilesystem {
         }
 
         // The configured bounds can be wider than what an inode stores
-        // (`max_block_size` defaults to 100 GiB, an inode holds a `u32`), and a
-        // wider value would wrap when the inode is built.
-        if opts.replicas > InodeFile::MAX_REPLICAS {
-            return err_box!(
-                "The replica number {} exceeds the {} an inode can store",
-                opts.replicas,
-                InodeFile::MAX_REPLICAS
-            );
-        }
-
-        if opts.block_size > InodeFile::MAX_BLOCK_SIZE {
-            return err_box!(
-                "Block size {} exceeds the {} an inode can store",
-                opts.block_size,
-                InodeFile::MAX_BLOCK_SIZE
-            );
-        }
+        // (`max_block_size` defaults to 100 GiB, an inode holds a `u32`).
+        InodeFile::check_storable(&opts)?;
 
         let mut fs_dir = self.fs_dir.write();
         self.master_monitor.check_serving()?;
@@ -4450,6 +4438,49 @@ mod tests {
             );
             assert!(!fs.exists(&path).unwrap());
         }
+    }
+
+    /// `open_file` with O_TRUNC overwrites the inode without going through
+    /// `create_with_opts`, so it needs the same guard (review of #2813).
+    #[test]
+    fn open_with_truncate_rejects_options_an_inode_cannot_store() {
+        let fs = test_fs_with_conf("truncate-width", |conf| {
+            conf.master.max_replication = 1_000;
+        });
+        let opts = |block_size: i64, replicas: i32| {
+            CreateFileOptsBuilder::new()
+                .block_size(block_size)
+                .replicas(replicas)
+                .build()
+        };
+        let created = fs
+            .create_with_opts("/f", opts(1_048_576, 2), OpenFlags::new_create())
+            .unwrap();
+        assert_eq!((created.block_size, created.replicas), (1_048_576, 2));
+
+        let truncate = OpenFlags::new_write_only().set_truncate(true);
+        let too_wide = [
+            (1i64 << 32, 2),
+            ((1i64 << 32) + (1i64 << 30), 2),
+            (1_048_576, 256),
+        ];
+        for (block_size, replicas) in too_wide {
+            let err = fs
+                .open_file("/f", opts(block_size, replicas), truncate)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("can store"),
+                "{block_size}/{replicas}: {err}"
+            );
+            // The rejected truncate leaves the inode as it was.
+            let status = fs.file_status("/f").unwrap();
+            assert_eq!((status.block_size, status.replicas), (1_048_576, 2));
+        }
+
+        // A storable truncate still works and applies the new values.
+        fs.open_file("/f", opts(2_097_152, 3), truncate).unwrap();
+        let status = fs.file_status("/f").unwrap();
+        assert_eq!((status.block_size, status.replicas), (2_097_152, 3));
     }
 
     fn use_current_follower_view(fs: &mut MasterFilesystem) -> FollowerReadinessMonitor {
