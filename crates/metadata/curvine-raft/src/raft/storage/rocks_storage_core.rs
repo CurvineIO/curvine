@@ -35,6 +35,17 @@ pub struct CoveringSnapshot {
     pub ufs_applied: u64,
 }
 
+impl CoveringSnapshot {
+    pub fn of(snapshot: &Snapshot) -> RaftResult<Self> {
+        let data = SnapshotData::decode(snapshot.get_data())?;
+        Ok(Self {
+            index: snapshot.get_metadata().index,
+            owner: data.node_id,
+            ufs_applied: data.fsm_state.ufs_applied.index,
+        })
+    }
+}
+
 pub struct RocksStorageCore {
     pub(crate) raft_state: RaftState,
     pub(crate) snapshot_metadata: SnapshotMetadata,
@@ -47,6 +58,10 @@ pub struct RocksStorageCore {
     pub(crate) trigger_snap_unavailable: bool,
     pub(crate) trigger_log_unavailable: bool,
     pub(crate) get_entries_context: Option<GetEntriesContext>,
+    /// Snapshot the last `entries()` call validated for a redirect. raft-rs
+    /// reads the snapshot to send in a separate `snapshot()` call, which must
+    /// check what it actually reads against the same predicate.
+    pub(crate) snapshot_redirect: Option<CoveringSnapshot>,
 }
 
 impl RocksStorageCore {
@@ -78,6 +93,7 @@ impl RocksStorageCore {
             trigger_snap_unavailable: false,
             trigger_log_unavailable: false,
             get_entries_context: None,
+            snapshot_redirect: None,
         };
 
         if let Err(error) = core.load_persisted_state() {
@@ -412,12 +428,7 @@ impl RocksStorageCore {
         if index < low || index - low + 1 < min_covered {
             return Ok(None);
         }
-        let data = SnapshotData::decode(snapshot.get_data())?;
-        Ok(Some(CoveringSnapshot {
-            index,
-            owner: data.node_id,
-            ufs_applied: data.fsm_state.ufs_applied.index,
-        }))
+        CoveringSnapshot::of(&snapshot).map(Some)
     }
 
     pub fn compact(&mut self, compact_index: u64) -> RaftResult<()> {

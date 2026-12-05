@@ -14,6 +14,7 @@
 
 use crate::conf::{JournalConf, JournalConfExt};
 use crate::proto::raft::SnapshotData;
+use crate::raft::storage::rocks_storage_core::CoveringSnapshot;
 use crate::raft::storage::{LogStorage, RocksStorageCore};
 use crate::raft::{LibRaftResult, RaftError, RaftResult};
 use curvine_core_error::CommonResult;
@@ -85,24 +86,16 @@ impl RocksLogStorage {
         self.read().get_rocksdb_metrics()
     }
 
-    /// Snapshot index to ship instead of the log when an append to a follower
-    /// would replay at least `snapshot_catchup_entries` entries the latest
-    /// snapshot already covers. Only an append to a follower may fetch
-    /// asynchronously, which is how that caller is recognised.
-    ///
-    /// The redirect only uses a snapshot this node owns and whose UFS replay
-    /// watermark reaches its index. Otherwise the follower keeps the log path:
-    /// - a follower installing it downloads the checkpoint from its owner, so
-    ///   only the sending leader is sure to be up to serve it (and a wiped
-    ///   member could never install a copy it owns itself);
-    /// - the checkpoint does not carry entries above `ufs_applied`, and UFS
-    ///   replay reads them from the log if the follower is promoted.
+    /// Snapshot to ship instead of the log when an append to a follower would
+    /// replay at least `snapshot_catchup_entries` entries the latest snapshot
+    /// already covers. Only an append to a follower may fetch asynchronously,
+    /// which is how that caller is recognised.
     fn snapshot_instead_of_log(
         &self,
         core: &RocksStorageCore,
         low: u64,
         context: &GetEntriesContext,
-    ) -> LibRaftResult<Option<u64>> {
+    ) -> LibRaftResult<Option<CoveringSnapshot>> {
         let lag = core.last_index().saturating_sub(low);
         if self.snapshot_catchup_entries == 0
             || self.local_node_id == 0
@@ -114,9 +107,40 @@ impl RocksLogStorage {
         let covering = core
             .snapshot_covering(low, self.snapshot_catchup_entries)
             .map_err(Self::lib_error)?;
-        Ok(covering
-            .filter(|s| s.owner == self.local_node_id && s.ufs_applied >= s.index)
-            .map(|s| s.index))
+        Ok(covering.filter(|s| self.redirect_may_ship(s)))
+    }
+
+    /// The redirect only ships a snapshot this node owns and whose UFS replay
+    /// watermark reaches its index. Otherwise the follower keeps the log path:
+    /// - a follower installing it downloads the checkpoint from its owner, so
+    ///   only the sending leader is sure to be up to serve it (and a wiped
+    ///   member could never install a copy it owns itself);
+    /// - the checkpoint does not carry entries above `ufs_applied`, and UFS
+    ///   replay reads them from the log if the follower is promoted.
+    fn redirect_may_ship(&self, snapshot: &CoveringSnapshot) -> bool {
+        snapshot.owner == self.local_node_id && snapshot.ufs_applied >= snapshot.index
+    }
+
+    /// `snapshot()` reads SNAP_KEY in its own lock acquisition, after the
+    /// `entries()` call that chose the redirect. `create_snapshot` (the local
+    /// checkpoint job, a follower's report) can replace the record in between,
+    /// so the record about to be sent must pass the predicate itself. A newer
+    /// eligible record is as good; anything else is reported temporarily
+    /// unavailable, which raft-rs retries by deciding the next append afresh.
+    /// See `specs/SnapshotRedirect.tla`.
+    fn redirect_still_valid(&self, validated: &CoveringSnapshot, snap: &Snapshot) -> bool {
+        match CoveringSnapshot::of(snap) {
+            Ok(sending) if sending.index >= validated.index && self.redirect_may_ship(&sending) => {
+                true
+            }
+            sending => {
+                debug!(
+                    "redirect validated snapshot {:?} but would send {:?}; deciding again",
+                    validated, sending
+                );
+                false
+            }
+        }
     }
 }
 
@@ -199,6 +223,9 @@ impl Storage for RocksLogStorage {
         context: GetEntriesContext,
     ) -> LibRaftResult<Vec<Entry>> {
         let mut core = self.write();
+        // The decision belongs to the `snapshot()` call raft makes right after
+        // this one; one that call never consumed must not outlive it.
+        core.snapshot_redirect = None;
         if core.trigger_log_unavailable && context.can_async() {
             core.get_entries_context = Some(context);
             return Err(raft::Error::Store(
@@ -206,11 +233,12 @@ impl Storage for RocksLogStorage {
             ));
         }
 
-        if let Some(snapshot_index) = self.snapshot_instead_of_log(&core, low, &context)? {
+        if let Some(snapshot) = self.snapshot_instead_of_log(&core, low, &context)? {
             debug!(
                 "follower needs entries from {} that snapshot {} covers; sending the snapshot",
-                low, snapshot_index
+                low, snapshot.index
             );
+            core.snapshot_redirect = Some(snapshot);
             // Raft answers `Compacted` on an append by sending the snapshot.
             return Err(raft::Error::Store(raft::StorageError::Compacted));
         }
@@ -254,6 +282,7 @@ impl Storage for RocksLogStorage {
 
     fn snapshot(&self, request_index: u64, _: u64) -> LibRaftResult<Snapshot> {
         let mut core = self.write();
+        let redirect = core.snapshot_redirect.take();
         if core.trigger_snap_unavailable {
             core.trigger_snap_unavailable = false;
             Err(raft::Error::Store(
@@ -261,6 +290,14 @@ impl Storage for RocksLogStorage {
             ))
         } else {
             let snap = core.last_snapshot().map_err(Self::lib_error)?;
+
+            if let Some(validated) = redirect {
+                if !self.redirect_still_valid(&validated, &snap) {
+                    return Err(raft::Error::Store(
+                        raft::StorageError::SnapshotTemporarilyUnavailable,
+                    ));
+                }
+            }
 
             // A snapshot must describe the state machine at the index it
             // advertises. The persisted payload still carries the state at
@@ -588,22 +625,19 @@ mod tests {
     /// A registered snapshot: index, owner node, UFS replay watermark.
     type SnapshotSpec = (u64, u64, u64);
 
-    /// Node 1 leading a 3-member group, built with the production raft config
-    /// from `conf`, over a log of `entries` with an optional registered
-    /// snapshot.
-    fn leader_over(
+    /// Storage of node 1 in a 3-member group over a committed log of `entries`,
+    /// with an optional registered snapshot.
+    fn catchup_store(
         name: &str,
-        mut conf: JournalConf,
-        entries: Vec<Entry>,
+        conf: &mut JournalConf,
+        entries: &[Entry],
         snapshot: Option<SnapshotSpec>,
-    ) -> raft::RawNode<RocksLogStorage> {
-        use raft::eraftpb::{Message, MessageType};
-
+    ) -> RocksLogStorage {
         conf.journal_dir =
             Utils::test_sub_dir(format!("rocks-catchup-{}-{}", name, Utils::rand_id()));
         FileUtils::delete_path(&conf.journal_dir, true).unwrap();
         let last = entries.last().map_or(0, |e| e.index);
-        let mut store = RocksLogStorage::from_conf(&conf, true);
+        let mut store = RocksLogStorage::from_conf(conf, true);
         store.local_node_id = 1;
         store
             .set_conf_state(&ConfState {
@@ -611,7 +645,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        store.append(&entries).unwrap();
+        store.append(entries).unwrap();
         store
             .set_hard_state(&HardState {
                 term: 1,
@@ -624,7 +658,22 @@ mod tests {
                 .create_snapshot(snapshot_data(index, owner, ufs_applied))
                 .unwrap();
         }
+        store
+    }
 
+    /// Node 1 leading a 3-member group, built with the production raft config
+    /// from `conf`, over a log of `entries` with an optional registered
+    /// snapshot.
+    fn leader_over(
+        name: &str,
+        mut conf: JournalConf,
+        entries: Vec<Entry>,
+        snapshot: Option<SnapshotSpec>,
+    ) -> raft::RawNode<RocksLogStorage> {
+        use raft::eraftpb::{Message, MessageType};
+
+        let last = entries.last().map_or(0, |e| e.index);
+        let store = catchup_store(name, &mut conf, &entries, snapshot);
         let config = conf.new_raft_conf(1, last);
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let mut node = raft::RawNode::new(&config, store, &logger).unwrap();
@@ -790,5 +839,61 @@ mod tests {
         // Zero turns the redirect off.
         let msgs = catch_up_follower_2("off", 2_000, (1_500, 1, 1_500), 0);
         assert_eq!(kinds(&msgs), vec![MessageType::MsgAppend]);
+    }
+
+    /// `entries()` chooses the redirect over snapshot A (1500, ours, nothing
+    /// owed), then `register` lands before raft's `snapshot()` call reads
+    /// SNAP_KEY: the interleaving of `specs/SnapshotRedirect.tla`.
+    fn redirect_then_register(
+        name: &str,
+        register: SnapshotSpec,
+    ) -> (RocksLogStorage, LibRaftResult<Snapshot>) {
+        let mut conf = JournalConf {
+            snapshot_catchup_entries: 1_000,
+            ..Default::default()
+        };
+        let store = catchup_store(
+            name,
+            &mut conf,
+            &indexed_entries(1, 2_000),
+            Some((1_500, 1, 1_500)),
+        );
+        let decided = store.entries(1, 2_001, None, GetEntriesContext::empty(true));
+        assert_eq!(
+            decided.unwrap_err(),
+            raft::Error::Store(raft::StorageError::Compacted)
+        );
+        let (index, owner, ufs_applied) = register;
+        store
+            .create_snapshot(snapshot_data(index, owner, ufs_applied))
+            .unwrap();
+        let sent = store.snapshot(0, 2);
+        (store, sent)
+    }
+
+    // The record raft would send replaced the validated one and fails the
+    // predicate: owed UFS replay, another owner, or an older index. Shipping
+    // it would leave the follower without entries UFS replay needs (or
+    // downloading from a node that may be down), so the send is refused and
+    // the next append decides again, here on the log path.
+    #[test]
+    fn a_snapshot_registered_after_the_redirect_decision_is_checked_before_sending() {
+        let unavailable = raft::Error::Store(raft::StorageError::SnapshotTemporarilyUnavailable);
+        for (name, register, next_is_log) in [
+            ("race-ufs-owed", (1_600, 1, 1_599), true),
+            ("race-owner-3", (1_600, 3, 1_600), true),
+            ("race-older", (1_400, 1, 1_400), false),
+        ] {
+            let (store, sent) = redirect_then_register(name, register);
+            assert_eq!(sent.unwrap_err(), unavailable, "{name}");
+            let next = store.entries(1, 2_001, None, GetEntriesContext::empty(true));
+            assert_eq!(next.is_ok(), next_is_log, "{name}: {next:?}");
+        }
+    }
+
+    #[test]
+    fn a_newer_eligible_snapshot_is_sent_in_place_of_the_validated_one() {
+        let (_, sent) = redirect_then_register("race-newer", (1_600, 1, 1_600));
+        assert_eq!(sent.unwrap().get_metadata().index, 1_600);
     }
 }
