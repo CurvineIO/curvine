@@ -2054,10 +2054,10 @@ fn get_file_info(fs: &MasterFilesystem) -> CommonResult<()> {
     Ok(())
 }
 
-fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
+fn glob_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
     // test 1
     let list_1 = fs
-        .list_status("/*/*.log")
+        .glob_status("/*/*.log")
         .expect("list_1 failed to get status");
     assert_eq!(list_1.len(), 2, "Should find exactly 2 log files");
 
@@ -2075,7 +2075,7 @@ fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
 
     // test 2
     let list_2 = fs
-        .list_status("/a/[ac]2.*")
+        .glob_status("/a/[ac]2.*")
         .expect("list_2 failed to get status");
     assert_eq!(list_2.len(), 1, "Should find exactly 1 log files");
 
@@ -2087,8 +2087,8 @@ fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
     assert_eq!(sorted_list_2[0].path, "/a/c2.txt", "file path mismatch");
     assert_eq!(sorted_list_2[0].name, "c2.txt", "file name mismatch");
 
-    // test 3: /a/* matches direct children; list_status expands matched dirs (e.g. /a/b -> xx.log).
-    let list_3 = fs.list_status("/a/*").expect("list_3 failed to get status");
+    // test 3: /a/* matches direct children; glob_status expands matched dirs (e.g. /a/b -> xx.log).
+    let list_3 = fs.glob_status("/a/*").expect("list_3 failed to get status");
     assert_eq!(
         list_3.len(),
         5,
@@ -2113,10 +2113,17 @@ fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
     assert_eq!(sorted_list_3[4].path, "/a/b/xx.log", "file path mismatch");
     assert_eq!(sorted_list_3[4].name, "xx.log", "file name mismatch");
 
-    // test 4
-    assert!(fs.list_status("/a/[a").is_err());
+    // test 4: an unmatched `[` is not a valid pattern and is not a real name
+    // either, so the glob endpoint reports it as missing.
+    assert!(fs.glob_status("/a/[a").is_err());
 
-    let list_5 = fs.list_status("/*").expect("list_5 failed to get status");
+    // `list_status` is literal: a pattern is just a (missing) file name.
+    assert!(
+        fs.list_status("/a/[ac]2.*").is_err(),
+        "list_status must not expand patterns"
+    );
+
+    let list_5 = fs.glob_status("/*").expect("list_5 failed to get status");
     assert_eq!(list_5.len(), 11, "should find exactly 11 log files");
 
     Ok(())
@@ -2154,7 +2161,7 @@ fn list_status(fs: &MasterFilesystem) -> CommonResult<()> {
 
     fs.print_tree();
 
-    let _ = list_status_with_glob(fs);
+    let _ = glob_status_with_glob(fs);
     let _ = list_status_without_glob(fs);
     Ok(())
 }
@@ -2235,9 +2242,6 @@ fn test_hardlink_creation_and_nlink_counting() -> CommonResult<()> {
     assert!(!fs.exists("/a/b/file2.log")?);
     assert!(fs.exists("/a/b/file3.log")?);
     fs.print_tree();
-
-    //let nlink_t = fs.file_status("/a/b/file3.log")?.nlink;
-    //assert_eq!(nlink_t, 2);
 
     Ok(())
 }

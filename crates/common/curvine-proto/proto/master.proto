@@ -214,6 +214,13 @@ message ListStatusResponse {
     repeated FileStatusProto statuses = 1;
 }
 
+// Expand a glob pattern. By default each match is listed (children for a
+// directory); entries_only returns the matched entries themselves.
+message GlobStatusRequest {
+    required string path = 1;
+    optional bool entries_only = 2;
+}
+
 // Rename.
 message RenameRequest {
     required string src = 1;

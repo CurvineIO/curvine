@@ -32,7 +32,6 @@ use crate::master::meta::{
 use crate::master::fs::state::{monotonic_ms, ClientSession, SessionHeartbeat, SessionMap};
 use crate::master::fs::worker_manager::WorkerManager;
 use crate::master::fs::{DeleteResult, PurgeStop};
-use crate::master::meta::parse_glob_pattern;
 use crate::master::meta::store::OwnerKind;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
 use crate::master::{Master, MasterMonitor, SyncFsDir, SyncSessionMap, SyncWorkerManager};
@@ -145,6 +144,9 @@ pub struct MasterFilesystem {
     /// Test-only: parks a block report between its inode check and its apply.
     #[cfg(test)]
     block_report_apply_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    /// Test-only: parks a block report between setting quarantine markers and the pre-apply location scan.
+    #[cfg(test)]
+    block_report_pre_apply_scan_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     /// Test-only: parks a lost-worker cleanup after its location delete.
     #[cfg(test)]
     lost_worker_cleanup_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
@@ -205,8 +207,8 @@ pub struct BlockReportResult {
     /// Blocks reported as removed for failing checksum verification and
     /// queued for re-replication.
     pub corrupt_blocks: Vec<i64>,
-    /// Newly quarantined and the worker was a location: location dropped,
-    /// repair queued. Resent reports, deleted files and uncommitted writes are not listed.
+    /// Quarantined replicas whose reporting worker was a location before apply
+    /// and is absent afterward, including removals completed by a retry.
     pub quarantined_blocks: Vec<i64>,
     /// This master never saw the batches before this one, so the worker must
     /// resend the whole full report round.
@@ -400,6 +402,8 @@ impl MasterFilesystem {
             #[cfg(test)]
             block_report_apply_gate: Default::default(),
             #[cfg(test)]
+            block_report_pre_apply_scan_gate: Default::default(),
+            #[cfg(test)]
             lost_worker_cleanup_gate: Default::default(),
             full_block_reconcile_executor: Arc::new(GroupExecutor::new(
                 "master-full-block-reconcile",
@@ -440,6 +444,8 @@ impl MasterFilesystem {
             reconcile_prune_gate: Default::default(),
             #[cfg(test)]
             block_report_apply_gate: Default::default(),
+            #[cfg(test)]
+            block_report_pre_apply_scan_gate: Default::default(),
             #[cfg(test)]
             lost_worker_cleanup_gate: Default::default(),
             full_block_reconcile_executor: Arc::new(GroupExecutor::new(
@@ -1431,25 +1437,57 @@ impl MasterFilesystem {
         Ok(inp.get_last_inode().is_some())
     }
 
+    /// Lists a directory by its literal path. Glob metacharacters (`*`, `?`,
+    /// `[`) are file-name characters here; use [`Self::glob_status`] to expand
+    /// a pattern.
     pub fn list_status<T: AsRef<str>>(&self, path: T) -> FsResult<Vec<FileStatus>> {
         let fs_dir = self.fs_dir.read();
-        let (is_glob_pattern, _) = parse_glob_pattern(path.as_ref());
-        if is_glob_pattern {
-            let paths = Self::resolve_path_by_glob_pattern(&fs_dir, path.as_ref())?;
-            let mut all_statuses = Vec::new();
-            for path in &paths {
-                if trash::is_staging_path(path.path()) {
-                    continue;
-                }
-                let statuses = fs_dir.list_status(path)?;
-                all_statuses.extend(Self::hide_pending(path.path(), statuses));
-            }
-            Ok(all_statuses)
-        } else {
-            let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
-            let statuses = fs_dir.list_status(&inp)?;
-            Ok(Self::hide_pending(inp.path(), statuses))
+        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        let statuses = fs_dir.list_status(&inp)?;
+        Ok(Self::hide_pending(inp.path(), statuses))
+    }
+
+    /// Expands a glob pattern and returns the matched entries themselves
+    /// (not their children). A literal path returns its own status.
+    pub fn glob_entries<T: AsRef<str>>(&self, path: T) -> FsResult<Vec<FileStatus>> {
+        let path = path.as_ref();
+        let (is_pattern, _, literal) = curvine_fs_api::glob::parse_glob(path);
+        if !is_pattern {
+            return Ok(vec![self.file_status(literal)?]);
         }
+        let fs_dir = self.fs_dir.read();
+        let paths = Self::resolve_path_by_glob_pattern(&fs_dir, path)?;
+        let mut entries = Vec::new();
+        for p in &paths {
+            if trash::is_staging_path(p.path()) {
+                continue;
+            }
+            entries.push(fs_dir.file_status(p)?);
+        }
+        Ok(entries)
+    }
+
+    /// Expands a glob pattern and lists every match. This is the explicit
+    /// pattern entry point; `list_status`/`list_options` stay literal. A path
+    /// without a pattern is exactly [`Self::list_status`], including its
+    /// `FileNotFound` for a missing path and an empty listing for an empty dir.
+    pub fn glob_status<T: AsRef<str>>(&self, path: T) -> FsResult<Vec<FileStatus>> {
+        let path = path.as_ref();
+        let (is_pattern, _, literal) = curvine_fs_api::glob::parse_glob(path);
+        if !is_pattern {
+            return self.list_status(literal);
+        }
+        let fs_dir = self.fs_dir.read();
+        let paths = Self::resolve_path_by_glob_pattern(&fs_dir, path)?;
+        let mut all_statuses = Vec::new();
+        for path in &paths {
+            if trash::is_staging_path(path.path()) {
+                continue;
+            }
+            let statuses = fs_dir.list_status(path)?;
+            all_statuses.extend(Self::hide_pending(path.path(), statuses));
+        }
+        Ok(all_statuses)
     }
 
     fn list_options_at(
@@ -1480,31 +1518,16 @@ impl MasterFilesystem {
         Ok(ListResult { statuses, has_more })
     }
 
-    /// List a directory by its literal path. Unlike [`Self::list_status`], glob
-    /// metacharacters in `path` are file-name characters, not a pattern.
-    pub(crate) fn list_options_literal<T: AsRef<str>>(
-        &self,
-        path: T,
-        opts: ListOptions,
-    ) -> FsResult<ListResult> {
-        let fs_dir = self.fs_dir.read();
-        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
-        Self::list_options_at(&fs_dir, &inp, &opts)
-    }
-
     /// Lists one page plus whether more entries follow it. The page can be
     /// shorter than `limit` when `/.Trash` staging dirs were hidden, so callers
     /// cannot infer the end from its length; `has_more` answers it.
+    ///
+    /// Like [`Self::list_status`], the path is literal: glob metacharacters are
+    /// file-name characters, not a pattern (use [`Self::glob_status`]).
     pub fn list_options<T: AsRef<str>>(&self, path: T, opts: ListOptions) -> FsResult<ListResult> {
-        let path = path.as_ref();
         let fs_dir = self.fs_dir.read();
-        let (is_glob_pattern, _) = parse_glob_pattern(path);
-        if is_glob_pattern {
-            err_box!("list_options does not support glob pattern, path {}", path)
-        } else {
-            let inp = Self::resolve_path(&fs_dir, path)?;
-            Self::list_options_at(&fs_dir, &inp, &opts)
-        }
+        let inp = Self::resolve_path(&fs_dir, path.as_ref())?;
+        Self::list_options_at(&fs_dir, &inp, &opts)
     }
 
     /// Resolves a client-supplied path. `/.Trash/.pending` and
@@ -2972,6 +2995,15 @@ impl MasterFilesystem {
             }
             drop(wm);
             drop(fs_dir_guard);
+        }
+
+        #[cfg(test)]
+        {
+            // Bind first: an `if let` on the guard would hold it while parked.
+            let gate = self.block_report_pre_apply_scan_gate.lock().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }
         }
 
         // Repair what this report removes: held before the apply, gone after.
@@ -7180,20 +7212,20 @@ mod tests {
         );
     }
 
-    /// A commit that landed before the report is seen as a lost replica and repaired.
+    /// A commit that landed before the pre-apply scan (even after marking
+    /// started / paused) is seen as a lost replica and repaired.
     #[test]
     fn quarantined_report_repairs_location_that_landed_before_the_report_applied() {
-        let fs = test_fs("quarantined-late-location");
+        let fs = Arc::new(test_fs("quarantined-late-location"));
         let block_id = replication_file(&fs, "/quarantined-late-location.log");
         let manager = replication_manager_for(&fs);
 
-        // Marker not yet set when the commit ran, so 200 stayed a location.
-        fs.fs_dir
-            .write()
-            .add_block_location(block_id, BlockLocation::with_id(200))
-            .unwrap();
-        let result = fs
-            .block_report(
+        let (release, gate) = mpsc::channel();
+        *fs.block_report_pre_apply_scan_gate.lock() = Some(gate);
+        let fs_r = fs.clone();
+        let manager_r = manager.clone();
+        let report = std::thread::spawn(move || {
+            fs_r.block_report(
                 BlockReportList {
                     report_id: 0,
                     batch_index: None,
@@ -7207,9 +7239,28 @@ mod tests {
                         0,
                     )],
                 },
-                Some(MasterReplicationHandler::new(manager.clone())),
+                Some(MasterReplicationHandler::new(manager_r)),
             )
+            .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs.block_report_pre_apply_scan_gate.lock().is_some() {
+            assert!(Instant::now() < deadline, "report never reached the gate");
+            std::thread::yield_now();
+        }
+
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![200],
+            "marker must already be set before the pre-apply scan"
+        );
+        // Commit lands while paused between marking and the pre-apply scan.
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
             .unwrap();
+        release.send(()).unwrap();
+        let result = report.join().unwrap();
 
         assert_eq!(result.quarantined_blocks, vec![block_id]);
         assert_eq!(location_ids(&fs, block_id), vec![100], "location removed");
@@ -7966,6 +8017,87 @@ mod tests {
             "nothing to repair for a dead block"
         );
         assert!(!manager.is_uncertain_attempt_for_test(block_id, &attempt_id));
+    }
+
+    /// A Quarantined report removes the worker as a location and does not
+    /// add it back; the committed replica elsewhere is untouched.
+    #[test]
+    fn quarantined_report_drops_location() {
+        let fs = test_fs("quarantined-report-drops-location");
+        let block_id = replication_file(&fs, "/quarantined-report-drops-location.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: false,
+                    total_len: 0,
+                    batch_index: None,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+
+        assert!(result.delete_blocks.is_empty(), "the file is live");
+        let locations = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        assert_eq!(
+            locations.iter().map(|l| l.worker_id).collect::<Vec<_>>(),
+            vec![100],
+            "the quarantined worker is no longer a location"
+        );
+    }
+
+    /// Quarantined report for a block whose file is gone: the worker is told
+    /// to delete (it parks the command until the extent is released).
+    #[test]
+    fn quarantined_report_for_deleted_inode_schedules_delete() {
+        let fs = test_fs("quarantined-deleted-inode");
+        let block_id = replication_file(&fs, "/quarantined-deleted-inode.log");
+        fs.delete("/quarantined-deleted-inode.log", false).unwrap();
+        assert!(matches!(
+            fs.block_inode_state(block_id).unwrap(),
+            BlockInodeState::Missing
+        ));
+
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: true,
+                    total_len: 1,
+                    batch_index: None,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(result.delete_blocks, vec![block_id]);
+        let cmds = fs.worker_manager.write().block_map.handle_heartbeat(200);
+        let pending: Vec<i64> = cmds
+            .into_iter()
+            .flat_map(|cmd| match cmd {
+                WorkerCommand::DeleteBlock(cmd) => cmd.blocks,
+            })
+            .collect();
+        assert_eq!(pending, vec![block_id], "the worker must be told to delete");
     }
 
     /// Target quarantined after Complete: not published, parked Uncertain, repair retries.
@@ -9463,17 +9595,46 @@ mod tests {
     }
 
     #[test]
-    fn list_options_literal_does_not_expand_glob() {
+    fn list_status_and_options_are_literal_but_glob_status_expands() {
         let fs = test_fs("literal-list");
         fs.mkdir("/data/run[1]", true).unwrap();
         fs.create("/data/run1/child.log", true).unwrap();
 
+        // `[` is a file-name character for the literal listing APIs.
+        assert!(fs.list_status("/data/run[1]").unwrap().is_empty());
         assert!(fs
-            .list_options_literal("/data/run[1]", ListOptions::default())
+            .list_options("/data/run[1]", ListOptions::default())
             .unwrap()
             .statuses
             .is_empty());
-        assert_eq!(fs.list_status("/data/run[1]").unwrap().len(), 1);
+
+        // The explicit glob entry point treats `[1]` as a character class.
+        let globbed = fs.glob_status("/data/run[1]").unwrap();
+        assert_eq!(globbed.len(), 1);
+        assert!(globbed[0].path.ends_with("run1/child.log"));
+
+        // An escaped metacharacter is the literal name: the empty `run[1]` dir.
+        assert!(fs.glob_status("/data/run\\[1\\]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn glob_entries_returns_matches_not_children() {
+        let fs = test_fs("glob-entries");
+        fs.mkdir("/data/run1", true).unwrap();
+        fs.create("/data/run1/child.log", true).unwrap();
+        fs.mkdir("/data/run[1]", true).unwrap();
+
+        // A matched directory is returned as the entry itself, not its children.
+        let entries = fs.glob_entries("/data/run[1]").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_dir);
+        assert!(entries[0].path.ends_with("run1"));
+
+        // A literal path returns its own status.
+        let literal = fs.glob_entries("/data/run\\[1\\]").unwrap();
+        assert_eq!(literal.len(), 1);
+        assert!(literal[0].is_dir);
+        assert!(literal[0].path.ends_with("run[1]"));
     }
 
     // A full `/.Trash` page must still return `limit` visible entries even though
@@ -10393,7 +10554,7 @@ mod tests {
                 .statuses,
         );
         assert_eq!(listed.len(), 1, "got {:?}", listed);
-        let globbed = names(fs.list_status("/.Trash/*").unwrap());
+        let globbed = names(fs.glob_status("/.Trash/*").unwrap());
         assert!(
             globbed.iter().all(|n| n != "a.log"),
             "glob must not descend into .pending: {:?}",
