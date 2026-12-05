@@ -31,7 +31,7 @@ impl MvCommand {
                 match client.get_status(&source).await {
                     Ok(_) => {
                         client.rename(&source, &destination).await?;
-                        println!("Renamed {} to {} successfully", source, destination);
+                        eprintln!("Renamed {} to {} successfully", source, destination);
                         Ok(())
                     }
                     Err(e) => Err(format!("Cannot access source '{}': {}", source, e).into()),

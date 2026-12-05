@@ -1500,6 +1500,42 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
         self.track("ListStatus", path.path(), "", fut).await
     }
 
+    /// Expands a glob pattern into matching Curvine paths. As with
+    /// [`FileSystem::list_status`], only a cache_mode mount reads UFS, and it
+    /// does so literally (the unescaped name): a pattern under a mount is not
+    /// expanded. An fs_mode mount lists the Curvine tree.
+    async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        let fut = async {
+            match self.get_mount_checked(path, RpcCode::GlobStatus).await? {
+                None => self.cv.glob_status(path).await,
+                Some((_, mount)) => {
+                    let literal = Path::from_str(curvine_fs_api::glob::unescape_glob(path.path()))?;
+                    let ufs_path = mount.get_ufs_path(&literal)?;
+                    mount.ufs()?.list_status(&ufs_path).await
+                }
+            }
+        };
+        self.track("GlobStatus", path.path(), "", fut).await
+    }
+
+    /// Expands a glob pattern into the matched entries themselves. As with
+    /// [`FileSystem::get_status`], only a cache_mode mount resolves the entry
+    /// in UFS; an fs_mode mount uses the Curvine tree.
+    async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        let fut = async {
+            match self.get_mount_checked(path, RpcCode::GlobStatus).await? {
+                None => self.cv.glob_entries(path).await,
+                Some((_, mount)) => {
+                    let literal = Path::from_str(curvine_fs_api::glob::unescape_glob(path.path()))?;
+                    let ufs_path = mount.get_ufs_path(&literal)?;
+                    let status = mount.ufs()?.get_status(&ufs_path).await?;
+                    Ok(vec![status])
+                }
+            }
+        };
+        self.track("GlobEntries", path.path(), "", fut).await
+    }
+
     async fn list_status_bytes(&self, path: &Path) -> FsResult<BytesMut> {
         let fut = async {
             match self.get_mount_checked(path, RpcCode::ListStatus).await? {
@@ -1696,6 +1732,59 @@ mod tests {
             ..MountInfo::default()
         };
         assert!(UnifiedFileSystem::check_mount_write(&read_write, RpcCode::Delete, &path).is_ok());
+    }
+
+    #[test]
+    fn glob_status_lists_a_cache_mode_mount_literally() {
+        use curvine_fs_api::FileSystem;
+
+        let dir = std::env::temp_dir().join(format!(
+            "curvine-glob-mount-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+
+        let mut conf = ClusterConf::default();
+        conf.client.mount_update_ttl_ms = 60_000;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+        fs.mount_cache
+            .insert_mount_for_test(MountInfo {
+                mount_id: 1,
+                cv_path: "/mnt".to_string(),
+                ufs_path: format!("file://{}", dir.display()),
+                write_type: WriteType::CacheMode,
+                access_mode: AccessMode::ReadWrite,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let statuses = rt
+            .block_on(fs.glob_status(&Path::from_str("/mnt").unwrap()))
+            .expect("list the mounted directory");
+        assert_eq!(statuses.len(), 2, "{statuses:?}");
+        assert!(statuses.iter().any(|s| s.name == "a.txt"));
+        assert!(statuses.iter().any(|s| s.name == "b.txt"));
+
+        let entries = rt
+            .block_on(fs.glob_entries(&Path::from_str("/mnt/a.txt").unwrap()))
+            .expect("list the mounted file entry");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "a.txt");
+
+        // A pattern under a cache_mode mount is not expanded; it is a literal
+        // (missing) name, matching list_status.
+        assert!(rt
+            .block_on(fs.glob_status(&Path::from_str("/mnt/*.txt").unwrap()))
+            .is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
