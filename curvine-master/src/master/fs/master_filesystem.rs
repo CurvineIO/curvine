@@ -144,6 +144,9 @@ pub struct MasterFilesystem {
     /// Test-only: parks a block report between its inode check and its apply.
     #[cfg(test)]
     block_report_apply_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    /// Test-only: parks a block report between setting quarantine markers and the pre-apply location scan.
+    #[cfg(test)]
+    block_report_pre_apply_scan_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     /// Test-only: parks a lost-worker cleanup after its location delete.
     #[cfg(test)]
     lost_worker_cleanup_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
@@ -399,6 +402,8 @@ impl MasterFilesystem {
             #[cfg(test)]
             block_report_apply_gate: Default::default(),
             #[cfg(test)]
+            block_report_pre_apply_scan_gate: Default::default(),
+            #[cfg(test)]
             lost_worker_cleanup_gate: Default::default(),
             full_block_reconcile_executor: Arc::new(GroupExecutor::new(
                 "master-full-block-reconcile",
@@ -439,6 +444,8 @@ impl MasterFilesystem {
             reconcile_prune_gate: Default::default(),
             #[cfg(test)]
             block_report_apply_gate: Default::default(),
+            #[cfg(test)]
+            block_report_pre_apply_scan_gate: Default::default(),
             #[cfg(test)]
             lost_worker_cleanup_gate: Default::default(),
             full_block_reconcile_executor: Arc::new(GroupExecutor::new(
@@ -2988,6 +2995,15 @@ impl MasterFilesystem {
             }
             drop(wm);
             drop(fs_dir_guard);
+        }
+
+        #[cfg(test)]
+        {
+            // Bind first: an `if let` on the guard would hold it while parked.
+            let gate = self.block_report_pre_apply_scan_gate.lock().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }
         }
 
         // Repair what this report removes: held before the apply, gone after.
@@ -7177,20 +7193,20 @@ mod tests {
         );
     }
 
-    /// A commit that landed before the report is seen as a lost replica and repaired.
+    /// A commit that landed before the pre-apply scan (even after marking
+    /// started / paused) is seen as a lost replica and repaired.
     #[test]
     fn quarantined_report_repairs_location_that_landed_before_the_report_applied() {
-        let fs = test_fs("quarantined-late-location");
+        let fs = Arc::new(test_fs("quarantined-late-location"));
         let block_id = replication_file(&fs, "/quarantined-late-location.log");
         let manager = replication_manager_for(&fs);
 
-        // Marker not yet set when the commit ran, so 200 stayed a location.
-        fs.fs_dir
-            .write()
-            .add_block_location(block_id, BlockLocation::with_id(200))
-            .unwrap();
-        let result = fs
-            .block_report(
+        let (release, gate) = mpsc::channel();
+        *fs.block_report_pre_apply_scan_gate.lock() = Some(gate);
+        let fs_r = fs.clone();
+        let manager_r = manager.clone();
+        let report = std::thread::spawn(move || {
+            fs_r.block_report(
                 BlockReportList {
                     report_id: 0,
                     batch_index: None,
@@ -7204,9 +7220,28 @@ mod tests {
                         0,
                     )],
                 },
-                Some(MasterReplicationHandler::new(manager.clone())),
+                Some(MasterReplicationHandler::new(manager_r)),
             )
+            .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs.block_report_pre_apply_scan_gate.lock().is_some() {
+            assert!(Instant::now() < deadline, "report never reached the gate");
+            std::thread::yield_now();
+        }
+
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![200],
+            "marker must already be set before the pre-apply scan"
+        );
+        // Commit lands while paused between marking and the pre-apply scan.
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
             .unwrap();
+        release.send(()).unwrap();
+        let result = report.join().unwrap();
 
         assert_eq!(result.quarantined_blocks, vec![block_id]);
         assert_eq!(location_ids(&fs, block_id), vec![100], "location removed");
