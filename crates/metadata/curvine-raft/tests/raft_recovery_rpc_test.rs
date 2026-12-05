@@ -204,7 +204,10 @@ fn recovery_process() {
                         rt.block_on(client.send_propose(bytes)).unwrap();
                     }
                 } else if cmd["kind"] == "snapshot" {
-                    let snapshot = rt.block_on(app.create_snapshot()).unwrap();
+                    let mut snapshot = rt.block_on(app.create_snapshot()).unwrap();
+                    // `start` holds the UFS replay lag recorded in the
+                    // snapshot: the entries above it are not in the checkpoint.
+                    snapshot.fsm_state.ufs_applied.index -= cmd["start"].as_u64().unwrap();
                     let compact = snapshot.fsm_state.compact();
                     log.create_snapshot(snapshot).unwrap();
                     // Compact the store directly (not LogStorage::compact):
@@ -218,16 +221,20 @@ fn recovery_process() {
             }
         }
         let hs = log.hard_state();
-        let snapshot = log
-            .latest_snapshot()
-            .unwrap()
-            .map(|s| SnapshotData::decode(s.data.as_ref()).unwrap());
+        let snapshot = log.latest_snapshot().unwrap().map(|s| {
+            let data = SnapshotData::decode(s.data.as_ref()).unwrap();
+            let (index, ufs) = (s.get_metadata().index, data.fsm_state.ufs_applied.index);
+            // Entries the snapshot covers above its UFS watermark, as UFS
+            // replay would read them.
+            let owed = log.scan_entries(ufs + 1, index + 1).unwrap().len();
+            json!({"node": data.node_id, "dir": data.data_dir(), "index": index, "ufs": ufs, "owed": owed})
+        });
         atomic_json(
             &root.join("status.json"),
             json!({
                 "role": ctl.state::<i8>(), "term": hs.term, "commit": hs.commit,
                 "applied": app.get_fsm_state().applied.index, "first": log.first_index().unwrap(),
-                "snapshot": snapshot.map(|s| json!({"node":s.node_id, "dir":s.data_dir()})),
+                "snapshot": snapshot,
                 "values": app.values(), "done": done,
             }),
         );
@@ -243,7 +250,7 @@ struct Cluster {
 }
 
 impl Cluster {
-    fn new() -> Self {
+    fn new(seed_from_peers: bool) -> Self {
         let root = std::env::temp_dir().join(format!("curvine-1718-rpc-{}", Utils::rand_id()));
         fs::create_dir_all(&root).unwrap();
         // Hold all reservations until every address has been chosen.
@@ -276,6 +283,7 @@ impl Cluster {
                 raft_max_election_ticks: 60,
                 snapshot_interval: "1h".into(),
                 snapshot_entries: 1_000_000,
+                snapshot_seed_from_peers: seed_from_peers,
                 conn_timeout_ms: 500,
                 io_timeout_ms: 2000,
                 ..Default::default()
@@ -372,9 +380,11 @@ impl Drop for Cluster {
     }
 }
 
+// Covers the raft snapshot path (MsgSnapshot from the leader); seeding from a
+// peer snapshot at startup is off here and covered below.
 #[test]
 fn three_process_empty_member_recovery() {
-    let mut c = Cluster::new();
+    let mut c = Cluster::new(false);
     for i in 0..3 {
         c.start(i, false);
     }
@@ -498,4 +508,79 @@ fn three_process_empty_member_recovery() {
         (0..3).all(|i| c.status(i)["values"] == expected)
     });
     assert_eq!(c.status(leader)["term"], term);
+}
+
+// A wiped member installs the leader's snapshot before it starts raft, copies
+// the entries the snapshot still owes to UFS replay, then catches up from the
+// log. The leader's log is compacted, so a member replicating from index 1
+// cannot catch up, and the raft snapshot path would not carry the owed
+// entries: only seeding reaches the end state checked here.
+#[test]
+fn three_process_empty_member_seeds_from_a_peer_snapshot() {
+    const UFS_LAG: u64 = 5;
+    let mut c = Cluster::new(true);
+    for i in 0..3 {
+        c.start(i, false);
+    }
+    c.wait("elect leader", |c| {
+        (0..3).filter(|&i| c.status(i)["role"] == 1).count() == 1
+    });
+    let leader = (0..3).find(|&i| c.status(i)["role"] == 1).unwrap();
+    let victim = (leader + 1) % 3;
+    c.command(leader, "write", 0, 24);
+    c.wait("initial catchup", |c| {
+        (0..3).all(|i| c.status(i)["values"][23] == "v23")
+    });
+    c.command(leader, "snapshot", UFS_LAG, 0);
+    let snapshot = c.status(leader)["snapshot"].clone();
+    let index = snapshot["index"].as_u64().unwrap();
+    assert_eq!(snapshot["ufs"].as_u64().unwrap(), index - UFS_LAG);
+    assert!(
+        c.status(leader)["first"].as_u64().unwrap() > 1,
+        "the log must be compacted"
+    );
+    // Entries after the snapshot, which only the log carries.
+    c.command(leader, "write", 24, 28);
+    let commit = c.status(leader)["commit"].clone();
+    let term = c.status(leader)["term"].clone();
+
+    c.stop(victim);
+    fs::remove_dir_all(c.dir(victim).join("meta")).unwrap();
+    fs::remove_dir_all(c.dir(victim).join("journal")).unwrap();
+    c.start(victim, false);
+    let expected = json!((0..32)
+        .map(|i| (i < 28).then(|| format!("v{i}")))
+        .collect::<Vec<_>>());
+    c.wait("seeded member catches up", |c| {
+        let state = c.status(victim);
+        state["role"] == 2
+            && state["applied"] == commit
+            && state["commit"] == commit
+            && state["values"] == expected
+    });
+    let seeded = c.status(victim)["snapshot"].clone();
+    assert_eq!(seeded["index"].as_u64().unwrap(), index);
+    assert_eq!(seeded["ufs"].as_u64().unwrap(), index - UFS_LAG);
+    assert_eq!(
+        seeded["owed"].as_u64().unwrap(),
+        UFS_LAG,
+        "the entries UFS replay owes must be on the seeded member"
+    );
+    assert_eq!(seeded["node"], (victim + 1) as u64);
+    assert!(seeded["dir"]
+        .as_str()
+        .unwrap()
+        .starts_with(c.dir(victim).to_str().unwrap()));
+    assert!(!c
+        .dir(victim)
+        .join("journal/member-recovery-in-progress")
+        .exists());
+    assert_eq!(c.status(leader)["role"], 1);
+    assert_eq!(c.status(leader)["term"], term);
+
+    c.command(leader, "write", 28, 32);
+    c.wait("writes after seeding", |c| {
+        let expected = json!((0..32).map(|i| format!("v{i}")).collect::<Vec<_>>());
+        (0..3).all(|i| c.status(i)["values"] == expected)
+    });
 }

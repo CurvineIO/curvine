@@ -106,6 +106,13 @@ pub struct JournalConf {
     // concurrent reads on the owner.
     pub snapshot_download_parallel: usize,
 
+    // A member that starts with an empty journal in a group of at least three
+    // voters installs the newest snapshot another member has registered before
+    // it starts replicating, instead of replaying the whole retained log. It
+    // stays in member recovery (no voting or campaigning) until it has caught
+    // up. Off, or when no peer has a snapshot, it replicates the log.
+    pub snapshot_seed_from_peers: bool,
+
     // Network configuration between raft node communications.
     // Set the client service connection timeout and retry policy.
     pub conn_retry_max_duration_ms: u64,
@@ -139,6 +146,13 @@ pub struct JournalConf {
     pub raft_max_inflight_msgs: usize,
     pub raft_max_committed_size_per_ready: u64,
     pub raft_batch_size: usize,
+
+    // Lets raft fold several append messages to one follower into a single
+    // message. The fold ignores `raft_max_size_per_msg`: a lagging follower can
+    // receive up to `raft_max_inflight_msgs` messages' worth of entries in one
+    // frame, past the 64 MiB RPC frame limit, and the send then fails on every
+    // retry. Off keeps every append within `raft_max_size_per_msg`.
+    pub raft_batch_append: bool,
 
     // Raft requests to retry the cache configuration to prevent duplicate requests.
     pub raft_retry_cache_size: u64,
@@ -396,6 +410,7 @@ impl Default for JournalConf {
             snapshot_entries: 1_000_000,
             snapshot_read_chunk_size: 1024 * 1024,
             snapshot_download_parallel: 8,
+            snapshot_seed_from_peers: true,
 
             conn_retry_max_duration_ms: 0,
             conn_retry_min_sleep_ms: 10 * 1000,
@@ -421,6 +436,7 @@ impl Default for JournalConf {
             raft_max_inflight_msgs: 256,
             raft_max_committed_size_per_ready: 16 * 1024 * 1024,
             raft_batch_size: 8,
+            raft_batch_append: false,
 
             raft_retry_cache_size: 100_000,
             raft_retry_cache_ttl: "10m".to_string(),

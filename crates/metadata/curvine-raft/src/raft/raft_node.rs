@@ -19,6 +19,7 @@ use crate::proto::raft::*;
 use crate::raft::raft_error::RaftError;
 use crate::raft::raft_server::RetryState;
 use crate::raft::recovery::{PeerSessions, Recovery, SessionEvent};
+use crate::raft::seed::{self, READ_ENTRIES_MAX_BYTES, READ_ENTRIES_MAX_COUNT};
 use crate::raft::storage::{AppStorage, ApplyMsg, LogStorage, PeerStorage};
 use crate::raft::*;
 use crate::utils::SerdeUtils;
@@ -155,7 +156,7 @@ where
     ) -> RaftResult<Self> {
         let group = RaftGroup::from_conf(conf);
         let id = group.get_node_id(&conf.local_addr())?;
-        let recovery = Recovery::load(conf, id)?;
+        let mut recovery = Recovery::load(conf, id)?;
 
         let client = RaftClient::new(rt.clone(), &group, conf.new_client_conf());
         let snapshot_interval_ms = DurationUnit::from_str(&conf.snapshot_interval)
@@ -168,6 +169,15 @@ where
         let storage = PeerStorage::new(rt.clone(), id, log_store, app_store, client.clone(), conf);
         let storage_recovery = storage.recovery_state()?;
         recovery.validate_storage(id, storage_recovery)?;
+        // An empty member of an existing group installs a peer's snapshot
+        // instead of replaying the retained log. It lost (or never had) its
+        // vote, so it enters member recovery before writing anything, which
+        // keeps it from voting or campaigning until it has caught up.
+        let voters = group.voters();
+        if conf.snapshot_seed_from_peers && voters.len() >= 3 && seed::is_empty(&storage.log_store)?
+        {
+            seed::seed_from_peers(&storage, &voters, || recovery.activate(id)).await?;
+        }
         if recovery.active && storage_recovery != Some(id) {
             storage.set_recovery_state(Some(id))?;
         }
@@ -830,6 +840,50 @@ where
         Ok(())
     }
 
+    /// Any member answers, leader or not: an empty peer seeds itself from the
+    /// newest snapshot it finds (see `seed`).
+    fn handle_latest_snapshot(&self, env: Envelope) -> RaftResult<()> {
+        match self.storage.log_store.latest_snapshot() {
+            Ok(snapshot) => {
+                let msg = Builder::success(&env.msg)
+                    .proto_header(LatestSnapshotResponse { snapshot })
+                    .build();
+                env.send_with_log(Ok(msg));
+                Ok(())
+            }
+            Err(e) => Self::send_request_error(env, e),
+        }
+    }
+
+    fn handle_read_entries(&self, env: Envelope) -> RaftResult<()> {
+        let request: ReadEntriesRequest = match env.msg.parse_header() {
+            Ok(request) => request,
+            Err(e) => return Self::send_malformed_request_error(env, e.into()),
+        };
+        if request.high <= request.low {
+            let error = RaftError::other(
+                format!("empty entry range [{}, {})", request.low, request.high).into(),
+            );
+            return Self::send_malformed_request_error(env, error);
+        }
+        // Bound the work done inside the raft loop and the reply frame.
+        let high = request
+            .high
+            .min(request.low.saturating_add(READ_ENTRIES_MAX_COUNT));
+        let max_size = request.max_size.min(READ_ENTRIES_MAX_BYTES);
+        match self.storage.scan_entries(request.low, high) {
+            Ok(mut entries) => {
+                raft::util::limit_size(&mut entries, Some(max_size));
+                let msg = Builder::success(&env.msg)
+                    .proto_header(ReadEntriesResponse { entries })
+                    .build();
+                env.send_with_log(Ok(msg));
+                Ok(())
+            }
+            Err(e) => Self::send_request_error(env, e),
+        }
+    }
+
     fn handle(&mut self, env: Envelope, promise: &mut PendingPromises) -> RaftResult<()> {
         let code = RaftCode::from(env.msg.code());
         //info!("receive: {:?} {:?}", code, env.msg);
@@ -843,6 +897,10 @@ where
             RaftCode::Ping => self.handle_ping(env),
 
             RaftCode::ReportSnapshot => self.handle_report_snapshot(env),
+
+            RaftCode::LatestSnapshot => self.handle_latest_snapshot(env),
+
+            RaftCode::ReadEntries => self.handle_read_entries(env),
 
             _ => {
                 let ext = env
