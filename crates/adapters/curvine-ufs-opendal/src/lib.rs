@@ -823,6 +823,14 @@ impl OpendalFileSystem {
         // 60s whatever that setting says. Short operations are still bounded by
         // `opendal.operation_timeout` outside the retry loop.
         let attempt_timeout = opendal_conf.commit_timeout.max(Duration::from_secs(60));
+        // Retries are how a saturated egress or object store shows; a mount
+        // that does not cross the shared egress has nothing to say about it.
+        let local = base_op.info().scheme() == "fs";
+        let crosses_egress = curvine_ufs_api::ufs_crosses_egress(
+            local,
+            conf.get(curvine_ufs_api::EGRESS_GROUP_PROPERTY)
+                .map(String::as_str),
+        );
 
         let op = base_op
             .layer(LoggingLayer::default())
@@ -837,7 +845,19 @@ impl OpendalFileSystem {
                     .with_max_delay(Duration::from_millis(opendal_conf.retry_max_delay_ms))
                     .with_max_times(opendal_conf.retry_times as usize)
                     .with_factor(2.0)
-                    .with_jitter(),
+                    .with_jitter()
+                    // Same warning as the default interceptor, plus the count.
+                    .with_notify(move |err: &opendal::Error, dur: Duration| {
+                        if crosses_egress {
+                            curvine_ufs_api::record_egress_retry();
+                        }
+                        log::warn!(
+                            target: "opendal::layers::retry",
+                            "will retry after {}s because: {}",
+                            dur.as_secs_f64(),
+                            err
+                        );
+                    }),
             );
 
         Ok(op)

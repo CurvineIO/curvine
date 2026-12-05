@@ -76,6 +76,10 @@ pub enum RpcCode {
     ListTransfers = 52,
     ListTransferTenants = 53,
     RetryTransfer = 54,
+    // Worker -> transfer service: report admission state, receive a quota.
+    SyncTransferWorker = 65,
+    // Read (and optionally change) the cluster-wide transfer budget.
+    TransferConcurrency = 66,
     GetFileBlockDetails = 55,
     WorkerHeartbeat = 40,
     WorkerBlockReport = 41,

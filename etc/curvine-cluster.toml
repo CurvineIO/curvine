@@ -339,6 +339,27 @@ client_pending_queue_size = 1024
 client_submit_concurrency = 64
 log = { level = "info", log_dir = "logs", file_name = "transfer.log" }
 
+# One in-flight byte budget for the whole cluster, for clusters that reach
+# their UFS through a shared egress (a NAT gateway, a link with fixed
+# bandwidth). The transfer service probes the budget against the goodput of
+# all workers, hands each worker a quota and stops dispatching when the budget
+# is taken. Limits are best effort. Needs exactly one transfer service, and the
+# same settings on the service and on every worker. See
+# docs/transfer-adaptive-concurrency.md.
+# [transfer.adaptive_concurrency]
+# enabled = false
+# Range the cluster-wide budget is probed in. Default: 64MB..64GB.
+# inflight_bytes_range = "64MB..64GB"
+# Cap on in-flight UFS requests across the cluster. 0 = unlimited.
+# max_connections = 0
+# Cap on total goodput, e.g. "400MB/s". Empty = probe to the knee.
+# max_bandwidth = ""
+# Lowest acceptable goodput per in-flight request, e.g. "1MB/s". Empty = off.
+# min_stream_rate = ""
+# probe_window = "10s"
+# sync_interval = "1s"
+# quota_ttl = "5s"
+
 # fuse configuration
 [fuse]
 # Kernel-side metadata cache timeouts (`DurationUnit`: integer milliseconds

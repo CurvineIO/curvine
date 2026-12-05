@@ -1,0 +1,503 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The budget probe state machine, independent of what enforces the budget.
+//!
+//! A worker gate feeds it its own windows; the transfer service feeds it the
+//! windows of the whole cluster. Either way it sees one budget, the goodput
+//! that budget produced, and whether the budget was what limited the window.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+/// Policy for probing the in-flight byte budget.
+///
+/// Every `window` the controller measures goodput (completed bytes per second)
+/// and only accepts the sample when the budget was actually the binding
+/// constraint. A caller that is app-limited must not read as "the budget is
+/// too large".
+///
+/// Startup: while goodput improves by at least `min_gain_percent`, grow by
+/// `growth_percent` (floored at one task's footprint); after `settle_windows`
+/// flat windows return to the last budget that produced a gain.
+///
+/// Steady state: every `probe_interval_rounds` windows (or immediately when
+/// goodput falls `drop_percent` below the recent baseline, rate limited by
+/// `min_probe_interval_rounds`) probe down 25%, then up 25%, and keep the
+/// direction that wins by `probe_gain_percent`. Down-probing is what pulls a
+/// budget that is too large back during a plateau.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbePolicy {
+    pub min_bytes: i64,
+    pub max_bytes: i64,
+    pub window: Duration,
+    pub growth_percent: u32,
+    pub min_gain_percent: u32,
+    pub settle_windows: u32,
+    pub warmup_windows: u32,
+    pub probe_interval_rounds: u32,
+    pub min_probe_interval_rounds: u32,
+    pub baseline_rounds: u32,
+    pub drop_percent: u32,
+    pub probe_gain_percent: u32,
+    /// Budget step for the up test. Kept separate from `probe_gain_percent`
+    /// (the acceptance bar): a 5% budget step on a budget that holds 64 tasks
+    /// can only buy a 4.7% gain even under perfect scaling, so it could never
+    /// pass its own acceptance bar.
+    pub probe_step_percent: u32,
+}
+
+impl ProbePolicy {
+    /// Grow by 50%, but never by less than the largest permit a task has
+    /// reserved. A pure 50% step can land inside the same task slot (16 MiB ->
+    /// 24 MiB still admits one 16 MiB task) and look flat; growing by a whole
+    /// task slot always changes the admitted task count.
+    pub const DEFAULT_GROWTH_PERCENT: u32 = 50;
+    /// Require a real gain before growing again. 32 -> 64 MiB at the knee of the
+    /// dummy-server sweep bought +11% for 2x the memory; 15% rejects that.
+    pub const DEFAULT_MIN_GAIN_PERCENT: u32 = 15;
+    pub const DEFAULT_SETTLE_WINDOWS: u32 = 2;
+    pub const DEFAULT_WARMUP_WINDOWS: u32 = 1;
+    pub const DEFAULT_PROBE_INTERVAL_ROUNDS: u32 = 10;
+    pub const DEFAULT_MIN_PROBE_INTERVAL_ROUNDS: u32 = 5;
+    pub const DEFAULT_BASELINE_ROUNDS: u32 = 10;
+    pub const DEFAULT_DROP_PERCENT: u32 = 20;
+    pub const DEFAULT_PROBE_GAIN_PERCENT: u32 = 5;
+    pub const DEFAULT_PROBE_STEP_PERCENT: u32 = 25;
+
+    pub fn new(min_bytes: i64, max_bytes: i64, window: Duration) -> Self {
+        let min_bytes = min_bytes.max(1);
+        Self {
+            min_bytes,
+            max_bytes: max_bytes.max(min_bytes),
+            window,
+            growth_percent: Self::DEFAULT_GROWTH_PERCENT,
+            min_gain_percent: Self::DEFAULT_MIN_GAIN_PERCENT,
+            settle_windows: Self::DEFAULT_SETTLE_WINDOWS,
+            warmup_windows: Self::DEFAULT_WARMUP_WINDOWS,
+            probe_interval_rounds: Self::DEFAULT_PROBE_INTERVAL_ROUNDS,
+            min_probe_interval_rounds: Self::DEFAULT_MIN_PROBE_INTERVAL_ROUNDS,
+            baseline_rounds: Self::DEFAULT_BASELINE_ROUNDS,
+            drop_percent: Self::DEFAULT_DROP_PERCENT,
+            probe_gain_percent: Self::DEFAULT_PROBE_GAIN_PERCENT,
+            probe_step_percent: Self::DEFAULT_PROBE_STEP_PERCENT,
+        }
+    }
+}
+
+impl Default for ProbePolicy {
+    fn default() -> Self {
+        Self::new(
+            256 * 1024 * 1024,
+            8 * 1024 * 1024 * 1024,
+            Duration::from_secs(3),
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbePhase {
+    Startup,
+    Steady,
+    ProbeDown,
+    ProbeUp,
+}
+
+impl ProbePhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Steady => "steady",
+            Self::ProbeDown => "probe_down",
+            Self::ProbeUp => "probe_up",
+        }
+    }
+}
+
+/// One measurement window.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowSample {
+    /// Budget that was in force during the window.
+    pub target: i64,
+    /// Bytes completed in the window.
+    pub delta: i64,
+    pub elapsed: Duration,
+    /// Whether the budget was the binding constraint. A window that was not
+    /// carries no information about the right budget and is dropped.
+    pub binding: bool,
+    /// Largest single reservation seen: the smallest step that changes how
+    /// many tasks fit.
+    pub max_permit: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropReason {
+    Warmup,
+    Idle,
+    AppLimited,
+}
+
+impl DropReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Warmup => "warmup",
+            Self::Idle => "idle",
+            Self::AppLimited => "app_limited",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Dropped(DropReason),
+    /// The window was evaluated. `target` is the budget to apply, when the
+    /// probe decided on one (it may equal the current budget).
+    Evaluated {
+        goodput: u64,
+        target: Option<i64>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct BudgetProber {
+    policy: ProbePolicy,
+    /// Upper bound the caller may lower below `policy.max_bytes` to forbid
+    /// growth for a while (a bandwidth cap, a congestion hold).
+    ceiling: i64,
+    warmup_left: u32,
+    phase: ProbePhase,
+    /// Startup: goodput of the previous accepted window, and the budget that
+    /// produced the last gain (the fallback when the ramp flattens).
+    prev_goodput: u64,
+    last_good_target: i64,
+    flat_rounds: u32,
+    /// Steady state: rounds since the last probe cycle, and the goodput of the
+    /// last `baseline_rounds` valid windows.
+    rounds_since_probe: u32,
+    baseline: VecDeque<u64>,
+    /// Probe cycle: the budget and goodput the current down/up test is judged
+    /// against.
+    probe_base_w: i64,
+    probe_base_g: u64,
+}
+
+impl BudgetProber {
+    pub fn new(policy: ProbePolicy) -> Self {
+        Self {
+            policy,
+            ceiling: policy.max_bytes,
+            warmup_left: policy.warmup_windows,
+            phase: ProbePhase::Startup,
+            prev_goodput: 0,
+            last_good_target: policy.min_bytes,
+            flat_rounds: 0,
+            rounds_since_probe: 0,
+            baseline: VecDeque::with_capacity(policy.baseline_rounds.max(1) as usize),
+            probe_base_w: policy.min_bytes,
+            probe_base_g: 0,
+        }
+    }
+
+    pub fn phase(&self) -> ProbePhase {
+        self.phase
+    }
+
+    /// Largest budget the probe may currently choose.
+    fn max_bytes(&self) -> i64 {
+        self.ceiling
+            .min(self.policy.max_bytes)
+            .max(self.policy.min_bytes)
+    }
+
+    /// Bound growth below `policy.max_bytes`. `i64::MAX` removes the bound.
+    pub fn set_ceiling(&mut self, bytes: i64) {
+        self.ceiling = bytes;
+    }
+
+    /// Replace the probe range, keeping the current phase.
+    pub fn set_range(&mut self, min_bytes: i64, max_bytes: i64) {
+        self.policy.min_bytes = min_bytes.max(1);
+        self.policy.max_bytes = max_bytes.max(self.policy.min_bytes);
+    }
+
+    /// The caller changed the budget on its own (a guard cut it, or it was
+    /// restored from a previous controller). Continue from steady state at
+    /// `target` and forget goodput measured under the old budget.
+    pub fn rebase(&mut self, target: i64) {
+        self.phase = ProbePhase::Steady;
+        self.rounds_since_probe = 0;
+        self.flat_rounds = 0;
+        self.prev_goodput = 0;
+        self.last_good_target = target;
+        self.probe_base_w = target;
+        self.probe_base_g = 0;
+        self.baseline.clear();
+        self.warmup_left = self.policy.warmup_windows;
+    }
+
+    /// Advance the probe by one window.
+    pub fn on_window(&mut self, sample: WindowSample) -> ProbeOutcome {
+        if self.warmup_left > 0 {
+            self.warmup_left -= 1;
+            return ProbeOutcome::Dropped(DropReason::Warmup);
+        }
+        if sample.delta <= 0 {
+            return ProbeOutcome::Dropped(DropReason::Idle);
+        }
+        if !sample.binding {
+            return ProbeOutcome::Dropped(DropReason::AppLimited);
+        }
+        let goodput = (sample.delta as f64 / sample.elapsed.as_secs_f64().max(0.001)) as u64;
+        let baseline_rounds = self.policy.baseline_rounds.max(1) as usize;
+        if self.baseline.len() >= baseline_rounds {
+            self.baseline.pop_front();
+        }
+        self.baseline.push_back(goodput);
+
+        let target = sample.target;
+        let max_permit = sample.max_permit.max(1);
+        let decided = match self.phase {
+            ProbePhase::Startup => self.probe_startup(target, goodput, max_permit),
+            ProbePhase::Steady => self.probe_steady(target, goodput, max_permit),
+            ProbePhase::ProbeDown => self.probe_down(target, goodput, max_permit),
+            ProbePhase::ProbeUp => self.probe_up(target, goodput),
+        };
+        ProbeOutcome::Evaluated {
+            goodput,
+            target: decided,
+        }
+    }
+
+    fn grow_target(&self, target: i64, max_permit: i64) -> i64 {
+        let ratio_step = target as i128 * self.policy.growth_percent as i128 / 100;
+        let step = ratio_step.max(max_permit as i128).max(1);
+        (target as i128 + step).min(self.max_bytes() as i128) as i64
+    }
+
+    fn probe_startup(&mut self, target: i64, goodput: u64, max_permit: i64) -> Option<i64> {
+        let improved = self.prev_goodput == 0
+            || goodput * 100 >= self.prev_goodput * (100 + self.policy.min_gain_percent as u64);
+        if improved {
+            self.flat_rounds = 0;
+            self.prev_goodput = goodput;
+            self.last_good_target = target;
+            let grown = self.grow_target(target, max_permit);
+            if grown <= target {
+                self.phase = ProbePhase::Steady;
+                self.rounds_since_probe = 0;
+                return Some(target);
+            }
+            log::info!(
+                "inflight byte probe: startup {} -> {} bytes ({} B/s)",
+                target,
+                grown,
+                goodput
+            );
+            return Some(grown);
+        }
+
+        // A step that still fits the same number of tasks cannot change
+        // throughput (a 64-byte task in a 16 -> 80 byte budget is still one
+        // task). Grow again instead of calling this window flat.
+        let last_count = (self.last_good_target / max_permit).max(1);
+        let now_count = (target / max_permit).max(1);
+        if now_count <= last_count {
+            let grown = self.grow_target(target, max_permit);
+            if grown > target {
+                return Some(grown);
+            }
+        }
+        self.flat_rounds += 1;
+        if self.flat_rounds < self.policy.settle_windows.max(1) {
+            return None;
+        }
+        self.phase = ProbePhase::Steady;
+        self.rounds_since_probe = 0;
+        let settled = self
+            .last_good_target
+            .clamp(self.policy.min_bytes, self.max_bytes());
+        log::info!(
+            "inflight byte probe: startup settled at {} bytes ({} B/s)",
+            settled,
+            goodput
+        );
+        Some(settled)
+    }
+
+    fn probe_steady(&mut self, target: i64, goodput: u64, max_permit: i64) -> Option<i64> {
+        self.rounds_since_probe += 1;
+        let baseline = *self.baseline.iter().max().unwrap_or(&goodput);
+        let dropped =
+            baseline > 0 && goodput * 100 < baseline * (100 - self.policy.drop_percent as u64);
+        let due = self.rounds_since_probe >= self.policy.probe_interval_rounds.max(1);
+        let allowed = self.rounds_since_probe >= self.policy.min_probe_interval_rounds.max(1);
+        if !(due || (dropped && allowed)) {
+            return None;
+        }
+        // Never probe below one task's real footprint: a smaller budget is
+        // clamped on admission and cannot be compared.
+        let floor = self.policy.min_bytes.max(max_permit);
+        let down = (target as i128 * 3 / 4).max(floor as i128) as i64;
+        if down >= target {
+            // At the floor (or below one task) there is nothing to compare a
+            // down test against; probe up instead so a bandwidth increase can
+            // still be discovered.
+            let ratio = target as i128 * self.policy.probe_step_percent as i128 / 100;
+            let step = ratio.max(max_permit as i128).max(1);
+            let up = (target as i128 + step).min(self.max_bytes() as i128) as i64;
+            if up <= target {
+                return None;
+            }
+            self.probe_base_w = target;
+            self.probe_base_g = goodput;
+            self.phase = ProbePhase::ProbeUp;
+            log::info!(
+                "inflight byte probe: up-only test {} -> {} bytes ({} B/s)",
+                target,
+                up,
+                goodput
+            );
+            return Some(up);
+        }
+        self.probe_base_w = target;
+        self.probe_base_g = goodput;
+        self.phase = ProbePhase::ProbeDown;
+        log::info!(
+            "inflight byte probe: down test {} -> {} bytes ({} B/s, baseline {} B/s)",
+            target,
+            down,
+            goodput,
+            baseline
+        );
+        Some(down)
+    }
+
+    fn probe_down(&mut self, target: i64, goodput: u64, max_permit: i64) -> Option<i64> {
+        // Keep the smaller budget unless it lost more than the dead band;
+        // otherwise the up test starts from the budget the cycle began with.
+        let dead_band = 100u64.saturating_sub(self.policy.probe_gain_percent as u64);
+        if goodput * 100 >= self.probe_base_g * dead_band {
+            self.probe_base_w = target;
+            self.probe_base_g = goodput;
+        }
+        // The up step is `probe_step_percent` but never less than one task, so
+        // a budget that fits only one task can still discover a second one.
+        let ratio = self.probe_base_w as i128 * self.policy.probe_step_percent as i128 / 100;
+        let step = ratio.max(max_permit as i128).max(1);
+        let up = (self.probe_base_w as i128 + step).min(self.max_bytes() as i128) as i64;
+        if up <= self.probe_base_w {
+            self.phase = ProbePhase::Steady;
+            self.rounds_since_probe = 0;
+            return Some(self.probe_base_w);
+        }
+        self.phase = ProbePhase::ProbeUp;
+        log::info!(
+            "inflight byte probe: up test {} -> {} bytes ({} B/s)",
+            self.probe_base_w,
+            up,
+            goodput
+        );
+        Some(up)
+    }
+
+    fn probe_up(&mut self, target: i64, goodput: u64) -> Option<i64> {
+        let accept =
+            goodput * 100 >= self.probe_base_g * (100 + self.policy.probe_gain_percent as u64);
+        let final_target = if accept { target } else { self.probe_base_w };
+        self.phase = ProbePhase::Steady;
+        self.rounds_since_probe = 0;
+        log::info!(
+            "inflight byte probe: steady at {} bytes after up test ({} B/s)",
+            final_target,
+            goodput
+        );
+        Some(final_target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy() -> ProbePolicy {
+        ProbePolicy {
+            growth_percent: 100,
+            min_gain_percent: 25,
+            settle_windows: 1,
+            warmup_windows: 0,
+            probe_interval_rounds: 1,
+            min_probe_interval_rounds: 1,
+            ..ProbePolicy::new(100, 10_000, Duration::from_secs(1))
+        }
+    }
+
+    fn sample(target: i64, delta: i64) -> WindowSample {
+        WindowSample {
+            target,
+            delta,
+            elapsed: Duration::from_secs(1),
+            binding: true,
+            max_permit: 90,
+        }
+    }
+
+    fn target_of(outcome: ProbeOutcome) -> Option<i64> {
+        match outcome {
+            ProbeOutcome::Evaluated { target, .. } => target,
+            ProbeOutcome::Dropped(_) => None,
+        }
+    }
+
+    #[test]
+    fn unbinding_windows_are_dropped_with_a_reason() {
+        let mut prober = BudgetProber::new(policy());
+        assert_eq!(
+            prober.on_window(sample(100, 0)),
+            ProbeOutcome::Dropped(DropReason::Idle)
+        );
+        assert_eq!(
+            prober.on_window(WindowSample {
+                binding: false,
+                ..sample(100, 1000)
+            }),
+            ProbeOutcome::Dropped(DropReason::AppLimited)
+        );
+        assert_eq!(prober.phase(), ProbePhase::Startup);
+    }
+
+    #[test]
+    fn a_lowered_ceiling_stops_growth_and_up_tests() {
+        let mut prober = BudgetProber::new(policy());
+        assert_eq!(target_of(prober.on_window(sample(100, 100))), Some(200));
+        prober.set_ceiling(200);
+        // Improving, but 200 is the ceiling: stay and go steady.
+        assert_eq!(target_of(prober.on_window(sample(200, 300))), Some(200));
+        assert_eq!(prober.phase(), ProbePhase::Steady);
+        // Steady probes down, and the up test cannot go past the ceiling.
+        assert_eq!(target_of(prober.on_window(sample(200, 300))), Some(150));
+        // The up step is one task (90) because 25% of 150 is smaller.
+        assert_eq!(target_of(prober.on_window(sample(150, 300))), Some(200));
+        assert_eq!(target_of(prober.on_window(sample(200, 300))), Some(150));
+    }
+
+    #[test]
+    fn rebase_continues_in_steady_state_from_the_given_budget() {
+        let mut prober = BudgetProber::new(policy());
+        prober.rebase(400);
+        assert_eq!(prober.phase(), ProbePhase::Steady);
+        // The first steady round probes down from the rebased budget, not from
+        // the range minimum.
+        assert_eq!(target_of(prober.on_window(sample(400, 500))), Some(300));
+    }
+}
