@@ -23,29 +23,6 @@ use raft::{GetEntriesContext, RaftState};
 use std::collections::HashMap;
 use std::{cmp, mem};
 
-/// The latest snapshot, as `RocksStorageCore::snapshot_covering` reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CoveringSnapshot {
-    pub index: u64,
-    /// Node whose checkpoint files back the snapshot; a follower that installs
-    /// it downloads them from this node.
-    pub owner: u64,
-    /// UFS replay watermark recorded in the snapshot. Entries above it that the
-    /// snapshot covers are not part of the checkpoint.
-    pub ufs_applied: u64,
-}
-
-impl CoveringSnapshot {
-    pub fn of(snapshot: &Snapshot) -> RaftResult<Self> {
-        let data = SnapshotData::decode(snapshot.get_data())?;
-        Ok(Self {
-            index: snapshot.get_metadata().index,
-            owner: data.node_id,
-            ufs_applied: data.fsm_state.ufs_applied.index,
-        })
-    }
-}
-
 pub struct RocksStorageCore {
     pub(crate) raft_state: RaftState,
     pub(crate) snapshot_metadata: SnapshotMetadata,
@@ -58,10 +35,6 @@ pub struct RocksStorageCore {
     pub(crate) trigger_snap_unavailable: bool,
     pub(crate) trigger_log_unavailable: bool,
     pub(crate) get_entries_context: Option<GetEntriesContext>,
-    /// Snapshot the last `entries()` call validated for a redirect. raft-rs
-    /// reads the snapshot to send in a separate `snapshot()` call, which must
-    /// check what it actually reads against the same predicate.
-    pub(crate) snapshot_redirect: Option<CoveringSnapshot>,
 }
 
 impl RocksStorageCore {
@@ -93,7 +66,6 @@ impl RocksStorageCore {
             trigger_snap_unavailable: false,
             trigger_log_unavailable: false,
             get_entries_context: None,
-            snapshot_redirect: None,
         };
 
         if let Err(error) = core.load_persisted_state() {
@@ -406,29 +378,6 @@ impl RocksStorageCore {
                 Ok(snapshot)
             }
         }
-    }
-
-    /// The latest snapshot when it already covers at least `min_covered`
-    /// entries starting at `low`, so shipping it beats replaying those entries.
-    /// Reads the snapshot record only when the log tail is far enough ahead of
-    /// `low` for the answer to be yes.
-    pub fn snapshot_covering(
-        &self,
-        low: u64,
-        min_covered: u64,
-    ) -> RaftResult<Option<CoveringSnapshot>> {
-        if min_covered == 0 || self.last_index().saturating_sub(low) < min_covered {
-            return Ok(None);
-        }
-        let Some(bytes) = self.db.get_cf(Self::CF_META, Self::SNAP_KEY)? else {
-            return Ok(None);
-        };
-        let snapshot = Snapshot::decode(&bytes[..])?;
-        let index = snapshot.get_metadata().index;
-        if index < low || index - low + 1 < min_covered {
-            return Ok(None);
-        }
-        CoveringSnapshot::of(&snapshot).map(Some)
     }
 
     pub fn compact(&mut self, compact_index: u64) -> RaftResult<()> {

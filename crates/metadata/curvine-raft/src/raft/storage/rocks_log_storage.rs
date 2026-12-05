@@ -12,13 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::conf::{JournalConf, JournalConfExt};
+use crate::conf::JournalConf;
 use crate::proto::raft::SnapshotData;
-use crate::raft::storage::rocks_storage_core::CoveringSnapshot;
 use crate::raft::storage::{LogStorage, RocksStorageCore};
 use crate::raft::{LibRaftResult, RaftError, RaftResult};
 use curvine_core_error::CommonResult;
-use log::debug;
 use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
 use raft::util::limit_size;
 use raft::{GetEntriesContext, RaftState, Storage};
@@ -30,9 +28,6 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 pub struct RocksLogStorage {
     core: Arc<RwLock<RocksStorageCore>>,
     compact_retain_entries: u64,
-    snapshot_catchup_entries: u64,
-    /// This node's raft id; `0` (unknown) turns the snapshot redirect off.
-    local_node_id: u64,
 }
 
 impl RocksLogStorage {
@@ -40,8 +35,6 @@ impl RocksLogStorage {
         Self {
             core: Arc::new(RwLock::new(core)),
             compact_retain_entries: 0,
-            snapshot_catchup_entries: 0,
-            local_node_id: 0,
         }
     }
 
@@ -51,8 +44,6 @@ impl RocksLogStorage {
             core: Arc::new(RwLock::new(core)),
             compact_retain_entries: (conf.retain_checkpoint_num as u64)
                 .saturating_mul(conf.snapshot_entries),
-            snapshot_catchup_entries: conf.snapshot_catchup_entries,
-            local_node_id: conf.node_id().unwrap_or(0),
         }
     }
 
@@ -84,62 +75,6 @@ impl RocksLogStorage {
     // RocksDB properties.
     pub fn get_rocksdb_metrics(&self) -> CommonResult<HashMap<String, u64>> {
         self.read().get_rocksdb_metrics()
-    }
-
-    /// Snapshot to ship instead of the log when an append to a follower would
-    /// replay at least `snapshot_catchup_entries` entries the latest snapshot
-    /// already covers. Only an append to a follower may fetch asynchronously,
-    /// which is how that caller is recognised.
-    fn snapshot_instead_of_log(
-        &self,
-        core: &RocksStorageCore,
-        low: u64,
-        context: &GetEntriesContext,
-    ) -> LibRaftResult<Option<CoveringSnapshot>> {
-        let lag = core.last_index().saturating_sub(low);
-        if self.snapshot_catchup_entries == 0
-            || self.local_node_id == 0
-            || lag < self.snapshot_catchup_entries
-            || !context.can_async()
-        {
-            return Ok(None);
-        }
-        let covering = core
-            .snapshot_covering(low, self.snapshot_catchup_entries)
-            .map_err(Self::lib_error)?;
-        Ok(covering.filter(|s| self.redirect_may_ship(s)))
-    }
-
-    /// The redirect only ships a snapshot this node owns and whose UFS replay
-    /// watermark reaches its index. Otherwise the follower keeps the log path:
-    /// - a follower installing it downloads the checkpoint from its owner, so
-    ///   only the sending leader is sure to be up to serve it (and a wiped
-    ///   member could never install a copy it owns itself);
-    /// - the checkpoint does not carry entries above `ufs_applied`, and UFS
-    ///   replay reads them from the log if the follower is promoted.
-    fn redirect_may_ship(&self, snapshot: &CoveringSnapshot) -> bool {
-        snapshot.owner == self.local_node_id && snapshot.ufs_applied >= snapshot.index
-    }
-
-    /// `snapshot()` reads SNAP_KEY in its own lock acquisition, after the
-    /// `entries()` call that chose the redirect. `create_snapshot` (the local
-    /// checkpoint job, a follower's report) can replace the record in between,
-    /// so the record about to be sent must pass the predicate itself. A newer
-    /// eligible record is as good; anything else is reported temporarily
-    /// unavailable, which raft-rs retries by deciding the next append afresh.
-    fn redirect_still_valid(&self, validated: &CoveringSnapshot, snap: &Snapshot) -> bool {
-        match CoveringSnapshot::of(snap) {
-            Ok(sending) if sending.index >= validated.index && self.redirect_may_ship(&sending) => {
-                true
-            }
-            sending => {
-                debug!(
-                    "redirect validated snapshot {:?} but would send {:?}; deciding again",
-                    validated, sending
-                );
-                false
-            }
-        }
     }
 }
 
@@ -222,24 +157,11 @@ impl Storage for RocksLogStorage {
         context: GetEntriesContext,
     ) -> LibRaftResult<Vec<Entry>> {
         let mut core = self.write();
-        // The decision belongs to the `snapshot()` call raft makes right after
-        // this one; one that call never consumed must not outlive it.
-        core.snapshot_redirect = None;
         if core.trigger_log_unavailable && context.can_async() {
             core.get_entries_context = Some(context);
             return Err(raft::Error::Store(
                 raft::StorageError::LogTemporarilyUnavailable,
             ));
-        }
-
-        if let Some(snapshot) = self.snapshot_instead_of_log(&core, low, &context)? {
-            debug!(
-                "follower needs entries from {} that snapshot {} covers; sending the snapshot",
-                low, snapshot.index
-            );
-            core.snapshot_redirect = Some(snapshot);
-            // Raft answers `Compacted` on an append by sending the snapshot.
-            return Err(raft::Error::Store(raft::StorageError::Compacted));
         }
 
         let max_size = max_size.into();
@@ -281,7 +203,6 @@ impl Storage for RocksLogStorage {
 
     fn snapshot(&self, request_index: u64, _: u64) -> LibRaftResult<Snapshot> {
         let mut core = self.write();
-        let redirect = core.snapshot_redirect.take();
         if core.trigger_snap_unavailable {
             core.trigger_snap_unavailable = false;
             Err(raft::Error::Store(
@@ -289,14 +210,6 @@ impl Storage for RocksLogStorage {
             ))
         } else {
             let snap = core.last_snapshot().map_err(Self::lib_error)?;
-
-            if let Some(validated) = redirect {
-                if !self.redirect_still_valid(&validated, &snap) {
-                    return Err(raft::Error::Store(
-                        raft::StorageError::SnapshotTemporarilyUnavailable,
-                    ));
-                }
-            }
 
             // A snapshot must describe the state machine at the index it
             // advertises. The persisted payload still carries the state at
@@ -328,6 +241,7 @@ impl Storage for RocksLogStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conf::JournalConfExt;
     use curvine_runtime::common::{FileUtils, Utils};
     use prost::Message as _;
 
@@ -601,50 +515,27 @@ mod tests {
         assert_eq!(all.len(), 50);
     }
 
-    fn snapshot_data(index: u64, owner: u64, ufs_applied: u64) -> SnapshotData {
-        let applied = |index| crate::proto::raft::AppliedIndex {
-            term: 1,
-            index,
-            op_id: 0,
-            rpc_id: 0,
-        };
-        SnapshotData {
-            snapshot_id: index,
-            node_id: owner,
-            create_time: 0,
-            bytes_data: None,
-            files_data: None,
-            fsm_state: crate::proto::raft::FsmState {
-                applied: applied(index),
-                ufs_applied: applied(ufs_applied),
-            },
-        }
-    }
-
-    /// A registered snapshot: index, owner node, UFS replay watermark.
-    type SnapshotSpec = (u64, u64, u64);
-
-    /// Storage of node 1 in a 3-member group over a committed log of `entries`,
-    /// with an optional registered snapshot.
-    fn catchup_store(
+    /// Node 1 leading a 3-member group, built with the production raft config
+    /// from `conf`, over a committed log of `entries`.
+    fn leader_over(
         name: &str,
-        conf: &mut JournalConf,
-        entries: &[Entry],
-        snapshot: Option<SnapshotSpec>,
-    ) -> RocksLogStorage {
+        mut conf: JournalConf,
+        entries: Vec<Entry>,
+    ) -> raft::RawNode<RocksLogStorage> {
+        use raft::eraftpb::{Message, MessageType};
+
         conf.journal_dir =
             Utils::test_sub_dir(format!("rocks-catchup-{}-{}", name, Utils::rand_id()));
         FileUtils::delete_path(&conf.journal_dir, true).unwrap();
         let last = entries.last().map_or(0, |e| e.index);
-        let mut store = RocksLogStorage::from_conf(conf, true);
-        store.local_node_id = 1;
+        let store = RocksLogStorage::from_conf(&conf, true);
         store
             .set_conf_state(&ConfState {
                 voters: vec![1, 2, 3],
                 ..Default::default()
             })
             .unwrap();
-        store.append(entries).unwrap();
+        store.append(&entries).unwrap();
         store
             .set_hard_state(&HardState {
                 term: 1,
@@ -652,27 +543,6 @@ mod tests {
                 commit: last,
             })
             .unwrap();
-        if let Some((index, owner, ufs_applied)) = snapshot {
-            store
-                .create_snapshot(snapshot_data(index, owner, ufs_applied))
-                .unwrap();
-        }
-        store
-    }
-
-    /// Node 1 leading a 3-member group, built with the production raft config
-    /// from `conf`, over a log of `entries` with an optional registered
-    /// snapshot.
-    fn leader_over(
-        name: &str,
-        mut conf: JournalConf,
-        entries: Vec<Entry>,
-        snapshot: Option<SnapshotSpec>,
-    ) -> raft::RawNode<RocksLogStorage> {
-        use raft::eraftpb::{Message, MessageType};
-
-        let last = entries.last().map_or(0, |e| e.index);
-        let store = catchup_store(name, &mut conf, &entries, snapshot);
         let config = conf.new_raft_conf(1, last);
         let logger = slog::Logger::root(slog::Discard, slog::o!());
         let mut node = raft::RawNode::new(&config, store, &logger).unwrap();
@@ -718,20 +588,6 @@ mod tests {
         node.raft.msgs.drain(..).filter(|m| m.to == 2).collect()
     }
 
-    fn catch_up_follower_2(
-        name: &str,
-        last: u64,
-        snapshot: SnapshotSpec,
-        catchup_entries: u64,
-    ) -> Vec<raft::eraftpb::Message> {
-        let conf = JournalConf {
-            snapshot_catchup_entries: catchup_entries,
-            ..Default::default()
-        };
-        let mut node = leader_over(name, conf, indexed_entries(1, last), Some(snapshot));
-        follower_2_is_empty(&mut node)
-    }
-
     // Once the follower accepts the probe, raft sends up to
     // `raft_max_inflight_msgs` appends at once. With batching on, raft-rs folds
     // them into one message with no size cap (a 247 MB frame against a 64 MiB
@@ -742,10 +598,9 @@ mod tests {
         let max_size = 64 * 1024;
         let conf = JournalConf {
             raft_max_size_per_msg: max_size,
-            snapshot_catchup_entries: 0,
             ..Default::default()
         };
-        let mut node = leader_over("frame-cap", conf, sized_entries(1, 4_000, 1024), None);
+        let mut node = leader_over("frame-cap", conf, sized_entries(1, 4_000, 1024));
         let probe = follower_2_is_empty(&mut node);
         assert_eq!(kinds(&probe), vec![MessageType::MsgAppend]);
         let accepted = probe[0].entries.last().unwrap().index;
@@ -780,119 +635,5 @@ mod tests {
 
     fn kinds(msgs: &[raft::eraftpb::Message]) -> Vec<raft::eraftpb::MessageType> {
         msgs.iter().map(|m| m.get_msg_type()).collect()
-    }
-
-    #[test]
-    fn far_behind_follower_gets_the_snapshot_instead_of_the_log() {
-        use raft::eraftpb::MessageType;
-        let msgs = catch_up_follower_2("far", 2_000, (1_500, 1, 1_500), 1_000);
-        assert_eq!(kinds(&msgs), vec![MessageType::MsgSnapshot]);
-        assert_eq!(msgs[0].get_snapshot().get_metadata().index, 1_500);
-    }
-
-    fn assert_log_from_empty(msgs: &[raft::eraftpb::Message]) {
-        assert_eq!(kinds(msgs), vec![raft::eraftpb::MessageType::MsgAppend]);
-        assert_eq!(
-            msgs[0].index, 0,
-            "append starts from the follower's empty log"
-        );
-    }
-
-    // The follower would download the checkpoint from its owner. Only the
-    // sending leader is sure to be up, and a wiped member cannot install a copy
-    // it owns itself, so another node's snapshot keeps the log path.
-    #[test]
-    fn a_snapshot_owned_by_another_node_is_not_shipped() {
-        assert_log_from_empty(&catch_up_follower_2(
-            "owner-3",
-            2_000,
-            (1_500, 3, 1_500),
-            1_000,
-        ));
-        assert_log_from_empty(&catch_up_follower_2(
-            "owner-2",
-            2_000,
-            (1_500, 2, 1_500),
-            1_000,
-        ));
-    }
-
-    // Entries above the snapshot's UFS watermark are not in the checkpoint; a
-    // promoted follower must still find them in its log for UFS replay.
-    #[test]
-    fn a_snapshot_with_owed_ufs_replay_is_not_shipped() {
-        assert_log_from_empty(&catch_up_follower_2(
-            "ufs-owed",
-            2_000,
-            (1_500, 1, 1_499),
-            1_000,
-        ));
-    }
-
-    #[test]
-    fn small_lag_or_zero_threshold_keeps_the_log_path() {
-        use raft::eraftpb::MessageType;
-        // The snapshot covers fewer entries than the threshold.
-        let msgs = catch_up_follower_2("small", 2_000, (500, 1, 500), 1_000);
-        assert_eq!(kinds(&msgs), vec![MessageType::MsgAppend]);
-        // Zero turns the redirect off.
-        let msgs = catch_up_follower_2("off", 2_000, (1_500, 1, 1_500), 0);
-        assert_eq!(kinds(&msgs), vec![MessageType::MsgAppend]);
-    }
-
-    /// `entries()` chooses the redirect over snapshot A (1500, ours, nothing
-    /// owed), then `register` lands before raft's `snapshot()` call reads
-    /// SNAP_KEY.
-    fn redirect_then_register(
-        name: &str,
-        register: SnapshotSpec,
-    ) -> (RocksLogStorage, LibRaftResult<Snapshot>) {
-        let mut conf = JournalConf {
-            snapshot_catchup_entries: 1_000,
-            ..Default::default()
-        };
-        let store = catchup_store(
-            name,
-            &mut conf,
-            &indexed_entries(1, 2_000),
-            Some((1_500, 1, 1_500)),
-        );
-        let decided = store.entries(1, 2_001, None, GetEntriesContext::empty(true));
-        assert_eq!(
-            decided.unwrap_err(),
-            raft::Error::Store(raft::StorageError::Compacted)
-        );
-        let (index, owner, ufs_applied) = register;
-        store
-            .create_snapshot(snapshot_data(index, owner, ufs_applied))
-            .unwrap();
-        let sent = store.snapshot(0, 2);
-        (store, sent)
-    }
-
-    // The record raft would send replaced the validated one and fails the
-    // predicate: owed UFS replay, another owner, or an older index. Shipping
-    // it would leave the follower without entries UFS replay needs (or
-    // downloading from a node that may be down), so the send is refused and
-    // the next append decides again, here on the log path.
-    #[test]
-    fn a_snapshot_registered_after_the_redirect_decision_is_checked_before_sending() {
-        let unavailable = raft::Error::Store(raft::StorageError::SnapshotTemporarilyUnavailable);
-        for (name, register, next_is_log) in [
-            ("race-ufs-owed", (1_600, 1, 1_599), true),
-            ("race-owner-3", (1_600, 3, 1_600), true),
-            ("race-older", (1_400, 1, 1_400), false),
-        ] {
-            let (store, sent) = redirect_then_register(name, register);
-            assert_eq!(sent.unwrap_err(), unavailable, "{name}");
-            let next = store.entries(1, 2_001, None, GetEntriesContext::empty(true));
-            assert_eq!(next.is_ok(), next_is_log, "{name}: {next:?}");
-        }
-    }
-
-    #[test]
-    fn a_newer_eligible_snapshot_is_sent_in_place_of_the_validated_one() {
-        let (_, sent) = redirect_then_register("race-newer", (1_600, 1, 1_600));
-        assert_eq!(sent.unwrap().get_metadata().index, 1_600);
     }
 }
