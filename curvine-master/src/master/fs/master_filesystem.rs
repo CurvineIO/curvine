@@ -207,8 +207,8 @@ pub struct BlockReportResult {
     /// Blocks reported as removed for failing checksum verification and
     /// queued for re-replication.
     pub corrupt_blocks: Vec<i64>,
-    /// Newly quarantined and the worker was a location: location dropped,
-    /// repair queued. Resent reports, deleted files and uncommitted writes are not listed.
+    /// Quarantined replicas whose reporting worker was a location before apply
+    /// and is absent afterward, including removals completed by a retry.
     pub quarantined_blocks: Vec<i64>,
     /// This master never saw the batches before this one, so the worker must
     /// resend the whole full report round.
