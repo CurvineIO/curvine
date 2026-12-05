@@ -15,8 +15,10 @@
 use crate::master::fs::{DeleteMode, MasterFilesystem};
 use crate::master::meta::inode::{InodePath, InodeView};
 use crate::master::meta::trash;
+use crate::master::MountManager;
 use curvine_core_error::err_ext;
 use curvine_error::{FsError, FsResult};
+use curvine_fs_api::Path;
 use curvine_model::{is_transfer_temp_path, TtlAction, TRANSFER_TEMP_XATTR};
 use log::debug;
 
@@ -107,6 +109,57 @@ impl InodeTtlExecutor {
         inode_id: i64,
         delete_mode: DeleteMode,
     ) -> FsResult<(bool, InodeView, i64)> {
+        self.run_action(inode_id, delete_mode, None)
+    }
+
+    /// Quota-eviction entry point. Behaves like
+    /// [`Self::execute_by_id_with_mode`] when `unexpired_mounts` is `None`.
+    /// When it is set, an inode whose TTL has not expired is also evicted, but
+    /// only if UFS still holds its data and its action removes only Curvine's
+    /// copy:
+    ///
+    /// - `Free` on a cached copy (`Both` state) under any mount. A free drops
+    ///   blocks and is never replayed to UFS.
+    /// - `Delete` on a cached copy under a `cache_mode` mount. A `fs_mode`
+    ///   delete or staging rename is replayed against UFS, so it is never run
+    ///   early.
+    ///
+    /// Inodes with `TtlAction::None`, data that exists only in Curvine, and
+    /// hard-linked files are never evicted before they expire.
+    pub fn evict_by_id(
+        &self,
+        inode_id: i64,
+        delete_mode: DeleteMode,
+        unexpired_mounts: Option<&MountManager>,
+    ) -> FsResult<(bool, InodeView, i64)> {
+        self.run_action(inode_id, delete_mode, unexpired_mounts)
+    }
+
+    /// Whether `inode` is a cached copy that UFS can serve again: a single-link
+    /// file in the `Both` state whose action only drops Curvine's copy.
+    fn is_ufs_backed_copy(inode: &InodeView) -> FsResult<bool> {
+        let InodeView::File(f) = inode else {
+            return Ok(false);
+        };
+        let policy = inode.storage_policy()?;
+        Ok(f.nlink() <= 1
+            && policy.both_exists()
+            && matches!(policy.ttl_action, TtlAction::Free | TtlAction::Delete))
+    }
+
+    fn is_cache_mode_path(mounts: &MountManager, path: &str) -> FsResult<bool> {
+        let path = Path::from_str(path)?;
+        Ok(mounts
+            .get_mount_info(&path)?
+            .is_some_and(|info| info.is_cache_mode()))
+    }
+
+    fn run_action(
+        &self,
+        inode_id: i64,
+        delete_mode: DeleteMode,
+        unexpired_mounts: Option<&MountManager>,
+    ) -> FsResult<(bool, InodeView, i64)> {
         let inode = if let Some(inode) = self.get_inode_from_store(inode_id)? {
             inode
         } else {
@@ -124,7 +177,11 @@ impl InodeTtlExecutor {
             return Ok((true, inode, 0));
         }
 
-        if !inode.is_expired()? {
+        // An unexpired inode is evicted early only when quota eviction asked
+        // for it and the inode passes the cheap checks; the mount check below
+        // needs the path.
+        let early = !inode.is_expired()?;
+        if early && (unexpired_mounts.is_none() || !Self::is_ufs_backed_copy(&inode)?) {
             return Ok((false, inode, 0));
         }
 
@@ -141,6 +198,17 @@ impl InodeTtlExecutor {
             // example restored/foreign entries) are still not TTL candidates.
             debug!("skip ttl action for trash path {} ({})", path, inode_id);
             return Ok((true, inode, 0));
+        }
+
+        if early && action == TtlAction::Delete {
+            let in_cache_mode = match unexpired_mounts {
+                Some(mounts) => Self::is_cache_mode_path(mounts, &path)?,
+                None => false,
+            };
+            if !in_cache_mode {
+                debug!("skip early delete outside a cache_mode mount {}", path);
+                return Ok((false, inode, 0));
+            }
         }
 
         // A temp output renamed into place keeps the temp 24h Delete policy
