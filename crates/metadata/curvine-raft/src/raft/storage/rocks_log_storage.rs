@@ -127,7 +127,6 @@ impl RocksLogStorage {
     /// so the record about to be sent must pass the predicate itself. A newer
     /// eligible record is as good; anything else is reported temporarily
     /// unavailable, which raft-rs retries by deciding the next append afresh.
-    /// See `specs/SnapshotRedirect.tla`.
     fn redirect_still_valid(&self, validated: &CoveringSnapshot, snap: &Snapshot) -> bool {
         match CoveringSnapshot::of(snap) {
             Ok(sending) if sending.index >= validated.index && self.redirect_may_ship(&sending) => {
@@ -843,7 +842,7 @@ mod tests {
 
     /// `entries()` chooses the redirect over snapshot A (1500, ours, nothing
     /// owed), then `register` lands before raft's `snapshot()` call reads
-    /// SNAP_KEY: the interleaving of `specs/SnapshotRedirect.tla`.
+    /// SNAP_KEY.
     fn redirect_then_register(
         name: &str,
         register: SnapshotSpec,
