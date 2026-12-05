@@ -56,6 +56,15 @@ pub struct InodeFile {
 }
 
 impl InodeFile {
+    /// Largest block size an inode can store: `block_size` is a `u32`.
+    ///
+    /// Create options are `i64` and are narrowed with `as`, which wraps, so the
+    /// master rejects anything above this before the inode is built.
+    pub(crate) const MAX_BLOCK_SIZE: i64 = u32::MAX as i64;
+
+    /// Largest replica count an inode can store: `replicas` is a `u8`.
+    pub(crate) const MAX_REPLICAS: u16 = u8::MAX as u16;
+
     pub fn new(id: i64, time: i64) -> Self {
         Self {
             id,

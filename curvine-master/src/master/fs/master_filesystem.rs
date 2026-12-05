@@ -1248,6 +1248,25 @@ impl MasterFilesystem {
             );
         }
 
+        // The configured bounds can be wider than what an inode stores
+        // (`max_block_size` defaults to 100 GiB, an inode holds a `u32`), and a
+        // wider value would wrap when the inode is built.
+        if opts.replicas > InodeFile::MAX_REPLICAS {
+            return err_box!(
+                "The replica number {} exceeds the {} an inode can store",
+                opts.replicas,
+                InodeFile::MAX_REPLICAS
+            );
+        }
+
+        if opts.block_size > InodeFile::MAX_BLOCK_SIZE {
+            return err_box!(
+                "Block size {} exceeds the {} an inode can store",
+                opts.block_size,
+                InodeFile::MAX_BLOCK_SIZE
+            );
+        }
+
         let mut fs_dir = self.fs_dir.write();
         self.master_monitor.check_serving()?;
         let inp = Self::resolve_path(&fs_dir, path)?;
@@ -4326,6 +4345,10 @@ mod tests {
     use curvine_runtime::sync::StateCtl;
 
     fn test_fs(name: &str) -> MasterFilesystem {
+        test_fs_with_conf(name, |_| {})
+    }
+
+    fn test_fs_with_conf(name: &str, adjust: impl FnOnce(&mut ClusterConf)) -> MasterFilesystem {
         Master::init_test_metrics();
         let mut conf = ClusterConf::format();
         conf.testing = true;
@@ -4340,7 +4363,93 @@ mod tests {
             name,
             Utils::rand_str(6)
         ));
+        adjust(&mut conf);
         JournalSystem::fs_only_for_test(&conf).unwrap()
+    }
+
+    /// `max_block_size` defaults to 100 GiB, wider than the `u32` an inode holds
+    /// (#674 sized `block_size` at 4 GiB). A larger value used to wrap in `as u32`.
+    #[test]
+    fn create_rejects_a_block_size_an_inode_cannot_store() {
+        let fs = test_fs("create-block-size-width");
+        assert!(fs.conf.max_block_size > InodeFile::MAX_BLOCK_SIZE);
+        let opts = |block_size| {
+            CreateFileOptsBuilder::new()
+                .block_size(block_size)
+                .replicas(1)
+                .build()
+        };
+
+        // 4 GiB would wrap to 0 and 5 GiB to 1 GiB.
+        let too_wide = [
+            1i64 << 32,
+            (1i64 << 32) + (1i64 << 30),
+            InodeFile::MAX_BLOCK_SIZE + 1,
+        ];
+        for (index, block_size) in too_wide.into_iter().enumerate() {
+            let path = format!("/too-wide-{index}");
+            let err = fs
+                .create_with_opts(&path, opts(block_size), OpenFlags::new_create())
+                .unwrap_err();
+            assert!(err.to_string().contains("can store"), "{block_size}: {err}");
+            assert!(
+                !fs.exists(&path).unwrap(),
+                "{block_size} left a file behind"
+            );
+        }
+
+        // The widest storable size is still accepted, and is stored unchanged.
+        let status = fs
+            .create_with_opts(
+                "/widest",
+                opts(InodeFile::MAX_BLOCK_SIZE),
+                OpenFlags::new_create(),
+            )
+            .unwrap();
+        assert_eq!(status.block_size, InodeFile::MAX_BLOCK_SIZE);
+    }
+
+    /// An inode stores `replicas` in a `u8`; a larger configured
+    /// `max_replication` must not let a count above 255 wrap.
+    #[test]
+    fn create_rejects_a_replica_count_an_inode_cannot_store() {
+        let fs = test_fs_with_conf("create-replicas-width", |conf| {
+            conf.master.max_replication = 1_000;
+        });
+        let opts = |replicas| CreateFileOptsBuilder::new().replicas(replicas).build();
+
+        for replicas in [256, 300, 999] {
+            let path = format!("/replicas-{replicas}");
+            let err = fs
+                .create_with_opts(&path, opts(replicas), OpenFlags::new_create())
+                .unwrap_err();
+            assert!(err.to_string().contains("can store"), "{replicas}: {err}");
+            assert!(!fs.exists(&path).unwrap(), "{replicas} left a file behind");
+        }
+
+        let status = fs
+            .create_with_opts("/replicas-255", opts(255), OpenFlags::new_create())
+            .unwrap();
+        assert_eq!(status.replicas, 255);
+    }
+
+    /// The wire carries `int32`; narrowing it with `as u16` made 65537 a valid 1.
+    #[test]
+    fn create_rejects_a_wire_replica_count_that_does_not_fit_u16() {
+        let fs = test_fs("create-wire-replicas");
+        for replicas in [65_537, i32::MAX, -1] {
+            let mut proto =
+                ProtoUtils::create_opts_to_pb(CreateFileOptsBuilder::new().build(), "test");
+            proto.replicas = replicas;
+            let opts = ProtoUtils::create_opts_from_pb(proto);
+            let path = format!("/wire-{}", replicas.unsigned_abs());
+            assert!(
+                fs.create_with_opts(&path, opts, OpenFlags::new_create())
+                    .is_err(),
+                "wire replicas {replicas} was accepted"
+            );
+            assert!(!fs.exists(&path).unwrap());
+        }
     }
 
     fn use_current_follower_view(fs: &mut MasterFilesystem) -> FollowerReadinessMonitor {
