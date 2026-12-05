@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::master::meta::glob_utils::parse_glob_pattern;
 use crate::master::meta::inode::InodeView::{self, Dir, File, FileEntry};
 use crate::master::meta::inode::{
     InodeDir, InodeFile, InodePtr, EMPTY_PARENT_ID, PATH_SEPARATOR, ROOT_INODE_ID,
@@ -214,8 +213,10 @@ impl InodePath {
             if let Dir(d) = curr_node.as_mut() {
                 let next_name = components.get(curr_index as usize + 1).map(|s| s.as_str());
                 if let Some(child_name_str) = next_name {
-                    // Check the child node name is a glob pattern or not
-                    let (is_glob_pattern, glob_pattern) = parse_glob_pattern(child_name_str);
+                    // Check the child node name is a glob pattern or not.
+                    // Backslash escapes make a metacharacter literal.
+                    let (is_glob_pattern, glob_pattern, literal_name) =
+                        curvine_fs_api::glob::parse_glob(child_name_str);
                     if is_glob_pattern {
                         let Some(glob_pattern) = glob_pattern else {
                             return err_box!("invalid glob pattern: {}", child_name_str);
@@ -229,7 +230,7 @@ impl InodePath {
                                 queue.push_back((curr_index + 1, child_ptr.clone()));
                             }
                         }
-                    } else if let Some(child) = d.get_child_ptr(child_name_str) {
+                    } else if let Some(child) = d.get_child_ptr(&literal_name) {
                         parent_map.insert(child.id(), (curr_index + 1, curr_node.id()));
                         queue.push_back((curr_index + 1, child));
                     }

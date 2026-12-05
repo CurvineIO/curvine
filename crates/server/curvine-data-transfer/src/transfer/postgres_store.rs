@@ -31,6 +31,7 @@ use std::error::Error as _;
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Instant;
 use url::Url;
 
 use super::task_result::{task_report_write, TaskReportWrite};
@@ -90,6 +91,26 @@ impl PostgresTransferStore {
         let result = f(&mut tx)?;
         tx.commit().map_err(postgres_err)?;
         Ok(result)
+    }
+
+    fn gated_transaction<T>(
+        &self,
+        operation: &'static str,
+        f: impl FnOnce(&mut Transaction<'_>) -> FsResult<T>,
+    ) -> FsResult<T> {
+        let mut elapsed = None;
+        let result = self.transaction(|tx| {
+            let start = Instant::now();
+            lock_submission_gate(tx)?;
+            elapsed = Some(start.elapsed());
+            f(tx)
+        });
+        if let Some(elapsed) = elapsed {
+            if let Ok(metrics) = super::TransferMetrics::get() {
+                metrics.observe_postgres_gate_acquire(operation, elapsed.as_micros());
+            }
+        }
+        result
     }
 }
 
@@ -624,22 +645,22 @@ fn select_conflicting_active_transfer(
         return Ok(exact_or_child);
     }
 
-    for ancestor in ancestor_paths(target_path) {
-        let conflict = select_job(
-            conn,
-            "select record_json, spec_version, spec_blob from transfer_jobs
-             where state not in (6, 7, 8, 9)
-               and not (submitter = $1 and client_request_id = $2)
-               and target_path = $3
-             limit 1
-             for update",
-            &[&submitter, &client_request_id, &ancestor],
-        )?;
-        if conflict.is_some() {
-            return Ok(conflict);
-        }
+    let ancestors = ancestor_paths(target_path);
+    if ancestors.is_empty() {
+        return Ok(None);
     }
-    Ok(None)
+    // Preserve the shallowest-first conflict returned by ancestor_paths.
+    select_job(
+        conn,
+        "select record_json, spec_version, spec_blob from transfer_jobs
+         where state not in (6, 7, 8, 9)
+           and not (submitter = $1 and client_request_id = $2)
+           and target_path = any($3::text[])
+         order by array_position($3::text[], target_path)
+         limit 1
+         for update",
+        &[&submitter, &client_request_id, &ancestors],
+    )
 }
 
 fn select_job(
@@ -916,11 +937,8 @@ impl TransferStore for PostgresTransferStore {
         &self,
         job: TransferJobRecord,
     ) -> FsResult<TransferJobRecord> {
-        self.transaction(|tx| {
-            // PostgreSQL does not take MySQL-style next-key locks for an absent path range.
-            // This stable row serializes only submissions, so overlapping targets cannot pass
-            // their conflict checks concurrently.
-            lock_submission_gate(tx)?;
+        // PostgreSQL needs the shared gate to serialize checks on absent path ranges.
+        self.gated_transaction("submit", |tx| {
             if let Some(existing) =
                 select_job_by_request(tx, &job.submitter, &job.client_request_id)?
             {
@@ -1243,8 +1261,7 @@ impl TransferStore for PostgresTransferStore {
         priority: SchedulingPriority,
     ) -> FsResult<Option<TransferLease>> {
         let max_executing_transfers = db_u64(max_executing_transfers)?;
-        self.transaction(|tx| {
-            lock_submission_gate(tx)?;
+        self.gated_transaction("acquire", |tx| {
             let executing = count_rows(
                 tx,
                 "select count(*) from transfer_jobs where state in (2, 3, 4, 5)",
