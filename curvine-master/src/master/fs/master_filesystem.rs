@@ -443,7 +443,7 @@ impl MasterFilesystem {
             follower_block_report_lock: Default::default(),
             follower_read_contact_timeout_ms,
             full_block_reconciles: Default::default(),
-            replication_manager: Default::default(),
+            replication_manager: js.fs().replication_manager.clone(),
             #[cfg(test)]
             force_block_report_apply_failure: Default::default(),
             #[cfg(test)]
