@@ -12,25 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::cmds::TransferStatusCommand;
 use crate::util::*;
 use clap::Parser;
 use curvine_core_error::{err_box, CommonResult};
-use curvine_error::{ErrorKind, FsError};
+use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_model::ProtoUtils;
 use curvine_model::{
-    is_sensitive_config_key, AccessMode, MountInfo, MountOptions, Provider, StorageType, TtlAction,
-    WriteType,
+    is_sensitive_config_key, resync_ufs_start, AccessMode, MountInfo, MountOptions, Provider,
+    StorageType, TransferCommand, TransferState, TtlAction, WriteType,
 };
 use curvine_proto::display::{
     access_mode_to_str, provider_to_str, storage_type_to_str, ttl_action_to_str, write_type_to_str,
 };
 use curvine_runtime::common::{ByteUnit, DurationUnit};
+use curvine_transfer_client::TransferClient;
 use curvine_unified_fs::{UfsFileSystem, UnifiedFileSystem};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::{self, Write};
-use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
 pub struct MountCommand {
@@ -123,89 +123,37 @@ pub struct MountCommand {
     #[arg(long = "skip-ufs-probe", default_value_t = false)]
     skip_ufs_probe: bool,
 
-    /// Perform a dry run: scan and report differences without create/delete/set_attr changes.
+    /// Resync only: plan the resync and report what would change, without
+    /// changing any Curvine metadata.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
+
+    /// Resync only: also load the data of every entry the resync creates.
+    /// Without it a created entry is UFS-only metadata and its data is read
+    /// through from the UFS on first access.
+    #[arg(long, default_value_t = false)]
+    load: bool,
+
+    /// Follow the resync transfer job until it finishes (`cv mount resync`, and
+    /// the automatic resync of a first fs_mode mount).
+    #[arg(long, short = 'w', default_value_t = false)]
+    watch: bool,
 
     /// Show the full effective configuration of the mount point that contains the given
     /// Curvine path, including every `-c` property stored on the master. Mutually exclusive
     /// with the mount/resync positional paths and --update.
     #[arg(long, conflicts_with_all = ["ufs_path", "cv_path", "update"])]
     info: Option<String>,
-
-    #[arg(long, default_value_t = false)]
-    verbose: bool,
-}
-
-#[derive(Default)]
-struct ResyncStats {
-    scanned: usize,
-    skip_same_mtime: usize,
-    skip_ufs_time_zero: usize,
-    recreated: usize,
-    failed: usize,
-}
-
-struct ResyncProgress {
-    label: String,
-    start: Instant,
-    last_print: Instant,
-    interval: Duration,
-}
-
-impl ResyncProgress {
-    fn new(label: impl Into<String>) -> Self {
-        let now = Instant::now();
-        Self {
-            label: label.into(),
-            start: now,
-            last_print: now.checked_sub(Duration::from_millis(500)).unwrap_or(now),
-            interval: Duration::from_millis(500),
-        }
-    }
-
-    fn tick(&mut self, stats: &ResyncStats, pending_dirs: usize) {
-        let now = Instant::now();
-        if now.duration_since(self.last_print) < self.interval {
-            return;
-        }
-        self.last_print = now;
-        self.render(stats, pending_dirs, false);
-    }
-
-    fn finish(&mut self, stats: &ResyncStats) {
-        self.render(stats, 0, true);
-    }
-
-    fn render(&self, stats: &ResyncStats, pending_dirs: usize, done: bool) {
-        let elapsed = self.start.elapsed().as_secs_f32();
-        let status = if done { "done" } else { "running" };
-        eprint!(
-            "\r[resync:{}] status={} elapsed={:.1}s scanned={} recreated={} skipped={} failed={} pending_dirs={}",
-            self.label,
-            status,
-            elapsed,
-            stats.scanned,
-            stats.recreated,
-            stats.skip_same_mtime + stats.skip_ufs_time_zero,
-            stats.failed,
-            pending_dirs
-        );
-        let _ = io::stderr().flush();
-        if done {
-            eprintln!();
-        }
-    }
-}
-
-fn is_cv_dir_missing(err: &FsError) -> bool {
-    matches!(err.kind(), ErrorKind::FileNotFound | ErrorKind::Expired)
 }
 
 impl MountCommand {
-    pub async fn execute(&self, fs: UnifiedFileSystem) -> CommonResult<()> {
+    pub async fn execute(
+        &self,
+        fs: UnifiedFileSystem,
+        transfer_client: TransferClient,
+    ) -> CommonResult<()> {
         if self.ufs_path.trim() == "resync" {
-            return self.execute_resync(fs).await;
+            return self.execute_resync(fs, transfer_client).await;
         }
 
         // Show the full configuration of a single mount point.
@@ -359,18 +307,15 @@ impl MountCommand {
             fill_stored_read_verify_ufs(&mut mnt_opts, stored.as_ref());
         }
         let environment_resolved = s3_uses_environment_credential(&mnt_opts.add_properties);
+        // A first fs_mode mount imports the UFS tree's metadata. The resync runs
+        // as a transfer job on the cluster, under the cluster's UFS identity,
+        // so it does not depend on what this host can reach.
         let first_fs_mode_mount = !self.update
             && matches!(mnt_opts.write_type, WriteType::FsMode)
             && fs.fs_client().get_mount_info(&cv_path).await?.is_none();
-        let should_auto_resync = first_fs_mode_mount && !self.skip_ufs_probe;
 
         if self.skip_ufs_probe {
             println!("│ ⏭️  UFS probe skipped (--skip-ufs-probe).");
-            if first_fs_mode_mount {
-                println!(
-                    "│ ⚠️  auto resync is skipped as well: it reads UFS from this host, whose identity may differ from the cluster's"
-                );
-            }
         } else {
             if environment_resolved {
                 eprintln!(
@@ -403,9 +348,18 @@ impl MountCommand {
 
         handle_rpc_result(fs.mount(&ufs_path, &cv_path, mnt_opts)).await;
         println!("│ ✅️ mount success.");
-        if should_auto_resync {
-            println!("│ 🔄 first mount detected, start resync...");
-            self.run_resync(&fs, &cv_path, "auto").await?;
+        if first_fs_mode_mount {
+            println!("│ 🔄 first mount detected, submitting a resync...");
+            // The mount itself succeeded; a resync that cannot be submitted (or
+            // does not finish cleanly) is reported, not turned into a failed
+            // mount.
+            if let Err(err) = self.submit_resync(&fs, transfer_client, &cv_path).await {
+                eprintln!(
+                    "Warning: the mount succeeded but its resync did not: {err}\n  \
+                     Import the UFS metadata with: cv mount resync {}",
+                    cv_path.path()
+                );
+            }
         }
         Ok(())
     }
@@ -426,175 +380,80 @@ impl MountCommand {
         Ok(())
     }
 
-    async fn execute_resync(&self, fs: UnifiedFileSystem) -> CommonResult<()> {
+    async fn execute_resync(
+        &self,
+        fs: UnifiedFileSystem,
+        transfer_client: TransferClient,
+    ) -> CommonResult<()> {
         let cv_path = Path::from_str(&self.cv_path)?;
         if !cv_path.is_cv() {
             return err_box!("resync requires a curvine path, got: {}", self.cv_path);
         }
-        self.run_resync(&fs, &cv_path, "manual").await
+        self.submit_resync(&fs, transfer_client, &cv_path).await
     }
 
-    async fn run_resync(
+    /// Submits a resync of `cv_path` (a mount root or any path below it) as a
+    /// transfer job. The transfer service walks the UFS and the workers
+    /// rewrite the metadata; this only resolves the UFS side and follows the
+    /// job when `--watch` is set.
+    async fn submit_resync(
         &self,
         fs: &UnifiedFileSystem,
+        transfer_client: TransferClient,
         cv_path: &Path,
-        trigger: &str,
     ) -> CommonResult<()> {
-        let client = fs.fs_client();
-
-        let mount = match client.get_mount_info(cv_path).await? {
-            Some(v) => v,
-            None => return err_box!("mount info not found for {}", cv_path),
+        let mount = match fs.fs_client().get_mount_info(cv_path).await? {
+            Some(mount) => mount,
+            None => return err_box!("no mount point found for path: {}", cv_path.path()),
         };
-
         if !mount.is_fs_mode() {
-            let write_type_str = match mount.write_type {
-                WriteType::CacheMode => "cache_mode",
-                WriteType::FsMode => "fs_mode",
-            };
             return err_box!(
                 "resync is only allowed for fs_mode mount; mount point \"{}\" (requested path \"{}\") has write_type \"{}\". \
                 Create the mount with --write-type fs_mode to use resync.",
                 mount.cv_path,
-                cv_path,
-                write_type_str
+                cv_path.path(),
+                write_type_to_str(mount.write_type as i32)
             );
         }
-
-        let ufs_root = Path::from_str(&mount.ufs_path)?;
-        let ufs = UfsFileSystem::new(&ufs_root, mount.properties.clone(), mount.provider)?;
-
-        let mut stats = ResyncStats::default();
-        let mut queue = VecDeque::from([ufs_root.clone()]);
-        let mut progress = ResyncProgress::new(trigger);
-        progress.tick(&stats, queue.len());
-
-        while let Some(ufs_dir) = queue.pop_front() {
-            let ufs_entries = match ufs.list_status(&ufs_dir).await {
-                Ok(v) => v,
-                Err(e) => {
-                    stats.failed += 1;
-                    eprintln!("[resync] failed to list ufs dir {}: {}", ufs_dir, e);
-                    progress.tick(&stats, queue.len());
-                    continue;
-                }
-            };
-
-            let cv_dir = mount.get_cv_path(&ufs_dir)?;
-            if let Err(e) = fs.cv().mkdir(&cv_dir, true).await {
-                stats.failed += 1;
-                eprintln!("[resync] failed to create cv dir {}: {}", cv_dir, e);
-                progress.tick(&stats, queue.len());
-                continue;
-            }
-
-            let cv_entries = match fs.cv().list_status(&cv_dir).await {
-                Ok(v) => v,
-                Err(e) if is_cv_dir_missing(&e) => vec![],
-                Err(e) => {
-                    stats.failed += 1;
-                    eprintln!("[resync] failed to list cv dir {}: {}", cv_dir, e);
-                    progress.tick(&stats, queue.len());
-                    continue;
-                }
-            };
-
-            let mut cv_map = HashMap::new();
-            for entry in cv_entries {
-                cv_map.insert(entry.path.to_string(), entry);
-            }
-
-            for ufs_entry in ufs_entries {
-                let ufs_path = Path::from_str(ufs_entry.path)?;
-                if ufs_entry.is_dir {
-                    queue.push_back(ufs_path);
-                    progress.tick(&stats, queue.len());
-                    continue;
-                }
-
-                stats.scanned += 1;
-                let ufs_mtime = ufs_entry.mtime;
-                let ufs_len = ufs_entry.len;
-                let cv_path = mount.get_cv_path(&ufs_path)?;
-                let cv_key = cv_path.full_path().to_string();
-
-                if let Some(cv_status) = cv_map.get(&cv_key) {
-                    let cv_ufs_mtime = cv_status.storage_policy.ufs_mtime;
-
-                    if cv_ufs_mtime == 0 {
-                        stats.skip_ufs_time_zero += 1;
-                        if self.verbose {
-                            println!("[resync] skip (ufs_time=0): {}", cv_path);
-                        }
-                        progress.tick(&stats, queue.len());
-                        continue;
-                    }
-
-                    if cv_ufs_mtime == ufs_mtime {
-                        stats.skip_same_mtime += 1;
-                        if self.verbose {
-                            println!("[resync] skip (same mtime): {}", cv_path);
-                        }
-                        progress.tick(&stats, queue.len());
-                        continue;
-                    }
-
-                    if self.verbose || self.dry_run {
-                        println!(
-                            "[resync] recreate {} (cv_ufs_mtime={}, ufs_mtime={})",
-                            cv_path, cv_ufs_mtime, ufs_mtime
-                        );
-                    }
-
-                    if self.dry_run {
-                        stats.recreated += 1;
-                        progress.tick(&stats, queue.len());
-                        continue;
-                    }
-
-                    if let Err(e) = client.delete_with_opts(&cv_path, false, true).await {
-                        stats.failed += 1;
-                        eprintln!("[resync] failed to delete {}: {}", cv_path, e);
-                        progress.tick(&stats, queue.len());
-                        continue;
-                    }
-                } else if self.verbose || self.dry_run {
-                    println!(
-                        "[resync] create metadata {} (ufs_mtime={})",
-                        cv_path, ufs_mtime
-                    );
-                }
-
-                if self.dry_run {
-                    stats.recreated += 1;
-                    progress.tick(&stats, queue.len());
-                    continue;
-                }
-
-                let create_opts = mount.get_sync_opts(&fs.conf().client, ufs_mtime, ufs_len);
-                if let Err(e) = client.create_with_opts(&cv_path, create_opts, false).await {
-                    stats.failed += 1;
-                    eprintln!("[resync] failed to create {}: {}", cv_path, e);
-                    progress.tick(&stats, queue.len());
-                    continue;
-                }
-
-                stats.recreated += 1;
-                progress.tick(&stats, queue.len());
-            }
+        let ufs_path = resync_ufs_start(&mount, cv_path)?;
+        let command = TransferCommand::resync(
+            ufs_path.clone_uri(),
+            cv_path.clone_uri(),
+            self.dry_run,
+            "curvine-cli",
+        )
+        .with_load(self.load);
+        let rep = transfer_client.submit(command).await?;
+        println!("Resync job: {}", rep.job_id);
+        println!("UFS path: {}", ufs_path.full_path());
+        println!("Curvine path: {}", cv_path.path());
+        if self.dry_run {
+            println!("Dry run: the job counts what would change and changes nothing.");
         }
-
-        progress.finish(&stats);
-        println!(
-            "resync summary: scanned={}, skip_same_mtime={}, skip_ufs_time_zero={}, recreated={}, failed={}",
-            stats.scanned,
-            stats.skip_same_mtime,
-            stats.skip_ufs_time_zero,
-            stats.recreated,
-            stats.failed
-        );
-
-        Ok(())
+        if self.load {
+            println!("Load: entries the resync creates also load their data.");
+        }
+        println!("State: {:?}", TransferState::from(rep.state));
+        if !self.watch {
+            println!("Follow it with: cv transfer status {}", rep.job_id);
+            return Ok(());
+        }
+        TransferStatusCommand::new(rep.job_id.clone(), false, "1s".to_string())
+            .execute_transfer_only(transfer_client.clone())
+            .await?;
+        // The watch stops at any terminal state; only a complete resync is a
+        // success (a refused entry ends it partial_success or failed).
+        let status = transfer_client.status_summary(&rep.job_id).await?;
+        match TransferState::from(status.state) {
+            TransferState::Completed => Ok(()),
+            state => err_box!(
+                "resync job {} ended {:?}: {}; list its tasks with: cv transfer tasks {}",
+                rep.job_id,
+                state,
+                status.progress.message,
+                rep.job_id
+            ),
+        }
     }
 
     pub fn get_config_map(&self) -> CommonResult<HashMap<String, String>> {
