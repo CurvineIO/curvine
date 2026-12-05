@@ -247,8 +247,22 @@ impl HeartbeatTask {
     }
 
     pub fn put_missing_report(&self, blocks: Vec<BlockReportInfo>) {
+        Self::requeue_report(&self.report_blocks, blocks);
+    }
+
+    /// Put back a batch whose report failed.
+    ///
+    /// `blocks` was drained before the RPC, so an entry that is in
+    /// `report_blocks` now was queued while the RPC was in flight and is newer
+    /// for that block. It wins: overwriting it with the drained entry would
+    /// lose the newest state for good, since nothing re-derives it and the
+    /// worker sends no full report until it re-registers.
+    pub(crate) fn requeue_report(
+        report_blocks: &DashMap<i64, BlockReportInfo>,
+        blocks: Vec<BlockReportInfo>,
+    ) {
         for block in blocks {
-            self.report_blocks.insert(block.id, block);
+            report_blocks.entry(block.id).or_insert(block);
         }
     }
 
@@ -576,5 +590,104 @@ mod read_cache_tests {
         };
         assert_eq!(state.collect(|| 96), (u64::MAX, Some("old".into()), 96));
         assert_eq!(state.collect(|| 92), (u64::MAX, Some("old".into()), 92));
+    }
+}
+
+#[cfg(test)]
+mod requeue_report_tests {
+    use super::*;
+    use curvine_model::BlockReportStatus;
+
+    fn finalized(id: i64) -> BlockReportInfo {
+        BlockReportInfo::new(id, BlockReportStatus::Finalized, Default::default(), 10)
+    }
+
+    /// Drain `report_blocks` the way `HeartbeatTask::get_report_blocks` does.
+    fn drain(report_blocks: &DashMap<i64, BlockReportInfo>) -> Vec<BlockReportInfo> {
+        let ids: Vec<i64> = report_blocks.iter().map(|x| *x.key()).collect();
+        ids.into_iter()
+            .filter_map(|id| report_blocks.remove(&id).map(|(_, v)| v))
+            .collect()
+    }
+
+    #[test]
+    fn failed_report_restores_the_drained_batch() {
+        let report_blocks = DashMap::new();
+        report_blocks.insert(1, finalized(1));
+        report_blocks.insert(2, BlockReportInfo::with_deleted(2, 10));
+
+        let batch = drain(&report_blocks);
+        assert!(report_blocks.is_empty());
+        HeartbeatTask::requeue_report(&report_blocks, batch);
+
+        assert_eq!(report_blocks.len(), 2);
+        assert_eq!(
+            report_blocks.get(&1).unwrap().status,
+            BlockReportStatus::Finalized
+        );
+        assert_eq!(
+            report_blocks.get(&2).unwrap().status,
+            BlockReportStatus::Deleted
+        );
+    }
+
+    #[test]
+    fn newer_corrupt_delete_survives_requeue_of_a_stale_finalized() {
+        // Issue #2564: replication queues `Finalized(B)`, then the report RPC is
+        // in flight while the corrupt re-check removes B and queues a corrupt
+        // `Deleted(B)`. The failed RPC must not turn that back into `Finalized`.
+        let report_blocks = DashMap::new();
+        report_blocks.insert(7, finalized(7));
+        let batch = drain(&report_blocks);
+
+        report_blocks.insert(7, BlockReportInfo::with_corrupted(7, 10));
+        HeartbeatTask::requeue_report(&report_blocks, batch);
+
+        let kept = report_blocks.get(&7).unwrap();
+        assert_eq!(kept.status, BlockReportStatus::Deleted);
+        assert!(kept.corrupted);
+        assert_eq!(report_blocks.len(), 1);
+    }
+
+    #[test]
+    fn newer_entry_wins_whatever_its_status() {
+        let report_blocks = DashMap::new();
+        report_blocks.insert(3, BlockReportInfo::with_deleted(3, 10));
+        let batch = drain(&report_blocks);
+
+        // The block was recreated while the RPC was in flight.
+        report_blocks.insert(3, finalized(3));
+        HeartbeatTask::requeue_report(&report_blocks, batch);
+
+        assert_eq!(
+            report_blocks.get(&3).unwrap().status,
+            BlockReportStatus::Finalized
+        );
+    }
+
+    #[test]
+    fn requeue_keeps_unrelated_newer_entries_and_restores_the_rest() {
+        let report_blocks = DashMap::new();
+        report_blocks.insert(1, finalized(1));
+        report_blocks.insert(2, finalized(2));
+        let batch = drain(&report_blocks);
+
+        report_blocks.insert(2, BlockReportInfo::with_corrupted(2, 10));
+        report_blocks.insert(9, finalized(9));
+        HeartbeatTask::requeue_report(&report_blocks, batch);
+
+        assert_eq!(report_blocks.len(), 3);
+        assert_eq!(
+            report_blocks.get(&1).unwrap().status,
+            BlockReportStatus::Finalized
+        );
+        assert_eq!(
+            report_blocks.get(&2).unwrap().status,
+            BlockReportStatus::Deleted
+        );
+        assert_eq!(
+            report_blocks.get(&9).unwrap().status,
+            BlockReportStatus::Finalized
+        );
     }
 }
