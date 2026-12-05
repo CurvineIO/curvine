@@ -366,14 +366,6 @@
                                         <exclude>org/slf4j/impl/**</exclude>
                                         <exclude>org/apache/log4j/**</exclude>
                                         <exclude>org/apache/hadoop/**</exclude>
-                                        <exclude>io/curvine/S3aProxyFileSystem.class</exclude>
-                                        <exclude>io/curvine/S3aProxyFileSystem$*</exclude>
-                                        <exclude>io/curvine/CosnProxyFileSystem.class</exclude>
-                                        <exclude>io/curvine/CosnProxyFileSystem$*</exclude>
-                                        <exclude>io/curvine/CurvineFilesystemProvider.class</exclude>
-                                        <exclude>io/curvine/CurvineFilesystemProvider$*</exclude>
-                                        <exclude>io/curvine/CurvineFallbackInputStream.class</exclude>
-                                        <exclude>io/curvine/CurvineFallbackInputStream$*</exclude>
                                         <exclude>io/curvine/CurvineShell.class</exclude>
                                         <exclude>scala/**</exclude>
                                         <exclude>io/curvine/bench/**</exclude>

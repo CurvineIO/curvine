@@ -1386,6 +1386,10 @@ impl InodeStore {
         self.store.get_mount_table()
     }
 
+    pub fn is_mount_root(&self, path: &str) -> CommonResult<bool> {
+        self.store.is_mount_root(path)
+    }
+
     pub fn get_file_counts(&self) -> (i64, i64) {
         self.fs_stats.counts()
     }

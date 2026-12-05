@@ -42,9 +42,12 @@ cluster-wide without restarting jobs.
 
 2. On every compute node:
    - `curvine-hadoop` jar (with native `libcurvine_sdk` bundled) on the
-     Hadoop/Spark classpath
+     Hadoop/Spark classpath, or `curvine-hadoop-<version>-client.jar`, which
+     also contains the proxy classes and a relocated Protobuf
    - `hadoop-cos` jar (the COSN connector already required by existing
      `cosn://` tables)
+   - Curator and ZooKeeper, used by `CurvineFilesystemProvider` (normally
+     already present on Hadoop nodes)
 
 ## Configuration
 
