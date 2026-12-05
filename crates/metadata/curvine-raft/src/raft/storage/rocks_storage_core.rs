@@ -479,7 +479,16 @@ impl RocksStorageCore {
         self.get_entries_context.take()
     }
 
-    pub fn get_entries(&self, low: u64, high: u64) -> RaftResult<Vec<Entry>> {
+    /// Entries in `[low, high)`, stopping once their encoded size passes
+    /// `max_size` (at least one entry is returned). Raft asks for everything up
+    /// to the log tail and trims afterwards; reading only what fits keeps an
+    /// append to a far-behind follower from loading the whole retained log.
+    pub fn get_entries(
+        &self,
+        low: u64,
+        high: u64,
+        max_size: Option<u64>,
+    ) -> RaftResult<Vec<Entry>> {
         if low < self.first_index() {
             return err_ext!(RaftError::raft(raft::Error::Store(
                 raft::StorageError::Compacted
@@ -493,7 +502,28 @@ impl RocksStorageCore {
                 high
             );
         }
-        self.scan_entries(low, high)
+
+        let iter = self.db.range_scan(
+            Self::CF_ENTRIES,
+            RocksUtils::u64_to_bytes(low),
+            RocksUtils::u64_to_bytes(high),
+        )?;
+        let mut vec = Vec::new();
+        let mut size = 0u64;
+        for item in iter {
+            let kv = item?;
+            // The stored value is the encoded entry, so its length is the size
+            // `raft::util::limit_size` counts.
+            let len = kv.1.len() as u64;
+            if let Some(max) = max_size {
+                if !vec.is_empty() && size.saturating_add(len) > max {
+                    break;
+                }
+            }
+            size = size.saturating_add(len);
+            vec.push(Entry::decode(&kv.1[..])?);
+        }
+        Ok(vec)
     }
 
     pub fn scan_entries(&self, low: u64, high: u64) -> RaftResult<Vec<Entry>> {
