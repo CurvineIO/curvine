@@ -11757,6 +11757,49 @@ mod tests {
         js.shutdown();
     }
 
+    /// `with_js` handles share `js.fs().replication_manager`: registering the
+    /// manager on `js.fs()` (as `master_server.rs` does) lets a commit on
+    /// another `with_js` handle queue repair for dropped quarantined replicas.
+    #[test]
+    fn with_js_shares_the_replication_manager_slot() {
+        Master::init_test_metrics();
+        let mut conf = ClusterConf::format();
+        conf.testing = true;
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("master-fs-repl/meta-{}", Utils::rand_str(6)));
+        conf.journal.journal_dir =
+            Utils::test_sub_dir(format!("master-fs-repl/journal-{}", Utils::rand_str(6)));
+        let js = JournalSystem::from_conf(&conf).unwrap();
+        let handle = MasterFilesystem::with_js(&conf, &js);
+        handle
+            .master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+
+        let manager = replication_manager_for(&js.fs());
+        let path = "/with-js-quarantine-commit.log";
+        let block_id = replication_file(&handle, path);
+        quarantine_on(&handle, 200, block_id);
+        assert!(!manager.has_pending_repair(block_id));
+
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 0;
+        commit.locations = vec![BlockLocation::with_id(100), BlockLocation::with_id(200)];
+        handle
+            .complete_file(path, None, 0, vec![commit], "", false, None)
+            .unwrap();
+
+        assert_eq!(location_ids(&handle, block_id), vec![100]);
+        assert!(
+            manager.has_pending_repair(block_id),
+            "with_js handle must queue repair through js.fs()'s replication manager"
+        );
+
+        drop(handle);
+        drop(manager);
+        js.shutdown();
+    }
+
     /// Filesystem with a 1ms legacy lock TTL, so "older than the TTL" needs no
     /// sleeping for minutes. `session_lock_lease` is the #1879 rollout gate.
     fn lock_test_fs(name: &str, session_lock_lease: bool) -> MasterFilesystem {
