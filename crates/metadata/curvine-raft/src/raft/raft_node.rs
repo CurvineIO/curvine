@@ -860,6 +860,12 @@ where
             Ok(request) => request,
             Err(e) => return Self::send_malformed_request_error(env, e.into()),
         };
+        if request.high <= request.low {
+            let error = RaftError::other(
+                format!("empty entry range [{}, {})", request.low, request.high).into(),
+            );
+            return Self::send_malformed_request_error(env, error);
+        }
         // Bound the work done inside the raft loop and the reply frame.
         let high = request
             .high

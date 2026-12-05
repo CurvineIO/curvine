@@ -497,6 +497,16 @@ mod tests {
             .collect()
     }
 
+    // ReadEntries hands peer-supplied bounds to scan_entries.
+    #[test]
+    fn scan_entries_tolerates_inverted_and_unbounded_ranges() {
+        let store = test_store("scan-range", 0, 0);
+        store.append(&indexed_entries(1, 5)).unwrap();
+        assert!(store.scan_entries(10, 5).unwrap().is_empty());
+        assert!(store.scan_entries(3, 3).unwrap().is_empty());
+        assert_eq!(store.scan_entries(1, u64::MAX).unwrap().len(), 5);
+    }
+
     // The bounded read must hand raft exactly what `limit_size` would keep from
     // the full range, including the "at least one entry" rule.
     #[test]
