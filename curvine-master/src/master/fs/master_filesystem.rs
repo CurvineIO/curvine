@@ -50,7 +50,6 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc;
@@ -129,6 +128,9 @@ pub struct CompleteFileOptions {
 pub struct MasterFilesystem {
     pub fs_dir: SyncFsDir,
     pub worker_manager: SyncWorkerManager,
+    /// Shared with `BlockMap`; load only while holding `fs_dir` before using a
+    /// zero result to skip `worker_manager`.
+    quarantined_block_count: Arc<AtomicUsize>,
     pub master_monitor: MasterMonitor,
     /// Leader-local client session leases (not journaled).
     pub session_map: SyncSessionMap,
@@ -385,9 +387,11 @@ impl MasterFilesystem {
             .journal
             .follower_read_contact_timeout_ms()
             .unwrap_or_default();
+        let quarantined_block_count = worker_manager.read().quarantined_block_count();
         Self {
             fs_dir,
             worker_manager,
+            quarantined_block_count,
             master_monitor,
             session_map: ArcRwLock::new(SessionMap::new(conf.master.client_session_timeout_ms())),
             conf: Arc::new(conf.master.clone()),
@@ -430,6 +434,7 @@ impl MasterFilesystem {
         Self {
             fs_dir: js.fs().fs_dir.clone(),
             worker_manager: js.worker_manager(),
+            quarantined_block_count: js.fs().quarantined_block_count.clone(),
             master_monitor: js.master_monitor(),
             // Share the journal system's registry: every handle on the same
             // master must see one set of client sessions.
@@ -1965,7 +1970,12 @@ impl MasterFilesystem {
         commit_blocks: &mut [CommitBlock],
         min_replicas: usize,
     ) -> FsResult<Vec<i64>> {
-        // TODO(perf): atomic marker count to skip the lock when nothing is quarantined.
+        // Marker creation takes an `fs_dir` guard, which the caller holds. A
+        // zero observed here therefore cannot race a new marker into this pass.
+        if self.quarantined_block_count.load(Ordering::Acquire) == 0 {
+            return Ok(Vec::new());
+        }
+
         let wm = self.worker_manager.read();
         let mut dropped = Vec::new();
         for commit in commit_blocks.iter_mut() {
@@ -8728,6 +8738,54 @@ mod tests {
             vec![100],
             "an unknown attempt publishes nothing; the full report adds the location"
         );
+    }
+
+    #[test]
+    fn no_quarantine_markers_skip_worker_manager_lock_under_fs_dir() {
+        let fs = test_fs("quarantine-empty-fast-path");
+        assert_eq!(
+            fs.quarantined_block_count.load(Ordering::Acquire),
+            0,
+            "test starts without marker blocks"
+        );
+
+        // Model a commit path that owns fs_dir while an unrelated operation owns
+        // worker_manager. The zero-marker path must not wait for the latter.
+        let fs_dir_guard = fs.fs_dir.write();
+        let worker_manager_guard = fs.worker_manager.write();
+        let commit_fs = fs.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let commit_thread = std::thread::spawn(move || {
+            let mut commit_blocks = vec![CommitBlock {
+                block_id: 7,
+                block_len: 1,
+                locations: vec![BlockLocation::with_id(100)],
+            }];
+            let result = commit_fs
+                .drop_quarantined_locations(&mut commit_blocks, 1)
+                .map(|dropped| {
+                    (
+                        dropped,
+                        commit_blocks[0]
+                            .locations
+                            .iter()
+                            .map(|location| location.worker_id)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .map_err(|error| error.to_string());
+            let _ = done_tx.send(result);
+        });
+
+        let outcome = done_rx.recv_timeout(Duration::from_secs(5));
+        drop(worker_manager_guard);
+        drop(fs_dir_guard);
+        commit_thread.join().unwrap();
+        let (dropped, workers) = outcome
+            .unwrap_or_else(|error| panic!("zero-marker fast path waited for worker lock: {error}"))
+            .unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(workers, vec![100]);
     }
 
     /// A commit naming a quarantined worker does not add it; the marker stays.
