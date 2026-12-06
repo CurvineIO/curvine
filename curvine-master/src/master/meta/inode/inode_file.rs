@@ -302,8 +302,9 @@ impl InodeFile {
     /// `len`/`ufs_mtime` and leave a phantom writer, which makes the local
     /// cache serve an empty file and prevents later resyncs from repairing it.
     pub fn overwrite(&mut self, opts: CreateFileOpts, mtime: i64) {
-        // Old blocks are released by the caller either way.
+        // Clear all blocks and reset file size
         self.blocks.clear();
+        self.len = 0;
 
         // Update file metadata with new options
         self.replicas = opts.replicas as u8;
