@@ -48,7 +48,7 @@ pub struct PlanningProgress {
 
 pub type PlanningProgressSink = Arc<dyn Fn(PlanningProgress) + Send + Sync>;
 
-fn report_planning_progress(
+pub(crate) fn report_planning_progress(
     progress: Option<&PlanningProgressSink>,
     discovered_files: u64,
     discovered_size: i64,
@@ -75,6 +75,9 @@ pub struct PlannedTransfer {
     pub skipped_files: usize,
     pub skipped_size: i64,
     pub cv_metadata_epoch: Option<u64>,
+    /// Kind-specific plan summary persisted as the job message; the default
+    /// byte/file summary is used when `None`.
+    pub message: Option<String>,
 }
 
 /// Scheduler-selected attempt data, shared by both wire encodings.
@@ -203,6 +206,14 @@ impl PlannerContext {
 
     pub fn cluster_cache(&self) -> &ClusterMetadataCache {
         &self.cache
+    }
+
+    pub(crate) fn client_conf(&self) -> &ClientConf {
+        &self.client_conf
+    }
+
+    pub(crate) fn max_tasks_per_transfer(&self) -> usize {
+        self.max_tasks_per_transfer
     }
 
     async fn plan_load_export(
@@ -370,6 +381,7 @@ impl PlannerContext {
             skipped_files,
             skipped_size,
             cv_metadata_epoch: None,
+            message: None,
         })
     }
 
@@ -494,6 +506,7 @@ impl PlannerContext {
             skipped_files,
             skipped_size,
             cv_metadata_epoch: None,
+            message: None,
         })
     }
 
@@ -521,7 +534,7 @@ impl PlannerContext {
         transfer_job_info(job, &mount, &self.client_conf)
     }
 
-    async fn get_status(&self, path: &Path, mount: &MountInfo) -> FsResult<FileStatus> {
+    pub(crate) async fn get_status(&self, path: &Path, mount: &MountInfo) -> FsResult<FileStatus> {
         let start = Instant::now();
         if path.is_cv() {
             let result = self.master_fs.get_status(path).await;
@@ -538,7 +551,7 @@ impl PlannerContext {
         }
     }
 
-    async fn get_optional_status(
+    pub(crate) async fn get_optional_status(
         &self,
         path: &Path,
         mount: &MountInfo,
@@ -550,7 +563,7 @@ impl PlannerContext {
         }
     }
 
-    async fn list_stream(&self, path: &Path, mount: &MountInfo) -> FsResult<ListStream> {
+    pub(crate) async fn list_stream(&self, path: &Path, mount: &MountInfo) -> FsResult<ListStream> {
         let start = Instant::now();
         if path.is_cv() {
             let result = self
@@ -615,7 +628,7 @@ impl TransferPlanner {
         transfer_defaults: LoadTransferDefaults,
     ) -> Self {
         Self {
-            registry: PlannerRegistry::with_load_export(),
+            registry: PlannerRegistry::with_builtin(),
             context: Arc::new(PlannerContext::new(
                 master_fs,
                 factory,
@@ -798,12 +811,9 @@ pub(crate) fn matches_load_export_mount(
     target: &Path,
     mount: &MountInfo,
 ) -> bool {
-    let (ufs, cv) = if kind == TransferKind::Load {
-        (source, target)
-    } else if kind == TransferKind::Export {
-        (target, source)
-    } else {
-        return false;
+    let (ufs, cv) = match kind {
+        TransferKind::Load | TransferKind::Resync => (source, target),
+        TransferKind::Export => (target, source),
     };
     Path::has_prefix(ufs.display_path(), &mount.ufs_path)
         && Path::has_prefix(cv.display_path(), &mount.cv_path)
@@ -1010,7 +1020,7 @@ pub(crate) fn append_relative_path(
     Ok(Path::from_str(target)?)
 }
 
-fn transfer_command(job: &TransferJobRecord) -> FsResult<TransferCommand> {
+pub(crate) fn transfer_command(job: &TransferJobRecord) -> FsResult<TransferCommand> {
     serde_json::from_str(&job.command_json).map_err(|_| {
         FsError::common(format!(
             "Stored transfer command for job {} is invalid",

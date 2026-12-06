@@ -460,6 +460,7 @@ impl ProtoUtils {
             .filter_map(|&code| match TransferKindProto::from_i32(code)? {
                 TransferKindProto::TransferLoad => Some(TransferKind::Load),
                 TransferKindProto::TransferExport => Some(TransferKind::Export),
+                TransferKindProto::TransferResync => Some(TransferKind::Resync),
             })
             .collect();
         types.sort_unstable_by_key(|kind| i32::from(*kind));
@@ -721,6 +722,8 @@ impl ProtoUtils {
             group: opts.group,
             sync_ufs_meta: opts.sync_ufs_meta,
             ufs_len: opts.ufs_len,
+            expected_ufs_mtime: opts.expected_ufs_mtime,
+            expected_len: opts.expected_len,
         }
     }
 
@@ -738,6 +741,8 @@ impl ProtoUtils {
             group: opts.group,
             sync_ufs_meta: opts.sync_ufs_meta,
             ufs_len: opts.ufs_len,
+            expected_ufs_mtime: opts.expected_ufs_mtime,
+            expected_len: opts.expected_len,
         }
     }
 

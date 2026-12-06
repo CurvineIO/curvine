@@ -1312,14 +1312,69 @@ impl MasterFilesystem {
             && last_inode.is_none()
             && !opts.sync_ufs_meta
             && opts.storage_policy.ttl_action == TtlAction::Delete;
-        let inp = if last_inode.is_some() {
+        let inp = if let Some(inode) = last_inode.as_ref() {
             if flags.overwrite() {
+                if opts.sync_ufs_meta {
+                    // A resync plan comes from a directory listing that can be
+                    // minutes old. Re-check under the lock: an inode that
+                    // started writing, has a local version the journal has not
+                    // exported yet, is shared by another name, or no longer
+                    // carries the snapshot the plan was built from, must keep
+                    // its blocks.
+                    let file = inode.as_file_ref()?;
+                    if file.nlink() > 1 {
+                        return err_box!(
+                            "refusing a resync overwrite of {}: the inode has {} links",
+                            inp.path(),
+                            file.nlink()
+                        );
+                    }
+                    if !file.is_complete() || file.storage_policy.ufs_mtime == 0 {
+                        return err_box!(
+                            "refusing a resync overwrite of {}: the Curvine inode is \
+                             still being written or has an unexported version",
+                            inp.path()
+                        );
+                    }
+                    if let Some(expected) = opts.expected_ufs_mtime {
+                        if file.storage_policy.ufs_mtime != expected {
+                            return err_box!(
+                                "refusing a resync overwrite of {}: the UFS snapshot \
+                                 changed (have {}, planned {})",
+                                inp.path(),
+                                file.storage_policy.ufs_mtime,
+                                expected
+                            );
+                        }
+                    }
+                    if let Some(expected) = opts.expected_len {
+                        if file.len != expected {
+                            return err_box!(
+                                "refusing a resync overwrite of {}: the length changed \
+                                 (have {}, planned {})",
+                                inp.path(),
+                                file.len,
+                                expected
+                            );
+                        }
+                    }
+                }
                 self.truncate(&mut fs_dir, &inp, opts)?;
             } else {
                 return err_ext!(FsError::file_exists(inp.path()));
             }
             inp
         } else {
+            // A rewrite planned to replace an existing inode. If it vanished
+            // (deleted or renamed since the listing), creating a fresh inode
+            // would drop the expected-snapshot check and could shadow whatever
+            // now occupies the path; make the walk re-plan instead.
+            if opts.sync_ufs_meta && flags.overwrite() && opts.expected_ufs_mtime.is_some() {
+                return err_box!(
+                    "refusing a resync overwrite of {}: the planned inode is gone; re-run the resync",
+                    inp.path()
+                );
+            }
             fs_dir.create_file(inp, opts)?
         };
 
