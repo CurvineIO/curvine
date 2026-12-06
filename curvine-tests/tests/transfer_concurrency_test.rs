@@ -13,8 +13,9 @@
 // limitations under the License.
 
 //! Cluster-wide adaptive concurrency, end to end on a MiniCluster: three
-//! workers sync with the controller in the embedded transfer service and a
-//! load job runs under a budget of one file.
+//! workers sync with the controller in the embedded transfer service, and a
+//! load job and a mount resync that loads its entries run under a budget of
+//! one file.
 
 #![recursion_limit = "256"]
 
@@ -44,13 +45,18 @@ where
     }
 }
 
-async fn mount_with_files(fs: &UnifiedFileSystem, ufs_base: &str, dir: &str) -> (Path, Path) {
+async fn mount_with_files(
+    fs: &UnifiedFileSystem,
+    ufs_base: &str,
+    dir: &str,
+    write_type: WriteType,
+) -> (Path, Path) {
     let ufs_dir = Path::from_str(format!("{ufs_base}/{dir}")).unwrap();
     let cv_dir = Path::from_str(format!("/{dir}")).unwrap();
     // A local directory stands in for the object store. Naming an egress
     // group puts its tasks under the cluster-wide budget all the same.
     let opts = MountOptionsBuilder::new()
-        .write_type(WriteType::CacheMode)
+        .write_type(write_type)
         .add_property("transfer.egress_group", "default")
         .build();
     let ufs = UfsFileSystem::new(&ufs_dir, opts.add_properties.clone(), None).unwrap();
@@ -64,6 +70,65 @@ async fn mount_with_files(fs: &UnifiedFileSystem, ufs_base: &str, dir: &str) -> 
     }
     fs.mount(&ufs_dir, &cv_dir, opts).await.unwrap();
     (ufs_dir, cv_dir)
+}
+
+/// Submit `command` to a paused controller, check that nothing of it runs,
+/// then resume and check that every file under `cv_dir` is loaded.
+async fn held_while_paused_then_loaded(
+    transfer: &TransferClient,
+    fs: &UnifiedFileSystem,
+    command: TransferCommand,
+    cv_dir: &Path,
+) {
+    let set_paused = |paused| async move {
+        transfer
+            .concurrency(TransferConcurrencyRequest {
+                paused: Some(paused),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    };
+
+    // Paused: the job is planned but nothing is dispatched.
+    assert_eq!(set_paused(true).await.paused, Some(true));
+    let job = transfer.submit(command).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let held = transfer.status_summary(&job.job_id).await.unwrap();
+    assert!(
+        !TransferState::from(held.state).is_terminal(),
+        "a paused controller must hold the job, got {:?}",
+        TransferState::from(held.state)
+    );
+    assert_eq!(held.progress.loaded_size, 0);
+    let status = transfer
+        .concurrency(TransferConcurrencyRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(status.used_bytes, Some(0));
+
+    // Resumed: it completes. That the budget of one file is kept while it
+    // runs is what the unit tests of the controller, the scheduler and the
+    // worker's gates check; twelve local 2 MiB copies are over too quickly
+    // to observe from here.
+    assert_eq!(set_paused(false).await.paused, Some(false));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let job = transfer.status_summary(&job.job_id).await.unwrap();
+        let state = TransferState::from(job.state);
+        if state.is_terminal() {
+            assert_eq!(state, TransferState::Completed);
+            break;
+        }
+        assert!(Instant::now() < deadline, "the job did not finish");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for index in 0..FILES {
+        let path = Path::from_str(format!("{}/file-{index:02}", cv_dir.full_path())).unwrap();
+        let file = fs.cv().get_status(&path).await.unwrap();
+        assert_eq!(file.len, FILE_LEN as i64);
+        assert!(file.is_complete);
+    }
 }
 
 fn load_command(source: &Path, target: &Path) -> TransferCommand {
@@ -84,7 +149,7 @@ fn load_command(source: &Path, target: &Path) -> TransferCommand {
 }
 
 #[test]
-fn a_load_runs_under_the_cluster_wide_budget() {
+fn loads_run_under_the_cluster_wide_budget() {
     let testing = Testing::builder()
         .workers(3)
         .mutate_conf(|conf| {
@@ -125,63 +190,23 @@ fn a_load_runs_under_the_cluster_wide_budget() {
         assert_eq!(status.target_bytes, Some(FILE_LEN as i64));
         assert_eq!(status.conflict, Some(false));
 
-        let (ufs_dir, cv_dir) = mount_with_files(&fs, &ufs_base, "gac_load").await;
+        let (ufs_dir, cv_dir) =
+            mount_with_files(&fs, &ufs_base, "gac_load", WriteType::CacheMode).await;
+        held_while_paused_then_loaded(&transfer, &fs, load_command(&ufs_dir, &cv_dir), &cv_dir)
+            .await;
 
-        // Paused: the job is planned but nothing is dispatched.
-        let paused = transfer
-            .concurrency(TransferConcurrencyRequest {
-                paused: Some(true),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        assert_eq!(paused.paused, Some(true));
-        let job = transfer
-            .submit(load_command(&ufs_dir, &cv_dir))
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let held = transfer.status_summary(&job.job_id).await.unwrap();
-        assert!(
-            !TransferState::from(held.state).is_terminal(),
-            "a paused controller must hold the job, got {:?}",
-            TransferState::from(held.state)
-        );
-        assert_eq!(held.progress.loaded_size, 0);
-        let status = transfer.concurrency(read()).await.unwrap();
-        assert_eq!(status.used_bytes, Some(0));
+        // A mount resync that loads the entries it creates copies the same
+        // data, so the budget holds it the same way.
+        let (ufs_dir, cv_dir) =
+            mount_with_files(&fs, &ufs_base, "gac_resync", WriteType::FsMode).await;
+        let resync =
+            TransferCommand::resync(ufs_dir.clone_uri(), cv_dir.clone_uri(), false, "test")
+                .with_load(true);
+        held_while_paused_then_loaded(&transfer, &fs, resync, &cv_dir).await;
 
-        // Resumed: it completes. That the budget of one file is kept while
-        // it runs is what the unit tests of the controller, the scheduler and
-        // the worker's gates check; twelve local 2 MiB copies are over too
-        // quickly to observe from here.
-        transfer
-            .concurrency(TransferConcurrencyRequest {
-                paused: Some(false),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            let job = transfer.status_summary(&job.job_id).await.unwrap();
-            let state = TransferState::from(job.state);
-            if state.is_terminal() {
-                assert_eq!(state, TransferState::Completed);
-                break;
-            }
-            assert!(Instant::now() < deadline, "the load did not finish");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
         let status = transfer.concurrency(read()).await.unwrap();
         assert_eq!(status.paused, Some(false));
         assert_eq!(status.workers, Some(3));
-        for index in 0..FILES {
-            let path = Path::from_str(format!("{}/file-{index:02}", cv_dir.full_path())).unwrap();
-            let file = fs.cv().get_status(&path).await.unwrap();
-            assert_eq!(file.len, FILE_LEN as i64);
-            assert!(file.is_complete);
-        }
 
         // Limits change at runtime.
         let updated = transfer

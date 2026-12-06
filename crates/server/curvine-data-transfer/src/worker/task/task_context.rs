@@ -34,11 +34,11 @@ pub(super) enum TaskMetering {
 }
 
 impl TaskMetering {
-    /// A resync task is admitted on a count slot alone, whatever it copies.
-    /// A task whose UFS traffic crosses the shared egress spends from the
+    /// A task that copies nothing is admitted on a count slot alone. A task
+    /// whose UFS traffic crosses the shared egress spends from the
     /// cluster-wide budget when the worker is under one.
-    pub(super) fn decide(resync: bool, managed: bool, uses_egress: bool) -> Self {
-        if resync {
+    pub(super) fn decide(copies_data: bool, managed: bool, uses_egress: bool) -> Self {
+        if !copies_data {
             Self::Unmetered
         } else if managed && uses_egress {
             Self::Budget

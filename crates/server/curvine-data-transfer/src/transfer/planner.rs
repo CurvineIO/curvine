@@ -152,6 +152,13 @@ pub trait TransferPlannerPlugin: Send + Sync {
         Ok(None)
     }
 
+    /// Whether tasks of one job can differ in being priced. When they cannot,
+    /// a batch the budget has stopped is left Pending without pricing the
+    /// rest of it.
+    fn task_prices_differ(&self) -> bool {
+        false
+    }
+
     /// Prepare a payload encoder once per batch. New kinds use the job's spec
     /// version and the task's opaque spec bytes in the protobuf envelope.
     fn prepare_task_payload(
@@ -689,6 +696,10 @@ impl TransferPlanner {
         self.registry
             .get(job.kind)?
             .prepare_task_pricer(job, &self.context)
+    }
+
+    pub(crate) fn task_prices_differ(&self, kind: TransferKind) -> FsResult<bool> {
+        Ok(self.registry.get(kind)?.task_prices_differ())
     }
 
     pub(crate) fn task_type(&self, kind: TransferKind) -> FsResult<TransferKind> {

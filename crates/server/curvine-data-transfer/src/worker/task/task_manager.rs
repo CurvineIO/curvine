@@ -750,12 +750,11 @@ impl TaskManager {
         let report_pending = self.terminal_report_pending.clone();
         let recovery_sender = self.terminal_recovery.sender();
         let stopped = self.terminal_recovery.stopped();
-        // Decided once, here; the progress feeds follow the same decision. A
-        // resync task is admitted on a count slot alone: its planner sets no
-        // price, so the scheduler never charged the budget for it, and that
-        // includes the copies a resync with `--load` makes.
+        // Decided once, here; the progress feeds follow the same decision.
+        // The plugin and the job's planner agree on which tasks copy data:
+        // the scheduler charged the budget for exactly those.
         let metering = TaskMetering::decide(
-            envelope.task_kind == TransferKind::Resync,
+            plugin.copies_data(&context.info),
             self.managed.is_some(),
             task_uses_egress(&context.info),
         );
@@ -1714,7 +1713,10 @@ mod tests {
         assert_eq!(running.get_state(), WorkerTaskState::Loading);
     }
 
-    struct ResyncTestPlugin;
+    /// A resync-kind plugin whose tasks all copy data, or all do not.
+    struct ResyncTestPlugin {
+        copies_data: bool,
+    }
 
     impl JobPlugin for ResyncTestPlugin {
         fn task_kinds(&self) -> Vec<TransferKind> {
@@ -1729,6 +1731,10 @@ mod tests {
             ResourceClass::Cpu
         }
 
+        fn copies_data(&self, _task: &TransferTaskInfo) -> bool {
+            self.copies_data
+        }
+
         fn create_executor(
             &self,
             _task: Arc<TaskContext>,
@@ -1738,18 +1744,18 @@ mod tests {
         }
     }
 
-    /// Under the cluster-wide budget a resync task runs with both gates
-    /// closed, holds no quota, and leaves no goodput sample behind, even when
-    /// it copies from a UFS.
-    #[test]
-    fn a_resync_task_runs_outside_the_cluster_wide_budget() {
+    /// A worker under the cluster-wide budget with both gates closed, running
+    /// one resync-kind task from an object store, with a goodput sample
+    /// already recorded under the task's key.
+    fn managed_resync_submission(
+        copies_data: bool,
+    ) -> (TaskManager, Arc<ManagedAdmission>, Arc<TaskContext>) {
         let rt = Arc::new(AsyncRuntime::single());
         let conf = ClusterConf::default();
         let mut manager = TaskManager::with_rt(rt, &conf, "session").unwrap();
         let mut registry = JobRegistry::new();
-        registry.register(ResyncTestPlugin).unwrap();
+        registry.register(ResyncTestPlugin { copies_data }).unwrap();
         manager.registry = Arc::new(registry);
-        // Gates start closed: a task that asked for quota would wait forever.
         let admission = Arc::new(ManagedAdmission::new(i64::MAX, false));
         manager.inflight_gate = Some(admission.bytes.clone());
         manager.managed = Some(admission.clone());
@@ -1759,11 +1765,18 @@ mod tests {
         assert!(super::task_uses_egress(&submitted));
         let key = sample_key(&submitted);
         manager.sampled_bytes.lock().unwrap().insert(key, 7);
-
         manager
             .submit_task_with_kind(TransferKind::Resync, submitted)
             .unwrap();
         let context = manager.tasks.map().get("task").unwrap().value().clone();
+        (manager, admission, context)
+    }
+
+    /// A task that copies nothing runs with both gates closed, holds no
+    /// quota, and leaves no goodput sample behind.
+    #[test]
+    fn a_task_that_copies_nothing_runs_outside_the_cluster_wide_budget() {
+        let (manager, admission, context) = managed_resync_submission(false);
         assert_eq!(context.metering(), TaskMetering::Unmetered);
         assert_eq!(admission.queued_bytes.load(Ordering::Acquire), 0);
         assert_eq!(admission.live().max(), (0, 0));
@@ -1778,6 +1791,28 @@ mod tests {
         }
         assert_eq!(admission.released_tasks.load(Ordering::Acquire), 0);
         assert_eq!(admission.bytes.snapshot().completed_bytes, 0);
+    }
+
+    /// The same task, when it copies data, waits for quota like a load.
+    #[test]
+    fn a_resync_task_that_copies_data_waits_for_quota() {
+        let (manager, admission, context) = managed_resync_submission(true);
+        assert_eq!(context.metering(), TaskMetering::Budget);
+        let (bytes, streams) = admission.live().max();
+        assert!(bytes > 0 && streams > 0);
+        assert_eq!(admission.queued_bytes.load(Ordering::Acquire), bytes);
+        // The gates are closed, so it has not run to its completion flush.
+        thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(manager.sampled_bytes.lock().unwrap().len(), 1);
+        assert_eq!(admission.released_tasks.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_copying_task_outside_the_budget_answers_to_the_local_gate() {
+        // Not across the egress, or on a worker under no cluster-wide budget.
+        assert_eq!(TaskMetering::decide(true, true, false), TaskMetering::Gate);
+        assert_eq!(TaskMetering::decide(true, false, true), TaskMetering::Gate);
+        assert_eq!(TaskMetering::decide(true, true, true), TaskMetering::Budget);
     }
 
     #[test]
@@ -2232,7 +2267,7 @@ mod progress_feed_tests {
         let budget = store.insert(task("budget"));
         budget.set_metering(TaskMetering::Budget);
         let local = store.insert(task("local"));
-        // A resync with `--load` copies from the UFS without holding quota.
+        // A task that copies nothing, such as a metadata-only resync task.
         let resync = store.insert(task("resync"));
         resync.set_metering(TaskMetering::Unmetered);
         for ctx in [&budget, &local, &resync] {
@@ -2257,26 +2292,6 @@ mod progress_feed_tests {
         feed_task_progress(&gate, &store, &sampled, false);
         assert_eq!(gate.snapshot().completed_bytes, 0);
         assert!(sampled.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_resync_task_is_outside_the_budget_and_the_gate() {
-        // Whatever the worker runs under and whatever paths the task has.
-        for managed in [false, true] {
-            for uses_egress in [false, true] {
-                assert_eq!(
-                    TaskMetering::decide(true, managed, uses_egress),
-                    TaskMetering::Unmetered
-                );
-            }
-        }
-        assert_eq!(
-            TaskMetering::decide(false, true, true),
-            TaskMetering::Budget
-        );
-        // Outside the budget a task answers to the worker's own gate.
-        assert_eq!(TaskMetering::decide(false, true, false), TaskMetering::Gate);
-        assert_eq!(TaskMetering::decide(false, false, true), TaskMetering::Gate);
     }
 }
 
