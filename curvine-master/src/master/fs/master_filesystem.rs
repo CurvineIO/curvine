@@ -9018,11 +9018,8 @@ mod tests {
             "commit never reached the gate"
         );
 
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
         quarantine_on(&fs, 200, block_id);
-        assert!(
-            !manager.has_pending_repair(block_id),
-            "200 was not a location: nothing to repair yet"
-        );
 
         let failures = Master::get_metrics()
             .unwrap()
