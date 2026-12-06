@@ -247,17 +247,25 @@ pub trait TransferStore: Send + Sync + 'static {
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool>;
 
     /// Start the attempts of one dispatch batch; `result[i]` answers `starts[i]`
-    /// exactly as `start_task_attempt` would, applied in order, so a task that
-    /// cannot start does not affect the others. On `Err` the caller must assume
-    /// that any subset of the attempts started.
+    /// exactly as `start_task_attempt` would, applied in order. A start that
+    /// fails or cannot happen does not keep the others from starting, so the
+    /// caller knows which attempts are Running and must be submitted.
     ///
     /// Backends that override this start all attempts of a job in one
     /// transaction, under one lock of the job row.
-    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> FsResult<Vec<bool>> {
+    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> Vec<FsResult<bool>> {
         starts
             .into_iter()
             .map(|start| self.start_task_attempt(start))
             .collect()
+    }
+
+    /// How many reports one `update_task_reports` call may take. A reporter
+    /// waits for its whole batch, so a store that applies reports one
+    /// transaction at a time answers 1 and a store that applies a batch in one
+    /// transaction answers the size of that batch.
+    fn report_batch_size(&self) -> usize {
+        1
     }
 
     /// Apply queued reports; `result[i]` answers `reports[i]` exactly as

@@ -945,6 +945,10 @@ fn outcomes(results: Vec<curvine_error::FsResult<bool>>) -> Vec<Result<bool, Str
         .collect()
 }
 
+fn started(results: Vec<curvine_error::FsResult<bool>>) -> Vec<bool> {
+    results.into_iter().map(Result::unwrap).collect()
+}
+
 /// Reports that cover every way the single-report path answers: progress,
 /// completion with a result, replays, fenced attempts, a late result, another
 /// run, unknown and never-started tasks, a stale report after completion and
@@ -1080,14 +1084,15 @@ fn postgres_batch_reports_match_single_reports() {
     assert!(tasks[3].result_json.contains("ref://late"));
 }
 
-/// Make every update of the named task row fail inside PostgreSQL.
-fn reject_task_updates(url: &str, task_id: &str) {
+/// Make every update of the task rows that match `condition` fail inside
+/// PostgreSQL. The trigger sees unqualified names through the search_path.
+fn reject_task_updates(url: &str, condition: &str) {
     admin_client(url)
         .unwrap()
         .batch_execute(&format!(
             "create function reject_task_update() returns trigger language plpgsql as $$
              begin
-                 if new.task_id = '{task_id}' then
+                 if {condition} then
                      raise exception 'task row is not writable';
                  end if;
                  return new;
@@ -1111,9 +1116,8 @@ fn postgres_batch_reports_confine_a_failing_report() {
         .map(|index| attempt_start(&first_lease, &format!("task-{index}")))
         .chain([attempt_start(&second_lease, "task-0")])
         .collect();
-    assert_eq!(store.start_task_attempts(starts).unwrap(), [true; 4]);
-    // The trigger sees unqualified names through the store's search_path.
-    reject_task_updates(&url, "task-1");
+    assert_eq!(started(store.start_task_attempts(starts)), [true; 4]);
+    reject_task_updates(&url, "new.task_id = 'task-1'");
 
     let results = store.update_task_reports(vec![
         task_report(&first_job, "task-0", TransferTaskState::Completed, 10, 10),
@@ -1196,7 +1200,7 @@ fn postgres_batch_attempt_start_answers_each_task() {
         .into_iter()
         .map(|start| store.start_task_attempt(start).unwrap())
         .collect();
-    let batch = store.start_task_attempts(script(&batch_lease)).unwrap();
+    let batch = started(store.start_task_attempts(script(&batch_lease)));
 
     assert_eq!(batch, single);
     assert_eq!(
@@ -1284,7 +1288,7 @@ fn postgres_batch_attempt_start_keeps_each_task_on_its_worker() {
         .into_iter()
         .map(|start| store.start_task_attempt(start).unwrap())
         .collect();
-    let batch = store.start_task_attempts(script(&batch_lease)).unwrap();
+    let batch = started(store.start_task_attempts(script(&batch_lease)));
 
     assert_eq!(batch, single);
     assert_eq!(batch.iter().filter(|started| **started).count(), TASKS - 1);
@@ -1327,7 +1331,7 @@ fn postgres_report_writer_answers_every_reporter_when_the_batch_fails() {
         .map(|index| attempt_start(&lease, &format!("task-{index}")))
         .collect();
     assert_eq!(
-        store.start_task_attempts(starts).unwrap(),
+        started(store.start_task_attempts(starts)),
         [true; REPORTERS]
     );
     let mut admin = admin_client(&url).unwrap();
@@ -1402,4 +1406,143 @@ fn postgres_report_writer_answers_every_reporter_when_the_batch_fails() {
     drop(service);
     drop(store);
     drop(schema);
+}
+
+#[test]
+fn postgres_batch_attempt_start_confines_a_failing_job() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping batch start failure test");
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let (good_job, good_lease) = planned_job(&store, "start-good", 2);
+    let (bad_job, bad_lease) = planned_job(&store, "start-bad", 2);
+    reject_task_updates(&url, &format!("new.job_id = '{}'", bad_job.job_id));
+
+    let results = outcomes(store.start_task_attempts(vec![
+        attempt_start(&bad_lease, "task-0"),
+        attempt_start(&good_lease, "task-0"),
+        attempt_start(&bad_lease, "task-1"),
+        attempt_start(&good_lease, "task-1"),
+    ]));
+
+    for failed in [&results[0], &results[2]] {
+        assert!(
+            failed
+                .as_ref()
+                .is_err_and(|err| err.contains("task row is not writable")),
+            "{results:?}"
+        );
+    }
+    assert_eq!(
+        (&results[1], &results[3]),
+        (&Ok(true), &Ok(true)),
+        "the caller learns which attempts are Running although another start failed"
+    );
+    let states = |job| -> Vec<_> {
+        job_outcome(&store, job)
+            .2
+            .iter()
+            .map(|task| task.state)
+            .collect()
+    };
+    assert_eq!(states(&good_job), [TransferTaskState::Running; 2]);
+    assert_eq!(states(&bad_job), [TransferTaskState::Pending; 2]);
+}
+
+/// Index scans of the primary key of `transfer_tasks`, and task rows read
+/// through its other indexes, as published by the backends that have exited.
+fn task_index_reads(url: &str, schema: &str) -> (i64, i64) {
+    let row = admin_client(url)
+        .unwrap()
+        .query_one(
+            "select coalesce(sum(idx_scan) filter (where indexrelname = 'transfer_tasks_pkey'), 0)::bigint,
+                    coalesce(sum(idx_tup_read) filter (where indexrelname <> 'transfer_tasks_pkey'), 0)::bigint
+             from pg_stat_user_indexes where schemaname = $1 and relname = 'transfer_tasks'",
+            &[&schema],
+        )
+        .unwrap();
+    (row.get(0), row.get(1))
+}
+
+/// Open a store whose backend `close_store` can wait for.
+fn named_store(url: &str) -> (PostgresTransferStore, String) {
+    let name = format!("curvine-stats-{}", uuid::Uuid::new_v4().simple());
+    let store = PostgresTransferStore::open(&format!("{url}&application_name={name}")).unwrap();
+    (store, name)
+}
+
+/// Close the store and wait until its backend has exited, which is when
+/// PostgreSQL publishes the index statistics of that backend.
+fn close_store(url: &str, (store, name): (PostgresTransferStore, String)) {
+    drop(store);
+    let mut admin = admin_client(url).unwrap();
+    for _ in 0..400 {
+        let open: i64 = admin
+            .query_one(
+                "select count(*) from pg_stat_activity where application_name = $1",
+                &[&name],
+            )
+            .unwrap()
+            .get(0);
+        if open == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("PostgreSQL backend {name} did not exit");
+}
+
+#[test]
+fn postgres_batches_probe_the_primary_key_of_a_job_the_statistics_do_not_know() {
+    let Some((url, schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping batch plan test");
+        return;
+    };
+    const KNOWN_TASKS: usize = 300;
+    const UNKNOWN_TASKS: usize = 400;
+    const BATCH: usize = 64;
+    let setup = named_store(&url);
+    let mut admin = admin_client(&url).unwrap();
+    // The statistics describe three jobs. The fourth job arrives afterwards
+    // and autovacuum must not analyse it behind the test's back, so the
+    // planner expects no row at all for it.
+    admin
+        .batch_execute("alter table transfer_tasks set (autovacuum_enabled = false)")
+        .unwrap();
+    for index in 0..3 {
+        planned_job(&setup.0, &format!("stats-known-{index}"), KNOWN_TASKS);
+    }
+    admin.batch_execute("analyze transfer_tasks").unwrap();
+    let (job, lease) = planned_job(&setup.0, "stats-unknown", UNKNOWN_TASKS);
+    close_store(&url, setup);
+    let before = task_index_reads(&url, &schema.name);
+
+    let batch = named_store(&url);
+    let starts = (0..BATCH)
+        .map(|index| attempt_start(&lease, &format!("task-{index}")))
+        .collect();
+    assert_eq!(started(batch.0.start_task_attempts(starts)), [true; BATCH]);
+    let reports = (0..BATCH)
+        .map(|index| {
+            let task_id = format!("task-{index}");
+            task_report(&job, &task_id, TransferTaskState::Completed, 10, 10)
+        })
+        .collect();
+    assert_eq!(
+        outcomes(batch.0.update_task_reports(reports)),
+        vec![Ok(true); BATCH]
+    );
+    close_store(&url, batch);
+
+    let after = task_index_reads(&url, &schema.name);
+    let (key_probes, other_rows) = (after.0 - before.0, after.1 - before.1);
+    assert!(
+        key_probes >= 2 * BATCH as i64,
+        "each task of both batches is one primary-key probe, saw {key_probes}"
+    );
+    assert!(
+        other_rows < UNKNOWN_TASKS as i64,
+        "the batches read {other_rows} task rows through another index: a probe scanned the job"
+    );
 }

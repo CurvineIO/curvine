@@ -53,6 +53,9 @@ pub struct PostgresTransferStore {
 }
 
 impl PostgresTransferStore {
+    /// Reports that `update_task_reports` applies in one transaction per job.
+    pub(super) const REPORT_BATCH_SIZE: usize = 256;
+
     pub fn open(url: &str) -> FsResult<Self> {
         let (config, root_cert_path) = postgres_config(url)?;
         let tls = postgres_tls_connector(root_cert_path)?;
@@ -617,15 +620,23 @@ struct LockedTask {
 /// Rewrite several locked task rows in one statement: the batch form of
 /// `update_task`.
 ///
-/// The rows are addressed by the row ids `select_tasks_for_update` returned,
-/// so each one is a direct fetch. A join on the key columns is planned from
-/// table statistics, and while those are missing or do not know the job yet
-/// it reads every task row of the job for each batch.
-fn update_tasks(conn: &mut impl GenericClient, tasks: &[(&LockedTask, bool)]) -> FsResult<()> {
+/// The rows are fetched by the row ids `select_tasks_for_update` returned.
+/// The key columns are only rechecked, with a comparison no index serves, so
+/// the planner cannot join on them instead: with statistics that do not know
+/// the job, that join reads every task row of the job. The recheck also keeps
+/// a row id from matching a row of another table of an inheritance tree.
+fn update_tasks(
+    conn: &mut impl GenericClient,
+    job_id: &str,
+    run_id: u64,
+    tasks: &[(&LockedTask, bool)],
+) -> FsResult<()> {
     if tasks.is_empty() {
         return Ok(());
     }
+    let run_id = db_u64(run_id)?;
     let mut row_ids = Vec::with_capacity(tasks.len());
+    let mut task_ids = Vec::with_capacity(tasks.len());
     let mut states = Vec::with_capacity(tasks.len());
     let mut attempt_ids = Vec::with_capacity(tasks.len());
     let mut worker_ids = Vec::with_capacity(tasks.len());
@@ -637,6 +648,7 @@ fn update_tasks(conn: &mut impl GenericClient, tasks: &[(&LockedTask, bool)]) ->
     for (task, write_result) in tasks {
         let record = &task.record;
         row_ids.push(task.row_id.as_str());
+        task_ids.push(record.task_id.as_str());
         states.push(record.state as i32);
         attempt_ids.push(db_u64(record.attempt_id)?);
         worker_ids.push(i64::from(record.worker_id));
@@ -654,13 +666,19 @@ fn update_tasks(conn: &mut impl GenericClient, tasks: &[(&LockedTask, bool)]) ->
                  stale_deadline_at = v.stale_deadline_at, record_json = v.record_json,
                  updated_at = v.updated_at,
                  result_json = coalesce(v.result_json, t.result_json)
-             from unnest($1::text[], $2::int4[], $3::int8[], $4::int8[], $5::text[],
-                         $6::int8[], $7::text[], $8::int8[], $9::text[])
-                  as v(row_id, state, attempt_id, worker_id, worker_session_id,
+             from unnest($3::text[], $4::text[], $5::int4[], $6::int8[], $7::int8[],
+                         $8::text[], $9::int8[], $10::text[], $11::int8[], $12::text[])
+                  as v(row_id, task_id, state, attempt_id, worker_id, worker_session_id,
                        stale_deadline_at, record_json, updated_at, result_json)
-             where t.ctid = v.row_id::tid",
+             where t.ctid = v.row_id::tid
+               and t.job_id is not distinct from $1
+               and t.run_id is not distinct from $2
+               and t.task_id is not distinct from v.task_id",
             &[
+                &job_id,
+                &run_id,
                 &row_ids,
+                &task_ids,
                 &states,
                 &attempt_ids,
                 &worker_ids,
@@ -831,14 +849,28 @@ fn select_task_for_update(
     .transpose()
 }
 
+/// Plan the following statements of this transaction without looking at their
+/// parameter values.
+///
+/// With the values, a job that the table statistics do not know yet is
+/// estimated at no rows at all. Every index that starts with the job then
+/// costs the same, and the planner may answer a primary-key probe from another
+/// one by reading every task row of the job. Without the values the job is
+/// costed like an average job and the primary key wins.
+fn plan_without_parameter_values(tx: &mut Transaction<'_>) -> FsResult<()> {
+    tx.batch_execute("set local plan_cache_mode = force_generic_plan")
+        .map_err(postgres_err)
+}
+
 /// Lock and read the named task rows of one job run. The caller holds the job
 /// row lock: every transaction that locks several task rows of a job takes
 /// that lock first, so these transactions cannot deadlock on the task rows.
-/// A row that fails to decode is returned as its own error and only fails the
-/// batch items that refer to it.
+/// A row that fails to decode is returned as its own error, so that it only
+/// fails the batch items that refer to it.
 ///
-/// The lateral subquery makes every task one primary-key probe, the plan of
-/// `select_task_for_update`, whatever the planner knows about the table.
+/// The lateral subquery makes every task one probe with the predicate of
+/// `select_task_for_update`. The caller must have called
+/// `plan_without_parameter_values`, or the probe may not use the primary key.
 fn select_tasks_for_update(
     conn: &mut impl GenericClient,
     job_id: &str,
@@ -1974,15 +2006,21 @@ impl TransferStore for PostgresTransferStore {
         })
     }
 
-    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> FsResult<Vec<bool>> {
-        let mut started = vec![false; starts.len()];
+    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> Vec<FsResult<bool>> {
+        let mut results: Vec<FsResult<bool>> = starts.iter().map(|_| Ok(false)).collect();
         for (positions, group) in group_by_job(starts, |start| &start.job_id) {
-            let group_started = self.transaction(|tx| start_job_attempts(tx, group))?;
-            for (position, value) in positions.into_iter().zip(group_started) {
-                started[position] = value;
+            let started = self
+                .transaction(|tx| start_job_attempts(tx, group))
+                .unwrap_or_else(|err| repeat_store_error(&err, positions.len()));
+            for (position, result) in positions.into_iter().zip(started) {
+                results[position] = result;
             }
         }
-        Ok(started)
+        results
+    }
+
+    fn report_batch_size(&self) -> usize {
+        Self::REPORT_BATCH_SIZE
     }
 
     fn update_task_reports(&self, reports: Vec<TransferTaskReport>) -> Vec<FsResult<bool>> {
@@ -1996,10 +2034,7 @@ impl TransferStore for PostgresTransferStore {
                 // The batch rolled back as a whole although the store answers.
                 // Applying each report alone confines a report that cannot be
                 // written to its own result.
-                Err(_) => group
-                    .into_iter()
-                    .map(|report| self.update_task_report(report))
-                    .collect(),
+                Err(_) => self.update_task_reports_singly(group),
             };
             for (position, result) in positions.into_iter().zip(applied) {
                 results[position] = result;
@@ -2009,12 +2044,39 @@ impl TransferStore for PostgresTransferStore {
     }
 }
 
-/// The same store failure for every one of `count` batch items. The wire codec
-/// keeps the kind and message, which is all a reporter observes of the error.
+impl PostgresTransferStore {
+    /// Apply each report in its own transaction. Once the store stops
+    /// answering, the remaining reports get that failure without being tried:
+    /// each attempt would wait for its own timeout while the reporters wait.
+    fn update_task_reports_singly(&self, reports: Vec<TransferTaskReport>) -> Vec<FsResult<bool>> {
+        let mut unavailable: Option<FsError> = None;
+        reports
+            .into_iter()
+            .map(|report| {
+                if let Some(err) = &unavailable {
+                    return Err(same_error(err));
+                }
+                let result = self.update_task_report(report);
+                if let Err(err) = &result {
+                    if is_store_unavailable_error(err) {
+                        unavailable = Some(same_error(err));
+                    }
+                }
+                result
+            })
+            .collect()
+    }
+}
+
+/// A second instance of a store failure, for another item of the same batch.
+/// The wire codec keeps the kind and message, which is all a caller observes.
+fn same_error(err: &FsError) -> FsError {
+    FsError::decode(err.encode())
+}
+
+/// The same store failure for every one of `count` batch items.
 pub(super) fn repeat_store_error<T>(err: &FsError, count: usize) -> Vec<FsResult<T>> {
-    (0..count)
-        .map(|_| Err(FsError::decode(err.encode())))
-        .collect()
+    (0..count).map(|_| Err(same_error(err))).collect()
 }
 
 /// Split batch items by job. Every group comes with the batch positions of its
@@ -2073,8 +2135,9 @@ fn begin_attempt(task: &mut TransferTaskRecord, start: TaskAttemptStart) -> bool
 fn start_job_attempts(
     tx: &mut Transaction<'_>,
     starts: Vec<TaskAttemptStart>,
-) -> FsResult<Vec<bool>> {
-    let mut started = vec![false; starts.len()];
+) -> FsResult<Vec<FsResult<bool>>> {
+    let mut started: Vec<FsResult<bool>> = starts.iter().map(|_| Ok(false)).collect();
+    plan_without_parameter_values(tx)?;
     let job_id = starts[0].job_id.clone();
     let Some(job) = select_job_by_id_for_update(tx, &job_id)? else {
         return Ok(started);
@@ -2089,18 +2152,23 @@ fn start_job_attempts(
     if task_ids.is_empty() {
         return Ok(started);
     }
-    let mut tasks = select_tasks_for_update(tx, &job_id, job.run_id, &task_ids, false)?
-        .into_iter()
-        .map(|(task_id, task)| Ok((task_id, (task?, false))))
-        .collect::<FsResult<HashMap<_, _>>>()?;
+    let mut tasks: HashMap<String, FsResult<(LockedTask, bool)>> =
+        select_tasks_for_update(tx, &job_id, job.run_id, &task_ids, false)?
+            .into_iter()
+            .map(|(task_id, task)| (task_id, task.map(|task| (task, false))))
+            .collect();
     for (slot, start) in started.iter_mut().zip(starts) {
         if !job_accepts_attempt(&job, &start) {
             continue;
         }
-        if let Some((task, changed)) = tasks.get_mut(&start.task_id) {
-            if begin_attempt(&mut task.record, start) {
-                *changed = true;
-                *slot = true;
+        match tasks.get_mut(&start.task_id) {
+            None => {}
+            Some(Err(err)) => *slot = Err(same_error(err)),
+            Some(Ok((task, changed))) => {
+                if begin_attempt(&mut task.record, start) {
+                    *changed = true;
+                    *slot = Ok(true);
+                }
             }
         }
     }
@@ -2108,10 +2176,12 @@ fn start_job_attempts(
     // does for a single start.
     let rows: Vec<_> = tasks
         .values()
-        .filter(|(_, changed)| *changed)
-        .map(|(task, _)| (task, true))
+        .filter_map(|task| match task {
+            Ok((task, true)) => Some((task, true)),
+            _ => None,
+        })
         .collect();
-    update_tasks(tx, &rows)?;
+    update_tasks(tx, &job_id, job.run_id, &rows)?;
     Ok(started)
 }
 
@@ -2182,6 +2252,7 @@ fn apply_job_reports(
     reports: &[TransferTaskReport],
 ) -> FsResult<Vec<FsResult<bool>>> {
     let mut results: Vec<FsResult<bool>> = reports.iter().map(|_| Ok(false)).collect();
+    plan_without_parameter_values(tx)?;
     let job_id = reports[0].job_id.as_str();
     let Some(mut job) = select_job_by_id_for_update(tx, job_id)? else {
         return Ok(results);
@@ -2205,7 +2276,7 @@ fn apply_job_reports(
         let task = match tasks.get_mut(&report.task_id) {
             None => continue,
             Some(Err(err)) => {
-                *slot = Err(FsError::decode(err.encode()));
+                *slot = Err(same_error(err));
                 continue;
             }
             Some(Ok(task)) => task,
@@ -2245,7 +2316,7 @@ fn apply_job_reports(
             ));
         }
     }
-    update_tasks(tx, &rows)?;
+    update_tasks(tx, job_id, job.run_id, &rows)?;
     update_job(tx, &job)?;
     Ok(results)
 }

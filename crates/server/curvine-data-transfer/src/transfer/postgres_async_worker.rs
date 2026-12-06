@@ -494,8 +494,14 @@ impl TransferStore for AsyncPostgresWorker {
         self.call(move |store| store.update_task_report(report))
     }
 
-    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> FsResult<Vec<bool>> {
-        self.call(move |store| store.start_task_attempts(starts))
+    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> Vec<FsResult<bool>> {
+        let count = starts.len();
+        self.call(move |store| Ok(store.start_task_attempts(starts)))
+            .unwrap_or_else(|err| repeat_store_error(&err, count))
+    }
+
+    fn report_batch_size(&self) -> usize {
+        PostgresTransferStore::REPORT_BATCH_SIZE
     }
 
     fn update_task_reports(&self, reports: Vec<TransferTaskReport>) -> Vec<FsResult<bool>> {
