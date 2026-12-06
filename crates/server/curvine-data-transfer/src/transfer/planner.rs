@@ -31,14 +31,20 @@ use curvine_model::{
 };
 use curvine_proto::{SubmitTaskRequest, TaskEnvelopeProto};
 use curvine_runtime::common::LocalTime;
+use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::MissedTickBehavior;
 
 const CV_LIST_PAGE_SIZE: usize = 1_000;
+
+/// Longest gap between two progress reports of a tree walk that is advancing.
+pub(super) const PLANNING_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlanningProgress {
@@ -180,7 +186,7 @@ pub struct PlannerContext {
 }
 
 impl PlannerContext {
-    fn new(
+    pub(super) fn new(
         master_fs: CurvineFileSystem,
         factory: Arc<UfsFactory>,
         cache: ClusterMetadataCache,
@@ -253,136 +259,24 @@ impl PlannerContext {
             self.validate_directory_target(&target, &mount).await?;
         }
 
-        let mut tasks = Vec::new();
-        let mut total_size = 0;
-        let mut skipped_files = 0;
-        let mut skipped_size = 0;
-        let mut discovered_files = 0u64;
-        let mut discovered_size = 0i64;
-        let mut last_progress = Instant::now();
-        let mut stack = VecDeque::new();
-        stack.push_back((source_status, target_status));
-
-        let mut processed = 0usize;
-        while let Some((status, target_status)) = stack.pop_front() {
-            processed += 1;
-            if processed.is_multiple_of(256) {
-                // A flat directory can enqueue millions of entries without a
-                // real await; yield so the scheduler can renew the plan lease.
-                tokio::task::yield_now().await;
-            }
-            let path = Path::from_str(&status.path)?;
-            if status.is_dir {
-                let target_children = if incremental_load && target_status.is_some() {
-                    let target_path = append_relative_path(&source, &target, &path)?;
-                    let mut children = HashMap::new();
-                    let mut stream = self.list_stream(&target_path, &mount).await?;
-                    let mut index = 0usize;
-                    while let Some(status) = stream.next().await {
-                        let status = status?;
-                        if index > 0 && index.is_multiple_of(256) {
-                            tokio::task::yield_now().await;
-                        }
-                        children.insert(status.name.clone(), status);
-                        index += 1;
-                    }
-                    children
-                } else {
-                    HashMap::new()
-                };
-                let mut stream = self.list_stream(&path, &mount).await?;
-                let mut index = 0usize;
-                while let Some(child) = stream.next().await {
-                    let child = child?;
-                    if index > 0 && index.is_multiple_of(256) {
-                        tokio::task::yield_now().await;
-                    }
-                    if !child.is_dir {
-                        discovered_files = discovered_files.saturating_add(1);
-                        discovered_size = discovered_size.saturating_add(child.len);
-                        report_planning_progress(
-                            progress,
-                            discovered_files,
-                            discovered_size,
-                            &mut last_progress,
-                            false,
-                        );
-                    }
-                    let target_status = target_children.get(&child.name).cloned();
-                    stack.push_back((child, target_status));
-                    index += 1;
-                }
-                continue;
-            }
-
-            let task_target = append_relative_path(&source, &target, &path)?;
-            validate_transfer_target(&status, target_status.as_ref(), &task_target)?;
-            let unchanged =
-                if incremental_load && unchanged_load_target(&status, target_status.as_ref()) {
-                    true
-                } else if incremental_load
-                    && needs_source_status_refresh(&status, target_status.as_ref())
-                {
-                    let current_source_status = self.get_status(&path, &mount).await?;
-                    unchanged_load_target(&current_source_status, target_status.as_ref())
-                } else {
-                    false
-                };
-            if unchanged {
-                skipped_files += 1;
-                skipped_size += status.len;
-                continue;
-            }
-            let task_id = format!("{}_task_{}", job.job_id, tasks.len());
-            let source_read_plan_json = self.source_read_plan_json(&path, &status).await?;
-            total_size += status.len;
-            tasks.push(TransferTaskRecord {
-                job_id: job.job_id.clone(),
-                run_id: job.run_id,
-                task_id,
-                attempt_id: 0,
-                source_path: path.clone_uri(),
-                target_path: task_target.clone_uri(),
-                worker_id: 0,
-                worker_session_id: String::new(),
-                source_read_plan_json,
-                report_target_json: String::new(),
-                state: TransferTaskState::Pending,
-                progress: Default::default(),
-                spec_blob: Vec::new(),
-                result_json: String::new(),
-                retry_count: 0,
-                attempt_started_at: 0,
-                last_report_at: 0,
-                stale_deadline_at: 0,
-                updated_at: LocalTime::mills() as i64,
-            });
-
-            if tasks.len() > self.max_tasks_per_transfer {
-                return err_box!(
-                    "Transfer {} files exceeds {}",
-                    job.job_id,
-                    self.max_tasks_per_transfer
-                );
-            }
-        }
-
-        report_planning_progress(
-            progress,
-            discovered_files,
-            discovered_size,
-            &mut last_progress,
-            true,
-        );
-
-        Ok(PlannedTransfer {
-            tasks,
-            total_size,
-            skipped_files,
-            skipped_size,
-            cv_metadata_epoch: None,
-            message: None,
-        })
+        let walk_source = MountSource {
+            context: self,
+            mount: &mount,
+        };
+        // One listing per endpoint permit: a wider fan-out would only queue
+        // on the UFS limiter. A Curvine source has no limiter, so the same
+        // bound also caps the listings one plan sends to the master.
+        TreeWalk::new(
+            &walk_source,
+            job,
+            &source,
+            &target,
+            incremental_load,
+            self.max_tasks_per_transfer,
+            self.ufs_limiter.max_per_endpoint,
+        )
+        .run(source_status, target_status, progress)
+        .await
     }
 
     /// Plan an explicit file list: `source_path`/`target_path` are the roots,
@@ -579,13 +473,22 @@ impl PlannerContext {
             record_metadata_operation("cv", "list_stream", result.is_ok(), start);
             result
         } else {
-            let _permit = self.ufs_limiter.acquire(mount).await?;
+            // The UFS lister is lazy: its pages are fetched while the stream is
+            // polled, so the permit lives as long as the stream to bound the
+            // LIST requests in flight per endpoint. A caller must drop the
+            // stream before it waits for another permit of the same endpoint.
+            let permit = self.ufs_limiter.acquire(mount).await?;
             let result = match self.factory.get_ufs(mount) {
                 Ok(ufs) => ufs.list_stream(path, ListOptions::default()).await,
                 Err(err) => Err(err),
             };
             record_metadata_operation("ufs", "list_stream", result.is_ok(), start);
-            result
+            result.map(|stream| {
+                ListStream::new(stream.map(move |entry| {
+                    let _held = &permit;
+                    entry
+                }))
+            })
         }
     }
 
@@ -608,6 +511,343 @@ impl PlannerContext {
                 path.full_path()
             ))
         })
+    }
+}
+
+/// Metadata operations of one tree walk. The planner backs them with the
+/// master and the mount's UFS; tests substitute an in-memory tree.
+pub(super) trait WalkSource: Sync {
+    fn list_stream(&self, path: &Path) -> impl Future<Output = FsResult<ListStream>> + Send;
+
+    fn get_status(&self, path: &Path) -> impl Future<Output = FsResult<FileStatus>> + Send;
+
+    fn source_read_plan_json(
+        &self,
+        path: &Path,
+        source: &FileStatus,
+    ) -> impl Future<Output = FsResult<String>> + Send;
+}
+
+struct MountSource<'a> {
+    context: &'a PlannerContext,
+    mount: &'a MountInfo,
+}
+
+impl WalkSource for MountSource<'_> {
+    async fn list_stream(&self, path: &Path) -> FsResult<ListStream> {
+        self.context.list_stream(path, self.mount).await
+    }
+
+    async fn get_status(&self, path: &Path) -> FsResult<FileStatus> {
+        self.context.get_status(path, self.mount).await
+    }
+
+    async fn source_read_plan_json(&self, path: &Path, source: &FileStatus) -> FsResult<String> {
+        self.context.source_read_plan_json(path, source).await
+    }
+}
+
+/// A source directory waiting to be listed.
+struct PendingDir {
+    path: String,
+    target_exists: bool,
+}
+
+/// A listed file whose skip decision needs a fresh source status.
+struct StaleCandidate {
+    status: FileStatus,
+    path: Path,
+    task_target: Path,
+    target: FileStatus,
+}
+
+#[derive(Default)]
+struct WalkTotals {
+    tasks: Vec<TransferTaskRecord>,
+    total_size: i64,
+    skipped_files: usize,
+    skipped_size: i64,
+    discovered_files: u64,
+    discovered_size: i64,
+}
+
+/// Breadth-first walk of a source tree that lists up to `fan_out` directories
+/// at a time. The listings are polled by the walk's own future, so dropping it
+/// (the plan was cancelled, or another listing failed) stops all of them.
+pub(super) struct TreeWalk<'a, S> {
+    source: &'a S,
+    job: &'a TransferJobRecord,
+    source_root: &'a Path,
+    target_root: &'a Path,
+    incremental_load: bool,
+    max_tasks: usize,
+    fan_out: usize,
+    totals: Mutex<WalkTotals>,
+}
+
+impl<'a, S: WalkSource> TreeWalk<'a, S> {
+    pub(super) fn new(
+        source: &'a S,
+        job: &'a TransferJobRecord,
+        source_root: &'a Path,
+        target_root: &'a Path,
+        incremental_load: bool,
+        max_tasks: usize,
+        fan_out: usize,
+    ) -> Self {
+        Self {
+            source,
+            job,
+            source_root,
+            target_root,
+            incremental_load,
+            max_tasks,
+            fan_out: fan_out.max(1),
+            totals: Mutex::default(),
+        }
+    }
+
+    pub(super) async fn run(
+        self,
+        root: FileStatus,
+        root_target: Option<FileStatus>,
+        progress: Option<&PlanningProgressSink>,
+    ) -> FsResult<PlannedTransfer> {
+        // Only directories wait here: a listed file becomes its task or its
+        // skip while its directory is being listed.
+        let mut frontier = VecDeque::new();
+        if root.is_dir {
+            frontier.push_back(PendingDir {
+                path: root.path,
+                target_exists: root_target.is_some(),
+            });
+        } else {
+            let mut stale = Vec::new();
+            self.visit_file(root, root_target.as_ref(), &mut stale)
+                .await?;
+            self.visit_stale(stale).await?;
+        }
+
+        let mut listings = FuturesUnordered::new();
+        let mut report = tokio::time::interval_at(
+            tokio::time::Instant::now() + PLANNING_PROGRESS_INTERVAL,
+            PLANNING_PROGRESS_INTERVAL,
+        );
+        report.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut listed_dirs = 0u64;
+        let mut reported_activity = 0u64;
+        loop {
+            while listings.len() < self.fan_out {
+                let Some(dir) = frontier.pop_front() else {
+                    break;
+                };
+                listings.push(self.list_dir(dir));
+            }
+            let listed = tokio::select! {
+                biased;
+                _ = report.tick() => {
+                    // The timer bounds the sink to one update per interval. It
+                    // reports whenever the walk moved, so a stretch of
+                    // directories without files still refreshes the reported
+                    // state; a listing that is stuck does not.
+                    let discovered = self.discovered();
+                    let activity = listed_dirs.saturating_add(discovered.discovered_files);
+                    if activity != reported_activity {
+                        reported_activity = activity;
+                        if let Some(sink) = progress {
+                            sink(discovered);
+                        }
+                    }
+                    continue;
+                }
+                listed = listings.next() => listed,
+            };
+            let Some(subdirs) = listed.transpose()? else {
+                break;
+            };
+            frontier.extend(subdirs);
+            listed_dirs += 1;
+            if listed_dirs.is_multiple_of(256) {
+                // Listings that never suspend (a local source) keep this future
+                // ready; yield so the scheduler can renew the plan lease.
+                tokio::task::yield_now().await;
+            }
+        }
+
+        if let Some(sink) = progress {
+            sink(self.discovered());
+        }
+        let totals = std::mem::take(&mut *self.totals.lock());
+        Ok(PlannedTransfer {
+            tasks: totals.tasks,
+            total_size: totals.total_size,
+            skipped_files: totals.skipped_files,
+            skipped_size: totals.skipped_size,
+            cv_metadata_epoch: None,
+            message: None,
+        })
+    }
+
+    /// List one directory, planning its files as they arrive, and return its
+    /// subdirectories.
+    async fn list_dir(&self, dir: PendingDir) -> FsResult<Vec<PendingDir>> {
+        let path = Path::from_str(&dir.path)?;
+        let target_children = if self.incremental_load && dir.target_exists {
+            let target_path = append_relative_path(self.source_root, self.target_root, &path)?;
+            let mut children = HashMap::new();
+            let mut stream = self.source.list_stream(&target_path).await?;
+            let mut index = 0usize;
+            while let Some(status) = stream.next().await {
+                let status = status?;
+                if index > 0 && index.is_multiple_of(256) {
+                    tokio::task::yield_now().await;
+                }
+                children.insert(status.name.clone(), status);
+                index += 1;
+            }
+            children
+        } else {
+            HashMap::new()
+        };
+
+        let mut subdirs = Vec::new();
+        let mut stale = Vec::new();
+        let mut stream = self.source.list_stream(&path).await?;
+        let mut index = 0usize;
+        while let Some(child) = stream.next().await {
+            let child = child?;
+            if index > 0 && index.is_multiple_of(256) {
+                // A flat directory can stream millions of entries without a
+                // real await; yield so the scheduler can renew the plan lease.
+                tokio::task::yield_now().await;
+            }
+            index += 1;
+            let target_status = target_children.get(&child.name);
+            if child.is_dir {
+                subdirs.push(PendingDir {
+                    path: child.path,
+                    target_exists: target_status.is_some(),
+                });
+                continue;
+            }
+            {
+                let mut totals = self.totals.lock();
+                totals.discovered_files = totals.discovered_files.saturating_add(1);
+                totals.discovered_size = totals.discovered_size.saturating_add(child.len);
+            }
+            self.visit_file(child, target_status, &mut stale).await?;
+        }
+        // A UFS listing holds its endpoint permit until the stream is dropped
+        // and a status refresh takes a permit of the same endpoint. Refreshing
+        // under the stream could leave every permit with a listing that waits
+        // for a second one.
+        drop(stream);
+        self.visit_stale(stale).await?;
+        Ok(subdirs)
+    }
+
+    /// Skip or plan a listed file. A file whose decision needs a fresh source
+    /// status is handed back in `stale` instead.
+    async fn visit_file(
+        &self,
+        status: FileStatus,
+        target_status: Option<&FileStatus>,
+        stale: &mut Vec<StaleCandidate>,
+    ) -> FsResult<()> {
+        let path = Path::from_str(&status.path)?;
+        let task_target = append_relative_path(self.source_root, self.target_root, &path)?;
+        validate_transfer_target(&status, target_status, &task_target)?;
+        if self.incremental_load {
+            if unchanged_load_target(&status, target_status) {
+                self.skip(&status);
+                return Ok(());
+            }
+            if let Some(target) =
+                target_status.filter(|target| needs_source_status_refresh(&status, Some(target)))
+            {
+                stale.push(StaleCandidate {
+                    target: target.clone(),
+                    status,
+                    path,
+                    task_target,
+                });
+                return Ok(());
+            }
+        }
+        self.push_task(&path, &task_target, &status).await
+    }
+
+    async fn visit_stale(&self, stale: Vec<StaleCandidate>) -> FsResult<()> {
+        for (index, file) in stale.into_iter().enumerate() {
+            if index > 0 && index.is_multiple_of(256) {
+                tokio::task::yield_now().await;
+            }
+            let current = self.source.get_status(&file.path).await?;
+            if unchanged_load_target(&current, Some(&file.target)) {
+                self.skip(&file.status);
+            } else {
+                self.push_task(&file.path, &file.task_target, &file.status)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn skip(&self, status: &FileStatus) {
+        let mut totals = self.totals.lock();
+        totals.skipped_files += 1;
+        totals.skipped_size += status.len;
+    }
+
+    async fn push_task(
+        &self,
+        path: &Path,
+        task_target: &Path,
+        status: &FileStatus,
+    ) -> FsResult<()> {
+        let source_read_plan_json = self.source.source_read_plan_json(path, status).await?;
+        // Listings finish in any order; the index is taken under the lock, so
+        // task ids stay unique and dense whatever the order.
+        let mut totals = self.totals.lock();
+        let task_id = format!("{}_task_{}", self.job.job_id, totals.tasks.len());
+        totals.total_size += status.len;
+        totals.tasks.push(TransferTaskRecord {
+            job_id: self.job.job_id.clone(),
+            run_id: self.job.run_id,
+            task_id,
+            attempt_id: 0,
+            source_path: path.clone_uri(),
+            target_path: task_target.clone_uri(),
+            worker_id: 0,
+            worker_session_id: String::new(),
+            source_read_plan_json,
+            report_target_json: String::new(),
+            state: TransferTaskState::Pending,
+            progress: Default::default(),
+            spec_blob: Vec::new(),
+            result_json: String::new(),
+            retry_count: 0,
+            attempt_started_at: 0,
+            last_report_at: 0,
+            stale_deadline_at: 0,
+            updated_at: LocalTime::mills() as i64,
+        });
+        if totals.tasks.len() > self.max_tasks {
+            return err_box!(
+                "Transfer {} files exceeds {}",
+                self.job.job_id,
+                self.max_tasks
+            );
+        }
+        Ok(())
+    }
+
+    fn discovered(&self) -> PlanningProgress {
+        let totals = self.totals.lock();
+        PlanningProgress {
+            discovered_files: totals.discovered_files,
+            discovered_size: totals.discovered_size,
+        }
     }
 }
 
