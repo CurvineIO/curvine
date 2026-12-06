@@ -35,7 +35,9 @@ use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
+use std::future::{poll_fn, Future};
+use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -43,8 +45,12 @@ use tokio::time::MissedTickBehavior;
 
 const CV_LIST_PAGE_SIZE: usize = 1_000;
 
-/// Longest gap between two progress reports of a tree walk that is advancing.
+/// Longest gap between two progress reports of a plan that is advancing.
 pub(super) const PLANNING_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Steps (listed entries, refreshed statuses, finished listings) a tree walk
+/// takes in one poll of its future before it yields.
+const WALK_STEPS_PER_POLL: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlanningProgress {
@@ -63,7 +69,7 @@ pub(crate) fn report_planning_progress(
 ) {
     if force
         || discovered_files.is_multiple_of(1024)
-        || last_progress.elapsed() >= std::time::Duration::from_secs(1)
+        || last_progress.elapsed() >= PLANNING_PROGRESS_INTERVAL
     {
         if let Some(sink) = progress {
             sink(PlanningProgress {
@@ -263,9 +269,11 @@ impl PlannerContext {
             context: self,
             mount: &mount,
         };
-        // One listing per endpoint permit: a wider fan-out would only queue
-        // on the UFS limiter. A Curvine source has no limiter, so the same
-        // bound also caps the listings one plan sends to the master.
+        // A listing keeps its endpoint permit until its stream ends, so a
+        // walk as wide as the limiter could hold every permit and the status
+        // calls of other plans would queue behind its listings. Half of them
+        // stay free of this walk. A Curvine source has no limiter; the same
+        // bound caps the listings one plan sends to the master.
         TreeWalk::new(
             &walk_source,
             job,
@@ -273,7 +281,7 @@ impl PlannerContext {
             &target,
             incremental_load,
             self.max_tasks_per_transfer,
-            self.ufs_limiter.max_per_endpoint,
+            self.ufs_limiter.max_per_endpoint / 2,
         )
         .run(source_status, target_status, progress)
         .await
@@ -429,13 +437,16 @@ impl PlannerContext {
     }
 
     pub(crate) async fn get_status(&self, path: &Path, mount: &MountInfo) -> FsResult<FileStatus> {
-        let start = Instant::now();
         if path.is_cv() {
+            let start = Instant::now();
             let result = self.master_fs.get_status(path).await;
             record_metadata_operation("cv", "get_status", result.is_ok(), start);
             result
         } else {
             let _permit = self.ufs_limiter.acquire(mount).await?;
+            // Started with the permit in hand: time queued on the limiter is
+            // not UFS latency.
+            let start = Instant::now();
             let result = match self.factory.get_ufs(mount) {
                 Ok(ufs) => ufs.get_status(path).await,
                 Err(err) => Err(err),
@@ -458,8 +469,8 @@ impl PlannerContext {
     }
 
     pub(crate) async fn list_stream(&self, path: &Path, mount: &MountInfo) -> FsResult<ListStream> {
-        let start = Instant::now();
         if path.is_cv() {
+            let start = Instant::now();
             let result = self
                 .master_fs
                 .list_stream(
@@ -478,6 +489,7 @@ impl PlannerContext {
             // LIST requests in flight per endpoint. A caller must drop the
             // stream before it waits for another permit of the same endpoint.
             let permit = self.ufs_limiter.acquire(mount).await?;
+            let start = Instant::now();
             let result = match self.factory.get_ufs(mount) {
                 Ok(ufs) => ufs.list_stream(path, ListOptions::default()).await,
                 Err(err) => Err(err),
@@ -571,9 +583,10 @@ struct WalkTotals {
     discovered_size: i64,
 }
 
-/// Breadth-first walk of a source tree that lists up to `fan_out` directories
-/// at a time. The listings are polled by the walk's own future, so dropping it
-/// (the plan was cancelled, or another listing failed) stops all of them.
+/// Breadth-first walk of a source tree that lists up to `fan_out` (at least
+/// one) directories at a time. The listings are polled by the walk's own
+/// future, so dropping it (the plan was cancelled, or another listing failed)
+/// stops all of them.
 pub(super) struct TreeWalk<'a, S> {
     source: &'a S,
     job: &'a TransferJobRecord,
@@ -583,6 +596,7 @@ pub(super) struct TreeWalk<'a, S> {
     max_tasks: usize,
     fan_out: usize,
     totals: Mutex<WalkTotals>,
+    poll_budget: AtomicUsize,
 }
 
 impl<'a, S: WalkSource> TreeWalk<'a, S> {
@@ -604,11 +618,31 @@ impl<'a, S: WalkSource> TreeWalk<'a, S> {
             max_tasks,
             fan_out: fan_out.max(1),
             totals: Mutex::default(),
+            poll_budget: AtomicUsize::new(0),
         }
     }
 
     pub(super) async fn run(
         self,
+        root: FileStatus,
+        root_target: Option<FileStatus>,
+        progress: Option<&PlanningProgressSink>,
+    ) -> FsResult<PlannedTransfer> {
+        let mut walk = pin!(self.walk(root, root_target, progress));
+        // A source that never suspends (a local directory) would keep this
+        // future ready, and the scheduler could not renew the plan lease.
+        // Every poll gets a fresh budget; `step` yields once it is spent, in
+        // each listing, so the walk as a whole returns to the runtime.
+        poll_fn(|cx| {
+            self.poll_budget
+                .store(WALK_STEPS_PER_POLL, Ordering::Relaxed);
+            walk.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    async fn walk(
+        &self,
         root: FileStatus,
         root_target: Option<FileStatus>,
         progress: Option<&PlanningProgressSink>,
@@ -667,11 +701,7 @@ impl<'a, S: WalkSource> TreeWalk<'a, S> {
             };
             frontier.extend(subdirs);
             listed_dirs += 1;
-            if listed_dirs.is_multiple_of(256) {
-                // Listings that never suspend (a local source) keep this future
-                // ready; yield so the scheduler can renew the plan lease.
-                tokio::task::yield_now().await;
-            }
+            self.step().await;
         }
 
         if let Some(sink) = progress {
@@ -696,14 +726,10 @@ impl<'a, S: WalkSource> TreeWalk<'a, S> {
             let target_path = append_relative_path(self.source_root, self.target_root, &path)?;
             let mut children = HashMap::new();
             let mut stream = self.source.list_stream(&target_path).await?;
-            let mut index = 0usize;
             while let Some(status) = stream.next().await {
                 let status = status?;
-                if index > 0 && index.is_multiple_of(256) {
-                    tokio::task::yield_now().await;
-                }
+                self.step().await;
                 children.insert(status.name.clone(), status);
-                index += 1;
             }
             children
         } else {
@@ -713,15 +739,9 @@ impl<'a, S: WalkSource> TreeWalk<'a, S> {
         let mut subdirs = Vec::new();
         let mut stale = Vec::new();
         let mut stream = self.source.list_stream(&path).await?;
-        let mut index = 0usize;
         while let Some(child) = stream.next().await {
             let child = child?;
-            if index > 0 && index.is_multiple_of(256) {
-                // A flat directory can stream millions of entries without a
-                // real await; yield so the scheduler can renew the plan lease.
-                tokio::task::yield_now().await;
-            }
-            index += 1;
+            self.step().await;
             let target_status = target_children.get(&child.name);
             if child.is_dir {
                 subdirs.push(PendingDir {
@@ -778,10 +798,8 @@ impl<'a, S: WalkSource> TreeWalk<'a, S> {
     }
 
     async fn visit_stale(&self, stale: Vec<StaleCandidate>) -> FsResult<()> {
-        for (index, file) in stale.into_iter().enumerate() {
-            if index > 0 && index.is_multiple_of(256) {
-                tokio::task::yield_now().await;
-            }
+        for file in stale {
+            self.step().await;
             let current = self.source.get_status(&file.path).await?;
             if unchanged_load_target(&current, Some(&file.target)) {
                 self.skip(&file.status);
@@ -791,6 +809,17 @@ impl<'a, S: WalkSource> TreeWalk<'a, S> {
             }
         }
         Ok(())
+    }
+
+    /// Take one step from the budget of the current poll. Once it is spent the
+    /// caller yields, and so does every other listing at its next step; the
+    /// next poll of the walk starts a new budget.
+    async fn step(&self) {
+        // One task polls the whole walk, so load and store cannot interleave.
+        match self.poll_budget.load(Ordering::Relaxed) {
+            0 => tokio::task::yield_now().await,
+            left => self.poll_budget.store(left - 1, Ordering::Relaxed),
+        }
     }
 
     fn skip(&self, status: &FileStatus) {

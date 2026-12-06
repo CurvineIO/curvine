@@ -93,15 +93,8 @@ impl FakeTree {
         self.add(file(path, len, mtime));
     }
 
-    /// A Curvine file cached from a source object of `len` bytes and `mtime`.
     fn put_cached(&mut self, path: &str, len: i64, mtime: i64) {
-        let mut status = file(path, len, 0);
-        status.storage_policy = StoragePolicy {
-            ufs_mtime: mtime,
-            state: StorageState::Both,
-            ..Default::default()
-        };
-        self.add(status);
+        self.add(cached(path, len, mtime));
     }
 
     fn source_dirs(&self) -> usize {
@@ -183,6 +176,18 @@ fn file(path: &str, len: i64, mtime: i64) -> FileStatus {
         is_dir: false,
         is_complete: true,
         ..dir(path)
+    }
+}
+
+/// A Curvine file cached from a source object of `len` bytes and `mtime`.
+fn cached(path: &str, len: i64, mtime: i64) -> FileStatus {
+    FileStatus {
+        storage_policy: StoragePolicy {
+            ufs_mtime: mtime,
+            state: StorageState::Both,
+            ..Default::default()
+        },
+        ..file(path, len, 0)
     }
 }
 
@@ -388,6 +393,22 @@ async fn exceeding_max_tasks_fails_the_plan_and_stops_listing() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn max_tasks_admits_exactly_that_many_files() {
+    let (tree, files) = models_tree(64);
+
+    let planned = walk(&tree, false, files.len(), 8, None).await.unwrap();
+    assert_eq!(planned.tasks.len(), files.len());
+
+    let one_short = files.len() - 1;
+    let err = walk(&tree, false, one_short, 8, None).await.err().unwrap();
+    assert!(
+        err.to_string()
+            .contains(&format!("files exceeds {one_short}")),
+        "{err}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn listing_error_fails_the_plan_and_stops_listing() {
     let (mut tree, _) = models_tree(64);
     tree.failing_dir = Some(format!("{SOURCE}/c1/id7"));
@@ -446,7 +467,7 @@ async fn export_walk_suspensions(tree: &FakeTree) -> (usize, PlannedTransfer) {
 }
 
 #[tokio::test]
-async fn walk_yields_between_directories_that_list_without_suspending() {
+async fn walk_yields_across_small_directories_that_list_without_suspending() {
     let mut tree = FakeTree::new(1);
     tree.children.insert(EXPORT.to_string(), Vec::new());
     for outer in 0..32 {
@@ -459,8 +480,10 @@ async fn walk_yields_between_directories_that_list_without_suspending() {
     let (suspensions, planned) = export_walk_suspensions(&tree).await;
 
     assert!(planned.tasks.is_empty());
-    // 1057 directories, none with enough entries to yield while it is listed.
-    assert!(suspensions >= 4, "suspended {suspensions} times");
+    // 1056 listed entries and 1057 finished listings, at most 32 entries per
+    // directory: no single listing gets near 256 steps, the walk as a whole
+    // passes them eight times.
+    assert!(suspensions >= 8, "suspended {suspensions} times");
 }
 
 #[tokio::test]
@@ -478,7 +501,7 @@ async fn walk_yields_inside_a_flat_directory_that_lists_without_suspending() {
 }
 
 /// A source directory that was loaded before, with one file of every skip
-/// decision, and a subdirectory that has no target yet.
+/// decision, a subdirectory that was loaded too, and one that has no target.
 fn reloaded_tree(endpoint_permits: usize) -> FakeTree {
     let mut tree = FakeTree::new(endpoint_permits);
     tree.children.insert(TARGET.to_string(), Vec::new());
@@ -498,6 +521,10 @@ fn reloaded_tree(endpoint_permits: usize) -> FakeTree {
         .insert(rewritten.clone(), file(&rewritten, 10, 8));
     tree.mkdir(&format!("{SOURCE}/sub"));
     tree.put(&format!("{SOURCE}/sub/x"), 13, 6);
+    tree.mkdir(&format!("{TARGET}/sub"));
+    tree.put_cached(&format!("{TARGET}/sub/x"), 13, 6);
+    tree.mkdir(&format!("{SOURCE}/fresh"));
+    tree.put(&format!("{SOURCE}/fresh/y"), 14, 6);
     tree
 }
 
@@ -507,13 +534,15 @@ async fn incremental_load_skips_unchanged_files_and_refreshes_stale_candidates()
 
     let planned = walk(&tree, true, usize::MAX, 8, None).await.unwrap();
 
-    let expected: BTreeSet<_> = ["grown", "new", "rewritten", "sub/x"]
+    let expected: BTreeSet<_> = ["grown", "new", "rewritten", "fresh/y"]
         .iter()
         .map(|name| (format!("{SOURCE}/{name}"), format!("{TARGET}/{name}")))
         .collect();
     assert_eq!(planned_pairs(&planned), expected);
-    assert_eq!(planned.total_size, 11 + 12 + 10 + 13);
-    assert_eq!((planned.skipped_files, planned.skipped_size), (2, 20));
+    assert_eq!(planned.total_size, 11 + 12 + 10 + 14);
+    // `same`, `touched` after its refresh, and `sub/x` through the listing of
+    // its existing target directory.
+    assert_eq!((planned.skipped_files, planned.skipped_size), (3, 33));
     assert_eq!(tree.status_calls.load(Ordering::SeqCst), 2);
 }
 
@@ -530,6 +559,52 @@ async fn status_refresh_does_not_wait_for_a_permit_under_its_own_listing() {
 
     assert_eq!(planned.tasks.len(), 4);
     assert_eq!(tree.status_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn file_over_a_target_directory_fails_the_plan() {
+    let mut tree = FakeTree::new(64);
+    tree.children.insert(TARGET.to_string(), Vec::new());
+    tree.put(&format!("{SOURCE}/a"), 10, 5);
+    tree.mkdir(&format!("{TARGET}/a"));
+
+    let err = walk(&tree, true, usize::MAX, 8, None).await.err().unwrap();
+
+    assert!(
+        err.to_string()
+            .contains("/data/a is a directory; refusing to overwrite directory with file"),
+        "{err}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_file_root_is_planned_or_skipped_without_a_listing() {
+    let tree = FakeTree::new(64);
+    let job = job(TransferKind::Load);
+    let source_path = format!("{SOURCE}/model.bin");
+    let target_path = format!("{TARGET}/model.bin");
+    let source = Path::from_str(&source_path).unwrap();
+    let target = Path::from_str(&target_path).unwrap();
+    let walk = || TreeWalk::new(&tree, &job, &source, &target, true, usize::MAX, 8);
+
+    let planned = walk()
+        .run(file(&source_path, 42, 5), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        planned_pairs(&planned),
+        BTreeSet::from([(source_path.clone(), target_path.clone())])
+    );
+    assert_eq!(planned.total_size, 42);
+
+    let loaded = cached(&target_path, 42, 5);
+    let planned = walk()
+        .run(file(&source_path, 42, 5), Some(loaded), None)
+        .await
+        .unwrap();
+    assert!(planned.tasks.is_empty());
+    assert_eq!((planned.skipped_files, planned.skipped_size), (1, 42));
+    assert_eq!(tree.started(), 0);
 }
 
 #[test]
