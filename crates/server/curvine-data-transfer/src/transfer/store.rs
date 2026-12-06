@@ -245,6 +245,42 @@ pub trait TransferStore: Send + Sync + 'static {
     /// Apply progress and any result atomically to the matching current attempt.
     /// A report without a result leaves that attempt's stored result unchanged.
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool>;
+
+    /// Start the attempts of one dispatch batch; `result[i]` answers `starts[i]`
+    /// exactly as `start_task_attempt` would, applied in order. A start that
+    /// fails or cannot happen does not keep the others from starting, so the
+    /// caller knows which attempts are Running and must be submitted.
+    ///
+    /// Backends that override this start all attempts of a job in one
+    /// transaction, under one lock of the job row.
+    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> Vec<FsResult<bool>> {
+        starts
+            .into_iter()
+            .map(|start| self.start_task_attempt(start))
+            .collect()
+    }
+
+    /// How many reports one `update_task_reports` call may take. A reporter
+    /// waits for its whole batch, so a store that applies reports one
+    /// transaction at a time answers 1 and a store that applies a batch in one
+    /// transaction answers the size of that batch.
+    fn report_batch_size(&self) -> usize {
+        1
+    }
+
+    /// Apply queued reports; `result[i]` answers `reports[i]` exactly as
+    /// `update_task_report` would if the reports were applied in order.
+    ///
+    /// Backends that override this apply the reports of one job in one
+    /// transaction that updates the job summary once. Jobs never share a
+    /// transaction, and a report that is rejected, ignored or invalid does not
+    /// affect the other reports of its job.
+    fn update_task_reports(&self, reports: Vec<TransferTaskReport>) -> Vec<FsResult<bool>> {
+        reports
+            .into_iter()
+            .map(|report| self.update_task_report(report))
+            .collect()
+    }
 }
 
 pub struct TransferRequeueUpdate {
