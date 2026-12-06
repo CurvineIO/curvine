@@ -737,10 +737,12 @@ where
         }
 
         if planned.tasks.is_empty() {
-            let message = format!(
-                "incremental transfer complete: skipped_files={} skipped_size={}",
-                planned.skipped_files, planned.skipped_size
-            );
+            let message = planned.message.clone().unwrap_or_else(|| {
+                format!(
+                    "incremental transfer complete: skipped_files={} skipped_size={}",
+                    planned.skipped_files, planned.skipped_size
+                )
+            });
             let persisted = self.persist_planned(TransferPlannedTasks {
                 job_id: job.job_id.clone(),
                 run_id: job.run_id,
@@ -783,6 +785,11 @@ where
         let total_size = planned.total_size;
         let skipped_files = planned.skipped_files;
         let skipped_size = planned.skipped_size;
+        let message = planned.message.unwrap_or_else(|| {
+            format!(
+                "planned total_size={total_size} skipped_files={skipped_files} skipped_size={skipped_size}"
+            )
+        });
         let persisted = self.persist_planned(TransferPlannedTasks {
             job_id: job.job_id.clone(),
             run_id: job.run_id,
@@ -793,9 +800,7 @@ where
             total_size,
             skipped_files: skipped_files as u64,
             skipped_size,
-            message: format!(
-                "planned total_size={total_size} skipped_files={skipped_files} skipped_size={skipped_size}"
-            ),
+            message,
             now_ms: now_ms(),
         })?;
         if !persisted {
@@ -1519,12 +1524,22 @@ where
         lease: &TransferLease,
     ) -> FsResult<()> {
         if !self.store.has_failed_tasks(&job.job_id, job.run_id)? {
+            let message = if job.kind == TransferKind::Resync {
+                // A resync moves no data: report what it reconciled. Every
+                // planned task is terminal and none failed here.
+                format!(
+                    "resync complete: {} entries reconciled",
+                    job.summary.total_files
+                )
+            } else {
+                "all tasks completed".to_string()
+            };
             if self.transition(
                 job,
                 lease,
                 &[TransferState::Running],
                 TransferState::Completed,
-                "all tasks completed",
+                &message,
             )? {
                 self.clear_failed_scan_watermark(job);
                 record_metric(|metrics| metrics.inc_terminal("completed", "all_tasks_completed"));
@@ -1567,9 +1582,18 @@ where
         }
         let summary = summary.finish();
         let state = terminal_state_for_summary(&summary);
-        let message = match state {
-            TransferState::Completed => "all tasks completed".to_string(),
-            TransferState::PartialSuccess => format!(
+        let message = match (state, job.kind) {
+            // A resync moves no data: report what it reconciled.
+            (TransferState::Completed, TransferKind::Resync) => format!(
+                "resync complete: {} entries reconciled",
+                summary.counts.completed
+            ),
+            (TransferState::PartialSuccess, TransferKind::Resync) => format!(
+                "{}; {} entries reconciled",
+                summary.progress.message, summary.counts.completed
+            ),
+            (TransferState::Completed, _) => "all tasks completed".to_string(),
+            (TransferState::PartialSuccess, _) => format!(
                 "{}; {} file(s) completed and remain cached",
                 summary.progress.message, summary.counts.completed
             ),

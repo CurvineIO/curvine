@@ -212,6 +212,7 @@ impl MasterHandler {
             | RpcCode::AssignWorker
             | RpcCode::SetLock
             | RpcCode::Mount
+            | RpcCode::BindMount
             | RpcCode::UnMount
             | RpcCode::RestoreTrash
             | RpcCode::EmptyTrash
@@ -1417,6 +1418,16 @@ impl MasterHandler {
         ctx.response(rep_header)
     }
 
+    fn bind_mount(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let request: BindMountRequest = ctx.parse_header()?;
+        let mnt_opt = ProtoUtils::mount_options_from_pb(request.mount_options);
+        ctx.set_audit(Some(request.cv_path.to_string()), None);
+
+        self.mount_manager
+            .bind_mount(&request.cv_path, request.source_mount_id, &mnt_opt)?;
+        ctx.response(BindMountResponse::default())
+    }
+
     fn umount(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let request: UnMountRequest = ctx.parse_header()?;
         ctx.set_audit(Some(request.cv_path.to_string()), None);
@@ -1925,6 +1936,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::SetLock => self.set_lock(ctx),
 
                 RpcCode::Mount => self.mount(ctx),
+                RpcCode::BindMount => self.bind_mount(ctx),
                 RpcCode::UnMount => self.umount(ctx),
                 RpcCode::GetMountTable => self.get_mount_table(ctx),
                 RpcCode::GetMountInfo => self.get_mount_info(ctx),

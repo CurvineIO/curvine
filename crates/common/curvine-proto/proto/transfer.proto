@@ -8,6 +8,7 @@ option java_outer_classname = "TransferProto";
 enum TransferKindProto {
   TRANSFER_LOAD = 1;
   TRANSFER_EXPORT = 2;
+  TRANSFER_RESYNC = 3;
 }
 
 enum TransferStateProto {
