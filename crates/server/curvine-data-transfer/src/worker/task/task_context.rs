@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use curvine_error::{FsError, FsResult};
@@ -20,6 +20,33 @@ use curvine_model::{TransferTaskInfo, TransferTaskResult, WorkerTaskProgress, Wo
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::sync::StateCtl;
 use tokio::sync::{Notify, OwnedSemaphorePermit};
+
+/// Where a task's copied bytes are counted, decided once when it is admitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum TaskMetering {
+    /// This worker's own byte gate.
+    Gate = 0,
+    /// The cluster-wide budget: the task holds quota from the controller.
+    Budget = 1,
+    /// Neither: the task was admitted on a count slot alone.
+    Unmetered = 2,
+}
+
+impl TaskMetering {
+    /// A resync task is admitted on a count slot alone, whatever it copies.
+    /// A task whose UFS traffic crosses the shared egress spends from the
+    /// cluster-wide budget when the worker is under one.
+    pub(super) fn decide(resync: bool, managed: bool, uses_egress: bool) -> Self {
+        if resync {
+            Self::Unmetered
+        } else if managed && uses_egress {
+            Self::Budget
+        } else {
+            Self::Gate
+        }
+    }
+}
 
 pub struct TaskContext {
     pub info: TransferTaskInfo,
@@ -34,6 +61,7 @@ pub struct TaskContext {
     live_bytes: AtomicI64,
     /// The attempt found its output already published and copied nothing.
     nothing_copied: AtomicBool,
+    metering: AtomicU8,
     // Probe-only results remain charged until the last owner releases this context.
     probe_retention: parking_lot::Mutex<Option<OwnedSemaphorePermit>>,
 }
@@ -54,6 +82,7 @@ impl TaskContext {
             progress: Mutex::new(TaskProgress::default()),
             live_bytes: AtomicI64::new(0),
             nothing_copied: AtomicBool::new(false),
+            metering: AtomicU8::new(TaskMetering::Gate as u8),
             probe_retention: parking_lot::Mutex::new(None),
         }
     }
@@ -116,6 +145,18 @@ impl TaskContext {
         lock.progress = progress.clone();
         lock.result = Some(result);
         Ok(())
+    }
+
+    pub(super) fn set_metering(&self, metering: TaskMetering) {
+        self.metering.store(metering as u8, Ordering::Relaxed);
+    }
+
+    pub(super) fn metering(&self) -> TaskMetering {
+        match self.metering.load(Ordering::Relaxed) {
+            1 => TaskMetering::Budget,
+            2 => TaskMetering::Unmetered,
+            _ => TaskMetering::Gate,
+        }
     }
 
     pub fn set_live_bytes(&self, bytes: i64) {
