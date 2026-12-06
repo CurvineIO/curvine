@@ -8795,7 +8795,13 @@ mod tests {
         let path = "/quarantine-complete-file.log";
         let block_id = replication_file(&fs, path);
         let manager = replication_manager_for(&fs);
+        assert_eq!(fs.quarantined_block_count.load(Ordering::Acquire), 0);
         quarantine_on(&fs, 200, block_id);
+        assert_eq!(
+            fs.quarantined_block_count.load(Ordering::Acquire),
+            1,
+            "the fenced quarantine report must publish its block count before a later commit"
+        );
         assert_eq!(location_ids(&fs, block_id), vec![100]);
         // 200 was not a location at report time: no repair yet.
         assert!(!manager.has_pending_repair(block_id));
@@ -8815,6 +8821,11 @@ mod tests {
         assert_eq!(
             fs.worker_manager.read().quarantined_workers(block_id),
             vec![200]
+        );
+        assert_eq!(
+            fs.quarantined_block_count.load(Ordering::Acquire),
+            1,
+            "filtering a commit must leave the quarantine marker counted"
         );
         assert!(
             manager.has_pending_repair(block_id),
