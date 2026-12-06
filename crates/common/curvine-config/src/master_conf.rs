@@ -181,6 +181,14 @@ pub struct MasterConf {
     /// unlimited (a full scan of the candidate set). Bounds the work done when
     /// a large part of the cache is not reclaimable (live files, trash).
     pub quota_eviction_max_scan: i32,
+    /// Also evict files whose TTL has not expired, as long as UFS still holds
+    /// their data and the eviction removes only Curvine's copy: a `Free`
+    /// action on a cached copy under any mount, or a `Delete` action on a
+    /// cached copy under a `cache_mode` mount, where deletes are never replayed
+    /// to UFS. Files with `ttl_action = none` and data that exists only in
+    /// Curvine are never evicted early. Off by default: only expired files are
+    /// reclaimed.
+    pub quota_eviction_unexpired: bool,
     pub quota_eviction_dry_run: bool,
     pub quota_eviction_capacity: usize,
 
@@ -577,6 +585,7 @@ impl Default for MasterConf {
             quota_eviction_low_rate: 0.6,
             quota_eviction_scan_page: 2,
             quota_eviction_max_scan: 10_000,
+            quota_eviction_unexpired: false,
             quota_eviction_dry_run: false,
             quota_eviction_capacity: 5_000_000, // Default: 5 million entries (~250MB)
 
