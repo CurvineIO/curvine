@@ -129,6 +129,7 @@ impl MountValue {
 struct InnerMap {
     ufs_map: FastHashMap<String, Arc<MountValue>>,
     cv_map: FastHashMap<String, Arc<MountValue>>,
+    mountid_map: FastHashMap<u32, Arc<MountValue>>,
 }
 
 impl InnerMap {
@@ -136,22 +137,32 @@ impl InnerMap {
         let value = Arc::new(MountValue::new(info)?);
         self.cv_map
             .insert(value.info.cv_path.clone(), value.clone());
-        self.ufs_map.insert(value.info.ufs_path.clone(), value);
+        self.mountid_map.insert(value.info.mount_id, value.clone());
+        // A bind view shares the source's ufs_path; it must not overwrite the
+        // source's UFS index.
+        if value.info.bind_of.is_none() {
+            self.ufs_map.insert(value.info.ufs_path.clone(), value);
+        }
         Ok(())
     }
 
     pub fn clear(&mut self) {
         self.cv_map.clear();
         self.ufs_map.clear();
+        self.mountid_map.clear();
     }
 
     pub fn remove(&mut self, path: &Path) {
         if path.is_cv() {
             if let Some(info) = self.cv_map.remove(path.path()) {
-                let _ = self.ufs_map.remove(&info.info.ufs_path);
+                self.mountid_map.remove(&info.info.mount_id);
+                if info.info.bind_of.is_none() {
+                    let _ = self.ufs_map.remove(&info.info.ufs_path);
+                }
             }
         } else if let Some(info) = self.ufs_map.remove(path.full_path()) {
             let _ = self.cv_map.remove(&info.info.cv_path);
+            self.mountid_map.remove(&info.info.mount_id);
         }
     }
 
@@ -161,6 +172,10 @@ impl InnerMap {
         } else {
             self.ufs_map.get(path).cloned()
         }
+    }
+
+    pub fn get_by_id(&self, mount_id: u32) -> Option<Arc<MountValue>> {
+        self.mountid_map.get(&mount_id).cloned()
     }
 
     pub fn len(&self) -> usize {
@@ -185,6 +200,14 @@ impl Drop for RefreshingGuard<'_> {
     }
 }
 
+fn strip_cv_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if path == prefix {
+        return Some("");
+    }
+    path.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('/'))
+}
+
 pub struct MountCache {
     mounts: RwLock<InnerMap>,
     update_interval: u64,
@@ -205,6 +228,15 @@ impl MountCache {
             refresh_lock: Mutex::new(()),
             refreshing: AtomicBool::new(false),
         }
+    }
+
+    /// Test-only: publish a mount without a master round-trip and mark the
+    /// cache as populated so `get_mount` uses it.
+    #[cfg(test)]
+    pub fn insert_mount_for_test(&self, info: MountInfo) -> CommonResult<()> {
+        self.mounts.write().unwrap().insert(info)?;
+        self.last_update.set(LocalTime::mills());
+        Ok(())
     }
 
     fn need_update(&self) -> bool {
@@ -338,6 +370,37 @@ impl MountCache {
         Ok(None)
     }
 
+    /// Map a bind-view path to its canonical source path. Returns the input
+    /// unchanged when the path is not under a view.
+    pub fn canonical_cv_path(&self, path: &Path) -> FsResult<Path> {
+        if !path.is_cv() {
+            return Ok(path.clone());
+        }
+        let state = self.mounts.read().unwrap();
+        for mount_path in path.get_possible_mounts().into_iter().rev() {
+            let Some(mount) = state.get(true, &mount_path) else {
+                continue;
+            };
+            let Some(source_id) = mount.info.bind_of else {
+                return Ok(path.clone());
+            };
+            let Some(source) = state.get_by_id(source_id) else {
+                return Ok(path.clone());
+            };
+            let rest = match strip_cv_prefix(path.path(), &mount.info.cv_path) {
+                Some(rest) => rest,
+                None => return Ok(path.clone()),
+            };
+            let canonical = if rest.is_empty() {
+                source.info.cv_path.clone()
+            } else {
+                format!("{}/{}", source.info.cv_path, rest)
+            };
+            return Ok(Path::from_str(canonical)?);
+        }
+        Ok(path.clone())
+    }
+
     pub fn remove(&self, path: &Path) {
         let mut state = self.mounts.write().unwrap();
         state.remove(path);
@@ -367,6 +430,7 @@ mod tests {
             auto_cache: true,
             access_mode: AccessMode::ReadOnly,
             write_cache: false,
+            bind_of: None,
         }
     }
 

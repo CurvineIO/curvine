@@ -207,18 +207,13 @@ jobs:
             DOCKERHUB_REFS+=("curvine/curvine-compile:${TAG}-${arch}")
           done
 
-          if [ "${#GHCR_REFS[@]}" -eq 1 ]; then
-            docker buildx imagetools create -t "ghcr.io/curvineio/curvine-compile:${TAG}" "${GHCR_REFS[0]}"
-            docker buildx imagetools create -t "curvine/curvine-compile:${TAG}" "${DOCKERHUB_REFS[0]}"
-          else
-            docker manifest rm "ghcr.io/curvineio/curvine-compile:${TAG}" || true
-            docker manifest create "ghcr.io/curvineio/curvine-compile:${TAG}" "${GHCR_REFS[@]}"
-            docker manifest push "ghcr.io/curvineio/curvine-compile:${TAG}"
-
-            docker manifest rm "curvine/curvine-compile:${TAG}" || true
-            docker manifest create "curvine/curvine-compile:${TAG}" "${DOCKERHUB_REFS[@]}"
-            docker manifest push "curvine/curvine-compile:${TAG}"
-          fi
+          # buildx imagetools handles both cases: a single source is copied to the
+          # tag, several sources are merged into one multi-arch index. `docker
+          # manifest create` cannot be used for the merge because runners with the
+          # containerd image store push each per-arch tag as an image index, which
+          # `docker manifest create` rejects ("is a manifest list").
+          docker buildx imagetools create -t "ghcr.io/curvineio/curvine-compile:${TAG}" "${GHCR_REFS[@]}"
+          docker buildx imagetools create -t "curvine/curvine-compile:${TAG}" "${DOCKERHUB_REFS[@]}"
       
       - name: Manifest creation summary for ${{ matrix.tag }}
         env:

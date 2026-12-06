@@ -1,5 +1,6 @@
 use clap::Subcommand;
 use curvine_core_error::CommonResult;
+use curvine_fs_api::glob::{is_glob_pattern, unescape_glob};
 use curvine_fs_api::{CurvineURI, FileSystem};
 use curvine_model::FileStatus;
 use curvine_runtime::common::{ByteUnit, DurationUnit};
@@ -95,27 +96,50 @@ impl LsCommand {
                 atime,
                 long_format,
             } => {
-                let path = CurvineURI::new(path)?;
+                let (path, glob) = ls_target(path)?;
 
-                // Handle path-only mode
+                // Choose the RPC on the client: old masters do not know the
+                // glob code, and a literal path needs no glob expansion. A
+                // pattern uses `glob_status`/`glob_entries`; a literal uses
+                // `list_status`/`get_status` (both handle mounts).
                 if *path_only {
                     if *recursive {
-                        // Recursive path-only listing
-                        list_paths_recursive(&client, &path).await?;
+                        let roots = if glob {
+                            client.glob_status(&path).await?
+                        } else {
+                            client.list_status(&path).await?
+                        };
+                        for status in roots {
+                            println!("{}", status.path);
+                            if status.is_dir {
+                                let dir = CurvineURI::new(&status.path)?;
+                                list_paths_recursive(&client, &dir).await?;
+                            }
+                        }
                     } else {
-                        // Single level path-only listing
-                        let files = client.list_status(&path).await?;
-                        for file in files {
+                        let entries = if glob {
+                            client.glob_status(&path).await?
+                        } else {
+                            client.list_status(&path).await?
+                        };
+                        for file in entries {
                             println!("{}", file.path);
                         }
                     }
                     return Ok(());
                 }
 
-                // Handle directory-only mode (treat directories as files)
+                // Handle directory-only mode (treat directories as files).
+                // `glob_entries` returns the entries themselves for a literal
+                // path as well as for a pattern, so `-d /dir` prints the
+                // directory, not its children.
                 if *directory {
-                    let status = client.get_status(&path).await?;
-                    if status.is_dir {
+                    let entries = if glob {
+                        client.glob_entries(&path).await?
+                    } else {
+                        vec![client.get_status(&path).await?]
+                    };
+                    for status in entries {
                         let config = PrintConfig {
                             human_readable: *human_readable,
                             hide_non_printable: *hide_non_printable,
@@ -130,7 +154,28 @@ impl LsCommand {
 
                 // Regular listing
                 let mut files = if *recursive {
-                    list_files_recursive(&client, &path).await?
+                    let mut out = Vec::new();
+                    let roots = if glob {
+                        client.glob_status(&path).await?
+                    } else {
+                        client.list_status(&path).await?
+                    };
+                    for status in roots {
+                        let dir = if status.is_dir {
+                            Some(CurvineURI::new(&status.path)?)
+                        } else {
+                            None
+                        };
+                        // The starting level is part of a recursive listing;
+                        // `list_files_recursive` only yields strict descendants.
+                        out.push(status);
+                        if let Some(dir) = dir {
+                            out.extend(list_files_recursive(&client, &dir).await?);
+                        }
+                    }
+                    out
+                } else if glob {
+                    client.glob_status(&path).await?
                 } else {
                     client.list_status(&path).await?
                 };
@@ -402,9 +447,39 @@ fn write_listing_summary(items: usize, out: &mut impl std::io::Write) -> std::io
     writeln!(out, "Found {} items", items)
 }
 
+/// Resolves an `ls` argument: whether it is a pattern (sent to the glob
+/// RPCs, which only newer masters serve) and the path to send. A pattern keeps
+/// its escapes for the master's glob parser; a literal is sent to
+/// `list_status`/`get_status` under its real name, so older masters keep
+/// working and `run\[1\]` names the entry `run[1]`.
+fn ls_target(raw: &str) -> CommonResult<(CurvineURI, bool)> {
+    if is_glob_pattern(raw) {
+        Ok((CurvineURI::new(raw)?, true))
+    } else {
+        Ok((CurvineURI::new(unescape_glob(raw))?, false))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::write_listing_summary;
+    use super::{ls_target, write_listing_summary};
+
+    #[test]
+    fn only_an_unescaped_pattern_takes_the_glob_rpc() {
+        let (path, glob) = ls_target("/data/run[1]").unwrap();
+        assert!(glob);
+        assert_eq!(path.path(), "/data/run[1]");
+
+        // An escaped metacharacter is a literal name: the old-master-safe
+        // list_status/get_status path, asked for under its real spelling.
+        let (path, glob) = ls_target("/data/run\\[1\\]").unwrap();
+        assert!(!glob);
+        assert_eq!(path.path(), "/data/run[1]");
+
+        let (path, glob) = ls_target("/data/dir").unwrap();
+        assert!(!glob);
+        assert_eq!(path.path(), "/data/dir");
+    }
 
     #[test]
     fn summary_reports_the_number_of_listed_entries() {

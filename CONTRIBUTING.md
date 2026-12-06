@@ -315,6 +315,6 @@ We appreciate all contributions, big and small. Thank you for helping make Curvi
 
 For more detailed information about specific areas of contribution, see:
 - [Development Guide](https://curvineio.github.io/docs/Contribute/development-guide)
-- [Architecture Guide](https://curvineio.github.io/docs/Architecture/instrodction)
+- [Architecture Guide](https://curvineio.github.io/docs/Architecture/introduction)
 - [Testing Guide](https://curvineio.github.io/docs/Contribute/benchmark-guide)
 - [Deployment Guide](https://curvineio.github.io/docs/Deploy/quick-start)
