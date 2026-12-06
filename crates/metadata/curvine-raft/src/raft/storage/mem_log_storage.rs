@@ -85,9 +85,27 @@ impl LogStorage for MemLogStorage {
     }
 
     fn apply_snapshot(&self, snapshot: Snapshot) -> RaftResult<()> {
+        // An index-0 snapshot only carries the initial conf state; MemStorage
+        // rejects it as out of date (its first index is 1) and there are no
+        // entries to install anyway.
+        if snapshot.get_metadata().index == 0 {
+            return Ok(());
+        }
         let mut store = self.core.wl();
         store.apply_snapshot(snapshot)?;
         Ok(())
+    }
+
+    fn latest_snapshot(&self) -> RaftResult<Option<Snapshot>> {
+        match self.snapshot(0, 0) {
+            // A default snapshot carries no metadata; report it as absent so
+            // install paths rebuild from the journal instead of fetching files
+            // that were never written (consistent with `has_snapshot`).
+            Ok(snapshot) if snapshot != Snapshot::default() => Ok(Some(snapshot)),
+            Ok(_) => Ok(None),
+            Err(raft::Error::Store(raft::StorageError::SnapshotTemporarilyUnavailable)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn compact(&self, index: u64) -> RaftResult<()> {

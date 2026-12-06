@@ -22,6 +22,7 @@ use raft::eraftpb::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeV2, HardState, Message, Snapshot,
 };
 use raft::{StateRole, Storage};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -38,7 +39,7 @@ fn test_node_with_voters(
     test_node_with_app(rt, id, peer_ids, HashAppStorage::new(), RoleMonitor::new())
 }
 
-fn test_node_with_app<B: AppStorage>(
+pub(super) fn test_node_with_app<B: AppStorage>(
     rt: Arc<Runtime>,
     id: u64,
     mut peer_ids: Vec<u64>,
@@ -103,6 +104,8 @@ fn test_node_with_app<B: AppStorage>(
         recovery: Recovery::load(&conf, node_id).unwrap(),
         pending_ready: None,
         snapshot_done: None,
+        pending_role_changes: VecDeque::new(),
+        role_change_pump: None,
         storage,
         receiver,
         sender,
@@ -428,6 +431,8 @@ fn test_rocks_node_with_app<B: AppStorage>(
         recovery: Recovery::load(conf, node_id).unwrap(),
         pending_ready: None,
         snapshot_done: None,
+        pending_role_changes: VecDeque::new(),
+        role_change_pump: None,
         storage,
         receiver,
         sender,
@@ -448,7 +453,7 @@ fn test_rocks_node_with_app<B: AppStorage>(
     }
 }
 
-fn become_leader_and_fence<A: LogStorage, B: AppStorage>(node: &mut RaftNode<A, B>) {
+pub(super) fn become_leader_and_fence<A: LogStorage, B: AppStorage>(node: &mut RaftNode<A, B>) {
     node.raw.raft.become_candidate();
     node.raw.raft.become_leader();
     let term = node.raw.raft.term;
@@ -945,6 +950,15 @@ fn leader_step_down_reinstalls_the_local_snapshot_and_reanchors_the_markers() {
         "the step-down must be published before the local snapshot is reinstalled"
     );
 
+    // The reinstall itself runs when the store acks the role change (#1930);
+    // drive it the way the run0 select loop does.
+    let mut pending = node.pending_role_changes.pop_front().unwrap();
+    let result = rt
+        .block_on(async { (&mut pending.done).await })
+        .expect("role change completion sender dropped");
+    rt.block_on(node.complete_role_change(result, pending, &mut promise))
+        .unwrap();
+
     assert_eq!(
         node.last_snapshot_op_id, 100,
         "the local snapshot reinstall must re-anchor the entry counter"
@@ -991,6 +1005,20 @@ fn finish_ready_publishes_the_step_down_before_the_snapshot_reinstall() {
         false,
     ))
     .unwrap();
+
+    assert!(
+        !node.role_monitor.is_leader(),
+        "the step-down must be published before the completion-time reinstall"
+    );
+
+    // The reinstall runs when the store acks the role change (#1930); drive
+    // it the way the run0 select loop does.
+    let mut pending = node.pending_role_changes.pop_front().unwrap();
+    let result = rt
+        .block_on(async { (&mut pending.done).await })
+        .expect("role change completion sender dropped");
+    rt.block_on(node.complete_role_change(result, pending, &mut promise))
+        .unwrap();
 
     let replayed = app.replayed_as_leader();
     assert!(!replayed.is_empty(), "the reinstall must replay the tail");
@@ -1076,6 +1104,15 @@ fn pending_snapshot_completion_keeps_the_follower_mode_reinstall() {
 
     let mut promise = HashMap::new();
     rt.block_on(node.complete_pending_snapshot(Ok(()), &mut promise))
+        .unwrap();
+
+    // The step-down's metadata reinstall moved to the role change completion
+    // (#1930); drive it the way the run0 select loop does.
+    let mut pending = node.pending_role_changes.pop_front().unwrap();
+    let result = rt
+        .block_on(async { (&mut pending.done).await })
+        .expect("role change completion sender dropped");
+    rt.block_on(node.complete_role_change(result, pending, &mut promise))
         .unwrap();
 
     let replayed = app.replayed_as_leader();

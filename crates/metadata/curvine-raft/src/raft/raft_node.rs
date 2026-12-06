@@ -35,10 +35,10 @@ use prost::Message as PMessage;
 use raft::eraftpb::{ConfChange, Entry, EntryType, MessageType, Snapshot};
 use raft::prelude::ConfChangeType;
 use raft::{Progress, ProgressState, RawNode, Ready, SoftState, StateRole};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{interval, MissedTickBehavior};
 
 struct ProposeApply {
@@ -51,6 +51,29 @@ struct PendingReady {
     soft_state: Option<SoftState>,
     demoted: bool,
 }
+
+/// A role transition handed to the store, waiting for the store's
+/// acknowledgment. The driver no longer blocks on the store (#1930):
+/// `begin_role_change` defers the store call to a pump task and parks the
+/// completion here; `run0` observes the head of this FIFO and publishes the
+/// role only after the store acks.
+struct PendingRoleChange {
+    soft_state: SoftState,
+    /// The raft term the transition was issued in. A promotion publishes only
+    /// while this node still leads in that same term.
+    term: u64,
+    /// Whether the transition demoted this member. The bookkeeping that used
+    /// to run behind the store call inline runs at completion instead.
+    demoted: bool,
+    done: oneshot::Receiver<RaftResult<()>>,
+}
+
+/// A store role change issued by the driver, plus the channel the pump task
+/// answers on. The pump calls `role_change` strictly in issue order. The
+/// demotion's completion-time reinstall (reset + scan) is issued separately
+/// by the driver from `complete_role_change`, so it is not part of this
+/// sequence.
+type RoleChangeJob = (StateRole, oneshot::Sender<RaftResult<()>>);
 
 fn is_leader_contact_message(message_type: MessageType) -> bool {
     matches!(
@@ -103,6 +126,8 @@ where
     recovery: Recovery,
     pending_ready: Option<PendingReady>,
     snapshot_done: Option<tokio::sync::oneshot::Receiver<RaftResult<()>>>,
+    pending_role_changes: VecDeque<PendingRoleChange>,
+    role_change_pump: Option<mpsc::UnboundedSender<RoleChangeJob>>,
 
     storage: PeerStorage<A, B>,
 
@@ -192,6 +217,8 @@ where
             recovery,
             pending_ready: None,
             snapshot_done: None,
+            pending_role_changes: VecDeque::new(),
+            role_change_pump: None,
             storage,
             receiver,
             sender,
@@ -382,6 +409,16 @@ where
                     self.complete_pending_snapshot(result, promise).await?;
                 }
 
+                result = Self::wait_role_change_completion(&mut self.pending_role_changes) => {
+                    let pending = self.pending_role_changes.pop_front().ok_or_else(|| {
+                        RaftError::other("role change completion without a pending transition".into())
+                    })?;
+                    let result = result.map_err(|_| RaftError::other(
+                        "role change completion sender dropped".into()
+                    ))?;
+                    self.complete_role_change(result, pending, promise).await?;
+                }
+
                 _ = ticker.tick() => {
                     if self.pending_ready.is_none() && !self.recovery.active {
                         self.raw.tick();
@@ -465,6 +502,15 @@ where
     ) -> Result<RaftResult<()>, tokio::sync::oneshot::error::RecvError> {
         match receiver {
             Some(receiver) => receiver.await,
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn wait_role_change_completion(
+        queue: &mut VecDeque<PendingRoleChange>,
+    ) -> Result<RaftResult<()>, tokio::sync::oneshot::error::RecvError> {
+        match queue.front_mut() {
+            Some(pending) => (&mut pending.done).await,
             None => std::future::pending().await,
         }
     }
@@ -965,19 +1011,105 @@ where
                 self.group.get_addr_string(self.id()),
             );
 
-            self.storage.role_change(ss.raft_state).await?;
-            if to_follower {
-                Self::fail_pending_promises(promise, "raft leader stepped down");
-                Self::install_snapshot(&self.storage, self.group.voters()).await?;
-                self.anchor_snapshot_markers();
-            }
-
-            if !self.recovery.active {
-                self.role_monitor.advance_role(&ss);
-            }
+            self.begin_role_change(ss, to_follower);
         } else {
             // Determine whether a snapshot is needed.
             self.apply_create_snapshot()?;
+        }
+
+        Ok(())
+    }
+
+    /// Hand a role transition to the store without blocking the driver loop
+    /// (#1930). The pump task calls `role_change` strictly in issue order; the
+    /// completion is observed by `run0`, which keeps ticking, answering peers
+    /// and applying entries in the meantime. The demotion's reset + replay
+    /// runs at completion time and is issued by the driver, not by the pump.
+    fn begin_role_change(&mut self, ss: SoftState, demoted: bool) {
+        let pump = match self.role_change_pump.as_ref() {
+            Some(pump) => pump.clone(),
+            None => {
+                let (sender, mut receiver) = mpsc::unbounded_channel::<RoleChangeJob>();
+                // The pump holds only the app store, not the whole PeerStorage:
+                // a node dropped while a transition is still parked must release
+                // the log store's RocksDB lock right away.
+                let app_store = self.storage.app_store.clone();
+                self.rt.spawn(async move {
+                    while let Some((role, done)) = receiver.recv().await {
+                        let _ = done.send(app_store.role_change(role).await);
+                    }
+                });
+                self.role_change_pump = Some(sender.clone());
+                sender
+            }
+        };
+
+        let (done_tx, done) = oneshot::channel();
+        let _ = pump.send((ss.raft_state, done_tx));
+        self.pending_role_changes.push_back(PendingRoleChange {
+            soft_state: ss,
+            term: self.raw.raft.term,
+            demoted,
+            done,
+        });
+    }
+
+    /// Finish a role transition the store has acknowledged (or refused).
+    /// Publishing here — after the store acks — preserves the #1826 fencing:
+    /// leadership reaches the master only once committed metadata catch-up
+    /// has finished.
+    async fn complete_role_change(
+        &mut self,
+        result: RaftResult<()>,
+        pending: PendingRoleChange,
+        promise: &mut PendingPromises,
+    ) -> RaftResult<()> {
+        // The store refused the transition: a catch-up that failed, a reset
+        // that did not take. Publishing a role the store never backed is not
+        // an option, so this stays exactly as fatal as it was when the driver
+        // awaited the store inline.
+        if let Err(e) = result {
+            error!(
+                "role change to {:?} failed, term {}: {}",
+                pending.soft_state.raft_state, pending.term, e
+            );
+            return Err(e);
+        }
+
+        // Demotion bookkeeping: answer parked callers and re-anchor this
+        // member's metadata, discarding leader-first writes that never
+        // reached the committed log (#2482). This runs even when the node has
+        // already won a newer term by then: completions are observed in issue
+        // order, so the newer promotion cannot have published yet, and an
+        // unpublished leadership has no leader-first writes of its own to
+        // lose — the re-anchor lands between the two, exactly where the
+        // rebuild belongs.
+        if pending.demoted {
+            Self::fail_pending_promises(promise, "raft leader stepped down");
+            Self::install_snapshot(&self.storage, self.group.voters()).await?;
+            self.anchor_snapshot_markers();
+        }
+
+        // A promotion publishes only while this node still holds that
+        // leadership. The catch-up can outlast the term it was issued in;
+        // publishing a promotion that was lost mid-flight would hand the
+        // master a leadership the raft group has already taken away. The
+        // demotion that follows in the queue publishes the follower state.
+        if pending.soft_state.raft_state == StateRole::Leader
+            && !(self.is_leader() && self.raw.raft.term == pending.term)
+        {
+            warn!(
+                "skip promotion publication for term {}: the leadership was lost while the store caught up",
+                pending.term
+            );
+            return Ok(());
+        }
+
+        // Deliberately evaluated at completion, not at issue: the ack is the
+        // point where the store has caught up, so what publishes is the
+        // node's real role at that moment.
+        if !self.recovery.active {
+            self.role_monitor.advance_role(&pending.soft_state);
         }
 
         Ok(())
@@ -1452,3 +1584,7 @@ where
 #[cfg(test)]
 #[path = "tests/raft_node_recovery_tests.rs"]
 mod raft_node_recovery_tests;
+
+#[cfg(test)]
+#[path = "tests/raft_node_role_tests.rs"]
+mod raft_node_role_tests;
