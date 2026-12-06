@@ -17,11 +17,11 @@ use crate::master::meta::inode::{Inode, EMPTY_PARENT_ID};
 use crate::master::meta::store::InodeStore;
 use crate::master::meta::{BlockMeta, InodeId};
 use curvine_codec::{CodecResult, Decode, Encode, Reader, Writer};
-use curvine_core_error::{err_box, CommonResult};
-use curvine_error::FsResult;
+use curvine_core_error::{err_box, err_ext, CommonResult};
+use curvine_error::{FsError, FsResult};
 use curvine_model::{
     is_special_file_type, BlockLocation, CommitBlock, CreateFileOpts, ExtendedBlock, FileAllocOpts,
-    FileType, StoragePolicy, INTERNAL_CTIME_XATTR,
+    FileType, StoragePolicy, INTERNAL_CTIME_XATTR, MAX_FILE_BLOCKS, MAX_FILE_SIZE,
 };
 use curvine_runtime::common::LocalTime;
 use serde::{Deserialize, Serialize};
@@ -375,6 +375,9 @@ impl InodeFile {
         client_name: impl AsRef<str>,
         only_flush: bool,
     ) -> FsResult<()> {
+        if len > MAX_FILE_SIZE {
+            return err_ext!(FsError::file_too_large(len));
+        }
         for block in commit_blocks {
             let meta = self.search_block_mut_check(block.block_id)?;
             meta.commit(block);
@@ -478,6 +481,29 @@ impl InodeFile {
         }
     }
 
+    /// Number of live `BlockMeta` records the file would hold after extending to
+    /// `expect_len`, without allocating anything.
+    ///
+    /// `ceil(expect_len / block_size)` is not enough: earlier blocks may be
+    /// partially filled, so the logical length is not `blocks.len() * block_size`
+    /// and the appended tail can add more records than that division predicts.
+    fn extended_block_count(&self, expect_len: i64, block_size: i64, start: i64) -> i64 {
+        if block_size <= 0 {
+            return i64::MAX;
+        }
+        let mut count = self.blocks.len() as i64;
+        let mut start = start;
+        if self.blocks.last().is_some() {
+            // The existing tail is resized in place; the cursor then advances a
+            // full block regardless of how short that tail was before.
+            start += block_size;
+        }
+        if start < expect_len {
+            count += (expect_len - start + block_size - 1) / block_size;
+        }
+        count
+    }
+
     /// Extend the file to the specified length by allocating new blocks or extending existing ones.
     ///
     /// This method processes blocks from the last block's start position to the target length.
@@ -490,7 +516,23 @@ impl InodeFile {
     fn extend(&mut self, opts: FileAllocOpts) -> FsResult<()> {
         let expect_len = opts.len;
         let block_size = self.block_size as i64;
-        let mut start = self.last_block_start_off();
+        if block_size <= 0 {
+            return err_ext!(FsError::invalid_argument(
+                "cannot extend a file whose block size is zero"
+            ));
+        }
+        // Every block boundary becomes a `BlockMeta` in this inode, and the whole
+        // inode is one raft entry. Refuse sizes whose live block count would
+        // overflow the replication frame before allocating anything: a
+        // `truncate(1e15)` used to build ~7.4M blocks (a ~536 MiB frame) that no
+        // follower could accept, and the leader wedged retrying it forever.
+        let start = self.last_block_start_off();
+        if expect_len > MAX_FILE_SIZE
+            || self.extended_block_count(expect_len, block_size, start) > MAX_FILE_BLOCKS
+        {
+            return err_ext!(FsError::file_too_large(expect_len));
+        }
+        let mut start = start;
 
         // Only the existing tail block can overlap the extension boundary.
         if let Some(last_block) = self.blocks.last_mut() {
@@ -750,6 +792,84 @@ mod tests {
         let mut opts = CreateFileOpts::with_create(false);
         opts.block_size = block_size;
         InodeFile::with_opts(1, 0, opts)
+    }
+
+    /// A truncate whose live block count would exceed `MAX_FILE_BLOCKS` must
+    /// fail with EFBIG before allocating any block metadata: one `BlockMeta`
+    /// per block is journaled as a single raft entry, and the oversized entry
+    /// used to wedge the leader instead of returning an error.
+    #[test]
+    fn extend_rejects_more_blocks_than_max() {
+        let block_size = 1 << 20;
+        let mut file = test_file(block_size);
+        let too_many = (MAX_FILE_BLOCKS + 1) * block_size;
+
+        let err = file
+            .resize(FileAllocOpts::with_truncate(too_many))
+            .unwrap_err();
+
+        assert!(matches!(err, FsError::InvalidFileSize(_)), "{err:?}");
+        assert_eq!(file.len, 0);
+        assert!(file.blocks.is_empty());
+    }
+
+    #[test]
+    fn extend_rejects_size_above_max_file_size() {
+        let mut file = test_file(128 << 20);
+
+        let err = file
+            .resize(FileAllocOpts::with_truncate(MAX_FILE_SIZE + 1))
+            .unwrap_err();
+
+        assert!(matches!(err, FsError::InvalidFileSize(_)), "{err:?}");
+        assert_eq!(file.len, 0);
+    }
+
+    /// The guard must be off-by-one safe: exactly `MAX_FILE_BLOCKS` blocks pass.
+    #[test]
+    fn extend_accepts_exactly_max_blocks() {
+        let block_size = 1 << 20;
+        let mut file = test_file(block_size);
+        let max_len = MAX_FILE_BLOCKS * block_size;
+
+        file.resize(FileAllocOpts::with_truncate(max_len)).unwrap();
+
+        assert_eq!(file.len, max_len);
+        assert_eq!(file.blocks.len() as i64, MAX_FILE_BLOCKS);
+    }
+
+    /// Partially filled leading blocks consume logical length without consuming
+    /// a full block slot, so the appended tail can exceed the cap even though
+    /// `ceil(len / block_size)` equals it. The guard must count real records.
+    #[test]
+    fn extend_counts_partially_filled_blocks() {
+        let block_size = 1 << 20;
+        let mut file = test_file(block_size);
+        for id in 0..2 {
+            file.add_block(BlockMeta::with_alloc(id, FileAllocOpts::with_truncate(1)));
+        }
+        let target = MAX_FILE_BLOCKS * block_size;
+        assert_eq!(
+            file.extended_block_count(target, block_size, file.last_block_start_off()),
+            MAX_FILE_BLOCKS + 1
+        );
+
+        let err = file
+            .resize(FileAllocOpts::with_truncate(target))
+            .unwrap_err();
+
+        assert!(matches!(err, FsError::InvalidFileSize(_)), "{err:?}");
+        assert_eq!(file.blocks.len(), 2);
+        assert_eq!(file.len, 0);
+    }
+
+    #[test]
+    fn extend_rejects_zero_block_size() {
+        let mut file = test_file(0);
+
+        let err = file.resize(FileAllocOpts::with_truncate(1)).unwrap_err();
+
+        assert!(matches!(err, FsError::InvalidArgument(_)), "{err:?}");
     }
 
     #[test]
