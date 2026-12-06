@@ -520,6 +520,11 @@ mod tests {
 }
 
 fn target_path_from_mount(kind: TransferKind, source: &str, mount: &MountInfo) -> Option<String> {
+    // A view shares the source's ufs_path; preferring it would produce a view
+    // target and a different transfer job key.
+    if mount.bind_of.is_some() {
+        return None;
+    }
     let (from, to) = match kind {
         TransferKind::Load => (&mount.ufs_path, &mount.cv_path),
         TransferKind::Export => (&mount.cv_path, &mount.ufs_path),
