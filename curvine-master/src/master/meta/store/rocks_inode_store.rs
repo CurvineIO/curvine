@@ -22,7 +22,8 @@ use curvine_rocksdb::{DBConf, DBEngine, ReadOptions, RocksIterator, RocksUtils};
 use curvine_rocksdb::{
     DBIteratorWithThreadMode, DBPinnableSlice, Error, WriteBatchWithTransaction, DB,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 
 #[cfg(test)]
 thread_local! {
@@ -31,6 +32,11 @@ thread_local! {
 
 pub struct RocksInodeStore {
     pub(crate) db: DBEngine,
+    /// Mount roots by `cv_path`. The mount CF is keyed by random `mount_id`, so
+    /// a path lookup would otherwise scan it; the cache is built on first use
+    /// and invalidated by `add_mountpoint`/`remove_mountpoint`, the only
+    /// mutation points.
+    mount_roots: RwLock<Option<Arc<HashSet<String>>>>,
 }
 
 impl RocksInodeStore {
@@ -63,7 +69,10 @@ impl RocksInodeStore {
             .add_cf(Self::CF_LOCATION)
             .add_cf(Self::CF_COMMON);
         let db = DBEngine::new(conf, format)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            mount_roots: RwLock::new(None),
+        })
     }
 
     pub fn get_child_ids(
@@ -214,6 +223,30 @@ impl RocksInodeStore {
         self.db.bulk_scan(Self::CF_INODES)
     }
 
+    /// [`Self::bulk_scan_inodes`] over inode ids `[start, end)`; `end = None`
+    /// runs to the last inode.
+    pub fn bulk_scan_inodes_range<'a: 'b, 'b>(
+        &'a self,
+        start: i64,
+        end: Option<i64>,
+    ) -> CommonResult<DBIteratorWithThreadMode<'b, DB>> {
+        let start = RocksUtils::i64_to_bytes(start);
+        let end = end.map(RocksUtils::i64_to_bytes);
+        self.db
+            .bulk_scan_range(Self::CF_INODES, &start, end.as_ref().map(|e| &e[..]))
+    }
+
+    /// Lowest and highest inode id stored, `None` when there is no inode.
+    pub fn inode_id_bounds(&self) -> CommonResult<Option<(i64, i64)>> {
+        match self.db.key_bounds(Self::CF_INODES)? {
+            None => Ok(None),
+            Some((first, last)) => Ok(Some((
+                RocksUtils::i64_from_bytes(&first)?,
+                RocksUtils::i64_from_bytes(&last)?,
+            ))),
+        }
+    }
+
     /// Bulk-scan the entire `edges` CF with tuned ReadOptions.
     pub fn bulk_scan_edges<'a: 'b, 'b>(&'a self) -> CommonResult<DBIteratorWithThreadMode<'b, DB>> {
         self.db.bulk_scan(Self::CF_EDGES)
@@ -252,12 +285,16 @@ impl RocksInodeStore {
     pub fn add_mountpoint(&self, id: u32, entry: &MountInfo) -> CommonResult<()> {
         let key = RocksUtils::u8_u32_to_bytes(Self::PREFIX_MOUNT, id);
         let value = MetadataCodec::encode(entry)?;
-        self.db.put_cf(Self::CF_COMMON, key, value)
+        self.db.put_cf(Self::CF_COMMON, key, value)?;
+        self.invalidate_mount_roots();
+        Ok(())
     }
 
     pub fn remove_mountpoint(&self, id: u32) -> CommonResult<()> {
         let key = RocksUtils::u8_u32_to_bytes(Self::PREFIX_MOUNT, id);
-        self.db.delete_cf(Self::CF_COMMON, key)
+        self.db.delete_cf(Self::CF_COMMON, key)?;
+        self.invalidate_mount_roots();
+        Ok(())
     }
 
     pub fn get_mount_info(&self, id: u32) -> CommonResult<Option<MountInfo>> {
@@ -285,6 +322,40 @@ impl RocksInodeStore {
         }
 
         Ok(vec)
+    }
+
+    pub fn is_mount_root(&self, path: &str) -> CommonResult<bool> {
+        Ok(self.mount_roots()?.contains(path))
+    }
+
+    fn mount_roots(&self) -> CommonResult<Arc<HashSet<String>>> {
+        let cached = self
+            .mount_roots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(roots) = cached {
+            return Ok(roots);
+        }
+
+        let roots = Arc::new(
+            self.get_mount_table()?
+                .into_iter()
+                .map(|info| info.cv_path)
+                .collect::<HashSet<_>>(),
+        );
+        *self
+            .mount_roots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(roots.clone());
+        Ok(roots)
+    }
+
+    fn invalidate_mount_roots(&self) {
+        *self
+            .mount_roots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     pub fn get_locks(&self, id: i64) -> CommonResult<LockMeta> {
@@ -863,5 +934,30 @@ mod tests {
             assert_eq!(actual[id].len(), 1);
         }
         assert_eq!(skipped, 0, "iterator walked past the requested blocks");
+    }
+
+    fn mount_info(id: u32, cv_path: &str) -> MountInfo {
+        MountInfo {
+            mount_id: id,
+            cv_path: cv_path.to_string(),
+            ufs_path: format!("file:///tmp/mount-{}", id),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn is_mount_root_tracks_mountpoint_changes() {
+        let store = test_store("mount-roots");
+
+        assert!(!store.is_mount_root("/data/a").unwrap());
+        store.add_mountpoint(7, &mount_info(7, "/data/a")).unwrap();
+        assert!(store.is_mount_root("/data/a").unwrap());
+        assert!(!store.is_mount_root("/data/b").unwrap());
+
+        store.add_mountpoint(8, &mount_info(8, "/data/b")).unwrap();
+        assert!(store.is_mount_root("/data/b").unwrap());
+        store.remove_mountpoint(8).unwrap();
+        assert!(!store.is_mount_root("/data/b").unwrap());
+        assert!(store.is_mount_root("/data/a").unwrap());
     }
 }

@@ -77,11 +77,11 @@ impl RmCommand {
                         match deleted {
                             Ok(res) => {
                                 if res.purge_pending {
-                                    println!("Staged for background purge: {}", path.full_path());
+                                    eprintln!("Staged for background purge: {}", path.full_path());
                                 } else if res.trashed {
-                                    println!("Moved to /.Trash: {}", path.full_path());
+                                    eprintln!("Moved to /.Trash: {}", path.full_path());
                                 } else {
-                                    println!("Deleted permanently: {}", path.full_path());
+                                    eprintln!("Deleted permanently: {}", path.full_path());
                                 }
                                 Ok(())
                             }

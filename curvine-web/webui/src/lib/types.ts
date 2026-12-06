@@ -110,7 +110,7 @@ export type ConfigMap = Record<string, unknown>
 
 /**
  * Mount enums mirror the Rust serde output: PascalCase variant names (the
- * enums have no `rename_all`). `ResyncState` is the exception (lowercase).
+ * enums have no `rename_all`).
  */
 export type WriteType = 'CacheMode' | 'FsMode'
 export type AccessMode = 'ReadOnly' | 'ReadWrite'
@@ -153,12 +153,16 @@ export interface FreeResponse {
  * a new mount, or the stored values when `update` is set. */
 export interface MountRequest {
   cv_path: string
-  ufs_path: string
+  /** Required for a new mount; ignored when `update` is set (the stored UFS
+   * path is kept). */
+  ufs_path?: string
   update?: boolean
   properties?: Record<string, string>
   check_path_consist?: boolean
+  /** Mirrors `cv mount --skip-ufs-probe`: store the mount without probing UFS
+   * reachability. The credential gate still runs. */
+  skip_ufs_probe?: boolean
   ttl_ms?: number
-  ttl_action?: TtlAction
   read_verify_ufs?: boolean
   storage_type?: StorageType
   block_size?: number
@@ -184,34 +188,3 @@ export interface UmountResponse {
   unmounted: boolean
 }
 
-/** Body of `POST /api/resync`. */
-export interface ResyncRequest {
-  cv_path: string
-  dry_run?: boolean
-}
-
-export interface ResyncSubmitResponse {
-  started: boolean
-  cv_path: string
-}
-
-export interface ResyncStats {
-  scanned: number
-  skip_same_mtime: number
-  skip_ufs_time_zero: number
-  recreated: number
-  failed: number
-}
-
-export type ResyncState = 'running' | 'done' | 'failed'
-
-/** One resync task as returned by `GET /api/resync`. */
-export interface ResyncTask {
-  cv_path: string
-  trigger: 'manual' | 'auto'
-  state: ResyncState
-  stats: ResyncStats
-  started_at_ms: number
-  finished_at_ms: number | null
-  error: string | null
-}

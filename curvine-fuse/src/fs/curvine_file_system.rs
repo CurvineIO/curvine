@@ -19,8 +19,9 @@ use crate::fs::plock_wait_registry::{
 };
 use crate::fs::state::{FileHandle, NodeState};
 use crate::fuse_metrics::{
-    ReaddirTimer, INVAL_REASON_FLUSH, INVAL_REASON_FSYNC, INVAL_REASON_MKDIR, INVAL_REASON_RELEASE,
-    INVAL_REASON_RENAME, INVAL_REASON_RESIZE,
+    ReaddirTimer, INVAL_REASON_CREATE, INVAL_REASON_FLUSH, INVAL_REASON_FSYNC, INVAL_REASON_LINK,
+    INVAL_REASON_MKDIR, INVAL_REASON_RELEASE, INVAL_REASON_RENAME, INVAL_REASON_RESIZE,
+    INVAL_REASON_SYMLINK, INVAL_REASON_UNLINK,
 };
 use crate::raw::fuse_abi::*;
 use crate::raw::FuseDirentList;
@@ -934,6 +935,32 @@ impl CurvineFileSystem {
         (valid & (FATTR_UID | FATTR_GID)) != 0 || valid == 0
     }
 
+    /// `truncate(2)` needs a write check on the named file; `ftruncate(2)` carries
+    /// `FATTR_FH` and was already authorized by the kernel at open(2).
+    fn setattr_requires_write_check(valid: u32, check_permission: bool, uid: u32) -> bool {
+        (valid & FATTR_SIZE) != 0 && (valid & FATTR_FH) == 0 && check_permission && uid != 0
+    }
+
+    /// Linux clears S_ISUID, and S_ISGID only when the file is group-executable,
+    /// on a chown by an unprivileged user. Directories keep their bits (pjdfstest
+    /// marks that case TODO) and symlink modes are not chmod-able. Returns `None`
+    /// when the inode type is exempt, otherwise the mode to persist.
+    fn chown_cleared_mode(
+        file_type: FileType,
+        cur_mode: u32,
+        opts_mode: Option<u32>,
+    ) -> Option<u32> {
+        if matches!(file_type, FileType::Dir | FileType::Link) {
+            return None;
+        }
+        let mut new_mode = opts_mode.unwrap_or(cur_mode);
+        new_mode &= !libc::S_ISUID as u32;
+        if (new_mode & 0o010) != 0 {
+            new_mode &= !libc::S_ISGID as u32;
+        }
+        Some(new_mode & 0o7777)
+    }
+
     /// POSIX permission model for SETATTR issued by a non-root caller.
     ///
     /// `target_uid`/`target_gid` are the *normalized* chown targets: the caller is expected
@@ -1170,6 +1197,23 @@ impl CurvineFileSystem {
             minor: FUSE_KERNEL_MINOR_VERSION,
             ..Default::default()
         }
+    }
+
+    /// Build the kernel attr for `ino` from a master status.
+    ///
+    /// `status_to_attr` clamps nlink 0 to 1 because UFS-origin statuses leave
+    /// the field unset. A master-backed inode whose cached nlink is 0 is
+    /// unlinked-but-open (deferred delete or a rename victim), and POSIX fstat
+    /// on it must report 0 - including the SETATTR reply after ftruncate/fchmod
+    /// on the open fd, which is why the dcache count (not the reply status)
+    /// decides here.
+    fn attr_for_status(&self, ino: u64, status: &FileStatus) -> FuseResult<fuse_attr> {
+        let mut attr = FuseUtils::status_to_attr(&self.conf, status)?;
+        attr.ino = ino;
+        if self.state.master_backed_nlink(ino) == Some(0) {
+            attr.nlink = 0;
+        }
+        Ok(attr)
     }
 }
 
@@ -1477,8 +1521,7 @@ impl fs::FileSystem for CurvineFileSystem {
 
         let status = self.state.fs_stat_guarded(op.header.nodeid).await?;
 
-        let mut fuse_attr = FuseUtils::status_to_attr(&self.conf, &status)?;
-        fuse_attr.ino = op.header.nodeid;
+        let mut fuse_attr = self.attr_for_status(op.header.nodeid, &status)?;
         self.state.update_writer_len(&mut fuse_attr).await;
         let (_, _, attr_valid, attr_valid_nsec) = FuseUtils::kernel_cache_timeouts(&self.conf);
         let attr = fuse_attr_out {
@@ -1546,7 +1589,15 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         // truncate(2) / ftruncate: write permission required on the named file.
-        if (op.arg.valid & FATTR_SIZE) != 0 && self.conf.check_permission && op.header.uid != 0 {
+        // fh-based ftruncate(FATTR_FH) was already authorized by the kernel at
+        // open(2); re-checking the mode makes an fd opened on a mode-0000 file
+        // fail EACCES even though the caller owns it (pjdfstest ftruncate/00
+        // case 24).
+        if Self::setattr_requires_write_check(
+            op.arg.valid,
+            self.conf.check_permission,
+            op.header.uid,
+        ) {
             self.check_access_permissions(&cur_status, op.header, libc::W_OK as u32)?;
         }
 
@@ -1566,21 +1617,16 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         // Clear setuid/setgid on chown (FATTR_UID/GID, or valid==0 for chown(-1,-1)).
-        let chown_effective = Self::chown_should_clear_setid_bits(op.arg.valid);
-        if chown_effective && cur_status.file_type == FileType::File {
-            let mut new_mode = if let Some(mode) = opts.mode {
-                mode
-            } else {
-                cur_status.mode
-            };
-            // Always clear S_ISUID on chown
-            new_mode &= !libc::S_ISUID as u32;
-            // Clear S_ISGID when file is group-executable; keep it when not group-executable
-            let group_exec = (new_mode & 0o010) != 0;
-            if group_exec {
-                new_mode &= !libc::S_ISGID as u32;
+        // Linux clears them for every non-directory inode type, not only regular
+        // files: pjdfstest chown/00 exercises fifo/block/char/socket and expects
+        // 06555 -> 0555 after an unprivileged owner chown. Directories keep their
+        // bits on Linux (pjdfstest marks that case TODO).
+        if Self::chown_should_clear_setid_bits(op.arg.valid) {
+            if let Some(mode) =
+                Self::chown_cleared_mode(cur_status.file_type, cur_status.mode, opts.mode)
+            {
+                opts.mode = Some(mode);
             }
-            opts.mode = Some(new_mode & 0o7777);
         }
 
         let mut status = self.state.fs_set_attr(op.header.nodeid, opts).await?;
@@ -1598,8 +1644,7 @@ impl fs::FileSystem for CurvineFileSystem {
             }
         }
 
-        let mut attr = FuseUtils::status_to_attr(&self.conf, &status)?;
-        attr.ino = op.header.nodeid;
+        let mut attr = self.attr_for_status(op.header.nodeid, &status)?;
         // Metadata-only setattr may race ahead of writer commit; never shrink below accepted bytes.
         self.state.update_writer_len(&mut attr).await;
         let (_, _, attr_valid, attr_valid_nsec) = FuseUtils::kernel_cache_timeouts(&self.conf);
@@ -1836,6 +1881,10 @@ impl fs::FileSystem for CurvineFileSystem {
 
         let (entry_valid, entry_valid_nsec, attr_valid, attr_valid_nsec) =
             FuseUtils::kernel_cache_timeouts(&self.conf);
+        // Creating a name bumps the parent's mtime/ctime on the master, but the
+        // daemon's metadata cache would otherwise keep serving the old times to
+        // the kernel's post-create GETATTR (pjdfstest open/00 33-34).
+        self.state.invalid_cache(ino, None, INVAL_REASON_CREATE);
         let r = fuse_create_out(
             fuse_entry_out {
                 nodeid: handle.ino(),
@@ -2051,6 +2100,10 @@ impl fs::FileSystem for CurvineFileSystem {
         // delete rpc and would not reject a read_only cache_mode mount.
         let _ = self.fs.get_mount(&path, RpcCode::Delete).await?;
         self.state.fs_unlink(op.header.nodeid, name).await?;
+        // Removing a name updates the parent directory's mtime/ctime on the
+        // master; drop the cached attrs so stat(2) sees the new times.
+        self.state
+            .invalid_cache(op.header.nodeid, None, INVAL_REASON_UNLINK);
         Ok(())
     }
 
@@ -2130,6 +2183,8 @@ impl fs::FileSystem for CurvineFileSystem {
         // would otherwise under-count). Master FileType::Link hardlink support
         // covers LTP link01 dangling-symlink targets.
         let attr = self.state.lookup_link(parent_ino, name, oldnodeid).await?;
+        self.state
+            .invalid_cache(parent_ino, None, INVAL_REASON_LINK);
 
         let result = FuseUtils::create_entry_out(&self.conf, attr);
         Ok(result)
@@ -2206,6 +2261,7 @@ impl fs::FileSystem for CurvineFileSystem {
             .await?;
 
         let attr = self.state.lookup_common(id, linkname).await?;
+        self.state.invalid_cache(id, None, INVAL_REASON_SYMLINK);
         Ok(FuseUtils::create_entry_out(&self.conf, attr))
     }
 
@@ -2334,6 +2390,8 @@ impl fs::FileSystem for CurvineFileSystem {
             let opts = FuseUtils::mknod_opts(&op, &self.fs, file_type, mode);
             self.fs.create_special_node(&path, opts).await?;
             let attr = self.state.lookup_common(op.header.nodeid, name).await?;
+            self.state
+                .invalid_cache(op.header.nodeid, None, INVAL_REASON_CREATE);
             Ok(FuseUtils::create_entry_out(&self.conf, attr))
         } else {
             err_fuse!(libc::EPERM)
@@ -2567,8 +2625,8 @@ mod tests {
     use crate::fs::dcache::Inode;
     use crate::raw::fuse_abi::fuse_in_header;
     use crate::{
-        FATTR_ATIME_NOW, FATTR_GID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_UID,
-        FUSE_INIT_EXT,
+        FATTR_ATIME_NOW, FATTR_FH, FATTR_GID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE,
+        FATTR_UID, FUSE_INIT_EXT,
     };
     use curvine_config::FuseConf;
     use curvine_model::{FileAllocMode, FileStatus, FileType, INTERNAL_CTIME_XATTR};
@@ -3183,6 +3241,55 @@ mod tests {
     fn chown_should_clear_setid_bits_for_explicit_same_owner_chown02() {
         use super::CurvineFileSystem as CFS;
         assert!(CFS::chown_should_clear_setid_bits(FATTR_UID | FATTR_GID));
+    }
+
+    /// ftruncate(2) carries FATTR_FH and was authorized at open(2); truncate(2)
+    /// by a non-root caller still needs the write check.
+    #[test]
+    fn setattr_write_check_skips_fd_truncate() {
+        use super::CurvineFileSystem as CFS;
+        assert!(!CFS::setattr_requires_write_check(
+            FATTR_FH | FATTR_SIZE,
+            true,
+            65534
+        ));
+        assert!(CFS::setattr_requires_write_check(FATTR_SIZE, true, 65534));
+        assert!(!CFS::setattr_requires_write_check(FATTR_SIZE, true, 0));
+        assert!(!CFS::setattr_requires_write_check(FATTR_SIZE, false, 65534));
+        assert!(!CFS::setattr_requires_write_check(FATTR_MODE, true, 65534));
+    }
+
+    /// pjdfstest chown/00: 06555 -> 0555 after an unprivileged owner chown, for
+    /// every non-directory type; symlink modes are not chmod-able.
+    #[test]
+    fn chown_clears_setid_for_special_files_but_not_dirs_or_links() {
+        use super::CurvineFileSystem as CFS;
+        use curvine_model::FileType;
+        for ft in [
+            FileType::File,
+            FileType::Fifo,
+            FileType::Char,
+            FileType::Block,
+            FileType::Socket,
+        ] {
+            assert_eq!(
+                CFS::chown_cleared_mode(ft, 0o6555, None),
+                Some(0o555),
+                "{ft:?}"
+            );
+        }
+        assert_eq!(CFS::chown_cleared_mode(FileType::Dir, 0o6555, None), None);
+        assert_eq!(CFS::chown_cleared_mode(FileType::Link, 0o777, None), None);
+        // S_ISGID is kept when the group-execute bit is absent.
+        assert_eq!(
+            CFS::chown_cleared_mode(FileType::File, 0o6445, None),
+            Some(0o2445)
+        );
+        // An explicit chmod in the same setattr call wins over the stored mode.
+        assert_eq!(
+            CFS::chown_cleared_mode(FileType::File, 0o644, Some(0o6755)),
+            Some(0o755)
+        );
     }
 
     /// Linux matrix under HANDLE_KILLPRIV: UID/GID FATTR clear; empty valid is chown(-1,-1).
@@ -4547,6 +4654,57 @@ mod tests {
                 assert_ne!(errno, 0, "the first cleanup error must reach the reply");
                 assert!(!fs.state.has_open_handles(ino), "handle still released");
                 assert!(fs.state.find_writer(ino).await.is_none(), "writer released");
+            });
+        }
+
+        /// SETATTR after a deferred unlink refreshes the status from the master
+        /// (still nlink 1); the reply must keep reporting 0.
+        #[test]
+        fn deferred_unlink_attr_reports_zero_nlink() {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let rt = Arc::new(AsyncRuntime::single());
+            rt.block_on(async {
+                let fs = CurvineFileSystem::new(rpc_conf(), rt.clone()).unwrap();
+
+                let ino = {
+                    let mut tree = fs.state.dir_write();
+                    let mut st = FileStatus::with_name(310, "gone".to_string(), false);
+                    st.path = "/gone".to_string();
+                    st.nlink = 1;
+                    let ino = tree.lookup(FUSE_ROOT_ID, "gone", st, true).unwrap().ino;
+                    let inode = tree.get_inode_mut(ino, None).unwrap();
+                    inode.mark_delete = true;
+                    inode.sub_link(1);
+                    ino
+                };
+
+                let mut master_status = FileStatus::with_name(310, "gone".to_string(), false);
+                master_status.nlink = 1;
+                let attr = fs.attr_for_status(ino, &master_status).unwrap();
+                assert_eq!(attr.nlink, 0, "deferred unlink must report nlink 0");
+
+                // UFS-origin entries have no master inode; their nlink 0 still
+                // clamps to 1 as before.
+                let ufs_ino = {
+                    let mut tree = fs.state.dir_write();
+                    let mut st = FileStatus::with_name(0, "ufs".to_string(), false);
+                    st.path = "/ufs".to_string();
+                    st.nlink = 0;
+                    tree.lookup(FUSE_ROOT_ID, "ufs", st, true).unwrap().ino
+                };
+                let mut ufs_status = FileStatus::with_name(0, "ufs".to_string(), false);
+                ufs_status.nlink = 0;
+                let attr = fs.attr_for_status(ufs_ino, &ufs_status).unwrap();
+                assert_eq!(attr.nlink, 1, "UFS-origin rows keep the 0 -> 1 clamp");
+
+                // A buffered UFS open (and the read-only CREATE path) repoints
+                // `status.id` at the FUSE ino before keep_cache; the synthetic
+                // id must not turn the still-linked file into nlink 0.
+                let mut opened = ufs_status.clone();
+                opened.id = ufs_ino as i64;
+                fs.state.keep_cache(ufs_ino, &opened);
+                let attr = fs.attr_for_status(ufs_ino, &opened).unwrap();
+                assert_eq!(attr.nlink, 1, "UFS open must not report nlink 0");
             });
         }
     }

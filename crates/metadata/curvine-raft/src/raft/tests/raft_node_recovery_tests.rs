@@ -1862,6 +1862,66 @@ fn wiped_follower_persists_self_vote_to_rocksdb_before_outbound_replication() {
 }
 
 #[test]
+fn leader_ships_msg_append_while_its_log_write_is_blocked() {
+    let rt = JournalConf::with_test().create_runtime();
+    let (mut node, conf) = test_rocks_node(rt.clone(), 1);
+    let mut promise = HashMap::new();
+    node.raw.raft.become_candidate();
+    node.raw.raft.become_leader();
+    rt.block_on(node.on_ready(&mut promise)).unwrap();
+    assert!(!node.raw.has_ready());
+
+    let peer = conf.journal_addrs.iter().find(|p| p.id == 2).unwrap();
+    let listener = std::net::TcpListener::bind((peer.hostname.as_str(), peer.port)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    node.raw.propose(vec![], b"payload".to_vec()).unwrap();
+    let last_index = node.raw.raft.raft_log.last_index();
+    assert!(node
+        .raw
+        .raft
+        .msgs
+        .iter()
+        .any(|m| m.to == 2 && m.get_msg_type() == MessageType::MsgAppend));
+
+    // Holding the journal read lock keeps the leader's append from finishing,
+    // so a connection to peer 2 can only come from a MsgAppend shipped first.
+    let log_store = node.storage.log_store.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let shipped = std::thread::scope(|s| {
+        let reader = log_store.read();
+        let (node, promise, rt) = (&mut node, &mut promise, &rt);
+        s.spawn(move || {
+            let res = rt.block_on(node.on_ready(promise));
+            let _ = done_tx.send(res.map_err(|e| e.to_string()));
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let shipped = loop {
+            match listener.accept() {
+                Ok((conn, _)) => break Some(conn),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept on peer 2 failed: {e}"),
+            }
+        };
+        drop(reader);
+        shipped
+    });
+
+    let conn = shipped.expect("the leader must ship MsgAppend before its local log write");
+    done_rx.recv().unwrap().unwrap();
+    assert_eq!(node.raw.raft.raft_log.persisted, last_index);
+
+    drop(conn);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&conf.journal_dir);
+}
+
+#[test]
 fn quarantined_node_with_missing_marker_stays_alive_in_quarantine_when_finish_fails() {
     let rt = JournalConf::with_test().create_runtime();
     let follower_id = 3;

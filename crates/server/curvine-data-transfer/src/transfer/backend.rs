@@ -266,6 +266,32 @@ impl TransferStore for TransferStoreBackend {
         })
     }
 
+    fn list_task_progress_page_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_task_id: Option<&str>,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        self.record_store_operation("list_task_progress_page_after", || match self {
+            Self::Memory(store) => {
+                store.list_task_progress_page_after(job_id, run_id, after_task_id, limit)
+            }
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => {
+                store.list_task_progress_page_after(job_id, run_id, after_task_id, limit)
+            }
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => {
+                store.list_task_progress_page_after(job_id, run_id, after_task_id, limit)
+            }
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => {
+                store.list_task_progress_page_after(job_id, run_id, after_task_id, limit)
+            }
+        })
+    }
+
     fn request_cancel(&self, job_id: &str, run_id: u64, now_ms: i64) -> FsResult<bool> {
         self.record_store_operation("request_cancel", || match self {
             Self::Memory(store) => store.request_cancel(job_id, run_id, now_ms),

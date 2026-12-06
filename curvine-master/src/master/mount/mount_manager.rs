@@ -14,19 +14,21 @@
 
 #![allow(unused)]
 use crate::master::fs::MasterFilesystem;
+use crate::master::mount::normalize_cv_path;
 use crate::master::mount::MountTable;
 use crate::master::{self, SyncFsDir};
 use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{self, CurvineURI, Path};
-use curvine_model::{MkdirOpts, MountInfo, MountOptions};
+use curvine_model::{MkdirOpts, MountInfo, MountOptions, WriteType};
 use curvine_ufs_api::S3Conf;
-use log::info;
+use log::{info, warn};
+use std::sync::Arc;
 
 pub struct MountManager {
     master_fs: MasterFilesystem,
-    mount_table: MountTable,
+    mount_table: Arc<MountTable>,
     /// Serializes the read-merge-write in `update_mount`; the table lock alone
     /// cannot protect a merge computed from an earlier snapshot.
     update_lock: std::sync::Mutex<()>,
@@ -34,10 +36,10 @@ pub struct MountManager {
 
 impl MountManager {
     pub fn new(master_fs: MasterFilesystem) -> Self {
-        let fs_dir = master_fs.fs_dir.clone();
+        let mount_table = master_fs.mount_table.clone();
         MountManager {
             master_fs,
-            mount_table: MountTable::new(fs_dir),
+            mount_table,
             update_lock: std::sync::Mutex::new(()),
         }
     }
@@ -115,6 +117,16 @@ impl MountManager {
         Ok(())
     }
 
+    /// Canonicalize and gate a mount configuration before it is probed or stored.
+    ///
+    /// The Web mount API probes the UFS before calling [`Self::mount`]; running the
+    /// same normalization first means the probe uses the canonical properties and
+    /// the `s3_allow_env_credentials` policy that the stored mount will use, so an
+    /// environment-resolved credential is refused before any UFS access.
+    pub(crate) fn validate_mount_config(&self, mount: &mut MountInfo) -> FsResult<()> {
+        Self::normalize_mount_config(mount, self.master_fs.conf.s3_allow_env_credentials)
+    }
+
     /// same baseuri of ufs can only mount once
     ///
     /// ufs_uri maybe scheme://authority/xxxx/yyy,
@@ -126,18 +138,94 @@ impl MountManager {
         ufs_path: &str,
         mnt_opt: &MountOptions,
     ) -> FsResult<()> {
+        // The mount table keys on the exact stored string (`mountpath2id`, the
+        // `is_mount_root` delete guard, and the umount lookup all compare it),
+        // so every mount enters storage canonicalized, whatever the caller
+        // sent: the web handler, the RPC handler and the CLI included.
+        let mount_path = normalize_cv_path(mount_path).map_err(FsError::invalid_argument)?;
+        // `normalize_cv_path` maps an empty input to `/`; a root mount would
+        // shadow every path, and the web API already refuses it.
+        if mount_path == "/" {
+            return err_box!("refusing to mount at /");
+        }
         let assign_id = match mnt_id {
             Some(id) => id,
             None => self.mount_table.assign_mount_id()?,
         };
-        let mut mount = mnt_opt.clone().to_info(assign_id, mount_path, ufs_path);
+        let mut mount = mnt_opt.clone().to_info(assign_id, &mount_path, ufs_path);
         Self::normalize_mount_config(&mut mount, self.master_fs.conf.s3_allow_env_credentials)?;
-        let _ = self.create_mount_point(mount_path)?;
+        let _ = self.create_mount_point(&mount_path)?;
 
         let mut normalized_options = mnt_opt.clone();
         normalized_options.add_properties = mount.properties;
         self.mount_table
-            .add_mount(assign_id, mount_path, ufs_path, &normalized_options)
+            .add_mount(assign_id, &mount_path, ufs_path, &normalized_options)
+    }
+
+    /// Create a bind view on an existing mount. The view shares the source
+    /// inode tree and UFS; only policy fields are overridden.
+    pub fn bind_mount(
+        &self,
+        view_cv_path: &str,
+        source_mount_id: u32,
+        mnt_opt: &MountOptions,
+    ) -> FsResult<()> {
+        let _guard = self
+            .update_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = Path::from_str(view_cv_path)?;
+        if !path.is_cv() || path.path() == "/" {
+            return err_box!("invalid bind view path {}", view_cv_path);
+        }
+        if path.path() != view_cv_path {
+            return err_box!("bind view path must be normalized: {}", view_cv_path);
+        }
+        if crate::master::meta::trash::is_reserved_path(path.path()) {
+            return err_box!("bind view path {} is reserved", view_cv_path);
+        }
+        if self.master_fs.exists(view_cv_path)? {
+            return err_box!("bind view path {} already exists", view_cv_path);
+        }
+        let source = self.mount_table.get_mount_info_by_id(source_mount_id)?;
+        if source.bind_of.is_some() {
+            return err_box!("mount {} is already a bind view", source.cv_path);
+        }
+        if crate::master::meta::trash::is_reserved_path(&source.cv_path) {
+            return err_box!("bind source {} is reserved", source.cv_path);
+        }
+        // The view shares the source's inode/cache, so it must also share the
+        // UFS the inode is exported to. Changing the endpoint, region,
+        // credentials or provider here would let a cache hit and a UFS read
+        // refer to different objects.
+        Self::check_bind_no_ufs_overrides(mnt_opt)?;
+
+        let assign_id = self.mount_table.assign_mount_id()?;
+        let mut info = MountInfo::to_bind_info(&source, assign_id, view_cv_path, mnt_opt)
+            .map_err(|e| FsError::common(e.to_string()))?;
+        Self::normalize_mount_config(&mut info, self.master_fs.conf.s3_allow_env_credentials)?;
+        // Master UFS write-back and read validity are selected by the canonical
+        // source mount. A view must not switch write_type at all: an fs_mode
+        // view over a cache_mode source would never export, and the reverse
+        // would double write; even a read-only cache_mode view over an fs_mode
+        // source reads an unexported inode as if it were the UFS copy (and
+        // auto-cache can then replace it).
+        if info.write_type != source.write_type {
+            return err_box!(
+                "bind view write type must match its source {}",
+                source.cv_path
+            );
+        }
+        // The view itself is a mount-table entry, not an inode, but its
+        // parent must exist in the inode tree or `ls /a/b` cannot reach it.
+        // Create it only after every validation passed: a rejected bind must
+        // not leave a directory behind (or create one in an fs_mode UFS).
+        if let Some((parent, _)) = view_cv_path.rsplit_once('/') {
+            if !parent.is_empty() && !self.master_fs.exists(parent)? {
+                self.master_fs.mkdir(parent, true)?;
+            }
+        }
+        self.mount_table.add_bind_mount(info)
     }
 
     fn update_mount(&self, cv_path: &str, mnt_opt: &MountOptions) -> FsResult<()> {
@@ -150,10 +238,102 @@ impl MountManager {
             return err_box!("mount point {} not found for update", cv_path);
         };
         let update = Self::canonicalize_update_options(&existing.ufs_path, mnt_opt)?;
+        if existing.bind_of.is_some() {
+            Self::check_bind_no_ufs_overrides(&update)?;
+        }
+        let existing_write_type = existing.write_type;
+        let existing_properties = existing.properties.clone();
+        let existing_provider = existing.provider;
         let mut merged = existing.merge_with(update);
         Self::normalize_mount_config(&mut merged, self.master_fs.conf.s3_allow_env_credentials)?;
+        // A write-type change would strand the existing inode/cache policy
+        // (a cache-Delete mount turned fs_mode deletes the UFS object on
+        // expiry). Until a safe mount-and-inode migration exists, refuse it.
+        if merged.write_type != existing_write_type {
+            return err_box!(
+                "mount {} cannot change write type on update; unmount and mount it again",
+                cv_path
+            );
+        }
+        // A view must not turn an fs_mode export into a TTL delete.
+        if let Some(source_id) = merged.bind_of {
+            let source = self.mount_table.get_mount_info_by_id(source_id)?;
+            if matches!(source.write_type, WriteType::FsMode) {
+                merged.ttl_action = source.ttl_action;
+            }
+        }
+        // Creation enforces that an RW view's write type matches its source.
+        // An update can reach the same forbidden state from either side (flip
+        // the view, or flip the source under an RW view), so re-check after
+        // the merge, before the table changes.
+        Self::check_bind_write_type(&self.mount_table, &merged)?;
 
-        self.mount_table.update_mount(merged)
+        self.mount_table.update_mount(merged.clone())?;
+        // A view copied the source's UFS connection when it was bound; a
+        // credential/provider rotation on the source must reach the views too,
+        // or every stat through them keeps presenting the revoked credentials.
+        if merged.bind_of.is_none()
+            && (merged.properties != existing_properties || merged.provider != existing_provider)
+        {
+            for view_id in self.mount_table.view_dependents(merged.mount_id)? {
+                let mut view = self.mount_table.get_mount_info_by_id(view_id)?;
+                if view.properties != merged.properties || view.provider != merged.provider {
+                    view.properties = merged.properties.clone();
+                    view.provider = merged.provider;
+                    if let Err(err) = self.mount_table.update_mount(view) {
+                        warn!(
+                            "updated source mount {}, but failed to refresh view {}: {}",
+                            merged.cv_path, view_id, err
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A bind view only overrides policy; its UFS connection is the source's.
+    fn check_bind_no_ufs_overrides(mnt_opt: &MountOptions) -> FsResult<()> {
+        if !mnt_opt.add_properties.is_empty()
+            || !mnt_opt.remove_properties.is_empty()
+            || mnt_opt.provider.is_some()
+        {
+            return err_box!(
+                "a bind view shares its source's UFS connection; only policy overrides \
+                 (ttl, access mode, auto cache, ...) are allowed"
+            );
+        }
+        Ok(())
+    }
+
+    /// Rejects a read/write bind view whose write type differs from its
+    /// source's. `merged` is either the updated view or the updated source
+    /// (whose dependent views are then checked).
+    fn check_bind_write_type(mount_table: &MountTable, merged: &MountInfo) -> FsResult<()> {
+        let incompatible =
+            |view: &MountInfo, source: &MountInfo| view.write_type != source.write_type;
+        if let Some(source_id) = merged.bind_of {
+            let source = mount_table.get_mount_info_by_id(source_id)?;
+            if incompatible(merged, &source) {
+                return err_box!(
+                    "bind view write type must match its source {}",
+                    source.cv_path
+                );
+            }
+        } else {
+            for view_id in mount_table.view_dependents(merged.mount_id)? {
+                let view = mount_table.get_mount_info_by_id(view_id)?;
+                if incompatible(&view, merged) {
+                    return err_box!(
+                        "mount {} has a bind view {} whose write type differs; \
+                         update the view first",
+                        merged.cv_path,
+                        view.cv_path
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Canonicalize the incoming property spellings before they are merged into the stored mount.
@@ -209,13 +389,28 @@ impl MountManager {
         self.mount_table.unprotected_add_mount(info)
     }
 
+    pub fn unprotected_add_bind_mount(&self, info: MountInfo) -> FsResult<()> {
+        self.mount_table.unprotected_add_bind_mount(info)
+    }
+
+    /// Unmounts by path. The input is canonicalized with the same
+    /// `normalize_cv_path` the mount side uses, so a spelling variant of a
+    /// live mount (trailing or doubled slash) resolves to its entry, and a
+    /// scheme-qualified input is rejected instead of silently dropping its
+    /// authority.
     pub fn umount(&self, cv_path: &str) -> FsResult<()> {
-        self.mount_table.umount(cv_path)
+        let path = normalize_cv_path(cv_path).map_err(FsError::invalid_argument)?;
+        self.mount_table.umount(&path)
     }
 
     pub fn unmount_by_id(&self, id: u32) -> FsResult<()> {
         let info = self.mount_table.get_mount_info_by_id(id)?;
-        self.umount(&info.cv_path)
+        // The stored cv_path is the table key; going through `umount` would
+        // canonicalize it and miss an entry stored under a raw legacy spelling.
+        // By-id is the only removal path for such pre-fix entries: the mount
+        // RPC (`UnMountRequest`) carries only cv_path, so the web umount
+        // handler is the escape hatch that can reach them.
+        self.mount_table.umount(&info.cv_path)
     }
 
     pub fn unprotected_umount_by_id(&self, id: u32) -> FsResult<()> {
