@@ -1,0 +1,115 @@
+# Cluster-wide transfer concurrency
+
+`[transfer.global_adaptive_concurrency]` gives the tasks that copy data to or from a UFS (load, export, and the entries a mount resync loads) one in-flight budget for the whole cluster instead of one per worker. Use it when the cluster reaches its UFS through a shared bottleneck: a single egress gateway or NAT, a link with a fixed bandwidth, an object store that throttles per account.
+
+Without it, every worker sizes its own concurrency (`[job.adaptive_concurrency]`, or the fixed `worker_max_concurrent_tasks`). That works when each worker has its own path to the UFS. Behind a shared bottleneck it does not: the gain one worker measures after growing is share taken from the others, so every worker grows, total goodput stays where it was, and each stream gets slower. The minimum is also per worker, so the cluster's floor is `workers x min` whatever the egress can carry.
+
+## What it does
+
+The transfer service owns one budget, in bytes of in-flight UFS read buffers, and probes it against the goodput of all workers together. Two things follow from the budget:
+
+- **Quotas.** Each worker reports what it holds at least once per `sync_interval`, and sooner when a task arrives or finishes (at most ten times a second). It receives a quota, which becomes the target of its admission gate. Quotas come in whole tasks: a worker either gets room for one more task or nothing. A worker starts its tasks in the order they arrived, so a large object does not wait behind small ones that keep fitting into what is free.
+- **Dispatch gate.** The scheduler prices each pending task and dispatches it only while the bytes already dispatched fit the budget plus what workers drain in two sync intervals. When large objects fill the link, tasks finish slowly, that allowance is less than one task, and nothing more is dispatched until a task ends. With short tasks the allowance is a couple of seconds of work, so a worker always has the next task queued when one finishes.
+
+The budget is shared out by need: a max-min fair share of what each worker needs for the tasks it has. What is left over is headroom, and it goes to the workers that hold least, which is where the next dispatched tasks start. A growing budget therefore spreads over the workers instead of piling onto the ones that already have work. A worker that joins a busy cluster takes part as soon as the budget has room that the busy workers' own tasks do not need, which is at the latest when the budget next grows. A worker whose tasks have waited two sync intervals with nothing running goes first.
+
+Workers stop probing when this is enabled. `worker_max_concurrent_tasks` and `worker_max_queued_tasks` still apply. If `[job.adaptive_concurrency]` is enabled as well, the upper bound of its `inflight_bytes_range` remains each worker's ceiling, for tasks under the cluster-wide budget and for the others.
+
+Three more limits can be set:
+
+| Setting | Effect |
+|---|---|
+| `max_connections` | Cap on in-flight UFS requests across the cluster, enforced by quotas and by the dispatch gate like the byte budget. Small objects are priced by their length, so a million 1 KiB objects fit in 1 GiB of budget; this is what bounds their connections. |
+| `max_bandwidth` | Cap on total goodput. The budget is scaled down when goodput is over the cap and not grown while it is within 10% of it. There is no data-path rate limiter, so expect about +-10%. The budget never goes below the low end of `inflight_bytes_range`, and one task always runs: if that much concurrency alone is over the cap, the cap does not hold and the service logs a warning. |
+| `min_stream_rate` | Lowest acceptable goodput per in-flight request. When streams fall below it the budget shrinks (by at most a quarter per window), so large objects are not starved past their read deadline. |
+
+Congestion does not wait for a probe window. Every two sync intervals the controller compares the retried requests the workers report (refused connections, resets, timeouts, throttling responses) with the requests made. Above 1% it cuts the budget and the connection cap by 30%, above 10% by half, then skips two checks so requests that were already failing do not count twice. The cap is taken from the requests actually in flight, so it bites at once, and it is never cut below 8 connections (or `max_connections`, if that is lower): requests that still fail there are not failing because of concurrency. After a cut the budget does not grow for three probe windows, and the connection cap recovers 10% per probe window without a cut.
+
+Retries are counted by the OpenDAL-based UFS adapters (S3, OSS and the like), and only on mounts that cross the shared egress. Adapters that are not built on OpenDAL (HDFS, OSS-HDFS, COSN) do not report them, so on those the budget follows goodput alone.
+
+All of these are **best effort**. Quotas move between workers without a handshake and running tasks are never preempted, so the cluster can exceed a limit for about one sync interval, or, when a limit drops or the shares change, for as long as the tasks that were already running.
+
+## Configuration
+
+```toml
+[transfer.global_adaptive_concurrency]
+enabled = true
+inflight_bytes_range = "64MB..64GB"   # range the cluster-wide budget is probed in
+max_connections = 0                   # 0 = unlimited
+max_bandwidth = ""                    # e.g. "400MB/s"; empty = probe to the knee
+min_stream_rate = ""                  # e.g. "1MB/s"; empty = unconstrained
+probe_window = "10s"
+sync_interval = "1s"
+quota_ttl = "5s"
+```
+
+The section must be the same on the transfer service (or the masters, when transfer is embedded) and on every worker: the service needs it to run the budget, the workers need it to report to the service instead of admitting on their own.
+
+`inflight_bytes_range` is cluster-wide. Its low end is where the probe starts and should be at least one task's price (`load_parallel_streams x ufs_read_concurrent x ufs_read_chunk_size`, 64 MiB with the defaults). A task larger than the budget and the dispatch allowance together still runs, but alone: once it has been refused, nothing smaller is dispatched until the cluster has drained and it has gone out. Every other job waits for the tasks that are running at that moment, so keep the low end above the largest task. The same holds for a task with more requests than `max_connections` (`load_parallel_streams x ufs_read_concurrent` for a large object): it runs alone and over the cap, so set the cap to several tasks' worth.
+
+`probe_window` must cover a few task completions. The default suits objects that transfer in seconds; raise it for a slow link or very large objects. It must be at least `3 x sync_interval`, and so must `quota_ttl`.
+
+A mount whose UFS is reached without crossing the shared egress (an object store in the same data centre) can opt out with the mount property `transfer.egress_group=none`. Its tasks are then dispatched as if this feature were off, and its retries are not counted. Curvine-to-Curvine copies are never counted. A `file://` mount is not counted either, unless the property names a group (any value other than `none`, e.g. `default`): that is for a network file system reached through the egress.
+
+## One transfer service only
+
+Two transfer services would each hand out the whole budget. So:
+
+- startup fails when `transfer.endpoints` lists more than one entry while this is enabled;
+- a running service that sees another one stops dispatching controlled tasks, logs an error, and reports `conflict`. It notices through a job lease that another owner keeps renewing, or through a worker that keeps returning with another controller's id. Pending tasks stay pending and dispatch resumes on its own once only one service is left.
+
+A rolling restart briefly shows two services; the conflict only takes effect when the evidence persists for more than `2 x quota_ttl`. Prefer the `Recreate` strategy for a standalone transfer Deployment.
+
+Embedded transfer is a single service by construction: only the serving master schedules.
+
+The budget is not persisted. After a restart or a master failover the new controller resumes from the quotas workers still hold instead of ramping from the minimum. Limits changed at runtime and a pause are not carried over: a restarted service, and a master that starts serving, begin from the configuration file.
+
+## Enabling it on a running cluster
+
+1. Upgrade the workers. A worker that does not sync is not in the controller's ledger and receives no controlled tasks, so enabling the feature before the workers are upgraded stalls loads. The service logs a warning every 30 seconds while it holds tasks back because none of the workers is in the ledger (`transfer_dispatch_total{result="blocked_no_worker"}`).
+2. Upgrade the transfer service (or the masters).
+3. Set `[transfer.global_adaptive_concurrency] enabled = true` everywhere and restart workers and the transfer service.
+
+A worker starts with its gates closed and opens them on the first answer from the service. A worker that has the section enabled while the service does not logs a warning and admits tasks without a budget: `worker_max_concurrent_tasks`, and the upper bound of `[job.adaptive_concurrency]` if that is enabled. It does not go back to probing on its own. A worker that cannot reach the service at all starts no task that crosses the egress, and keeps warning about it.
+
+When a worker loses contact with the transfer service it keeps its last quota and finishes what it has; after `quota_ttl` the service removes it from the ledger, returns its quota to the pool, and dispatches no controlled task to it until it syncs again.
+
+## Watching and adjusting
+
+`cv transfer concurrency` shows the budget, what is in flight and queued, goodput, the limits and the probe phase. With options it changes limits on the running service, until it restarts or, when transfer is embedded, until another master takes over:
+
+```bash
+cv transfer concurrency
+cv transfer concurrency --max-bandwidth 200MB/s      # leave room for other traffic
+cv transfer concurrency --max-bandwidth 0            # remove the cap
+cv transfer concurrency --max-connections 500
+cv transfer concurrency --pause                      # stop dispatching controlled tasks
+cv transfer concurrency --resume
+```
+
+A standalone transfer service also serves `GET` and `PUT /api/transfer/concurrency` on its web port. The `PUT` body is JSON with any of `max_connections`, `max_bandwidth`, `min_stream_rate` (bytes per second), `max_inflight_bytes` and `paused`; an unknown field is an error.
+
+Metrics on the transfer service:
+
+| Metric | Meaning |
+|---|---|
+| `transfer_concurrency_bytes{kind}` | `target` (the budget), `granted`, `used` (in flight), `queued` (on workers), `horizon` (dispatch allowance) |
+| `transfer_concurrency_streams{kind}` | `used` requests in flight; `cap` in force, -1 when unlimited |
+| `transfer_concurrency_goodput_bytes_per_sec` | goodput of the last probe window |
+| `transfer_concurrency_workers` | workers in the ledger |
+| `transfer_concurrency_state{state}` | 1 for the current probe phase, `paused`, `conflict` |
+| `transfer_concurrency_windows_total{result}` | probe windows `evaluated`, or dropped as `warmup`, `idle`, `app_limited` |
+| `transfer_concurrency_congestion_total{kind}` | `retried_requests` reported by workers, `cuts` they caused |
+| `transfer_dispatch_total{result}` | dispatch passes over a job that stopped at `blocked_budget`, `blocked_no_worker` (no worker is syncing), `blocked_workers_busy` (every worker has just refused a task), `blocked_paused` or `blocked_conflict` |
+
+On each worker: `worker_transfer_quota_bytes`, `worker_transfer_quota_streams` (-1 = no limit), `worker_transfer_quota_sync_failures_total`, next to the existing `worker_load_inflight_*`.
+
+A budget that never moves while `app_limited` windows accumulate is not stuck: something other than the budget is limiting the cluster (few pending tasks, a full worker queue, slow disks), and such windows say nothing about the right budget.
+
+## What it does not control
+
+Only tasks that copy data across the egress pass the budget: the tasks of a load or an export, and the entries a mount resync loads (`cv mount resync --load`). An entry a resync loads is copied, and priced, with the built-in read defaults rather than the `[job]` copy tuning a load job gets. A FUSE or SDK client that reads through to the UFS on a cache miss uses the same egress and is not counted. Leave it room with `max_bandwidth`. The listing a job does while it is planned is not counted either.
+
+A resync task that only reconciles metadata holds nothing in flight and is dispatched whatever the budget; `--pause` does not hold it. In a resync with `--load`, a batch the budget stops is still searched for such tasks, but metadata tasks queued behind a full batch of waiting loads wait with them.
+
+`max_connections` counts requests in flight. HTTP connections a worker keeps idle in its pool also occupy a NAT table until they time out, so set the cap with some margin below what the gateway can track.

@@ -252,3 +252,95 @@ message QueryTransferTaskResponse {
   optional string result_ref = 5;
   optional uint64 result_size = 6;
 }
+
+// Periodic report of one worker's transfer admission state to the transfer
+// service that owns the cluster-wide in-flight budget. Every `*_total` field
+// is monotonic within one worker session, so the receiver takes differences
+// over its own windows and a lost report loses nothing: the worker carries
+// the peak of a report that did not arrive into the next one. A field the
+// worker does not send counts as 0.
+message SyncTransferWorkerRequest {
+  required uint32 worker_id = 1;
+  required string worker_session_id = 2;
+  required uint64 seq = 3;
+  // Controller that answered this worker's previous sync; empty on the first.
+  optional string controller_id = 4;
+  // Byte quota the worker is enforcing now.
+  optional int64 quota_bytes = 5;
+  optional int64 used_bytes = 6;
+  // Price of the tasks accepted but not admitted yet.
+  optional int64 queued_bytes = 7;
+  // In-flight peak since the previous sync.
+  optional int64 peak_bytes = 8;
+  // Price of the largest task the worker has, queued or running.
+  optional int64 max_task_bytes = 9;
+  optional int64 completed_bytes_total = 10;
+  // Price of the tasks that have finished.
+  optional int64 released_bytes_total = 11;
+  optional uint64 released_tasks_total = 12;
+  optional int64 used_streams = 13;
+  optional int64 queued_streams = 14;
+  optional int64 max_task_streams = 15;
+  // Requests across the shared egress the worker had to retry (refused,
+  // reset, timed out, throttled).
+  optional uint64 congestion_errors_total = 16;
+}
+
+message SyncTransferWorkerResponse {
+  // False when this transfer service runs no cluster-wide budget.
+  required bool managed = 1;
+  optional string controller_id = 2;
+  optional int64 quota_bytes = 3;
+  // -1: no connection limit.
+  optional int64 quota_streams = 4;
+  optional uint32 sync_interval_ms = 5;
+  // More than one transfer service is answering this cluster's workers.
+  optional bool conflict = 6;
+}
+
+// Read the cluster-wide transfer budget and, when any field is set, change
+// its limits first. Changes last until the transfer service restarts; the
+// configuration file is not rewritten.
+message TransferConcurrencyRequest {
+  // 0 = unlimited.
+  optional int64 max_connections = 1;
+  // Bytes per second; 0 = probe to the knee.
+  optional uint64 max_bandwidth = 2;
+  // Bytes per second; 0 = unconstrained.
+  optional uint64 min_stream_rate = 3;
+  // Upper end of the probed budget range.
+  optional int64 max_inflight_bytes = 4;
+  // Stop dispatching tasks under the budget.
+  optional bool paused = 5;
+}
+
+message TransferConcurrencyResponse {
+  // False when transfer.global_adaptive_concurrency is off; nothing else is set.
+  required bool enabled = 1;
+  optional string controller_id = 2;
+  optional int64 target_bytes = 3;
+  optional int64 granted_bytes = 4;
+  optional int64 used_bytes = 5;
+  optional int64 queued_bytes = 6;
+  optional int64 horizon_bytes = 7;
+  optional int64 used_streams = 8;
+  // Effective connection cap, -1 when none applies.
+  optional int64 connection_cap = 9;
+  optional int64 max_connections = 10;
+  optional uint64 max_bandwidth = 11;
+  optional uint64 min_stream_rate = 12;
+  optional int64 min_inflight_bytes = 13;
+  optional int64 max_inflight_bytes = 14;
+  optional uint64 goodput_bytes_per_sec = 15;
+  optional string phase = 16;
+  optional uint32 workers = 17;
+  optional bool conflict = 18;
+  optional bool paused = 19;
+  optional uint64 windows_evaluated = 20;
+  optional uint64 windows_dropped_warmup = 21;
+  optional uint64 windows_dropped_idle = 22;
+  optional uint64 windows_dropped_app_limited = 23;
+  optional uint64 congestion_cuts = 24;
+  optional uint64 congestion_errors = 25;
+  optional uint64 dispatch_blocked_budget = 26;
+}

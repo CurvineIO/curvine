@@ -27,19 +27,22 @@ use curvine_model::{
 };
 use curvine_proto::{
     ListTransferTenantsRequest, ListTransferTenantsResponse, ListTransfersRequest,
-    ListTransfersResponse, SubmitTransferRequest, TransferJobStatusProto, TransferProgressProto,
-    TransferTaskReportRequest, TransferTaskStateProto, TransferTaskStatusProto,
-    TransferTaskSummaryProto, TransferTenantSummaryProto,
+    ListTransfersResponse, SubmitTransferRequest, SyncTransferWorkerRequest,
+    SyncTransferWorkerResponse, TransferConcurrencyRequest, TransferConcurrencyResponse,
+    TransferJobStatusProto, TransferProgressProto, TransferTaskReportRequest,
+    TransferTaskStateProto, TransferTaskStatusProto, TransferTaskSummaryProto,
+    TransferTenantSummaryProto,
 };
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::common::SerdeUtils;
 use log::{info, warn};
 use parking_lot::Mutex;
 use prost::Message;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use super::task_result::StoredTaskResult;
+use crate::concurrency::{ConcurrencyController, LimitsUpdate, WorkerUsage};
 use crate::transfer::{ClusterMetadataCache, PlannerRegistry, TransferMetrics, TransferStore};
 
 const PROGRESS_REPORT_COALESCE_BATCH: usize = 256;
@@ -73,6 +76,8 @@ pub struct TransferService<S> {
     planners: Arc<PlannerRegistry>,
     task_stale_timeout_ms: i64,
     report_dispatcher: Option<TransferReportDispatcher<S>>,
+    /// Cluster-wide in-flight budget; `None` when workers admit on their own.
+    concurrency: Option<Arc<ConcurrencyController>>,
     /// job_key -> last auto-repair attempt time (ms).
     /// Cooldown is per-process / per-replica, not shared across transfer instances.
     auto_repair_last_attempt_ms: Arc<Mutex<HashMap<String, i64>>>,
@@ -87,6 +92,7 @@ impl<S> Clone for TransferService<S> {
             planners: self.planners.clone(),
             task_stale_timeout_ms: self.task_stale_timeout_ms,
             report_dispatcher: self.report_dispatcher.clone(),
+            concurrency: self.concurrency.clone(),
             auto_repair_last_attempt_ms: self.auto_repair_last_attempt_ms.clone(),
         }
     }
@@ -109,6 +115,7 @@ where
             task_stale_timeout_ms: i64::try_from(task_stale_timeout.as_millis())
                 .unwrap_or(i64::MAX),
             report_dispatcher: None,
+            concurrency: None,
             auto_repair_last_attempt_ms: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -165,6 +172,11 @@ where
 
     pub fn with_planner_registry(mut self, planners: Arc<PlannerRegistry>) -> Self {
         self.planners = planners;
+        self
+    }
+
+    pub fn with_concurrency(mut self, controller: Option<Arc<ConcurrencyController>>) -> Self {
+        self.concurrency = controller;
         self
     }
 
@@ -610,6 +622,120 @@ where
             )));
         }
         Ok(self.get_transfer(job_id)?.state)
+    }
+
+    /// A worker's periodic admission report; the answer is its quota.
+    pub fn sync_worker(
+        &self,
+        req: SyncTransferWorkerRequest,
+    ) -> FsResult<SyncTransferWorkerResponse> {
+        let Some(controller) = &self.concurrency else {
+            // The worker is configured for a cluster-wide budget this service
+            // does not run. Say so instead of handing out a made-up quota.
+            return Ok(SyncTransferWorkerResponse {
+                managed: false,
+                ..Default::default()
+            });
+        };
+        let grant = controller.sync(
+            WorkerUsage {
+                worker_id: req.worker_id,
+                session: req.worker_session_id,
+                seq: req.seq,
+                controller_id: req.controller_id.unwrap_or_default(),
+                quota_bytes: req.quota_bytes.unwrap_or(0),
+                used_bytes: req.used_bytes.unwrap_or(0),
+                queued_bytes: req.queued_bytes.unwrap_or(0),
+                peak_bytes: req.peak_bytes.unwrap_or(0),
+                max_task_bytes: req.max_task_bytes.unwrap_or(0),
+                completed_bytes_total: req.completed_bytes_total.unwrap_or(0),
+                released_bytes_total: req.released_bytes_total.unwrap_or(0),
+                released_tasks_total: req.released_tasks_total.unwrap_or(0),
+                used_streams: req.used_streams.unwrap_or(0),
+                queued_streams: req.queued_streams.unwrap_or(0),
+                max_task_streams: req.max_task_streams.unwrap_or(0),
+                congestion_errors_total: req.congestion_errors_total.unwrap_or(0),
+            },
+            Instant::now(),
+        );
+        Ok(SyncTransferWorkerResponse {
+            managed: true,
+            controller_id: Some(grant.controller_id),
+            quota_bytes: Some(grant.quota_bytes),
+            quota_streams: Some(grant.quota_streams),
+            sync_interval_ms: Some(grant.sync_interval.as_millis().min(u32::MAX as u128) as u32),
+            conflict: Some(grant.conflict),
+        })
+    }
+
+    /// The state of the cluster-wide budget, after applying any limits the
+    /// request sets.
+    pub fn concurrency_status(
+        &self,
+        req: TransferConcurrencyRequest,
+    ) -> FsResult<TransferConcurrencyResponse> {
+        let Some(controller) = &self.concurrency else {
+            let changes = req.max_connections.is_some()
+                || req.max_bandwidth.is_some()
+                || req.min_stream_rate.is_some()
+                || req.max_inflight_bytes.is_some()
+                || req.paused.is_some();
+            if changes {
+                return Err(FsError::invalid_argument(
+                    "transfer.global_adaptive_concurrency is not enabled on this transfer service; there are no limits to change",
+                ));
+            }
+            return Ok(TransferConcurrencyResponse {
+                enabled: false,
+                ..Default::default()
+            });
+        };
+        if req.max_connections.is_some_and(|value| value < 0) {
+            return Err(FsError::invalid_argument(
+                "max_connections must be 0 (unlimited) or greater",
+            ));
+        }
+        if req.max_inflight_bytes.is_some_and(|value| value <= 0) {
+            return Err(FsError::invalid_argument(
+                "max_inflight_bytes must be greater than 0",
+            ));
+        }
+        controller.update_limits(LimitsUpdate {
+            max_connections: req.max_connections,
+            max_bandwidth: req.max_bandwidth,
+            min_stream_rate: req.min_stream_rate,
+            max_bytes: req.max_inflight_bytes,
+            paused: req.paused,
+        });
+        let snapshot = controller.snapshot(Instant::now());
+        Ok(TransferConcurrencyResponse {
+            enabled: true,
+            controller_id: Some(snapshot.controller_id),
+            target_bytes: Some(snapshot.target_bytes),
+            granted_bytes: Some(snapshot.granted_bytes),
+            used_bytes: Some(snapshot.used_bytes),
+            queued_bytes: Some(snapshot.queued_bytes),
+            horizon_bytes: Some(snapshot.horizon_bytes),
+            used_streams: Some(snapshot.used_streams),
+            connection_cap: Some(snapshot.connection_cap),
+            max_connections: Some(snapshot.max_connections),
+            max_bandwidth: Some(snapshot.max_bandwidth),
+            min_stream_rate: Some(snapshot.min_stream_rate),
+            min_inflight_bytes: Some(snapshot.min_bytes),
+            max_inflight_bytes: Some(snapshot.max_bytes),
+            goodput_bytes_per_sec: Some(snapshot.goodput_bytes_per_sec),
+            phase: Some(snapshot.phase.to_string()),
+            workers: Some(snapshot.workers.min(u32::MAX as usize) as u32),
+            conflict: Some(snapshot.conflict),
+            paused: Some(snapshot.paused),
+            windows_evaluated: Some(snapshot.windows_evaluated),
+            windows_dropped_warmup: Some(snapshot.windows_dropped_warmup),
+            windows_dropped_idle: Some(snapshot.windows_dropped_idle),
+            windows_dropped_app_limited: Some(snapshot.windows_dropped_app_limited),
+            congestion_cuts: Some(snapshot.congestion_cuts),
+            congestion_errors: Some(snapshot.congestion_errors),
+            dispatch_blocked_budget: Some(snapshot.dispatch_blocked_budget),
+        })
     }
 
     pub fn report_task(&self, req: TransferTaskReportRequest) -> FsResult<bool> {

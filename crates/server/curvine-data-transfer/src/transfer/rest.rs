@@ -25,9 +25,9 @@ use curvine_model::{
 };
 use curvine_proto::{
     ListTransferTenantsRequest, ListTransfersRequest, SubmitTransferRequest,
-    TransferJobStatusProto, TransferKindProto, TransferProgressProto, TransferStateProto,
-    TransferTaskStateProto, TransferTaskStatusProto, TransferTaskSummaryProto,
-    TransferTenantSummaryProto,
+    TransferConcurrencyRequest, TransferConcurrencyResponse, TransferJobStatusProto,
+    TransferKindProto, TransferProgressProto, TransferStateProto, TransferTaskStateProto,
+    TransferTaskStatusProto, TransferTaskSummaryProto, TransferTenantSummaryProto,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -71,6 +71,10 @@ pub(crate) fn router(service: TransferService<TransferStoreBackend>) -> Router {
         .route("/api/transfer/jobs/:job_id/retry", post(retry_job))
         .route("/api/transfer/tenants", get(list_tenants))
         .route("/api/transfer/mounts", get(list_mounts))
+        .route(
+            "/api/transfer/concurrency",
+            get(get_concurrency).put(put_concurrency),
+        )
         .with_state(RestState::new(service))
 }
 
@@ -644,6 +648,52 @@ async fn retry_job(
     Path(job_id): Path<String>,
 ) -> ApiResult<Json<JobDto>> {
     collect_retry(&state.service, &job_id).map(Json)
+}
+
+/// State of the cluster-wide in-flight budget (`enabled: false` when
+/// `transfer.global_adaptive_concurrency` is off).
+async fn get_concurrency(
+    State(state): State<RestState>,
+) -> ApiResult<Json<TransferConcurrencyResponse>> {
+    state
+        .service
+        .concurrency_status(TransferConcurrencyRequest::default())
+        .map(Json)
+        .map_err(ApiError::from_fs)
+}
+
+/// Body of `PUT /api/transfer/concurrency`. A misspelt field is an error: a
+/// limit the operator believes is set must not be silently ignored.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConcurrencyUpdateBody {
+    max_connections: Option<i64>,
+    /// Bytes per second.
+    max_bandwidth: Option<u64>,
+    /// Bytes per second.
+    min_stream_rate: Option<u64>,
+    max_inflight_bytes: Option<i64>,
+    paused: Option<bool>,
+}
+
+/// Change limits of the cluster-wide budget until the service restarts.
+async fn put_concurrency(
+    State(state): State<RestState>,
+    body: Bytes,
+) -> ApiResult<Json<TransferConcurrencyResponse>> {
+    let update = serde_json::from_slice::<ConcurrencyUpdateBody>(&body)
+        .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))?;
+    state
+        .service
+        .concurrency_status(TransferConcurrencyRequest {
+            max_connections: update.max_connections,
+            max_bandwidth: update.max_bandwidth,
+            min_stream_rate: update.min_stream_rate,
+            max_inflight_bytes: update.max_inflight_bytes,
+            paused: update.paused,
+        })
+        .map(Json)
+        .map_err(ApiError::from_fs)
 }
 
 fn collect_jobs<S: TransferStore>(

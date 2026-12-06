@@ -26,10 +26,11 @@
 //! again from the Curvine status it reads just before writing, so a plan that
 //! went stale while it waited is never applied blindly.
 
+use crate::concurrency::{task_price, task_uses_egress};
 use crate::job_worker_client::legacy_load_task_request;
 use crate::transfer::planner::{
     matches_load_export_mount, report_planning_progress, transfer_command, transfer_job_info,
-    PlannedTransfer, PlannerContext, PlanningProgressSink, TaskPayloadBuilder,
+    PlannedTransfer, PlannerContext, PlanningProgressSink, TaskPayloadBuilder, TaskPricer,
     TransferPlannerPlugin,
 };
 use crate::transfer::{job_mount_snapshot, ClusterMetadataCache, MountSnapshot};
@@ -169,19 +170,50 @@ impl TransferPlannerPlugin for ResyncPlanner {
             .await
     }
 
+    fn prepare_task_pricer(
+        &self,
+        job: &TransferJobRecord,
+        context: &PlannerContext,
+    ) -> FsResult<Option<TaskPricer>> {
+        if !transfer_command(job)?.load() {
+            // Nothing but metadata tasks.
+            return Ok(None);
+        }
+        let job_info = load_job_info(job, context)?;
+        Ok(Some(Box::new(move |task| {
+            // Only an entry that loads its data holds anything in flight. It
+            // is priced from the task description the worker receives, so the
+            // scheduler and the worker agree on what it holds.
+            let plan = serde_json::from_str::<ResyncTaskPlan>(&task.source_read_plan_json).ok()?;
+            if !plan.load {
+                return None;
+            }
+            let info = TransferTaskInfo {
+                job: job_info.clone(),
+                task_id: task.task_id.clone(),
+                worker: Default::default(),
+                source_path: task.source_path.clone(),
+                target_path: task.target_path.clone(),
+                create_time: 0,
+                source_read_plan_json: String::new(),
+                source_meta: plan.ufs,
+                transfer_report: None,
+            };
+            task_uses_egress(&info).then(|| task_price(&info))
+        })))
+    }
+
+    fn task_prices_differ(&self) -> bool {
+        // Metadata tasks and loading tasks share a job.
+        true
+    }
+
     fn prepare_task_payload(
         &self,
         job: &TransferJobRecord,
         context: &PlannerContext,
     ) -> FsResult<TaskPayloadBuilder> {
-        // The raw mount, without the copy tuning load applies: the worker
-        // compares this record with the live mount before it writes, and a
-        // created entry that loads its data falls back to the default stream
-        // count. A loading entry must never replace something that appeared
-        // after the plan, so the load commit runs with overwrite=false.
-        let mount = job_mount_snapshot(job, context.cluster_cache())?;
-        let mut job_info = transfer_job_info(job, &mount, context.client_conf());
-        job_info.overwrite = Some(false);
+        let job_info = load_job_info(job, context)?;
         Ok(Box::new(move |dispatch| {
             let task = dispatch.task;
             let worker = dispatch.worker;
@@ -714,6 +746,23 @@ impl<'a> ResyncWalk<'a> {
             Err(err) => Err(err),
         }
     }
+}
+
+/// The job description a resync task carries, for its payload and its price.
+///
+/// The raw mount, without the copy tuning load applies: the worker compares
+/// this record with the live mount before it writes, and a created entry that
+/// loads its data falls back to the default stream count. A loading entry must
+/// never replace something that appeared after the plan, so the load commit
+/// runs with overwrite=false.
+fn load_job_info(
+    job: &TransferJobRecord,
+    context: &PlannerContext,
+) -> FsResult<curvine_model::TransferJobInfo> {
+    let mount = job_mount_snapshot(job, context.cluster_cache())?;
+    let mut job_info = transfer_job_info(job, &mount, context.client_conf());
+    job_info.overwrite = Some(false);
+    Ok(job_info)
 }
 
 fn directory_status(path: &Path) -> FileStatus {

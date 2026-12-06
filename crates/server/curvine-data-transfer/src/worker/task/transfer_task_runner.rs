@@ -369,6 +369,7 @@ impl TransferTaskRunner {
             }
 
             stream.writer.async_write(chunk).await?;
+            self.task.set_live_bytes(stream.writer.pos());
             total_cost_ms += spend.used_ms();
 
             if LocalTime::mills() > last_progress_time + self.progress_interval_ms {
@@ -538,6 +539,7 @@ impl TransferTaskRunner {
         committed_len: i64,
         ufs_mtime: i64,
     ) -> FsResult<bool> {
+        self.task.set_nothing_copied();
         let src_len = self.fs.get_status(source_path).await?.len;
         self.fs
             .set_attr(source_path, self.cv_commit_attr_opts(ufs_mtime, false))
@@ -1450,6 +1452,7 @@ impl FanoutSink for CvFanoutSink {
                 remaining -= written_now;
                 writer.async_write(chunk).await?;
                 ctx.copied.fetch_add(written_now, Ordering::Relaxed);
+                ctx.task.add_live_bytes(written_now);
             }
             if remaining != 0 {
                 let _ = writer.cancel().await;

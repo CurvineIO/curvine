@@ -20,9 +20,11 @@ use curvine_core_error::{err_box, CommonResult};
 use curvine_model::{TransferKind, TransferState};
 use curvine_proto::{
     CancelTransferResponse, GetTransferStatusResponse, ListTransferTenantsResponse,
-    ListTransfersResponse, SubmitTransferResponse, TransferJobStatusProto, TransferTaskStatusProto,
+    ListTransfersResponse, SubmitTransferResponse, TransferConcurrencyRequest,
+    TransferConcurrencyResponse, TransferJobStatusProto, TransferTaskStatusProto,
     TransferTaskSummaryProto, TransferTenantSummaryProto,
 };
+use curvine_runtime::common::ByteUnit;
 use curvine_transfer_client::TransferClient;
 
 use crate::util::{bytes_to_string, handle_rpc_result, parse_duration};
@@ -52,6 +54,10 @@ enum TransferSubCommand {
 
     /// Summarize transfer jobs by tenant
     Tenants(TransferTenantsCommand),
+
+    /// Show the cluster-wide transfer budget; with options, change its limits
+    /// until the transfer service restarts
+    Concurrency(TransferConcurrencyCommand),
 }
 
 #[derive(Parser, Debug)]
@@ -173,6 +179,36 @@ pub struct TransferTenantsCommand {
     format: OutputFormat,
 }
 
+#[derive(Parser, Debug)]
+pub struct TransferConcurrencyCommand {
+    /// Cap on in-flight UFS requests across the cluster; 0 removes the cap
+    #[arg(long)]
+    max_connections: Option<i64>,
+
+    /// Cap on total goodput, such as 400MB/s; 0 removes the cap
+    #[arg(long)]
+    max_bandwidth: Option<String>,
+
+    /// Lowest acceptable goodput per in-flight request, such as 1MB/s; 0 removes it
+    #[arg(long)]
+    min_stream_rate: Option<String>,
+
+    /// Upper end of the probed in-flight budget, such as 8GB
+    #[arg(long)]
+    max_inflight_bytes: Option<String>,
+
+    /// Stop dispatching tasks under the budget
+    #[arg(long, conflicts_with = "resume")]
+    pause: bool,
+
+    /// Dispatch again after --pause
+    #[arg(long)]
+    resume: bool,
+
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    format: OutputFormat,
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum TransferKindArg {
     Load,
@@ -208,6 +244,7 @@ impl TransferCommand {
             TransferSubCommand::Cancel(cmd) => cmd.execute(client).await,
             TransferSubCommand::Retry(cmd) => cmd.execute(client).await,
             TransferSubCommand::Tenants(cmd) => cmd.execute(client).await,
+            TransferSubCommand::Concurrency(cmd) => cmd.execute(client).await,
         }
     }
 }
@@ -330,6 +367,134 @@ impl TransferTenantsCommand {
         print_next_page(response.next_page_token.as_deref());
         Ok(())
     }
+}
+
+/// "400MB/s", "400MB" or "0".
+fn parse_rate(option: &str, value: &str) -> CommonResult<u64> {
+    let value = value.trim();
+    let size = value
+        .strip_suffix("/s")
+        .or_else(|| value.strip_suffix("/S"))
+        .unwrap_or(value);
+    match ByteUnit::from_str(size.trim()) {
+        Ok(size) => Ok(size.as_byte()),
+        Err(err) => err_box!("Invalid {} {}: {}", option, value, err),
+    }
+}
+
+impl TransferConcurrencyCommand {
+    async fn execute(&self, client: TransferClient) -> CommonResult<()> {
+        let request = TransferConcurrencyRequest {
+            max_connections: self.max_connections,
+            max_bandwidth: self
+                .max_bandwidth
+                .as_deref()
+                .map(|value| parse_rate("--max-bandwidth", value))
+                .transpose()?,
+            min_stream_rate: self
+                .min_stream_rate
+                .as_deref()
+                .map(|value| parse_rate("--min-stream-rate", value))
+                .transpose()?,
+            max_inflight_bytes: self
+                .max_inflight_bytes
+                .as_deref()
+                .map(|value| parse_rate("--max-inflight-bytes", value).map(|bytes| bytes as i64))
+                .transpose()?,
+            paused: match (self.pause, self.resume) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            },
+        };
+        let response = handle_rpc_result(client.concurrency(request)).await;
+        if self.format == OutputFormat::Json {
+            println!("{}", serde_json::to_string_pretty(&response)?);
+            return Ok(());
+        }
+        print_concurrency(&response);
+        Ok(())
+    }
+}
+
+fn print_concurrency(status: &TransferConcurrencyResponse) {
+    if !status.enabled {
+        println!("transfer.global_adaptive_concurrency is not enabled: workers admit tasks on their own.");
+        return;
+    }
+    let bytes = |value: Option<i64>| bytes_to_string(value.unwrap_or(0));
+    let rate = |value: Option<u64>| match value.unwrap_or(0) {
+        0 => "-".to_string(),
+        value => format!("{}/s", bytes_to_string(value as i64)),
+    };
+    let limit = |value: Option<i64>| match value.unwrap_or(0) {
+        value if value <= 0 => "unlimited".to_string(),
+        value => value.to_string(),
+    };
+    let mut table = md_table();
+    table.set_header(["FIELD", "VALUE"]);
+    let rows: Vec<(&str, String)> = vec![
+        (
+            "state",
+            if status.conflict.unwrap_or(false) {
+                "CONFLICT: another transfer service is running, dispatch is blocked".to_string()
+            } else if status.paused.unwrap_or(false) {
+                "paused".to_string()
+            } else {
+                status.phase.clone().unwrap_or_default()
+            },
+        ),
+        ("workers", status.workers.unwrap_or(0).to_string()),
+        ("budget", bytes(status.target_bytes)),
+        (
+            "budget range",
+            format!(
+                "{} .. {}",
+                bytes(status.min_inflight_bytes),
+                bytes(status.max_inflight_bytes)
+            ),
+        ),
+        ("in flight", bytes(status.used_bytes)),
+        ("queued on workers", bytes(status.queued_bytes)),
+        ("goodput", rate(status.goodput_bytes_per_sec)),
+        ("max_bandwidth", rate(status.max_bandwidth)),
+        ("min_stream_rate", rate(status.min_stream_rate)),
+        (
+            "requests in flight",
+            status.used_streams.unwrap_or(0).to_string(),
+        ),
+        ("max_connections", limit(status.max_connections)),
+        ("connection cap in force", limit(status.connection_cap)),
+        (
+            "windows evaluated / app-limited / idle",
+            format!(
+                "{} / {} / {}",
+                status.windows_evaluated.unwrap_or(0),
+                status.windows_dropped_app_limited.unwrap_or(0),
+                status.windows_dropped_idle.unwrap_or(0)
+            ),
+        ),
+        (
+            "congestion cuts / retried requests",
+            format!(
+                "{} / {}",
+                status.congestion_cuts.unwrap_or(0),
+                status.congestion_errors.unwrap_or(0)
+            ),
+        ),
+        (
+            "dispatches held back by the budget",
+            status.dispatch_blocked_budget.unwrap_or(0).to_string(),
+        ),
+        (
+            "controller",
+            status.controller_id.clone().unwrap_or_default(),
+        ),
+    ];
+    for (field, value) in rows {
+        table.add_row([field.to_string(), value]);
+    }
+    println!("{table}");
 }
 
 #[allow(clippy::too_many_arguments)]
