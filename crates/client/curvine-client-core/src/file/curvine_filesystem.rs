@@ -284,6 +284,16 @@ impl CurvineFileSystem {
         self.fs_client.list_status(path).await
     }
 
+    /// Expands a glob pattern into matching paths and lists every match.
+    pub async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        self.fs_client.glob_status(path).await
+    }
+
+    /// Expands a glob pattern and returns the matched entries themselves.
+    pub async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        self.fs_client.glob_entries(path).await
+    }
+
     pub async fn get_cv_metadata_snapshot_page(
         &self,
         page_token: Option<String>,
@@ -397,6 +407,21 @@ impl CurvineFileSystem {
         }
 
         self.fs_client.mount(ufs_path, cv_path, opts).await?;
+        Ok(())
+    }
+
+    pub async fn bind_mount(
+        &self,
+        cv_path: &Path,
+        source_mount_id: u32,
+        opts: MountOptions,
+    ) -> FsResult<()> {
+        if cv_path.is_root() {
+            return err_box!("bind path can not be root");
+        }
+        self.fs_client
+            .bind_mount(cv_path, source_mount_id, opts)
+            .await?;
         Ok(())
     }
 

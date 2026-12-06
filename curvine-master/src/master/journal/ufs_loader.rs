@@ -108,14 +108,15 @@ pub struct UfsLoader {
     metrics: &'static MasterMetrics,
 }
 
-/// Builds the transfer client the journal write-back dispatches through.
+/// Builds the transfer client the master dispatches jobs through: the journal
+/// write-back exports, and the first-mount auto resync.
 ///
 /// A configured standalone `transfer.endpoints` is used as-is. Otherwise transfer
 /// runs inside this master, and the loopback is pinned to this master's own RPC
 /// endpoint rather than the whole master set: only the leader replays UFS effects
 /// and only the leader's embedded transfer scheduler runs, so a submit that
 /// landed on a follower would sit in that follower's in-memory store forever.
-pub(crate) fn export_transfer_client(
+pub(crate) fn master_transfer_client(
     conf: &ClusterConf,
     rt: Arc<Runtime>,
 ) -> FsResult<TransferClient> {

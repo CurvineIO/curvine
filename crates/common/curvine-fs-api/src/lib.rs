@@ -35,6 +35,8 @@ pub use self::filesystem::FileSystem;
 mod list_stream;
 pub use self::list_stream::ListStream;
 
+pub mod glob;
+
 pub mod local;
 
 mod state_file;

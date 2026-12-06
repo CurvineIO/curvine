@@ -460,6 +460,7 @@ impl ProtoUtils {
             .filter_map(|&code| match TransferKindProto::from_i32(code)? {
                 TransferKindProto::TransferLoad => Some(TransferKind::Load),
                 TransferKindProto::TransferExport => Some(TransferKind::Export),
+                TransferKindProto::TransferResync => Some(TransferKind::Resync),
             })
             .collect();
         types.sort_unstable_by_key(|kind| i32::from(*kind));
@@ -721,6 +722,8 @@ impl ProtoUtils {
             group: opts.group,
             sync_ufs_meta: opts.sync_ufs_meta,
             ufs_len: opts.ufs_len,
+            expected_ufs_mtime: opts.expected_ufs_mtime,
+            expected_len: opts.expected_len,
         }
     }
 
@@ -738,6 +741,8 @@ impl ProtoUtils {
             group: opts.group,
             sync_ufs_meta: opts.sync_ufs_meta,
             ufs_len: opts.ufs_len,
+            expected_ufs_mtime: opts.expected_ufs_mtime,
+            expected_len: opts.expected_len,
         }
     }
 
@@ -794,6 +799,7 @@ impl ProtoUtils {
             auto_cache: Some(info.auto_cache),
             access_mode: Some(info.access_mode.into()),
             write_cache: Some(info.write_cache),
+            bind_of: info.bind_of,
         }
     }
 
@@ -814,6 +820,7 @@ impl ProtoUtils {
             auto_cache: info.auto_cache.unwrap_or(true),
             access_mode: info.access_mode.map(AccessMode::from).unwrap_or_default(),
             write_cache: info.write_cache.unwrap_or(false),
+            bind_of: info.bind_of,
         }
     }
 
@@ -833,6 +840,7 @@ impl ProtoUtils {
             auto_cache: opts.auto_cache,
             access_mode: opts.access_mode.map(|v| v.into()),
             write_cache: opts.write_cache,
+            write_type_explicit: Some(opts.write_type_explicit),
         }
     }
 
@@ -852,6 +860,7 @@ impl ProtoUtils {
             auto_cache: opts.auto_cache,
             access_mode: opts.access_mode.map(AccessMode::from),
             write_cache: opts.write_cache,
+            write_type_explicit: opts.write_type_explicit.unwrap_or(false),
         }
     }
 

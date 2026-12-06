@@ -32,22 +32,23 @@ use curvine_core_error::err_box;
 use curvine_error::{FsError, FsResult};
 use curvine_fault::FaultHttpControl;
 use curvine_model::{
-    is_sensitive_config_key, AccessMode, FileBlocks, FileStatus, FilesystemInfo, FreeResult,
-    ListOptions, MountInfo, MountOptions, Provider, StorageType, WorkerInfo, WriteType,
+    is_sensitive_config_key, resync_ufs_start, AccessMode, FileBlocks, FileStatus, FilesystemInfo,
+    FreeResult, ListOptions, MountInfo, MountOptions, Provider, StorageType, TransferCommand,
+    WorkerInfo, WriteType,
 };
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::Runtime;
+use curvine_transfer_client::TransferClient;
 use curvine_unified_fs::UfsFileSystem;
 use curvine_web::router::RouterHandler;
 use futures::future::BoxFuture;
 
 use crate::master::fs::{DeleteMode, MasterFilesystem, SessionSummary};
+use crate::master::journal::master_transfer_client;
 use crate::master::meta::parse_glob_pattern;
-use crate::master::mount::{
-    normalize_cv_path, run_resync, MountManager, ResyncManager, ResyncStats, ResyncTask,
-};
+use crate::master::mount::{normalize_cv_path, MountManager};
 use crate::master::MasterMetrics;
 // Aliased: `axum::extract::Path` (the mount-id extractor) keeps the plain name.
 use curvine_fs_api::{FileSystem, Path as FsPath};
@@ -61,6 +62,32 @@ trait OverviewInfoSource: Send + Sync {
 impl OverviewInfoSource for FsClient {
     fn get_filesystem_info(&self) -> BoxFuture<'_, FsResult<FilesystemInfo>> {
         Box::pin(FsClient::get_filesystem_info(self))
+    }
+}
+
+/// Small seam around the one transfer submission the mount handler makes, so
+/// the first-mount auto-resync decision is testable without a live transfer
+/// service.
+trait ResyncSubmitter: Send + Sync {
+    /// Submits a resync of `ufs_path` into `cv_path` and returns the job id.
+    fn submit_resync(
+        &self,
+        ufs_path: String,
+        cv_path: String,
+    ) -> BoxFuture<'static, FsResult<String>>;
+}
+
+impl ResyncSubmitter for TransferClient {
+    fn submit_resync(
+        &self,
+        ufs_path: String,
+        cv_path: String,
+    ) -> BoxFuture<'static, FsResult<String>> {
+        let client = self.clone();
+        Box::pin(async move {
+            let command = TransferCommand::resync(ufs_path, cv_path, false, "curvine-web");
+            Ok(client.submit(command).await?.job_id)
+        })
     }
 }
 
@@ -83,8 +110,9 @@ pub struct MasterRouterHandler {
     /// Serializes the rendering of the metrics text output, so that concurrent
     /// scrapes never interleave partially observed values.
     render_lock: Arc<Mutex<()>>,
-    /// In-memory table of Web-triggered resync tasks, keyed by mount path.
-    resync: Arc<ResyncManager>,
+    /// Submits the first-mount resync as a transfer job. `None` when the
+    /// client cannot be built, in which case resync stays CLI-only.
+    transfer: Option<Arc<dyn ResyncSubmitter>>,
 }
 
 impl MasterRouterHandler {
@@ -107,6 +135,14 @@ impl MasterRouterHandler {
             client_conf.client.conn_retry_max_duration_ms.min(1_000);
         client_conf.client.rpc_timeout_ms = client_conf.client.rpc_timeout_ms.min(3_000);
         client_conf.client.conn_timeout_ms = client_conf.client.conn_timeout_ms.min(1_000);
+        let transfer: Option<Arc<dyn ResyncSubmitter>> =
+            match master_transfer_client(&conf, rt.clone()) {
+                Ok(client) => Some(Arc::new(client)),
+                Err(err) => {
+                    log::warn!("cannot create transfer client: {err}");
+                    None
+                }
+            };
         let standby_client = match FsContext::with_rt(client_conf, rt) {
             Ok(context) => {
                 let client: Arc<dyn OverviewInfoSource> =
@@ -129,7 +165,7 @@ impl MasterRouterHandler {
             journal_store,
             standby_client,
             render_lock: Arc::new(Mutex::new(())),
-            resync: Arc::new(ResyncManager::new()),
+            transfer,
         }
     }
 
@@ -182,23 +218,41 @@ impl MasterRouterHandler {
         Ok(())
     }
 
-    /// Register and launch a background resync for `mount`. The walk uses the
-    /// stored mount properties, so credentials never come from a request.
-    /// Fails when a resync is already running for the same mount point.
-    fn spawn_resync(&self, mount: &MountInfo, trigger: &str, dry_run: bool) -> FsResult<()> {
-        self.resync.try_start(&mount.cv_path, trigger)?;
-        let fs = self.fs.clone();
-        let mount_manager = self.mount_manager.clone();
-        let defaults = self.conf.client.clone();
-        let resync = self.resync.clone();
-        let mount = mount.clone();
+    /// Submit the first-mount resync of an `fs_mode` mount as a transfer job,
+    /// mirroring the CLI's automatic resync. The mount is already stored, so a
+    /// transfer service that cannot be reached is logged, not a mount failure.
+    fn spawn_auto_resync(&self, mount: &MountInfo) {
+        let Some(transfer) = self.transfer.clone() else {
+            log::warn!(
+                "auto resync for {} skipped: no transfer client",
+                mount.cv_path
+            );
+            return;
+        };
+        let cv_path = match FsPath::from_str(&mount.cv_path) {
+            Ok(path) => path,
+            Err(err) => {
+                log::warn!("auto resync for {} skipped: {err}", mount.cv_path);
+                return;
+            }
+        };
+        // The walk covers the mount root, so the UFS side is the mount's own
+        // UFS path. The transfer service does the planning and the rewrite.
+        let ufs_path = match resync_ufs_start(mount, &cv_path) {
+            Ok(path) => path,
+            Err(err) => {
+                log::warn!("auto resync for {} skipped: {err}", mount.cv_path);
+                return;
+            }
+        };
+        let cv_text = cv_path.path().to_string();
+        let ufs_text = ufs_path.full_path().to_string();
         tokio::spawn(async move {
-            let mut stats = ResyncStats::default();
-            let result =
-                run_resync(&fs, &mount_manager, &mount, &defaults, dry_run, &mut stats).await;
-            resync.finish(&mount.cv_path, stats, result.err().map(|e| e.to_string()));
+            match transfer.submit_resync(ufs_text, cv_text.clone()).await {
+                Ok(job_id) => log::info!("auto resync submitted for {cv_text}: job {job_id}"),
+                Err(err) => log::warn!("auto resync for {cv_text} was not submitted: {err}"),
+            }
         });
-        Ok(())
     }
 }
 
@@ -397,9 +451,18 @@ async fn browse(
     let fs = &instance.fs;
     let root_path = fs.fs_dir.read().root_dir().name().to_string();
     let path = params.get("path").unwrap_or(&root_path);
-    let files = match browse_list_options(path, &params)? {
-        Some(opts) => fs.list_options(path, opts)?.take(),
-        None => fs.list_status(path)?,
+    let files = if parse_glob_pattern(path).0 {
+        // Glob paths keep the historical "expand and return the full listing"
+        // behavior; `list_options` cannot paginate a pattern.
+        fs.glob_status(path)?
+    } else {
+        // The listing APIs are literal: an escaped metacharacter in the name
+        // must be unescaped before the lookup.
+        let literal = curvine_fs_api::glob::unescape_glob(path);
+        match browse_list_options(path, &params)? {
+            Some(opts) => fs.list_options(&literal, opts)?.take(),
+            None => fs.list_status(&literal)?,
+        }
     };
     Ok(Json(files))
 }
@@ -528,7 +591,7 @@ fn is_web_mutation(method: &Method, path: &str) -> bool {
             || path.starts_with("/api/mounts/")
             || matches!(
                 path,
-                "/api/fs/free" | "/api/free" | "/api/mount" | "/api/umount" | "/api/resync"
+                "/api/fs/free" | "/api/free" | "/api/mount" | "/api/umount"
             ))
 }
 
@@ -705,26 +768,39 @@ fn masked_mount_info(mut info: MountInfo) -> MountInfo {
     info
 }
 
+/// One mount for the JSON API. `MountInfo` skips `bind_of` in serde (its
+/// bincode layout is positional and must not grow), so add it here for the
+/// human-readable responses.
+fn mount_api_json(info: MountInfo) -> Value {
+    let mut info = masked_mount_info(info);
+    let bind_of = info.bind_of.take();
+    let mut value = serde_json::to_value(&info).unwrap_or(Value::Null);
+    if let (Value::Object(map), Some(bind_of)) = (&mut value, bind_of) {
+        map.insert("bind_of".to_string(), json!(bind_of));
+    }
+    value
+}
+
 async fn mounts(
     Extension(instance): Extension<Arc<MasterRouterHandler>>,
-) -> FsResult<Json<Vec<MountInfo>>> {
+) -> FsResult<Json<Vec<Value>>> {
     let mut table = instance.mount_manager.get_mount_table()?;
     // cv_path order keeps the listing contract of the mount-space API (#2666).
     table.sort_by(|a, b| a.cv_path.cmp(&b.cv_path));
-    Ok(Json(table.into_iter().map(masked_mount_info).collect()))
+    Ok(Json(table.into_iter().map(mount_api_json).collect()))
 }
 
 async fn mount_info(
     Extension(instance): Extension<Arc<MasterRouterHandler>>,
     Query(params): Query<HashMap<String, String>>,
-) -> FsResult<Json<Option<MountInfo>>> {
+) -> FsResult<Json<Option<Value>>> {
     let path = match params.get("path") {
         Some(p) => p,
         None => return err_box!("missing path parameter"),
     };
     let path = FsPath::from_str(path)?;
     let info = instance.mount_manager.get_mount_info(&path)?;
-    Ok(Json(info.map(masked_mount_info)))
+    Ok(Json(info.map(mount_api_json)))
 }
 
 /// Pure gate for the Web write APIs: both the configuration flag and active
@@ -908,7 +984,10 @@ fn mount_options(req: &MountRequest) -> MountOptions {
             block_size: req.block_size,
             replicas: req.replicas,
             remove_properties: Vec::new(),
+            // An update never changes the write type: absent means "keep the
+            // stored one" (`MountManager::update_mount` rejects any change).
             write_type: req.write_type.unwrap_or(WriteType::FsMode),
+            write_type_explicit: req.write_type.is_some(),
             provider: req.provider,
             auto_cache: req.auto_cache,
             access_mode: req.access_mode,
@@ -926,6 +1005,7 @@ fn mount_options(req: &MountRequest) -> MountOptions {
         replicas: req.replicas,
         remove_properties: Vec::new(),
         write_type: req.write_type.unwrap_or(WriteType::FsMode),
+        write_type_explicit: req.write_type.is_some(),
         provider: req.provider,
         auto_cache: req.auto_cache.or(defaults.auto_cache),
         access_mode: req.access_mode.or(defaults.access_mode),
@@ -1015,17 +1095,14 @@ async fn mount(
         .mount_manager
         .mount(None, &cv_path_text, &ufs_uri, &opts)?;
     let info = instance.mount_manager.get_mount_info(&cv_path)?;
-    // A first fs_mode mount reconciles its UFS tree in the background, like
-    // the CLI's first-mount auto resync (`first_fs_mode_mount &&
+    // A first fs_mode mount submits a resync transfer job in the background,
+    // like the CLI's first-mount auto resync (`first_fs_mode_mount &&
     // !skip_ufs_probe`). With skip_ufs_probe the resync is skipped too: it
     // reads UFS from this host, whose identity may differ from the cluster's.
-    // The mount is already stored, so a resync that cannot start is logged,
-    // not a mount failure. Updates never trigger a resync.
+    // Updates never trigger a resync.
     if let Some(info) = &info {
         if info.is_fs_mode() && !req.skip_ufs_probe.unwrap_or(false) {
-            if let Err(e) = instance.spawn_resync(info, "auto", false) {
-                log::warn!("auto resync for {} did not start: {}", info.cv_path, e);
-            }
+            instance.spawn_auto_resync(info);
         }
     }
     Ok(Json(json!({ "mount": info.map(masked_mount_info) })))
@@ -1054,50 +1131,6 @@ async fn umount(
         return err_box!("umount requires a non-empty cv_path or a mount_id");
     }
     Ok(Json(json!({ "unmounted": true })))
-}
-
-/// Body of `POST /api/resync`: reconcile an fs_mode mount point with its UFS,
-/// mirroring `cv mount resync <cv_path>`. The walk runs in the background;
-/// progress and results are read from `GET /api/resync`.
-#[derive(Deserialize)]
-struct ResyncRequest {
-    cv_path: String,
-    #[serde(default)]
-    dry_run: bool,
-}
-
-async fn resync_submit(
-    Extension(instance): Extension<Arc<MasterRouterHandler>>,
-    Json(req): Json<ResyncRequest>,
-) -> FsResult<Json<Value>> {
-    instance.check_write_allowed()?;
-    if req.cv_path.trim().is_empty() {
-        return err_box!("Curvine path cannot be empty");
-    }
-    let cv_path = FsPath::from_str(&req.cv_path)?;
-    if !cv_path.is_cv() {
-        return err_box!("resync requires a curvine path, got: {}", req.cv_path);
-    }
-    let mount = match instance.mount_manager.get_mount_info(&cv_path)? {
-        Some(v) => v,
-        None => return err_box!("mount info not found for {}", req.cv_path),
-    };
-    if !mount.is_fs_mode() {
-        return err_box!(
-            "resync is only allowed for fs_mode mount; mount point {} has write_type {:?}",
-            mount.cv_path,
-            mount.write_type
-        );
-    }
-    instance.spawn_resync(&mount, "manual", req.dry_run)?;
-    Ok(Json(json!({ "started": true, "cv_path": mount.cv_path })))
-}
-
-/// All resync tasks, oldest first. Read-only, so no write gate applies.
-async fn resync_status(
-    Extension(instance): Extension<Arc<MasterRouterHandler>>,
-) -> FsResult<Json<Vec<ResyncTask>>> {
-    Ok(Json(instance.resync.tasks()))
 }
 
 impl RouterHandler for MasterRouterHandler {
@@ -1170,7 +1203,6 @@ impl RouterHandler for MasterRouterHandler {
             .route("/api/free", post(free))
             .route("/api/mount", post(mount))
             .route("/api/umount", post(umount))
-            .route("/api/resync", post(resync_submit).get(resync_status))
             .layer(middleware::from_fn_with_state(
                 instance.clone(),
                 forward_mutation_to_leader,
@@ -1381,7 +1413,7 @@ worker_num{tag=\"lost\"} 1
             journal_store: RocksLogStorage::from_conf(&conf.journal, true),
             standby_client: None,
             render_lock: Arc::new(Mutex::new(())),
-            resync: Arc::new(ResyncManager::new()),
+            transfer: None,
         }
     }
 
@@ -1404,7 +1436,6 @@ worker_num{tag=\"lost\"} 1
             ),
             (Method::POST, "/api/free", r#"{"path":"/data"}"#),
             (Method::POST, "/api/umount", r#"{"cv_path":"/staging/x"}"#),
-            (Method::POST, "/api/resync", r#"{"cv_path":"/staging/x"}"#),
         ] {
             let response = router
                 .clone()
@@ -2081,7 +2112,9 @@ worker_num{tag=\"lost\"} 1
     async fn mount_skip_ufs_probe_stores_an_unreachable_ufs() {
         use curvine_runtime::common::Utils;
 
-        let handler = test_handler(true, true);
+        let recorder = Arc::new(RecordingSubmitter::default());
+        let mut handler = test_handler(true, true);
+        handler.transfer = Some(recorder.clone());
         // A local path that does not exist: the reachability probe would fail.
         // test_sub_dir creates its directory, so append an absent child.
         let parent = Utils::test_sub_dir(format!(
@@ -2109,8 +2142,8 @@ worker_num{tag=\"lost\"} 1
             .unwrap();
         assert!(stored.is_some());
         // Like the CLI (`first_fs_mode_mount && !skip_ufs_probe`), skipping the
-        // probe also skips the first-mount auto resync.
-        assert!(handler.resync.tasks().is_empty());
+        // probe means no first-mount resync job is submitted.
+        assert!(recorder.submissions().is_empty());
     }
 
     #[tokio::test]
@@ -2478,201 +2511,90 @@ worker_num{tag=\"lost\"} 1
         stalled.abort();
     }
 
-    use crate::master::mount::ResyncState;
-
-    async fn call_resync(
-        handler: &MasterRouterHandler,
-        cv: &str,
-        dry_run: bool,
-    ) -> FsResult<Json<Value>> {
-        resync_submit(
-            Extension(Arc::new(handler.clone())),
-            Json(ResyncRequest {
-                cv_path: cv.to_string(),
-                dry_run,
-            }),
-        )
-        .await
+    /// Records the resync submissions a handler makes, so the mount tests can
+    /// assert what the transfer service would have received.
+    #[derive(Default)]
+    struct RecordingSubmitter {
+        submissions: Mutex<Vec<(String, String)>>,
     }
 
-    /// Poll the task table until the resync for `cv` leaves the Running state.
-    async fn wait_resync_finished(handler: &MasterRouterHandler, cv: &str) -> ResyncTask {
+    impl RecordingSubmitter {
+        fn submissions(&self) -> Vec<(String, String)> {
+            self.submissions.lock().unwrap().clone()
+        }
+    }
+
+    impl ResyncSubmitter for RecordingSubmitter {
+        fn submit_resync(
+            &self,
+            ufs_path: String,
+            cv_path: String,
+        ) -> BoxFuture<'static, FsResult<String>> {
+            self.submissions.lock().unwrap().push((ufs_path, cv_path));
+            Box::pin(async { Ok("rec-job".to_string()) })
+        }
+    }
+
+    /// Wait for the background submission to land; the mount handler spawns it.
+    async fn wait_submissions(recorder: &RecordingSubmitter) -> Vec<(String, String)> {
         for _ in 0..200 {
-            if let Some(task) = handler.resync.get(cv) {
-                if task.state != ResyncState::Running {
-                    return task;
-                }
+            let got = recorder.submissions();
+            if !got.is_empty() {
+                return got;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        panic!("resync for {cv} did not finish within 2s");
+        panic!("no resync submission within 2s");
     }
 
     #[tokio::test]
-    async fn resync_rejects_when_the_write_gate_is_disabled() {
-        let handler = test_handler(false, true);
-        let err = call_resync(&handler, "/x", false).await.unwrap_err();
-        assert!(err.to_string().contains("web_write_enabled"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn resync_rejects_on_standby() {
-        let handler = test_handler(true, false);
-        let err = call_resync(&handler, "/x", false).await.unwrap_err();
-        assert!(err.to_string().contains("active"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn resync_rejects_invalid_and_missing_paths() {
-        let handler = test_handler(true, true);
-        assert!(call_resync(&handler, "   ", false).await.is_err());
-        let err = call_resync(&handler, "s3://bucket/x", false)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("curvine path"), "{err}");
-        let err = call_resync(&handler, "/no-such-mount", false)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("mount info not found"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn resync_rejects_cache_mode_mount() {
-        let handler = test_handler(true, true);
-        let info = MountOptions::builder().build().to_info(
-            1,
-            "/mnt-cache-api",
-            "file:///tmp/mnt-cache-api",
-        );
-        handler.mount_manager.unprotected_add_mount(info).unwrap();
-
-        let err = call_resync(&handler, "/mnt-cache-api", false)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("fs_mode"), "{err}");
-        assert!(handler.resync.tasks().is_empty());
-    }
-
-    #[tokio::test]
-    async fn resync_rejects_a_duplicate_running_task() {
-        let handler = test_handler(true, true);
-        let info = MountOptions::builder()
-            .write_type(WriteType::FsMode)
-            .build()
-            .to_info(1, "/mnt-dup", "file:///tmp/mnt-dup");
-        handler.mount_manager.unprotected_add_mount(info).unwrap();
-        handler.resync.try_start("/mnt-dup", "manual").unwrap();
-
-        let err = call_resync(&handler, "/mnt-dup", false).await.unwrap_err();
-        assert!(err.to_string().contains("already running"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn resync_manual_dry_run_then_real_run() {
+    async fn first_fs_mode_mount_submits_a_resync_job() {
         use curvine_runtime::common::Utils;
-        let handler = test_handler(true, true);
-        let dir = Utils::test_sub_dir(format!(
-            "router-handler-test/resync-ufs-{}",
-            Utils::rand_str(6)
-        ));
-        std::fs::write(format!("{dir}/a.txt"), "hello").unwrap();
-        let info = MountOptions::builder()
-            .write_type(WriteType::FsMode)
-            .build()
-            .to_info(1, "/web-manual-resync", &format!("file://{dir}"));
-        handler.mount_manager.unprotected_add_mount(info).unwrap();
-
-        // Dry run reports the pending create without writing metadata.
-        let Json(res) = call_resync(&handler, "/web-manual-resync", true)
-            .await
-            .unwrap();
-        assert_eq!(res["started"], true);
-        assert_eq!(res["cv_path"], "/web-manual-resync");
-        let task = wait_resync_finished(&handler, "/web-manual-resync").await;
-        assert_eq!(task.state, ResyncState::Done);
-        assert_eq!(task.trigger, "manual");
-        assert_eq!(task.stats.recreated, 1);
-        assert!(handler.fs.file_status("/web-manual-resync/a.txt").is_err());
-
-        // The real run creates the metadata.
-        let _ = call_resync(&handler, "/web-manual-resync", false)
-            .await
-            .unwrap();
-        let task = wait_resync_finished(&handler, "/web-manual-resync").await;
-        assert_eq!(task.state, ResyncState::Done);
-        assert_eq!(task.stats.recreated, 1);
-        assert!(handler.fs.file_status("/web-manual-resync/a.txt").is_ok());
-
-        // The status API lists the finished task.
-        let Json(tasks) = resync_status(Extension(Arc::new(handler.clone())))
-            .await
-            .unwrap();
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].cv_path, "/web-manual-resync");
-        assert_eq!(tasks[0].state, ResyncState::Done);
-    }
-
-    #[tokio::test]
-    async fn first_fs_mode_mount_auto_resyncs() {
-        use curvine_runtime::common::Utils;
-        let handler = test_handler(true, true);
+        let recorder = Arc::new(RecordingSubmitter::default());
+        let mut handler = test_handler(true, true);
+        handler.transfer = Some(recorder.clone());
         let dir = Utils::test_sub_dir(format!(
             "router-handler-test/auto-resync-{}",
             Utils::rand_str(6)
         ));
-        std::fs::write(format!("{dir}/a.txt"), "hello").unwrap();
 
         let mut req = mount_request("/web-auto-resync", &format!("file://{dir}"));
         req.check_path_consist = Some(false);
         req.write_type = Some(WriteType::FsMode);
         let _ = call_mount(&handler, req).await.unwrap();
 
-        let task = wait_resync_finished(&handler, "/web-auto-resync").await;
-        assert_eq!(task.state, ResyncState::Done);
-        assert_eq!(task.trigger, "auto");
-        assert_eq!(task.stats.recreated, 1);
-        assert!(handler.fs.file_status("/web-auto-resync/a.txt").is_ok());
+        // One resync job covering this mount root, submitted in the background.
+        let got = wait_submissions(&recorder).await;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "/web-auto-resync");
+        assert!(got[0].0.contains(&dir), "ufs path: {}", got[0].0);
+
+        // An update of the same mount does not submit another resync.
+        let mut upd = mount_request("/web-auto-resync", "");
+        upd.update = true;
+        upd.ttl_ms = Some(999);
+        let _ = call_mount(&handler, upd).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(recorder.submissions().len(), 1);
     }
 
     #[tokio::test]
-    async fn cache_mode_mount_does_not_auto_resync() {
+    async fn cache_mode_mount_submits_no_resync_job() {
         use curvine_runtime::common::Utils;
-        let handler = test_handler(true, true);
+        let recorder = Arc::new(RecordingSubmitter::default());
+        let mut handler = test_handler(true, true);
+        handler.transfer = Some(recorder.clone());
         let dir = Utils::test_sub_dir(format!(
             "router-handler-test/cache-no-resync-{}",
             Utils::rand_str(6)
         ));
-        std::fs::write(format!("{dir}/a.txt"), "hello").unwrap();
 
         let mut req = mount_request("/web-cache-no-resync", &format!("file://{dir}"));
         req.check_path_consist = Some(false);
-        // The default write type is now fs_mode, so pin cache mode explicitly.
         req.write_type = Some(WriteType::CacheMode);
         let _ = call_mount(&handler, req).await.unwrap();
 
-        assert!(handler.resync.tasks().is_empty());
-    }
-
-    #[tokio::test]
-    async fn mount_update_does_not_start_a_resync() {
-        use curvine_runtime::common::Utils;
-        let handler = test_handler(true, true);
-        let dir = Utils::test_sub_dir(format!(
-            "router-handler-test/upd-no-resync-{}",
-            Utils::rand_str(6)
-        ));
-        let mut req = mount_request("/web-upd-no-resync", &format!("file://{dir}"));
-        req.check_path_consist = Some(false);
-        req.write_type = Some(WriteType::FsMode);
-        let _ = call_mount(&handler, req).await.unwrap();
-        wait_resync_finished(&handler, "/web-upd-no-resync").await;
-
-        let mut upd = mount_request("/web-upd-no-resync", "");
-        upd.update = true;
-        upd.ttl_ms = Some(999);
-        let _ = call_mount(&handler, upd).await.unwrap();
-
-        // Only the first-mount auto task exists; the update added none.
-        assert_eq!(handler.resync.tasks().len(), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(recorder.submissions().is_empty());
     }
 }

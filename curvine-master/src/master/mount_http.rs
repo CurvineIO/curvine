@@ -66,6 +66,10 @@ pub struct MountBody {
     pub auto_cache: Option<bool>,
     /// Cache lifetime in milliseconds; 0 means no expiry (service default).
     pub ttl_ms: Option<i64>,
+    /// When set, create a bind view on this existing Curvine mount path
+    /// instead of mounting a new UFS. `ufs_path` must be empty.
+    #[serde(default)]
+    pub bind_source: Option<String>,
 }
 
 /// `POST /api/mounts` — mount a UFS directory at a Curvine path.
@@ -88,6 +92,78 @@ pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Respons
     if cv_path == "/" {
         return json_error(StatusCode::BAD_REQUEST, "refusing to mount at /");
     }
+
+    if let Some(source_path) = body.bind_source.as_deref() {
+        if !body.ufs_path.trim().is_empty() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "bind_source cannot be combined with ufs_path",
+            );
+        }
+        let table = match mount_manager.get_mount_table() {
+            Ok(table) => table,
+            Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        };
+        let Some(source) = table.iter().find(|mnt| mnt.cv_path == source_path) else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("bind source {} is not a mount", source_path),
+            );
+        };
+        if source.bind_of.is_some() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("bind source {} is itself a view", source_path),
+            );
+        }
+        // Only fields the caller actually sent override the source; the builder
+        // defaults would otherwise pin ttl/access-mode to their defaults.
+        let mut options = MountOptions::builder().update(true).update_only_explicit();
+        if let Some(write_type) = body.write_type.as_deref() {
+            let write_type = match write_type {
+                "cache_mode" => WriteType::CacheMode,
+                "fs_mode" => WriteType::FsMode,
+                other => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid write_type '{other}': expected cache_mode or fs_mode"),
+                    )
+                }
+            };
+            options = options.write_type(write_type);
+        }
+        if let Some(access_mode) = body.access_mode.as_deref() {
+            let access_mode = match access_mode {
+                "read_write" => AccessMode::ReadWrite,
+                "read_only" => AccessMode::ReadOnly,
+                other => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid access_mode '{other}': expected read_write or read_only"),
+                    )
+                }
+            };
+            options = options.access_mode(access_mode);
+        }
+        if let Some(write_cache) = body.write_cache {
+            options = options.write_cache(write_cache);
+        }
+        if let Some(auto_cache) = body.auto_cache {
+            options = options.auto_cache(auto_cache);
+        }
+        if let Some(ttl_ms) = body.ttl_ms {
+            options = options.ttl_ms(ttl_ms);
+        }
+        return match mount_manager.bind_mount(&cv_path, source.mount_id, &options.build()) {
+            Ok(()) => Json(json!({
+                "cv_path": cv_path,
+                "bind_of": source.mount_id,
+            }))
+            .into_response(),
+            Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        };
+    }
+
     let ufs_path = match UfsPath::from_str(body.ufs_path.trim()) {
         Ok(path) if !path.is_cv() => path.encode_uri(),
         Ok(_) => {
@@ -161,7 +237,9 @@ fn covering_mount<'a>(table: &'a [MountInfo], ufs_path: &str) -> Option<&'a Moun
         .iter()
         .filter(|mount| {
             let root = mount.ufs_path.trim_end_matches('/');
-            !root.is_empty() && (want == root || want.starts_with(&format!("{root}/")))
+            mount.bind_of.is_none()
+                && !root.is_empty()
+                && (want == root || want.starts_with(&format!("{root}/")))
         })
         .max_by_key(|mount| mount.ufs_path.trim_end_matches('/').len())
 }
@@ -287,7 +365,7 @@ pub async fn fs_list(
 
     // Existing Curvine entries. List the literal path: `[` and `*` are legal
     // Curvine file-name characters, not glob syntax.
-    match fs.list_options_literal(&path, ListOptions::with_limit(list_limit)) {
+    match fs.list_options(&path, ListOptions::with_limit(list_limit)) {
         Ok(result) => {
             source_truncated |= result.has_more;
             for status in result.statuses {
@@ -460,6 +538,7 @@ fn mount_json(mount: &MountInfo) -> Value {
         "auto_cache": mount.auto_cache,
         "read_verify_ufs": mount.read_verify_ufs,
         "ttl_ms": mount.ttl_ms,
+        "bind_of": mount.bind_of,
     })
 }
 

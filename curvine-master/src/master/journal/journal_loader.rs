@@ -16,7 +16,7 @@
 
 use crate::common::UfsFactory;
 use crate::master::fs::MasterFilesystem;
-use crate::master::journal::ufs_loader::export_transfer_client;
+use crate::master::journal::master_transfer_client;
 use crate::master::journal::*;
 use crate::master::meta::inode::InodeView::File;
 use crate::master::meta::inode::{InodePath, InodeView};
@@ -140,7 +140,7 @@ impl JournalLoader {
         // RPC endpoint when transfer runs embedded.
         let fsm_state = Arc::new(Mutex::new(FsmState::default()));
         let ufs_factory = Arc::new(UfsFactory::with_rt(&cluster_conf.client, rt.clone()));
-        let transfer = export_transfer_client(cluster_conf, rt.clone())?;
+        let transfer = master_transfer_client(cluster_conf, rt.clone())?;
         let ufs_loader = UfsLoader::new(
             mnt_mgr.clone(),
             ufs_factory,
@@ -834,6 +834,8 @@ impl JournalLoader {
             JournalEntry::SetLocks(e) => self.set_locks(e),
             JournalEntry::ReleaseWriter(e) => self.release_writer(e),
 
+            JournalEntry::BindMount(e) => self.bind_mount(e),
+
             JournalEntry::UfsApplied(e) => self.ufs_applied(e),
 
             JournalEntry::TrashPurge(e) => self.trash_purge(e),
@@ -1026,6 +1028,15 @@ impl JournalLoader {
 
         let mut fs_dir = self.fs_dir.write();
         fs_dir.unprotected_store_mount(entry.info)?;
+        Ok(())
+    }
+
+    pub fn bind_mount(&self, entry: MountEntry) -> CommonResult<()> {
+        self.mnt_mgr
+            .unprotected_add_bind_mount(entry.info.clone())?;
+
+        let mut fs_dir = self.fs_dir.write();
+        fs_dir.unprotected_store_bind_mount(entry.info)?;
         Ok(())
     }
 

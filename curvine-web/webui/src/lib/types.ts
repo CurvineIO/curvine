@@ -110,7 +110,7 @@ export type ConfigMap = Record<string, unknown>
 
 /**
  * Mount enums mirror the Rust serde output: PascalCase variant names (the
- * enums have no `rename_all`). `ResyncState` is the exception (lowercase).
+ * enums have no `rename_all`).
  */
 export type WriteType = 'CacheMode' | 'FsMode'
 export type AccessMode = 'ReadOnly' | 'ReadWrite'
@@ -188,35 +188,4 @@ export interface UmountResponse {
   unmounted: boolean
 }
 
-/** Body of `POST /api/resync`. */
-export interface ResyncRequest {
-  cv_path: string
-  dry_run?: boolean
-}
 
-export interface ResyncSubmitResponse {
-  started: boolean
-  cv_path: string
-}
-
-export interface ResyncStats {
-  scanned: number
-  skip_same_mtime: number
-  skip_ufs_time_zero: number
-  recreated: number
-  skipped_changed: number
-  failed: number
-}
-
-export type ResyncState = 'running' | 'done' | 'failed'
-
-/** One resync task as returned by `GET /api/resync`. */
-export interface ResyncTask {
-  cv_path: string
-  trigger: 'manual' | 'auto'
-  state: ResyncState
-  stats: ResyncStats
-  started_at_ms: number
-  finished_at_ms: number | null
-  error: string | null
-}

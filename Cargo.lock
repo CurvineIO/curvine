@@ -2333,6 +2333,7 @@ dependencies = [
  "curvine-proto",
  "curvine-runtime",
  "futures",
+ "glob",
  "hyper 1.13.0",
  "libc",
  "num_enum",
@@ -2487,6 +2488,7 @@ dependencies = [
 name = "curvine-master"
 version = "0.6.1-alpha"
 dependencies = [
+ "arc-swap",
  "axum 0.7.9",
  "bincode",
  "bytes",

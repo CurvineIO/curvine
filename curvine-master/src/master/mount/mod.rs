@@ -14,11 +14,9 @@
 
 mod mount_manager;
 mod mount_table;
-mod resync;
 
 pub use mount_manager::MountManager;
 pub use mount_table::MountTable;
-pub use resync::*;
 
 /// Canonicalizes a Curvine path for storage and lookup: absolute only, `.`/`..`
 /// components refused, doubled and trailing slashes collapsed.
