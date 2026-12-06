@@ -2902,6 +2902,7 @@ impl MasterFilesystem {
         // Repair is decided after the marker is set, by whether the worker
         // still held a location (an uncommitted write never did).
         let mut quarantine_candidates = Vec::new();
+        let mut seen_quarantine_candidates = HashSet::new();
         // Quarantined items re-check the inode under a read guard held across
         // the marker set (lock order fs_dir -> worker_manager, as elsewhere).
         // A delete runs fs_dir.write() then remove_blocks under wm; without
@@ -2977,7 +2978,9 @@ impl MasterFilesystem {
                             // this worker still held one, not by whether the marker is new.
                             BlockInodeState::File => {
                                 wm.quarantine_block(list.worker_id, item.id);
-                                quarantine_candidates.push(item.id);
+                                if seen_quarantine_candidates.insert(item.id) {
+                                    quarantine_candidates.push(item.id);
+                                }
                             }
                             // File gone: no marker, no repair; delete is parked by the worker.
                             BlockInodeState::Missing | BlockInodeState::NotFile => {
@@ -6015,11 +6018,10 @@ mod tests {
             worker_id: 200,
             full_report: false,
             total_len: 0,
-            blocks: vec![BlockReportInfo::with_quarantined(
-                block_id,
-                StorageType::SpdkDisk,
-                0,
-            )],
+            blocks: vec![
+                BlockReportInfo::with_quarantined(block_id, StorageType::SpdkDisk, 0),
+                BlockReportInfo::with_quarantined(block_id, StorageType::Mem, 0),
+            ],
         };
 
         let result = fs.block_report(report, handler).unwrap();
