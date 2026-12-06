@@ -223,6 +223,25 @@ impl MasterHandler {
         }
     }
 
+    /// Hold a successful mutation's response until its journal records are
+    /// committed by a raft majority (#1814). A timeout or a failed propose
+    /// turns the success into an explicit `NotLeaderMaster` error: the client
+    /// retries (the connector fans out to the cluster) instead of trusting an
+    /// acknowledgement the next leader could lose.
+    fn wait_journal_commit(&self, code: RpcCode, res: Message) -> FsResult<Message> {
+        if let Err(e) = self.fs.journal_writer().wait_pending_committed() {
+            self.metrics.journal_commit_wait_timeout.inc();
+            log::warn!(
+                "commit wait for {:?} from {} failed: {}",
+                code,
+                self.client_ip(),
+                e
+            );
+            return Err(e);
+        }
+        Ok(res)
+    }
+
     fn passive_worker_rpc_allowed(
         worker_state_enabled: bool,
         follower_reads_enabled: bool,
@@ -1839,6 +1858,9 @@ impl MessageHandler for MasterHandler {
         // observability + error_ext conversion path as async_handle).
         let mut follower_read_snapshot = None;
         let active = self.fs.master_monitor.is_active();
+        // Computed once: the serving write gate and the commit wait (#1814)
+        // both need to know whether this RPC can mutate durable metadata.
+        let is_mutation = Self::is_metadata_mutation(ctx, code);
         let mut response = if Self::active_worker_mirror_rpc_rejected(active, msg, code) {
             Err(FsError::not_leader(
                 "Worker mirror RPCs are not authoritative on an active master",
@@ -1892,7 +1914,7 @@ impl MessageHandler for MasterHandler {
                     self.follower_read(ctx, code)
                 }
             }
-        } else if !self.fs.master_monitor.is_serving() && Self::is_metadata_mutation(ctx, code) {
+        } else if !self.fs.master_monitor.is_serving() && is_mutation {
             log::debug!(
                 "write gate: reject {:?}, term={}, applied_term={}",
                 code,
@@ -1986,6 +2008,17 @@ impl MessageHandler for MasterHandler {
                 Self::record_follower_read_accepted(self.metrics, code);
             }
         }
+
+        // A mutating RPC may only answer once a raft majority committed its
+        // journal records (#1814): without this wait a leader that lost its
+        // quorum acknowledges writes the next majority never sees. Only the
+        // leader dispatch waits: the passive follower mirror path above is
+        // documented as local and non-journaled, so it has no sequence of
+        // its own to confirm.
+        let response = match response {
+            Ok(v) if is_mutation && active => self.wait_journal_commit(code, v),
+            other => other,
+        };
 
         self.record_rpc_observability(ctx, &response);
 
