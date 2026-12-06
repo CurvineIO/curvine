@@ -42,7 +42,8 @@ use uuid::Uuid;
 use super::task_result::StoredTaskResult;
 use crate::transfer::{ClusterMetadataCache, PlannerRegistry, TransferMetrics, TransferStore};
 
-const PROGRESS_REPORT_COALESCE_BATCH: usize = 256;
+/// Most reports a writer hands to the store in one call.
+const REPORT_BATCH_SIZE: usize = 256;
 
 const TRANSFER_PROTOCOL_VERSION: u32 = 1;
 const TRANSFER_FILES_PROTOCOL_VERSION: u32 = 2;
@@ -786,84 +787,16 @@ where
             std::thread::Builder::new()
                 .name(format!("transfer-report-{lane}-{index}"))
                 .spawn(move || {
-                    while let Ok(envelope) = receiver.recv() {
-                        if lane == "progress" {
-                            let mut reports = HashMap::new();
-                            reports.insert(ProgressReportKey::new(&envelope), envelope);
-                            for _ in 1..PROGRESS_REPORT_COALESCE_BATCH {
-                                match receiver.try_recv() {
-                                    Ok(envelope) => {
-                                        reports.insert(ProgressReportKey::new(&envelope), envelope);
-                                    }
-                                    Err(channel::TryRecvError::Empty) => break,
-                                    Err(channel::TryRecvError::Disconnected) => return,
-                                }
-                            }
-                            for envelope in reports.into_values() {
-                                Self::handle_report_envelope(
-                                    &store,
-                                    task_stale_timeout_ms,
-                                    envelope,
-                                );
-                            }
-                        } else {
-                            Self::handle_report_envelope(&store, task_stale_timeout_ms, envelope);
-                        }
+                    while let Ok(first) = receiver.recv() {
+                        let envelopes = drain_report_batch(&receiver, first, lane == "progress");
+                        apply_report_batch(envelopes, task_stale_timeout_ms, |reports| {
+                            store.update_task_reports(reports)
+                        });
                     }
                 })
                 .map_err(|_| FsError::common("Unable to start the transfer report processor"))?;
         }
         Ok(())
-    }
-
-    fn handle_report_envelope(
-        store: &S,
-        task_stale_timeout_ms: i64,
-        envelope: TransferReportEnvelope,
-    ) {
-        let now_ms = now_ms();
-        let state = envelope.state;
-        let report = TransferTaskReport {
-            job_id: envelope.req.job_id,
-            run_id: envelope.req.run_id,
-            task_id: envelope.req.task_id,
-            attempt_id: envelope.req.attempt_id,
-            worker_id: envelope.req.worker_id,
-            worker_session_id: envelope.req.worker_session_id,
-            state,
-            progress: progress_from_proto(envelope.req.progress),
-            result_inline: envelope.req.result_inline,
-            result_ref: envelope.req.result_ref,
-            result_size: envelope.req.result_size,
-            now_ms,
-            stale_deadline_at: now_ms.saturating_add(task_stale_timeout_ms),
-        };
-        let queue_ms = envelope.queued_at.elapsed().as_millis();
-        let store_started = std::time::Instant::now();
-        let result = store.update_task_report(report);
-        log::debug!(
-            "transfer report processed: state={:?} queue_ms={} store_ms={}",
-            state,
-            queue_ms,
-            store_started.elapsed().as_millis()
-        );
-        match envelope.reply {
-            Some(reply) => {
-                let _ = reply.send(result);
-            }
-            None => match result {
-                Ok(true) => record_report_metric("accepted_async"),
-                Ok(false) => record_report_metric("rejected_async"),
-                Err(err) => {
-                    record_report_metric("failure_async");
-                    log::warn!(
-                        "async transfer task report update failed: state={:?}, err={}",
-                        state,
-                        err
-                    );
-                }
-            },
-        }
     }
 
     fn report_task(
@@ -945,6 +878,97 @@ fn record_submit_metric(kind: TransferKind, result: &str) {
 fn record_report_metric(result: &str) {
     if let Ok(metrics) = TransferMetrics::get() {
         metrics.inc_report(result);
+    }
+}
+
+/// Take `first` and whatever else is already queued, up to `REPORT_BATCH_SIZE`
+/// reports. A writer never waits for a batch to fill, so an idle queue adds no
+/// latency and a backlog is drained in few store transactions. With
+/// `coalesce`, only the newest queued report of each attempt is kept.
+fn drain_report_batch(
+    receiver: &channel::Receiver<TransferReportEnvelope>,
+    first: TransferReportEnvelope,
+    coalesce: bool,
+) -> Vec<TransferReportEnvelope> {
+    let mut envelopes = vec![first];
+    while envelopes.len() < REPORT_BATCH_SIZE {
+        let Ok(envelope) = receiver.try_recv() else {
+            break;
+        };
+        envelopes.push(envelope);
+    }
+    if !coalesce {
+        return envelopes;
+    }
+    envelopes
+        .into_iter()
+        .map(|envelope| (ProgressReportKey::new(&envelope), envelope))
+        .collect::<HashMap<_, _>>()
+        .into_values()
+        .collect()
+}
+
+/// Apply one drained batch through `apply`, which returns one result per
+/// report in the order given, and answer every envelope with its own result.
+fn apply_report_batch(
+    envelopes: Vec<TransferReportEnvelope>,
+    task_stale_timeout_ms: i64,
+    apply: impl FnOnce(Vec<TransferTaskReport>) -> Vec<FsResult<bool>>,
+) {
+    let now_ms = now_ms();
+    let batch = envelopes.len();
+    let mut waiting = Vec::with_capacity(batch);
+    let mut reports = Vec::with_capacity(batch);
+    for envelope in envelopes {
+        waiting.push((
+            envelope.state,
+            envelope.queued_at.elapsed().as_millis(),
+            envelope.reply,
+        ));
+        reports.push(TransferTaskReport {
+            job_id: envelope.req.job_id,
+            run_id: envelope.req.run_id,
+            task_id: envelope.req.task_id,
+            attempt_id: envelope.req.attempt_id,
+            worker_id: envelope.req.worker_id,
+            worker_session_id: envelope.req.worker_session_id,
+            state: envelope.state,
+            progress: progress_from_proto(envelope.req.progress),
+            result_inline: envelope.req.result_inline,
+            result_ref: envelope.req.result_ref,
+            result_size: envelope.req.result_size,
+            now_ms,
+            stale_deadline_at: now_ms.saturating_add(task_stale_timeout_ms),
+        });
+    }
+    let store_started = std::time::Instant::now();
+    let results = apply(reports);
+    let store_ms = store_started.elapsed().as_millis();
+    for ((state, queue_ms, reply), result) in waiting.into_iter().zip(results) {
+        log::debug!(
+            "transfer report processed: state={:?} batch={} queue_ms={} store_ms={}",
+            state,
+            batch,
+            queue_ms,
+            store_ms
+        );
+        match reply {
+            Some(reply) => {
+                let _ = reply.send(result);
+            }
+            None => match result {
+                Ok(true) => record_report_metric("accepted_async"),
+                Ok(false) => record_report_metric("rejected_async"),
+                Err(err) => {
+                    record_report_metric("failure_async");
+                    log::warn!(
+                        "async transfer task report update failed: state={:?}, err={}",
+                        state,
+                        err
+                    );
+                }
+            },
+        }
     }
 }
 
@@ -1272,4 +1296,120 @@ pub fn encode_transfer_command(command: &TransferCommand) -> FsResult<Vec<u8>> {
 
 fn decode_transfer_command(bytes: &[u8]) -> FsResult<TransferCommand> {
     serde_json::from_slice(bytes).map_err(|_| FsError::common("Invalid transfer command payload"))
+}
+
+#[cfg(test)]
+mod report_batch_tests {
+    use super::*;
+
+    fn envelope(
+        task_id: &str,
+        loaded_size: i64,
+    ) -> (TransferReportEnvelope, mpsc::Receiver<FsResult<bool>>) {
+        let (reply, answer) = mpsc::channel();
+        let envelope = TransferReportEnvelope {
+            queued_at: std::time::Instant::now(),
+            req: TransferTaskReportRequest {
+                job_id: "job".to_string(),
+                run_id: 1,
+                task_id: task_id.to_string(),
+                attempt_id: 1,
+                worker_session_id: "session".to_string(),
+                progress: TransferProgressProto {
+                    loaded_size,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            state: TransferTaskState::Completed,
+            reply: Some(reply),
+        };
+        (envelope, answer)
+    }
+
+    #[test]
+    fn a_writer_takes_what_is_queued_without_waiting_for_a_full_batch() {
+        let queued = REPORT_BATCH_SIZE + 3;
+        let (sender, receiver) = channel::bounded(queued);
+        for index in 0..queued {
+            sender.send(envelope(&index.to_string(), 0).0).unwrap();
+        }
+
+        let first = receiver.recv().unwrap();
+        let batch = drain_report_batch(&receiver, first, false);
+        let task_ids: Vec<_> = batch.iter().map(|item| item.req.task_id.clone()).collect();
+        let expected: Vec<_> = (0..REPORT_BATCH_SIZE)
+            .map(|index| index.to_string())
+            .collect();
+        assert_eq!(task_ids, expected, "one batch is bounded and keeps order");
+
+        // The sender is still open: a writer that waited for more would hang.
+        let first = receiver.recv().unwrap();
+        assert_eq!(drain_report_batch(&receiver, first, false).len(), 3);
+        assert!(receiver.is_empty());
+    }
+
+    #[test]
+    fn coalescing_keeps_the_newest_report_of_each_attempt() {
+        let (sender, receiver) = channel::bounded(4);
+        for (task_id, loaded_size) in [("a", 1), ("b", 5), ("a", 2), ("a", 3)] {
+            sender.send(envelope(task_id, loaded_size).0).unwrap();
+        }
+
+        let first = receiver.recv().unwrap();
+        let mut kept: Vec<_> = drain_report_batch(&receiver, first, true)
+            .into_iter()
+            .map(|item| (item.req.task_id, item.req.progress.loaded_size))
+            .collect();
+        kept.sort();
+        assert_eq!(kept, [("a".to_string(), 3), ("b".to_string(), 5)]);
+    }
+
+    #[test]
+    fn every_reporter_gets_the_answer_of_its_own_report() {
+        let (envelopes, answers): (Vec<_>, Vec<_>) = ["a", "b", "c"]
+            .into_iter()
+            .map(|task_id| envelope(task_id, 0))
+            .unzip();
+
+        apply_report_batch(envelopes, 60_000, |reports| {
+            reports
+                .into_iter()
+                .map(|report| match report.task_id.as_str() {
+                    "a" => Ok(true),
+                    "b" => Err(FsError::common("report b cannot be stored")),
+                    _ => Ok(false),
+                })
+                .collect()
+        });
+
+        assert!(answers[0].try_recv().unwrap().unwrap());
+        let failed = answers[1].try_recv().unwrap().unwrap_err();
+        assert!(failed.to_string().contains("report b cannot be stored"));
+        assert!(!answers[2].try_recv().unwrap().unwrap());
+    }
+
+    #[test]
+    fn a_failed_batch_answers_every_queued_reporter() {
+        let (envelopes, answers): (Vec<_>, Vec<_>) = (0..REPORT_BATCH_SIZE)
+            .map(|index| envelope(&index.to_string(), 0))
+            .unzip();
+
+        apply_report_batch(envelopes, 60_000, |reports| {
+            reports
+                .iter()
+                .map(|_| Err(FsError::transfer_store_unavailable("store is down")))
+                .collect()
+        });
+
+        for answer in answers {
+            // `try_recv` fails if the writer left this reporter waiting.
+            let err = answer.try_recv().unwrap().unwrap_err();
+            assert_eq!(
+                err.kind() as i32,
+                curvine_error::ErrorKind::TransferStoreUnavailable as i32
+            );
+            assert!(err.to_string().contains("store is down"));
+        }
+    }
 }

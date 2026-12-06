@@ -1177,3 +1177,605 @@ fn postgres_task_outcome_parses_only_failed_records() {
     // The full summary does parse every row, so it cannot serve this path.
     assert!(store.task_summary(&job.job_id, job.run_id).is_err());
 }
+
+const BATCH_WORKER_ID: u32 = 7;
+const BATCH_SESSION: &str = "session-1";
+
+/// A leased job with `tasks` planned Pending tasks named `task-0..`. Every job
+/// gets its own owner so that acquiring the lease cannot return an older job.
+fn planned_job(
+    store: &impl TransferStore,
+    id: &str,
+    tasks: usize,
+) -> (TransferJobRecord, curvine_model::TransferLease) {
+    let job = transfer_job(id, &format!("/postgres-store-batch/{id}"));
+    store
+        .create_or_get_by_request_id_checked(job.clone())
+        .unwrap();
+    let lease = store
+        .acquire_runnable_transfer(&format!("owner-{id}"), 60_000, 2, 16)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.job_id, job.job_id);
+    let planned = (0..tasks)
+        .map(|index| {
+            let mut task = transfer_task(&job);
+            task.task_id = format!("task-{index}");
+            // A leftover result must not survive the next attempt start.
+            task.result_json = r#"{"kind":"reference","reference":"stale"}"#.into();
+            task
+        })
+        .collect();
+    assert!(store
+        .append_planned_tasks(TransferPlanBatch {
+            job_id: job.job_id.clone(),
+            run_id: job.run_id,
+            owner: lease.owner.clone(),
+            lease_epoch: lease.lease_epoch,
+            tasks: planned,
+            now_ms: 3,
+        })
+        .unwrap());
+    assert!(store
+        .finish_planned_tasks(TransferPlannedTasks {
+            job_id: job.job_id.clone(),
+            run_id: job.run_id,
+            owner: lease.owner.clone(),
+            lease_epoch: lease.lease_epoch,
+            tasks: Vec::new(),
+            total_files: tasks as u64,
+            total_size: 100 * tasks as i64,
+            skipped_files: 0,
+            skipped_size: 0,
+            message: "planned".to_string(),
+            now_ms: 3,
+        })
+        .unwrap());
+    (job, lease)
+}
+
+fn attempt_start(lease: &curvine_model::TransferLease, task_id: &str) -> TaskAttemptStart {
+    TaskAttemptStart {
+        job_id: lease.job_id.clone(),
+        run_id: lease.run_id,
+        owner: lease.owner.clone(),
+        lease_epoch: lease.lease_epoch,
+        task_id: task_id.to_string(),
+        attempt_id: 1,
+        worker_id: BATCH_WORKER_ID,
+        worker_session_id: BATCH_SESSION.to_string(),
+        report_target_json: r#"["report-endpoint"]"#.to_string(),
+        now_ms: 4,
+        stale_deadline_at: 104,
+    }
+}
+
+fn task_report(
+    job: &TransferJobRecord,
+    task_id: &str,
+    state: TransferTaskState,
+    loaded_size: i64,
+    now_ms: i64,
+) -> TransferTaskReport {
+    TransferTaskReport {
+        job_id: job.job_id.clone(),
+        run_id: job.run_id,
+        task_id: task_id.to_string(),
+        attempt_id: 1,
+        worker_id: BATCH_WORKER_ID,
+        worker_session_id: BATCH_SESSION.to_string(),
+        state,
+        progress: TransferProgress {
+            loaded_size,
+            total_size: 100,
+            update_time: now_ms,
+            message: format!("{state:?} at {now_ms}"),
+            ..Default::default()
+        },
+        result_inline: None,
+        result_ref: None,
+        result_size: None,
+        now_ms,
+        stale_deadline_at: now_ms + 100,
+    }
+}
+
+/// Everything a report or an attempt start may change, with the job identity
+/// removed so that two jobs that went through the same history compare equal.
+fn job_outcome(
+    store: &impl TransferStore,
+    job: &TransferJobRecord,
+) -> (TransferProgress, i64, Vec<TransferTaskRecord>) {
+    let stored = store.get_transfer(&job.job_id).unwrap().unwrap();
+    let mut tasks = store.list_transfer_tasks(&job.job_id, job.run_id).unwrap();
+    tasks.sort_by(|left, right| left.task_id.cmp(&right.task_id));
+    for task in &mut tasks {
+        task.job_id.clear();
+        task.source_path.clear();
+        task.target_path.clear();
+    }
+    (stored.summary, stored.updated_at, tasks)
+}
+
+/// The dedicated task columns that queries filter on, which the record JSON
+/// returned by the store API does not show.
+fn task_columns(url: &str, job: &TransferJobRecord) -> Vec<String> {
+    admin_client(url)
+        .unwrap()
+        .query(
+            "select concat_ws('|', task_id, state, attempt_id, worker_id, worker_session_id,
+                              stale_deadline_at, updated_at, result_json)
+             from transfer_tasks where job_id = $1 order by task_id",
+            &[&job.job_id],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+fn outcomes(results: Vec<curvine_error::FsResult<bool>>) -> Vec<Result<bool, String>> {
+    results
+        .into_iter()
+        .map(|result| result.map_err(|err| err.to_string()))
+        .collect()
+}
+
+/// Reports that cover every way the single-report path answers: progress,
+/// completion with a result, replays, fenced attempts, a late result, another
+/// run, unknown and never-started tasks, a stale report after completion and
+/// a report whose result fields are invalid.
+fn report_script(job: &TransferJobRecord) -> Vec<TransferTaskReport> {
+    use TransferTaskState::{Completed, Failed, Running};
+    let completed_with_result = TransferTaskReport {
+        result_inline: Some(vec![1, 2, 3]),
+        result_size: Some(3),
+        ..task_report(job, "task-0", Completed, 42, 11)
+    };
+    let late_result = TransferTaskReport {
+        result_ref: Some("ref://late".to_string()),
+        now_ms: 18,
+        ..task_report(job, "task-3", Completed, 100, 17)
+    };
+    vec![
+        task_report(job, "task-0", Running, 10, 10),
+        completed_with_result.clone(),
+        TransferTaskReport {
+            now_ms: 12,
+            ..completed_with_result
+        },
+        TransferTaskReport {
+            attempt_id: 9,
+            ..task_report(job, "task-1", Completed, 100, 13)
+        },
+        TransferTaskReport {
+            worker_session_id: "session-other".to_string(),
+            ..task_report(job, "task-1", Completed, 100, 14)
+        },
+        task_report(job, "task-1", Running, 7, 15),
+        task_report(job, "task-2", Failed, 5, 16),
+        task_report(job, "task-3", Completed, 100, 17),
+        late_result.clone(),
+        TransferTaskReport {
+            now_ms: 19,
+            ..late_result
+        },
+        TransferTaskReport {
+            run_id: 99,
+            ..task_report(job, "task-4", Completed, 100, 20)
+        },
+        task_report(job, "task-missing", Completed, 100, 21),
+        task_report(job, "task-5", Completed, 100, 22),
+        task_report(job, "task-0", Running, 1, 23),
+        TransferTaskReport {
+            result_inline: Some(vec![1]),
+            result_size: Some(2),
+            ..task_report(job, "task-4", Running, 30, 24)
+        },
+        task_report(job, "task-4", Completed, 64, 25),
+    ]
+}
+
+#[test]
+fn postgres_batch_reports_match_single_reports() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping batch report test");
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let (single_job, single_lease) = planned_job(&store, "report-single", 6);
+    let (batch_job, batch_lease) = planned_job(&store, "report-batch", 6);
+    for lease in [&single_lease, &batch_lease] {
+        // task-5 never starts.
+        for index in 0..5 {
+            assert!(store
+                .start_task_attempt(attempt_start(lease, &format!("task-{index}")))
+                .unwrap());
+        }
+    }
+
+    let single = report_script(&single_job)
+        .into_iter()
+        .map(|report| store.update_task_report(report))
+        .collect();
+    let batch = store.update_task_reports(report_script(&batch_job));
+
+    let batch = outcomes(batch);
+    assert_eq!(batch, outcomes(single));
+    let accepted: Vec<Option<bool>> = batch.iter().map(|item| item.clone().ok()).collect();
+    assert_eq!(
+        accepted,
+        [
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(false),
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+            None,
+            Some(true),
+        ]
+    );
+
+    let (summary, updated_at, tasks) = job_outcome(&store, &batch_job);
+    assert_eq!(
+        (summary.clone(), updated_at, tasks.clone()),
+        job_outcome(&store, &single_job)
+    );
+    assert_eq!(
+        task_columns(&url, &batch_job),
+        task_columns(&url, &single_job)
+    );
+    assert_eq!(
+        summary.loaded_files, 3,
+        "the replayed completion counts once"
+    );
+    assert_eq!(summary.loaded_size, 42 + 7 + 5 + 100 + 64);
+    assert_eq!(updated_at, 25);
+    let states: Vec<_> = tasks.iter().map(|task| task.state).collect();
+    assert_eq!(
+        states,
+        [
+            TransferTaskState::Completed,
+            TransferTaskState::Running,
+            TransferTaskState::Failed,
+            TransferTaskState::Completed,
+            TransferTaskState::Completed,
+            TransferTaskState::Pending,
+        ]
+    );
+    assert!(tasks[0].result_json.contains("inline"));
+    assert!(tasks[3].result_json.contains("ref://late"));
+}
+
+/// Make every update of the named task row fail inside PostgreSQL.
+fn reject_task_updates(url: &str, task_id: &str) {
+    admin_client(url)
+        .unwrap()
+        .batch_execute(&format!(
+            "create function reject_task_update() returns trigger language plpgsql as $$
+             begin
+                 if new.task_id = '{task_id}' then
+                     raise exception 'task row is not writable';
+                 end if;
+                 return new;
+             end $$;
+             create trigger reject_task_update before update on transfer_tasks
+                 for each row execute function reject_task_update();"
+        ))
+        .unwrap();
+}
+
+#[test]
+fn postgres_batch_reports_confine_a_failing_report() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping batch isolation test");
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let (first_job, first_lease) = planned_job(&store, "confine-first", 3);
+    let (second_job, second_lease) = planned_job(&store, "confine-second", 1);
+    let starts = (0..3)
+        .map(|index| attempt_start(&first_lease, &format!("task-{index}")))
+        .chain([attempt_start(&second_lease, "task-0")])
+        .collect();
+    assert_eq!(store.start_task_attempts(starts).unwrap(), [true; 4]);
+    // The trigger sees unqualified names through the store's search_path.
+    reject_task_updates(&url, "task-1");
+
+    let results = store.update_task_reports(vec![
+        task_report(&first_job, "task-0", TransferTaskState::Completed, 10, 10),
+        task_report(&first_job, "task-1", TransferTaskState::Completed, 20, 11),
+        task_report(&second_job, "task-0", TransferTaskState::Completed, 40, 12),
+        task_report(&first_job, "task-2", TransferTaskState::Completed, 30, 13),
+    ]);
+
+    let results = outcomes(results);
+    assert_eq!(results[0], Ok(true));
+    assert!(
+        results[1]
+            .as_ref()
+            .is_err_and(|err| err.contains("task row is not writable")),
+        "{results:?}"
+    );
+    assert_eq!(results[2], Ok(true), "another job's report is unaffected");
+    assert_eq!(results[3], Ok(true), "a batch neighbour is still applied");
+    let (summary, _, tasks) = job_outcome(&store, &first_job);
+    assert_eq!(summary.loaded_files, 2);
+    assert_eq!(summary.loaded_size, 40);
+    assert_eq!(tasks[0].state, TransferTaskState::Completed);
+    assert_eq!(tasks[1].state, TransferTaskState::Running);
+    assert_eq!(tasks[2].state, TransferTaskState::Completed);
+    let (summary, _, tasks) = job_outcome(&store, &second_job);
+    assert_eq!(summary.loaded_files, 1);
+    assert_eq!(tasks[0].state, TransferTaskState::Completed);
+}
+
+#[test]
+fn postgres_batch_attempt_start_answers_each_task() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping batch start test");
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let (single_job, single_lease) = planned_job(&store, "start-single", 6);
+    let (batch_job, batch_lease) = planned_job(&store, "start-batch", 6);
+    for (job, lease) in [(&single_job, &single_lease), (&batch_job, &batch_lease)] {
+        // task-1 has finished, so it must not start again.
+        assert!(store
+            .start_task_attempt(attempt_start(lease, "task-1"))
+            .unwrap());
+        assert!(store
+            .update_task_report(task_report(
+                job,
+                "task-1",
+                TransferTaskState::Completed,
+                9,
+                5
+            ))
+            .unwrap());
+    }
+    let finished = job_outcome(&store, &batch_job).2[1].clone();
+
+    // task-2 and task-5 are left out; they must stay Pending.
+    let script = |lease: &curvine_model::TransferLease| {
+        vec![
+            attempt_start(lease, "task-0"),
+            attempt_start(lease, "task-1"),
+            attempt_start(lease, "task-missing"),
+            attempt_start(lease, "task-3"),
+            TaskAttemptStart {
+                attempt_id: 2,
+                worker_id: 8,
+                ..attempt_start(lease, "task-3")
+            },
+            TaskAttemptStart {
+                lease_epoch: lease.lease_epoch + 1,
+                ..attempt_start(lease, "task-4")
+            },
+            TaskAttemptStart {
+                now_ms: 60_002,
+                ..attempt_start(lease, "task-4")
+            },
+            attempt_start(lease, "task-4"),
+        ]
+    };
+    let single: Vec<bool> = script(&single_lease)
+        .into_iter()
+        .map(|start| store.start_task_attempt(start).unwrap())
+        .collect();
+    let batch = store.start_task_attempts(script(&batch_lease)).unwrap();
+
+    assert_eq!(batch, single);
+    assert_eq!(
+        batch,
+        [true, false, false, true, false, false, false, true],
+        "finished, missing, repeated, fenced and expired starts fail alone"
+    );
+    let (_, _, tasks) = job_outcome(&store, &batch_job);
+    assert_eq!(tasks, job_outcome(&store, &single_job).2);
+    assert_eq!(
+        task_columns(&url, &batch_job),
+        task_columns(&url, &single_job)
+    );
+    assert_eq!(tasks[1], finished, "a task that cannot start is untouched");
+    for index in [0, 3, 4] {
+        let task = &tasks[index];
+        assert_eq!(task.state, TransferTaskState::Running);
+        assert_eq!(
+            (task.attempt_id, task.worker_id),
+            (1, BATCH_WORKER_ID),
+            "the first start of a task wins"
+        );
+        assert_eq!(task.worker_session_id, BATCH_SESSION);
+        assert_eq!(task.report_target_json, r#"["report-endpoint"]"#);
+        assert_eq!((task.attempt_started_at, task.stale_deadline_at), (4, 104));
+        assert!(
+            task.result_json.is_empty(),
+            "a new attempt clears the result"
+        );
+    }
+    for index in [2, 5] {
+        assert_eq!(tasks[index].state, TransferTaskState::Pending);
+        assert_eq!(tasks[index].attempt_id, 0);
+        assert!(!tasks[index].result_json.is_empty());
+    }
+    assert_eq!(
+        store
+            .list_stale_running_tasks(&batch_job.job_id, batch_job.run_id, 105, 16)
+            .unwrap()
+            .len(),
+        3,
+        "a started attempt without reports reaches the stale-attempt check"
+    );
+}
+
+#[test]
+fn postgres_batch_attempt_start_keeps_each_task_on_its_worker() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping batch placement test");
+        return;
+    };
+    // Single-digit task ids sort in start order.
+    const TASKS: usize = 10;
+    const FINISHED: usize = 5;
+    const WORKERS: [u32; 4] = [11, 12, 13, 14];
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let (single_job, single_lease) = planned_job(&store, "placement-single", TASKS);
+    let (batch_job, batch_lease) = planned_job(&store, "placement-batch", TASKS);
+    // The dispatcher gives the n-th task the n-th turn of the round robin.
+    let script = |lease: &curvine_model::TransferLease| -> Vec<TaskAttemptStart> {
+        (0..TASKS)
+            .map(|index| {
+                let worker_id = WORKERS[index % WORKERS.len()];
+                TaskAttemptStart {
+                    worker_id,
+                    worker_session_id: format!("session-{worker_id}"),
+                    ..attempt_start(lease, &format!("task-{index}"))
+                }
+            })
+            .collect()
+    };
+    for (job, lease) in [(&single_job, &single_lease), (&batch_job, &batch_lease)] {
+        // One task in the middle has finished, so its start fails.
+        let finished = script(lease).swap_remove(FINISHED);
+        let report = TransferTaskReport {
+            worker_id: finished.worker_id,
+            worker_session_id: finished.worker_session_id.clone(),
+            ..task_report(job, &finished.task_id, TransferTaskState::Completed, 9, 5)
+        };
+        assert!(store.start_task_attempt(finished).unwrap());
+        assert!(store.update_task_report(report).unwrap());
+    }
+
+    let single: Vec<bool> = script(&single_lease)
+        .into_iter()
+        .map(|start| store.start_task_attempt(start).unwrap())
+        .collect();
+    let batch = store.start_task_attempts(script(&batch_lease)).unwrap();
+
+    assert_eq!(batch, single);
+    assert_eq!(batch.iter().filter(|started| **started).count(), TASKS - 1);
+    assert!(!batch[FINISHED]);
+    let (_, _, tasks) = job_outcome(&store, &batch_job);
+    assert_eq!(tasks, job_outcome(&store, &single_job).2);
+    assert_eq!(
+        task_columns(&url, &batch_job),
+        task_columns(&url, &single_job)
+    );
+    let mut per_worker = [0usize; WORKERS.len()];
+    for (index, task) in tasks.iter().enumerate() {
+        let turn = index % WORKERS.len();
+        assert_eq!(
+            (task.worker_id, task.worker_session_id.as_str()),
+            (WORKERS[turn], format!("session-{}", WORKERS[turn]).as_str()),
+            "a failed start must not shift the tasks after it: {}",
+            task.task_id
+        );
+        if index != FINISHED {
+            assert_eq!(task.state, TransferTaskState::Running);
+            per_worker[turn] += 1;
+        }
+    }
+    assert_eq!(per_worker, [3, 2, 2, 2]);
+}
+
+#[test]
+fn postgres_report_writer_answers_every_reporter_when_the_batch_fails() {
+    use curvine_proto::{TransferProgressProto, TransferTaskReportRequest, TransferTaskStateProto};
+
+    let Some((url, schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping report writer test");
+        return;
+    };
+    const REPORTERS: usize = 24;
+    let store = Arc::new(AsyncPostgresWorker::open(&url).unwrap());
+    let (job, lease) = planned_job(store.as_ref(), "writer", REPORTERS);
+    let starts = (0..REPORTERS)
+        .map(|index| attempt_start(&lease, &format!("task-{index}")))
+        .collect();
+    assert_eq!(
+        store.start_task_attempts(starts).unwrap(),
+        [true; REPORTERS]
+    );
+    let mut admin = admin_client(&url).unwrap();
+    admin
+        .batch_execute(
+            "create function reject_job_update() returns trigger language plpgsql as $$
+             begin raise exception 'job row is not writable'; end $$;
+             create trigger reject_job_update before update on transfer_jobs
+                 for each row execute function reject_job_update();",
+        )
+        .unwrap();
+    // One writer, so the reports that queue behind a transaction form a batch.
+    let service = Arc::new(
+        TransferService::with_report_queue(
+            store.clone(),
+            std::time::Duration::from_secs(60),
+            REPORTERS,
+            1,
+        )
+        .unwrap(),
+    );
+    let report_all = || {
+        let handles: Vec<_> = (0..REPORTERS)
+            .map(|index| {
+                let service = service.clone();
+                let job_id = job.job_id.clone();
+                std::thread::spawn(move || {
+                    service.report_task(TransferTaskReportRequest {
+                        job_id,
+                        run_id: 1,
+                        task_id: format!("task-{index}"),
+                        attempt_id: 1,
+                        worker_id: BATCH_WORKER_ID,
+                        worker_session_id: BATCH_SESSION.to_string(),
+                        state: TransferTaskStateProto::TransferTaskCompleted as i32,
+                        progress: TransferProgressProto {
+                            loaded_size: 100,
+                            total_size: 100,
+                            update_time: 10,
+                            message: "completed".to_string(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                })
+            })
+            .collect();
+        outcomes(
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect(),
+        )
+    };
+
+    for answer in report_all() {
+        assert!(
+            answer
+                .as_ref()
+                .is_err_and(|err| err.contains("job row is not writable")),
+            "every reporter gets the store failure, not a timeout: {answer:?}"
+        );
+    }
+    admin
+        .batch_execute("drop trigger reject_job_update on transfer_jobs")
+        .unwrap();
+    assert_eq!(report_all(), vec![Ok(true); REPORTERS]);
+    assert_eq!(
+        job_outcome(store.as_ref(), &job).0.loaded_files,
+        REPORTERS as u64
+    );
+    drop(service);
+    drop(store);
+    drop(schema);
+}

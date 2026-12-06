@@ -18,6 +18,7 @@ use crate::transfer::pg_compat as pg;
 use crate::transfer::pg_compat::types::ToSql;
 use crate::transfer::pg_compat::SqlState;
 use crate::transfer::pg_compat::{GenericClient, Row, Transaction};
+use curvine_core_error::ErrorExt;
 use curvine_error::{FsError, FsResult};
 use curvine_model::{
     normalize_summary_message, StaleTaskAttempt, TaskAttemptStart, TransferJobRecord,
@@ -28,6 +29,7 @@ use curvine_model::{
 use native_tls::{Certificate, TlsConnector};
 use percent_encoding::percent_decode_str;
 use postgres_native_tls::MakeTlsConnector;
+use std::collections::HashMap;
 use std::error::Error as _;
 use std::fs;
 use std::path::PathBuf;
@@ -37,8 +39,9 @@ use url::Url;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
-    TransferStore, TransferTaskOutcome, TransferTaskStateUpdate,
+    apply_task_report_progress, is_store_unavailable_error, TransferPlanBatch,
+    TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskOutcome,
+    TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
@@ -609,6 +612,92 @@ fn update_task(
     .map_err(postgres_err)
 }
 
+/// A task row that this transaction holds locked.
+struct LockedTask {
+    /// Physical row id, valid while the row lock is held and until this
+    /// transaction writes the row.
+    row_id: String,
+    record: TransferTaskRecord,
+}
+
+/// Rewrite several locked task rows in one statement: the batch form of
+/// `update_task`.
+///
+/// The rows are addressed by the row ids `select_tasks_for_update` returned,
+/// so each one is a direct fetch. A join on the key columns is planned from
+/// table statistics, and while those are missing or do not know the job yet
+/// it reads every task row of the job for each batch.
+fn update_tasks(conn: &mut impl GenericClient, tasks: &[(&LockedTask, bool)]) -> FsResult<()> {
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    let mut row_ids = Vec::with_capacity(tasks.len());
+    let mut states = Vec::with_capacity(tasks.len());
+    let mut attempt_ids = Vec::with_capacity(tasks.len());
+    let mut worker_ids = Vec::with_capacity(tasks.len());
+    let mut worker_session_ids = Vec::with_capacity(tasks.len());
+    let mut stale_deadlines = Vec::with_capacity(tasks.len());
+    let mut record_jsons = Vec::with_capacity(tasks.len());
+    let mut updated_ats = Vec::with_capacity(tasks.len());
+    let mut result_jsons = Vec::with_capacity(tasks.len());
+    for (task, write_result) in tasks {
+        let record = &task.record;
+        row_ids.push(task.row_id.as_str());
+        states.push(record.state as i32);
+        attempt_ids.push(db_u64(record.attempt_id)?);
+        worker_ids.push(i64::from(record.worker_id));
+        worker_session_ids.push(record.worker_session_id.as_str());
+        stale_deadlines.push(record.stale_deadline_at);
+        record_jsons.push(task_record_json(record)?);
+        updated_ats.push(record.updated_at);
+        result_jsons.push(write_result.then_some(record.result_json.as_str()));
+    }
+    let affected = conn
+        .execute(
+            "update transfer_tasks as t
+             set state = v.state, attempt_id = v.attempt_id, worker_id = v.worker_id,
+                 worker_session_id = v.worker_session_id,
+                 stale_deadline_at = v.stale_deadline_at, record_json = v.record_json,
+                 updated_at = v.updated_at,
+                 result_json = coalesce(v.result_json, t.result_json)
+             from unnest($1::text[], $2::int4[], $3::int8[], $4::int8[], $5::text[],
+                         $6::int8[], $7::text[], $8::int8[], $9::text[])
+                  as v(row_id, state, attempt_id, worker_id, worker_session_id,
+                       stale_deadline_at, record_json, updated_at, result_json)
+             where t.ctid = v.row_id::tid",
+            &[
+                &row_ids,
+                &states,
+                &attempt_ids,
+                &worker_ids,
+                &worker_session_ids,
+                &stale_deadlines,
+                &record_jsons,
+                &updated_ats,
+                &result_jsons,
+            ],
+        )
+        .map_err(postgres_err)?;
+    if affected != tasks.len() as u64 {
+        return Err(FsError::common(
+            "Transfer task rows moved while their batch update held them locked",
+        ));
+    }
+    Ok(())
+}
+
+/// Store only the result of a task whose other columns stay as they are.
+fn update_task_result(conn: &mut impl GenericClient, task: &TransferTaskRecord) -> FsResult<bool> {
+    let run_id = db_u64(task.run_id)?;
+    conn.execute(
+        "update transfer_tasks set result_json = $1
+         where job_id = $2 and run_id = $3 and task_id = $4",
+        &[&task.result_json, &task.job_id, &run_id, &task.task_id],
+    )
+    .map(|affected| affected > 0)
+    .map_err(postgres_err)
+}
+
 fn select_job_by_id(
     conn: &mut impl GenericClient,
     job_id: &str,
@@ -748,6 +837,46 @@ fn select_task_for_update(
     .transpose()
 }
 
+/// Lock and read the named task rows of one job run. The caller holds the job
+/// row lock: every transaction that locks several task rows of a job takes
+/// that lock first, so these transactions cannot deadlock on the task rows.
+/// A row that fails to decode is returned as its own error and only fails the
+/// batch items that refer to it.
+///
+/// The lateral subquery makes every task one primary-key probe, the plan of
+/// `select_task_for_update`, whatever the planner knows about the table.
+fn select_tasks_for_update(
+    conn: &mut impl GenericClient,
+    job_id: &str,
+    run_id: u64,
+    task_ids: &[&str],
+    include_result: bool,
+) -> FsResult<HashMap<String, FsResult<LockedTask>>> {
+    let run_id = db_u64(run_id)?;
+    let columns = task_columns(include_result);
+    let rows = conn
+        .query(
+            &format!(
+                "select t.* from unnest($3::text[]) as v(task_id)
+                 cross join lateral (
+                     select task_id, ctid::text as row_id, {columns} from transfer_tasks
+                     where job_id = $1 and run_id = $2 and task_id = v.task_id
+                     for update
+                 ) as t"
+            ),
+            &[&job_id, &run_id, &task_ids],
+        )
+        .map_err(postgres_err)?;
+    rows.iter()
+        .map(|row| {
+            let task_id = row.try_get(0).map_err(postgres_err)?;
+            let row_id = row.try_get(1).map_err(postgres_err)?;
+            let task = task_from_columns(row, 2).map(|record| LockedTask { row_id, record });
+            Ok((task_id, task))
+        })
+        .collect()
+}
+
 fn task_columns(include_result: bool) -> &'static str {
     if include_result {
         "record_json, spec_blob, result_json"
@@ -830,11 +959,16 @@ fn job_from_row(row: &Row) -> FsResult<TransferJobRecord> {
 }
 
 fn task_from_row(row: &Row) -> FsResult<TransferTaskRecord> {
-    let value: &str = row.try_get(0).map_err(postgres_err)?;
+    task_from_columns(row, 0)
+}
+
+/// Decode the `task_columns` that start at column `first` of `row`.
+fn task_from_columns(row: &Row, first: usize) -> FsResult<TransferTaskRecord> {
+    let value: &str = row.try_get(first).map_err(postgres_err)?;
     let mut task: TransferTaskRecord = serde_json::from_str(value).map_err(json_err)?;
-    task.spec_blob = row.try_get(1).map_err(postgres_err)?;
-    task.result_json = if row.len() > 2 {
-        row.try_get(2).map_err(postgres_err)?
+    task.spec_blob = row.try_get(first + 1).map_err(postgres_err)?;
+    task.result_json = if row.len() > first + 2 {
+        row.try_get(first + 2).map_err(postgres_err)?
     } else {
         String::new()
     };
@@ -1693,11 +1827,14 @@ impl TransferStore for PostgresTransferStore {
         let lease_epoch_value = db_u64(lease_epoch)?;
         let limit = db_limit(limit)?;
         self.transaction(|tx| {
+            // Locking the job row keeps this transaction, which locks several
+            // task rows, ordered with batched reports and attempt starts.
             let owner_valid = tx
                 .query_opt(
                     "select 1 from transfer_jobs
                      where job_id = $1 and run_id = $2 and owner = $3
-                       and lease_epoch = $4 and lease_expire_at > $5",
+                       and lease_epoch = $4 and lease_expire_at > $5
+                     for update",
                     &[&job_id, &run_id_value, &owner, &lease_epoch_value, &now_ms],
                 )
                 .map_err(postgres_err)?
@@ -2003,41 +2140,17 @@ impl TransferStore for PostgresTransferStore {
             let Some(job) = select_job_by_id_for_update(tx, &start.job_id)? else {
                 return Ok(false);
             };
-            if job.run_id != start.run_id
-                || job.owner != start.owner
-                || job.lease_epoch != start.lease_epoch
-                || job.lease_expire_at <= start.now_ms
-                || job.cancel_requested
-                || job.state.is_terminal()
-            {
+            if !job_accepts_attempt(&job, &start) {
                 return Ok(false);
             }
-            let mut task = match select_task_for_update(
-                tx,
-                &start.job_id,
-                start.run_id,
-                &start.task_id,
-                false,
-            )? {
-                Some(task)
-                    if matches!(
-                        task.state,
-                        TransferTaskState::Pending | TransferTaskState::Stale
-                    ) =>
-                {
-                    task
-                }
-                _ => return Ok(false),
+            let Some(mut task) =
+                select_task_for_update(tx, &start.job_id, start.run_id, &start.task_id, false)?
+            else {
+                return Ok(false);
             };
-            task.attempt_id = start.attempt_id;
-            task.worker_id = start.worker_id;
-            task.worker_session_id = start.worker_session_id;
-            task.report_target_json = start.report_target_json;
-            task.state = TransferTaskState::Running;
-            task.attempt_started_at = start.now_ms;
-            task.last_report_at = start.now_ms;
-            task.stale_deadline_at = start.stale_deadline_at;
-            task.updated_at = start.now_ms;
+            if !begin_attempt(&mut task, start) {
+                return Ok(false);
+            }
             update_task(tx, &task, true)
         })
     }
@@ -2053,43 +2166,297 @@ impl TransferStore for PostgresTransferStore {
             else {
                 return Ok(false);
             };
-            let result_update = match task_report_write(&task, &report)? {
-                TaskReportWrite::Rejected => return Ok(false),
-                TaskReportWrite::Duplicate => return Ok(true),
-                TaskReportWrite::ResultOnly(result) => {
-                    let run_id = db_u64(task.run_id)?;
-                    let affected = tx.execute("update transfer_tasks set result_json = $1 where job_id = $2 and run_id = $3 and task_id = $4", &[&result, &task.job_id, &run_id, &task.task_id]).map_err(postgres_err)?;
-                    if affected > 0 {
-                        job.updated_at = report.now_ms.max(job.updated_at.saturating_add(1));
+            match apply_report(&mut job, &mut task, &report)? {
+                ReportEffect::Rejected => Ok(false),
+                ReportEffect::Duplicate => Ok(true),
+                ReportEffect::ResultOnly => {
+                    let stored = update_task_result(tx, &task)?;
+                    if stored {
                         update_job(tx, &job)?;
                     }
-                    return Ok(affected > 0);
+                    Ok(stored)
                 }
-                TaskReportWrite::Update(result) => result,
-            };
-            let write_result = result_update.is_some();
-            if let Some(result) = result_update {
-                task.result_json = result;
+                ReportEffect::Update { write_result } => {
+                    update_task(tx, &task, write_result)?;
+                    update_job(tx, &job)?;
+                    Ok(true)
+                }
             }
-            let previous_progress = task.progress.clone();
-            task.state = report.state;
-            task.progress = report.progress.clone();
-            task.last_report_at = report.now_ms;
-            task.stale_deadline_at = report.stale_deadline_at;
-            task.updated_at = report.now_ms;
-            update_task(tx, &task, write_result)?;
-            apply_task_report_progress(
-                &mut job.summary,
-                &previous_progress,
-                &report.progress,
-                report.now_ms,
-            );
-            if report.state == TransferTaskState::Completed {
-                job.summary.loaded_files = job.summary.loaded_files.saturating_add(1);
-            }
-            job.updated_at = report.now_ms;
-            update_job(tx, &job)?;
-            Ok(true)
         })
     }
+
+    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> FsResult<Vec<bool>> {
+        let mut started = vec![false; starts.len()];
+        for (positions, group) in group_by_job(starts, |start| &start.job_id) {
+            let group_started = self.transaction(|tx| start_job_attempts(tx, group))?;
+            for (position, value) in positions.into_iter().zip(group_started) {
+                started[position] = value;
+            }
+        }
+        Ok(started)
+    }
+
+    fn update_task_reports(&self, reports: Vec<TransferTaskReport>) -> Vec<FsResult<bool>> {
+        let mut results: Vec<FsResult<bool>> = reports.iter().map(|_| Ok(false)).collect();
+        for (positions, group) in group_by_job(reports, |report| &report.job_id) {
+            let applied = match self.transaction(|tx| apply_job_reports(tx, &group)) {
+                Ok(applied) => applied,
+                Err(err) if group.len() == 1 || is_store_unavailable_error(&err) => {
+                    repeat_store_error(&err, group.len())
+                }
+                // The batch rolled back as a whole although the store answers.
+                // Applying each report alone confines a report that cannot be
+                // written to its own result.
+                Err(_) => group
+                    .into_iter()
+                    .map(|report| self.update_task_report(report))
+                    .collect(),
+            };
+            for (position, result) in positions.into_iter().zip(applied) {
+                results[position] = result;
+            }
+        }
+        results
+    }
+}
+
+/// The same store failure for every one of `count` batch items. The wire codec
+/// keeps the kind and message, which is all a reporter observes of the error.
+pub(super) fn repeat_store_error<T>(err: &FsError, count: usize) -> Vec<FsResult<T>> {
+    (0..count)
+        .map(|_| Err(FsError::decode(err.encode())))
+        .collect()
+}
+
+/// Split batch items by job. Every group comes with the batch positions of its
+/// items; jobs keep first-seen order and a job's items keep arrival order. A
+/// batch names few jobs, so the groups are searched linearly.
+fn group_by_job<T>(items: Vec<T>, job_id: impl Fn(&T) -> &str) -> Vec<(Vec<usize>, Vec<T>)> {
+    let mut groups: Vec<(Vec<usize>, Vec<T>)> = Vec::new();
+    for (position, item) in items.into_iter().enumerate() {
+        match groups
+            .iter_mut()
+            .find(|(_, group)| job_id(&group[0]) == job_id(&item))
+        {
+            Some((positions, group)) => {
+                positions.push(position);
+                group.push(item);
+            }
+            None => groups.push((vec![position], vec![item])),
+        }
+    }
+    groups
+}
+
+/// Whether the job still accepts an attempt start from this lease holder.
+fn job_accepts_attempt(job: &TransferJobRecord, start: &TaskAttemptStart) -> bool {
+    job.run_id == start.run_id
+        && job.owner == start.owner
+        && job.lease_epoch == start.lease_epoch
+        && job.lease_expire_at > start.now_ms
+        && !job.cancel_requested
+        && !job.state.is_terminal()
+}
+
+/// Turn a Pending or Stale task into the Running attempt that `start` names.
+/// A task in any other state is left untouched.
+fn begin_attempt(task: &mut TransferTaskRecord, start: TaskAttemptStart) -> bool {
+    if !matches!(
+        task.state,
+        TransferTaskState::Pending | TransferTaskState::Stale
+    ) {
+        return false;
+    }
+    task.attempt_id = start.attempt_id;
+    task.worker_id = start.worker_id;
+    task.worker_session_id = start.worker_session_id;
+    task.report_target_json = start.report_target_json;
+    task.state = TransferTaskState::Running;
+    task.attempt_started_at = start.now_ms;
+    task.last_report_at = start.now_ms;
+    task.stale_deadline_at = start.stale_deadline_at;
+    task.updated_at = start.now_ms;
+    true
+}
+
+/// Start the attempts of one job under a single lock of its row. Results
+/// align with `starts`; a later start of the same task sees the earlier one.
+fn start_job_attempts(
+    tx: &mut Transaction<'_>,
+    starts: Vec<TaskAttemptStart>,
+) -> FsResult<Vec<bool>> {
+    let mut started = vec![false; starts.len()];
+    let job_id = starts[0].job_id.clone();
+    let Some(job) = select_job_by_id_for_update(tx, &job_id)? else {
+        return Ok(started);
+    };
+    let mut task_ids: Vec<&str> = starts
+        .iter()
+        .filter(|start| job_accepts_attempt(&job, start))
+        .map(|start| start.task_id.as_str())
+        .collect();
+    task_ids.sort_unstable();
+    task_ids.dedup();
+    if task_ids.is_empty() {
+        return Ok(started);
+    }
+    let mut tasks = select_tasks_for_update(tx, &job_id, job.run_id, &task_ids, false)?
+        .into_iter()
+        .map(|(task_id, task)| Ok((task_id, (task?, false))))
+        .collect::<FsResult<HashMap<_, _>>>()?;
+    for (slot, start) in started.iter_mut().zip(starts) {
+        if !job_accepts_attempt(&job, &start) {
+            continue;
+        }
+        if let Some((task, changed)) = tasks.get_mut(&start.task_id) {
+            if begin_attempt(&mut task.record, start) {
+                *changed = true;
+                *slot = true;
+            }
+        }
+    }
+    // A new attempt clears the previous attempt's result, as `update_task`
+    // does for a single start.
+    let rows: Vec<_> = tasks
+        .values()
+        .filter(|(_, changed)| *changed)
+        .map(|(task, _)| (task, true))
+        .collect();
+    update_tasks(tx, &rows)?;
+    Ok(started)
+}
+
+enum ReportEffect {
+    Rejected,
+    Duplicate,
+    /// Only `result_json` of the task changed.
+    ResultOnly,
+    /// The task row changed; `write_result` says whether its result did too.
+    Update {
+        write_result: bool,
+    },
+}
+
+/// Apply one report to the locked job and task records in memory, with the
+/// fencing of `task_report_write`. Nothing changes unless the returned effect
+/// says so; the caller persists what changed.
+fn apply_report(
+    job: &mut TransferJobRecord,
+    task: &mut TransferTaskRecord,
+    report: &TransferTaskReport,
+) -> FsResult<ReportEffect> {
+    let result_update = match task_report_write(task, report)? {
+        TaskReportWrite::Rejected => return Ok(ReportEffect::Rejected),
+        TaskReportWrite::Duplicate => return Ok(ReportEffect::Duplicate),
+        TaskReportWrite::ResultOnly(result) => {
+            task.result_json = result;
+            job.updated_at = report.now_ms.max(job.updated_at.saturating_add(1));
+            return Ok(ReportEffect::ResultOnly);
+        }
+        TaskReportWrite::Update(result) => result,
+    };
+    let write_result = result_update.is_some();
+    if let Some(result) = result_update {
+        task.result_json = result;
+    }
+    let previous_progress = std::mem::replace(&mut task.progress, report.progress.clone());
+    task.state = report.state;
+    task.last_report_at = report.now_ms;
+    task.stale_deadline_at = report.stale_deadline_at;
+    task.updated_at = report.now_ms;
+    apply_task_report_progress(
+        &mut job.summary,
+        &previous_progress,
+        &report.progress,
+        report.now_ms,
+    );
+    if report.state == TransferTaskState::Completed {
+        job.summary.loaded_files = job.summary.loaded_files.saturating_add(1);
+    }
+    job.updated_at = report.now_ms;
+    Ok(ReportEffect::Update { write_result })
+}
+
+/// What a batch of reports changed in one task row.
+#[derive(Default)]
+struct TaskWrite {
+    record: bool,
+    result: bool,
+}
+
+/// Apply the reports of one job, in order, under a single lock of its row:
+/// every report sees the records as the reports before it left them, each
+/// changed task row is written once, and the job row is written once. Results
+/// align with `reports`.
+fn apply_job_reports(
+    tx: &mut Transaction<'_>,
+    reports: &[TransferTaskReport],
+) -> FsResult<Vec<FsResult<bool>>> {
+    let mut results: Vec<FsResult<bool>> = reports.iter().map(|_| Ok(false)).collect();
+    let job_id = reports[0].job_id.as_str();
+    let Some(mut job) = select_job_by_id_for_update(tx, job_id)? else {
+        return Ok(results);
+    };
+    let mut task_ids: Vec<&str> = reports
+        .iter()
+        .filter(|report| report.run_id == job.run_id)
+        .map(|report| report.task_id.as_str())
+        .collect();
+    task_ids.sort_unstable();
+    task_ids.dedup();
+    if task_ids.is_empty() {
+        return Ok(results);
+    }
+    let mut tasks = select_tasks_for_update(tx, job_id, job.run_id, &task_ids, true)?;
+    let mut writes: HashMap<&str, TaskWrite> = HashMap::new();
+    for (slot, report) in results.iter_mut().zip(reports) {
+        if report.run_id != job.run_id {
+            continue;
+        }
+        let task = match tasks.get_mut(&report.task_id) {
+            None => continue,
+            Some(Err(err)) => {
+                *slot = Err(FsError::decode(err.encode()));
+                continue;
+            }
+            Some(Ok(task)) => task,
+        };
+        *slot = apply_report(&mut job, &mut task.record, report).map(|effect| {
+            let write = match effect {
+                ReportEffect::Rejected => return false,
+                ReportEffect::Duplicate => return true,
+                ReportEffect::ResultOnly => TaskWrite {
+                    record: false,
+                    result: true,
+                },
+                ReportEffect::Update { write_result } => TaskWrite {
+                    record: true,
+                    result: write_result,
+                },
+            };
+            let pending = writes.entry(report.task_id.as_str()).or_default();
+            pending.record |= write.record;
+            pending.result |= write.result;
+            true
+        });
+    }
+    if writes.is_empty() {
+        return Ok(results);
+    }
+    let mut rows = Vec::with_capacity(writes.len());
+    for (task_id, write) in &writes {
+        let Some(Ok(task)) = tasks.get(*task_id) else {
+            continue;
+        };
+        if write.record {
+            rows.push((task, write.result));
+        } else if !update_task_result(tx, &task.record)? {
+            return Err(FsError::common(
+                "Transfer task row changed while its report batch held it locked",
+            ));
+        }
+    }
+    update_tasks(tx, &rows)?;
+    update_job(tx, &job)?;
+    Ok(results)
 }

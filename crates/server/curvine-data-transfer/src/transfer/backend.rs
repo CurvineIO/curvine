@@ -821,6 +821,51 @@ impl TransferStore for TransferStoreBackend {
             Self::Postgres(store) => store.update_task_report(report),
         })
     }
+
+    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> FsResult<Vec<bool>> {
+        self.record_store_operation("start_task_attempts", || match self {
+            Self::Memory(store) => store.start_task_attempts(starts),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.start_task_attempts(starts),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.start_task_attempts(starts),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.start_task_attempts(starts),
+        })
+    }
+
+    fn update_task_reports(&self, reports: Vec<TransferTaskReport>) -> Vec<FsResult<bool>> {
+        let start = Instant::now();
+        let results = match self {
+            Self::Memory(store) => store.update_task_reports(reports),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.update_task_reports(reports),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.update_task_reports(reports),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.update_task_reports(reports),
+        };
+        if let Ok(metrics) = TransferMetrics::get() {
+            let backend = self.backend_label();
+            let operation = "update_task_reports";
+            metrics.observe_store_operation(
+                backend,
+                operation,
+                if results.iter().all(Result::is_ok) {
+                    "success"
+                } else {
+                    "error"
+                },
+                start.elapsed().as_micros(),
+            );
+            if results.iter().any(is_store_unavailable_result) {
+                metrics.record_store_unavailable(backend, operation);
+            } else {
+                metrics.record_store_available(backend);
+            }
+        }
+        results
+    }
 }
 
 impl TransferStoreBackend {
