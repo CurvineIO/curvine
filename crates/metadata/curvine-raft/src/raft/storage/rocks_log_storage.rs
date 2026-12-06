@@ -94,6 +94,11 @@ impl LogStorage for RocksLogStorage {
         store.scan_entries(low, high)
     }
 
+    fn scan_entries_limited(&self, low: u64, high: u64, max_size: u64) -> RaftResult<Vec<Entry>> {
+        let store = self.read();
+        store.scan_entries_limited(low, high, Some(max_size))
+    }
+
     fn set_hard_state(&self, hard_state: &HardState) -> RaftResult<()> {
         let mut store = self.write();
         store.set_hard_state(hard_state.clone())
@@ -505,6 +510,34 @@ mod tests {
         assert!(store.scan_entries(10, 5).unwrap().is_empty());
         assert!(store.scan_entries(3, 3).unwrap().is_empty());
         assert_eq!(store.scan_entries(1, u64::MAX).unwrap().len(), 5);
+    }
+
+    // ReadEntries serves entries a snapshot covers, below the log range, and
+    // must stop reading at the byte budget rather than trim afterwards.
+    #[test]
+    fn scan_entries_limited_matches_limit_size_below_the_log_range() {
+        let store = test_store("scan-limited", 0, 0);
+        store.append(&sized_entries(1, 50, 100)).unwrap();
+        // The snapshot moves the log floor past 45 and keeps the keys.
+        store.apply_snapshot(snapshot_at(45, 1)).unwrap();
+        assert_eq!(store.first_index().unwrap(), 46);
+        let one = sized_entries(1, 1, 100)[0].encoded_len() as u64;
+
+        for max in [0, one - 1, one, 3 * one + 1, 1_000_000, u64::MAX] {
+            let mut expected = store.scan_entries(40, 51).unwrap();
+            limit_size(&mut expected, Some(max));
+            let got = store.scan_entries_limited(40, 51, max).unwrap();
+            assert_eq!(got, expected, "max_size {max}");
+        }
+        let page = store.scan_entries_limited(40, 51, 3 * one).unwrap();
+        assert_eq!(
+            page.iter().map(|e| e.index).collect::<Vec<_>>(),
+            vec![40, 41, 42]
+        );
+        assert!(store
+            .scan_entries_limited(10, 5, u64::MAX)
+            .unwrap()
+            .is_empty());
     }
 
     // The bounded read must hand raft exactly what `limit_size` would keep from

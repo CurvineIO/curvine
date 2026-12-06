@@ -515,6 +515,27 @@ impl RocksStorageCore {
             );
         }
 
+        self.scan_entries_limited(low, high, max_size)
+    }
+
+    pub fn scan_entries(&self, low: u64, high: u64) -> RaftResult<Vec<Entry>> {
+        self.scan_entries_limited(low, high, None)
+    }
+
+    /// Stored entries in `[low, high)`, whether or not the log range still
+    /// covers them, stopping where `raft::util::limit_size` would trim: nothing
+    /// past `max_size` is read or decoded, and at least one entry is returned.
+    pub fn scan_entries_limited(
+        &self,
+        low: u64,
+        high: u64,
+        max_size: Option<u64>,
+    ) -> RaftResult<Vec<Entry>> {
+        // Peers reach this through ReadEntries: an inverted range must not
+        // reach the iterator.
+        if high <= low {
+            return Ok(Vec::new());
+        }
         let iter = self.db.range_scan(
             Self::CF_ENTRIES,
             RocksUtils::u64_to_bytes(low),
@@ -535,28 +556,6 @@ impl RocksStorageCore {
             size = size.saturating_add(len);
             vec.push(Entry::decode(&kv.1[..])?);
         }
-        Ok(vec)
-    }
-
-    pub fn scan_entries(&self, low: u64, high: u64) -> RaftResult<Vec<Entry>> {
-        // Peers reach this through ReadEntries: an inverted range must not
-        // underflow, and a wide one must not size the buffer.
-        if high <= low {
-            return Ok(Vec::new());
-        }
-        let iter = self.db.range_scan(
-            Self::CF_ENTRIES,
-            RocksUtils::u64_to_bytes(low),
-            RocksUtils::u64_to_bytes(high),
-        )?;
-
-        let mut vec = Vec::with_capacity((high - low).min(1024) as usize);
-        for item in iter {
-            let kv = item?;
-            let entry: Entry = Entry::decode(&kv.1[..])?;
-            vec.push(entry);
-        }
-
         Ok(vec)
     }
 

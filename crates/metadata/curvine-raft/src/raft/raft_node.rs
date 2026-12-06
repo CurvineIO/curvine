@@ -866,14 +866,18 @@ where
             );
             return Self::send_malformed_request_error(env, error);
         }
-        // Bound the work done inside the raft loop and the reply frame.
+        // This runs inside the raft loop with the log store read-locked: the
+        // scan itself stops at the byte budget, so neither the lock hold time
+        // nor the reply frame grows with the requested range.
         let high = request
             .high
             .min(request.low.saturating_add(READ_ENTRIES_MAX_COUNT));
         let max_size = request.max_size.min(READ_ENTRIES_MAX_BYTES);
-        match self.storage.scan_entries(request.low, high) {
-            Ok(mut entries) => {
-                raft::util::limit_size(&mut entries, Some(max_size));
+        match self
+            .storage
+            .scan_entries_limited(request.low, high, max_size)
+        {
+            Ok(entries) => {
                 let msg = Builder::success(&env.msg)
                     .proto_header(ReadEntriesResponse { entries })
                     .build();

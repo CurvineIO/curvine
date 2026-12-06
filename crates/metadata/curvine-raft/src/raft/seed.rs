@@ -33,7 +33,7 @@ use crate::raft::storage::{AppStorage, LogStorage, PeerStorage};
 use crate::raft::{RaftClient, RaftError, RaftResult};
 use log::{debug, info, warn};
 use prost::Message;
-use raft::eraftpb::Snapshot;
+use raft::eraftpb::{Entry, Snapshot};
 use std::cmp::Reverse;
 use std::time::Duration;
 use tokio::task::JoinSet;
@@ -197,6 +197,17 @@ where
     Ok(())
 }
 
+/// True when `entries` is a non-empty run `low, low + 1, ...` inside
+/// `[low, high)`: the only reply that may be written to the local store.
+fn is_prefix_of(entries: &[Entry], low: u64, high: u64) -> bool {
+    !entries.is_empty()
+        && entries.len() as u64 <= high.saturating_sub(low)
+        && entries
+            .iter()
+            .zip(low..high)
+            .all(|(entry, expected)| entry.index == expected)
+}
+
 /// Copies entries `[low, high)` from `peer` into the local log store, in
 /// replies bounded by `raft_max_size_per_msg`.
 async fn fetch_covered_entries<A, B>(
@@ -212,13 +223,7 @@ where
     let max_size = ps.conf.raft_max_size_per_msg.max(1);
     while low < high {
         let entries = ps.client.read_entries(peer, low, high, max_size).await?;
-        let contiguous = !entries.is_empty()
-            && entries
-                .iter()
-                .zip(low..high)
-                .all(|(entry, expected)| entry.index == expected)
-            && entries.len() as u64 <= high - low;
-        if !contiguous {
+        if !is_prefix_of(&entries, low, high) {
             return Err(RaftError::other(
                 format!(
                     "node {peer} does not hold every entry in [{low}, {high}) that the snapshot owes to UFS replay"
@@ -230,4 +235,33 @@ where
         low += entries.len() as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(indexes: &[u64]) -> Vec<Entry> {
+        indexes
+            .iter()
+            .map(|&index| Entry {
+                index,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    // A reply that is empty, starts elsewhere, skips an index or runs past the
+    // requested range must fail the attempt instead of being stored.
+    #[test]
+    fn only_a_contiguous_prefix_of_the_range_is_accepted() {
+        assert!(is_prefix_of(&entries(&[5, 6, 7]), 5, 8));
+        assert!(is_prefix_of(&entries(&[5]), 5, 8));
+        assert!(!is_prefix_of(&entries(&[]), 5, 8));
+        assert!(!is_prefix_of(&entries(&[6, 7]), 5, 8));
+        assert!(!is_prefix_of(&entries(&[5, 7]), 5, 8));
+        assert!(!is_prefix_of(&entries(&[5, 6, 7, 8]), 5, 8));
+        assert!(!is_prefix_of(&entries(&[5]), 5, 5));
+        assert!(!is_prefix_of(&entries(&[5]), 8, 5));
+    }
 }

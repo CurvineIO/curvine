@@ -148,6 +148,11 @@ Append 追赶要重放全部历史。成员启动时 journal 既无快照也无�
 commit，所以起步用的是已提交状态，与成员从自己的快照重启等价。下载期间 Raft 端口尚未
 监听，startup probe 的预算需覆盖 checkpoint 下载时间。
 
+运维注意：meta 与 journal 同时为空的成员（两个卷都被误挂成空盘、卷映射写错）不会报错退出，
+而是按上述流程从 peer 自行恢复。`snapshot_seed_from_peers = false` 只是跳过快照起步、改回复制
+日志或由 Leader 发 MsgSnapshot，并不会让这种情况失败；只丢 journal 而 meta 仍在时，启动检查
+本来就会拒绝启动。卷挂错要靠部署侧发现。
+
 ## 观察与验收
 
 - 不再出现 `to_commit ... out of range` panic。
