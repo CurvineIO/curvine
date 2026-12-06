@@ -145,7 +145,7 @@ const QUOTA_MIN_SYNC_GAP: Duration = Duration::from_millis(100);
 const QUOTA_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Worker side of the cluster-wide transfer budget
-/// (`[transfer.adaptive_concurrency]`).
+/// (`[transfer.global_adaptive_concurrency]`).
 ///
 /// The transfer service owns the budget. This worker reports what it holds and
 /// applies the quota it is given; it does not probe. Both gates start closed:
@@ -493,10 +493,10 @@ impl TaskManager {
         let mut registry = JobRegistry::new();
         registry.register(transfer_plugin)?;
         let registry = Arc::new(registry);
-        let global = &conf.transfer.adaptive_concurrency;
+        let global = &conf.transfer.global_adaptive_concurrency;
         if global.enabled && transfer_client.is_none() {
             warn!(
-                "transfer.adaptive_concurrency is enabled but this worker has no transfer service to sync with; falling back to local admission"
+                "transfer.global_adaptive_concurrency is enabled but this worker has no transfer service to sync with; falling back to local admission"
             );
         }
         let (inflight_gate, probe, managed) = if global.enabled && transfer_client.is_some() {
@@ -585,7 +585,7 @@ impl TaskManager {
     }
 
     /// Start reporting to the transfer service that owns the cluster-wide
-    /// budget. A no-op unless `[transfer.adaptive_concurrency]` is enabled.
+    /// budget. A no-op unless `[transfer.global_adaptive_concurrency]` is enabled.
     pub fn start_quota_sync(&mut self, worker_id: u32) {
         let (Some(admission), Some(client)) = (self.managed.clone(), self.transfer_client.clone())
         else {
@@ -596,7 +596,7 @@ impl TaskManager {
             .fs_context()
             .conf()
             .transfer
-            .adaptive_concurrency
+            .global_adaptive_concurrency
             .sync_interval;
         let sync = QuotaSync {
             client,
@@ -1423,7 +1423,7 @@ impl QuotaSync {
                 // ever grant a quota: admit on the local limits alone.
                 if !std::mem::replace(&mut unmanaged, true) {
                     warn!(
-                        "transfer.adaptive_concurrency is enabled on this worker but not on the transfer service; admitting tasks without a cluster-wide budget"
+                        "transfer.global_adaptive_concurrency is enabled on this worker but not on the transfer service; admitting tasks without a cluster-wide budget"
                     );
                 }
                 quota_bytes = 0;
@@ -1452,7 +1452,7 @@ impl QuotaSync {
             let now_conflict = response.conflict.unwrap_or(false);
             if now_conflict && !conflict {
                 log::error!(
-                    "more than one transfer service is answering this cluster's workers; transfer.adaptive_concurrency needs exactly one, and dispatch stays blocked until the others are stopped"
+                    "more than one transfer service is answering this cluster's workers; transfer.global_adaptive_concurrency needs exactly one, and dispatch stays blocked until the others are stopped"
                 );
             }
             conflict = now_conflict;
@@ -2219,8 +2219,8 @@ mod managed_admission_tests {
 
         let mut conf = ClusterConf::default();
         conf.transfer.endpoints = vec![format!("127.0.0.1:{port}")];
-        conf.transfer.adaptive_concurrency.enabled = true;
-        conf.transfer.adaptive_concurrency.sync_interval = Duration::from_millis(100);
+        conf.transfer.global_adaptive_concurrency.enabled = true;
+        conf.transfer.global_adaptive_concurrency.sync_interval = Duration::from_millis(100);
         let mut manager =
             TaskManager::with_rt(Arc::new(AsyncRuntime::single()), &conf, "session-1").unwrap();
         let admission = manager.managed.clone().expect("the worker is managed");

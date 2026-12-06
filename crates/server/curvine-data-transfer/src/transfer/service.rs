@@ -682,7 +682,7 @@ where
                 || req.paused.is_some();
             if changes {
                 return Err(FsError::invalid_argument(
-                    "transfer.adaptive_concurrency is not enabled on this transfer service; there are no limits to change",
+                    "transfer.global_adaptive_concurrency is not enabled on this transfer service; there are no limits to change",
                 ));
             }
             return Ok(TransferConcurrencyResponse {

@@ -1032,7 +1032,7 @@ where
             record_metric(|metrics| metrics.inc_dispatch(reason.metric_label(), 1));
             match reason {
                 BlockReason::Conflict => error!(
-                    "transfer {} is not dispatched: more than one transfer service is running, and transfer.adaptive_concurrency needs exactly one",
+                    "transfer {} is not dispatched: more than one transfer service is running, and transfer.global_adaptive_concurrency needs exactly one",
                     job.job_id
                 ),
                 BlockReason::NoWorker => {
@@ -1044,7 +1044,7 @@ where
                     }) {
                         waiters.no_worker_warned = Some(now);
                         warn!(
-                            "transfer {} is not dispatched: none of the {} live workers is syncing with the cluster-wide transfer budget (transfer.adaptive_concurrency must be enabled on the workers, and they must run a build that supports it)",
+                            "transfer {} is not dispatched: none of the {} live workers is syncing with the cluster-wide transfer budget (transfer.global_adaptive_concurrency must be enabled on the workers, and they must run a build that supports it)",
                             job.job_id,
                             worker_ids.len()
                         );
@@ -1114,7 +1114,7 @@ where
             return;
         };
         let now = Instant::now();
-        let interval = self.conf.adaptive_concurrency.quota_ttl;
+        let interval = self.conf.global_adaptive_concurrency.quota_ttl;
         {
             let mut watch = self.foreign_leases.lock();
             if watch
@@ -1160,7 +1160,7 @@ where
             controller.report_foreign_controller(now);
             if !std::mem::replace(&mut watch.reported, true) {
                 error!(
-                    "transfer service {} is renewing the lease of transfer {} while this one ({}) runs: transfer.adaptive_concurrency needs exactly one transfer service",
+                    "transfer service {} is renewing the lease of transfer {} while this one ({}) runs: transfer.global_adaptive_concurrency needs exactly one transfer service",
                     owner, job_id, self.owner
                 );
             }

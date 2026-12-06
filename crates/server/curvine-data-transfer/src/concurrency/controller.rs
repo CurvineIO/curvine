@@ -106,9 +106,9 @@ impl Default for ControllerConf {
 }
 
 impl ControllerConf {
-    /// The settings of `[transfer.adaptive_concurrency]`; `None` when it is off.
+    /// The settings of `[transfer.global_adaptive_concurrency]`; `None` when it is off.
     pub fn from_cluster_conf(conf: &ClusterConf) -> Option<Self> {
-        let settings = &conf.transfer.adaptive_concurrency;
+        let settings = &conf.transfer.global_adaptive_concurrency;
         settings.enabled.then_some(Self {
             min_bytes: settings.min_bytes,
             max_bytes: settings.max_bytes,
@@ -447,7 +447,7 @@ pub struct ConcurrencyController {
 }
 
 impl ConcurrencyController {
-    /// The controller `[transfer.adaptive_concurrency]` asks for, if any.
+    /// The controller `[transfer.global_adaptive_concurrency]` asks for, if any.
     /// `instance` names the transfer service in logs.
     pub fn from_cluster_conf(conf: &ClusterConf, instance: &str) -> Option<Arc<Self>> {
         let settings = ControllerConf::from_cluster_conf(conf)?;
