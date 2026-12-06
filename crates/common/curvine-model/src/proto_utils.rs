@@ -799,6 +799,7 @@ impl ProtoUtils {
             auto_cache: Some(info.auto_cache),
             access_mode: Some(info.access_mode.into()),
             write_cache: Some(info.write_cache),
+            bind_of: info.bind_of,
         }
     }
 
@@ -819,6 +820,7 @@ impl ProtoUtils {
             auto_cache: info.auto_cache.unwrap_or(true),
             access_mode: info.access_mode.map(AccessMode::from).unwrap_or_default(),
             write_cache: info.write_cache.unwrap_or(false),
+            bind_of: info.bind_of,
         }
     }
 
@@ -838,6 +840,7 @@ impl ProtoUtils {
             auto_cache: opts.auto_cache,
             access_mode: opts.access_mode.map(|v| v.into()),
             write_cache: opts.write_cache,
+            write_type_explicit: Some(opts.write_type_explicit),
         }
     }
 
@@ -857,6 +860,7 @@ impl ProtoUtils {
             auto_cache: opts.auto_cache,
             access_mode: opts.access_mode.map(AccessMode::from),
             write_cache: opts.write_cache,
+            write_type_explicit: opts.write_type_explicit.unwrap_or(false),
         }
     }
 

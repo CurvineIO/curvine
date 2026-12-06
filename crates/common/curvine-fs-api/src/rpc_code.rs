@@ -98,6 +98,7 @@ pub enum RpcCode {
     EmptyTrash = 63,
 
     CreateLeaderSnapshot = 70,
+    BindMount = 71,
 
     // block interface.
     WriteBlock = 80,

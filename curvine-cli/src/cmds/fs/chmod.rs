@@ -39,7 +39,7 @@ impl ChmodCommand {
                             ..Default::default()
                         };
                         client.set_attr(&path, opts).await?;
-                        println!("Changed permission of '{}' set to {:o}", path, mode);
+                        eprintln!("Changed permission of '{}' set to {:o}", path, mode);
                     }
 
                     Mode::Symbolic(clauses) => {
@@ -53,7 +53,7 @@ impl ChmodCommand {
                         if *recursive && status.is_dir {
                             chmod_children(&client, &path, &clauses).await?;
                         }
-                        println!("Changed permission of '{}' set to {:o}", path, new_mode);
+                        eprintln!("Changed permission of '{}' set to {:o}", path, new_mode);
                     }
                 }
 

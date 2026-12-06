@@ -115,7 +115,7 @@ impl PutCommand {
                     }
                 };
 
-                println!(
+                eprintln!(
                     "Uploading {} ({} bytes) to {}",
                     local_path.display(),
                     file_size,
@@ -202,7 +202,7 @@ impl PutCommand {
                                                 let progress =
                                                     (total_bytes as f64 / file_size as f64 * 100.0)
                                                         as u32;
-                                                println!(
+                                                eprintln!(
                                                     "Progress: {}% ({}/{} bytes)",
                                                     progress, total_bytes, file_size
                                                 );
@@ -232,7 +232,7 @@ impl PutCommand {
                         // Complete the upload
                         match writer.complete().await {
                             Ok(_) => {
-                                println!(
+                                eprintln!(
                                     "Successfully uploaded {} bytes to {}",
                                     total_bytes, final_remote_path
                                 );
