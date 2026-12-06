@@ -2087,6 +2087,7 @@ name = "curvine-alloc"
 version = "0.6.1-alpha"
 dependencies = [
  "mimalloc",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
 ]
 
