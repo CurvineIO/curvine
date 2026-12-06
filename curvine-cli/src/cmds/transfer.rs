@@ -418,7 +418,7 @@ impl TransferConcurrencyCommand {
 
 fn print_concurrency(status: &TransferConcurrencyResponse) {
     if !status.enabled {
-        println!("transfer.adaptive_concurrency is not enabled: workers admit tasks on their own.");
+        println!("transfer.global_adaptive_concurrency is not enabled: workers admit tasks on their own.");
         return;
     }
     let bytes = |value: Option<i64>| bytes_to_string(value.unwrap_or(0));

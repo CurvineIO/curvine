@@ -345,8 +345,8 @@ log = { level = "info", log_dir = "logs", file_name = "transfer.log" }
 # all workers, hands each worker a quota and stops dispatching when the budget
 # is taken. Limits are best effort. Needs exactly one transfer service, and the
 # same settings on the service and on every worker. See
-# docs/transfer-adaptive-concurrency.md.
-# [transfer.adaptive_concurrency]
+# docs/transfer-global-adaptive-concurrency.md.
+# [transfer.global_adaptive_concurrency]
 # enabled = false
 # Range the cluster-wide budget is probed in. Default: 64MB..64GB.
 # inflight_bytes_range = "64MB..64GB"

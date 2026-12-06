@@ -577,7 +577,7 @@ async fn retry_job(
 }
 
 /// State of the cluster-wide in-flight budget (`enabled: false` when
-/// `transfer.adaptive_concurrency` is off).
+/// `transfer.global_adaptive_concurrency` is off).
 async fn get_concurrency(
     State(state): State<RestState>,
 ) -> ApiResult<Json<TransferConcurrencyResponse>> {

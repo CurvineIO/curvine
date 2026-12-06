@@ -314,7 +314,7 @@ message TransferConcurrencyRequest {
 }
 
 message TransferConcurrencyResponse {
-  // False when transfer.adaptive_concurrency is off; nothing else is set.
+  // False when transfer.global_adaptive_concurrency is off; nothing else is set.
   required bool enabled = 1;
   optional string controller_id = 2;
   optional int64 target_bytes = 3;

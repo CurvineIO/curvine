@@ -88,7 +88,7 @@ fn a_load_runs_under_the_cluster_wide_budget() {
     let testing = Testing::builder()
         .workers(3)
         .mutate_conf(|conf| {
-            let adaptive = &mut conf.transfer.adaptive_concurrency;
+            let adaptive = &mut conf.transfer.global_adaptive_concurrency;
             adaptive.enabled = true;
             // One file's worth of budget: the cluster loads one file at a time.
             adaptive.inflight_bytes_range_str = "2MB..2MB".to_string();

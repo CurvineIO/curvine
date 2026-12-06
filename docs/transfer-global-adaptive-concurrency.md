@@ -1,6 +1,6 @@
 # Cluster-wide transfer concurrency
 
-`[transfer.adaptive_concurrency]` gives load and export one in-flight budget for the whole cluster instead of one per worker. Use it when the cluster reaches its UFS through a shared bottleneck: a single egress gateway or NAT, a link with a fixed bandwidth, an object store that throttles per account.
+`[transfer.global_adaptive_concurrency]` gives load and export one in-flight budget for the whole cluster instead of one per worker. Use it when the cluster reaches its UFS through a shared bottleneck: a single egress gateway or NAT, a link with a fixed bandwidth, an object store that throttles per account.
 
 Without it, every worker sizes its own concurrency (`[job.adaptive_concurrency]`, or the fixed `worker_max_concurrent_tasks`). That works when each worker has its own path to the UFS. Behind a shared bottleneck it does not: the gain one worker measures after growing is share taken from the others, so every worker grows, total goodput stays where it was, and each stream gets slower. The minimum is also per worker, so the cluster's floor is `workers x min` whatever the egress can carry.
 
@@ -32,7 +32,7 @@ All of these are **best effort**. Quotas move between workers without a handshak
 ## Configuration
 
 ```toml
-[transfer.adaptive_concurrency]
+[transfer.global_adaptive_concurrency]
 enabled = true
 inflight_bytes_range = "64MB..64GB"   # range the cluster-wide budget is probed in
 max_connections = 0                   # 0 = unlimited
@@ -68,7 +68,7 @@ The budget is not persisted. After a restart or a master failover the new contro
 
 1. Upgrade the workers. A worker that does not sync is not in the controller's ledger and receives no controlled tasks, so enabling the feature before the workers are upgraded stalls loads. The service logs a warning every 30 seconds while it holds tasks back because none of the workers is in the ledger (`transfer_dispatch_total{result="blocked_no_worker"}`).
 2. Upgrade the transfer service (or the masters).
-3. Set `[transfer.adaptive_concurrency] enabled = true` everywhere and restart workers and the transfer service.
+3. Set `[transfer.global_adaptive_concurrency] enabled = true` everywhere and restart workers and the transfer service.
 
 A worker starts with its gates closed and opens them on the first answer from the service. A worker that has the section enabled while the service does not logs a warning and admits tasks without a budget: `worker_max_concurrent_tasks`, and the upper bound of `[job.adaptive_concurrency]` if that is enabled. It does not go back to probing on its own. A worker that cannot reach the service at all starts no task that crosses the egress, and keeps warning about it.
 
