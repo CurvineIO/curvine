@@ -310,7 +310,7 @@ message TransferConcurrencyRequest {
   optional uint64 min_stream_rate = 3;
   // Upper end of the probed budget range.
   optional int64 max_inflight_bytes = 4;
-  // Stop dispatching tasks that cross the shared egress.
+  // Stop dispatching tasks under the budget.
   optional bool paused = 5;
 }
 

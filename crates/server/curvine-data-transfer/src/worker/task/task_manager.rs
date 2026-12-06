@@ -1540,9 +1540,9 @@ mod task_result_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        admit_task, priced_inflight_bytes, publish, release_admission, reserve_slot, AdmissionSlot,
-        JobExecutor, JobRegistry, Published, TaskContext, TaskEnvelope, TaskManager, TaskStore,
-        TaskSubmitResult,
+        admit_task, priced_inflight_bytes, publish, release_admission, reserve_slot, sample_key,
+        AdmissionSlot, JobExecutor, JobRegistry, ManagedAdmission, Published, TaskContext,
+        TaskEnvelope, TaskManager, TaskMetering, TaskStore, TaskSubmitResult,
     };
     use crate::worker::task::{JobFuture, JobPlugin, ProgressReporter, ResourceClass, TaskOutcome};
     use curvine_config::ClusterConf;
@@ -1712,6 +1712,72 @@ mod tests {
         let published = manager.tasks.map().get("task").expect("old attempt stays");
         assert!(Arc::ptr_eq(published.value(), &running));
         assert_eq!(running.get_state(), WorkerTaskState::Loading);
+    }
+
+    struct ResyncTestPlugin;
+
+    impl JobPlugin for ResyncTestPlugin {
+        fn task_kinds(&self) -> Vec<TransferKind> {
+            vec![TransferKind::Resync]
+        }
+
+        fn name(&self) -> &'static str {
+            "resync-test-plugin"
+        }
+
+        fn resource_class(&self) -> ResourceClass {
+            ResourceClass::Cpu
+        }
+
+        fn create_executor(
+            &self,
+            _task: Arc<TaskContext>,
+            _reporter: ProgressReporter,
+        ) -> FsResult<Box<dyn JobExecutor>> {
+            ok_factory()
+        }
+    }
+
+    /// Under the cluster-wide budget a resync task runs with both gates
+    /// closed, holds no quota, and leaves no goodput sample behind, even when
+    /// it copies from a UFS.
+    #[test]
+    fn a_resync_task_runs_outside_the_cluster_wide_budget() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let conf = ClusterConf::default();
+        let mut manager = TaskManager::with_rt(rt, &conf, "session").unwrap();
+        let mut registry = JobRegistry::new();
+        registry.register(ResyncTestPlugin).unwrap();
+        manager.registry = Arc::new(registry);
+        // Gates start closed: a task that asked for quota would wait forever.
+        let admission = Arc::new(ManagedAdmission::new(i64::MAX, false));
+        manager.inflight_gate = Some(admission.bytes.clone());
+        manager.managed = Some(admission.clone());
+
+        let mut submitted = task(1, 1);
+        submitted.source_path = "s3://bucket/key".to_string();
+        assert!(super::task_uses_egress(&submitted));
+        let key = sample_key(&submitted);
+        manager.sampled_bytes.lock().unwrap().insert(key, 7);
+
+        manager
+            .submit_task_with_kind(TransferKind::Resync, submitted)
+            .unwrap();
+        let context = manager.tasks.map().get("task").unwrap().value().clone();
+        assert_eq!(context.metering(), TaskMetering::Unmetered);
+        assert_eq!(admission.queued_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(admission.live().max(), (0, 0));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !manager.sampled_bytes.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the resync task did not run to its completion flush"
+            );
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(admission.released_tasks.load(Ordering::Acquire), 0);
+        assert_eq!(admission.bytes.snapshot().completed_bytes, 0);
     }
 
     #[test]

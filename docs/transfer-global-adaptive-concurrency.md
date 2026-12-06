@@ -110,6 +110,6 @@ A budget that never moves while `app_limited` windows accumulate is not stuck: s
 
 Only load and export tasks pass the budget. A FUSE or SDK client that reads through to the UFS on a cache miss uses the same egress and is not counted. Leave it room with `max_bandwidth`. The listing a job does while it is planned is not counted either.
 
-A mount resync job is outside the budget, including the files `cv mount resync --load` copies from the UFS. Those copies are bounded only by each worker's `worker_max_concurrent_tasks`, are not held by `--pause`, and their retried requests still count towards the congestion signal. Load a large tree with a load job instead.
+A mount resync job is outside the budget, including the files `cv mount resync --load` copies from the UFS. Those copies are bounded only by each worker's task count limits (`worker_max_concurrent_tasks` and `worker_task_class_limits`), are not held by `--pause`, and their retried requests still count towards the congestion signal. Load a large tree with a load job instead.
 
 `max_connections` counts requests in flight. HTTP connections a worker keeps idle in its pool also occupy a NAT table until they time out, so set the cap with some margin below what the gateway can track.
