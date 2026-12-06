@@ -22,7 +22,7 @@ use curvine_model::{
 use curvine_net::net::NetUtils;
 use curvine_raft::proto::raft::{AppliedIndex, FsmState, SnapshotData, SnapshotFileList};
 use curvine_raft::raft::storage::{AppStorage, ApplyMsg};
-use curvine_raft::raft::{NodeId, RaftPeer};
+use curvine_raft::raft::{NodeId, RaftPeer, RoleState};
 use curvine_runtime::common::{FileUtils, Logger, TimeSpent, Utils};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_server::master::fs::MasterFilesystem;
@@ -50,6 +50,18 @@ fn serialize_metrics_sensitive_test() -> MutexGuard<'static, ()> {
     METRICS_SENSITIVE_TESTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A filesystem on `js` that accepts namespace mutations.
+///
+/// Mutations are gated on serving readiness (#2297), and a bare `JournalSystem`
+/// never runs a raft election, so its monitor starts out not serving and every
+/// `mkdir` or `create` fails with `NotLeaderMaster`. Stand in for the election
+/// the way `JournalSystem::fs_only_for_test` does. Tests that only read, or that
+/// play a follower, keep using `MasterFilesystem::with_js`.
+fn leader_fs(conf: &ClusterConf, js: &JournalSystem) -> MasterFilesystem {
+    js.master_monitor().set_role_for_test(RoleState::Leader);
+    MasterFilesystem::with_js(conf, js)
 }
 
 fn replay_entries(
@@ -327,7 +339,7 @@ fn test_journal_replay_consistency_between_leader_and_follower() -> CommonResult
 
     conf.change_test_meta_dir("meta-js1");
     let journal_system = JournalSystem::from_conf(&conf)?;
-    let fs_leader = MasterFilesystem::with_js(&conf, &journal_system);
+    let fs_leader = leader_fs(&conf, &journal_system);
     let mnt_mgr1 = journal_system.mount_manager();
     fs_leader.add_test_worker(worker.clone());
 
@@ -730,7 +742,7 @@ fn test_ufs_loader_mkdir_recreates_missing_ufs_parent() -> CommonResult<()> {
     ));
 
     let journal_system = JournalSystem::from_conf(&conf)?;
-    let fs = MasterFilesystem::with_js(&conf, &journal_system);
+    let fs = leader_fs(&conf, &journal_system);
     let mount_manager = journal_system.mount_manager();
 
     let ufs_dir = std::env::temp_dir().join(format!(
@@ -803,7 +815,7 @@ fn new_ufs_loader_complete_env(
     ));
 
     let journal_system = JournalSystem::from_conf(&conf)?;
-    let fs = MasterFilesystem::with_js(&conf, &journal_system);
+    let fs = leader_fs(&conf, &journal_system);
     fs.add_test_worker(WorkerInfo::default());
 
     let ufs_dir = std::env::temp_dir().join(format!(
@@ -1036,7 +1048,7 @@ fn test_master_restart_with_snapshot_recovery() -> CommonResult<()> {
 
     conf.change_test_meta_dir("meta-test-restart");
     let js = JournalSystem::from_conf(&conf)?;
-    let fs = MasterFilesystem::with_js(&conf, &js);
+    let fs = leader_fs(&conf, &js);
     let mnt_mgr = js.mount_manager();
     fs.add_test_worker(worker.clone());
 
@@ -1116,7 +1128,7 @@ fn test_apply_snapshot_refuses_empty_over_populated_files() -> CommonResult<()> 
     conf.change_test_meta_dir(format!("meta-empty-snap-refuse-{}", test_id));
 
     let js = JournalSystem::from_conf(&conf)?;
-    let fs = MasterFilesystem::with_js(&conf, &js);
+    let fs = leader_fs(&conf, &js);
     fs.add_test_worker(WorkerInfo::default());
     let loader = js.journal_loader();
     let rt = AsyncRuntime::single();
