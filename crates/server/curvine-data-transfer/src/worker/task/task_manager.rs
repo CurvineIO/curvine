@@ -19,6 +19,7 @@ use crate::concurrency::{task_price, task_uses_egress, TaskPrice};
 use crate::worker::task::inflight_gate::{
     task_inflight_bytes, InflightBytesGate, InflightPermit, ProbePolicy,
 };
+use crate::worker::task::task_context::TaskMetering;
 use crate::worker::task::{
     JobExecutor, JobRegistry, ProgressReporter, ResourceClass, ResyncPlugin, TaskContext,
     TaskEnvelope, TaskOutcome, TaskStore, TaskTerminalReport, TransferPlugin,
@@ -749,22 +750,29 @@ impl TaskManager {
         let report_pending = self.terminal_report_pending.clone();
         let recovery_sender = self.terminal_recovery.sender();
         let stopped = self.terminal_recovery.stopped();
-        // A resync task moves no data and its planner sets no price, so it
-        // is outside both the cluster-wide budget and the byte gate.
-        let resync = envelope.task_kind == TransferKind::Resync;
+        // Decided once, here; the progress feeds follow the same decision. A
+        // resync task is admitted on a count slot alone: its planner sets no
+        // price, so the scheduler never charged the budget for it, and that
+        // includes the copies a resync with `--load` makes.
+        let metering = TaskMetering::decide(
+            envelope.task_kind == TransferKind::Resync,
+            self.managed.is_some(),
+            task_uses_egress(&context.info),
+        );
+        context.set_metering(metering);
         let managed_task = self
             .managed
             .clone()
-            .filter(|_| !resync && task_uses_egress(&context.info))
+            .filter(|_| metering == TaskMetering::Budget)
             .map(|admission| {
                 let price = task_price(&context.info);
                 (admission.clone(), ManagedTask::enqueue(admission, price))
             });
         // A task outside the cluster-wide budget does not spend from it; it
         // only answers to this worker's own ceiling.
-        let gate = match (&self.managed, &managed_task) {
-            _ if resync => None,
-            (Some(admission), None) => admission.local.clone(),
+        let gate = match (metering, &self.managed) {
+            (TaskMetering::Unmetered, _) => None,
+            (TaskMetering::Gate, Some(admission)) => admission.local.clone(),
             _ => self.inflight_gate.clone(),
         };
         let sampled_bytes = self.sampled_bytes.clone();
@@ -833,15 +841,14 @@ impl TaskManager {
                             None
                         }
                     };
+                    // The sample entry goes even when no gate takes the bytes.
+                    let prev = sampled_bytes
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .remove(&sample_key(&context.info))
+                        .unwrap_or(0);
                     if let Some(gate) = &gate {
-                        let size = context.live_bytes();
-                        let key = sample_key(&context.info);
-                        let prev = sampled_bytes
-                            .lock()
-                            .unwrap_or_else(|err| err.into_inner())
-                            .remove(&key)
-                            .unwrap_or(0);
-                        gate.record_completed(size - prev);
+                        gate.record_completed(context.live_bytes() - prev);
                     }
                     result
                 }
@@ -1309,13 +1316,14 @@ fn sample_key(info: &TransferTaskInfo) -> String {
 }
 
 /// Feed the bytes tasks copied since the last call into the gate's goodput.
-/// With `egress_only`, tasks outside the cluster-wide budget are skipped: their
-/// bytes did not cross the egress the budget is probed against.
+/// With `budget_only`, only tasks holding quota from the cluster-wide budget
+/// are counted: the budget is probed against their bytes alone. Tasks admitted
+/// outside any gate are never counted.
 fn feed_task_progress(
     gate: &InflightBytesGate,
     tasks: &TaskStore,
     sampled: &Mutex<HashMap<String, i64>>,
-    egress_only: bool,
+    budget_only: bool,
 ) {
     let mut fresh = 0i64;
     let mut sampled = sampled.lock().unwrap_or_else(|err| err.into_inner());
@@ -1326,8 +1334,10 @@ fn feed_task_progress(
         if ctx.get_state().is_finish() || ctx.is_cancel() {
             continue;
         }
-        if egress_only && !task_uses_egress(&ctx.info) {
-            continue;
+        match ctx.metering() {
+            TaskMetering::Unmetered => continue,
+            TaskMetering::Gate if budget_only => continue,
+            _ => {}
         }
         let size = ctx.live_bytes();
         if size <= 0 {
@@ -2146,6 +2156,61 @@ mod progress_feed_tests {
 
         feed_task_progress(&gate, &store, &sampled, false);
         assert_eq!(gate.snapshot().completed_bytes, 450);
+    }
+
+    #[test]
+    fn the_budget_feed_counts_only_tasks_holding_quota() {
+        let gate = InflightBytesGate::new(1024 * 1024);
+        let store = TaskStore::new();
+        let sampled = Mutex::new(HashMap::new());
+        let budget = store.insert(task("budget"));
+        budget.set_metering(TaskMetering::Budget);
+        let local = store.insert(task("local"));
+        // A resync with `--load` copies from the UFS without holding quota.
+        let resync = store.insert(task("resync"));
+        resync.set_metering(TaskMetering::Unmetered);
+        for ctx in [&budget, &local, &resync] {
+            ctx.update_progress(100, 1000, false);
+        }
+
+        feed_task_progress(&gate, &store, &sampled, true);
+        assert_eq!(gate.snapshot().completed_bytes, 100);
+        let keys: Vec<_> = sampled.lock().unwrap().keys().cloned().collect();
+        assert_eq!(keys, vec![sample_key(&budget.info)]);
+    }
+
+    #[test]
+    fn no_feed_counts_a_task_admitted_outside_the_gates() {
+        let gate = InflightBytesGate::new(1024 * 1024);
+        let store = TaskStore::new();
+        let sampled = Mutex::new(HashMap::new());
+        let resync = store.insert(task("resync"));
+        resync.set_metering(TaskMetering::Unmetered);
+        resync.update_progress(100, 1000, false);
+
+        feed_task_progress(&gate, &store, &sampled, false);
+        assert_eq!(gate.snapshot().completed_bytes, 0);
+        assert!(sampled.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_resync_task_is_outside_the_budget_and_the_gate() {
+        // Whatever the worker runs under and whatever paths the task has.
+        for managed in [false, true] {
+            for uses_egress in [false, true] {
+                assert_eq!(
+                    TaskMetering::decide(true, managed, uses_egress),
+                    TaskMetering::Unmetered
+                );
+            }
+        }
+        assert_eq!(
+            TaskMetering::decide(false, true, true),
+            TaskMetering::Budget
+        );
+        // Outside the budget a task answers to the worker's own gate.
+        assert_eq!(TaskMetering::decide(false, true, false), TaskMetering::Gate);
+        assert_eq!(TaskMetering::decide(false, false, true), TaskMetering::Gate);
     }
 }
 
