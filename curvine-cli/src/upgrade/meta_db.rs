@@ -286,12 +286,58 @@ fn convert_mount_info(value: &[u8]) -> CommonResult<Vec<u8>> {
 /// The older layouts, newest first: each one ends at an earlier field, so at
 /// most one of them can match a payload exactly.
 fn mount_info_from_legacy(value: &[u8]) -> Option<MountInfo> {
+    if let Ok(old) = bincode_read::<MountInfoBeforeBind>(value) {
+        return Some(old.into_current());
+    }
     if let Ok(old) = bincode_read::<MountInfoBeforeWriteCache>(value) {
         return Some(old.into_current());
     }
     bincode_read::<MountInfoBeforeAutoCache>(value)
         .ok()
         .map(MountInfoBeforeAutoCache::into_current)
+}
+
+/// `MountInfo` before the optional `bind_of` extension (15 fields).
+#[derive(Deserialize)]
+struct MountInfoBeforeBind {
+    cv_path: String,
+    ufs_path: String,
+    mount_id: u32,
+    properties: HashMap<String, String>,
+    ttl_ms: i64,
+    ttl_action: TtlAction,
+    read_verify_ufs: bool,
+    storage_type: Option<StorageType>,
+    block_size: Option<i64>,
+    replicas: Option<i32>,
+    write_type: WriteType,
+    provider: Option<Provider>,
+    auto_cache: bool,
+    access_mode: AccessMode,
+    write_cache: bool,
+}
+
+impl MountInfoBeforeBind {
+    fn into_current(self) -> MountInfo {
+        MountInfo {
+            cv_path: self.cv_path,
+            ufs_path: self.ufs_path,
+            mount_id: self.mount_id,
+            properties: self.properties,
+            ttl_ms: self.ttl_ms,
+            ttl_action: self.ttl_action,
+            read_verify_ufs: self.read_verify_ufs,
+            storage_type: self.storage_type,
+            block_size: self.block_size,
+            replicas: self.replicas,
+            write_type: self.write_type,
+            provider: self.provider,
+            auto_cache: self.auto_cache,
+            access_mode: self.access_mode,
+            write_cache: self.write_cache,
+            bind_of: None,
+        }
+    }
 }
 
 /// `MountInfo` as persisted before `write_cache` was appended.
@@ -331,6 +377,7 @@ impl MountInfoBeforeWriteCache {
             auto_cache: self.auto_cache,
             access_mode: self.access_mode,
             write_cache: false,
+            bind_of: None,
         }
     }
 }
@@ -370,6 +417,7 @@ impl MountInfoBeforeAutoCache {
             auto_cache: true,
             access_mode: AccessMode::ReadOnly,
             write_cache: false,
+            bind_of: None,
         }
     }
 }

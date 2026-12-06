@@ -89,6 +89,7 @@ impl TransferPlannerPlugin for StubPlanner {
             skipped_files: 0,
             skipped_size: 0,
             cv_metadata_epoch: None,
+            message: None,
         })
     }
 }

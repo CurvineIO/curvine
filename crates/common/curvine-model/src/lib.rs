@@ -86,6 +86,9 @@ pub use self::worker_status::WorkerStatus;
 mod mount;
 pub use self::mount::*;
 
+mod mount_resync;
+pub use self::mount_resync::*;
+
 mod posix_permission;
 pub use self::posix_permission::*;
 

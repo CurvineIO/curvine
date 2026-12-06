@@ -3,7 +3,7 @@
  * `crates/server/curvine-data-transfer/src/transfer/rest.rs`.
  */
 
-export type TransferKind = 'load' | 'export'
+export type TransferKind = 'load' | 'export' | 'resync'
 
 export type TransferState =
   | 'pending'
@@ -113,7 +113,9 @@ export interface TransferMount {
 }
 
 /** Body of `POST /api/transfer/jobs`. The target path is derived server-side
- * from the mount table: load maps UFS -> Curvine, export maps Curvine -> UFS. */
+ * from the mount table: load maps UFS -> Curvine, export maps Curvine -> UFS.
+ * resync accepts either end of an fs_mode mount and reconciles the Curvine
+ * metadata under it with the UFS. */
 export interface TransferSubmitRequest {
   /** Defaults to `load` when omitted. */
   kind?: TransferKind
@@ -127,6 +129,8 @@ export interface TransferSubmitRequest {
   tenant?: string
   /** Re-run an existing terminal job instead of returning it. */
   force?: boolean
+  /** Resync only: count what would change without touching metadata. */
+  dry_run?: boolean
 }
 
 export interface TransferSubmitResponse {

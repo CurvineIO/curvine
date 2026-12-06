@@ -76,6 +76,7 @@ pub enum ErrorKind {
     SnapshotNotReady = 37,
     Encode = 38,
     Decode = 39,
+    CrossDevice = 40,
 
     #[num_enum(default)]
     Common = 10000,
@@ -188,6 +189,10 @@ pub enum FsError {
     // Read-only file system or mount
     #[error("{0}")]
     ReadOnly(ErrorImpl<StringError>),
+
+    // Cross-mount rename/link (POSIX EXDEV).
+    #[error("{0}")]
+    CrossDevice(ErrorImpl<StringError>),
 
     // Pipeline replication error with failed worker info
     #[error("{0}")]
@@ -309,6 +314,10 @@ impl FsError {
 
     pub fn read_only_msg(msg: impl Into<String>) -> Self {
         Self::ReadOnly(ErrorImpl::with_source(msg.into().into()))
+    }
+
+    pub fn cross_device(msg: impl Into<String>) -> Self {
+        Self::CrossDevice(ErrorImpl::with_source(msg.into().into()))
     }
 
     pub fn job_not_found(job_id: impl AsRef<str>) -> Self {
@@ -483,6 +492,7 @@ impl FsError {
             FsError::Expired(_) => ErrorKind::Expired,
             FsError::UnsupportedUfsRead(_) => ErrorKind::UnsupportedUfsRead,
             FsError::ReadOnly(_) => ErrorKind::ReadOnly,
+            FsError::CrossDevice(_) => ErrorKind::CrossDevice,
             FsError::Pipeline(_) => ErrorKind::Pipeline,
             FsError::MinReplicasNotMet(_) => ErrorKind::MinReplicasNotMet,
             FsError::NoAvailableWorker(_) => ErrorKind::NoAvailableWorker,
@@ -634,6 +644,7 @@ impl ErrorExt for FsError {
             FsError::Expired(e) => FsError::Expired(e.ctx(ctx)),
             FsError::UnsupportedUfsRead(e) => FsError::UnsupportedUfsRead(e.ctx(ctx)),
             FsError::ReadOnly(e) => FsError::ReadOnly(e.ctx(ctx)),
+            FsError::CrossDevice(e) => FsError::CrossDevice(e.ctx(ctx)),
             FsError::Pipeline(e) => FsError::Pipeline(e.ctx(ctx)),
             FsError::MinReplicasNotMet(e) => FsError::MinReplicasNotMet(e.ctx(ctx)),
             FsError::NoAvailableWorker(e) => FsError::NoAvailableWorker(e.ctx(ctx)),
@@ -679,6 +690,7 @@ impl ErrorExt for FsError {
             FsError::Expired(e) => e.encode(ErrorKind::Expired),
             FsError::UnsupportedUfsRead(e) => e.encode(ErrorKind::UnsupportedUfsRead),
             FsError::ReadOnly(e) => e.encode(ErrorKind::ReadOnly),
+            FsError::CrossDevice(e) => e.encode(ErrorKind::CrossDevice),
             FsError::Pipeline(e) => e.encode(ErrorKind::Pipeline),
             FsError::MinReplicasNotMet(e) => e.encode(ErrorKind::MinReplicasNotMet),
             FsError::NoAvailableWorker(e) => e.encode(ErrorKind::NoAvailableWorker),
@@ -727,6 +739,7 @@ impl ErrorExt for FsError {
             ErrorKind::Expired => FsError::Expired(de.into_string()),
             ErrorKind::UnsupportedUfsRead => FsError::UnsupportedUfsRead(de.into_string()),
             ErrorKind::ReadOnly => FsError::ReadOnly(de.into_string()),
+            ErrorKind::CrossDevice => FsError::CrossDevice(de.into_string()),
             ErrorKind::Pipeline => FsError::Pipeline(de.into_string()),
             ErrorKind::MinReplicasNotMet => FsError::MinReplicasNotMet(de.into_string()),
             ErrorKind::NoAvailableWorker => FsError::NoAvailableWorker(de.into_string()),

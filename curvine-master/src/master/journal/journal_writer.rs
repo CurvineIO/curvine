@@ -252,7 +252,7 @@ impl JournalWriter {
         let entry = CreateFileEntry {
             op_id: fs_dir.next_op_id(),
             rpc_id: 0,
-            path: inp.path().to_string(),
+            path: inp.canonical_path().to_string(),
             file: inp.clone_last_file()?,
         };
         self.send(fs_dir, JournalEntry::CreateFile(entry))
@@ -311,7 +311,7 @@ impl JournalWriter {
         let entry = OverWriteFileEntry {
             op_id: fs_dir.next_op_id(),
             rpc_id: 0,
-            path: inp.path().to_string(),
+            path: inp.canonical_path().to_string(),
             file: inp.clone_last_file()?,
         };
         self.send(fs_dir, JournalEntry::OverWriteFile(entry))
@@ -416,6 +416,15 @@ impl JournalWriter {
         self.send(fs_dir, JournalEntry::Mount(entry))
     }
 
+    pub fn log_bind_mount(&self, fs_dir: &FsDir, info: MountInfo) -> FsResult<()> {
+        let entry = MountEntry {
+            op_id: fs_dir.next_op_id(),
+            rpc_id: 0,
+            info,
+        };
+        self.send(fs_dir, JournalEntry::BindMount(entry))
+    }
+
     pub fn log_unmount(&self, fs_dir: &FsDir, id: u32) -> FsResult<()> {
         let entry = UnMountEntry {
             op_id: fs_dir.next_op_id(),
@@ -429,7 +438,7 @@ impl JournalWriter {
         let entry = SetAttrEntry {
             op_id: fs_dir.next_op_id(),
             rpc_id: 0,
-            path: inp.path().to_string(),
+            path: inp.canonical_path().to_string(),
             opts,
         };
         self.send(fs_dir, JournalEntry::SetAttr(entry))

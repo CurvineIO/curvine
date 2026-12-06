@@ -303,12 +303,22 @@ impl InodeFile {
         // Update file metadata with new options
         self.replicas = opts.replicas as u8;
         self.block_size = opts.block_size as u32;
-        self.storage_policy.overwrite(opts.storage_policy);
+        let storage_policy = opts.storage_policy;
+        self.storage_policy.overwrite(storage_policy.clone());
         self.mtime = mtime;
         self.update_ctime(mtime);
 
-        // Reset file writing state for new write operation
-        self.features.set_writing(opts.client_name);
+        if opts.sync_ufs_meta {
+            // Mount resync rebuilds the inode from the UFS object: the bytes
+            // live in the UFS and the stale Curvine blocks were just dropped,
+            // so the inode is UFS-only and there is no writer to complete (or
+            // export) it.
+            self.len = opts.ufs_len;
+            self.storage_policy = StoragePolicy::with_ufs(storage_policy);
+        } else {
+            // Reset file writing state for new write operation
+            self.features.set_writing(opts.client_name);
+        }
     }
 
     pub fn search_block_mut(&mut self, block_id: i64) -> Option<&mut BlockMeta> {

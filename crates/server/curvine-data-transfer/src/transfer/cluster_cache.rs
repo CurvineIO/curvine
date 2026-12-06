@@ -308,6 +308,24 @@ impl ClusterMetadataCache {
         self.find_mount_with_version(kind, source, target, &matches)
     }
 
+    /// Like [`Self::find_mount_with_refresh`], but always refreshes first. A
+    /// job that compares its snapshot with the live mount (resync) must not
+    /// start from an entry the cache kept across an unmount/mount or update.
+    pub fn find_mount_refreshed(
+        &self,
+        kind: TransferKind,
+        source: &Path,
+        target: &Path,
+        matches: impl Fn(&MountInfo) -> bool,
+    ) -> FsResult<MountSnapshot> {
+        {
+            let _guard = self.refresh_lock.lock();
+            // SubmitTransfer is synchronous and may run within a Tokio task.
+            self.refresh_blocking()?;
+        }
+        self.find_mount_with_version(kind, source, target, &matches)
+    }
+
     fn matching_mount_snapshot(
         snapshot: &ClusterSnapshot,
         matches: &impl Fn(&MountInfo) -> bool,
@@ -520,8 +538,13 @@ mod tests {
 }
 
 fn target_path_from_mount(kind: TransferKind, source: &str, mount: &MountInfo) -> Option<String> {
+    // A view shares the source's ufs_path; preferring it would produce a view
+    // target and a different transfer job key.
+    if mount.bind_of.is_some() {
+        return None;
+    }
     let (from, to) = match kind {
-        TransferKind::Load => (&mount.ufs_path, &mount.cv_path),
+        TransferKind::Load | TransferKind::Resync => (&mount.ufs_path, &mount.cv_path),
         TransferKind::Export => (&mount.cv_path, &mount.ufs_path),
     };
     if !Path::has_prefix(source, from) {

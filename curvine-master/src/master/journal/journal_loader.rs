@@ -834,6 +834,8 @@ impl JournalLoader {
             JournalEntry::SetLocks(e) => self.set_locks(e),
             JournalEntry::ReleaseWriter(e) => self.release_writer(e),
 
+            JournalEntry::BindMount(e) => self.bind_mount(e),
+
             JournalEntry::UfsApplied(e) => self.ufs_applied(e),
 
             JournalEntry::TrashPurge(e) => self.trash_purge(e),
@@ -1026,6 +1028,15 @@ impl JournalLoader {
 
         let mut fs_dir = self.fs_dir.write();
         fs_dir.unprotected_store_mount(entry.info)?;
+        Ok(())
+    }
+
+    pub fn bind_mount(&self, entry: MountEntry) -> CommonResult<()> {
+        self.mnt_mgr
+            .unprotected_add_bind_mount(entry.info.clone())?;
+
+        let mut fs_dir = self.fs_dir.write();
+        fs_dir.unprotected_store_bind_mount(entry.info)?;
         Ok(())
     }
 

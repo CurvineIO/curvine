@@ -14,7 +14,7 @@
 
 use clap::Parser;
 use curvine_core_error::CommonResult;
-use curvine_model::TransferState;
+use curvine_model::{TransferKind, TransferState};
 use curvine_transfer_client::TransferClient;
 
 use crate::util::*;
@@ -105,12 +105,23 @@ async fn print_transfer_status(
     println!("Job ID: {}", status.job_id);
     println!("Run ID: {}", status.run_id);
     println!("State: {:?}", state);
-    println!(
-        "Progress: {} / {}, message={}",
-        bytes_to_string(status.progress.loaded_size.max(0)),
-        bytes_to_string(status.progress.total_size.max(0)),
-        status.progress.message
-    );
+    if status.kind == Some(TransferKind::Resync as i32) {
+        // A resync moves no data: count the entries it reconciles.
+        println!(
+            "Progress: {} / {} entries ({} already in sync), message={}",
+            status.progress.loaded_files.unwrap_or_default(),
+            status.progress.total_files.unwrap_or_default(),
+            status.progress.skipped_files.unwrap_or_default(),
+            status.progress.message
+        );
+    } else {
+        println!(
+            "Progress: {} / {}, message={}",
+            bytes_to_string(status.progress.loaded_size.max(0)),
+            bytes_to_string(status.progress.total_size.max(0)),
+            status.progress.message
+        );
+    }
     if let Some(summary) = status.task_summary {
         println!(
             "Files: {} completed, {} failed, {} running, {} pending; {} transferred",

@@ -133,6 +133,7 @@ pub(crate) fn errno_of(value: &FsError) -> i32 {
         FsError::InProgress(_) => Some(libc::EBUSY),
         FsError::UnsupportedUfsRead(_) => Some(libc::EOPNOTSUPP),
         FsError::ReadOnly(_) => Some(libc::EROFS),
+        FsError::CrossDevice(_) => Some(libc::EXDEV),
         _ => None,
     };
 

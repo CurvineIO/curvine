@@ -41,6 +41,7 @@ fn mount_info() -> MountInfo {
         auto_cache: false,
         access_mode: AccessMode::ReadWrite,
         write_cache: true,
+        bind_of: None,
     }
 }
 

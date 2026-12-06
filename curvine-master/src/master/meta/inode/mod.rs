@@ -24,7 +24,7 @@ mod inode_view;
 pub use self::inode_view::*;
 
 mod inode_path;
-pub use self::inode_path::InodePath;
+pub use self::inode_path::{InodePath, ViewAlias};
 
 mod inodes_children;
 pub use self::inodes_children::*;

@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-# E2E test for: `cv mount resync`
+# E2E test for: `cv mount resync` (a transfer job of kind resync)
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." >/dev/null 2>&1 && pwd)"
 CV_BIN="${CV_BIN:-$REPO_ROOT/build/dist/bin/cv}"
@@ -49,25 +49,26 @@ assert_not_contains() {
   fi
 }
 
-get_last_resync_metric() {
+# `cv mount resync --watch` prints one status block per refresh; the last one
+# is the job's terminal status.
+last_value() {
   local text="$1"
-  local key="$2"
-  echo "$text" | awk -v k="$key" '
-    /resync summary:/ {
-      for (i = 1; i <= NF; i++) {
-        gsub(",", "", $i)
-        split($i, kv, "=")
-        if (kv[1] == k) {
-          val = kv[2]
-        }
-      }
-    }
-    END {
-      if (val != "") {
-        print val
-      }
-    }
-  '
+  local prefix="$2"
+  echo "$text" | grep -aE "^${prefix}" | tail -1 | sed -E "s/^${prefix}//"
+}
+
+assert_final_state() {
+  local text="$1"
+  local expected="$2"
+  local msg="$3"
+  local state
+  state="$(last_value "$text" "State: ")"
+  [[ "$state" == "$expected" ]] || fail "$msg (state=$state)"
+}
+
+# Runs a resync as a transfer job and waits for it to finish.
+run_resync() {
+  run_cv mount resync "$@" --watch 2>&1
 }
 
 cleanup_ufs_prefix() {
@@ -216,7 +217,9 @@ cleanup_base_test_data
 
 if ! run_cv mount | grep -q "$CV_PATH"; then
   log "mount not found, creating mount for $CV_PATH"
-  run_cv mount "s3://$BUCKET/$UFS_PREFIX" "$CV_PATH" \
+  # --watch: the first fs_mode mount submits a resync; finish it before the
+  # scenarios below submit their own resyncs of the same path.
+  run_cv mount "s3://$BUCKET/$UFS_PREFIX" "$CV_PATH" --watch \
     --config s3.region_name="$S3_REGION" \
     --config s3.endpoint_url="$S3_ENDPOINT_URL" \
     --config s3.credentials.access="$S3_ACCESS_KEY" \
@@ -242,37 +245,68 @@ mc cp "$TMP_DIR/b.txt" "$b_mc_path" >/dev/null
 mc cp "$TMP_DIR/c.txt" "$c_mc_path" >/dev/null
 
 log "scenario A: initial resync"
-out_a="$(run_cv mount resync "$CV_PATH" --verbose 2>&1)"
+out_a="$(run_resync "$CV_PATH")"
 echo "$out_a"
-assert_not_contains "$out_a" "sender dropped|buffer writer error| ERROR " "resync output contains unexpected ERROR"
+assert_contains "$out_a" "Resync job: " "resync must be submitted as a transfer job"
+assert_final_state "$out_a" "Completed" "initial resync must complete"
+assert_contains "$(last_value "$out_a" "Files: ")" "^3 completed, 0 failed" "initial resync must import the three objects"
 
 cache_ls="$(run_cv fs ls --cache-only "$CV_PATH/" 2>&1)"
 assert_contains "$cache_ls" "a.txt" "cache-only should include a.txt"
 assert_contains "$cache_ls" "b.txt|dir1" "cache-only should include nested entries"
 
-log "scenario B: same mtime -> skip"
-out_b="$(run_cv mount resync "$CV_PATH" --verbose 2>&1)"
+log "scenario B: same mtime/len -> nothing to do"
+out_b="$(run_resync "$CV_PATH" --dry-run)"
 echo "$out_b"
-assert_contains "$out_b" "skip \(same mtime\)" "expected same-mtime skips"
+assert_final_state "$out_b" "Completed" "dry run must complete"
+assert_contains "$out_b" "dry run: resync planned: rewrite=0 create=0 refused=0 unchanged=3" "expected same-mtime/len skips"
 
 log "scenario C: cv ufs_mtime=0 -> skip"
-# Ensure source object exists in UFS so ufs_time=0 skip assertion is stable.
+# Ensure source object exists in UFS so the unflushed skip assertion is stable.
 mc cp "$TMP_DIR/a.txt" "$a_mc_path" >/dev/null
 run_cv fs rm --cache-only "$CV_PATH/a.txt" >/dev/null || true
 run_cv fs touch --cache-only "$CV_PATH/a.txt" >/dev/null
-out_c="$(run_cv mount resync "$CV_PATH" --verbose 2>&1)"
+out_c="$(run_resync "$CV_PATH" --dry-run)"
 echo "$out_c"
-assert_contains "$out_c" "skip \(ufs_time=0\): $CV_PATH/a.txt" "expected ufs_time=0 skip for a.txt"
+assert_contains "$out_c" "unflushed=1" "expected unexported-inode skip for a.txt"
 
-log "scenario D: mtime mismatch -> recreate"
+log "scenario D: mtime mismatch -> rewrite"
 echo "b2-mod" > "$TMP_DIR/b.txt"
 mc cp "$TMP_DIR/b.txt" "$b_mc_path" >/dev/null
-out_d="$(run_cv mount resync "$CV_PATH" --verbose 2>&1)"
+out_d_plan="$(run_resync "$CV_PATH" --dry-run)"
+echo "$out_d_plan"
+assert_contains "$out_d_plan" "rewrite=1" "expected a planned rewrite for dir1/b.txt"
+out_d="$(run_resync "$CV_PATH")"
 echo "$out_d"
-assert_contains "$out_d" "recreate $CV_PATH/dir1/b.txt" "expected recreate for dir1/b.txt"
+assert_final_state "$out_d" "Completed" "rewrite resync must complete"
 
 stat_b="$(run_cv fs stat --cache-only "$CV_PATH/dir1/b.txt" 2>&1)"
 assert_contains "$stat_b" "ufs_mtime: [1-9][0-9]+" "expected non-zero ufs_mtime in cache-only stat"
+# A resync follows the object, it must never delete it from the UFS.
+mc cat "$b_mc_path" | grep -q "b2-mod" || fail "resync removed the UFS object it was following"
+
+# Scenario H: resync of a subpath must only walk that subtree.
+SUB_TAG="$(date +%s)-$$"
+SUB_DIR="sub-${SUB_TAG}"
+OUTSIDE="outside-${SUB_TAG}.txt"
+mkdir -p "$TMP_DIR/$SUB_DIR"
+echo "inside" > "$TMP_DIR/$SUB_DIR/s.txt"
+echo "outside" > "$TMP_DIR/$OUTSIDE"
+mc cp "$TMP_DIR/$SUB_DIR/s.txt" "$MC_ALIAS/$BUCKET/$UFS_PREFIX/$SUB_DIR/s.txt" >/dev/null
+mc cp "$TMP_DIR/$OUTSIDE" "$MC_ALIAS/$BUCKET/$UFS_PREFIX/$OUTSIDE" >/dev/null
+
+out_h_plan="$(run_resync "$CV_PATH/$SUB_DIR" --dry-run)"
+echo "$out_h_plan"
+assert_contains "$out_h_plan" "rewrite=0 create=1 refused=0 unchanged=0" "subpath resync must plan only the nested file"
+out_h="$(run_resync "$CV_PATH/$SUB_DIR")"
+echo "$out_h"
+assert_final_state "$out_h" "Completed" "subpath resync must complete"
+run_cv fs stat --cache-only "$CV_PATH/$SUB_DIR/s.txt" >/dev/null 2>&1 \
+  || fail "subpath resync did not create the nested file metadata"
+if run_cv fs stat --cache-only "$CV_PATH/$OUTSIDE" >/dev/null 2>&1; then
+  fail "subpath resync created metadata outside its subtree: $CV_PATH/$OUTSIDE"
+fi
+log "scenario H: subpath resync stayed inside $CV_PATH/$SUB_DIR"
 
 # Scenario E: resync on cache_mode mount must fail with clear error
 CACHE_MODE_CV_PATH="${CV_PATH}-cache-mode"
@@ -296,7 +330,7 @@ assert_contains "$out_resync_reject" "cache_mode" "error message must mention cu
 cleanup_mount_and_ufs "$CACHE_MODE_CV_PATH" "$CACHE_MODE_UFS_PREFIX"
 log "scenario E: resync correctly rejected for cache_mode mount"
 
-# Scenario F: first mount auto-resync should create nested CV dirs and avoid list-status errors.
+# Scenario F: first mount submits a resync that creates nested CV dirs.
 AUTO_TAG="$(date +%s)-$$"
 AUTO_UFS_PREFIX="${UFS_PREFIX}-auto-${AUTO_TAG}"
 AUTO_CV_PATH="${CV_PATH}-auto-${AUTO_TAG}"
@@ -307,17 +341,19 @@ echo "auto-a" > "$TMP_DIR/auto-a.txt"
 echo "auto-b" > "$TMP_DIR/auto-b.txt"
 mc cp "$TMP_DIR/auto-a.txt" "$auto_a_mc_path" >/dev/null
 mc cp "$TMP_DIR/auto-b.txt" "$auto_b_mc_path" >/dev/null
-log "scenario F: first mount auto-resync should not fail on missing cv dirs"
-out_f="$(run_cv mount "s3://$BUCKET/$AUTO_UFS_PREFIX" "$AUTO_CV_PATH" \
+log "scenario F: first mount submits a resync"
+out_f="$(run_cv mount "s3://$BUCKET/$AUTO_UFS_PREFIX" "$AUTO_CV_PATH" --watch \
   --config s3.region_name="$S3_REGION" \
   --config s3.endpoint_url="$S3_ENDPOINT_URL" \
   --config s3.credentials.access="$S3_ACCESS_KEY" \
   --config s3.credentials.secret="$S3_SECRET_KEY" \
   --config s3.force.path.style="$S3_FORCE_PATH_STYLE" 2>&1)"
 echo "$out_f"
-assert_contains "$out_f" "first mount detected, start resync" "expected auto resync on first mount"
-assert_not_contains "$out_f" "failed to list cv dir" "auto-resync should create missing cv dirs before listing"
-assert_not_contains "$out_f" "resync summary:.*failed=[1-9][0-9]*" "auto-resync should not report failures for missing cv dirs"
+assert_contains "$out_f" "first mount detected, submitting a resync" "expected auto resync on first mount"
+assert_final_state "$out_f" "Completed" "auto resync must complete"
+assert_contains "$(last_value "$out_f" "Files: ")" "^2 completed, 0 failed" "auto resync must import both nested objects"
+run_cv fs stat --cache-only "$AUTO_CV_PATH/dir_auto/dir2/b.txt" >/dev/null 2>&1 \
+  || fail "auto resync did not create the nested file metadata"
 cleanup_mount_and_ufs "$AUTO_CV_PATH" "$AUTO_UFS_PREFIX"
 
 # Scenario G: stress test with 10000 nested files and verify metadata sync.
@@ -328,32 +364,18 @@ cleanup_mount_and_ufs "$STRESS_CV_PATH" "$STRESS_UFS_PREFIX"
 echo "stress-seed" > "$TMP_DIR/stress-seed.txt"
 log "scenario G: creating $STRESS_FILE_COUNT nested files in UFS for stress test"
 create_nested_stress_files "$STRESS_UFS_PREFIX" "$STRESS_FILE_COUNT" "$TMP_DIR/stress-seed.txt"
-log "scenario G: mount and trigger auto resync for stress path"
-out_g_mount="$(run_cv mount "s3://$BUCKET/$STRESS_UFS_PREFIX" "$STRESS_CV_PATH" \
+log "scenario G: mount and follow the auto resync for the stress path"
+out_g_mount="$(run_cv mount "s3://$BUCKET/$STRESS_UFS_PREFIX" "$STRESS_CV_PATH" --watch \
   --config s3.region_name="$S3_REGION" \
   --config s3.endpoint_url="$S3_ENDPOINT_URL" \
   --config s3.credentials.access="$S3_ACCESS_KEY" \
   --config s3.credentials.secret="$S3_SECRET_KEY" \
   --config s3.force.path.style="$S3_FORCE_PATH_STYLE" 2>&1)"
-echo "$out_g_mount"
-assert_contains "$out_g_mount" "first mount detected, start resync" "stress mount should trigger auto resync"
-assert_not_contains "$out_g_mount" "resync summary:.*failed=[1-9][0-9]*" "stress auto-resync should finish without failures"
-stress_scanned="$(get_last_resync_metric "$out_g_mount" "scanned")"
-stress_recreated="$(get_last_resync_metric "$out_g_mount" "recreated")"
-stress_skip_same="$(get_last_resync_metric "$out_g_mount" "skip_same_mtime")"
-stress_skip_zero="$(get_last_resync_metric "$out_g_mount" "skip_ufs_time_zero")"
-if [[ -z "$stress_scanned" || -z "$stress_recreated" || -z "$stress_skip_same" || -z "$stress_skip_zero" ]]; then
-  fail "cannot parse stress resync summary from mount output"
-fi
-if ((stress_scanned != STRESS_FILE_COUNT)); then
-  fail "stress scanned mismatch: got $stress_scanned expected $STRESS_FILE_COUNT"
-fi
-if ((stress_recreated != STRESS_FILE_COUNT)); then
-  fail "stress recreated mismatch: got $stress_recreated expected $STRESS_FILE_COUNT"
-fi
-if ((stress_skip_same != 0 || stress_skip_zero != 0)); then
-  fail "stress skip mismatch: skip_same_mtime=$stress_skip_same skip_ufs_time_zero=$stress_skip_zero expected 0"
-fi
+echo "$out_g_mount" | tail -20
+assert_contains "$out_g_mount" "first mount detected, submitting a resync" "stress mount should trigger auto resync"
+assert_final_state "$out_g_mount" "Completed" "stress auto-resync must complete"
+assert_contains "$(last_value "$out_g_mount" "Files: ")" "^${STRESS_FILE_COUNT} completed, 0 failed" \
+  "stress auto-resync must import every object"
 
 log "scenario G: verify synced metadata count == $STRESS_FILE_COUNT"
 stress_listing="$(run_cv fs ls --cache-only -C -R "$STRESS_CV_PATH" 2>&1)"
