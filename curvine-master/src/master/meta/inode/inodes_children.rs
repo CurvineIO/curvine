@@ -37,6 +37,29 @@ impl InodeChildren {
         InodeChildren::Map(BTreeMap::new())
     }
 
+    /// Children of one directory built in a single pass from entries already
+    /// sorted by name without duplicates, the order a restore reads the edges
+    /// column family in. Also returns pointers to the directories among them.
+    ///
+    /// Bulk construction sorts nothing (the input is ordered) and packs the
+    /// tree nodes full, where per-entry inserts walk the tree for every child
+    /// and leave nodes partly empty.
+    pub fn from_sorted(children: Vec<InodeView>) -> (Self, Vec<InodePtr>) {
+        let mut dirs = Vec::new();
+        let map: BTreeMap<String, Box<InodeView>> = children
+            .into_iter()
+            .map(|child| {
+                let child = Box::new(child);
+                if child.is_dir() {
+                    // The boxed node keeps its address when the box moves.
+                    dirs.push(InodePtr::from_ref(child.as_ref()));
+                }
+                (child.name().to_owned(), child)
+            })
+            .collect();
+        (InodeChildren::Map(map), dirs)
+    }
+
     // Search for whether the current inode name exists.
     fn search_by_name(list: &[Box<InodeView>], name: &str) -> Result<usize, usize> {
         list.binary_search_by(|f| f.name().cmp(name))
