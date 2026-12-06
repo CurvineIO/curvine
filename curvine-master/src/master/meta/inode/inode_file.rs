@@ -294,7 +294,13 @@ impl InodeFile {
         self.nlink <= 1
     }
 
-    /// Update file metadata for overwrite operation
+    /// Update file metadata for overwrite operation.
+    ///
+    /// A `sync_ufs_meta` overwrite mirrors [`InodeFile::with_opts`]: the entry
+    /// keeps the UFS length and stays attached to UFS, and no writer is
+    /// registered. Treating it as the start of a new write would reset
+    /// `len`/`ufs_mtime` and leave a phantom writer, which makes the local
+    /// cache serve an empty file and prevents later resyncs from repairing it.
     pub fn overwrite(&mut self, opts: CreateFileOpts, mtime: i64) {
         // Clear all blocks and reset file size
         self.blocks.clear();

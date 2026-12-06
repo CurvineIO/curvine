@@ -122,8 +122,8 @@ export function BrowsePage() {
     setLoadingMore(false)
     load()
   }, [load, currentPath])
-  // Mount table + write gate; quiet so older masters without /api/mounts do
-  // not raise the shared error banner.
+  // Mount table + write gate; quiet so older masters without these APIs do not
+  // raise the shared error banner.
   const loadMeta = useCallback(() => {
     api.mounts({ quiet: true }).then(setMounts).catch(() => {})
     api.overview().then(setOverview).catch(() => {})
@@ -472,8 +472,8 @@ function DetailRow({
   )
 }
 
-/** Mount details with gated Free/Umount actions; secret property values arrive
- * masked from the master. */
+/** Mount details with gated Free/Umount actions; secret property values
+ * arrive masked from the master. */
 function MountInfoDialog({
   mount,
   writeEnabled,
@@ -591,6 +591,11 @@ function MountInfoDialog({
             >
               {busy === 'umount' ? 'Unmounting…' : 'Umount'}
             </button>
+            {mount?.write_type === 'FsMode' && (
+              <span className="text-xs text-muted-foreground">
+                Resync is a transfer job: run <code>cv mount resync {mount.cv_path}</code>.
+              </span>
+            )}
           </>
         ) : (
           <span className="mr-auto text-xs text-muted-foreground">
@@ -766,3 +771,5 @@ function FreeDialog({
     </Dialog>
   )
 }
+
+
