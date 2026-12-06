@@ -792,7 +792,20 @@ impl<T: FileSystem> FuseSession<T> {
     }
 
     async fn persist_inner(&self, mnts: Vec<FuseMnt>, enabled: bool) -> CommonResult<()> {
-        let mut writer = StateWriter::create_private(self.state_file())?;
+        let file = self.state_file();
+        let result = self.persist_to(&file, mnts, enabled).await;
+        if result.is_err() {
+            // The successor never started, so the file it would have consumed
+            // is dead weight in a shared (often tmpfs) state_dir: remove the
+            // file this persist created. A missing file means the failure
+            // happened before creation.
+            discard_state_file(&file, "failed persist");
+        }
+        result
+    }
+
+    async fn persist_to(&self, file: &str, mnts: Vec<FuseMnt>, enabled: bool) -> CommonResult<()> {
+        let mut writer = StateWriter::create_private(file)?;
         let ts = TimeSpent::new();
         info!("persist: task started, path={}", writer.path());
 
@@ -855,6 +868,12 @@ impl<T: FileSystem> FuseSession<T> {
     async fn restore(file: &str, conf: &FuseConf, fs: &T) -> FuseResult<Vec<FuseMnt>> {
         let enabled = conf.metrics_enabled;
         let result = Self::restore_inner(file, conf, fs, enabled).await;
+        if result.is_ok() {
+            // The successor reads the file once; a successful restore makes it
+            // disposable (issue #2716). A failed restore keeps it: it is the
+            // only record of what the old process persisted.
+            discard_state_file(file, "restored");
+        }
         if enabled {
             let status = if result.is_ok() {
                 STATE_STATUS_SUCCESS
@@ -927,6 +946,47 @@ impl<T: FileSystem> FuseSession<T> {
             ts.used_ms()
         );
         Ok(mnts)
+    }
+}
+
+/// Removes a leftover state file, tolerating an absent one.
+fn discard_state_file(file: &str, context: &str) {
+    match std::fs::remove_file(file) {
+        Ok(()) => info!("discarded state file ({}) {}", context, file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!("could not discard state file ({}) {}: {}", context, file, e),
+    }
+}
+
+#[cfg(test)]
+mod discard_state_file_tests {
+    use super::discard_state_file;
+
+    fn unique_temp_path() -> String {
+        let dir = std::env::temp_dir();
+        let name = format!(
+            "curvine_fuse_discard_test_{}_{:016x}",
+            std::process::id(),
+            curvine_runtime::common::Utils::rand_id()
+        );
+        dir.join(name).to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn removes_an_existing_state_file() {
+        let path = unique_temp_path();
+        std::fs::write(&path, b"state").unwrap();
+
+        discard_state_file(&path, "test");
+
+        assert!(!std::path::Path::new(&path).exists());
+    }
+
+    #[test]
+    fn a_missing_file_is_not_an_error() {
+        let path = unique_temp_path();
+        discard_state_file(&path, "test"); // must not panic
+        assert!(!std::path::Path::new(&path).exists());
     }
 }
 
