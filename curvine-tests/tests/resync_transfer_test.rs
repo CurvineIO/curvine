@@ -297,5 +297,33 @@ fn resync_runs_as_a_transfer_job() {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("fs_mode"), "{err}");
+
+        // A bind view shares its source's UFS path and files: a resync of the
+        // view is refused at submission and points at the source, which is
+        // still accepted.
+        let source = fs
+            .fs_client()
+            .get_mount_info(&cv_root)
+            .await
+            .unwrap()
+            .unwrap();
+        let view = Path::from_str("/resync-e2e-view").unwrap();
+        fs.bind_mount(&view, source.mount_id, MountOptionsBuilder::new().build())
+            .await
+            .unwrap();
+        let err = client
+            .submit(TransferCommand::resync(
+                ufs_root.clone_uri(),
+                view.clone_uri(),
+                false,
+                "test",
+            ))
+            .await
+            .unwrap_err();
+        let err = err.to_string();
+        assert!(err.contains("bind view /resync-e2e-view"), "{err}");
+        assert!(err.contains("resync its source /resync-e2e"), "{err}");
+        let status = resync(&client, &ufs_root, &cv_root, false).await;
+        assert_eq!(status.state, TransferState::Completed, "{}", status.message);
     });
 }

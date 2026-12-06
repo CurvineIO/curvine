@@ -94,7 +94,9 @@ no data is copied, and a rewrite never writes back to the UFS.
 
 - `source_path`: a Curvine path at or below an `fs_mode` mount, or the UFS path
   it mirrors; the other end is derived from the mount. A path at the mount point
-  walks the whole mount; a path below it walks only that subtree.
+  walks the whole mount; a path below it walks only that subtree. A bind view
+  is refused (400): it shares its source mount's UFS path and files, so resync
+  the source instead.
 - `dry_run`: plan and count without changing metadata. The job completes with no
   tasks and the counts in `progress.message`.
 - `load`: an entry the resync creates also loads its data, with the same copy

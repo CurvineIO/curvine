@@ -114,6 +114,23 @@ impl TransferPlannerPlugin for ResyncPlanner {
             matches_load_export_mount(command.kind, &source, &target, mount)
         })?;
         let mount = &snapshot.mount;
+        // A bind view shares its source's UFS path and inode subtree, so a
+        // resync of the source covers it. Its `bind_of` link does not travel
+        // with the job's mount snapshot, which would make every identity check
+        // against the live view fail.
+        if let Some(source_id) = mount.bind_of {
+            let source_path = cache
+                .snapshot()
+                .mounts
+                .iter()
+                .find(|m| m.mount_id == source_id)
+                .map(|m| m.cv_path.clone())
+                .unwrap_or_else(|| format!("mount {source_id}"));
+            return Err(FsError::invalid_argument(format!(
+                "resync is not allowed on bind view {}: resync its source {} instead",
+                mount.cv_path, source_path
+            )));
+        }
         if !mount.is_fs_mode() {
             return Err(FsError::invalid_argument(format!(
                 "resync is only allowed for fs_mode mounts: {} is {:?}",

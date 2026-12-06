@@ -457,6 +457,13 @@ impl MountCommand {
             Some(mount) => mount,
             None => return err_box!("no mount point found for path: {}", cv_path.path()),
         };
+        if mount.bind_of.is_some() {
+            return err_box!(
+                "resync is not allowed on bind view \"{}\": it shares its source mount's UFS \
+                path and files, resync the source mount instead",
+                mount.cv_path
+            );
+        }
         if !mount.is_fs_mode() {
             return err_box!(
                 "resync is only allowed for fs_mode mount; mount point \"{}\" (requested path \"{}\") has write_type \"{}\". \
