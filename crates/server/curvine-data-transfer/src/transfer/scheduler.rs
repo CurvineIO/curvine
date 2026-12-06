@@ -19,6 +19,7 @@ use crate::transfer::{
     TaskDispatchContext, TaskPayloadBuilder, TransferPlanBatch, TransferPlannedTasks,
     TransferPlanner, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
+use crate::JobWorkerClient;
 use curvine_config::TransferConf;
 use curvine_error::FsError;
 use curvine_error::FsResult;
@@ -27,9 +28,10 @@ use curvine_model::{
     TransferProgress, TransferState, TransferStateUpdate, TransferSummaryAccumulator,
     TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTaskSummary, WorkerInfo,
 };
+use curvine_proto::SubmitTaskRequest;
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::RpcRuntime;
-use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::stream::{self, Stream, StreamExt, TryStreamExt};
 use log::{debug, error, info, warn};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -880,20 +882,21 @@ where
         };
         let build_payload = self.planner.prepare_task_payload(job)?;
         let limit = self.conf.worker_dispatch_concurrency();
+        let task_stale_timeout_ms = duration_ms(self.conf.task_stale_timeout);
 
-        let started = stream::iter(tasks.into_iter().map(|task| {
+        // Each task picks its own worker here, in claim order and before any
+        // attempt starts, so batching the attempt starts cannot change how
+        // tasks are spread over workers.
+        let prepared = stream::iter(tasks.into_iter().map(|task| {
             let worker = self.choose_worker(&workers);
-            let store = self.store.clone();
             let factory = self.factory.clone();
             let cache = self.cache.clone();
             let build_payload = &build_payload;
             let owner = lease.owner.clone();
             let lease_epoch = lease.lease_epoch;
             let report_endpoints = self.report_endpoints.clone();
-            let task_stale_timeout_ms = duration_ms(self.conf.task_stale_timeout);
             async move {
-                dispatch_one(DispatchTaskRequest {
-                    store,
+                prepare_dispatch(DispatchTaskRequest {
                     factory,
                     cache,
                     build_payload,
@@ -908,10 +911,8 @@ where
                 .await
             }
         }))
-        .buffer_unordered(limit)
-        .try_collect::<Vec<_>>()
-        .await?;
-        Ok(started.into_iter().filter(|value| *value).count())
+        .buffer_unordered(limit);
+        dispatch_prepared(self.store.as_ref(), limit, prepared).await
     }
 
     async fn check_running_transfer(
@@ -1493,8 +1494,7 @@ where
     }
 }
 
-struct DispatchTaskRequest<'a, S> {
-    store: Arc<S>,
+struct DispatchTaskRequest<'a> {
     factory: Arc<UfsFactory>,
     cache: ClusterMetadataCache,
     build_payload: &'a TaskPayloadBuilder,
@@ -1507,12 +1507,91 @@ struct DispatchTaskRequest<'a, S> {
     task_stale_timeout_ms: i64,
 }
 
-async fn dispatch_one<S>(request: DispatchTaskRequest<'_, S>) -> FsResult<bool>
+/// A task whose worker is connected and whose payload is built. Starting its
+/// attempt is the only step left before the submit RPC.
+struct PreparedSubmit {
+    cache: ClusterMetadataCache,
+    kind: TransferKind,
+    owner: String,
+    lease_epoch: u64,
+    task: TransferTaskRecord,
+    worker: WorkerInfo,
+    attempt_id: u64,
+    client: JobWorkerClient,
+    request: SubmitTaskRequest,
+}
+
+type PreparedDispatch = (TaskAttemptStart, PreparedSubmit);
+
+/// Start and submit the prepared tasks, and count the tasks a worker accepted.
+/// `None` items are tasks that could not be prepared and stay Pending.
+///
+/// The tasks that are prepared when the store is free, at most `limit`, start
+/// their attempts in one store call, so they pay for one transaction instead
+/// of one each; no task waits for a chunk to fill. Every attempt of a chunk is
+/// committed as Running before any of its submits is sent, so a worker never
+/// reports an attempt the store does not know. At most `limit` submits are
+/// unanswered and at most one chunk of started attempts waits for a submit
+/// slot.
+///
+/// An attempt whose submit is never sent, because a later error drops the
+/// stream or the process stops, stays Running without reports. The
+/// stale-attempt check requeues it once its stale deadline passes, as it does
+/// for a submit that was lost on the way to the worker.
+async fn dispatch_prepared<S>(
+    store: &S,
+    limit: usize,
+    prepared: impl Stream<Item = FsResult<Option<PreparedDispatch>>>,
+) -> FsResult<usize>
 where
     S: TransferStore,
 {
+    prepared
+        .ready_chunks(limit)
+        .map(|chunk| start_chunk(store, chunk))
+        .map_ok(|submits| stream::iter(submits.into_iter().map(Ok::<_, FsError>)))
+        .try_flatten()
+        .map_ok(|submit| submit_started(store, submit))
+        .try_buffer_unordered(limit)
+        .try_fold(0usize, |accepted, task_accepted| async move {
+            Ok(accepted + usize::from(task_accepted))
+        })
+        .await
+}
+
+/// Start the attempts of one chunk in one store call and return the tasks
+/// whose attempt started. A task that failed to prepare fails the chunk before
+/// any of its attempts starts.
+fn start_chunk<S>(
+    store: &S,
+    chunk: Vec<FsResult<Option<PreparedDispatch>>>,
+) -> FsResult<Vec<PreparedSubmit>>
+where
+    S: TransferStore,
+{
+    let mut starts = Vec::with_capacity(chunk.len());
+    let mut submits = Vec::with_capacity(chunk.len());
+    for prepared in chunk {
+        if let Some((start, submit)) = prepared? {
+            starts.push(start);
+            submits.push(submit);
+        }
+    }
+    if starts.is_empty() {
+        return Ok(submits);
+    }
+    let started = store.start_task_attempts(starts)?;
+    Ok(submits
+        .into_iter()
+        .zip(started)
+        .filter_map(|(submit, started)| started.then_some(submit))
+        .collect())
+}
+
+/// Connect the task's worker and build its payload and attempt start. `None`
+/// leaves the task Pending for the next scheduler tick.
+async fn prepare_dispatch(request: DispatchTaskRequest<'_>) -> FsResult<Option<PreparedDispatch>> {
     let DispatchTaskRequest {
-        store,
         factory,
         cache,
         build_payload,
@@ -1541,7 +1620,7 @@ where
                 task.target_path,
                 err
             );
-            return Ok(false);
+            return Ok(None);
         }
     };
     // Local encoding errors must not leave an attempt marked as running.
@@ -1552,7 +1631,7 @@ where
         now_ms: now,
         report_endpoints: &report_endpoints,
     })?;
-    let started = store.start_task_attempt(TaskAttemptStart {
+    let start = TaskAttemptStart {
         job_id: task.job_id.clone(),
         run_id: task.run_id,
         owner: owner.clone(),
@@ -1565,11 +1644,39 @@ where
             .map_err(|_| FsError::common("Unable to prepare transfer report endpoints"))?,
         now_ms: now,
         stale_deadline_at: now.saturating_add(task_stale_timeout_ms),
-    })?;
-    if !started {
-        return Ok(false);
-    }
+    };
+    Ok(Some((
+        start,
+        PreparedSubmit {
+            cache,
+            kind,
+            owner,
+            lease_epoch,
+            task,
+            worker,
+            attempt_id,
+            client,
+            request,
+        },
+    )))
+}
 
+/// Submit a task whose attempt is Running and settle the worker's answer.
+async fn submit_started<S>(store: &S, submit: PreparedSubmit) -> FsResult<bool>
+where
+    S: TransferStore,
+{
+    let PreparedSubmit {
+        cache,
+        kind,
+        owner,
+        lease_epoch,
+        task,
+        worker,
+        attempt_id,
+        client,
+        request,
+    } = submit;
     match client.submit_task_response(request).await {
         Ok(response) if response.accepted.unwrap_or(true) => Ok(true),
         Ok(response) => {
@@ -2313,22 +2420,25 @@ mod tests {
                 task_command: Vec::new(),
             })
         });
-        let started = rt
-            .block_on(dispatch_one(DispatchTaskRequest {
-                store: store.clone(),
-                factory: factory.clone(),
-                cache: cache.clone(),
-                build_payload: &build_payload,
-                kind: TransferKind::Export,
-                owner: "scheduler".to_string(),
-                lease_epoch: 1,
-                task,
-                worker: worker.clone(),
-                report_endpoints: Vec::new(),
-                task_stale_timeout_ms: 60_000,
-            }))
+        let accepted = rt
+            .block_on(dispatch_prepared(
+                store.as_ref(),
+                1,
+                stream::once(prepare_dispatch(DispatchTaskRequest {
+                    factory: factory.clone(),
+                    cache: cache.clone(),
+                    build_payload: &build_payload,
+                    kind: TransferKind::Export,
+                    owner: "scheduler".to_string(),
+                    lease_epoch: 1,
+                    task,
+                    worker: worker.clone(),
+                    report_endpoints: Vec::new(),
+                    task_stale_timeout_ms: 60_000,
+                })),
+            ))
             .unwrap();
-        assert!(!started);
+        assert_eq!(accepted, 0);
 
         let task = store
             .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 1)
@@ -2485,6 +2595,282 @@ mod tests {
             store.get_transfer(&job.job_id).unwrap().unwrap().state,
             TransferState::Running
         );
+    }
+
+    /// A Running job with Pending tasks and four live workers that share one
+    /// RPC endpoint. The endpoint accepts every submit and knows no task when
+    /// it is probed, like a worker that never received the submit.
+    struct DispatchFixture {
+        rt: Arc<AsyncRuntime>,
+        scheduler: TransferScheduler<MemoryTransferStore>,
+        store: Arc<MemoryTransferStore>,
+        job: TransferJobRecord,
+        workers: Vec<WorkerInfo>,
+        _listener: curvine_rpc::server::ServerStateListener,
+    }
+
+    fn dispatch_fixture(tasks: usize) -> DispatchFixture {
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use curvine_fs_api::RpcCode;
+        use curvine_model::{MountInfo, WorkerStatus};
+        use curvine_net::net::NetUtils;
+        use curvine_proto::{QueryTransferTaskResponse, SubmitTaskResponse};
+        use curvine_rpc::handler::{HandlerService, MessageHandler};
+        use curvine_rpc::message::{Message, MessageBuilder};
+        use curvine_rpc::server::{RpcServer, ServerConf};
+
+        struct Worker;
+
+        impl MessageHandler for Worker {
+            type Error = FsError;
+
+            fn handle(&self, msg: &Message) -> FsResult<Message> {
+                let response = match RpcCode::from(msg.code()) {
+                    RpcCode::SubmitTask => MessageBuilder::success_with_header(
+                        msg,
+                        SubmitTaskResponse {
+                            task_id: String::new(),
+                            accepted: Some(true),
+                            reject_reason: None,
+                            retryable: None,
+                            unsupported_kind: None,
+                        },
+                    ),
+                    _ => MessageBuilder::success_with_header(
+                        msg,
+                        QueryTransferTaskResponse::default(),
+                    ),
+                };
+                Ok(response.build())
+            }
+        }
+
+        struct WorkerService;
+
+        impl HandlerService for WorkerService {
+            type Item = Worker;
+
+            fn get_message_handler(&self, _: Option<curvine_net::net::ConnState>) -> Self::Item {
+                Worker
+            }
+        }
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let port = NetUtils::hold_available_port();
+        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+        server_conf.io_threads = 1;
+        server_conf.worker_threads = 1;
+        let mut listener = RpcServer::with_rt(rt.clone(), server_conf, WorkerService).start();
+        rt.block_on(listener.wait_running()).unwrap();
+
+        let mut conf = ClusterConf::default();
+        conf.transfer.lease_timeout = Duration::from_secs(30);
+        conf.transfer.task_stale_timeout = Duration::from_secs(60);
+        let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
+        let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
+        let cache = ClusterMetadataCache::new(fs.clone());
+        let capabilities = curvine_model::ProtoUtils::transfer_capabilities_from_heartbeat(
+            &curvine_proto::WorkerHeartbeatRequest {
+                transfer_task_submit: Some(true),
+                transfer_report_target: Some(true),
+                transfer_query_task: Some(true),
+                transfer_attempt_safe_output: Some(true),
+                transfer_source_read_plan: Some(true),
+                ..Default::default()
+            },
+        );
+        let workers: Vec<_> = (11..15)
+            .map(|worker_id| {
+                let mut worker = WorkerInfo::new(
+                    curvine_model::WorkerAddress {
+                        worker_id,
+                        hostname: "127.0.0.1".to_string(),
+                        ip_addr: "127.0.0.1".to_string(),
+                        rpc_port: port as u32,
+                        web_port: 0,
+                    },
+                    1,
+                );
+                worker.worker_session_id = format!("session-{worker_id}");
+                worker.status = WorkerStatus::Live;
+                worker.transfer_capabilities = capabilities.clone();
+                worker
+            })
+            .collect();
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo::default()],
+            workers,
+            updated_at: now_ms(),
+        });
+        let workers = cache.live_workers_for_task(TransferKind::Export).unwrap();
+        assert_eq!(workers.len(), 4);
+
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = TransferJobRecord {
+            kind: TransferKind::Export,
+            source_path: "cv://source".to_string(),
+            target_path: "file:///target".to_string(),
+            mount_snapshot_json: serde_json::to_string(&MountInfo::default()).unwrap(),
+            ..running_job()
+        };
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        store
+            .insert_tasks(
+                (0..tasks)
+                    .map(|index| TransferTaskRecord {
+                        attempt_id: 0,
+                        // Distinct times fix the claim order.
+                        updated_at: job.updated_at + index as i64,
+                        ..named_task(
+                            &format!("task-{index:02}"),
+                            TransferTaskState::Pending,
+                            0,
+                            0,
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+
+        let planner = TransferPlanner::new(
+            fs,
+            factory.clone(),
+            cache.clone(),
+            conf.client.clone(),
+            100,
+            1,
+            LoadTransferDefaults::from_job(&conf.job),
+        );
+        let scheduler = TransferScheduler::new(
+            store.clone(),
+            planner,
+            cache,
+            factory,
+            job.owner.clone(),
+            Vec::new(),
+            conf.transfer,
+        );
+        DispatchFixture {
+            rt,
+            scheduler,
+            store,
+            job,
+            workers,
+            _listener: listener,
+        }
+    }
+
+    #[test]
+    fn batched_attempt_start_keeps_each_task_on_its_own_worker() {
+        const TASKS: usize = 11;
+        const FINISHED: usize = 5;
+        let fixture = dispatch_fixture(TASKS);
+        let (store, job) = (&fixture.store, &fixture.job);
+        let claimed = store
+            .claim_pending_tasks(&job.job_id, job.run_id, TASKS)
+            .unwrap();
+        assert_eq!(claimed.len(), TASKS);
+        // One claimed task finishes before the batch starts, so its attempt
+        // start fails in the middle of the batch.
+        assert!(store
+            .update_task_state(TransferTaskStateUpdate {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: job.owner.clone(),
+                lease_epoch: job.lease_epoch,
+                task_id: claimed[FINISHED].task_id.clone(),
+                from_states: vec![TransferTaskState::Pending],
+                state: TransferTaskState::Completed,
+                message: "finished elsewhere".into(),
+                now_ms: now_ms(),
+            })
+            .unwrap());
+
+        let accepted = fixture
+            .rt
+            .block_on(
+                fixture
+                    .scheduler
+                    .dispatch_batch(job, &test_lease(job), claimed.clone()),
+            )
+            .unwrap();
+        assert_eq!(accepted, TASKS - 1);
+
+        let stored = store.list_transfer_tasks(&job.job_id, job.run_id).unwrap();
+        let mut per_worker = HashMap::new();
+        for (position, task) in claimed.iter().enumerate() {
+            let stored = stored
+                .iter()
+                .find(|stored| stored.task_id == task.task_id)
+                .unwrap();
+            if position == FINISHED {
+                assert_eq!(stored.state, TransferTaskState::Completed);
+                assert_eq!(stored.worker_id, 0);
+                continue;
+            }
+            // Per-task dispatch gives the n-th claimed task the n-th turn of
+            // the round robin, whether or not earlier tasks started.
+            let worker = &fixture.workers[position % fixture.workers.len()];
+            assert_eq!(stored.state, TransferTaskState::Running);
+            assert_eq!(
+                (stored.worker_id, stored.worker_session_id.as_str()),
+                (worker.worker_id(), worker.worker_session_id.as_str()),
+                "task at claim position {position}"
+            );
+            *per_worker.entry(stored.worker_id).or_insert(0usize) += 1;
+        }
+        let counts: Vec<_> = fixture
+            .workers
+            .iter()
+            .map(|worker| per_worker[&worker.worker_id()])
+            .collect();
+        assert_eq!(counts, [3, 2, 3, 2]);
+    }
+
+    #[test]
+    fn an_attempt_whose_submit_was_never_sent_is_dispatched_again() {
+        const TASKS: usize = 3;
+        let fixture = dispatch_fixture(TASKS);
+        let (store, job) = (&fixture.store, &fixture.job);
+        let lease = test_lease(job);
+        let worker = &fixture.workers[0];
+        // The attempts are Running in the store, but the scheduler stopped
+        // before any submit reached the worker, and their stale deadline passed.
+        let now = now_ms();
+        let starts = store
+            .claim_pending_tasks(&job.job_id, job.run_id, TASKS)
+            .unwrap()
+            .into_iter()
+            .map(|task| TaskAttemptStart {
+                job_id: task.job_id,
+                run_id: task.run_id,
+                owner: lease.owner.clone(),
+                lease_epoch: lease.lease_epoch,
+                task_id: task.task_id,
+                attempt_id: 1,
+                worker_id: worker.worker_id(),
+                worker_session_id: worker.worker_session_id.clone(),
+                report_target_json: "[]".to_string(),
+                now_ms: now - 10,
+                stale_deadline_at: now - 1,
+            })
+            .collect();
+        assert_eq!(store.start_task_attempts(starts).unwrap(), [true; TASKS]);
+
+        fixture
+            .rt
+            .block_on(fixture.scheduler.check_running_transfer(job.clone(), lease))
+            .unwrap();
+
+        let tasks = store.list_transfer_tasks(&job.job_id, job.run_id).unwrap();
+        assert_eq!(tasks.len(), TASKS);
+        for task in tasks {
+            assert_eq!(task.state, TransferTaskState::Running, "{}", task.task_id);
+            assert_eq!(task.attempt_id, 2, "the lost attempt is replaced");
+            assert_eq!(task.retry_count, 1);
+            assert!(task.stale_deadline_at > now);
+        }
     }
 
     #[tokio::test]
