@@ -385,6 +385,8 @@ struct State {
     /// Budget at which goodput reached `max_bandwidth`. Growth stops there
     /// until a window at that budget stays under the cap.
     bandwidth_ceiling: Option<i64>,
+    /// Consecutive windows over `max_bandwidth` with the budget at its floor.
+    over_cap_at_floor: u32,
     /// Quotas reported by workers a previous controller was serving, and until
     /// when further ones still count towards the budget to resume from.
     inherited_bytes: i64,
@@ -424,6 +426,7 @@ impl State {
             conn_backoff: None,
             hold_windows: 0,
             bandwidth_ceiling: None,
+            over_cap_at_floor: 0,
             inherited_bytes: 0,
             inherit_until: None,
             conflict_first: None,
@@ -1123,6 +1126,24 @@ impl State {
             .is_some_and(|ceiling| target >= ceiling)
         {
             self.bandwidth_ceiling = None;
+        }
+        // The budget cannot go below the low end of the range, and one task
+        // always runs: if that alone is over the cap, the cap does not hold.
+        if cap > 0
+            && target <= self.conf.min_bytes
+            && goodput.saturating_mul(10) > cap.saturating_mul(11)
+        {
+            self.over_cap_at_floor += 1;
+            if self.over_cap_at_floor % 30 == 1 {
+                log::warn!(
+                    "transfer concurrency: goodput {} B/s is over max_bandwidth {} B/s with the budget at its floor of {} bytes; lower the low end of inflight_bytes_range or the task size to make the cap hold",
+                    goodput,
+                    cap,
+                    self.conf.min_bytes
+                );
+            }
+        } else {
+            self.over_cap_at_floor = 0;
         }
         self.prober.set_ceiling(if self.hold_windows > 0 {
             target
