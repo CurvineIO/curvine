@@ -31,6 +31,14 @@ pub trait LogStorage: Storage + Clone + Send + Sync + 'static {
 
     fn scan_entries(&self, low: u64, high: u64) -> RaftResult<Vec<Entry>>;
 
+    /// `scan_entries` trimmed as `raft::util::limit_size(_, Some(max_size))`
+    /// would. A store that can stop reading at the budget overrides this.
+    fn scan_entries_limited(&self, low: u64, high: u64, max_size: u64) -> RaftResult<Vec<Entry>> {
+        let mut entries = self.scan_entries(low, high)?;
+        raft::util::limit_size(&mut entries, Some(max_size));
+        Ok(entries)
+    }
+
     /// Set the hard state of raft node, which contains the following information:
     /// 1. current_term, raft record the last recorded term
     /// 2. voted_for, which node is voting for the current term.
@@ -73,6 +81,17 @@ pub trait LogStorage: Storage + Clone + Send + Sync + 'static {
     /// The state machine used to apply snapshots to nodes.
     /// When the node needs to restore state from the snapshot, it calls this method.
     fn apply_snapshot(&self, snapshot: Snapshot) -> RaftResult<()>;
+
+    /// Stores committed entries at or below the index of a snapshot about to
+    /// be installed, without moving the log range. `apply_snapshot` keeps the
+    /// entries a snapshot covers on disk because UFS replay may still owe the
+    /// ones above the snapshot's `ufs_applied`; a member seeded from a peer's
+    /// snapshot has no copy of them and writes them here first.
+    fn put_covered_entries(&self, _entries: &[Entry]) -> RaftResult<()> {
+        Err(crate::raft::RaftError::other(
+            "this log store cannot keep the entries a snapshot covers".into(),
+        ))
+    }
 
     /// Clean up the submitted log entries to reduce storage usage and accelerate state machine replay
     /// When a snapshot is applied by the node, it can use the compact operation to delete old log items that are already included in the snapshot

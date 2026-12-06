@@ -175,6 +175,16 @@ where
         self.log_store.scan_entries(low, high)
     }
 
+    /// `scan_entries` that stops reading once `max_size` bytes are collected.
+    pub fn scan_entries_limited(
+        &self,
+        low: u64,
+        high: u64,
+        max_size: u64,
+    ) -> RaftResult<Vec<Entry>> {
+        self.log_store.scan_entries_limited(low, high, max_size)
+    }
+
     fn check_snapshot_state(&self) -> SnapshotState {
         let (snap_state, failed) = {
             let mut state = self.snap_state.lock().unwrap();

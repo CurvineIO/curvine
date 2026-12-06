@@ -203,8 +203,11 @@ fn recovery_process() {
                             SerdeUtils::serialize(&(format!("k{i}"), format!("v{i}"))).unwrap();
                         rt.block_on(client.send_propose(bytes)).unwrap();
                     }
-                } else if cmd["kind"] == "snapshot" {
-                    let snapshot = rt.block_on(app.create_snapshot()).unwrap();
+                } else if cmd["kind"] == "snapshot" || cmd["kind"] == "snapshot-keep-log" {
+                    let mut snapshot = rt.block_on(app.create_snapshot()).unwrap();
+                    // `start` holds the UFS replay lag recorded in the
+                    // snapshot: the entries above it are not in the checkpoint.
+                    snapshot.fsm_state.ufs_applied.index -= cmd["start"].as_u64().unwrap();
                     let compact = snapshot.fsm_state.compact();
                     log.create_snapshot(snapshot).unwrap();
                     // Compact the store directly (not LogStorage::compact):
@@ -212,22 +215,30 @@ fn recovery_process() {
                     // precondition the recovery assertions need, while the
                     // retention window applied on the production compact path
                     // is covered by unit tests.
-                    log.write().compact(compact).unwrap();
+                    // `snapshot-keep-log` leaves the log whole, so a member
+                    // that cannot use the snapshot can still replicate it.
+                    if cmd["kind"] == "snapshot" {
+                        log.write().compact(compact).unwrap();
+                    }
                 }
                 done = seq;
             }
         }
         let hs = log.hard_state();
-        let snapshot = log
-            .latest_snapshot()
-            .unwrap()
-            .map(|s| SnapshotData::decode(s.data.as_ref()).unwrap());
+        let snapshot = log.latest_snapshot().unwrap().map(|s| {
+            let data = SnapshotData::decode(s.data.as_ref()).unwrap();
+            let (index, ufs) = (s.get_metadata().index, data.fsm_state.ufs_applied.index);
+            // Entries the snapshot covers above its UFS watermark, as UFS
+            // replay would read them.
+            let owed = log.scan_entries(ufs + 1, index + 1).unwrap().len();
+            json!({"node": data.node_id, "dir": data.data_dir(), "index": index, "ufs": ufs, "owed": owed})
+        });
         atomic_json(
             &root.join("status.json"),
             json!({
                 "role": ctl.state::<i8>(), "term": hs.term, "commit": hs.commit,
                 "applied": app.get_fsm_state().applied.index, "first": log.first_index().unwrap(),
-                "snapshot": snapshot.map(|s| json!({"node":s.node_id, "dir":s.data_dir()})),
+                "snapshot": snapshot,
                 "values": app.values(), "done": done,
             }),
         );
@@ -243,7 +254,7 @@ struct Cluster {
 }
 
 impl Cluster {
-    fn new() -> Self {
+    fn new(seed_from_peers: bool) -> Self {
         let root = std::env::temp_dir().join(format!("curvine-1718-rpc-{}", Utils::rand_id()));
         fs::create_dir_all(&root).unwrap();
         // Hold all reservations until every address has been chosen.
@@ -276,6 +287,7 @@ impl Cluster {
                 raft_max_election_ticks: 60,
                 snapshot_interval: "1h".into(),
                 snapshot_entries: 1_000_000,
+                snapshot_seed_from_peers: seed_from_peers,
                 conn_timeout_ms: 500,
                 io_timeout_ms: 2000,
                 ..Default::default()
@@ -372,9 +384,11 @@ impl Drop for Cluster {
     }
 }
 
+// Covers the raft snapshot path (MsgSnapshot from the leader); seeding from a
+// peer snapshot at startup is off here and covered below.
 #[test]
 fn three_process_empty_member_recovery() {
-    let mut c = Cluster::new();
+    let mut c = Cluster::new(false);
     for i in 0..3 {
         c.start(i, false);
     }
@@ -498,4 +512,195 @@ fn three_process_empty_member_recovery() {
         (0..3).all(|i| c.status(i)["values"] == expected)
     });
     assert_eq!(c.status(leader)["term"], term);
+}
+
+// A wiped member installs the leader's snapshot before it starts raft, copies
+// the entries the snapshot still owes to UFS replay, then catches up from the
+// log. The leader's log is compacted, so a member replicating from index 1
+// cannot catch up, and the raft snapshot path would not carry the owed
+// entries: only seeding reaches the end state checked here.
+#[test]
+fn three_process_empty_member_seeds_from_a_peer_snapshot() {
+    const UFS_LAG: u64 = 5;
+    let mut c = Cluster::new(true);
+    for i in 0..3 {
+        c.start(i, false);
+    }
+    c.wait("elect leader", |c| {
+        (0..3).filter(|&i| c.status(i)["role"] == 1).count() == 1
+    });
+    let leader = (0..3).find(|&i| c.status(i)["role"] == 1).unwrap();
+    let victim = (leader + 1) % 3;
+    c.command(leader, "write", 0, 24);
+    c.wait("initial catchup", |c| {
+        (0..3).all(|i| c.status(i)["values"][23] == "v23")
+    });
+    c.command(leader, "snapshot", UFS_LAG, 0);
+    let snapshot = c.status(leader)["snapshot"].clone();
+    let index = snapshot["index"].as_u64().unwrap();
+    assert_eq!(snapshot["ufs"].as_u64().unwrap(), index - UFS_LAG);
+    assert!(
+        c.status(leader)["first"].as_u64().unwrap() > 1,
+        "the log must be compacted"
+    );
+    // Entries after the snapshot, which only the log carries.
+    c.command(leader, "write", 24, 28);
+    let commit = c.status(leader)["commit"].clone();
+    let term = c.status(leader)["term"].clone();
+
+    c.stop(victim);
+    fs::remove_dir_all(c.dir(victim).join("meta")).unwrap();
+    fs::remove_dir_all(c.dir(victim).join("journal")).unwrap();
+    c.start(victim, false);
+    let expected = json!((0..32)
+        .map(|i| (i < 28).then(|| format!("v{i}")))
+        .collect::<Vec<_>>());
+    c.wait("seeded member catches up", |c| {
+        let state = c.status(victim);
+        state["role"] == 2
+            && state["applied"] == commit
+            && state["commit"] == commit
+            && state["values"] == expected
+    });
+    let seeded = c.status(victim)["snapshot"].clone();
+    assert_eq!(seeded["index"].as_u64().unwrap(), index);
+    assert_eq!(seeded["ufs"].as_u64().unwrap(), index - UFS_LAG);
+    assert_eq!(
+        seeded["owed"].as_u64().unwrap(),
+        UFS_LAG,
+        "the entries UFS replay owes must be on the seeded member"
+    );
+    assert_eq!(seeded["node"], (victim + 1) as u64);
+    assert!(seeded["dir"]
+        .as_str()
+        .unwrap()
+        .starts_with(c.dir(victim).to_str().unwrap()));
+    assert!(!c
+        .dir(victim)
+        .join("journal/member-recovery-in-progress")
+        .exists());
+    assert_eq!(c.status(leader)["role"], 1);
+    assert_eq!(c.status(leader)["term"], term);
+
+    c.command(leader, "write", 28, 32);
+    c.wait("writes after seeding", |c| {
+        let expected = json!((0..32).map(|i| format!("v{i}")).collect::<Vec<_>>());
+        (0..3).all(|i| c.status(i)["values"] == expected)
+    });
+
+    // The RPC that served the owed entries, as a peer can call it: the byte
+    // budget is applied to the reply, and an inverted range is refused rather
+    // than reaching the log store.
+    let rt = c.conf[victim].create_runtime();
+    let client = RaftClient::from_conf(rt.clone(), &c.conf[victim]);
+    let peer = (leader + 1) as u64;
+    let (low, high) = (index - UFS_LAG + 1, index + 1);
+    let all = rt
+        .block_on(client.read_entries(peer, low, high, u64::MAX))
+        .unwrap();
+    assert_eq!(
+        all.iter().map(|e| e.index).collect::<Vec<_>>(),
+        (low..high).collect::<Vec<_>>()
+    );
+    let two = (all[0].encoded_len() + all[1].encoded_len()) as u64;
+    let page = rt
+        .block_on(client.read_entries(peer, low, high, two))
+        .unwrap();
+    assert_eq!(page, all[..2]);
+    for (low, high) in [(high, low), (low, low)] {
+        let error = rt
+            .block_on(client.read_entries(peer, low, high, u64::MAX))
+            .unwrap_err();
+        assert!(error.to_string().contains("empty entry range"), "{error}");
+    }
+}
+
+// Seeding fails after the owed entries were copied: the snapshot's files are
+// gone from the member that registered it. The entries written first must not
+// get in the way of what follows: the member, already in member recovery and
+// restarted in the middle of it, replicates the whole log from the leader and
+// leaves recovery.
+#[test]
+fn three_process_failed_seed_falls_back_to_log_replication() {
+    const UFS_LAG: u64 = 5;
+    let mut c = Cluster::new(true);
+    for i in 0..3 {
+        c.start(i, false);
+    }
+    c.wait("elect leader", |c| {
+        (0..3).filter(|&i| c.status(i)["role"] == 1).count() == 1
+    });
+    let leader = (0..3).find(|&i| c.status(i)["role"] == 1).unwrap();
+    let victim = (leader + 1) % 3;
+    c.command(leader, "write", 0, 24);
+    c.wait("initial catchup", |c| {
+        (0..3).all(|i| c.status(i)["values"][23] == "v23")
+    });
+    c.command(leader, "snapshot-keep-log", UFS_LAG, 0);
+    let snapshot = c.status(leader)["snapshot"].clone();
+    assert_eq!(snapshot["owed"].as_u64().unwrap(), UFS_LAG);
+    assert_eq!(c.status(leader)["first"].as_u64().unwrap(), 1);
+    c.command(leader, "write", 24, 28);
+    let commit = c.status(leader)["commit"].clone();
+    let term = c.status(leader)["term"].clone();
+
+    c.stop(victim);
+    fs::remove_dir_all(c.dir(victim).join("meta")).unwrap();
+    fs::remove_dir_all(c.dir(victim).join("journal")).unwrap();
+    // The leader still reports the snapshot, but can no longer serve it.
+    fs::remove_dir_all(snapshot["dir"].as_str().unwrap()).unwrap();
+    c.start(victim, false);
+    // Recovery was not requested in the configuration: only a seeding attempt
+    // that found the leader's snapshot writes the marker.
+    c.wait("seeding enters member recovery", |c| {
+        c.dir(victim)
+            .join("journal/member-recovery-in-progress")
+            .exists()
+    });
+    assert!(c.status(victim).is_null(), "raft must not have started");
+    // Kill the member while it retries, and read its store: the owed entries
+    // are already there, outside any log range, and no snapshot is registered.
+    std::thread::sleep(Duration::from_secs(2));
+    c.stop(victim);
+    {
+        let store = RocksLogStorage::from_conf(&c.conf[victim], false);
+        let (index, ufs) = (
+            snapshot["index"].as_u64().unwrap(),
+            snapshot["ufs"].as_u64().unwrap(),
+        );
+        assert_eq!(
+            store.scan_entries(ufs + 1, index + 1).unwrap().len() as u64,
+            UFS_LAG,
+            "the owed entries are copied before the snapshot is downloaded"
+        );
+        assert_eq!(store.last_index().unwrap(), 0);
+        assert!(store.latest_snapshot().unwrap().is_none());
+    }
+    // The restart finds those entries and the marker, and still gets through.
+    c.start(victim, false);
+    let expected = json!((0..32)
+        .map(|i| (i < 28).then(|| format!("v{i}")))
+        .collect::<Vec<_>>());
+    c.wait("member catches up from the log", |c| {
+        let state = c.status(victim);
+        state["role"] == 2
+            && state["applied"] == commit
+            && state["commit"] == commit
+            && state["values"] == expected
+    });
+    let state = c.status(victim);
+    assert!(state["snapshot"].is_null(), "seeding must have given up");
+    assert_eq!(state["first"].as_u64().unwrap(), 1);
+    assert!(!c
+        .dir(victim)
+        .join("journal/member-recovery-in-progress")
+        .exists());
+    assert_eq!(c.status(leader)["role"], 1);
+    assert_eq!(c.status(leader)["term"], term);
+
+    c.command(leader, "write", 28, 32);
+    c.wait("writes after fallback", |c| {
+        let expected = json!((0..32).map(|i| format!("v{i}")).collect::<Vec<_>>());
+        (0..3).all(|i| c.status(i)["values"] == expected)
+    });
 }

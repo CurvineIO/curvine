@@ -22,7 +22,7 @@ use curvine_rpc::client::{ClientConf, ClusterConnector, RpcClient};
 use curvine_rpc::message::{Builder, Message, RefMessage};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use prost::Message as PMessage;
-use raft::eraftpb::ConfChange;
+use raft::eraftpb::{ConfChange, Entry, Snapshot};
 use std::sync::Arc;
 
 /// Raft message processing client.
@@ -188,6 +188,36 @@ impl RaftClient {
             Ok(rep.accepted)
         };
         self.rt.block_on(fut)
+    }
+
+    /// The latest snapshot registered on peer `id`, without retries. A peer
+    /// that predates this RPC answers with an error.
+    pub async fn latest_snapshot(&self, id: u64) -> RaftResult<Option<Snapshot>> {
+        let msg = Builder::new_rpc(RaftCode::LatestSnapshot)
+            .proto_header(LatestSnapshotRequest {})
+            .build();
+        let rep: LatestSnapshotResponse = self.timeout_rpc(id, msg).await.map_err(|(_, e)| e)?;
+        Ok(rep.snapshot)
+    }
+
+    /// Committed entries in `[low, high)` read from peer `id`; see
+    /// `ReadEntriesRequest`.
+    pub async fn read_entries(
+        &self,
+        id: u64,
+        low: u64,
+        high: u64,
+        max_size: u64,
+    ) -> RaftResult<Vec<Entry>> {
+        let msg = Builder::new_rpc(RaftCode::ReadEntries)
+            .proto_header(ReadEntriesRequest {
+                low,
+                high,
+                max_size,
+            })
+            .build();
+        let rep: ReadEntriesResponse = self.timeout_rpc(id, msg).await.map_err(|(_, e)| e)?;
+        Ok(rep.entries)
     }
 
     pub fn get_addr_string(&self, id: u64) -> String {
