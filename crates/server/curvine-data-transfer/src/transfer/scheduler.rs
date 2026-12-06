@@ -986,21 +986,25 @@ where
         let worker_ids: Vec<u32> = workers.iter().map(|worker| worker.worker_id()).collect();
         let mut blocked: Option<BlockReason> = None;
         let mut share_spent = false;
-        let mut uncontrolled = false;
+        let mut uncontrolled = match controlled {
+            Some(_) => self.planner.task_prices_differ(job.kind)?,
+            None => false,
+        };
         let mut placements: Vec<(TransferTaskRecord, WorkerInfo, Option<TaskPrice>)> =
             Vec::with_capacity(tasks.len());
         for task in tasks {
             // Once the budget has stopped this job, the rest of the batch
-            // stays Pending without being priced. A job's tasks share one
-            // mount, so they are controlled or not together; only a batch
-            // that has shown otherwise is looked at task by task.
+            // stays Pending without being priced. Tasks of a load or an
+            // export share one mount, so they are controlled or not together;
+            // only a planner that prices some of its tasks, or a batch that
+            // has shown otherwise, is looked at task by task.
             if controlled.is_some() && (blocked.is_some() || share_spent) && !uncontrolled {
                 continue;
             }
             let Some((controller, price)) =
                 controlled.and_then(|(controller, pricer)| Some((controller, pricer(&task)?)))
             else {
-                uncontrolled = controlled.is_some();
+                uncontrolled |= controlled.is_some();
                 placements.push((task, self.choose_worker(&workers), None));
                 continue;
             };
@@ -3000,6 +3004,10 @@ mod tests {
                 worker.transfer_capabilities =
                     curvine_model::ProtoUtils::transfer_capabilities_from_heartbeat(&heartbeat);
                 worker
+                    .transfer_capabilities
+                    .task_types
+                    .push(TransferKind::Resync);
+                worker
             })
             .collect();
         let mount = MountInfo {
@@ -3098,11 +3106,11 @@ mod tests {
             .expect("a load from s3 crosses the egress");
         assert!(price.bytes > 0 && price.streams > 0);
 
-        // A budget of exactly three tasks, two workers in the ledger.
-        let new_controller = || {
+        // Two workers in the ledger.
+        let controller_with = |min_bytes: i64| {
             let controller = Arc::new(ConcurrencyController::new(
                 ControllerConf {
-                    min_bytes: 3 * price.bytes,
+                    min_bytes,
                     max_bytes: 100 * price.bytes,
                     ..ControllerConf::default()
                 },
@@ -3122,6 +3130,8 @@ mod tests {
             }
             controller
         };
+        // A budget of exactly three tasks.
+        let new_controller = || controller_with(3 * price.bytes);
         let lease = test_lease(&job);
         let scheduler_with = |controller: &Arc<ConcurrencyController>| {
             TransferScheduler::new(
@@ -3217,5 +3227,153 @@ mod tests {
             .unwrap();
         assert_eq!(started, 6);
         assert!(pending().is_empty());
+
+        // A resync that loads the entries it creates: those tasks are priced
+        // like a load, the metadata tasks next to them are not priced at all.
+        let mut resync = job.clone();
+        resync.job_key = "budget-resync".to_string();
+        resync.job_id = "budget-resync-job".to_string();
+        resync.client_request_id = "budget-resync-request".to_string();
+        resync.kind = TransferKind::Resync;
+        resync.source_path = "s3://bucket/tree".to_string();
+        resync.target_path = "cv://mnt/tree".to_string();
+        resync.command_json = serde_json::to_string(
+            &curvine_model::TransferCommand::resync(
+                resync.source_path.clone(),
+                resync.target_path.clone(),
+                false,
+                "test",
+            )
+            .with_load(true),
+        )
+        .unwrap();
+        store.create_or_get_by_request_id(resync.clone()).unwrap();
+        let resync_plan = |load| {
+            serde_json::to_string(&curvine_model::ResyncTaskPlan {
+                ufs: FileStatus {
+                    len: 64 * 1024 * 1024 * 1024,
+                    ..Default::default()
+                },
+                cv: None,
+                refuse: None,
+                load,
+            })
+            .unwrap()
+        };
+        // The loading tasks come first, so a stopped budget meets them first.
+        store
+            .insert_tasks(
+                [true, true, false, false]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, load)| TransferTaskRecord {
+                        job_id: resync.job_id.clone(),
+                        run_id: resync.run_id,
+                        task_id: format!("resync-{index}"),
+                        attempt_id: 0,
+                        spec_blob: Vec::new(),
+                        result_json: String::new(),
+                        source_path: format!("s3://bucket/tree/{index}"),
+                        target_path: format!("cv://mnt/tree/{index}"),
+                        worker_id: 0,
+                        worker_session_id: String::new(),
+                        source_read_plan_json: resync_plan(load),
+                        report_target_json: String::new(),
+                        state: TransferTaskState::Pending,
+                        progress: TransferProgress::default(),
+                        retry_count: 0,
+                        attempt_started_at: 0,
+                        last_report_at: 0,
+                        stale_deadline_at: 0,
+                        updated_at: now,
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        let resync_pending = || {
+            store
+                .claim_pending_tasks(&resync.job_id, resync.run_id, 100)
+                .unwrap()
+        };
+        let resync_pricer = planner.prepare_task_pricer(&resync).unwrap().unwrap();
+        let prices: Vec<_> = resync_pending().iter().map(&resync_pricer).collect();
+        let load_price = prices[0].expect("a loading resync task crosses the egress");
+        assert_eq!(prices[1], Some(load_price));
+        assert_eq!(&prices[2..], &[None, None]);
+
+        // The worker decides from the payload it receives, and must reach the
+        // same verdict and the same price for every task.
+        let build_payload = planner.prepare_task_payload(&resync).unwrap();
+        for (task, price) in resync_pending().iter().zip(&prices) {
+            let request = build_payload(&crate::transfer::TaskDispatchContext {
+                task,
+                worker: &workers[0],
+                attempt_id: 1,
+                now_ms: now,
+                report_endpoints: &[],
+            })
+            .unwrap();
+            let received: curvine_model::TransferTaskInfo =
+                curvine_runtime::common::SerdeUtils::deserialize(&request.task_command).unwrap();
+            let on_worker = (crate::worker::task::ResyncPlugin::loads_data(&received)
+                && crate::concurrency::task_uses_egress(&received))
+            .then(|| crate::concurrency::task_price(&received));
+            assert_eq!(on_worker, *price, "task {}", task.task_id);
+        }
+
+        // Without `--load` the job has nothing to price.
+        let mut plain = resync.clone();
+        plain.command_json = serde_json::to_string(&curvine_model::TransferCommand::resync(
+            resync.source_path.clone(),
+            resync.target_path.clone(),
+            false,
+            "test",
+        ))
+        .unwrap();
+        assert!(planner.prepare_task_pricer(&plain).unwrap().is_none());
+
+        // Paused, the budget holds the loading tasks; the metadata tasks
+        // behind them still go out.
+        let resync_lease = test_lease(&resync);
+        let controller = controller_with(2 * load_price.bytes);
+        controller.update_limits(crate::concurrency::LimitsUpdate {
+            paused: Some(true),
+            ..Default::default()
+        });
+        let scheduler = scheduler_with(&controller);
+        let started = rt
+            .block_on(scheduler.dispatch_batch(
+                &resync,
+                &resync_lease,
+                resync_pending(),
+                &mut DispatchPass::default(),
+            ))
+            .unwrap();
+        assert_eq!(started, 2);
+        let held: Vec<_> = resync_pending()
+            .into_iter()
+            .map(|task| task.task_id)
+            .collect();
+        assert_eq!(held, ["resync-0", "resync-1"]);
+        assert_eq!(
+            controller.headroom_bytes(Instant::now()),
+            2 * load_price.bytes
+        );
+
+        // Resumed, they are charged to the budget like any load.
+        controller.update_limits(crate::concurrency::LimitsUpdate {
+            paused: Some(false),
+            ..Default::default()
+        });
+        let started = rt
+            .block_on(scheduler.dispatch_batch(
+                &resync,
+                &resync_lease,
+                resync_pending(),
+                &mut DispatchPass::default(),
+            ))
+            .unwrap();
+        assert_eq!(started, 2);
+        assert_eq!(controller.headroom_bytes(Instant::now()), 0);
     }
 }

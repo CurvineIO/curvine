@@ -1,6 +1,6 @@
 # Cluster-wide transfer concurrency
 
-`[transfer.global_adaptive_concurrency]` gives load and export one in-flight budget for the whole cluster instead of one per worker. Use it when the cluster reaches its UFS through a shared bottleneck: a single egress gateway or NAT, a link with a fixed bandwidth, an object store that throttles per account.
+`[transfer.global_adaptive_concurrency]` gives the tasks that copy data to or from a UFS (load, export, and the entries a mount resync loads) one in-flight budget for the whole cluster instead of one per worker. Use it when the cluster reaches its UFS through a shared bottleneck: a single egress gateway or NAT, a link with a fixed bandwidth, an object store that throttles per account.
 
 Without it, every worker sizes its own concurrency (`[job.adaptive_concurrency]`, or the fixed `worker_max_concurrent_tasks`). That works when each worker has its own path to the UFS. Behind a shared bottleneck it does not: the gain one worker measures after growing is share taken from the others, so every worker grows, total goodput stays where it was, and each stream gets slower. The minimum is also per worker, so the cluster's floor is `workers x min` whatever the egress can carry.
 
@@ -108,8 +108,8 @@ A budget that never moves while `app_limited` windows accumulate is not stuck: s
 
 ## What it does not control
 
-Only load and export tasks pass the budget. A FUSE or SDK client that reads through to the UFS on a cache miss uses the same egress and is not counted. Leave it room with `max_bandwidth`. The listing a job does while it is planned is not counted either.
+Only tasks that copy data across the egress pass the budget: the tasks of a load or an export, and the entries a mount resync loads (`cv mount resync --load`). An entry a resync loads is copied, and priced, with the built-in read defaults rather than the `[job]` copy tuning a load job gets. A FUSE or SDK client that reads through to the UFS on a cache miss uses the same egress and is not counted. Leave it room with `max_bandwidth`. The listing a job does while it is planned is not counted either.
 
-A mount resync job is outside the budget, including the files `cv mount resync --load` copies from the UFS. Those copies are bounded only by each worker's task count limits (`worker_max_concurrent_tasks` and `worker_task_class_limits`), are not held by `--pause`, and their retried requests still count towards the congestion signal. Load a large tree with a load job instead.
+A resync task that only reconciles metadata holds nothing in flight and is dispatched whatever the budget; `--pause` does not hold it. In a resync with `--load`, a batch the budget stops is still searched for such tasks, but metadata tasks queued behind a full batch of waiting loads wait with them.
 
 `max_connections` counts requests in flight. HTTP connections a worker keeps idle in its pool also occupy a NAT table until they time out, so set the cap with some margin below what the gateway can track.
