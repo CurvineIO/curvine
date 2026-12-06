@@ -403,7 +403,7 @@ mod tests {
 
         assert_eq!(names(&children), vec!["a.txt", "b", "c", "d"]);
         assert_eq!(children.len(), 4);
-        assert!(children.get_child("a.txt").unwrap().is_file_entry());
+        assert!(!children.get_child("a.txt").unwrap().is_dir());
 
         let dir_ids: Vec<_> = dirs.iter().map(|ptr| ptr.as_ref().id()).collect();
         assert_eq!(dir_ids, vec![11, 13]);
