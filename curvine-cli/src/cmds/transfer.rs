@@ -197,7 +197,7 @@ pub struct TransferConcurrencyCommand {
     #[arg(long)]
     max_inflight_bytes: Option<String>,
 
-    /// Stop dispatching tasks that cross the shared egress
+    /// Stop dispatching tasks under the budget
     #[arg(long, conflicts_with = "resume")]
     pause: bool,
 
