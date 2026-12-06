@@ -33,7 +33,8 @@ use curvine_model::{
 use curvine_proto::SubmitTaskRequest;
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::RpcRuntime;
-use futures::stream::{self, Stream, StreamExt, TryStreamExt};
+use futures::future;
+use futures::stream::{self, Stream, StreamExt};
 use log::{debug, error, info, warn};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -1510,10 +1511,13 @@ type PreparedDispatch = (TaskAttemptStart, PreparedSubmit);
 /// unanswered and at most one chunk of started attempts waits for a submit
 /// slot.
 ///
-/// An attempt whose submit is never sent, because a later error drops the
-/// stream or the process stops, stays Running without reports. The
-/// stale-attempt check requeues it once its stale deadline passes, as it does
-/// for a submit that was lost on the way to the worker.
+/// A failure, be it a task that cannot be prepared, a start that fails or a
+/// worker answer that cannot be settled, stops new attempts from starting.
+/// The attempts that are already Running still get their submits sent and
+/// settled before the first failure is returned: dropping them would leave
+/// each one Running without a worker until its stale deadline, at the cost of
+/// a retry. Only a scheduler that stops in between leaves such an attempt,
+/// and the stale-attempt check requeues it like a submit lost on the way.
 async fn dispatch_prepared<S>(
     store: &S,
     limit: usize,
@@ -1522,46 +1526,74 @@ async fn dispatch_prepared<S>(
 where
     S: TransferStore,
 {
-    prepared
+    let failure = Mutex::new(None);
+    let accepted = prepared
+        .take_while(|_| future::ready(failure.lock().is_none()))
         .ready_chunks(limit)
-        .map(|chunk| start_chunk(store, chunk))
-        .map_ok(|submits| stream::iter(submits.into_iter().map(Ok::<_, FsError>)))
-        .try_flatten()
-        .map_ok(|submit| submit_started(store, submit))
-        .try_buffer_unordered(limit)
-        .try_fold(0usize, |accepted, task_accepted| async move {
-            Ok(accepted + usize::from(task_accepted))
+        .flat_map(|chunk| stream::iter(start_chunk(store, chunk, &failure)))
+        .map(|submit| submit_started(store, submit))
+        .buffer_unordered(limit)
+        .fold(0usize, |accepted, settled| {
+            future::ready(match settled {
+                Ok(task_accepted) => accepted + usize::from(task_accepted),
+                Err(err) => {
+                    record_dispatch_failure(&failure, err);
+                    accepted
+                }
+            })
         })
-        .await
+        .await;
+    match failure.into_inner() {
+        Some(err) => Err(err),
+        None => Ok(accepted),
+    }
+}
+
+/// Keep the first failure of a dispatch pass.
+fn record_dispatch_failure(failure: &Mutex<Option<FsError>>, err: FsError) {
+    failure.lock().get_or_insert(err);
 }
 
 /// Start the attempts of one chunk in one store call and return the tasks
-/// whose attempt started. A task that failed to prepare fails the chunk before
-/// any of its attempts starts.
+/// whose attempt started. Nothing of a chunk is committed before that call, so
+/// a chunk that meets a failed dispatch, or holds a task that failed to
+/// prepare, starts no attempt at all.
 fn start_chunk<S>(
     store: &S,
     chunk: Vec<FsResult<Option<PreparedDispatch>>>,
-) -> FsResult<Vec<PreparedSubmit>>
+    failure: &Mutex<Option<FsError>>,
+) -> Vec<PreparedSubmit>
 where
     S: TransferStore,
 {
     let mut starts = Vec::with_capacity(chunk.len());
     let mut submits = Vec::with_capacity(chunk.len());
     for prepared in chunk {
-        if let Some((start, submit)) = prepared? {
-            starts.push(start);
-            submits.push(submit);
+        match prepared {
+            Ok(Some((start, submit))) => {
+                starts.push(start);
+                submits.push(submit);
+            }
+            Ok(None) => {}
+            Err(err) => record_dispatch_failure(failure, err),
         }
     }
-    if starts.is_empty() {
-        return Ok(submits);
+    if starts.is_empty() || failure.lock().is_some() {
+        return Vec::new();
     }
-    let started = store.start_task_attempts(starts)?;
-    Ok(submits
+    let started = store.start_task_attempts(starts);
+    submits
         .into_iter()
         .zip(started)
-        .filter_map(|(submit, started)| started.then_some(submit))
-        .collect())
+        .filter_map(|(submit, started)| match started {
+            Ok(true) => Some(submit),
+            Ok(false) => None,
+            Err(err) => {
+                record_dispatch_failure(failure, err);
+                None
+            }
+        })
+        .collect()
 }
 
 /// Connect the task's worker and build its payload and attempt start. `None`
@@ -2718,8 +2750,8 @@ mod tests {
     }
 
     /// A Running job with Pending tasks and four live workers that share one
-    /// RPC endpoint. The endpoint accepts every submit and knows no task when
-    /// it is probed, like a worker that never received the submit.
+    /// RPC endpoint. The endpoint either accepts every submit or rejects it
+    /// for lack of queue room.
     struct DispatchFixture {
         rt: Arc<AsyncRuntime>,
         scheduler: TransferScheduler<MemoryTransferStore>,
@@ -2729,49 +2761,43 @@ mod tests {
         _listener: curvine_rpc::server::ServerStateListener,
     }
 
-    fn dispatch_fixture(tasks: usize) -> DispatchFixture {
+    fn dispatch_fixture(tasks: usize, accept: bool) -> DispatchFixture {
         use crate::transfer::cluster_cache::ClusterSnapshot;
-        use curvine_fs_api::RpcCode;
         use curvine_model::{MountInfo, WorkerStatus};
         use curvine_net::net::NetUtils;
-        use curvine_proto::{QueryTransferTaskResponse, SubmitTaskResponse};
+        use curvine_proto::{SubmitTaskRequest, SubmitTaskResponse};
         use curvine_rpc::handler::{HandlerService, MessageHandler};
         use curvine_rpc::message::{Message, MessageBuilder};
         use curvine_rpc::server::{RpcServer, ServerConf};
 
-        struct Worker;
+        struct Worker(bool);
 
         impl MessageHandler for Worker {
             type Error = FsError;
 
             fn handle(&self, msg: &Message) -> FsResult<Message> {
-                let response = match RpcCode::from(msg.code()) {
-                    RpcCode::SubmitTask => MessageBuilder::success_with_header(
-                        msg,
-                        SubmitTaskResponse {
-                            task_id: String::new(),
-                            accepted: Some(true),
-                            reject_reason: None,
-                            retryable: None,
-                            unsupported_kind: None,
-                        },
-                    ),
-                    _ => MessageBuilder::success_with_header(
-                        msg,
-                        QueryTransferTaskResponse::default(),
-                    ),
-                };
-                Ok(response.build())
+                let _: SubmitTaskRequest = msg.parse_header()?;
+                Ok(MessageBuilder::success_with_header(
+                    msg,
+                    SubmitTaskResponse {
+                        task_id: String::new(),
+                        accepted: Some(self.0),
+                        reject_reason: (!self.0).then(|| "queue full".to_string()),
+                        retryable: Some(!self.0),
+                        unsupported_kind: None,
+                    },
+                )
+                .build())
             }
         }
 
-        struct WorkerService;
+        struct WorkerService(bool);
 
         impl HandlerService for WorkerService {
             type Item = Worker;
 
             fn get_message_handler(&self, _: Option<curvine_net::net::ConnState>) -> Self::Item {
-                Worker
+                Worker(self.0)
             }
         }
 
@@ -2780,7 +2806,8 @@ mod tests {
         let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
         server_conf.io_threads = 1;
         server_conf.worker_threads = 1;
-        let mut listener = RpcServer::with_rt(rt.clone(), server_conf, WorkerService).start();
+        let service = WorkerService(accept);
+        let mut listener = RpcServer::with_rt(rt.clone(), server_conf, service).start();
         rt.block_on(listener.wait_running()).unwrap();
 
         let mut conf = ClusterConf::default();
@@ -2885,7 +2912,7 @@ mod tests {
     fn batched_attempt_start_keeps_each_task_on_its_own_worker() {
         const TASKS: usize = 11;
         const FINISHED: usize = 5;
-        let fixture = dispatch_fixture(TASKS);
+        let fixture = dispatch_fixture(TASKS, true);
         let (store, job) = (&fixture.store, &fixture.job);
         let claimed = store
             .claim_pending_tasks(&job.job_id, job.run_id, TASKS)
@@ -2949,47 +2976,66 @@ mod tests {
     }
 
     #[test]
-    fn an_attempt_whose_submit_was_never_sent_is_dispatched_again() {
-        const TASKS: usize = 3;
-        let fixture = dispatch_fixture(TASKS);
-        let (store, job) = (&fixture.store, &fixture.job);
+    fn a_failed_dispatch_still_settles_the_attempts_it_started() {
+        const TASKS: usize = 4;
+        // Every submit is rejected, so a settled attempt is back to Pending
+        // while an abandoned one would stay Running.
+        let fixture = dispatch_fixture(TASKS, false);
+        let (store, job, scheduler) = (&fixture.store, &fixture.job, &fixture.scheduler);
         let lease = test_lease(job);
-        let worker = &fixture.workers[0];
-        // The attempts are Running in the store, but the scheduler stopped
-        // before any submit reached the worker, and their stale deadline passed.
-        let now = now_ms();
-        let starts = store
+        let build_payload = scheduler.planner.prepare_task_payload(job).unwrap();
+        let claimed = store
             .claim_pending_tasks(&job.job_id, job.run_id, TASKS)
-            .unwrap()
+            .unwrap();
+        let ready: Vec<_> = claimed
             .into_iter()
-            .map(|task| TaskAttemptStart {
-                job_id: task.job_id,
-                run_id: task.run_id,
-                owner: lease.owner.clone(),
-                lease_epoch: lease.lease_epoch,
-                task_id: task.task_id,
-                attempt_id: 1,
-                worker_id: worker.worker_id(),
-                worker_session_id: worker.worker_session_id.clone(),
-                report_target_json: "[]".to_string(),
-                now_ms: now - 10,
-                stale_deadline_at: now - 1,
+            .zip(&fixture.workers)
+            .map(|(task, worker)| {
+                fixture.rt.block_on(prepare_dispatch(DispatchTaskRequest {
+                    factory: scheduler.factory.clone(),
+                    cache: scheduler.cache.clone(),
+                    build_payload: &build_payload,
+                    kind: job.kind,
+                    owner: lease.owner.clone(),
+                    lease_epoch: lease.lease_epoch,
+                    task,
+                    worker: worker.clone(),
+                    report_endpoints: Vec::new(),
+                    task_stale_timeout_ms: 60_000,
+                }))
             })
             .collect();
-        assert_eq!(store.start_task_attempts(starts).unwrap(), [true; TASKS]);
+        assert!(ready.iter().all(|task| matches!(task, Ok(Some(_)))));
+        // The failing task becomes ready one poll after the others, so the
+        // others form a chunk whose attempts are committed before the failure.
+        let mut polled = false;
+        let failing = future::poll_fn(move |cx| {
+            if polled {
+                return std::task::Poll::Ready(Err(FsError::common("payload cannot be built")));
+            }
+            polled = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        });
+        let prepared = stream::iter(ready).chain(stream::once(failing));
 
-        fixture
-            .rt
-            .block_on(fixture.scheduler.check_running_transfer(job.clone(), lease))
-            .unwrap();
+        let dispatched =
+            fixture
+                .rt
+                .block_on(dispatch_prepared(store.as_ref(), 2 * TASKS, prepared));
 
+        let err = dispatched.unwrap_err();
+        assert!(err.to_string().contains("payload cannot be built"));
         let tasks = store.list_transfer_tasks(&job.job_id, job.run_id).unwrap();
         assert_eq!(tasks.len(), TASKS);
         for task in tasks {
-            assert_eq!(task.state, TransferTaskState::Running, "{}", task.task_id);
-            assert_eq!(task.attempt_id, 2, "the lost attempt is replaced");
-            assert_eq!(task.retry_count, 1);
-            assert!(task.stale_deadline_at > now);
+            assert_eq!(task.attempt_id, 1, "{} started", task.task_id);
+            assert_eq!(
+                task.state,
+                TransferTaskState::Pending,
+                "{} was submitted and its rejection settled",
+                task.task_id
+            );
         }
     }
 

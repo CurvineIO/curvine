@@ -822,8 +822,8 @@ impl TransferStore for TransferStoreBackend {
         })
     }
 
-    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> FsResult<Vec<bool>> {
-        self.record_store_operation("start_task_attempts", || match self {
+    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> Vec<FsResult<bool>> {
+        self.record_store_batch("start_task_attempts", || match self {
             Self::Memory(store) => store.start_task_attempts(starts),
             #[cfg(feature = "transfer-store-sqlite")]
             Self::Sqlite(store) => store.start_task_attempts(starts),
@@ -834,9 +834,20 @@ impl TransferStore for TransferStoreBackend {
         })
     }
 
+    fn report_batch_size(&self) -> usize {
+        match self {
+            Self::Memory(store) => store.report_batch_size(),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.report_batch_size(),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.report_batch_size(),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.report_batch_size(),
+        }
+    }
+
     fn update_task_reports(&self, reports: Vec<TransferTaskReport>) -> Vec<FsResult<bool>> {
-        let start = Instant::now();
-        let results = match self {
+        self.record_store_batch("update_task_reports", || match self {
             Self::Memory(store) => store.update_task_reports(reports),
             #[cfg(feature = "transfer-store-sqlite")]
             Self::Sqlite(store) => store.update_task_reports(reports),
@@ -844,27 +855,7 @@ impl TransferStore for TransferStoreBackend {
             Self::Mysql(store) => store.update_task_reports(reports),
             #[cfg(feature = "transfer-store-postgres")]
             Self::Postgres(store) => store.update_task_reports(reports),
-        };
-        if let Ok(metrics) = TransferMetrics::get() {
-            let backend = self.backend_label();
-            let operation = "update_task_reports";
-            metrics.observe_store_operation(
-                backend,
-                operation,
-                if results.iter().all(Result::is_ok) {
-                    "success"
-                } else {
-                    "error"
-                },
-                start.elapsed().as_micros(),
-            );
-            if results.iter().any(is_store_unavailable_result) {
-                metrics.record_store_unavailable(backend, operation);
-            } else {
-                metrics.record_store_available(backend);
-            }
-        }
-        results
+        })
     }
 }
 
@@ -914,6 +905,36 @@ impl TransferStoreBackend {
             }
         }
         result
+    }
+
+    /// `record_store_operation` for an operation that answers each item of a
+    /// batch: one observation per call, failed when any item failed.
+    fn record_store_batch<T>(
+        &self,
+        operation: &'static str,
+        f: impl FnOnce() -> Vec<FsResult<T>>,
+    ) -> Vec<FsResult<T>> {
+        let start = Instant::now();
+        let results = f();
+        if let Ok(metrics) = TransferMetrics::get() {
+            let backend = self.backend_label();
+            metrics.observe_store_operation(
+                backend,
+                operation,
+                if results.iter().all(Result::is_ok) {
+                    "success"
+                } else {
+                    "error"
+                },
+                start.elapsed().as_micros(),
+            );
+            if results.iter().any(is_store_unavailable_result) {
+                metrics.record_store_unavailable(backend, operation);
+            } else {
+                metrics.record_store_available(backend);
+            }
+        }
+        results
     }
 }
 
