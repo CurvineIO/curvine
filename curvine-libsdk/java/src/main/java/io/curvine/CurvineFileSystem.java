@@ -436,6 +436,30 @@ public class CurvineFileSystem extends FileSystem {
     }
 
     /**
+     * Expands a glob pattern server-side and returns the matched entries
+     * (Hadoop's {@code globStatus} contract backed by the {@code GlobStatus}
+     * RPC, so clients do not need to list the whole parent directory to
+     * filter locally). A literal path behaves like {@link #listStatus(Path)}.
+     */
+    @Override
+    public FileStatus[] globStatus(Path pathPattern) throws IOException {
+        if (statistics != null) {
+            statistics.incrementReadOps(1);
+        }
+
+        String pattern = formatPath(pathPattern);
+        byte[] bytes = libFs.globStatus(pattern);
+        ListStatusResponse proto = ListStatusResponse.parseFrom(bytes);
+        FileStatus[] statuses = new FileStatus[proto.getStatusesList().size()];
+        for (int i = 0; i < statuses.length; i++) {
+            // Glob matches carry their own full path; the pattern is not a
+            // parent directory.
+            statuses[i] = toHadoop(proto.getStatuses(i), new Path(proto.getStatuses(i).getPath()));
+        }
+        return statuses;
+    }
+
+    /**
      * Update file or directory attributes using the native {@code set_attr} RPC.
      *
      * @return updated Hadoop {@link FileStatus} for the target path
