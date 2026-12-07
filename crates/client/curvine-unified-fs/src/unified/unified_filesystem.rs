@@ -109,6 +109,7 @@ pub struct UnifiedFileSystem {
     mount_cache: Arc<MountCache>,
     enable_unified: bool,
     enable_read_ufs: bool,
+    disable_fallback_read_ufs: bool,
     audit_logging_enabled: bool,
     async_cache_pending: AsyncCachePending,
     metrics: &'static ClientMetrics,
@@ -133,6 +134,7 @@ impl UnifiedFileSystem {
         let update_interval_ms = conf.client.mount_update_ttl_ms;
         let enable_unified = conf.client.enable_unified_fs;
         let enable_read_ufs = conf.client.enable_rust_read_ufs;
+        let disable_fallback_read_ufs = conf.client.disable_rust_fallback_read_ufs;
         let audit_logging_enabled = conf.client.audit_logging_enabled;
         let async_cache_pending_capacity = conf.transfer.client_pending_queue_size();
         let async_cache_submit_concurrency = conf.transfer.client_submit_concurrency();
@@ -143,6 +145,7 @@ impl UnifiedFileSystem {
             mount_cache: Arc::new(MountCache::new(update_interval_ms)),
             enable_unified,
             enable_read_ufs,
+            disable_fallback_read_ufs,
             audit_logging_enabled,
             async_cache_pending: AsyncCachePending::new(
                 async_cache_pending_capacity,
@@ -569,18 +572,18 @@ impl UnifiedFileSystem {
         }
     }
 
-    /// Wraps a cache-hit reader. With `enable_rust_read_ufs=false` Rust must not read the
-    /// UFS at all, so the hit is served by a plain Curvine reader: the UFS client is not
-    /// created (a hit must not depend on a UFS backend being compiled in) and a worker
-    /// failure is returned to the caller instead of being retried against the UFS, leaving
-    /// any fallback to the caller (e.g. the Java proxy filesystems).
+    /// Wraps a cache-hit reader. With `disable_rust_fallback_read_ufs` (set by the Java proxy
+    /// filesystems, which fall back to the native UFS client themselves) the hit is served by
+    /// a plain Curvine reader: the UFS client is not created (a hit must not depend on a UFS
+    /// backend being compiled in) and a worker failure is returned to the caller instead of
+    /// being retried against the UFS.
     fn cache_hit_reader(
         &self,
         cv_reader: FsReader,
         ufs_path: &Path,
         mount: &MountValue,
     ) -> FsResult<UnifiedReader> {
-        if !self.enable_read_ufs {
+        if self.disable_fallback_read_ufs {
             return Ok(UnifiedReader::Cv(cv_reader));
         }
         Ok(UnifiedReader::Fallback(FallbackFsReader::new(

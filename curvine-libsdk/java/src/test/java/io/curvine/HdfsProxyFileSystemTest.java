@@ -190,7 +190,52 @@ public class HdfsProxyFileSystemTest {
         assertEquals(1, fs.mountInfoLookups);
     }
 
-    /** Reads past the injected Curvine failure and expects that error, not UFS bytes. */
+    @Test
+    public void unmountDuringReadRefusesMidStreamFallback() throws Exception {
+        // The mount the stream was opened from is gone, so its mode (possibly FsMode) is
+        // unknown and the UFS copy cannot be shown to match the bytes already returned.
+        FakeCurvineFs fs = new FakeCurvineFs(true);
+        fs.failReadAt = 4;
+        fs.writeType = null;
+        assertMidStreamFailureSurfaces(CurvineProxyOpener.tryOpen(
+                fs, new Path(UFS_ROOT + "/a"), 4096, failingUfs()), null);
+        assertEquals(1, fs.mountInfoLookups);
+    }
+
+    @Test
+    public void fsModeFirstReadFailureFallsBackToUfs() throws Exception {
+        // Open succeeded but the first read fails before Curvine returned any bytes: reading
+        // the whole file from HDFS cannot mix versions, so no mount lookup is needed.
+        FakeCurvineFs fs = new FakeCurvineFs(true);
+        fs.failReadAt = 0;
+        fs.writeType = WriteTypeProto.WRITE_TYPE_PROTO_FS_MODE;
+        FSDataInputStream in = CurvineProxyOpener.tryOpen(fs, new Path(UFS_ROOT + "/a"), 4096,
+                () -> new FSDataInputStream(new BytesInputStream(UFS_DATA, -1)));
+
+        assertArrayEquals(UFS_DATA, readAll(in));
+        assertEquals(0, fs.mountInfoLookups);
+    }
+
+    @Test
+    public void fsModeFailureAfterSeekWithoutBytesFallsBackToUfs() throws Exception {
+        // A seek moves the position without returning bytes, so the guard keys on delivered
+        // bytes rather than on the position.
+        FakeCurvineFs fs = new FakeCurvineFs(true);
+        fs.failReadAt = 4;
+        fs.writeType = WriteTypeProto.WRITE_TYPE_PROTO_FS_MODE;
+        FSDataInputStream in = CurvineProxyOpener.tryOpen(fs, new Path(UFS_ROOT + "/a"), 4096,
+                () -> new FSDataInputStream(new BytesInputStream(UFS_DATA, -1)));
+
+        in.seek(4);
+        byte[] out = readAll(in);
+        assertEquals("!!-data!", new String(out, StandardCharsets.UTF_8));
+        assertEquals(0, fs.mountInfoLookups);
+    }
+
+    /**
+     * Reads past the injected Curvine failure and expects that error, not UFS bytes, with the
+     * mount lookup failure (if any) attached as suppressed.
+     */
     private static void assertMidStreamFailureSurfaces(FSDataInputStream in, String lookupError)
             throws IOException {
         byte[] buf = new byte[CV_DATA.length];
@@ -200,14 +245,18 @@ public class HdfsProxyFileSystemTest {
             fail("expected the Curvine read error when fallback safety is unknown");
         } catch (IOException e) {
             assertEquals("worker down", e.getMessage());
-            assertEquals(1, e.getSuppressed().length);
-            assertEquals(lookupError, e.getSuppressed()[0].getMessage());
+            if (lookupError == null) {
+                assertEquals(0, e.getSuppressed().length);
+            } else {
+                assertEquals(1, e.getSuppressed().length);
+                assertEquals(lookupError, e.getSuppressed()[0].getMessage());
+            }
         }
     }
 
     @Test
-    public void onlyFsModeRefusesMidStreamFallback() {
-        assertTrue(CurvineProxyOpener.allowMidStreamFallback(Optional.empty()));
+    public void onlyCacheModeAllowsMidStreamFallback() {
+        assertFalse(CurvineProxyOpener.allowMidStreamFallback(Optional.empty()));
         assertTrue(CurvineProxyOpener.allowMidStreamFallback(
                 Optional.of(mountInfo(WriteTypeProto.WRITE_TYPE_PROTO_CACHE_MODE))));
         assertFalse(CurvineProxyOpener.allowMidStreamFallback(
@@ -351,7 +400,7 @@ public class HdfsProxyFileSystemTest {
         IOException openError;
         int failReadAt = -1;
         /** Mode reported for the mount; {@code null} reports the path as no longer mounted. */
-        WriteTypeProto writeType;
+        WriteTypeProto writeType = WriteTypeProto.WRITE_TYPE_PROTO_CACHE_MODE;
         IOException mountInfoError;
         int mountInfoLookups;
         final List<Path> mountInfoPaths = new ArrayList<>();

@@ -91,6 +91,13 @@ public class FilesystemConf {
 
     public boolean enable_rust_read_ufs  = false;
 
+    /**
+     * Serve mounted cache hits without the Rust UFS fallback: no UFS client is created and a
+     * worker failure is returned to Java. Set by {@link CurvineFilesystemProvider} for the
+     * proxy filesystems, which fall back to the native UFS client themselves.
+     */
+    public boolean disable_rust_fallback_read_ufs = false;
+
     public boolean enable_fallback_read_ufs = true;
 
     public int umask = 022;
@@ -350,6 +357,7 @@ public class FilesystemConf {
                 ", failed_worker_ttl_ms=" + failed_worker_ttl_ms +
                 ", enable_unified_fs=" + enable_unified_fs +
                 ", enable_read_ufs=" + enable_rust_read_ufs +
+                ", disable_rust_fallback_read_ufs=" + disable_rust_fallback_read_ufs +
                 ", enable_fallback_read_ufs=" + enable_fallback_read_ufs +
                 ", umask=" + umask +
                 ", mount_update_ttl_ms=" + mount_update_ttl_ms +
