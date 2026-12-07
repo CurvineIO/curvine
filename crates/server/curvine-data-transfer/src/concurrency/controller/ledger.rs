@@ -57,6 +57,8 @@ pub(super) struct WorkerEntry {
     pub(super) refusing_until: Option<Instant>,
     /// Since when the worker has had tasks waiting and nothing running.
     pub(super) starved_since: Option<Instant>,
+    /// What was queued here when the quotas were last recomputed.
+    pub(super) allocated_queue: i64,
 }
 
 /// A worker's load in one dimension of the budget.
@@ -191,6 +193,7 @@ impl State {
                     sent_streams: 0,
                     refusing_until: None,
                     starved_since: None,
+                    allocated_queue: 0,
                 },
             );
             return;

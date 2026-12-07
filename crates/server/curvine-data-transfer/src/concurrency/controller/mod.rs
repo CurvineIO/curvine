@@ -53,11 +53,40 @@ use crate::concurrency::prober::{BudgetProber, ProbePolicy};
 use curvine_config::ClusterConf;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A worker whose tasks have waited this many sync intervals with nothing
 /// running is starved. A fresh grant shows as running work within one.
 const STARVED_SYNC_INTERVALS: u32 = 2;
+/// Up to this many workers every sync recomputes every quota, so the answer
+/// a worker gets includes what it has just reported.
+const ALLOCATE_EVERY_SYNC_WORKERS: usize = 128;
+/// Recomputing the quotas is one pass over the whole ledger under the
+/// controller lock, and every worker may sync ten times a second: left alone
+/// the lock would be held for a time that grows with the square of the
+/// cluster. So recomputations are kept this far apart for every worker
+/// beyond [`ALLOCATE_EVERY_SYNC_WORKERS`], and a sync in between is answered
+/// with the quota the last one gave that worker.
+///
+/// That quota does not know what the worker has just reported. A worker
+/// that would be left idle by it is recomputed for at once, see
+/// [`State::left_idle`]. Any other waits for its next sync, which a worker
+/// makes within 250 ms while a task waits for quota. This includes a worker
+/// that reports for the first time while it runs tasks, as all do after the
+/// controller restarts: no recomputation has seen it, so it is told to start
+/// nothing more until its next sync.
+///
+/// The `lock_hold_time_by_cluster_size` test measures the cost. On one core
+/// of an i9-11900K a recomputation takes about 0.07 us per worker, 0.15 us
+/// with a connection cap: 65 to 140 us for 1000 workers, which at ten syncs
+/// a second from each of them is most of that core, or more than all of it.
+/// Spaced like this the recomputations take about 5% of the core at most
+/// (near 180 workers) and less in a larger cluster.
+const ALLOCATION_SPACING_PER_WORKER: Duration = Duration::from_micros(10);
+/// Recomputations are never further apart than this: half of the shortest
+/// time between two syncs of one worker, so that a worker's answer includes
+/// at least its previous report however the two were delayed on the way.
+const ALLOCATION_SPACING_MAX: Duration = Duration::from_millis(50);
 
 struct State {
     conf: ControllerConf,
@@ -103,6 +132,10 @@ struct State {
     congestion_cuts: u64,
     congestion_errors: u64,
     dispatch_blocked_budget: u64,
+    /// When the quotas were last recomputed.
+    allocated_at: Option<Instant>,
+    /// No worker can have been silent for longer than the TTL before this.
+    expiry_scan_after: Instant,
 }
 
 impl State {
@@ -139,6 +172,8 @@ impl State {
             congestion_cuts: 0,
             congestion_errors: 0,
             dispatch_blocked_budget: 0,
+            allocated_at: None,
+            expiry_scan_after: now,
         }
     }
 }
@@ -209,7 +244,9 @@ impl ConcurrencyController {
         let mut state = self.state.lock();
         state.tick(now);
         state.record_usage(usage.clone(), now);
-        state.allocate(now);
+        if state.allocation_due(now) || state.left_idle(usage.worker_id) {
+            state.allocate(now);
+        }
         let conflict = state.conflict_active(now);
         let entry = state
             .workers
@@ -244,8 +281,43 @@ impl State {
         self.prober.rebase(target);
     }
 
+    /// Whether enough time has passed since the quotas were last recomputed;
+    /// see [`ALLOCATION_SPACING_PER_WORKER`].
+    fn allocation_due(&self, now: Instant) -> bool {
+        let beyond = self
+            .workers
+            .len()
+            .saturating_sub(ALLOCATE_EVERY_SYNC_WORKERS);
+        let spacing = ALLOCATION_SPACING_PER_WORKER
+            .saturating_mul(beyond as u32)
+            .min(ALLOCATION_SPACING_MAX);
+        self.allocated_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= spacing)
+    }
+
+    /// Whether the worker that has just reported cannot wait for a spaced
+    /// recomputation: it has work, runs none of it, the quota it holds
+    /// admits none of it, and the last recomputation did not know all of
+    /// that work. This is the worker the dispatcher gives a task to when the
+    /// budget has room and the worker has no quota yet; without an answer
+    /// that includes the task it would sit idle until it asks again.
+    ///
+    /// The queue must have grown, so this happens at most once for a task
+    /// that is dispatched: a worker that stays without quota because the
+    /// budget has none for it waits for the spaced recomputations.
+    fn left_idle(&self, worker_id: u32) -> bool {
+        let Some(entry) = self.workers.get(&worker_id) else {
+            return false;
+        };
+        let used = entry.usage.used_bytes;
+        used <= 0
+            && entry.outstanding_bytes() - used > entry.allocated_queue
+            && (entry.quota_bytes <= 0 || entry.quota_streams == 0)
+    }
+
     /// Give every worker a quota; see [`split_in_units`].
     fn allocate(&mut self, now: Instant) {
+        self.allocated_at = Some(now);
         let mut ids: Vec<u32> = self.workers.keys().copied().collect();
         if ids.is_empty() {
             return;
@@ -290,6 +362,7 @@ impl State {
             entry.quota_streams = streams
                 .as_ref()
                 .map_or(UNLIMITED_STREAMS, |streams| streams[index]);
+            entry.allocated_queue = byte_claims[index].queued;
         }
     }
 }

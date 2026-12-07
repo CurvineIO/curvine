@@ -18,6 +18,7 @@ use std::time::Duration;
 mod dispatch;
 mod lifecycle;
 mod probe;
+mod scale;
 
 const MIB: i64 = 1024 * 1024;
 
