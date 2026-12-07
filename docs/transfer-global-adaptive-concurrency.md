@@ -64,6 +64,24 @@ Embedded transfer is a single service by construction: only the serving master s
 
 The budget is not persisted. After a restart or a master failover the new controller resumes from the quotas workers still hold instead of ramping from the minimum. Limits changed at runtime and a pause are not carried over: a restarted service, and a master that starts serving, begin from the configuration file.
 
+## Cluster size
+
+The controller keeps one ledger behind one lock, which every worker sync and every dispatch decision takes. How long they hold it, on one core of an i9-11900K (release build; the `lock_hold_time_by_cluster_size` test of the controller prints this table), without and with `max_connections`:
+
+| Workers | Recompute every quota | One sync, on average, with every worker syncing ten times a second | One dispatch decision |
+| --- | --- | --- | --- |
+| 100 | 6 us / 13 us | 7 us / 14 us | 5 us / 6 us |
+| 200 | 13 us / 28 us | 7 us / 14 us | 10 us / 12 us |
+| 500 | 31 us / 67 us | 1.9 us / 3.7 us | 25 us / 30 us |
+| 1000 | 65 us / 140 us | 0.9 us / 1.8 us | 49 us / 62 us |
+| 5000 | 0.38 ms / 0.75 ms | 0.3 us / 0.5 us | 0.29 ms / 0.37 ms |
+
+Up to 128 workers every sync recomputes every quota, so the quota a worker receives includes what it has just reported. In a larger cluster recomputations are kept apart, by 10 us for every worker beyond 128 and never by more than 50 ms, and a sync in between returns the quota the last recomputation gave that worker. Syncs then hold the lock for about 5% of a core at most (near 180 workers), and for less in a larger cluster.
+
+What that costs: above 128 workers a quota can trail the worker's latest report by one sync. A worker with a task waiting for quota syncs again within 250 ms, so a task dispatched to a worker that is already running others may start that much later than in a small cluster. A worker that runs nothing, holds no quota and reports a new task is not made to wait: its report is recomputed for at once. After the transfer service restarts, each worker's first report is answered before any recomputation has seen it, so for up to 250 ms workers finish what they run and start nothing new.
+
+A dispatch decision reads the whole ledger: one core makes 16,000 to 20,000 of them a second for 1000 workers and about 3,000 for 5000. That is the ceiling on the task rate of the scheduler once its store is faster than that.
+
 ## Enabling it on a running cluster
 
 1. Upgrade the workers. A worker that does not sync is not in the controller's ledger and receives no controlled tasks, so enabling the feature before the workers are upgraded stalls loads. The service logs a warning every 30 seconds while it holds tasks back because none of the workers is in the ledger (`transfer_dispatch_total{result="blocked_no_worker"}`).

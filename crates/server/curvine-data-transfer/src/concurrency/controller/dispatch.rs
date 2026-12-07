@@ -109,8 +109,10 @@ impl ConcurrencyController {
         // 1. a worker whose quota already has room for it;
         // 2. when the budget itself still has room for it, the least loaded
         //    worker: it has no quota for the task yet and gets it at its next
-        //    sync, which the task's arrival triggers. This is how a growing
-        //    budget spreads over the workers;
+        //    sync, which the task's arrival triggers (in a cluster large
+        //    enough to space out its quota recomputations, a sync later
+        //    when the worker is already running something). This is how a
+        //    growing budget spreads over the workers;
         // 3. otherwise the budget is in use and the task goes out on the
         //    dispatch allowance: behind running work on a worker that holds
         //    quota, where the local gate admits it the moment a task

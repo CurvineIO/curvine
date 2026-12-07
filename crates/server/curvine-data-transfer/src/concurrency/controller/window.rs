@@ -49,9 +49,17 @@ impl ConcurrencyController {
 
 impl State {
     pub(super) fn tick(&mut self, now: Instant) {
-        let ttl = self.conf.quota_ttl;
-        self.workers
-            .retain(|_, entry| now.saturating_duration_since(entry.last_sync) <= ttl);
+        // Reports only get newer, so nobody leaves the ledger before the
+        // oldest one seen by the last scan has outlived the TTL. Until then
+        // there is nothing to look for, and a tick costs the same in a
+        // cluster of any size.
+        if now > self.expiry_scan_after {
+            let ttl = self.conf.quota_ttl;
+            self.workers
+                .retain(|_, entry| now.saturating_duration_since(entry.last_sync) <= ttl);
+            let oldest = self.workers.values().map(|entry| entry.last_sync).min();
+            self.expiry_scan_after = oldest.unwrap_or(now) + ttl;
+        }
         if let Some(last) = self.conflict_last {
             if now.saturating_duration_since(last) > self.conflict_window() {
                 self.conflict_first = None;
