@@ -731,7 +731,9 @@ impl ProtoUtils {
         CreateFileOpts {
             create_parent: opts.create_parent,
             file_type: FileType::from(opts.file_type),
-            replicas: opts.replicas as u16,
+            // Saturate instead of wrapping: `as u16` turns 65537 into a valid
+            // 1 replica, while a clamped value stays out of range and is rejected.
+            replicas: opts.replicas.clamp(0, u16::MAX as i32) as u16,
             block_size: opts.block_size,
             x_attr: opts.x_attr,
             storage_policy: ProtoUtils::storage_policy_from_pb(opts.storage_policy),
