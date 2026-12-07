@@ -569,12 +569,34 @@ impl UnifiedFileSystem {
         }
     }
 
+    /// Wraps a cache-hit reader. With `enable_rust_read_ufs=false` Rust must not read the
+    /// UFS at all, so the hit is served by a plain Curvine reader: the UFS client is not
+    /// created (a hit must not depend on a UFS backend being compiled in) and a worker
+    /// failure is returned to the caller instead of being retried against the UFS, leaving
+    /// any fallback to the caller (e.g. the Java proxy filesystems).
+    fn cache_hit_reader(
+        &self,
+        cv_reader: FsReader,
+        ufs_path: &Path,
+        mount: &MountValue,
+    ) -> FsResult<UnifiedReader> {
+        if !self.enable_read_ufs {
+            return Ok(UnifiedReader::Cv(cv_reader));
+        }
+        Ok(UnifiedReader::Fallback(FallbackFsReader::new(
+            cv_reader,
+            ufs_path.clone(),
+            mount.ufs()?,
+            mount.info.is_fs_mode(),
+        )))
+    }
+
     async fn get_cv_reader(
         &self,
         cv_path: &Path,
         ufs_path: &Path,
         mount: &MountValue,
-    ) -> FsResult<Option<FallbackFsReader>> {
+    ) -> FsResult<Option<UnifiedReader>> {
         let mut blocks = match self.cv.get_block_locations(cv_path).await {
             Ok(blocks) => blocks,
             Err(e) => {
@@ -588,12 +610,7 @@ impl UnifiedFileSystem {
         if mount.info.is_fs_mode() {
             if blocks.cv_exists() {
                 let cv_reader = FsReader::new(cv_path.clone(), self.cv.fs_context(), blocks)?;
-                Ok(Some(FallbackFsReader::new(
-                    cv_reader,
-                    ufs_path.clone(),
-                    mount.ufs()?,
-                    mount.info.is_fs_mode(),
-                )))
+                Ok(Some(self.cache_hit_reader(cv_reader, ufs_path, mount)?))
             } else if blocks.ufs_exists() {
                 Ok(None)
             } else {
@@ -607,12 +624,7 @@ impl UnifiedFileSystem {
                 CacheValidity::Valid => {
                     blocks.status.apply_ufs_fields();
                     let cv_reader = FsReader::new(cv_path.clone(), self.cv.fs_context(), blocks)?;
-                    Ok(Some(FallbackFsReader::new(
-                        cv_reader,
-                        ufs_path.clone(),
-                        mount.ufs()?,
-                        mount.info.is_fs_mode(),
-                    )))
+                    Ok(Some(self.cache_hit_reader(cv_reader, ufs_path, mount)?))
                 }
                 CacheValidity::Invalid(_) => Ok(None),
             }
@@ -1601,7 +1613,7 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
                     .with_label_values(&[mount.mount_id()])
                     .inc();
 
-                Ok(UnifiedReader::Fallback(reader))
+                Ok(reader)
             } else {
                 self.metrics
                     .mount_cache_misses
