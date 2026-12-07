@@ -14,6 +14,7 @@
 
 use super::SchedulingPriority;
 use crate::common::UfsFactory;
+use crate::transfer::store::failed_task_can_retry;
 use crate::transfer::{
     is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
     TaskDispatchContext, TaskPayloadBuilder, TransferPlanBatch, TransferPlannedTasks,
@@ -24,8 +25,8 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     TaskAttemptStart, TransferJobRecord, TransferKind, TransferLease, TransferPlanningProgress,
-    TransferProgress, TransferState, TransferStateUpdate, TransferSummaryAccumulator,
-    TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTaskSummary, WorkerInfo,
+    TransferProgress, TransferState, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
+    TransferTaskState, TransferTaskSummary, WorkerInfo,
 };
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::RpcRuntime;
@@ -44,13 +45,14 @@ const PLANNING_REQUEUE_DELAY_MS: i64 = 1_000;
 const PLAN_PERSIST_BATCH: usize = 5_000;
 /// Task rows read per page when a whole-job scan (finalize, cancel) cannot
 /// avoid walking every task. Bounds the scan memory for large jobs.
+/// Test-only: generate jobs larger than one store page. The store owns the
+/// real page size (`STORE_SCAN_PAGE`).
+#[cfg(test)]
 const TASK_SCAN_PAGE: usize = 5_000;
-
-fn failed_task_can_retry(task: &TransferTaskRecord, max_retries: usize) -> bool {
-    task.state == TransferTaskState::Failed
-        && task.progress.loaded_size > 0
-        && (task.retry_count as usize) < max_retries
-}
+/// Pending-task batches one dispatch pass may claim. A million-task job then
+/// yields to the other work instead of holding the store and its workers for
+/// the whole run; the next tick continues where this pass stopped.
+const MAX_DISPATCH_BATCHES_PER_PASS: usize = 8;
 
 fn terminal_state_for_summary(summary: &TransferTaskSummary) -> TransferState {
     if summary.counts.failed == 0 {
@@ -741,6 +743,7 @@ where
         lease: TransferLease,
     ) -> FsResult<()> {
         let mut dispatched = 0usize;
+        let mut batches = 0usize;
         loop {
             if self.cancel_requested(&job, &lease).await? {
                 return Ok(());
@@ -801,6 +804,13 @@ where
                     "stop dispatching transfer {} because owner {} lease epoch {} is stale",
                     lease.job_id, lease.owner, lease.lease_epoch
                 );
+                return Ok(());
+            }
+            batches += 1;
+            if batches >= MAX_DISPATCH_BATCHES_PER_PASS {
+                // Yield to the next tick without a Dispatching->Running->Dispatching
+                // round trip per pass: the job keeps its fenced lease and the next
+                // tick picks the dispatch path up again.
                 return Ok(());
             }
         }
@@ -1286,26 +1296,19 @@ where
             return Ok(());
         }
         let now = now_ms();
-        let mut summary = TransferSummaryAccumulator::new(now);
-        let mut retried = false;
-        let mut after_task_id: Option<String> = None;
-        loop {
-            let page = self.store.list_task_progress_page_after(
+        // Both the retry pass and the summary are store operations now: a
+        // million-task job must not move a million rows into the scheduler.
+        let retried = self.store_call(|| {
+            self.store.requeue_failed_tasks_with_progress(
                 &job.job_id,
                 job.run_id,
-                after_task_id.as_deref(),
-                TASK_SCAN_PAGE,
-            )?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after_task_id = Some(last.task_id.clone());
-            for task in &page {
-                summary.push(task);
-                retried |= self.requeue_failed_task(task, lease, now)?;
-            }
-        }
-        if retried {
+                &lease.owner,
+                lease.lease_epoch,
+                self.conf.task_max_retries,
+                now,
+            )
+        })?;
+        if retried > 0 {
             let renewed = self.store.renew_lease(
                 &lease.job_id,
                 lease.run_id,
@@ -1319,7 +1322,7 @@ where
             });
             return Ok(());
         }
-        let summary = summary.finish();
+        let summary = self.store_call(|| self.store.task_summary(&job.job_id, job.run_id))?;
         let state = terminal_state_for_summary(&summary);
         let message = match (state, job.kind) {
             // A resync moves no data: report what it reconciled.
@@ -1362,49 +1365,20 @@ where
         lease: &TransferLease,
         message: &str,
     ) -> FsResult<()> {
-        let mut workers = HashSet::new();
-        let now = now_ms();
-        let mut after_task_id: Option<String> = None;
-        loop {
-            let page = self.store.list_task_progress_page_after(
+        // The store cancels the recoverable rows in bulk and tells us which
+        // worker sessions still hold a live attempt; walking the whole task
+        // table here is what made a big-job cancel take minutes.
+        let canceled = self.store_call(|| {
+            self.store.cancel_recoverable_tasks(
                 &job.job_id,
                 job.run_id,
-                after_task_id.as_deref(),
-                TASK_SCAN_PAGE,
-            )?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after_task_id = Some(last.task_id.clone());
-            for task in &page {
-                if !matches!(
-                    task.state,
-                    TransferTaskState::Pending
-                        | TransferTaskState::Running
-                        | TransferTaskState::Stale
-                ) {
-                    continue;
-                }
-                if task.state == TransferTaskState::Pending
-                    || task.state == TransferTaskState::Stale
-                    || (task.state == TransferTaskState::Running && task.stale_deadline_at <= now)
-                {
-                    let _ = self.store.update_task_state(TransferTaskStateUpdate {
-                        job_id: task.job_id.clone(),
-                        run_id: task.run_id,
-                        owner: lease.owner.clone(),
-                        lease_epoch: lease.lease_epoch,
-                        task_id: task.task_id.clone(),
-                        from_states: vec![task.state],
-                        state: TransferTaskState::Canceled,
-                        message: message.to_string(),
-                        now_ms: now,
-                    })?;
-                } else if task.worker_id != 0 {
-                    workers.insert((task.worker_id, task.worker_session_id.clone()));
-                }
-            }
-        }
+                &lease.owner,
+                lease.lease_epoch,
+                message,
+                now_ms(),
+            )
+        })?;
+        let workers: HashSet<(u32, String)> = canceled.into_iter().collect();
 
         let live_workers = match self.cache.live_workers() {
             Ok(workers) => workers,
