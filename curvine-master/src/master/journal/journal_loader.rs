@@ -27,9 +27,12 @@ use curvine_core_error::{err_box, CommonResult};
 use curvine_error::FsError;
 use curvine_model::RenameFlags;
 use curvine_raft::conf::JournalConfExt;
-use curvine_raft::proto::raft::{AppliedIndex, FsmState, SnapshotData};
+use curvine_raft::proto::raft::{AppliedIndex, FsmState, SnapshotData, SnapshotFileInfo};
 use curvine_raft::raft::storage::{AppStorage, ApplyMsg, LogStorage, RocksLogStorage};
-use curvine_raft::raft::{FollowerReadinessMonitor, RaftClient, RaftResult, RaftUtils};
+use curvine_raft::raft::{
+    FollowerReadinessMonitor, OwedEntriesWriter, RaftClient, RaftResult, RaftUtils,
+    OWED_ENTRIES_FILE, OWED_ENTRIES_PAGE,
+};
 use curvine_runtime::common::{FileUtils, TimeSpent};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::channel::{AsyncChannel, AsyncReceiver, AsyncSender, CallChannel};
@@ -649,7 +652,8 @@ impl JournalLoader {
             }
         };
 
-        let data = RaftUtils::create_file_snapshot(&dir, self.node_id, fsm_state)?;
+        let mut data = RaftUtils::create_file_snapshot(&dir, self.node_id, fsm_state)?;
+        Self::attach_owed_entries(&self.log_store, &dir, &mut data)?;
 
         if let Err(e) = self.purge_checkpoint(&dir) {
             warn!("purge checkpoint: {}", e);
@@ -665,6 +669,84 @@ impl JournalLoader {
             },
         }
         Ok(data)
+    }
+
+    /// Attach the journal entries the snapshot covers but the UFS replayer
+    /// still owes (`(ufs_applied, applied]`). A member that receives this
+    /// snapshot over the wire never had those entries; without them its UFS
+    /// replay reports a gap and compaction stays pinned at `ufs_applied`.
+    fn write_owed_entries(
+        log_store: &RocksLogStorage,
+        dir: &str,
+        owed_from: u64,
+        owed_to: u64,
+    ) -> RaftResult<u64> {
+        let mut writer = OwedEntriesWriter::create(dir)?;
+        let mut low = owed_from + 1;
+        while low <= owed_to {
+            let high = (low + OWED_ENTRIES_PAGE as u64).min(owed_to + 1);
+            let entries = log_store.scan_entries(low, high)?;
+            let contiguous = entries.len() as u64 == high - low
+                && entries
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, entry)| entry.index == low + offset as u64);
+            if !contiguous {
+                return err_box!(
+                    "snapshot owed entries: journal range [{}, {}) is not fully readable, \
+                     found {} entries; refusing to publish a snapshot whose UFS backlog cannot be replayed",
+                    low,
+                    high,
+                    entries.len()
+                );
+            }
+            writer.append(&entries)?;
+            low = high;
+        }
+        writer.finish()
+    }
+
+    fn attach_owed_entries(
+        log_store: &RocksLogStorage,
+        dir: &str,
+        data: &mut SnapshotData,
+    ) -> RaftResult<()> {
+        let owed_from = data.fsm_state.ufs_applied.index;
+        let owed_to = data.fsm_state.applied.index;
+        if owed_from >= owed_to {
+            return Ok(());
+        }
+
+        let path = RaftUtils::owed_entries_path(dir);
+        let len = match Self::write_owed_entries(log_store, dir, owed_from, owed_to) {
+            Ok(len) => len,
+            Err(e) => {
+                // Compaction never passes `ufs_applied`, so this range must be
+                // complete. Never publish a snapshot without it: a member that
+                // cannot read the range locally could never install it.
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
+        };
+
+        let meta = FileUtils::metadata(&path)?;
+        if let Some(files) = data.files_data.as_mut() {
+            files.files.retain(|file| file.path != OWED_ENTRIES_FILE);
+            files.files.push(SnapshotFileInfo {
+                path: OWED_ENTRIES_FILE.to_string(),
+                mtime: FileUtils::mtime(&meta).unwrap_or(0),
+                ctime: FileUtils::ctime(&meta).unwrap_or(0),
+                len,
+            });
+        }
+        info!(
+            "snapshot {} carries {} owed journal entries ({}, {}]",
+            data.snapshot_id,
+            owed_to - owed_from,
+            owed_from,
+            owed_to
+        );
+        Ok(())
     }
 
     /// Discard the local metadata store so the journal can rebuild it.
@@ -729,13 +811,21 @@ impl JournalLoader {
                 )
             }
         };
-        let actual_size = FileUtils::dir_size(&restore_path).unwrap_or_else(|e| {
-            warn!(
-                "failed to compute checkpoint size for {}: {}",
-                restore_path, e
-            );
-            0
-        });
+        // The owed journal payload is not metadata. Exclude it so a checkpoint
+        // that is otherwise empty cannot pass the guard below just because it
+        // carries a backlog file.
+        let payload_size = std::fs::metadata(RaftUtils::owed_entries_path(&restore_path))
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let actual_size = FileUtils::dir_size(&restore_path)
+            .unwrap_or_else(|e| {
+                warn!(
+                    "failed to compute checkpoint size for {}: {}",
+                    restore_path, e
+                );
+                0
+            })
+            .saturating_sub(payload_size);
         let checkpoint_size = if log::log_enabled!(log::Level::Info) {
             actual_size
         } else {
@@ -2143,6 +2233,118 @@ mod tests {
         drop(loader);
         js.shutdown();
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    // A snapshot taken while UFS replay is behind must carry the owed journal
+    // range: a member that receives the snapshot over the wire never had it,
+    // and without it its UFS replay reports a gap after promotion.
+    #[test]
+    fn snapshot_payload_carries_the_owed_ufs_journal_range() -> CommonResult<()> {
+        let conf = JournalConf {
+            journal_dir: Utils::test_sub_dir(format!("owed-entries-{}", Utils::rand_id())),
+            ..Default::default()
+        };
+        let log_store = RocksLogStorage::from_conf(&conf, true);
+        let entries: Vec<Entry> = (1..=3)
+            .map(|index| Entry {
+                index,
+                term: 1,
+                ..Default::default()
+            })
+            .collect();
+        log_store.append(&entries)?;
+
+        let dir = Utils::test_sub_dir(format!("owed-snapshot-{}", Utils::rand_id()));
+        std::fs::create_dir_all(&dir)?;
+        let applied = AppliedIndex {
+            term: 1,
+            index: 3,
+            ..Default::default()
+        };
+        let mut data = RaftUtils::create_file_snapshot(
+            &dir,
+            1,
+            FsmState {
+                applied: applied.clone(),
+                ufs_applied: AppliedIndex {
+                    term: 1,
+                    index: 1,
+                    ..Default::default()
+                },
+            },
+        )?;
+
+        JournalLoader::attach_owed_entries(&log_store, &dir, &mut data)?;
+
+        let files = data.files_data.as_ref().unwrap();
+        let payload = files
+            .files
+            .iter()
+            .find(|file| file.path == OWED_ENTRIES_FILE)
+            .expect("the snapshot must carry the owed journal range");
+        let path = RaftUtils::owed_entries_path(&dir);
+        assert_eq!(payload.len, std::fs::metadata(&path)?.len());
+
+        let mut seen = Vec::new();
+        let total = RaftUtils::read_owed_entries(&dir, |page| {
+            seen.extend(page.iter().map(|entry| entry.index));
+            Ok(())
+        })?;
+        assert_eq!(total, 2);
+        assert_eq!(
+            seen,
+            vec![2, 3],
+            "only the (ufs_applied, applied] range belongs in the payload"
+        );
+
+        // A snapshot with no UFS debt must not grow a payload.
+        let clean_dir = Utils::test_sub_dir(format!("owed-clean-{}", Utils::rand_id()));
+        std::fs::create_dir_all(&clean_dir)?;
+        let mut clean = RaftUtils::create_file_snapshot(
+            &clean_dir,
+            1,
+            FsmState {
+                applied: applied.clone(),
+                ufs_applied: applied,
+            },
+        )?;
+        JournalLoader::attach_owed_entries(&log_store, &clean_dir, &mut clean)?;
+        assert!(clean
+            .files_data
+            .as_ref()
+            .unwrap()
+            .files
+            .iter()
+            .all(|file| file.path != OWED_ENTRIES_FILE));
+
+        // A range the log cannot fully produce must fail the snapshot instead of
+        // publishing one that no member without the local log can install.
+        let gap_dir = Utils::test_sub_dir(format!("owed-gap-{}", Utils::rand_id()));
+        std::fs::create_dir_all(&gap_dir)?;
+        let mut gap = RaftUtils::create_file_snapshot(
+            &gap_dir,
+            1,
+            FsmState {
+                applied: AppliedIndex {
+                    term: 1,
+                    index: 5,
+                    ..Default::default()
+                },
+                ufs_applied: AppliedIndex {
+                    term: 1,
+                    index: 3,
+                    ..Default::default()
+                },
+            },
+        )?;
+        assert!(JournalLoader::attach_owed_entries(&log_store, &gap_dir, &mut gap).is_err());
+        assert!(!RaftUtils::owed_entries_path(&gap_dir).exists());
+
+        let _ = FileUtils::delete_path(&path, false);
+        let _ = FileUtils::delete_path(&dir, true);
+        let _ = FileUtils::delete_path(&clean_dir, true);
+        let _ = FileUtils::delete_path(&gap_dir, true);
         Ok(())
     }
 }

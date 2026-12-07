@@ -45,6 +45,14 @@ impl FileUtils {
     }
 
     pub fn copy_dir<P: AsRef<Path>>(src: P, dst: P) -> CommonResult<()> {
+        Self::copy_dir_skipping(src, dst, &[])
+    }
+
+    /// Same as [`copy_dir`], but files whose name is listed in `skip` are left
+    /// out. A snapshot directory can carry payload files next to the RocksDB
+    /// checkpoint that are not part of the database and must not be copied
+    /// into it.
+    pub fn copy_dir_skipping<P: AsRef<Path>>(src: P, dst: P, skip: &[&str]) -> CommonResult<()> {
         let src = src.as_ref();
         let dst = dst.as_ref();
         if !dst.exists() {
@@ -53,10 +61,15 @@ impl FileUtils {
 
         for entry in fs::read_dir(src)? {
             let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|name| skip.contains(&name)) {
+                continue;
+            }
+
             let src_path = entry.path();
-            let dst_path = dst.join(entry.file_name());
+            let dst_path = dst.join(&name);
             if src_path.is_dir() {
-                Self::copy_dir(&src_path, &dst_path)?;
+                Self::copy_dir_skipping(&src_path, &dst_path, skip)?;
             } else {
                 fs::copy(&src_path, &dst_path)?;
             }
@@ -261,7 +274,7 @@ impl FileUtils {
 
 #[cfg(test)]
 mod tests {
-    use crate::common::FileUtils;
+    use crate::common::{FileUtils, Utils};
     use crate::CommonResult;
 
     #[test]
@@ -272,6 +285,28 @@ mod tests {
             println!("{}", item);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn copy_dir_skipping_leaves_snapshot_payload_files_out() -> CommonResult<()> {
+        let root = std::env::temp_dir().join(format!("curvine-copy-skip-{}", Utils::rand_id()));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join("nested"))?;
+        std::fs::write(src.join("000001.sst"), b"sst")?;
+        std::fs::write(src.join("journal-owed-entries"), b"payload")?;
+        std::fs::write(src.join("nested").join("MANIFEST-1"), b"manifest")?;
+        std::fs::write(src.join("nested").join("journal-owed-entries"), b"payload")?;
+
+        FileUtils::copy_dir_skipping(&src, &dst, &["journal-owed-entries"])?;
+
+        assert!(dst.join("000001.sst").is_file());
+        assert!(dst.join("nested").join("MANIFEST-1").is_file());
+        assert!(!dst.join("journal-owed-entries").exists());
+        assert!(!dst.join("nested").join("journal-owed-entries").exists());
+
+        FileUtils::delete_path(&root, true)?;
         Ok(())
     }
 }

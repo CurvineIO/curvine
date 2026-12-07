@@ -94,6 +94,11 @@ impl LogStorage for RocksLogStorage {
         store.scan_entries(low, high)
     }
 
+    fn put_covered_entries(&self, entries: &[Entry]) -> RaftResult<()> {
+        let mut store = self.write();
+        store.put_covered_entries(entries)
+    }
+
     fn set_hard_state(&self, hard_state: &HardState) -> RaftResult<()> {
         let mut store = self.write();
         store.set_hard_state(hard_state.clone())
@@ -242,6 +247,7 @@ impl Storage for RocksLogStorage {
 mod tests {
     use super::*;
     use crate::conf::JournalConfExt;
+    use crate::raft::{OwedEntriesWriter, RaftUtils, OWED_ENTRIES_PAGE};
     use curvine_runtime::common::{FileUtils, Utils};
     use prost::Message as _;
 
@@ -343,6 +349,73 @@ mod tests {
             vec![5, 6, 7],
             "entries covered by the snapshot must stay replayable"
         );
+    }
+
+    // A member that downloaded a snapshot never had the entries the snapshot
+    // covers, so the payload restores them below `first_index`: UFS replay can
+    // read them, raft must not.
+    #[test]
+    fn put_covered_entries_restores_the_ufs_backlog_of_a_remote_snapshot() {
+        let store = test_store("covered-entries", 0, 0);
+        store.apply_snapshot(snapshot_at(10, 2)).unwrap();
+        assert_eq!(store.first_index().unwrap(), 11);
+
+        store.put_covered_entries(&indexed_entries(4, 10)).unwrap();
+
+        assert_eq!(
+            store.scan_entries(4, 11).unwrap().len(),
+            7,
+            "the owed (ufs_applied, snapshot] range must be replayable"
+        );
+        assert_eq!(
+            store.first_index().unwrap(),
+            11,
+            "covered entries must not move the raft floor"
+        );
+        assert_eq!(store.last_index().unwrap(), 10);
+        assert!(
+            store
+                .entries(4, 11, None, GetEntriesContext::empty(false))
+                .is_err(),
+            "raft must not serve entries a snapshot covers"
+        );
+    }
+
+    #[test]
+    fn owed_entries_payload_round_trips_in_pages() {
+        let dir = Utils::test_sub_dir(format!("owed-entries-{}", Utils::rand_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let entries = indexed_entries(1, (OWED_ENTRIES_PAGE as u64) * 2 + 3);
+        let mut writer = OwedEntriesWriter::create(&dir).unwrap();
+        // Uneven appends must not leak into the page boundaries of the reader.
+        writer.append(&entries[..7]).unwrap();
+        writer.append(&entries[7..]).unwrap();
+        assert!(writer.finish().unwrap() > 0);
+
+        let mut seen = Vec::new();
+        let total = RaftUtils::read_owed_entries(&dir, |page| {
+            assert!(page.len() <= OWED_ENTRIES_PAGE);
+            seen.extend(page.iter().map(|entry| entry.index));
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(total, entries.len() as u64);
+        assert_eq!(seen, (1..=entries.len() as u64).collect::<Vec<_>>());
+
+        // A corrupted length prefix must fail instead of allocating it.
+        let bogus = Utils::test_sub_dir(format!("owed-bogus-{}", Utils::rand_id()));
+        std::fs::create_dir_all(&bogus).unwrap();
+        std::fs::write(
+            RaftUtils::owed_entries_path(&bogus),
+            (u32::MAX).to_le_bytes(),
+        )
+        .unwrap();
+        assert!(RaftUtils::read_owed_entries(&bogus, |_| Ok(())).is_err());
+
+        FileUtils::delete_path(&dir, true).unwrap();
+        FileUtils::delete_path(&bogus, true).unwrap();
     }
 
     // The keys a snapshot installed over are kept for UFS replay, but they must

@@ -526,6 +526,20 @@ impl RocksStorageCore {
         Ok(vec)
     }
 
+    /// Write entries that a snapshot covers but that are below `first_index`.
+    /// The index range (`first_index`/`last_index`) is intentionally not
+    /// touched: raft must not serve these entries, only `scan_entries` may see
+    /// them so the UFS replayer can finish the range a remote snapshot owed.
+    pub fn put_covered_entries(&mut self, entries: &[Entry]) -> RaftResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut batch = StoreWriteBatch::new(&self.db);
+        batch.append_entry(entries)?;
+        batch.commit()?;
+        Ok(())
+    }
+
     pub fn scan_entries(&self, low: u64, high: u64) -> RaftResult<Vec<Entry>> {
         let iter = self.db.range_scan(
             Self::CF_ENTRIES,

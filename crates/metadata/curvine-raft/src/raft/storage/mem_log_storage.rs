@@ -15,6 +15,7 @@
 use crate::proto::raft::SnapshotData;
 use crate::raft::storage::LogStorage;
 use crate::raft::{LibRaftResult, RaftResult};
+use curvine_core_error::err_box;
 use prost::Message;
 use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
 use raft::storage::MemStorage;
@@ -54,6 +55,12 @@ impl LogStorage for MemLogStorage {
 
     fn scan_entries(&self, _low: u64, _high: u64) -> RaftResult<Vec<Entry>> {
         panic!()
+    }
+
+    fn put_covered_entries(&self, _entries: &[Entry]) -> RaftResult<()> {
+        // Test-only in-memory storage keeps no file snapshot envelope; installs
+        // that carry owed entries are exercised against `RocksLogStorage`.
+        err_box!("in-memory log storage cannot persist snapshot-covered entries")
     }
 
     fn set_hard_state(&self, hard_state: &HardState) -> RaftResult<()> {

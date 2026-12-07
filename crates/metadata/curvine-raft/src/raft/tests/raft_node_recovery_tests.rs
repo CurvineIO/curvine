@@ -13,9 +13,11 @@
 // limitations under the License.
 
 use super::*;
+use crate::proto::raft::{SnapshotFileInfo, SnapshotFileList};
 use crate::raft::storage::{ApplyMsg, HashAppStorage, MemLogStorage, RocksLogStorage};
 use curvine_config::RaftPeer;
 use curvine_net::net::{InetAddr, NetUtils};
+use curvine_runtime::common::{FileUtils, Utils};
 use curvine_runtime::sync::StateCtl;
 use mini_moka::sync::CacheBuilder;
 use raft::eraftpb::{
@@ -1320,6 +1322,117 @@ fn min_commit_with_unreported_voters_trims_nothing() {
     }
 
     assert_eq!(node.min_commit(), Some(0));
+}
+
+/// A snapshot taken while UFS side effects were still owed carries the journal
+/// range in its payload. A receiver that never had those entries must get them
+/// back below `first_index`, otherwise UFS replay reports a gap forever.
+fn data_without_payload(data: &SnapshotData) -> SnapshotData {
+    let mut missing = data.clone();
+    if let Some(files) = missing.files_data.as_mut() {
+        files.dir = Utils::test_sub_dir(format!("owed-missing-{}", Utils::rand_id()));
+    }
+    missing
+}
+
+#[test]
+fn snapshot_payload_restores_the_ufs_backlog_on_the_receiver() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    let dir = Utils::test_sub_dir(format!("owed-entries-{}", Utils::rand_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entries: Vec<Entry> = (5..=10)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            ..Default::default()
+        })
+        .collect();
+    let mut writer = OwedEntriesWriter::create(&dir).unwrap();
+    writer.append(&entries).unwrap();
+    let len = writer.finish().unwrap();
+
+    let applied = AppliedIndex {
+        term: 1,
+        index: 10,
+        op_id: 0,
+        rpc_id: 0,
+    };
+    let data = SnapshotData {
+        snapshot_id: 10,
+        node_id: 2,
+        create_time: 0,
+        bytes_data: None,
+        files_data: Some(SnapshotFileList {
+            dir: dir.clone(),
+            files: vec![SnapshotFileInfo {
+                path: OWED_ENTRIES_FILE.to_string(),
+                mtime: 0,
+                ctime: 0,
+                len,
+            }],
+        }),
+        fsm_state: FsmState {
+            applied: applied.clone(),
+            ufs_applied: AppliedIndex {
+                term: 1,
+                index: 4,
+                ..Default::default()
+            },
+        },
+    };
+
+    // Simulate what install does: the receiver has no log at all, installs the
+    // raft snapshot, then restores the payload.
+    let mut snapshot = Snapshot::default();
+    snapshot.mut_metadata().index = 10;
+    snapshot.mut_metadata().term = 1;
+    snapshot.data = data.encode_to_vec();
+    node.storage.log_store.apply_snapshot(snapshot).unwrap();
+    node.storage.restore_owed_entries(&data).unwrap();
+
+    assert_eq!(node.storage.first_index().unwrap(), 11);
+    assert_eq!(
+        node.storage
+            .scan_entries(5, 11)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.index)
+            .collect::<Vec<_>>(),
+        vec![5, 6, 7, 8, 9, 10],
+        "the owed (ufs_applied, applied] range must be replayable"
+    );
+
+    // A local restart has the range in its own log, so an older snapshot
+    // without the payload is still installable.
+    let local = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    let local_entries: Vec<Entry> = (1..=10)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            ..Default::default()
+        })
+        .collect();
+    local.storage.append(&local_entries).unwrap();
+    local
+        .storage
+        .restore_owed_entries(&data_without_payload(&data))
+        .unwrap();
+
+    // Without the payload and without the range in the local log, install must
+    // fail closed instead of starting with an un-replayable gap.
+    let other = test_rocks_node_with_conf(rt, 1, &mut conf);
+    let missing = data_without_payload(&data);
+    let err = other
+        .storage
+        .restore_owed_entries(&missing)
+        .expect_err("missing payload must not install a snapshot with a UFS hole");
+    assert!(err.to_string().contains(OWED_ENTRIES_FILE));
+
+    let _ = FileUtils::delete_path(&dir, true);
 }
 
 #[test]

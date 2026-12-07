@@ -16,7 +16,10 @@ use crate::conf::JournalConf;
 use crate::proto::raft::{FsmState, SnapshotData};
 use crate::raft::snapshot::{SnapshotFetcher, SnapshotState};
 use crate::raft::storage::{AppStorage, ApplyMsg, LogStorage};
-use crate::raft::{LibRaftResult, RaftClient, RaftError, RaftResult};
+use crate::raft::{
+    LibRaftResult, RaftClient, RaftError, RaftResult, RaftUtils, OWED_ENTRIES_FILE,
+    OWED_ENTRIES_PAGE,
+};
 use curvine_core_error::err_box;
 use curvine_runtime::common::TimeSpent;
 use curvine_runtime::runtime::{GroupExecutor, JobCtl, JobState, RpcRuntime, Runtime};
@@ -295,6 +298,11 @@ where
                     Err(e)
                 };
             }
+            // The snapshot's checkpoint is at `applied`, but the UFS replayer
+            // still owes `(ufs_applied, applied]`. A remote receiver never had
+            // those entries, so the snapshot carries them; restore them below
+            // `first_index` before the application state is installed.
+            ps.restore_owed_entries(&data)?;
             crate::fault_point! {
                 sync,
                 name: "raft.snapshot.install.after_log_apply",
@@ -326,6 +334,113 @@ where
         };
 
         self.spawn_job(job, job_ctl)
+    }
+
+    /// Whether the local log already holds the contiguous `(from, to]` range a
+    /// snapshot owes. Pages the probe so an empty log does not allocate the
+    /// whole backlog just to discover it is missing.
+    fn local_owed_range_is_readable(&self, from: u64, to: u64) -> RaftResult<bool> {
+        let mut low = from + 1;
+        while low <= to {
+            let high = (low + OWED_ENTRIES_PAGE as u64).min(to + 1);
+            let entries = self.scan_entries(low, high)?;
+            let contiguous = entries.len() as u64 == high - low
+                && entries
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, entry)| entry.index == low + offset as u64);
+            if !contiguous {
+                return Ok(false);
+            }
+            low = high;
+        }
+        Ok(true)
+    }
+
+    /// Restore the journal entries a snapshot covers but that are still owed to
+    /// the UFS replayer. They live in the snapshot payload rather than the log
+    /// store because a member that downloads a snapshot never had them, and
+    /// without them `UfsLoader` reports a gap and compaction stays pinned at
+    /// `ufs_applied` forever.
+    pub fn restore_owed_entries(&self, data: &SnapshotData) -> RaftResult<()> {
+        let owed_from = data.fsm_state.ufs_applied.index;
+        let owed_to = data.fsm_state.applied.index;
+        if owed_from >= owed_to {
+            return Ok(());
+        }
+
+        // In-memory application stores (test doubles) have no UFS replayer and
+        // carry their state in `bytes_data`; only file snapshots can owe this
+        // range.
+        if data.files_data.is_none() {
+            return Ok(());
+        }
+
+        let dir = data.data_dir();
+        let path = RaftUtils::owed_entries_path(&dir);
+        if !path.is_file() {
+            // A snapshot produced before this payload existed (or a local
+            // snapshot whose payload was already consumed) is still usable when
+            // the log store kept the range itself: `apply_snapshot` leaves
+            // covered entries on disk, so a local restart has them. Probe in
+            // pages; `scan_entries` materializes the whole range otherwise.
+            if self.local_owed_range_is_readable(owed_from, owed_to)? {
+                info!(
+                    "snapshot {} owes ({}, {}] but the local log already holds it",
+                    data.snapshot_id, owed_from, owed_to
+                );
+                return Ok(());
+            }
+            return err_box!(
+                "snapshot {} covers UFS effects up to index {} but owes ({}, {}] and carries no {}; \
+                 refusing to install a snapshot whose UFS backlog cannot be replayed",
+                data.snapshot_id,
+                owed_to,
+                owed_from,
+                owed_to,
+                OWED_ENTRIES_FILE
+            );
+        }
+
+        let mut expected = owed_from + 1;
+        let mut last = owed_from;
+        RaftUtils::read_owed_entries(&dir, |entries| {
+            for entry in entries {
+                if entry.index != expected || entry.index > owed_to {
+                    return err_box!(
+                        "snapshot {} owes a contiguous journal range ({}, {}], but {} holds index {} where {} was expected",
+                        data.snapshot_id,
+                        owed_from,
+                        owed_to,
+                        OWED_ENTRIES_FILE,
+                        entry.index,
+                        expected
+                    );
+                }
+                expected += 1;
+                last = entry.index;
+            }
+            self.log_store.put_covered_entries(entries)
+        })?;
+
+        if last != owed_to {
+            return err_box!(
+                "snapshot {} owes journal entries through {} but {} ends at {}",
+                data.snapshot_id,
+                owed_to,
+                OWED_ENTRIES_FILE,
+                last
+            );
+        }
+
+        info!(
+            "restored {} owed journal entries ({}, {}] from snapshot {}",
+            owed_to - owed_from,
+            owed_from,
+            owed_to,
+            data.snapshot_id
+        );
+        Ok(())
     }
 
     pub fn gen_create_snapshot_job(&self) -> RaftResult<()> {
