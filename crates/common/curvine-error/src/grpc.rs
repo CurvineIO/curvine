@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn language_neutral_detail_accepts_every_defined_kind() {
-        for kind in 1..=ErrorKind::Decode as i32 {
+        for kind in 1..=ErrorKind::CrossDevice as i32 {
             let detail = FsErrorDetail {
                 r#type: DETAIL_TYPE.into(),
                 kind,
@@ -178,13 +178,10 @@ mod tests {
 
     #[test]
     fn language_neutral_detail_rejects_unknown_kinds() {
-        for kind in [
-            0,
-            -1,
-            ErrorKind::Decode as i32 + 1,
-            ErrorKind::Common as i32 + 1,
-            i32::MAX,
-        ] {
+        // Structurally invalid values only: contiguous defined kinds start at
+        // 1 and end below the Common sentinel, so no fixed "just past the
+        // last kind" value can stay valid as the enum grows.
+        for kind in [0, -1, ErrorKind::Common as i32 + 1, i32::MAX] {
             let detail = FsErrorDetail {
                 r#type: DETAIL_TYPE.into(),
                 kind,
