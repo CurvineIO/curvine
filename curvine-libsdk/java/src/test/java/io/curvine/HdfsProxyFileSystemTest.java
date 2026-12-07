@@ -28,6 +28,8 @@ import org.apache.hadoop.fs.Path;
 import org.junit.Test;
 
 import io.curvine.exception.CurvineException;
+import io.curvine.proto.MountInfoProto;
+import io.curvine.proto.WriteTypeProto;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -68,6 +70,8 @@ public class HdfsProxyFileSystemTest {
         assertEquals(new Path(CV_ROOT + "/a"), fs.opened.get(0));
         assertTrue(in.getWrappedStream() instanceof CurvineFallbackInputStream);
         assertArrayEquals(CV_DATA, readAll(in));
+        // The mount mode is only looked up when a read fails, so a healthy read costs no RPC.
+        assertEquals(0, fs.mountInfoLookups);
     }
 
     @Test
@@ -113,6 +117,101 @@ public class HdfsProxyFileSystemTest {
         assertEquals(UFS_DATA.length, out.length);
         assertEquals("curv",new String(out, 0, 4, StandardCharsets.UTF_8));
         assertEquals("!!-data!", new String(out, 4, out.length - 4, StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void cacheModeMountContinuesFromUfs() throws Exception {
+        FakeCurvineFs fs = new FakeCurvineFs(true);
+        fs.failReadAt = 4;
+        fs.writeType = WriteTypeProto.WRITE_TYPE_PROTO_CACHE_MODE;
+        FSDataInputStream in = CurvineProxyOpener.tryOpen(fs, new Path(UFS_ROOT + "/a"), 4096,
+                () -> new FSDataInputStream(new BytesInputStream(UFS_DATA, -1)));
+
+        byte[] out = readAll(in);
+        assertEquals("!!-data!", new String(out, 4, out.length - 4, StandardCharsets.UTF_8));
+        assertEquals(1, fs.mountInfoLookups);
+        assertEquals(new Path(CV_ROOT + "/a"), fs.mountInfoPaths.get(0));
+    }
+
+    @Test
+    public void fsModeMountRefusesMidStreamFallback() throws Exception {
+        // FsMode: Curvine is the authority and HDFS holds a write-back copy that may differ
+        // (here UFS_DATA vs CV_DATA). Continuing from it would splice two file versions.
+        FakeCurvineFs fs = new FakeCurvineFs(true);
+        fs.failReadAt = 4;
+        fs.writeType = WriteTypeProto.WRITE_TYPE_PROTO_FS_MODE;
+        FSDataInputStream in = CurvineProxyOpener.tryOpen(fs, new Path(UFS_ROOT + "/a"), 4096, failingUfs());
+
+        byte[] buf = new byte[CV_DATA.length];
+        assertEquals(4, in.read(buf, 0, buf.length));
+        try {
+            in.read(buf, 0, buf.length);
+            fail("expected the Curvine read error on an FsMode mount");
+        } catch (IOException e) {
+            assertEquals("worker down", e.getMessage());
+        }
+        // A retry must not fall back either.
+        try {
+            in.read(buf, 0, buf.length);
+            fail("expected the Curvine read error on an FsMode mount");
+        } catch (IOException e) {
+            assertEquals("worker down", e.getMessage());
+        }
+    }
+
+    @Test
+    public void fsModeMountStillFallsBackWhenCurvineOpenFails() throws Exception {
+        // Nothing has been returned yet, so opening HDFS instead cannot mix versions.
+        FakeCurvineFs fs = new FakeCurvineFs(true);
+        fs.writeType = WriteTypeProto.WRITE_TYPE_PROTO_FS_MODE;
+        fs.openError = new IOException("curvine unavailable");
+        assertNull(CurvineProxyOpener.tryOpen(fs, new Path(UFS_ROOT + "/a"), 4096, failingUfs()));
+    }
+
+    @Test
+    public void mountLookupFailureRefusesMidStreamFallback() throws Exception {
+        // Without the mount mode the fallback cannot be shown safe: on an FsMode mount the
+        // UFS copy may be older than the bytes already returned. A reopen still falls back.
+        FakeCurvineFs fs = new FakeCurvineFs(true);
+        fs.failReadAt = 4;
+        fs.mountInfoError = new IOException("master unreachable");
+        assertMidStreamFailureSurfaces(CurvineProxyOpener.tryOpen(
+                fs, new Path(UFS_ROOT + "/a"), 4096, failingUfs()), "master unreachable");
+    }
+
+    @Test
+    public void fsModeMountLookupFailureRefusesMidStreamFallback() throws Exception {
+        FakeCurvineFs fs = new FakeCurvineFs(true);
+        fs.failReadAt = 4;
+        fs.writeType = WriteTypeProto.WRITE_TYPE_PROTO_FS_MODE;
+        fs.mountInfoError = new IOException("master unreachable");
+        assertMidStreamFailureSurfaces(CurvineProxyOpener.tryOpen(
+                fs, new Path(UFS_ROOT + "/a"), 4096, failingUfs()), "master unreachable");
+        assertEquals(1, fs.mountInfoLookups);
+    }
+
+    /** Reads past the injected Curvine failure and expects that error, not UFS bytes. */
+    private static void assertMidStreamFailureSurfaces(FSDataInputStream in, String lookupError)
+            throws IOException {
+        byte[] buf = new byte[CV_DATA.length];
+        assertEquals(4, in.read(buf, 0, buf.length));
+        try {
+            in.read(buf, 0, buf.length);
+            fail("expected the Curvine read error when fallback safety is unknown");
+        } catch (IOException e) {
+            assertEquals("worker down", e.getMessage());
+            assertEquals(1, e.getSuppressed().length);
+            assertEquals(lookupError, e.getSuppressed()[0].getMessage());
+        }
+    }
+
+    @Test
+    public void onlyFsModeRefusesMidStreamFallback() {
+        assertTrue(CurvineProxyOpener.allowMidStreamFallback(Optional.empty()));
+        assertTrue(CurvineProxyOpener.allowMidStreamFallback(
+                Optional.of(mountInfo(WriteTypeProto.WRITE_TYPE_PROTO_CACHE_MODE))));
+        assertFalse(CurvineProxyOpener.allowMidStreamFallback(
+                Optional.of(mountInfo(WriteTypeProto.WRITE_TYPE_PROTO_FS_MODE))));
     }
 
     @Test
@@ -190,6 +289,10 @@ public class HdfsProxyFileSystemTest {
         };
     }
 
+    private static MountInfoProto mountInfo(WriteTypeProto writeType) {
+        return MountInfoProto.newBuilder().setWriteType(writeType).buildPartial();
+    }
+
     private static byte[] readAll(FSDataInputStream in) throws IOException {
         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
         byte[] buf = new byte[3];
@@ -247,6 +350,11 @@ public class HdfsProxyFileSystemTest {
         final List<Path> opened = new ArrayList<>();
         IOException openError;
         int failReadAt = -1;
+        /** Mode reported for the mount; {@code null} reports the path as no longer mounted. */
+        WriteTypeProto writeType;
+        IOException mountInfoError;
+        int mountInfoLookups;
+        final List<Path> mountInfoPaths = new ArrayList<>();
 
         FakeCurvineFs(boolean fallback) throws Exception {
             conf = new FilesystemConf(new Configuration(false));
@@ -265,6 +373,16 @@ public class HdfsProxyFileSystemTest {
                 return Optional.of(new Path(CV_ROOT + p.substring(UFS_ROOT.length())));
             }
             return Optional.empty();
+        }
+
+        @Override
+        public Optional<MountInfoProto> getMountInfo(Path path) throws IOException {
+            mountInfoLookups++;
+            mountInfoPaths.add(path);
+            if (mountInfoError != null) {
+                throw mountInfoError;
+            }
+            return writeType == null ? Optional.empty() : Optional.of(mountInfo(writeType));
         }
 
         @Override

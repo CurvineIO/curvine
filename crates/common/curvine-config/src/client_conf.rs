@@ -233,6 +233,8 @@ pub struct ClientConf {
     pub enable_unified_fs: bool,
     // If the cache hits, read data from Curvine.
     // If the cache misses, determine whether to allow Curvine to directly read data from the unified file system (UFS).
+    // When false, Curvine never reads the UFS: a cache hit is served by a plain Curvine reader
+    // with no UFS fallback, so a worker failure mid-read is returned to the caller.
     #[client_cli]
     pub enable_rust_read_ufs: bool,
 

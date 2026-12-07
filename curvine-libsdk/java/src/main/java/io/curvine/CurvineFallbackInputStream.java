@@ -31,13 +31,31 @@ public class CurvineFallbackInputStream extends FSInputStream {
 
     private final Supplier<FSDataInputStream> ufsInputStreamSupplier;
 
+    private final FallbackGuard fallbackGuard;
+
     private final byte[] oneByte = new byte[1];
 
     private boolean closed;
 
+    /**
+     * Decides, after a Curvine read failed mid-stream, whether the read may continue from the
+     * UFS. It runs only on that failure, so it may make an RPC.
+     */
+    @FunctionalInterface
+    interface FallbackGuard {
+        boolean allowFallback() throws IOException;
+    }
+
     public CurvineFallbackInputStream(FSInputStream cvInputStream, Supplier<FSDataInputStream> ufsInputStreamSupplier) {
+        this(cvInputStream, ufsInputStreamSupplier, () -> true);
+    }
+
+    CurvineFallbackInputStream(FSInputStream cvInputStream,
+                               Supplier<FSDataInputStream> ufsInputStreamSupplier,
+                               FallbackGuard fallbackGuard) {
         this.cvInputStream = cvInputStream;
         this.ufsInputStreamSupplier = ufsInputStreamSupplier;
+        this.fallbackGuard = fallbackGuard;
     }
 
     private void checkClosed() throws IOException {
@@ -69,11 +87,34 @@ public class CurvineFallbackInputStream extends FSInputStream {
         try {
             return cvInputStream.read(buf, offset, length);
         } catch (IOException e) {
+            checkFallbackAllowed(e);
             LOGGER.warn("An error occurred while reading data from Curvine." +
                     " Use ufs to continue reading data. pos = {}", cvInputStream.getPos(), e);
             ufsInputStream = openUfs(e);
             ufsInputStream.seek(cvInputStream.getPos());
             return ufsInputStream.read(buf, offset, length);
+        }
+    }
+
+    /**
+     * Rethrows {@code curvineError} when the guard refuses the fallback. A guard that cannot
+     * decide (it threw, e.g. the Curvine master is unreachable) also refuses: bytes have
+     * already been returned, and if the mount is in FsMode the UFS copy may be older or not
+     * yet flushed, so continuing from it could splice two file versions into one read. A
+     * reopen (e.g. a task retry) still falls back to the UFS at open time.
+     */
+    private void checkFallbackAllowed(IOException curvineError) throws IOException {
+        boolean allowed;
+        try {
+            allowed = fallbackGuard.allowFallback();
+        } catch (IOException | RuntimeException guardError) {
+            curvineError.addSuppressed(guardError);
+            LOGGER.warn("Curvine read failed and ufs fallback safety could not be checked", curvineError);
+            throw curvineError;
+        }
+        if (!allowed) {
+            LOGGER.warn("Curvine read failed and ufs fallback is not allowed for this mount", curvineError);
+            throw curvineError;
         }
     }
 
