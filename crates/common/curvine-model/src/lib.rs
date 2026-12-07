@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub use curvine_error::{FsError, FsResult, MAX_FILE_SIZE};
+pub use curvine_error::{FsError, FsResult, MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 
 pub const UFS_INODE_ID: i64 = 0;
 pub const DEFAULT_FILE_SYSTEM_MODE: u32 = 0o777;
