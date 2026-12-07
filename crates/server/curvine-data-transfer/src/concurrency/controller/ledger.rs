@@ -1,0 +1,263 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The ledger: what each worker last reported, what has been dispatched to it
+//! since, and the load that adds up to in each dimension of the budget.
+
+use super::allocation::need;
+use super::types::{TaskPrice, WorkerUsage};
+use super::State;
+use std::time::{Duration, Instant};
+
+/// A worker keeps this many sync intervals of work queued behind what is in
+/// flight, so a slot freed between two syncs does not sit idle.
+const HORIZON_SYNC_INTERVALS: f64 = 2.0;
+
+/// A task charged to a worker whose reports may not include it yet.
+pub(super) struct Unacked {
+    pub(super) price: TaskPrice,
+    pub(super) dispatched_at: Instant,
+    /// The worker's sync sequence when it took the task. Until then the
+    /// task is on its way and no report can include it.
+    pub(super) taken_at_seq: Option<u64>,
+}
+
+pub(super) struct WorkerEntry {
+    pub(super) session: String,
+    pub(super) last_sync: Instant,
+    /// Whether this session has already received a grant from this controller.
+    pub(super) answered: bool,
+    pub(super) usage: WorkerUsage,
+    /// Tasks dispatched to the worker that its reports may not include yet.
+    pub(super) unacked: Vec<Unacked>,
+    /// Price released per second, smoothed.
+    pub(super) drain_rate: f64,
+    pub(super) window_peak_bytes: i64,
+    pub(super) window_peak_streams: i64,
+    /// Peak in-flight requests since the last congestion check.
+    pub(super) interval_peak_streams: i64,
+    pub(super) quota_bytes: i64,
+    pub(super) quota_streams: i64,
+    /// Quotas the worker was last told, which is what its gates enforce.
+    pub(super) sent_bytes: i64,
+    pub(super) sent_streams: i64,
+    /// The worker refused a task (its own queue is full); no placement on it
+    /// until then, so one full worker cannot absorb every attempt.
+    pub(super) refusing_until: Option<Instant>,
+    /// Since when the worker has had tasks waiting and nothing running.
+    pub(super) starved_since: Option<Instant>,
+}
+
+/// A worker's load in one dimension of the budget.
+pub(super) struct Demand {
+    /// Held by running tasks.
+    pub(super) used: i64,
+    /// Price of the tasks behind them, including those on their way.
+    pub(super) queued: i64,
+    /// What the running tasks release before the worker's next sync.
+    pub(super) horizon: i64,
+    /// Price of the worker's largest task. A task dispatched since the last
+    /// report may be larger than anything the worker has told us about.
+    pub(super) unit: i64,
+}
+
+impl Demand {
+    pub(super) fn outstanding(&self) -> i64 {
+        self.used.saturating_add(self.queued)
+    }
+
+    pub(super) fn need(&self) -> i64 {
+        need(self.used, self.queued, self.horizon, self.unit)
+    }
+}
+
+impl WorkerEntry {
+    pub(super) fn outstanding_bytes(&self) -> i64 {
+        let unacked: i64 = self.unacked.iter().map(|task| task.price.bytes).sum();
+        self.usage
+            .used_bytes
+            .saturating_add(self.usage.queued_bytes)
+            .saturating_add(unacked)
+    }
+
+    pub(super) fn outstanding_streams(&self) -> i64 {
+        let unacked: i64 = self.unacked.iter().map(|task| task.price.streams).sum();
+        self.usage
+            .used_streams
+            .saturating_add(self.usage.queued_streams)
+            .saturating_add(unacked)
+    }
+
+    pub(super) fn horizon_bytes(&self, sync_interval: Duration) -> i64 {
+        (self.drain_rate * HORIZON_SYNC_INTERVALS * sync_interval.as_secs_f64()) as i64
+    }
+
+    pub(super) fn bytes(&self, sync_interval: Duration) -> Demand {
+        let used = self.usage.used_bytes;
+        Demand {
+            used,
+            queued: self.outstanding_bytes() - used,
+            horizon: self.horizon_bytes(sync_interval),
+            unit: self
+                .unacked
+                .iter()
+                .map(|task| task.price.bytes)
+                .fold(self.usage.max_task_bytes, i64::max),
+        }
+    }
+
+    /// The same load counted in requests.
+    pub(super) fn streams(&self, sync_interval: Duration) -> Demand {
+        let used = self.usage.used_streams;
+        let outstanding = self.outstanding_streams();
+        let bytes = self.outstanding_bytes();
+        // The same share of what is outstanding as in bytes.
+        let horizon = if bytes > 0 {
+            (self.horizon_bytes(sync_interval) as i128 * outstanding as i128 / bytes as i128) as i64
+        } else {
+            0
+        };
+        Demand {
+            used,
+            queued: outstanding - used,
+            horizon,
+            unit: self
+                .unacked
+                .iter()
+                .map(|task| task.price.streams)
+                .fold(self.usage.max_task_streams, i64::max),
+        }
+    }
+}
+
+impl State {
+    pub(super) fn record_usage(&mut self, usage: WorkerUsage, now: Instant) {
+        let foreign = !usage.controller_id.is_empty() && usage.controller_id != self.id;
+        let known_session = self
+            .workers
+            .get(&usage.worker_id)
+            .is_some_and(|entry| entry.session == usage.session);
+        if !known_session {
+            // First report of this session. A worker that still applies a quota
+            // from another controller (this one restarted, or took over from a
+            // master that lost leadership) tells where the budget was: resume
+            // there instead of ramping from the minimum again.
+            if foreign && usage.quota_bytes > 0 {
+                if self.workers.is_empty() {
+                    // Nobody in the ledger: whatever budget this controller
+                    // remembers is from another era.
+                    self.inherit_until = Some(now + self.conf.quota_ttl);
+                    self.inherited_bytes = 0;
+                    self.set_target(self.conf.min_bytes);
+                }
+                if self.inherit_until.is_some_and(|until| now <= until) {
+                    self.inherited_bytes = self.inherited_bytes.saturating_add(usage.quota_bytes);
+                    let resumed = self
+                        .inherited_bytes
+                        .clamp(self.conf.min_bytes, self.conf.max_bytes);
+                    if resumed > self.target {
+                        self.set_target(resumed);
+                    }
+                }
+            }
+            // Its totals so far were earned under someone else's windows; they
+            // are the baseline, not goodput of this one.
+            self.workers.insert(
+                usage.worker_id,
+                WorkerEntry {
+                    session: usage.session.clone(),
+                    last_sync: now,
+                    answered: false,
+                    window_peak_bytes: usage.peak_bytes.max(usage.used_bytes),
+                    window_peak_streams: usage.used_streams,
+                    interval_peak_streams: usage.used_streams,
+                    usage,
+                    unacked: Vec::new(),
+                    drain_rate: 0.0,
+                    quota_bytes: 0,
+                    quota_streams: 0,
+                    sent_bytes: 0,
+                    sent_streams: 0,
+                    refusing_until: None,
+                    starved_since: None,
+                },
+            );
+            return;
+        }
+
+        let sync_interval = self.conf.sync_interval;
+        let entry = self
+            .workers
+            .get_mut(&usage.worker_id)
+            .expect("known session");
+        let answered = entry.answered;
+        let dt = now.saturating_duration_since(entry.last_sync).as_secs_f64();
+        let completed = (usage.completed_bytes_total - entry.usage.completed_bytes_total).max(0);
+        let released = (usage.released_bytes_total - entry.usage.released_bytes_total).max(0);
+        let tasks = usage
+            .released_tasks_total
+            .saturating_sub(entry.usage.released_tasks_total);
+        let errors = usage
+            .congestion_errors_total
+            .saturating_sub(entry.usage.congestion_errors_total);
+        if dt > 0.0 {
+            // Time constant of about three sync intervals: long enough to
+            // smooth a burst of completions, short enough that a queue of
+            // finished small files does not keep work flowing to a worker
+            // that has moved on to large ones.
+            let alpha = (dt / (3.0 * sync_interval.as_secs_f64().max(0.001))).min(1.0);
+            entry.drain_rate += alpha * (released as f64 / dt - entry.drain_rate);
+        }
+        // A task the worker took after building report `seq` may be missing
+        // from report `seq + 1`, which can have been built before it arrived.
+        // A task that was never confirmed (the scheduler gave up on it
+        // without saying so) is dropped once it is older than a quota.
+        let unconfirmed_ttl = self.conf.quota_ttl;
+        entry.unacked.retain(|task| match task.taken_at_seq {
+            Some(seq) => usage.seq < seq + 2,
+            None => now.saturating_duration_since(task.dispatched_at) <= unconfirmed_ttl,
+        });
+        entry.window_peak_bytes = entry
+            .window_peak_bytes
+            .max(usage.peak_bytes)
+            .max(usage.used_bytes);
+        entry.window_peak_streams = entry.window_peak_streams.max(usage.used_streams);
+        entry.interval_peak_streams = entry.interval_peak_streams.max(usage.used_streams);
+        entry.last_sync = now;
+        entry.usage = usage;
+        // Tasks are waiting and nothing runs: unless that ends by itself the
+        // worker goes to the front of the next allocations.
+        let waiting = entry.usage.used_bytes <= 0 && entry.outstanding_bytes() > 0;
+        entry.starved_since = waiting.then(|| entry.starved_since.unwrap_or(now));
+
+        self.window_completed += completed;
+        self.congestion_completed += completed;
+        self.congestion_tasks += tasks;
+        self.congestion_new_errors += errors;
+        self.congestion_errors += errors;
+        if foreign && answered {
+            self.note_conflict(now);
+        }
+    }
+
+    pub(super) fn outstanding_and_horizon(&self) -> (i64, i64) {
+        let sync_interval = self.conf.sync_interval;
+        self.workers.values().fold((0i64, 0i64), |(o, h), entry| {
+            (
+                o.saturating_add(entry.outstanding_bytes()),
+                h.saturating_add(entry.horizon_bytes(sync_interval)),
+            )
+        })
+    }
+}

@@ -1,0 +1,298 @@
+// Copyright 2025 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! One in-flight byte budget for the whole cluster.
+//!
+//! A cluster behind a single egress shares its bandwidth and its connection
+//! table. Workers that each probe their own budget cannot see that: the gain
+//! one worker measures after growing is share taken from the others, so every
+//! worker grows and none backs off. [`ConcurrencyController`] probes one
+//! budget against the goodput of all workers instead and does two things with
+//! it:
+//!
+//! * hands each worker a quota (its gate target), so the bytes in flight stay
+//!   near the budget;
+//! * tells the scheduler whether one more task may be dispatched, so work the
+//!   budget cannot run does not pile up in worker queues.
+//!
+//! Both limits are best effort. Quotas move without waiting for the losing
+//! worker to confirm and a worker runs one task even when its quota is smaller
+//! than that task, so the cluster can exceed the budget for about one sync
+//! interval.
+//!
+//! The controller keeps no durable state. Workers report what they hold, and a
+//! restarted controller rebuilds its ledger and its budget from those reports.
+
+mod allocation;
+mod conflict;
+mod dispatch;
+mod ledger;
+mod snapshot;
+mod types;
+mod window;
+
+pub use self::types::{
+    BlockReason, ControllerConf, ControllerSnapshot, Dispatch, Grant, LimitsUpdate, TaskPrice,
+    WorkerUsage, UNLIMITED_STREAMS,
+};
+
+use self::allocation::{split_in_units, Claim};
+use self::ledger::WorkerEntry;
+use crate::concurrency::prober::{BudgetProber, ProbePolicy};
+use curvine_config::ClusterConf;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// A worker whose tasks have waited this many sync intervals with nothing
+/// running is starved. A fresh grant shows as running work within one.
+const STARVED_SYNC_INTERVALS: u32 = 2;
+
+struct State {
+    conf: ControllerConf,
+    id: String,
+    target: i64,
+    prober: BudgetProber,
+    workers: HashMap<u32, WorkerEntry>,
+    cursor: usize,
+    paused: bool,
+
+    window_start: Instant,
+    window_completed: i64,
+    congestion_start: Instant,
+    congestion_completed: i64,
+    congestion_tasks: u64,
+    congestion_new_errors: u64,
+    congestion_skip: u32,
+    window_blocked: bool,
+    /// A task larger than the whole budget, or than the connection cap, is
+    /// waiting for the cluster to drain: when it was last refused, and its
+    /// price.
+    oversized_waiting: Option<(Instant, TaskPrice)>,
+
+    /// Connection cap in force after a congestion cut, below the configured one.
+    conn_backoff: Option<i64>,
+    hold_windows: u32,
+    /// Budget at which goodput reached `max_bandwidth`. Growth stops there
+    /// until a window at that budget stays under the cap.
+    bandwidth_ceiling: Option<i64>,
+    /// Consecutive windows over `max_bandwidth` with the budget at its floor.
+    over_cap_at_floor: u32,
+    /// Quotas reported by workers a previous controller was serving, and until
+    /// when further ones still count towards the budget to resume from.
+    inherited_bytes: i64,
+    inherit_until: Option<Instant>,
+
+    conflict_first: Option<Instant>,
+    conflict_last: Option<Instant>,
+
+    last_goodput: u64,
+    windows_evaluated: u64,
+    windows_dropped: [u64; 3],
+    congestion_cuts: u64,
+    congestion_errors: u64,
+    dispatch_blocked_budget: u64,
+}
+
+impl State {
+    fn new(conf: ControllerConf, id: String, now: Instant) -> Self {
+        let policy = ProbePolicy::new(conf.min_bytes, conf.max_bytes, conf.probe_window);
+        Self {
+            target: policy.min_bytes,
+            prober: BudgetProber::new(policy),
+            conf,
+            id,
+            workers: HashMap::new(),
+            cursor: 0,
+            paused: false,
+            window_start: now,
+            window_completed: 0,
+            congestion_start: now,
+            congestion_completed: 0,
+            congestion_tasks: 0,
+            congestion_new_errors: 0,
+            congestion_skip: 0,
+            window_blocked: false,
+            oversized_waiting: None,
+            conn_backoff: None,
+            hold_windows: 0,
+            bandwidth_ceiling: None,
+            over_cap_at_floor: 0,
+            inherited_bytes: 0,
+            inherit_until: None,
+            conflict_first: None,
+            conflict_last: None,
+            last_goodput: 0,
+            windows_evaluated: 0,
+            windows_dropped: [0; 3],
+            congestion_cuts: 0,
+            congestion_errors: 0,
+            dispatch_blocked_budget: 0,
+        }
+    }
+}
+
+/// See the module documentation.
+pub struct ConcurrencyController {
+    state: parking_lot::Mutex<State>,
+    /// The configured limits, which a restart returns to.
+    configured: ControllerConf,
+    instance: String,
+}
+
+impl ConcurrencyController {
+    /// The controller `[transfer.global_adaptive_concurrency]` asks for, if any.
+    /// `instance` names the transfer service in logs.
+    pub fn from_cluster_conf(conf: &ClusterConf, instance: &str) -> Option<Arc<Self>> {
+        let settings = ControllerConf::from_cluster_conf(conf)?;
+        let id = Self::fresh_id(instance);
+        log::info!(
+            "cluster-wide transfer concurrency enabled: controller {}, budget {}..{} bytes, max_connections {}, max_bandwidth {} B/s, min_stream_rate {} B/s, probe window {:?}, sync {:?}",
+            id,
+            settings.min_bytes,
+            settings.max_bytes,
+            settings.max_connections,
+            settings.max_bandwidth,
+            settings.min_stream_rate,
+            settings.probe_window,
+            settings.sync_interval,
+        );
+        Some(Arc::new(Self {
+            instance: instance.to_string(),
+            ..Self::new(settings, id, Instant::now())
+        }))
+    }
+
+    /// The controller id carries a nonce: a restarted service must look like
+    /// a new controller to the workers, or it could not tell quotas it
+    /// granted from quotas it inherits.
+    fn fresh_id(instance: &str) -> String {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        format!("{instance}/{nonce:x}")
+    }
+
+    pub fn new(conf: ControllerConf, controller_id: impl Into<String>, now: Instant) -> Self {
+        let id = controller_id.into();
+        Self {
+            state: parking_lot::Mutex::new(State::new(conf.clone(), id.clone(), now)),
+            configured: conf,
+            instance: id,
+        }
+    }
+
+    /// Start over as a restarted service would: the configured limits, an
+    /// empty ledger, a new controller id. The embedded service calls this
+    /// when its master starts serving again, so a master that lost and
+    /// regained leadership does not bring back the limits, the pause or the
+    /// budget of its earlier term.
+    pub fn restart(&self, now: Instant) {
+        let id = Self::fresh_id(&self.instance);
+        *self.state.lock() = State::new(self.configured.clone(), id, now);
+    }
+
+    /// Record a worker's report and return its quota.
+    pub fn sync(&self, usage: WorkerUsage, now: Instant) -> Grant {
+        let mut state = self.state.lock();
+        state.tick(now);
+        state.record_usage(usage.clone(), now);
+        state.allocate(now);
+        let conflict = state.conflict_active(now);
+        let entry = state
+            .workers
+            .get_mut(&usage.worker_id)
+            .expect("the worker was just recorded");
+        entry.answered = true;
+        entry.sent_bytes = entry.quota_bytes;
+        entry.sent_streams = entry.quota_streams;
+        let (quota_bytes, quota_streams) = (entry.quota_bytes, entry.quota_streams);
+        Grant {
+            controller_id: state.id.clone(),
+            quota_bytes,
+            quota_streams,
+            sync_interval: state.conf.sync_interval,
+            conflict,
+        }
+    }
+}
+
+impl State {
+    fn connection_cap(&self) -> Option<i64> {
+        match (self.conf.max_connections, self.conn_backoff) {
+            (0, backoff) => backoff,
+            (max, Some(backoff)) => Some(backoff.min(max)),
+            (max, None) => Some(max),
+        }
+    }
+
+    fn set_target(&mut self, target: i64) {
+        self.target = target.clamp(self.conf.min_bytes, self.conf.max_bytes);
+        let target = self.target;
+        self.prober.rebase(target);
+    }
+
+    /// Give every worker a quota; see [`split_in_units`].
+    fn allocate(&mut self, now: Instant) {
+        let mut ids: Vec<u32> = self.workers.keys().copied().collect();
+        if ids.is_empty() {
+            return;
+        }
+        ids.sort_unstable();
+        let sync_interval = self.conf.sync_interval;
+        let patience = sync_interval * STARVED_SYNC_INTERVALS;
+        let claims = |streams: bool| -> Vec<Claim> {
+            ids.iter()
+                .map(|id| {
+                    let entry = &self.workers[id];
+                    let demand = if streams {
+                        entry.streams(sync_interval)
+                    } else {
+                        entry.bytes(sync_interval)
+                    };
+                    Claim {
+                        used: demand.used,
+                        queued: demand.queued,
+                        horizon: demand.horizon,
+                        unit: demand.unit,
+                        // The byte quota in both dimensions: a worker must
+                        // come first in both or it holds one without the other.
+                        held: entry.quota_bytes,
+                        starved: entry
+                            .starved_since
+                            .is_some_and(|since| now.saturating_duration_since(since) >= patience),
+                    }
+                })
+                .collect()
+        };
+        let idle_unit = |claims: &[Claim]| claims.iter().map(|claim| claim.unit).max().unwrap_or(1);
+        let byte_claims = claims(false);
+        let bytes = split_in_units(&byte_claims, self.target, idle_unit(&byte_claims));
+        let streams = self.connection_cap().map(|cap| {
+            let stream_claims = claims(true);
+            split_in_units(&stream_claims, cap, idle_unit(&stream_claims))
+        });
+        for (index, id) in ids.iter().enumerate() {
+            let entry = self.workers.get_mut(id).expect("id came from the map");
+            entry.quota_bytes = bytes[index];
+            entry.quota_streams = streams
+                .as_ref()
+                .map_or(UNLIMITED_STREAMS, |streams| streams[index]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
