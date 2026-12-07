@@ -203,8 +203,14 @@ impl State {
             .expect("known session");
         let answered = entry.answered;
         let dt = now.saturating_duration_since(entry.last_sync).as_secs_f64();
-        let completed = (usage.completed_bytes_total - entry.usage.completed_bytes_total).max(0);
-        let released = (usage.released_bytes_total - entry.usage.released_bytes_total).max(0);
+        let completed = usage
+            .completed_bytes_total
+            .saturating_sub(entry.usage.completed_bytes_total)
+            .max(0);
+        let released = usage
+            .released_bytes_total
+            .saturating_sub(entry.usage.released_bytes_total)
+            .max(0);
         let tasks = usage
             .released_tasks_total
             .saturating_sub(entry.usage.released_tasks_total);
