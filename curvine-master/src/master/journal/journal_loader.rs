@@ -1768,6 +1768,62 @@ mod tests {
         Ok(())
     }
 
+    // `mount` journals the creation of the mount point right before the mount
+    // itself, so the replayer meets that mkdir with the mount already in the
+    // table. It must not be sent to the UFS: there it names the UFS root, and
+    // an object store answers "create the bucket root" with a permanent error
+    // that pins the replay on this entry.
+    #[test]
+    fn mount_point_mkdir_is_not_replayed_onto_the_ufs_root() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("ufs-mount-root-mkdir", true);
+        // The UFS root does not exist, so a replay that reaches the UFS is
+        // visible as a created directory.
+        let ufs_root = root.join("ufs");
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let rt = conf.journal.create_runtime();
+
+        let mkdir = |op_id: u64, path: &str, id: i64| {
+            JournalEntry::Mkdir(MkdirEntry {
+                op_id,
+                rpc_id: 0,
+                path: path.to_string(),
+                dir: InodeDir::new(id, 1),
+            })
+        };
+        let mount_point = mkdir(1, "/mnt", 9_000_001);
+        loader.apply_entry(mount_point.clone())?;
+
+        let ufs_uri = format!("file://{}", ufs_root.display()).replace('\\', "/");
+        let info = MountOptions::builder()
+            .write_type(WriteType::FsMode)
+            .access_mode(AccessMode::ReadWrite)
+            .build()
+            .to_info(1, "/mnt", &ufs_uri);
+        loader.apply_entry(JournalEntry::Mount(MountEntry {
+            op_id: 2,
+            rpc_id: 0,
+            info,
+        }))?;
+
+        rt.block_on(loader.ufs_loader.apply_entry(&mount_point))?;
+        assert!(
+            !ufs_root.exists(),
+            "the mount point's mkdir must not reach the UFS root"
+        );
+
+        // A directory below the mount point is still created, parents included.
+        let child = mkdir(3, "/mnt/a", 9_000_002);
+        loader.apply_entry(child.clone())?;
+        rt.block_on(loader.ufs_loader.apply_entry(&child))?;
+        assert!(ufs_root.join("a").is_dir());
+
+        drop(loader);
+        js.shutdown();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
     #[test]
     fn follower_aligns_ufs_watermark_from_the_log_marker() -> FsResult<()> {
         let (conf, root) = ignore_reply_error_conf("ufs-marker", true);
