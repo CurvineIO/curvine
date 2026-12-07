@@ -1600,6 +1600,24 @@ impl MasterHandler {
         })
     }
 
+    fn ufs_replay_status(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let _: UfsReplayStatusRequest = ctx.parse_header()?;
+        let status = self.fs.ufs_replay_status()?;
+        ctx.response(UfsReplayStatusResponse {
+            status: ProtoUtils::ufs_replay_status_to_pb(status),
+        })
+    }
+
+    fn ufs_replay_skip(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let req: UfsReplaySkipRequest = ctx.parse_header()?;
+        ctx.set_audit(Some(format!("ufs-replay-skip {:?}", req.indexes)), None);
+
+        let status = self.fs.ufs_replay_skip(&req.indexes)?;
+        ctx.response(UfsReplaySkipResponse {
+            status: ProtoUtils::ufs_replay_status_to_pb(status),
+        })
+    }
+
     fn link_retry_check(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: LinkRequest = ctx.parse_header()?;
         ctx.set_audit(
@@ -1942,6 +1960,8 @@ impl MessageHandler for MasterHandler {
                 RpcCode::MetricsReport => self.metrics_report(ctx),
                 RpcCode::ClientHeartbeat => self.client_heartbeat(ctx),
                 RpcCode::CreateLeaderSnapshot => self.create_leader_snapshot(ctx),
+                RpcCode::UfsReplayStatus => self.ufs_replay_status(ctx),
+                RpcCode::UfsReplaySkip => self.ufs_replay_skip(ctx),
 
                 // Worker related requests
                 RpcCode::WorkerHeartbeat => self.worker_heartbeat(ctx),

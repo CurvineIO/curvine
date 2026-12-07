@@ -20,7 +20,7 @@ use crate::master::fs::full_block_report::{
     FullReportInventory, FullReportProgress, FullReportTracker,
 };
 use crate::master::fs::policy::ChooseContext;
-use crate::master::journal::JournalSystem;
+use crate::master::journal::{JournalSystem, UfsReplayControl};
 use crate::master::meta::inode::{
     InodeFile, InodePath, InodePtr, InodeView, ViewAlias, PATH_SEPARATOR, ROOT_INODE_ID,
 };
@@ -156,6 +156,9 @@ pub struct MasterFilesystem {
     /// background purger, which scans under the read lock, never adopts an entry
     /// whose caller is still reclaiming it.
     purging_inflight: Arc<Mutex<HashSet<String>>>,
+    /// Operator handle on the journal's UFS replayer. `None` on a handle that
+    /// was built without a journal system.
+    pub(crate) ufs_replay: Option<UfsReplayControl>,
 }
 
 /// Unregisters an in-flight `.purging` entry, also on early return or panic.
@@ -385,6 +388,7 @@ impl MasterFilesystem {
             pre_alloc: Default::default(),
             new_cache_files: Default::default(),
             purging_inflight: Default::default(),
+            ufs_replay: None,
         }
     }
 
@@ -423,6 +427,7 @@ impl MasterFilesystem {
             // Shared like `session_map`: every handle must agree on which
             // `.purging` entries a synchronous delete still owns.
             purging_inflight: js.fs().purging_inflight.clone(),
+            ufs_replay: js.fs().ufs_replay.clone(),
         }
     }
 
@@ -2512,6 +2517,23 @@ impl MasterFilesystem {
     pub fn create_leader_snapshot(&self, force: bool) -> FsResult<LeaderSnapshotInfo> {
         let fs_dir = self.fs_dir.read();
         fs_dir.create_snapshot(force)
+    }
+
+    fn ufs_replay(&self) -> FsResult<&UfsReplayControl> {
+        match &self.ufs_replay {
+            Some(control) => Ok(control),
+            None => err_box!("this master has no UFS replayer"),
+        }
+    }
+
+    pub fn ufs_replay_status(&self) -> FsResult<UfsReplayStatus> {
+        self.ufs_replay()?.status()
+    }
+
+    /// Makes the UFS replayer step over `indexes` without running their UFS
+    /// effects. Returns the status after the registration.
+    pub fn ufs_replay_skip(&self, indexes: &[u64]) -> FsResult<UfsReplayStatus> {
+        self.ufs_replay()?.skip(indexes)
     }
 
     // Add a test worker and unit tests will use it.

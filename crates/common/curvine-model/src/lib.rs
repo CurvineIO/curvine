@@ -74,6 +74,9 @@ pub use self::filesystem_info::FilesystemInfo;
 mod leader_snapshot;
 pub use self::leader_snapshot::LeaderSnapshotInfo;
 
+mod ufs_replay;
+pub use self::ufs_replay::{UfsReplayFailing, UfsReplayOp, UfsReplayStatus};
+
 mod worker_command;
 pub use self::worker_command::*;
 

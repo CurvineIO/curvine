@@ -543,3 +543,43 @@ message CreateLeaderSnapshotResponse {
     required string dir = 1;
     required uint64 cost_ms = 2;
 }
+
+message UfsReplayOpProto {
+    required string kind = 1;
+    required string path = 2;
+    // Rename destination.
+    optional string dst = 3;
+}
+
+message UfsReplayFailingProto {
+    required uint64 index = 1;
+    required uint64 failures = 2;
+    required uint64 failing_for_ms = 3;
+    required string error = 4;
+    repeated UfsReplayOpProto ops = 5;
+}
+
+message UfsReplayStatusProto {
+    required uint64 applied = 1;
+    required uint64 ufs_applied = 2;
+    required bool stalled = 3;
+    required bool is_leader = 4;
+    repeated uint64 skip_indexes = 5;
+    optional UfsReplayFailingProto failing = 6;
+}
+
+message UfsReplayStatusRequest {
+}
+
+message UfsReplayStatusResponse {
+    required UfsReplayStatusProto status = 1;
+}
+
+message UfsReplaySkipRequest {
+    // Journal indexes whose UFS side effects the replayer must not perform.
+    repeated uint64 indexes = 1;
+}
+
+message UfsReplaySkipResponse {
+    required UfsReplayStatusProto status = 1;
+}

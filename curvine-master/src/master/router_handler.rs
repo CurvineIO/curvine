@@ -33,7 +33,8 @@ use curvine_error::{FsError, FsResult};
 use curvine_fault::FaultHttpControl;
 use curvine_model::{
     is_sensitive_config_key, AccessMode, FileBlocks, FileStatus, FilesystemInfo, FreeResult,
-    ListOptions, MountInfo, MountOptions, Provider, StorageType, WorkerInfo, WriteType,
+    ListOptions, MountInfo, MountOptions, Provider, StorageType, UfsReplayStatus, WorkerInfo,
+    WriteType,
 };
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::raft::storage::RocksLogStorage;
@@ -513,7 +514,11 @@ fn is_web_mutation(method: &Method, path: &str) -> bool {
             || path.starts_with("/api/mounts/")
             || matches!(
                 path,
-                "/api/fs/free" | "/api/free" | "/api/mount" | "/api/umount"
+                "/api/fs/free"
+                    | "/api/free"
+                    | "/api/mount"
+                    | "/api/umount"
+                    | "/api/journal/ufs-replay/skip"
             ))
 }
 
@@ -1040,6 +1045,32 @@ async fn umount(
     Ok(Json(json!({ "unmounted": true })))
 }
 
+/// `GET /api/journal/ufs-replay`: what the UFS replayer of this master owes
+/// and, when an entry keeps failing, which entry and what it would do on UFS.
+/// Answered locally, so a standby reports `is_leader = false`.
+async fn ufs_replay_status(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+) -> FsResult<Json<UfsReplayStatus>> {
+    Ok(Json(instance.fs.ufs_replay_status()?))
+}
+
+/// Body of `POST /api/journal/ufs-replay/skip`: the journal indexes the
+/// replayer must step over. Their UFS effects are not performed, and the
+/// registration is lost when the active master changes.
+#[derive(Deserialize)]
+struct UfsReplaySkipRequest {
+    indexes: Vec<u64>,
+}
+
+async fn ufs_replay_skip(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Json(req): Json<UfsReplaySkipRequest>,
+) -> FsResult<Json<Value>> {
+    instance.check_write_allowed()?;
+    let status = instance.fs.ufs_replay_skip(&req.indexes)?;
+    Ok(Json(json!({ "skipped": req.indexes, "status": status })))
+}
+
 impl RouterHandler for MasterRouterHandler {
     fn router(&self) -> Router {
         // Trust boundary: this router has no authentication layer, matching the
@@ -1110,6 +1141,8 @@ impl RouterHandler for MasterRouterHandler {
             .route("/api/free", post(free))
             .route("/api/mount", post(mount))
             .route("/api/umount", post(umount))
+            .route("/api/journal/ufs-replay", get(ufs_replay_status))
+            .route("/api/journal/ufs-replay/skip", post(ufs_replay_skip))
             .layer(middleware::from_fn_with_state(
                 instance.clone(),
                 forward_mutation_to_leader,
@@ -1131,7 +1164,11 @@ mod tests {
     use super::*;
     use crate::master::journal::JournalSystem;
     use crate::master::Master;
+    use curvine_raft::raft::storage::AppStorage;
     use curvine_runtime::common::Utils;
+    use curvine_runtime::runtime::RpcRuntime;
+    use raft::eraftpb::Entry;
+    use raft::StateRole;
     use tower::ServiceExt;
 
     #[test]
@@ -1342,6 +1379,11 @@ worker_num{tag=\"lost\"} 1
             ),
             (Method::POST, "/api/free", r#"{"path":"/data"}"#),
             (Method::POST, "/api/umount", r#"{"cv_path":"/staging/x"}"#),
+            (
+                Method::POST,
+                "/api/journal/ufs-replay/skip",
+                r#"{"indexes":[1]}"#,
+            ),
         ] {
             let response = router
                 .clone()
@@ -1369,6 +1411,138 @@ worker_num{tag=\"lost\"} 1
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// A handler on a real journal system: unlike `web_gate_handler`, its
+    /// filesystem carries the UFS replay control.
+    fn ufs_replay_handler() -> (MasterRouterHandler, JournalSystem) {
+        Master::init_test_metrics();
+        let mut conf = ClusterConf::format();
+        conf.testing = true;
+        conf.journal.enable = false;
+        conf.master.web_write_enabled = true;
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("web-ufs-replay/meta-{}", Utils::rand_str(6)));
+        conf.journal.journal_dir =
+            Utils::test_sub_dir(format!("web-ufs-replay/journal-{}", Utils::rand_str(6)));
+        let js = JournalSystem::from_conf(&conf).unwrap();
+        let fs = MasterFilesystem::with_js(&conf, &js);
+        fs.master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        let handler = MasterRouterHandler {
+            fs,
+            mount_manager: js.mount_manager(),
+            conf,
+            start_time: LocalTime::now_datetime(),
+            start_time_ms: LocalTime::mills() as i64,
+            metrics: Master::get_metrics().unwrap(),
+            fault_http: FaultHttpControl::default(),
+            journal_store: js.log_store(),
+            standby_client: None,
+            render_lock: Arc::new(Mutex::new(())),
+        };
+        (handler, js)
+    }
+
+    async fn json_call(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        body: &str,
+    ) -> (StatusCode, Value) {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[test]
+    fn ufs_replay_api_reports_status_and_registers_skips() {
+        let (handler, js) = ufs_replay_handler();
+        let router = handler.router();
+        let rt = Runtime::single();
+        const STATUS: &str = "/api/journal/ufs-replay";
+        const SKIP: &str = "/api/journal/ufs-replay/skip";
+
+        // One committed entry stays owed, (ufs_applied, applied] = (0, 1]: the
+        // replayer is retired first, or it would consume the entry mid-test.
+        js.journal_loader().ufs_loader().stop();
+        js.append_committed_entry_for_test(Entry {
+            index: 1,
+            term: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        rt.block_on(js.journal_loader().role_change(StateRole::Leader))
+            .unwrap();
+        // The applied entry is of term 1; a leader only serves writes once
+        // its raft term matches, otherwise the POST is forwarded away.
+        handler.fs.master_monitor.set_term_for_test(1);
+
+        let (code, status) = rt.block_on(json_call(&router, Method::GET, STATUS, ""));
+        assert_eq!(code, StatusCode::OK, "{status}");
+        assert_eq!(status["applied"], 1);
+        assert_eq!(status["ufs_applied"], 0);
+        assert_eq!(status["pending"], 1);
+        assert_eq!(status["stalled"], false);
+        assert_eq!(status["is_leader"], true);
+        assert_eq!(status["skip_indexes"], json!([]));
+        assert!(status.get("failing").is_none(), "{status}");
+
+        // A replayer that is not leading would drop the skip, so it refuses it.
+        js.journal_loader().ufs_loader().set_leader(false);
+        let (code, rep) = rt.block_on(json_call(&router, Method::POST, SKIP, r#"{"indexes":[1]}"#));
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{rep}");
+        assert!(
+            rep["message"].as_str().unwrap().contains("not running"),
+            "{rep}"
+        );
+
+        js.journal_loader().ufs_loader().set_leader(true);
+        let (code, rep) = rt.block_on(json_call(&router, Method::POST, SKIP, r#"{"indexes":[2]}"#));
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{rep}");
+        assert!(
+            rep["message"]
+                .as_str()
+                .unwrap()
+                .contains("index 2 is outside the owed range (0, 1]"),
+            "{rep}"
+        );
+
+        let (code, rep) = rt.block_on(json_call(&router, Method::POST, SKIP, r#"{"indexes":[1]}"#));
+        assert_eq!(code, StatusCode::OK, "{rep}");
+        assert_eq!(rep["skipped"], json!([1]));
+        assert_eq!(rep["status"]["skip_indexes"], json!([1]));
+
+        let (code, status) = rt.block_on(json_call(&router, Method::GET, STATUS, ""));
+        assert_eq!(code, StatusCode::OK, "{status}");
+        assert_eq!(status["is_leader"], true);
+        assert_eq!(status["skip_indexes"], json!([1]));
+
+        drop(router);
+        drop(handler);
+        js.shutdown();
+    }
+
+    #[test]
+    fn ufs_replay_skip_is_a_web_mutation() {
+        // The predicate drives both the 403 gate and the standby forwarding.
+        assert!(is_web_mutation(
+            &Method::POST,
+            "/api/journal/ufs-replay/skip"
+        ));
+        assert!(!is_web_mutation(&Method::GET, "/api/journal/ufs-replay"));
     }
 
     #[tokio::test]
