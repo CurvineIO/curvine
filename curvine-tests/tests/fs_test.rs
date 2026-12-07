@@ -41,7 +41,6 @@ fn test_filesystem_end_to_end_operations_on_cluster() -> FsResult<()> {
     let mut conf = testing.get_active_cluster_conf()?;
     conf.client.write_chunk_size = 64; // Set to 64 bytes
     conf.client.write_chunk_size_str = "64B".to_string(); // Update string field
-    conf.client.metric_report_enable = true;
 
     // A file's block size may be overridden independently of the client default.
     // Verify both remote and short-circuit writers use the file metadata value.
@@ -141,7 +140,7 @@ fn test_append_commits_cached_blocks(
 
         // Append at EOF and complete: the append path requests block2 and must
         // commit block1 first, otherwise the master rejects the length.
-        writer.write(&vec![0xBBu8; 16]).await?;
+        writer.write(&[0xBBu8; 16]).await?;
         writer.complete().await?;
 
         // [0,1K)=hole, [1K,2K)=0xAA, [2K,+16)=0xBB.

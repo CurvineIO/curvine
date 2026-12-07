@@ -274,3 +274,4 @@ arrow-schema = "57.2"
 
 mimalloc = "0.1.48"
 tikv-jemallocator = { version = "0.7.0", features = ["unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-sys = "0.7.1"

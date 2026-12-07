@@ -106,6 +106,23 @@ impl FsContext {
     }
 
     pub fn with_rt(conf: impl Into<ClusterConf>, rt: Arc<Runtime>) -> FsResult<Self> {
+        Self::with_rt_and_client_name(conf, rt, None)
+    }
+
+    /// Build a context that adopts `client_name` instead of generating a fresh
+    /// UUID.
+    ///
+    /// The FUSE hot-reload successor passes the previous process's client name
+    /// so it keeps owning what that name owns: the master keys file locks and
+    /// writer sessions by client id, and the client heartbeat leases both by
+    /// name, so adopting the name keeps lock unlock/re-lock working and stops
+    /// the session reaper from releasing locks and writers the restored mount
+    /// still holds (#2693). `None` or an empty name falls back to a fresh UUID.
+    pub fn with_rt_and_client_name(
+        conf: impl Into<ClusterConf>,
+        rt: Arc<Runtime>,
+        client_name: Option<String>,
+    ) -> FsResult<Self> {
         let conf = conf.into();
         if conf.client.follower_reads_enabled && conf.client.follower_write_sticky_ms == 0 {
             return err_box!(
@@ -113,10 +130,14 @@ impl FsContext {
             );
         }
 
+        let client_name = client_name
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(Utils::uuid);
         let hostname = conf.client.hostname.to_owned();
         let ip = NetUtils::local_ip(&hostname);
         let client_addr = ClientAddress {
-            client_name: Utils::uuid(),
+            client_name,
             hostname,
             ip_addr: ip,
             port: 0,
@@ -505,13 +526,12 @@ impl FsContext {
     }
 
     pub fn start_clean_task(context: &Arc<FsContext>, pool: Arc<BlockClientPool>) {
-        let metric_report_enable = context.conf.client.metric_report_enable;
         let interval = Duration::from_millis(context.conf.client.clean_task_interval_ms);
         let context = Arc::downgrade(context);
 
         if let Some(strong_context) = context.upgrade() {
             strong_context.clone_runtime().spawn(async move {
-                Self::run_clean_task(context, pool, metric_report_enable, interval).await;
+                Self::run_clean_task(context, pool, interval).await;
             });
         }
     }
@@ -519,7 +539,6 @@ impl FsContext {
     async fn run_clean_task(
         context: Weak<FsContext>,
         pool: Arc<BlockClientPool>,
-        metric_report_enable: bool,
         interval: std::time::Duration,
     ) {
         let mut interval = tokio::time::interval(interval);
@@ -528,19 +547,16 @@ impl FsContext {
 
             pool.clear_idle_conn();
 
-            if metric_report_enable {
-                let Some(context) = context.upgrade() else {
-                    return;
-                };
-                if let Err(e) = Self::metrics_report(&context).await {
-                    warn!("metrics report: {}", e);
-                }
-            } else if context.strong_count() == 0 {
+            if context.strong_count() == 0 {
                 return;
             }
         }
     }
 
+    // Client metric reporting is disabled because the master kept per-client
+    // gauge series, so its metric set grew with the client count (#2750). Kept
+    // for a future bounded re-enablement.
+    #[allow(dead_code)]
     async fn metrics_report(context: &Arc<FsContext>) -> FsResult<()> {
         let (metrics, watermarks) = ClientMetrics::encode()?;
         FsClient::new(context.clone())
@@ -561,6 +577,33 @@ mod tests {
         let mut conf = ClusterConf::default();
         conf.client.heartbeat_interval_ms = heartbeat_interval_ms;
         FsContext::new(conf).unwrap()
+    }
+
+    fn context_with_client_name(name: Option<&str>) -> FsContext {
+        let conf = ClusterConf::default();
+        let rt = Arc::new(conf.client_rpc_conf().create_runtime());
+        FsContext::with_rt_and_client_name(conf, rt, name.map(str::to_string)).unwrap()
+    }
+
+    #[test]
+    fn adopted_client_name_replaces_the_generated_uuid() {
+        // A FUSE hot-reload successor adopts its predecessor's client name:
+        // the master keys locks and writer sessions by it, and the heartbeat
+        // renews the session lease under it (#2693).
+        let ctx = context_with_client_name(Some("reload-inherited-name"));
+        assert_eq!(ctx.clone_client_name(), "reload-inherited-name");
+    }
+
+    #[test]
+    fn blank_client_name_falls_back_to_a_generated_uuid() {
+        for blank in [None, Some(""), Some("  \t ")] {
+            let ctx = context_with_client_name(blank);
+            assert!(
+                !ctx.clone_client_name().trim().is_empty(),
+                "blank client name {:?} must fall back to a generated uuid",
+                blank
+            );
+        }
     }
 
     #[test]

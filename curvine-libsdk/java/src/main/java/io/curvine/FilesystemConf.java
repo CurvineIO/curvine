@@ -36,6 +36,8 @@ public class FilesystemConf {
 
     public String write_chunk_size = "128KB";
     public int write_chunk_num = 8;
+    // Maximum ready chunks per remote write RPC. One sends each chunk separately.
+    public int write_batch_chunks = 1;
 
     public String read_chunk_size = "128KB";
     public int read_chunk_num = 8;
@@ -321,6 +323,7 @@ public class FilesystemConf {
                 ", short_circuit=" + short_circuit +
                 ", write_chunk_size='" + write_chunk_size + '\'' +
                 ", write_chunk_num=" + write_chunk_num +
+                ", write_batch_chunks=" + write_batch_chunks +
                 ", read_chunk_size='" + read_chunk_size + '\'' +
                 ", read_chunk_num=" + read_chunk_num +
                 ", read_pipeline_depth=" + read_pipeline_depth +
