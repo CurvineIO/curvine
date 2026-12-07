@@ -1,6 +1,8 @@
 use clap::Subcommand;
 use curvine_core_error::CommonResult;
+use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{CurvineURI, FileSystem};
+use curvine_model::RenameFlags;
 use curvine_unified_fs::UnifiedFileSystem;
 
 #[derive(Subcommand, Debug)]
@@ -28,15 +30,90 @@ impl MvCommand {
                 if !source.is_cv() || !destination.is_cv() {
                     return Err("Source and destination must both be curvine URIs".into());
                 }
-                match client.get_status(&source).await {
-                    Ok(_) => {
-                        client.rename(&source, &destination).await?;
-                        eprintln!("Renamed {} to {} successfully", source, destination);
-                        Ok(())
-                    }
-                    Err(e) => Err(format!("Cannot access source '{}': {}", source, e).into()),
+                if let Err(e) = client.get_status(&source).await {
+                    return Err(format!("Cannot access source '{}': {}", source, e).into());
                 }
+                let lookup = client.get_status(&destination).await.map(|s| s.is_dir);
+                let is_dir = dest_is_dir(&destination, lookup)?;
+                let target = resolve_target(&source, &destination, is_dir)?;
+                if target.full_path() == destination.full_path() {
+                    client.rename(&source, &destination).await?;
+                } else if !rename_no_replace(&client, &source, &target).await? {
+                    return Err(format!("'{}' already exists", target).into());
+                }
+                eprintln!("Renamed {} to {} successfully", source, target);
+                Ok(())
             }
         }
+    }
+}
+
+/// Whether the destination is a directory; a missing one is not, other errors fail.
+fn dest_is_dir(dst: &CurvineURI, lookup: FsResult<bool>) -> CommonResult<bool> {
+    match lookup {
+        Ok(is_dir) => Ok(is_dir),
+        Err(FsError::FileNotFound(_)) => Ok(false),
+        Err(e) => Err(format!("Cannot access destination '{}': {}", dst, e).into()),
+    }
+}
+
+/// Returns `<dst>/<name of src>` when `dst` is a directory, else `dst`.
+fn resolve_target(src: &CurvineURI, dst: &CurvineURI, is_dir: bool) -> CommonResult<CurvineURI> {
+    if !is_dir || src.name().is_empty() {
+        return CurvineURI::new(dst.full_path());
+    }
+    // `CurvineURI` collapses the `//` this makes when `dst` is a root.
+    CurvineURI::new(format!("{}/{}", dst.full_path(), src.name()))
+}
+
+/// Renames `src` to `dst` unless `dst` exists. Returns false when it exists.
+async fn rename_no_replace(
+    fs: &UnifiedFileSystem,
+    src: &CurvineURI,
+    dst: &CurvineURI,
+) -> FsResult<bool> {
+    let flags = RenameFlags::NO_REPLACE;
+    match fs.rename_with_flags(src, dst, flags).await {
+        Err(FsError::FileAlreadyExists(_)) => Ok(false),
+        // Unified mounts take no rename flags, so check first (not atomic).
+        Err(FsError::Unsupported(_)) if fs.exists(dst).await? => Ok(false),
+        Err(FsError::Unsupported(_)) => fs.rename(src, dst).await.map(|_| true),
+        res => res.map(|_| true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolve(src: &str, dst: &str, is_dir: bool) -> String {
+        let (src, dst) = (CurvineURI::new(src).unwrap(), CurvineURI::new(dst).unwrap());
+        resolve_target(&src, &dst, is_dir).unwrap().to_string()
+    }
+
+    #[test]
+    fn resolve_target_cases() {
+        let cases = [
+            ("/data/a.log", "/archive", true, "/archive/a.log"),
+            ("/data/a.log", "/archive/", true, "/archive/a.log"),
+            ("/data/a.log", "/", true, "/a.log"),
+            ("/data/a.log", "cv:///", true, "cv:///a.log"),
+            ("cv://ns/a.log", "cv://ns/d", true, "cv://ns/d/a.log"),
+            ("/data/a.log", "/new.log", false, "/new.log"),
+            ("/", "/dir", true, "/dir"),
+        ];
+        for (src, dst, is_dir, want) in cases {
+            assert_eq!(resolve(src, dst, is_dir), want, "{src} -> {dst}");
+        }
+    }
+
+    #[test]
+    fn dest_is_dir_cases() {
+        let dst = CurvineURI::new("/d").unwrap();
+        assert!(dest_is_dir(&dst, Ok(true)).unwrap());
+        assert!(!dest_is_dir(&dst, Ok(false)).unwrap());
+        assert!(!dest_is_dir(&dst, Err(FsError::file_not_found("/d"))).unwrap());
+        let err = dest_is_dir(&dst, Err(FsError::common("boom"))).unwrap_err();
+        assert!(err.to_string().contains("Cannot access destination"));
     }
 }
