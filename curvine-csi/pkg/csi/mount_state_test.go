@@ -205,3 +205,207 @@ func TestInvalidateFusePIDsClearsPersistedPIDs(t *testing.T) {
 		t.Fatalf("persisted FusePID not cleared: %+v ok=%v", mount, ok)
 	}
 }
+
+// The map key is mnt-path@cluster-id, so the same path under two clusters is
+// two separate mounts.
+func TestMountsWithSamePathAndDifferentClustersAreIndependent(t *testing.T) {
+	ms := newTestMountState(t)
+
+	if err := ms.AddMount(&MountInfo{MntPath: "/mnt/curvine", ClusterID: "cluster-1", FusePID: 11}); err != nil {
+		t.Fatalf("AddMount(cluster-1): %v", err)
+	}
+	if err := ms.AddMount(&MountInfo{MntPath: "/mnt/curvine", ClusterID: "cluster-2", FusePID: 22}); err != nil {
+		t.Fatalf("AddMount(cluster-2): %v", err)
+	}
+
+	first, ok := ms.GetMount("/mnt/curvine", "cluster-1")
+	if !ok || first.FusePID != 11 {
+		t.Fatalf("GetMount(cluster-1) = %+v ok=%v, want FusePID 11", first, ok)
+	}
+	second, ok := ms.GetMount("/mnt/curvine", "cluster-2")
+	if !ok || second.FusePID != 22 {
+		t.Fatalf("GetMount(cluster-2) = %+v ok=%v, want FusePID 22", second, ok)
+	}
+
+	byCluster, ok := ms.GetMountByClusterID("cluster-2")
+	if !ok || byCluster.ClusterID != "cluster-2" || byCluster.FusePID != 22 {
+		t.Fatalf("GetMountByClusterID(cluster-2) = %+v ok=%v", byCluster, ok)
+	}
+	if _, ok := ms.GetMountByClusterID("cluster-3"); ok {
+		t.Fatal("GetMountByClusterID(cluster-3) found a mount for an unknown cluster")
+	}
+
+	if err := ms.RemoveMount("/mnt/curvine", "cluster-1"); err != nil {
+		t.Fatalf("RemoveMount(cluster-1): %v", err)
+	}
+	if _, ok := ms.GetMount("/mnt/curvine", "cluster-1"); ok {
+		t.Fatal("cluster-1 mount still present after RemoveMount")
+	}
+	remaining, ok := ms.GetMount("/mnt/curvine", "cluster-2")
+	if !ok || remaining.FusePID != 22 {
+		t.Fatalf("cluster-2 mount changed by removing cluster-1: %+v ok=%v", remaining, ok)
+	}
+	if got := len(ms.GetAllMounts()); got != 1 {
+		t.Fatalf("GetAllMounts() returned %d mounts, want 1", got)
+	}
+}
+
+// GetMount, GetMountByClusterID and GetAllMounts return copies of the stored
+// struct, so changing a scalar field on the result must not reach the state.
+// The copies are shallow: the Volumes slice is not covered here.
+func TestReturnedMountsAreCopiesOfScalarFields(t *testing.T) {
+	ms := newTestMountState(t)
+	if err := ms.AddMount(&MountInfo{
+		MntPath:     "/mnt/curvine",
+		FSPath:      "/data",
+		MasterAddrs: "master:8995",
+		ClusterID:   "cluster-1",
+		FusePID:     11,
+		RefCount:    1,
+	}); err != nil {
+		t.Fatalf("AddMount: %v", err)
+	}
+
+	mutate := func(m *MountInfo) {
+		m.FSPath = "/changed"
+		m.MasterAddrs = "changed:1"
+		m.FusePID = 999
+		m.RefCount = 999
+	}
+
+	got, _ := ms.GetMount("/mnt/curvine", "cluster-1")
+	mutate(got)
+	byCluster, _ := ms.GetMountByClusterID("cluster-1")
+	mutate(byCluster)
+	for _, m := range ms.GetAllMounts() {
+		mutate(m)
+	}
+
+	stored, ok := ms.GetMount("/mnt/curvine", "cluster-1")
+	if !ok {
+		t.Fatal("mount missing")
+	}
+	want := MountInfo{
+		MntPath:     "/mnt/curvine",
+		FSPath:      "/data",
+		MasterAddrs: "master:8995",
+		ClusterID:   "cluster-1",
+		FusePID:     11,
+		RefCount:    1,
+	}
+	if stored.MntPath != want.MntPath || stored.FSPath != want.FSPath ||
+		stored.MasterAddrs != want.MasterAddrs || stored.ClusterID != want.ClusterID ||
+		stored.FusePID != want.FusePID || stored.RefCount != want.RefCount {
+		t.Fatalf("stored mount changed through a returned copy: %+v, want %+v", stored, want)
+	}
+}
+
+func TestRefCountIncrementDecrementAndErrors(t *testing.T) {
+	ms := newTestMountState(t)
+	if err := ms.AddMount(&MountInfo{MntPath: "/mnt/curvine", ClusterID: "cluster-1"}); err != nil {
+		t.Fatalf("AddMount: %v", err)
+	}
+
+	refCount := func() int {
+		t.Helper()
+		mount, ok := ms.GetMount("/mnt/curvine", "cluster-1")
+		if !ok {
+			t.Fatal("mount missing")
+		}
+		return mount.RefCount
+	}
+
+	for want := 1; want <= 2; want++ {
+		if err := ms.IncrementRefCount("/mnt/curvine", "cluster-1"); err != nil {
+			t.Fatalf("IncrementRefCount: %v", err)
+		}
+		if got := refCount(); got != want {
+			t.Fatalf("RefCount after increment = %d, want %d", got, want)
+		}
+	}
+
+	for _, want := range []int{1, 0} {
+		if err := ms.DecrementRefCount("/mnt/curvine", "cluster-1"); err != nil {
+			t.Fatalf("DecrementRefCount: %v", err)
+		}
+		if got := refCount(); got != want {
+			t.Fatalf("RefCount after decrement = %d, want %d", got, want)
+		}
+	}
+
+	// The count never goes below zero.
+	if err := ms.DecrementRefCount("/mnt/curvine", "cluster-1"); err != nil {
+		t.Fatalf("DecrementRefCount at zero: %v", err)
+	}
+	if got := refCount(); got != 0 {
+		t.Fatalf("RefCount after decrementing at zero = %d, want 0", got)
+	}
+
+	if err := ms.IncrementRefCount("/mnt/missing", "cluster-1"); err == nil {
+		t.Fatal("IncrementRefCount on an unknown mount returned nil, want an error")
+	}
+	if err := ms.DecrementRefCount("/mnt/missing", "cluster-1"); err == nil {
+		t.Fatal("DecrementRefCount on an unknown mount returned nil, want an error")
+	}
+	if _, ok := ms.GetMount("/mnt/missing", "cluster-1"); ok {
+		t.Fatal("a failed ref count change created a mount entry")
+	}
+}
+
+// AddVolume ignores a volume that is already registered, so a retried
+// NodeStage/NodePublish cannot inflate the reference count.
+func TestAddVolumeTwiceKeepsSingleEntryAndCount(t *testing.T) {
+	ms := newTestMountState(t)
+	if err := ms.AddMount(&MountInfo{MntPath: "/mnt/curvine", ClusterID: "cluster-1"}); err != nil {
+		t.Fatalf("AddMount: %v", err)
+	}
+
+	for i := 0; i < 2; i++ {
+		if err := ms.AddVolume("/mnt/curvine", "cluster-1", "vol-a"); err != nil {
+			t.Fatalf("AddVolume(vol-a) call %d: %v", i+1, err)
+		}
+	}
+
+	mount, ok := ms.GetMount("/mnt/curvine", "cluster-1")
+	if !ok {
+		t.Fatal("mount missing")
+	}
+	if len(mount.Volumes) != 1 || mount.Volumes[0] != "vol-a" {
+		t.Fatalf("Volumes = %v, want [vol-a]", mount.Volumes)
+	}
+	if mount.RefCount != 1 {
+		t.Fatalf("RefCount = %d, want 1", mount.RefCount)
+	}
+
+	if err := ms.AddVolume("/mnt/missing", "cluster-1", "vol-a"); err == nil {
+		t.Fatal("AddVolume on an unknown mount returned nil, want an error")
+	}
+}
+
+func TestUpdateFusePIDPersistsAndRejectsUnknownMount(t *testing.T) {
+	ms := newTestMountState(t)
+	if err := ms.AddMount(&MountInfo{MntPath: "/mnt/curvine", ClusterID: "cluster-1", FusePID: 11}); err != nil {
+		t.Fatalf("AddMount: %v", err)
+	}
+
+	if err := ms.UpdateFusePID("/mnt/curvine", "cluster-1", 4242); err != nil {
+		t.Fatalf("UpdateFusePID: %v", err)
+	}
+	if mount, _ := ms.GetMount("/mnt/curvine", "cluster-1"); mount.FusePID != 4242 {
+		t.Fatalf("in-memory FusePID = %d, want 4242", mount.FusePID)
+	}
+
+	// A new MountState on the same fake client reads back what was saved.
+	reloaded := newTestMountStateFrom(t, ms.client)
+	mount, ok := reloaded.GetMount("/mnt/curvine", "cluster-1")
+	if !ok || mount.FusePID != 4242 {
+		t.Fatalf("persisted mount = %+v ok=%v, want FusePID 4242", mount, ok)
+	}
+
+	if err := ms.UpdateFusePID("/mnt/missing", "cluster-1", 1); err == nil {
+		t.Fatal("UpdateFusePID on an unknown mount returned nil, want an error")
+	}
+	if _, ok := ms.GetMount("/mnt/missing", "cluster-1"); ok {
+		t.Fatal("a failed UpdateFusePID created a mount entry")
+	}
+}
