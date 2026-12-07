@@ -222,7 +222,14 @@ impl TransferServer {
         );
         let rpc_server =
             RpcServer::with_rt(rt.clone(), conf.transfer_server_conf(), service.clone());
-        let web_server = WebServer::with_rt(rt, conf.transfer_web_conf(), service);
+        // The REST and readiness handlers call the synchronous transfer store,
+        // which parks the calling thread until the store answers. When the web
+        // server shared the RPC runtime, those calls could occupy every worker
+        // and `/healthz` was not polled for tens of seconds while dispatch ran
+        // (a 3s liveness probe then killed the pod mid-transfer). Give the web
+        // server its own runtime, as the master already does for its web server
+        // and as the embedded transfer does for its scheduler runtime.
+        let web_server = WebServer::new(conf.transfer_web_conf(), service);
         let stop_on_rpc_stop = stop.clone();
         rpc_server.add_shutdown_hook(move || {
             stop_on_rpc_stop.store(true, Ordering::Relaxed);
