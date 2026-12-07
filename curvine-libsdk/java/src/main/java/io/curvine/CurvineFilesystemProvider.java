@@ -41,6 +41,8 @@ public class CurvineFilesystemProvider implements Closeable {
     public static String ZK_PATH = "fs.cv.proxy.zk.path";
     public static String PROXY_ENABLED = "fs.cv.proxy.enabled";
     public static String PROXY_TIMEOUT = "fs.cv.proxy.timeout";
+    static final String DISABLE_RUST_FALLBACK =
+            FilesystemConf.PREFIX + ".disable_rust_fallback_read_ufs";
     public static String CLUSTER_NAME = "fs.cv.proxy.cluster.name";
 
     public static String ZK_ENABLED_VALUE = "1";
@@ -156,7 +158,7 @@ public class CurvineFilesystemProvider implements Closeable {
         CompletableFuture<CurvineFileSystem> future = CompletableFuture.supplyAsync(() -> {
             try {
                 URI uri = new URI(CurvineFileSystem.SCHEME + "://" + clusterName);
-                FileSystem fileSystem = newFileSystem(uri, conf);
+                FileSystem fileSystem = newFileSystem(uri, proxyConf(conf));
                 try {
                     return validate(fileSystem);
                 } catch (RuntimeException e) {
@@ -177,6 +179,17 @@ public class CurvineFilesystemProvider implements Closeable {
             future.whenComplete((lateFs, error) -> IOUtils.closeQuietly(lateFs));
             throw e;
         }
+    }
+
+    /**
+     * The proxy falls back to the native UFS client itself (see {@link CurvineProxyOpener}), so
+     * its Curvine instance serves cache hits without the Rust UFS fallback. The flag is set on
+     * a copy: plain {@code cv://} clients built from the same configuration keep the fallback.
+     */
+    static Configuration proxyConf(Configuration conf) {
+        Configuration proxyConf = new Configuration(conf);
+        proxyConf.setBoolean(DISABLE_RUST_FALLBACK, true);
+        return proxyConf;
     }
 
     /** Creates the Curvine filesystem instance; overridden in tests. */

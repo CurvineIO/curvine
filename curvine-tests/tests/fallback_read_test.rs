@@ -33,8 +33,9 @@
 //! | TC-11a | FallbackFsReader reads correct data (normal path, no failure)     |
 //! | TC-15  | seek() then read via FallbackFsReader returns correct slice       |
 //! | TC-16  | read_full() returns all data intact                               |
-//! | TC-22  | enable_rust_read_ufs=false: FsMode hit returns a plain Cv reader  |
-//! | TC-23  | enable_rust_read_ufs=false: CacheMode hit returns a plain Cv reader|
+//! | TC-22  | proxy client conf: FsMode hit returns a plain Cv reader           |
+//! | TC-23  | proxy client conf: CacheMode hit returns a plain Cv reader        |
+//! | TC-24  | enable_rust_read_ufs=false alone still returns Fallback on a hit  |
 //!
 //! ## Require worker-kill infrastructure
 //!
@@ -79,11 +80,18 @@ fn setup() -> Option<UnifiedFileSystem> {
     Some(testing.get_unified_fs_with_rt(rt).unwrap())
 }
 
-/// A second client on the shared cluster with `enable_rust_read_ufs=false`, the mode the
-/// Java proxy filesystems run in: Curvine must not read (or even connect to) the UFS.
+/// A second client on the shared cluster configured like the Java proxy filesystems:
+/// no Rust UFS read on a miss and no Rust UFS fallback on a hit.
 fn cache_only_fs(fs: &UnifiedFileSystem) -> UnifiedFileSystem {
+    client_fs(fs, true)
+}
+
+/// A second client with `enable_rust_read_ufs=false`, plus the proxy-only
+/// `disable_rust_fallback_read_ufs` flag when `disable_fallback` is set.
+fn client_fs(fs: &UnifiedFileSystem, disable_fallback: bool) -> UnifiedFileSystem {
     let mut conf = shared_testing().get_active_cluster_conf().unwrap();
     conf.client.enable_rust_read_ufs = false;
+    conf.client.disable_rust_fallback_read_ufs = disable_fallback;
     UnifiedFileSystem::with_rt(conf, fs.clone_runtime()).unwrap()
 }
 
@@ -91,7 +99,7 @@ async fn assert_cache_only_hit(fs: &UnifiedFileSystem, cv_path: &Path, data: &st
     let mut reader = fs.open(cv_path).await.unwrap();
     assert!(
         matches!(reader, UnifiedReader::Cv(_)),
-        "a cache hit with enable_rust_read_ufs=false must not build a UFS fallback reader"
+        "a cache hit with disable_rust_fallback_read_ufs must not build a UFS fallback reader"
     );
     let mut buf = BytesMut::zeroed(data.len());
     reader.read_full(&mut buf).await.unwrap();
@@ -816,12 +824,12 @@ fn test_tc21_cachemode_fallback_len_reflects_current_s3() {
     });
 }
 
-// ---- TC-22 / TC-23: enable_rust_read_ufs=false cache hits -----------------
+// ---- TC-22 / TC-23 / TC-24: proxy client conf cache hits -----------------
 
-/// TC-22: with `enable_rust_read_ufs=false` an FsMode cache hit is served by a plain
+/// TC-22: with `disable_rust_fallback_read_ufs` an FsMode cache hit is served by a plain
 /// Curvine reader. Building a `FallbackFsReader` would create the UFS client eagerly
 /// (failing in an SDK built without that UFS backend) and retry worker failures against
-/// the UFS, which this mode forbids.
+/// the UFS, which the proxy does itself.
 #[test]
 fn test_tc22_cache_only_fsmode_hit_returns_cv_reader() {
     let Some(fs) = setup() else {
@@ -852,5 +860,27 @@ fn test_tc23_cache_only_cachemode_hit_returns_cv_reader() {
         let cv_path = write_ufs_and_warm_cache(&fs, mount_dir, "tc23.log", &data).await;
 
         assert_cache_only_hit(&cache_only_fs(&fs), &cv_path, &data).await;
+    });
+}
+
+/// TC-24: `enable_rust_read_ufs=false` alone (the Java SDK default for plain `cv://`
+/// clients) only affects misses: a hit keeps the Rust UFS fallback reader.
+#[test]
+fn test_tc24_rust_read_ufs_off_keeps_fallback_on_hit() {
+    let Some(fs) = setup() else {
+        return;
+    };
+    let rt = fs.clone_runtime();
+    rt.block_on(async move {
+        let mount_dir = "fallback_read_tc24";
+        mount_fs_mode(&fs, mount_dir).await;
+        let data = Utils::rand_str(4 * 1024);
+        let cv_path = write_and_flush(&fs, mount_dir, "tc24.log", &data).await;
+
+        let reader = client_fs(&fs, false).open(&cv_path).await.unwrap();
+        assert!(
+            matches!(reader, UnifiedReader::Fallback(_)),
+            "without disable_rust_fallback_read_ufs a hit must keep the Rust UFS fallback"
+        );
     });
 }

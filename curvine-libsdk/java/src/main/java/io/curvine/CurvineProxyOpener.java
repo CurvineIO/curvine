@@ -29,8 +29,8 @@ import java.util.Optional;
 
 /**
  * Read path shared by the transparent proxy filesystems ({@link S3aProxyFileSystem},
- * {@link HdfsProxyFileSystem}): a UFS path that is mounted in Curvine is served from
- * Curvine; anything else is left to the native filesystem.
+ * {@link CosnProxyFileSystem}, {@link HdfsProxyFileSystem}): a UFS path that is mounted in
+ * Curvine is served from Curvine; anything else is left to the native filesystem.
  */
 final class CurvineProxyOpener {
     private static final Logger LOGGER = LoggerFactory.getLogger(CurvineProxyOpener.class);
@@ -91,15 +91,16 @@ final class CurvineProxyOpener {
     }
 
     /**
-     * Whether a read that failed mid-stream may continue from the UFS. On an FsMode mount
-     * Curvine is the authority and the UFS copy is only a write-back that may be older or not
-     * yet flushed, so continuing from it could splice two versions of the file into one read;
-     * the Curvine error is returned instead. CacheMode (UFS authoritative) keeps the fallback,
-     * as does a path that is no longer mounted.
+     * Whether a read that failed mid-stream may continue from the UFS. Only a CacheMode mount
+     * (UFS authoritative) allows it. On an FsMode mount Curvine is the authority and the UFS
+     * copy is only a write-back that may be older or not yet flushed, so continuing from it
+     * could splice two versions of the file into one read; the Curvine error is returned
+     * instead. A path that is no longer mounted is refused too, because the mode of the mount
+     * the stream was opened from is no longer known.
      */
     static boolean allowMidStreamFallback(Optional<MountInfoProto> mountInfo) {
-        return !mountInfo
-                .map(info -> info.getWriteType() == WriteTypeProto.WRITE_TYPE_PROTO_FS_MODE)
+        return mountInfo
+                .map(info -> info.getWriteType() == WriteTypeProto.WRITE_TYPE_PROTO_CACHE_MODE)
                 .orElse(false);
     }
 

@@ -17,7 +17,6 @@ package io.curvine;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.CosFileSystem;
 import org.apache.hadoop.fs.FSDataInputStream;
-import org.apache.hadoop.fs.FSInputStream;
 import org.apache.hadoop.fs.Path;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,34 +48,8 @@ public class CosnProxyFileSystem extends CosFileSystem {
     }
 
     FSDataInputStream openCvInputStream(Path path, int bufferSize) {
-        Path cvPath = null;
-        try {
-            CurvineFileSystem fs = provider.getFs();
-            if (fs == null) {
-                // Cache functionality is not enabled.
-                return null;
-            }
-            cvPath = fs.togglePath(path, true).orElse(null);
-            if (cvPath == null) {
-                // Path is not mounted
-                return null;
-            }
-
-            FSInputStream inputStream = (FSInputStream) fs.open(cvPath, bufferSize).getWrappedStream();
-            if (fs.getFilesystemConf().enable_fallback_read_ufs) {
-                inputStream = new CurvineFallbackInputStream(inputStream, () -> {
-                    try {
-                        return super.open(path, bufferSize);
-                    } catch (IOException e) {
-                        throw new RuntimeException(e);
-                    }
-                });
-            }
-            return new FSDataInputStream(inputStream);
-        } catch (Exception e) {
-            LOGGER.warn("Failed to open curvine file {} -> {}: {}", cvPath, path, e.getMessage());
-            return null;
-        }
+        return CurvineProxyOpener.tryOpen(provider.getFs(), path, bufferSize,
+                () -> super.open(path, bufferSize));
     }
 
     @Override

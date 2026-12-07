@@ -54,7 +54,8 @@ public class CurvineFileSystem extends FileSystem {
 
     /**
      * Global cache for CurvineFsMount instances to avoid creating too many Tokio runtimes.
-     * Key: master_addrs plus client mode (enable_unified_fs / enable_rust_read_ufs).
+     * Key: master_addrs plus client mode (enable_unified_fs / enable_rust_read_ufs /
+     * disable_rust_fallback_read_ufs).
      * Native conf is frozen at mount construction, so different modes cannot share a handle.
      * Value: CachedMount containing the shared CurvineFsMount and reference count
      */
@@ -152,13 +153,15 @@ public class CurvineFileSystem extends FileSystem {
 
     /**
      * Isolate native mounts by Master address and client mode.
-     * Same master_addrs with different enable_unified_fs / enable_rust_read_ufs
-     * must not reuse a CurvineFsMount whose conf was already frozen into native.
+     * Same master_addrs with different enable_unified_fs / enable_rust_read_ufs /
+     * disable_rust_fallback_read_ufs must not reuse a CurvineFsMount whose conf was already
+     * frozen into native.
      */
     static String mountCacheKey(FilesystemConf conf) {
         return conf.master_addrs
                 + "|unified=" + conf.enable_unified_fs
-                + "|rust_ufs=" + conf.enable_rust_read_ufs;
+                + "|rust_ufs=" + conf.enable_rust_read_ufs
+                + "|rust_fallback=" + !conf.disable_rust_fallback_read_ufs;
     }
 
     /**

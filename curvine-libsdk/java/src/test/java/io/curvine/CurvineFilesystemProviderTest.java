@@ -27,6 +27,7 @@ import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
@@ -61,6 +62,18 @@ public class CurvineFilesystemProviderTest {
 
         provider.close();
         assertEquals(0, fake.closed.getCount());
+    }
+
+    @Test
+    public void proxyInstanceDisablesRustFallbackOnACopyOfTheConf() throws Exception {
+        Configuration conf = new Configuration(false);
+        TestProvider provider = new TestProvider(conf, () -> new FakeFs(true, false));
+
+        assertNotNull(provider.getFs());
+        assertTrue(provider.lastConf.getBoolean(CurvineFilesystemProvider.DISABLE_RUST_FALLBACK, false));
+        // The caller's configuration is not modified, so plain cv:// clients keep the fallback.
+        assertNull(conf.get(CurvineFilesystemProvider.DISABLE_RUST_FALLBACK));
+        provider.close();
     }
 
     @Test
@@ -135,6 +148,7 @@ public class CurvineFilesystemProviderTest {
     private static class TestProvider extends CurvineFilesystemProvider {
         private final Factory factory;
         final AtomicInteger created = new AtomicInteger();
+        volatile Configuration lastConf;
 
         TestProvider(Configuration conf, Factory factory) {
             super(conf);
@@ -144,6 +158,7 @@ public class CurvineFilesystemProviderTest {
         @Override
         FileSystem newFileSystem(URI uri, Configuration conf) throws IOException {
             created.incrementAndGet();
+            lastConf = conf;
             try {
                 return factory.create();
             } catch (IOException e) {

@@ -35,11 +35,14 @@ public class CurvineFallbackInputStream extends FSInputStream {
 
     private final byte[] oneByte = new byte[1];
 
+    /** Whether Curvine has returned any bytes to the caller; see {@link #read(byte[], int, int)}. */
+    private boolean curvineBytesDelivered;
+
     private boolean closed;
 
     /**
-     * Decides, after a Curvine read failed mid-stream, whether the read may continue from the
-     * UFS. It runs only on that failure, so it may make an RPC.
+     * Decides, after a Curvine read failed once Curvine had already returned bytes, whether the
+     * read may continue from the UFS. It runs only on that failure, so it may make an RPC.
      */
     @FunctionalInterface
     interface FallbackGuard {
@@ -85,9 +88,17 @@ public class CurvineFallbackInputStream extends FSInputStream {
             return ufsInputStream.read(buf, offset, length);
         }
         try {
-            return cvInputStream.read(buf, offset, length);
+            int n = cvInputStream.read(buf, offset, length);
+            if (n > 0) {
+                curvineBytesDelivered = true;
+            }
+            return n;
         } catch (IOException e) {
-            checkFallbackAllowed(e);
+            // Before Curvine has returned anything, reading the file from the UFS instead
+            // cannot mix two versions, so the guard only applies after the first bytes.
+            if (curvineBytesDelivered) {
+                checkFallbackAllowed(e);
+            }
             LOGGER.warn("An error occurred while reading data from Curvine." +
                     " Use ufs to continue reading data. pos = {}", cvInputStream.getPos(), e);
             ufsInputStream = openUfs(e);
