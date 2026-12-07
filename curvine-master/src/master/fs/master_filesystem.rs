@@ -9592,6 +9592,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mount_api_rejects_a_body_without_a_ufs_path() {
+        let fs = test_fs("mount-api-no-ufs");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+
+        let body: crate::master::mount_http::MountBody =
+            serde_json::from_str(r#"{"cv_path":"/staging/x"}"#).unwrap();
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("ufs_path is required"));
+    }
+
+    #[tokio::test]
     async fn mount_api_creates_read_only_bind_view() {
         let fs = test_fs("mount-api-bind");
         let mount_manager = crate::master::mount::MountManager::new(fs.clone());
