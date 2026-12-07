@@ -250,6 +250,10 @@ pub enum JournalEntry {
     /// a client that was writing a file is gone; the journal entry is what makes
     /// "the file is complete again" durable and replayable.
     ReleaseWriter(ReleaseWriterEntry),
+    /// Create a bind view. Kept separate from `Mount` so an older master fails
+    /// closed instead of applying it as a regular mount and corrupting the
+    /// source's UFS index.
+    BindMount(MountEntry),
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -355,6 +359,7 @@ impl JournalEntry {
             JournalEntry::Snapshot(e) => e.op_id,
             JournalEntry::TrashPurge(e) => e.op_id,
             JournalEntry::ReleaseWriter(e) => e.op_id,
+            JournalEntry::BindMount(e) => e.op_id,
         }
     }
 
@@ -380,6 +385,7 @@ impl JournalEntry {
             JournalEntry::Snapshot(e) => e.rpc_id,
             JournalEntry::TrashPurge(e) => e.rpc_id,
             JournalEntry::ReleaseWriter(e) => e.rpc_id,
+            JournalEntry::BindMount(e) => e.rpc_id,
         }
     }
 
@@ -573,6 +579,12 @@ impl JournalEntry {
                 ino: e.ino,
                 client: e.client.clone(),
             }),
+
+            JournalEntry::BindMount(e) => PbEntry::BindMount(MountEntryProto {
+                op_id: e.op_id,
+                rpc_id: e.rpc_id,
+                info: ProtoUtils::mount_info_to_pb(e.info.clone()),
+            }),
         };
 
         Ok(JournalEntryProto { entry: Some(entry) })
@@ -746,6 +758,18 @@ impl JournalEntry {
                 ino: e.ino,
                 client: e.client,
             }),
+
+            PbEntry::BindMount(e) => {
+                let info = ProtoUtils::mount_info_from_pb(e.info);
+                if info.bind_of.is_none() {
+                    return err_box!("bind_mount journal entry has no source mount");
+                }
+                JournalEntry::BindMount(MountEntry {
+                    op_id: e.op_id,
+                    rpc_id: e.rpc_id,
+                    info,
+                })
+            }
         })
     }
 }
@@ -779,12 +803,22 @@ impl JournalBatch {
 
         // The current catalog first: a record this build wrote must never be
         // read with an older layout, which would drop its trailing fields.
-        try_layout!(MountEntry, RenameEntry, FreeEntry, SetLocksEntry);
+        try_layout!(
+            legacy::MountBeforeBind,
+            RenameEntry,
+            FreeEntry,
+            SetLocksEntry
+        );
         // Pre-#1878: locks without the trailing `session_owned` flag.
-        try_layout!(MountEntry, RenameEntry, FreeEntry, legacy::SetLocks);
+        try_layout!(
+            legacy::MountBeforeBind,
+            RenameEntry,
+            FreeEntry,
+            legacy::SetLocks
+        );
         // ... and before the exchange inode ids and `recursive` as well.
         try_layout!(
-            MountEntry,
+            legacy::MountBeforeBind,
             legacy::RenameBeforeExchange,
             legacy::FreeBeforeRecursive,
             legacy::SetLocks
@@ -926,6 +960,7 @@ mod legacy {
                 auto_cache: self.auto_cache,
                 access_mode: self.access_mode,
                 write_cache: false,
+                bind_of: None,
             }
         }
     }
@@ -966,6 +1001,7 @@ mod legacy {
                 auto_cache: true,
                 access_mode: AccessMode::ReadOnly,
                 write_cache: false,
+                bind_of: None,
             }
         }
     }
@@ -991,6 +1027,52 @@ mod legacy {
         };
     }
 
+    /// `MountInfo` before the optional `bind_of` extension. Bincode is
+    /// positional and no bincode log can contain a bind, so this is the
+    /// "current" layout to try for every legacy batch.
+    #[derive(Deserialize)]
+    struct InfoBeforeBind {
+        cv_path: String,
+        ufs_path: String,
+        mount_id: u32,
+        properties: HashMap<String, String>,
+        ttl_ms: i64,
+        ttl_action: TtlAction,
+        read_verify_ufs: bool,
+        storage_type: Option<StorageType>,
+        block_size: Option<i64>,
+        replicas: Option<i32>,
+        write_type: WriteType,
+        provider: Option<Provider>,
+        auto_cache: bool,
+        access_mode: AccessMode,
+        write_cache: bool,
+    }
+
+    impl InfoBeforeBind {
+        fn into_current(self) -> MountInfo {
+            MountInfo {
+                cv_path: self.cv_path,
+                ufs_path: self.ufs_path,
+                mount_id: self.mount_id,
+                properties: self.properties,
+                ttl_ms: self.ttl_ms,
+                ttl_action: self.ttl_action,
+                read_verify_ufs: self.read_verify_ufs,
+                storage_type: self.storage_type,
+                block_size: self.block_size,
+                replicas: self.replicas,
+                write_type: self.write_type,
+                provider: self.provider,
+                auto_cache: self.auto_cache,
+                access_mode: self.access_mode,
+                write_cache: self.write_cache,
+                bind_of: None,
+            }
+        }
+    }
+
+    mount_entry!(MountBeforeBind, InfoBeforeBind);
     mount_entry!(MountBeforeWriteCache, InfoBeforeWriteCache);
     mount_entry!(MountBeforeAutoCache, InfoBeforeAutoCache);
 
