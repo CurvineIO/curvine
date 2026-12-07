@@ -1610,7 +1610,18 @@ impl MasterHandler {
 
     fn ufs_replay_skip(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let req: UfsReplaySkipRequest = ctx.parse_header()?;
-        ctx.set_audit(Some(format!("ufs-replay-skip {:?}", req.indexes)), None);
+        // Audited before the request is validated, so an oversized one must
+        // not become an arbitrarily long audit line.
+        const AUDITED_INDEXES: usize = 8;
+        let shown = &req.indexes[..req.indexes.len().min(AUDITED_INDEXES)];
+        ctx.set_audit(
+            Some(format!(
+                "ufs-replay-skip count={} first={:?}",
+                req.indexes.len(),
+                shown
+            )),
+            None,
+        );
 
         let status = self.fs.ufs_replay_skip(&req.indexes)?;
         ctx.response(UfsReplaySkipResponse {

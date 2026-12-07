@@ -33,8 +33,8 @@ use curvine_proto::{
     EmptyTrashRequest, EmptyTrashResponse, GetFilesystemInfoRequest, ListTrashRequest,
     ListTrashResponse, MkdirOptsProto, MkdirRequest, MountRequest, OpenFileRequest,
     OpenFileResponse, RenameRequest, RestoreTrashRequest, RestoreTrashResponse,
-    UfsReplaySkipRequest, UfsReplayStatusRequest, UfsReplayStatusResponse, WorkerHeartbeatRequest,
-    WorkerHeartbeatResponse,
+    UfsReplaySkipRequest, UfsReplaySkipResponse, UfsReplayStatusRequest, UfsReplayStatusResponse,
+    WorkerHeartbeatRequest, WorkerHeartbeatResponse,
 };
 use curvine_raft::conf::JournalConf;
 use curvine_raft::raft::storage::{AppStorage, ApplyMsg};
@@ -58,6 +58,7 @@ use curvine_server::master::replication::master_replication_manager::MasterRepli
 use curvine_server::master::{Master, MasterHandler, RpcContext};
 use prost::Message as ProtoMessage;
 use raft::eraftpb::Entry;
+use raft::StateRole;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -255,6 +256,15 @@ fn new_handler_with_role(
     configure: impl FnOnce(&mut ClusterConf),
     active: bool,
 ) -> MasterHandler {
+    new_handler_and_journal(test_name, configure, active).0
+}
+
+// Also hands out the journal system, for tests that feed the raft log.
+fn new_handler_and_journal(
+    test_name: &str,
+    configure: impl FnOnce(&mut ClusterConf),
+    active: bool,
+) -> (MasterHandler, JournalSystem) {
     Master::init_test_metrics();
 
     let test_id = Utils::rand_str(8);
@@ -284,7 +294,7 @@ fn new_handler_with_role(
         MasterReplicationManager::new(&fs, &conf, &rt, &journal_system.worker_manager())
             .expect("test master replication manager should initialize");
     let control_rpc_executor = Arc::new(GroupExecutor::new("master-handler-test", 1, 16));
-    MasterHandler::new(
+    let handler = MasterHandler::new(
         &conf,
         fs,
         retry_cache,
@@ -294,7 +304,8 @@ fn new_handler_with_role(
         replication_manager,
         rt,
         Master::get_metrics().expect("test master metrics should initialize"),
-    )
+    );
+    (handler, journal_system)
 }
 
 #[cfg(feature = "fault-injection")]
@@ -2839,6 +2850,40 @@ fn ufs_replay_skip_rpc_is_dispatched_and_validates_the_request() -> CommonResult
         "unexpected error: {}",
         rep.to_error_msg()
     );
+
+    Ok(())
+}
+
+#[test]
+fn ufs_replay_skip_rpc_registers_an_owed_index() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (handler, js) = new_handler_and_journal("ufs-replay-skip-owed", |_| {}, true);
+    let loader = js.journal_loader();
+
+    // One committed entry stays owed, (ufs_applied, applied] = (0, 1]: the
+    // background replayer is retired first, or it would consume the entry.
+    loader.ufs_loader().stop();
+    js.append_committed_entry_for_test(Entry {
+        index: 1,
+        term: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    AsyncRuntime::single()
+        .block_on(loader.role_change(StateRole::Leader))
+        .unwrap();
+
+    let msg = Builder::new_rpc(RpcCode::UfsReplaySkip)
+        .proto_header(UfsReplaySkipRequest { indexes: vec![1] })
+        .build();
+    let rep = handler.handle(&msg)?;
+    assert!(rep.is_success(), "{}", rep.to_error_msg());
+
+    let rep: UfsReplaySkipResponse = rep.parse_header()?;
+    assert!(rep.status.is_leader);
+    assert_eq!(rep.status.applied, 1);
+    assert_eq!(rep.status.ufs_applied, 0);
+    assert_eq!(rep.status.skip_indexes, vec![1]);
 
     Ok(())
 }

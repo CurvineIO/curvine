@@ -1056,7 +1056,10 @@ mod tests {
         TrashEntry, INTERNAL_CTIME_XATTR,
     };
     use crate::utils::ProtoUtils;
-    use crate::{TransferKind, TransferWorkerCapabilities, WorkerInfo};
+    use crate::{
+        TransferKind, TransferWorkerCapabilities, UfsReplayFailing, UfsReplayOp, UfsReplayStatus,
+        WorkerInfo,
+    };
     use curvine_sys::version::ComponentVersion;
     use prost::Message;
     use std::collections::HashMap;
@@ -1458,5 +1461,59 @@ mod tests {
         // num_enum default: unknown values decode as Writing.
         let legacy = ProtoUtils::block_report_list_from_pb(list(99));
         assert_eq!(legacy.blocks[0].status, BlockReportStatus::Writing);
+    }
+
+    #[test]
+    fn ufs_replay_status_round_trip_keeps_every_field_apart() {
+        let status = UfsReplayStatus {
+            applied: 50,
+            ufs_applied: 41,
+            pending: 9,
+            stalled: true,
+            is_leader: true,
+            skip_indexes: vec![43, 44],
+            failing: Some(UfsReplayFailing {
+                index: 42,
+                failures: 7,
+                failing_for_ms: 61_000,
+                error: "bad request".to_string(),
+                ops: vec![
+                    UfsReplayOp {
+                        kind: "mkdir".to_string(),
+                        path: "/mnt/a".to_string(),
+                        dst: None,
+                    },
+                    UfsReplayOp {
+                        kind: "rename".to_string(),
+                        path: "/mnt/a".to_string(),
+                        dst: Some("/mnt/b".to_string()),
+                    },
+                ],
+            }),
+        };
+
+        // The numeric fields share one type, so a mapping swapped the same way
+        // in both directions would survive a round trip; pin the wire side too.
+        let pb = ProtoUtils::ufs_replay_status_to_pb(status.clone());
+        assert_eq!((pb.applied, pb.ufs_applied), (50, 41));
+        assert_eq!(pb.skip_indexes, vec![43, 44]);
+        let failing = pb.failing.as_ref().expect("failing is carried");
+        assert_eq!(
+            (failing.index, failing.failures, failing.failing_for_ms),
+            (42, 7, 61_000)
+        );
+        assert_eq!(failing.ops[1].dst.as_deref(), Some("/mnt/b"));
+
+        let decoded =
+            crate::proto::UfsReplayStatusProto::decode(pb.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(ProtoUtils::ufs_replay_status_from_pb(decoded), status);
+
+        let idle = UfsReplayStatus::default();
+        assert_eq!(
+            ProtoUtils::ufs_replay_status_from_pb(ProtoUtils::ufs_replay_status_to_pb(
+                idle.clone()
+            )),
+            idle
+        );
     }
 }
