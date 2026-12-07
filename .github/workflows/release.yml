@@ -270,6 +270,8 @@ jobs:
 
           echo "${assets}" | grep -q '^curvine-.*\.tar\.gz$' \
             || { echo "::error::binary tarball missing from release ${TAG}"; exit 1; }
+          echo "${assets}" | grep -q '^SHA256SUMS$' \
+            || { echo "::error::SHA256SUMS missing from release ${TAG}"; exit 1; }
           echo "${assets}" | grep -q '^curvine-hadoop-.*\.jar$' \
             || { echo "::error::curvine-hadoop JAR missing from release ${TAG}"; exit 1; }
           echo "${assets}" | grep -q '^curvine-hadoop-.*-client\.jar$' \
