@@ -101,7 +101,7 @@ impl InodeChildren {
     /// and leave nodes partly empty.
     pub fn from_sorted(children: Vec<InodeView>) -> (Self, Vec<InodePtr>) {
         let mut dirs = Vec::new();
-        let map: BTreeMap<String, Box<InodeView>> = children
+        let set: BTreeSet<NamedChild> = children
             .into_iter()
             .map(|child| {
                 let child = Box::new(child);
@@ -109,10 +109,10 @@ impl InodeChildren {
                     // The boxed node keeps its address when the box moves.
                     dirs.push(InodePtr::from_ref(child.as_ref()));
                 }
-                (child.name().to_owned(), child)
+                NamedChild::new(child)
             })
             .collect();
-        (InodeChildren::Map(map), dirs)
+        (InodeChildren::Map(set), dirs)
     }
 
     // Search for whether the current inode name exists.
@@ -391,5 +391,25 @@ mod tests {
         assert_eq!(dir_ptr.as_ref().id(), 1);
         let found = InodePtr::from_ref(children.get_child("m").unwrap());
         assert_eq!(found.as_ref().id(), 1);
+    }
+
+    // The restore builds a directory's children from its sorted edge list in
+    // one pass: order is kept, only directories are returned as pointers, and
+    // those pointers stay valid once the children sit in the set.
+    #[test]
+    fn from_sorted_keeps_order_and_returns_valid_directory_pointers() {
+        let sorted = vec![file("a.txt", 10), dir("b", 11), file("c", 12), dir("d", 13)];
+        let (children, dirs) = InodeChildren::from_sorted(sorted);
+
+        assert_eq!(names(&children), vec!["a.txt", "b", "c", "d"]);
+        assert_eq!(children.len(), 4);
+        assert!(!children.get_child("a.txt").unwrap().is_dir());
+
+        let dir_ids: Vec<_> = dirs.iter().map(|ptr| ptr.as_ref().id()).collect();
+        assert_eq!(dir_ids, vec![11, 13]);
+        for ptr in &dirs {
+            let found = children.get_child(ptr.as_ref().name()).unwrap();
+            assert_eq!(found.id(), ptr.as_ref().id());
+        }
     }
 }
