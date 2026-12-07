@@ -223,6 +223,30 @@ impl RocksInodeStore {
         self.db.bulk_scan(Self::CF_INODES)
     }
 
+    /// [`Self::bulk_scan_inodes`] over inode ids `[start, end)`; `end = None`
+    /// runs to the last inode.
+    pub fn bulk_scan_inodes_range<'a: 'b, 'b>(
+        &'a self,
+        start: i64,
+        end: Option<i64>,
+    ) -> CommonResult<DBIteratorWithThreadMode<'b, DB>> {
+        let start = RocksUtils::i64_to_bytes(start);
+        let end = end.map(RocksUtils::i64_to_bytes);
+        self.db
+            .bulk_scan_range(Self::CF_INODES, &start, end.as_ref().map(|e| &e[..]))
+    }
+
+    /// Lowest and highest inode id stored, `None` when there is no inode.
+    pub fn inode_id_bounds(&self) -> CommonResult<Option<(i64, i64)>> {
+        match self.db.key_bounds(Self::CF_INODES)? {
+            None => Ok(None),
+            Some((first, last)) => Ok(Some((
+                RocksUtils::i64_from_bytes(&first)?,
+                RocksUtils::i64_from_bytes(&last)?,
+            ))),
+        }
+    }
+
     /// Bulk-scan the entire `edges` CF with tuned ReadOptions.
     pub fn bulk_scan_edges<'a: 'b, 'b>(&'a self) -> CommonResult<DBIteratorWithThreadMode<'b, DB>> {
         self.db.bulk_scan(Self::CF_EDGES)

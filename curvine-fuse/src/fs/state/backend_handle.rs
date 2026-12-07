@@ -227,6 +227,12 @@ impl BackendHandle {
         self.status.read().unwrap().clone()
     }
 
+    /// The backend writer's status, carrying the true master file id; the
+    /// handle's own snapshot is re-stamped with the FUSE ino by `new_handle`.
+    pub fn writer_status(&self) -> Option<FileStatus> {
+        self.writer.as_ref().map(|w| w.status().clone())
+    }
+
     /// Best-effort backend path for logging only.
     ///
     /// Returns the status snapshot's path when non-empty and parseable;
@@ -338,7 +344,9 @@ impl BackendHandle {
         let mut locks: HandleLock = reader.read_struct()?;
         locks.migrate_legacy_plock_owner();
 
-        let path = Path::from_str(&status.path)?;
+        // The open-time snapshot path is stale after a rename; the restored
+        // dcache is authoritative (#2692).
+        let path = state.restored_file_handle_path(ino, &status)?;
         let writer = if has_writer {
             let opts = CreateFileOptsBuilder::with_conf(state.client_conf()).build();
             let writer = state
@@ -356,12 +364,34 @@ impl BackendHandle {
             None
         };
 
+        // The reopen must land on the file this handle was opened on, not on
+        // whatever file now owns the resolved name (#2692). A used name binds
+        // to a different master file id and must fail the restore.
+        if let Some(writer) = &writer {
+            state.verify_restore_file_identity(ino, &path, &status, writer.status())?;
+        }
+        if let Some(reader) = &reader {
+            state.verify_restore_file_identity(ino, &path, &status, reader.status())?;
+        }
+
+        // Refresh the snapshot from the reopened backend so the restored handle
+        // reports the file it is actually bound to (plock unlock and logging
+        // read `status().path`). Mirrors `new_handle`: writer status first,
+        // then re-stamp the id with the FUSE ino.
+        let mut restored_status = match (&writer, &reader) {
+            (Some(writer), _) => writer.status().clone(),
+            (None, Some(reader)) => reader.status().clone(),
+            // Unreachable: guarded above by the `!has_writer && !has_reader` check.
+            (None, None) => status.clone(),
+        };
+        restored_status.id = ino as i64;
+
         let handle = Self {
             ino,
             fh,
             reader: reader.map(|reader| AsyncMutex::new(ReaderState::new(reader))),
             writer,
-            status: std::sync::RwLock::new(status),
+            status: std::sync::RwLock::new(restored_status),
 
             fh_locks: std::sync::Mutex::new(locks),
         };

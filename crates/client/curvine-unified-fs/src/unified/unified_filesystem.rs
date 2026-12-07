@@ -116,6 +116,19 @@ pub struct UnifiedFileSystem {
 
 impl UnifiedFileSystem {
     pub fn with_rt(conf: impl Into<ClusterConf>, rt: Arc<Runtime>) -> FsResult<Self> {
+        Self::with_rt_and_client_name(conf, rt, None)
+    }
+
+    /// Build a filesystem that adopts `client_name` instead of a fresh UUID.
+    ///
+    /// Used by the FUSE hot-reload successor to inherit the previous process's
+    /// client name, so file locks and writer sessions registered under that
+    /// name keep matching after the reload (#2693).
+    pub fn with_rt_and_client_name(
+        conf: impl Into<ClusterConf>,
+        rt: Arc<Runtime>,
+        client_name: Option<String>,
+    ) -> FsResult<Self> {
         let conf = conf.into();
         let update_interval_ms = conf.client.mount_update_ttl_ms;
         let enable_unified = conf.client.enable_unified_fs;
@@ -124,7 +137,7 @@ impl UnifiedFileSystem {
         let async_cache_pending_capacity = conf.transfer.client_pending_queue_size();
         let async_cache_submit_concurrency = conf.transfer.client_submit_concurrency();
 
-        let cv = CurvineFileSystem::with_rt(conf, rt.clone())?;
+        let cv = CurvineFileSystem::with_rt_and_client_name(conf, rt.clone(), client_name)?;
         let fs = UnifiedFileSystem {
             cv,
             mount_cache: Arc::new(MountCache::new(update_interval_ms)),

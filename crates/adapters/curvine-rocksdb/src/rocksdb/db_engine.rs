@@ -259,6 +259,35 @@ impl DBEngine {
         Ok(iter)
     }
 
+    /// [`Self::bulk_scan`] over `[start, end)` (`end = None`: to the last key),
+    /// so several threads can each read one slice of a column family.
+    pub fn bulk_scan_range<'a: 'b, 'b>(
+        &'a self,
+        cf: &str,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> CommonResult<DBIteratorWithThreadMode<'b, DB>> {
+        let cf = self.cf(cf)?;
+        let mut opt = self.conf.create_bulk_scan_opt();
+        if let Some(end) = end {
+            opt.set_iterate_upper_bound(end);
+        }
+        let mode = IteratorMode::From(start, Direction::Forward);
+        Ok(self.db.iterator_cf_opt(cf, opt, mode))
+    }
+
+    /// First and last key of a column family (as a key pair), `None` when it
+    /// is empty.
+    pub fn key_bounds(&self, cf: &str) -> CommonResult<Option<KVBytes>> {
+        let cf = self.cf(cf)?;
+        let first = self.db.iterator_cf(cf, IteratorMode::Start).next();
+        let last = self.db.iterator_cf(cf, IteratorMode::End).next();
+        match (first, last) {
+            (Some(first), Some(last)) => Ok(Some((try_err!(first).0, try_err!(last).0))),
+            _ => Ok(None),
+        }
+    }
+
     pub fn get_db(&self) -> &DB {
         &self.db
     }

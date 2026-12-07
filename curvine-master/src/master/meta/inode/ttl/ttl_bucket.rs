@@ -238,6 +238,23 @@ impl TtlBucketList {
         );
     }
 
+    /// Indexes many inodes under one lock, each as [`Self::add`] would with an
+    /// already computed `expiration_ms` (`None`: no TTL). A restore indexes
+    /// every file, and taking the lock per file is a measurable part of it.
+    pub fn add_expirations(&self, items: impl IntoIterator<Item = (i64, Option<i64>)>) {
+        let mut state = self.state.lock();
+        for (id, expiration_ms) in items {
+            state.detach(id);
+            if let Some(expiration_ms) = expiration_ms {
+                let interval_start = self.get_bucket_interval_start(expiration_ms);
+                state
+                    .bucket(interval_start, self.interval_duration_ms)
+                    .add(id);
+                state.positions.insert(id, interval_start);
+            }
+        }
+    }
+
     pub fn remove(&self, inode: &InodeView) -> bool {
         self.state.lock().detach(inode.id())
     }
