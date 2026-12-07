@@ -908,6 +908,57 @@ impl ProtoUtils {
         }
     }
 
+    pub fn ufs_replay_status_to_pb(status: UfsReplayStatus) -> UfsReplayStatusProto {
+        UfsReplayStatusProto {
+            applied: status.applied,
+            ufs_applied: status.ufs_applied,
+            stalled: status.stalled,
+            is_leader: status.is_leader,
+            skip_indexes: status.skip_indexes,
+            failing: status.failing.map(|failing| UfsReplayFailingProto {
+                index: failing.index,
+                failures: failing.failures,
+                failing_for_ms: failing.failing_for_ms,
+                error: failing.error,
+                ops: failing
+                    .ops
+                    .into_iter()
+                    .map(|op| UfsReplayOpProto {
+                        kind: op.kind,
+                        path: op.path,
+                        dst: op.dst,
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
+    pub fn ufs_replay_status_from_pb(status: UfsReplayStatusProto) -> UfsReplayStatus {
+        UfsReplayStatus {
+            applied: status.applied,
+            ufs_applied: status.ufs_applied,
+            pending: status.applied.saturating_sub(status.ufs_applied),
+            stalled: status.stalled,
+            is_leader: status.is_leader,
+            skip_indexes: status.skip_indexes,
+            failing: status.failing.map(|failing| UfsReplayFailing {
+                index: failing.index,
+                failures: failing.failures,
+                failing_for_ms: failing.failing_for_ms,
+                error: failing.error,
+                ops: failing
+                    .ops
+                    .into_iter()
+                    .map(|op| UfsReplayOp {
+                        kind: op.kind,
+                        path: op.path,
+                        dst: op.dst,
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
     pub fn file_lock_to_pb(lock: FileLock) -> FileLockProto {
         FileLockProto {
             client_id: lock.client_id,

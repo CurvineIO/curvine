@@ -1260,6 +1260,22 @@ impl FsClient {
         })
     }
 
+    pub async fn ufs_replay_status(&self) -> FsResult<UfsReplayStatus> {
+        let rep: UfsReplayStatusResponse = self
+            .rpc(RpcCode::UfsReplayStatus, UfsReplayStatusRequest {})
+            .await?;
+        Ok(ProtoUtils::ufs_replay_status_from_pb(rep.status))
+    }
+
+    /// Registers journal indexes whose UFS side effects the active master's
+    /// replayer must skip, and returns the status after the registration.
+    pub async fn ufs_replay_skip(&self, indexes: Vec<u64>) -> FsResult<UfsReplayStatus> {
+        let rep: UfsReplaySkipResponse = self
+            .rpc(RpcCode::UfsReplaySkip, UfsReplaySkipRequest { indexes })
+            .await?;
+        Ok(ProtoUtils::ufs_replay_status_from_pb(rep.status))
+    }
+
     pub async fn rpc<T, R>(&self, code: RpcCode, header: T) -> FsResult<R>
     where
         T: PMessage + Default,

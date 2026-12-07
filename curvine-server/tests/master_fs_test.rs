@@ -33,7 +33,8 @@ use curvine_proto::{
     EmptyTrashRequest, EmptyTrashResponse, GetFilesystemInfoRequest, ListTrashRequest,
     ListTrashResponse, MkdirOptsProto, MkdirRequest, MountRequest, OpenFileRequest,
     OpenFileResponse, RenameRequest, RestoreTrashRequest, RestoreTrashResponse,
-    WorkerHeartbeatRequest, WorkerHeartbeatResponse,
+    UfsReplaySkipRequest, UfsReplayStatusRequest, UfsReplayStatusResponse, WorkerHeartbeatRequest,
+    WorkerHeartbeatResponse,
 };
 use curvine_raft::conf::JournalConf;
 use curvine_raft::raft::storage::{AppStorage, ApplyMsg};
@@ -2787,6 +2788,68 @@ fn create_leader_snapshot_rpc_is_rejected_on_a_standby_master() -> CommonResult<
 
     let msg = Builder::new_rpc(RpcCode::CreateLeaderSnapshot)
         .proto_header(CreateLeaderSnapshotRequest { force: false })
+        .build();
+    let rep = handler.handle(&msg)?;
+
+    assert!(!rep.is_success());
+    assert!(
+        rep.to_error_msg().contains("Not a leader master"),
+        "unexpected error: {}",
+        rep.to_error_msg()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn ufs_replay_status_rpc_is_dispatched() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let handler = new_handler_with_active_master("ufs-replay-status", |_| {});
+
+    let msg = Builder::new_rpc(RpcCode::UfsReplayStatus)
+        .proto_header(UfsReplayStatusRequest {})
+        .build();
+    let rep = handler.handle(&msg)?;
+    assert!(rep.is_success(), "{}", rep.to_error_msg());
+
+    let rep: UfsReplayStatusResponse = rep.parse_header()?;
+    assert_eq!(rep.status.applied, 0);
+    assert_eq!(rep.status.ufs_applied, 0);
+    assert!(rep.status.skip_indexes.is_empty());
+    assert!(rep.status.failing.is_none());
+
+    Ok(())
+}
+
+#[test]
+fn ufs_replay_skip_rpc_is_dispatched_and_validates_the_request() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let handler = new_handler_with_active_master("ufs-replay-skip", |_| {});
+
+    // An empty request is refused by the replayer itself, which proves the
+    // code reached it instead of the unsupported-operation fallback.
+    let msg = Builder::new_rpc(RpcCode::UfsReplaySkip)
+        .proto_header(UfsReplaySkipRequest { indexes: vec![] })
+        .build();
+    let rep = handler.handle(&msg)?;
+
+    assert!(!rep.is_success());
+    assert!(
+        rep.to_error_msg().contains("no journal index given"),
+        "unexpected error: {}",
+        rep.to_error_msg()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn ufs_replay_skip_rpc_is_rejected_on_a_standby_master() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let handler = new_standby_handler("ufs-replay-skip-standby");
+
+    let msg = Builder::new_rpc(RpcCode::UfsReplaySkip)
+        .proto_header(UfsReplaySkipRequest { indexes: vec![1] })
         .build();
     let rep = handler.handle(&msg)?;
 
