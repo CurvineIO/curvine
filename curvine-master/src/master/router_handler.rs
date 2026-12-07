@@ -1068,7 +1068,8 @@ async fn ufs_replay_skip(
 ) -> FsResult<Json<Value>> {
     instance.check_write_allowed()?;
     let status = instance.fs.ufs_replay_skip(&req.indexes)?;
-    Ok(Json(json!({ "skipped": req.indexes, "status": status })))
+    // "registered", not "skipped": the replayer steps over them later.
+    Ok(Json(json!({ "registered": req.indexes, "status": status })))
 }
 
 impl RouterHandler for MasterRouterHandler {
@@ -1522,7 +1523,7 @@ worker_num{tag=\"lost\"} 1
 
         let (code, rep) = rt.block_on(json_call(&router, Method::POST, SKIP, r#"{"indexes":[1]}"#));
         assert_eq!(code, StatusCode::OK, "{rep}");
-        assert_eq!(rep["skipped"], json!([1]));
+        assert_eq!(rep["registered"], json!([1]));
         assert_eq!(rep["status"]["skip_indexes"], json!([1]));
 
         let (code, status) = rt.block_on(json_call(&router, Method::GET, STATUS, ""));

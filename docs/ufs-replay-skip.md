@@ -11,7 +11,9 @@ Symptoms:
 
 - `journal_ufs{kind="stalled"}` is `1` and `journal_ufs{kind="pending"}` keeps
   growing while `journal_ufs_applied` does not move;
-- the master log repeats `ufs replay: entry N has been failing ...`.
+- the master log repeats the `WARN` line
+  `ufs replay failed at index N, retrying in ...`; after a minute of failures it
+  also logs `ufs replay: entry N has been failing ...` once, as an `ERROR`.
 
 Fix the cause first when you can (credentials, a missing bucket, a path the UFS
 refuses). Skipping is the escape hatch for an entry that can never succeed.
@@ -24,8 +26,9 @@ diverge from the Curvine namespace for the paths that entry touched. Note the
 operations printed by `status` before skipping, and re-export or fix those paths
 by hand afterwards.
 
-Each skip logs one `WARN` line naming the index and the skipped operations, and
-increments `journal_ufs{kind="skipped"}`.
+Registering a skip logs one `WARN` line with the indexes. Each entry that is
+then stepped over logs another `WARN` line naming the index and the skipped
+operations, and increments `journal_ufs{kind="skipped"}`.
 
 Rules:
 
@@ -40,6 +43,13 @@ Rules:
   already running, for example an export waiting on `journal.ufs_copy_timeout`.
 - A skip may also name an owed entry the replayer has not reached yet; it is
   then stepped over without being attempted.
+- An entry that cannot be decoded can be skipped too. `status` then shows no
+  operations for it, and its error says `cannot decode journal entry N`.
+- A skip cannot pass an entry that is missing from the journal (`status` shows
+  `journal entry N is not on disk`). That is a broken journal, not a UFS
+  failure; the registration is accepted but never takes effect.
+- A registration cannot be withdrawn. It stays until the replayer consumes it
+  or the active master changes.
 
 ## CLI
 
@@ -110,7 +120,7 @@ Status response:
 ```
 
 `failing` is absent when no entry is failing. The skip response is
-`{"skipped": [1042, 1043], "status": { ... }}` with the status taken right after
+`{"registered": [1042, 1043], "status": { ... }}` with the status taken right after
 the registration.
 
 The skip route answers `403` while `master.web_write_enabled` is `false`. Other
