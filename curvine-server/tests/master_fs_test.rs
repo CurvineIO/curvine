@@ -14,16 +14,16 @@
 
 use curvine_config::{ClusterConf, MasterConf};
 use curvine_core_error::CommonResult;
-use curvine_error::FsError;
+use curvine_error::{FsError, MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 use curvine_fs_api::RpcCode;
 use curvine_fs_api::{CurvineURI, Path};
 use curvine_model::MountOptions;
 use curvine_model::ProtoUtils;
 use curvine_model::{
     BlockLocation, BlockReportInfo, BlockReportList, BlockReportStatus, ClientAddress, CommitBlock,
-    CreateFileOpts, CreateFileOptsBuilder, DeleteResult, FileAllocOpts, HeartbeatStatus,
-    LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress, WorkerCommand,
-    WorkerInfo, WorkerStatus, WriteType,
+    CreateFileOpts, CreateFileOptsBuilder, DeleteResult, ExtendedBlock, FileAllocOpts, FileType,
+    HeartbeatStatus, LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress,
+    WorkerCommand, WorkerInfo, WorkerStatus, WriteType,
 };
 use curvine_model::{OpenFlags, RenameFlags, SetAttrOptsBuilder};
 use curvine_proto::{
@@ -2053,10 +2053,10 @@ fn get_file_info(fs: &MasterFilesystem) -> CommonResult<()> {
     Ok(())
 }
 
-fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
+fn glob_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
     // test 1
     let list_1 = fs
-        .list_status("/*/*.log")
+        .glob_status("/*/*.log")
         .expect("list_1 failed to get status");
     assert_eq!(list_1.len(), 2, "Should find exactly 2 log files");
 
@@ -2074,7 +2074,7 @@ fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
 
     // test 2
     let list_2 = fs
-        .list_status("/a/[ac]2.*")
+        .glob_status("/a/[ac]2.*")
         .expect("list_2 failed to get status");
     assert_eq!(list_2.len(), 1, "Should find exactly 1 log files");
 
@@ -2086,8 +2086,8 @@ fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
     assert_eq!(sorted_list_2[0].path, "/a/c2.txt", "file path mismatch");
     assert_eq!(sorted_list_2[0].name, "c2.txt", "file name mismatch");
 
-    // test 3: /a/* matches direct children; list_status expands matched dirs (e.g. /a/b -> xx.log).
-    let list_3 = fs.list_status("/a/*").expect("list_3 failed to get status");
+    // test 3: /a/* matches direct children; glob_status expands matched dirs (e.g. /a/b -> xx.log).
+    let list_3 = fs.glob_status("/a/*").expect("list_3 failed to get status");
     assert_eq!(
         list_3.len(),
         5,
@@ -2112,10 +2112,17 @@ fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
     assert_eq!(sorted_list_3[4].path, "/a/b/xx.log", "file path mismatch");
     assert_eq!(sorted_list_3[4].name, "xx.log", "file name mismatch");
 
-    // test 4
-    assert!(fs.list_status("/a/[a").is_err());
+    // test 4: an unmatched `[` is not a valid pattern and is not a real name
+    // either, so the glob endpoint reports it as missing.
+    assert!(fs.glob_status("/a/[a").is_err());
 
-    let list_5 = fs.list_status("/*").expect("list_5 failed to get status");
+    // `list_status` is literal: a pattern is just a (missing) file name.
+    assert!(
+        fs.list_status("/a/[ac]2.*").is_err(),
+        "list_status must not expand patterns"
+    );
+
+    let list_5 = fs.glob_status("/*").expect("list_5 failed to get status");
     assert_eq!(list_5.len(), 11, "should find exactly 11 log files");
 
     Ok(())
@@ -2153,7 +2160,7 @@ fn list_status(fs: &MasterFilesystem) -> CommonResult<()> {
 
     fs.print_tree();
 
-    let _ = list_status_with_glob(fs);
+    let _ = glob_status_with_glob(fs);
     let _ = list_status_without_glob(fs);
     Ok(())
 }
@@ -2235,9 +2242,48 @@ fn test_hardlink_creation_and_nlink_counting() -> CommonResult<()> {
     assert!(fs.exists("/a/b/file3.log")?);
     fs.print_tree();
 
-    //let nlink_t = fs.file_status("/a/b/file3.log")?.nlink;
-    //assert_eq!(nlink_t, 2);
+    Ok(())
+}
 
+/// Special inodes (fifo/socket/device) are hard-linkable like regular files.
+/// The second link goes through a hard-link name (FileEntry source), and the
+/// leader must agree with a journal replay on nlink and file type.
+#[test]
+fn test_hardlink_special_file_types_and_replay() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (fs, js, loader, _js2, fs2) = setup_pair("link_special");
+
+    for (path, file_type) in [
+        ("/fifo", curvine_model::FileType::Fifo),
+        ("/socket", curvine_model::FileType::Socket),
+    ] {
+        let opts = CreateFileOptsBuilder::new().file_type(file_type).build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())?;
+    }
+
+    fs.link("/fifo", "/fifo2")?;
+    fs.link("/fifo2", "/fifo3")?;
+    fs.link("/socket", "/socket2")?;
+    replay_all_then_duplicate_last(&js, &loader)?;
+
+    for (f, tag) in [(&fs, "leader"), (&fs2, "replay")] {
+        for path in ["/fifo", "/fifo2", "/fifo3"] {
+            let st = f.file_status(path)?;
+            assert_eq!(st.nlink, 3, "{tag} {path} nlink");
+            assert_eq!(
+                st.file_type,
+                curvine_model::FileType::Fifo,
+                "{tag} {path} type"
+            );
+        }
+        let socket = f.file_status("/socket2")?;
+        assert_eq!(socket.nlink, 2, "{tag} socket nlink");
+        assert_eq!(socket.file_type, curvine_model::FileType::Socket);
+    }
+
+    fs.delete("/fifo", false)?;
+    assert!(!fs.exists("/fifo")?);
+    assert_eq!(fs.file_status("/fifo2")?.nlink, 2);
     Ok(())
 }
 
@@ -4007,6 +4053,56 @@ fn resize_rejects_extreme_file_size() {
 
     let status = fs.file_status("/extreme.log").unwrap();
     assert_eq!(status.len, 0);
+}
+
+#[test]
+fn append_past_block_cap_is_rejected() {
+    let _serial = master_fs_test_serial();
+    let fs = new_fs(true, "block-cap-append");
+    let block_size = 1 << 20; // 1 MiB keeps the 262144-block cap at 256 GiB
+    let opts = CreateFileOptsBuilder::new().block_size(block_size).build();
+    fs.create_with_opts(
+        "/cap.log",
+        opts,
+        OpenFlags::new_create().set_overwrite(true),
+    )
+    .unwrap();
+
+    let cap_len = MAX_FILE_BLOCKS * block_size;
+    let file_id = fs.file_status("/cap.log").unwrap().id;
+    fs.resize("/cap.log", FileAllocOpts::with_truncate(cap_len))
+        .unwrap();
+
+    // One append would need block 262145; the resize guard must not be the only
+    // enforcement point for ordinary writes.
+    let last_id = InodeId::create_block_id(file_id, MAX_FILE_BLOCKS - 1).unwrap();
+    let last = ExtendedBlock::new(last_id, block_size, StorageType::Disk, FileType::File);
+    let err = fs
+        .add_block(
+            "/cap.log",
+            None,
+            ClientAddress::default(),
+            vec![],
+            vec![],
+            cap_len,
+            Some(last),
+        )
+        .unwrap_err();
+    assert!(matches!(err, FsError::InvalidFileSize(_)));
+
+    // A client length beyond the cap must be rejected before commit mutations.
+    let err = fs
+        .complete_file(
+            "/cap.log",
+            None,
+            MAX_FILE_SIZE + block_size,
+            vec![],
+            "",
+            false,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, FsError::InvalidFileSize(_)));
 }
 
 #[test]

@@ -34,6 +34,7 @@ curvine-test-tls = { workspace = true }
 curvine-proto = { workspace = true }
 # Exercise TLS when another dependency has also enabled aws-lc.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []

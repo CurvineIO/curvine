@@ -481,6 +481,7 @@ fn submit_task_kind(
     let kind = match TransferKindProto::try_from(value) {
         Ok(TransferKindProto::TransferLoad) => Some(TransferKind::Load),
         Ok(TransferKindProto::TransferExport) => Some(TransferKind::Export),
+        Ok(TransferKindProto::TransferResync) => Some(TransferKind::Resync),
         _ => None,
     };
     kind.filter(|kind| supported.contains(kind))

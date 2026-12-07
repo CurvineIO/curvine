@@ -58,9 +58,37 @@ pub trait FileSystem<Writer, Reader> {
 
     fn list_status(&self, path: &Path) -> impl Future<Output = FsResult<Vec<FileStatus>>>;
 
+    /// Expands a glob pattern into matching paths. The default rejects it:
+    /// only filesystems with pattern support override this.
+    fn glob_status(&self, _path: &Path) -> impl Future<Output = FsResult<Vec<FileStatus>>> {
+        async move { err_box!("glob_status is not supported") }
+    }
+
+    /// Expands a glob pattern into the matched entries themselves. The default
+    /// rejects it: only filesystems with pattern support override this.
+    fn glob_entries(&self, _path: &Path) -> impl Future<Output = FsResult<Vec<FileStatus>>> {
+        async move { err_box!("glob_entries is not supported") }
+    }
+
     fn list_status_bytes(&self, path: &Path) -> impl Future<Output = FsResult<BytesMut>> {
         async move {
             let statuses = self.list_status(path).await?;
+            let statuses = statuses
+                .into_iter()
+                .map(ProtoUtils::file_status_to_pb)
+                .collect::<Vec<_>>();
+
+            let rep = ListStatusResponse { statuses };
+            Ok(ProtoUtils::encode(rep)?)
+        }
+    }
+
+    /// Serialized variant of [`Self::glob_status`]: the matched entries as a
+    /// `ListStatusResponse`, the same shape `list_status_bytes` returns.
+    /// Filesystems that keep the default `glob_status` reject this too.
+    fn glob_status_bytes(&self, path: &Path) -> impl Future<Output = FsResult<BytesMut>> {
+        async move {
+            let statuses = self.glob_status(path).await?;
             let statuses = statuses
                 .into_iter()
                 .map(ProtoUtils::file_status_to_pb)

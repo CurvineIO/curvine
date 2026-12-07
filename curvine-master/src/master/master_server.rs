@@ -27,7 +27,7 @@ use curvine_rpc::server::{RpcServer, ServerMonitor, ServerStateListener};
 use curvine_runtime::common::{LocalTime, Logger};
 use curvine_runtime::runtime::{AsyncRuntime, GroupExecutor, RpcRuntime, Runtime};
 use curvine_web::server::{WebHandlerService, WebServer};
-use log::{error, info};
+use log::{error, info, warn};
 
 use crate::master::fs::{FsRetryCache, MasterActor, MasterFilesystem};
 use crate::master::grpc_handler::{RequestTracker, TrackedStream};
@@ -208,6 +208,13 @@ impl Master {
             .map_err(|error| CommonError::from(error.to_string()))?;
         let metrics = MASTER_METRICS.get_or_try_init(MasterMetrics::new)?;
         info!("allocator: {}", curvine_alloc::allocator_type_name());
+        // Return the memory a restore or a burst of deletes frees instead of
+        // keeping it resident until the arena allocates again.
+        match curvine_alloc::enable_background_purge() {
+            Ok(true) => info!("allocator background purge threads enabled"),
+            Ok(false) => {}
+            Err(e) => warn!("allocator background purge not enabled: {}", e),
+        }
         info!("git version: {}", curvine_sys::version::GIT_VERSION);
         conf.print();
 

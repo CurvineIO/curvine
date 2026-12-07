@@ -31,6 +31,7 @@ use std::error::Error as _;
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Instant;
 use url::Url;
 
 use super::task_result::{task_report_write, TaskReportWrite};
@@ -90,6 +91,26 @@ impl PostgresTransferStore {
         let result = f(&mut tx)?;
         tx.commit().map_err(postgres_err)?;
         Ok(result)
+    }
+
+    fn gated_transaction<T>(
+        &self,
+        operation: &'static str,
+        f: impl FnOnce(&mut Transaction<'_>) -> FsResult<T>,
+    ) -> FsResult<T> {
+        let mut elapsed = None;
+        let result = self.transaction(|tx| {
+            let start = Instant::now();
+            lock_submission_gate(tx)?;
+            elapsed = Some(start.elapsed());
+            f(tx)
+        });
+        if let Some(elapsed) = elapsed {
+            if let Ok(metrics) = super::TransferMetrics::get() {
+                metrics.observe_postgres_gate_acquire(operation, elapsed.as_micros());
+            }
+        }
+        result
     }
 }
 
@@ -238,6 +259,8 @@ fn init_schema(conn: &mut PgConnection) -> FsResult<()> {
             on transfer_jobs(target_path, state);
         create index if not exists transfer_jobs_state_lease_idx
             on transfer_jobs(state, lease_expire_at);
+        create index if not exists transfer_jobs_pending_tenant_order_idx
+            on transfer_jobs(tenant, updated_at, job_id) where state = 1;
         create index if not exists transfer_jobs_owner_state_updated_idx
             on transfer_jobs(owner, state, updated_at);
         create index if not exists transfer_jobs_tenant_state_updated_idx
@@ -363,6 +386,39 @@ fn select_pending_runnable(
     conn: &mut impl GenericClient,
     now_ms: i64,
 ) -> FsResult<Option<(String, u64, u64, i32)>> {
+    // The ends of the partial index identify a single Pending tenant. Its
+    // first job then wins the fair ordering if eligible. Probe and lock in one
+    // snapshot since requeue can add a Pending job without the admission gate.
+    // No row means the queue is empty. A NULL candidate triggers the fair
+    // query. A non-NULL job_id identifies the head we locked.
+    let Some(row) = conn
+        .query_opt(
+            "select candidate.job_id, candidate.run_id, candidate.lease_epoch, candidate.state
+             from (select job_id, tenant from transfer_jobs where state = 1
+                   order by tenant, updated_at, job_id limit 1) head
+             left join lateral (
+                 select job_id, run_id, lease_epoch, state from transfer_jobs
+                 where job_id = head.job_id and state = 1 and lease_expire_at <= $1
+                   and head.tenant = (select tenant from transfer_jobs where state = 1
+                                      order by tenant desc, updated_at desc, job_id desc limit 1)
+                 for update
+             ) candidate on true",
+            &[&now_ms],
+        )
+        .map_err(postgres_err)?
+    else {
+        return Ok(None);
+    };
+    if let Some(job_id) = row.get::<_, Option<String>>(0) {
+        return Ok(Some((
+            job_id,
+            read_u64(&row, 1)?,
+            read_u64(&row, 2)?,
+            row.get(3),
+        )));
+    }
+    // Mixed tenants or a delayed/withdrawn head use the existing fair query.
+    // Keep its Pending-state and lease-expiry checks in sync with the probe.
     select_lease_candidate(
         conn,
         "select pending.job_id, pending.run_id, pending.lease_epoch, pending.state
@@ -624,22 +680,22 @@ fn select_conflicting_active_transfer(
         return Ok(exact_or_child);
     }
 
-    for ancestor in ancestor_paths(target_path) {
-        let conflict = select_job(
-            conn,
-            "select record_json, spec_version, spec_blob from transfer_jobs
-             where state not in (6, 7, 8, 9)
-               and not (submitter = $1 and client_request_id = $2)
-               and target_path = $3
-             limit 1
-             for update",
-            &[&submitter, &client_request_id, &ancestor],
-        )?;
-        if conflict.is_some() {
-            return Ok(conflict);
-        }
+    let ancestors = ancestor_paths(target_path);
+    if ancestors.is_empty() {
+        return Ok(None);
     }
-    Ok(None)
+    // Preserve the shallowest-first conflict returned by ancestor_paths.
+    select_job(
+        conn,
+        "select record_json, spec_version, spec_blob from transfer_jobs
+         where state not in (6, 7, 8, 9)
+           and not (submitter = $1 and client_request_id = $2)
+           and target_path = any($3::text[])
+         order by array_position($3::text[], target_path)
+         limit 1
+         for update",
+        &[&submitter, &client_request_id, &ancestors],
+    )
 }
 
 fn select_job(
@@ -916,11 +972,8 @@ impl TransferStore for PostgresTransferStore {
         &self,
         job: TransferJobRecord,
     ) -> FsResult<TransferJobRecord> {
-        self.transaction(|tx| {
-            // PostgreSQL does not take MySQL-style next-key locks for an absent path range.
-            // This stable row serializes only submissions, so overlapping targets cannot pass
-            // their conflict checks concurrently.
-            lock_submission_gate(tx)?;
+        // PostgreSQL needs the shared gate to serialize checks on absent path ranges.
+        self.gated_transaction("submit", |tx| {
             if let Some(existing) =
                 select_job_by_request(tx, &job.submitter, &job.client_request_id)?
             {
@@ -1172,6 +1225,37 @@ impl TransferStore for PostgresTransferStore {
         rows.iter().map(task_from_row).collect()
     }
 
+    fn list_task_progress_page_after(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        after_task_id: Option<&str>,
+        limit: usize,
+    ) -> FsResult<Vec<TransferTaskRecord>> {
+        // No result payload, and no `binary`/`collate` cast: the cursor
+        // predicate and the order use the column collation, so both follow
+        // the primary key and each page is an index range read. Keyset paging
+        // only needs them to agree; unlike list_task_page, this order is never
+        // compared with another store's.
+        let conn = self.conn()?;
+        let rows = match after_task_id {
+            Some(after) => conn.query(
+                "select record_json, spec_blob from transfer_tasks
+                 where job_id = $1 and run_id = $2 and task_id > $3
+                 order by task_id limit $4",
+                &[&job_id, &db_u64(run_id)?, &after, &db_limit(limit)?],
+            ),
+            None => conn.query(
+                "select record_json, spec_blob from transfer_tasks
+                 where job_id = $1 and run_id = $2
+                 order by task_id limit $3",
+                &[&job_id, &db_u64(run_id)?, &db_limit(limit)?],
+            ),
+        }
+        .map_err(postgres_err)?;
+        rows.iter().map(task_from_row).collect()
+    }
+
     fn request_cancel(&self, job_id: &str, run_id: u64, now_ms: i64) -> FsResult<bool> {
         self.transaction(|tx| {
             let mut job = match select_job_by_id_for_update(tx, job_id)? {
@@ -1212,8 +1296,7 @@ impl TransferStore for PostgresTransferStore {
         priority: SchedulingPriority,
     ) -> FsResult<Option<TransferLease>> {
         let max_executing_transfers = db_u64(max_executing_transfers)?;
-        self.transaction(|tx| {
-            lock_submission_gate(tx)?;
+        self.gated_transaction("acquire", |tx| {
             let executing = count_rows(
                 tx,
                 "select count(*) from transfer_jobs where state in (2, 3, 4, 5)",

@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use crate::{MountInfo, StorageType, TtlAction};
+
 pub const TRANSFER_TEMP_PATH_MARKER: &str = ".curvine-transfer-tmp-";
 
 /// Inode marker written when a transfer temp output is created. It lets the
@@ -58,6 +60,9 @@ pub enum TransferKind {
     #[default]
     Load = 1,
     Export = 2,
+    /// Reconcile an fs_mode mount's Curvine metadata with its UFS (UFS source,
+    /// Curvine target). Tasks rewrite metadata only; no data is copied.
+    Resync = 3,
 }
 
 impl TransferKind {
@@ -65,6 +70,7 @@ impl TransferKind {
         match self {
             Self::Load => "load",
             Self::Export => "export",
+            Self::Resync => "resync",
         }
     }
 
@@ -72,6 +78,7 @@ impl TransferKind {
         match name {
             "load" => Some(Self::Load),
             "export" => Some(Self::Export),
+            "resync" => Some(Self::Resync),
             _ => None,
         }
     }
@@ -194,6 +201,17 @@ pub struct TransferCommand {
 impl TransferCommand {
     pub const OVERWRITE_OPTION: &'static str = "overwrite";
     pub const REPLICAS_OPTION: &'static str = "replicas";
+    /// Resync only: plan and count without changing Curvine metadata.
+    pub const DRY_RUN_OPTION: &'static str = "dry_run";
+    /// Resync only: copy the data of every entry the resync creates, instead
+    /// of leaving it as UFS-only metadata to be read through on first access.
+    pub const LOAD_OPTION: &'static str = "load";
+    /// Per-job overrides of the mount's create policy, carried by the
+    /// submitting client (see [`Self::apply_mount_policy`]).
+    pub const TTL_MS_OPTION: &'static str = "ttl_ms";
+    pub const TTL_ACTION_OPTION: &'static str = "ttl_action";
+    pub const BLOCK_SIZE_OPTION: &'static str = "block_size";
+    pub const STORAGE_TYPE_OPTION: &'static str = "storage_type";
     /// Version stamped into file-list request ids. Bump it together with any
     /// change to [`Self::files_digest`] so request ids persisted by an older
     /// build stay distinguishable.
@@ -318,6 +336,117 @@ impl TransferCommand {
         self.options
             .insert(Self::REPLICAS_OPTION.to_string(), replicas.to_string());
     }
+
+    pub fn dry_run(&self) -> bool {
+        self.options
+            .get(Self::DRY_RUN_OPTION)
+            .and_then(|value| value.parse::<bool>().ok())
+            .unwrap_or(false)
+    }
+
+    pub fn load(&self) -> bool {
+        self.options
+            .get(Self::LOAD_OPTION)
+            .and_then(|value| value.parse::<bool>().ok())
+            .unwrap_or(false)
+    }
+
+    /// Resync only: also load the data of the entries the resync creates.
+    pub fn with_load(mut self, load: bool) -> Self {
+        if load {
+            self.options
+                .insert(Self::LOAD_OPTION.to_string(), "true".to_string());
+        } else {
+            self.options.remove(Self::LOAD_OPTION);
+        }
+        self
+    }
+
+    /// A resync of the UFS directory (or object) `ufs_path` into `cv_path`.
+    ///
+    /// Every call gets a fresh request id: a resync reconciles the state of
+    /// the UFS *now*, so a finished run must never be replayed for a new
+    /// request. A second submission while one is still active for the same
+    /// paths is refused by the job-key check instead.
+    pub fn resync(
+        ufs_path: impl Into<String>,
+        cv_path: impl Into<String>,
+        dry_run: bool,
+        submitter: impl Into<String>,
+    ) -> Self {
+        let mut options = BTreeMap::new();
+        if dry_run {
+            options.insert(Self::DRY_RUN_OPTION.to_string(), "true".to_string());
+        }
+        Self {
+            kind: TransferKind::Resync,
+            source_path: ufs_path.into(),
+            target_path: cv_path.into(),
+            client_request_id: format!("resync_{}", Utils::uuid()),
+            submitter: submitter.into(),
+            tenant: String::new(),
+            options,
+            files: Vec::new(),
+        }
+    }
+
+    pub fn ttl_ms(&self) -> Option<i64> {
+        self.options
+            .get(Self::TTL_MS_OPTION)
+            .and_then(|value| value.parse::<i64>().ok())
+    }
+
+    pub fn ttl_action(&self) -> Option<TtlAction> {
+        self.options
+            .get(Self::TTL_ACTION_OPTION)
+            .and_then(|value| TtlAction::try_from(value.as_str()).ok())
+    }
+
+    pub fn block_size(&self) -> Option<i64> {
+        self.options
+            .get(Self::BLOCK_SIZE_OPTION)
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|block_size| *block_size > 0)
+    }
+
+    pub fn storage_type(&self) -> Option<StorageType> {
+        self.options
+            .get(Self::STORAGE_TYPE_OPTION)
+            .and_then(|value| StorageType::try_from(value.as_str()).ok())
+    }
+
+    /// Carries a mount's create policy on the command.
+    ///
+    /// The transfer service picks its policy from the mount it resolves for the
+    /// job, and an automatic cache load submits the *canonical* target so a
+    /// view and its source share one job key. Without this the load would use
+    /// the source's policy even when it was triggered through a view; the
+    /// command's options are the per-job overrides that keep the view's policy
+    /// on a shared job. The policy is deliberately **not** part of the request
+    /// id: a source and its views must share one job key, and a concurrent
+    /// load with a different policy is joined by waiting on the inode (see
+    /// `UnifiedFileSystem::wait_job_complete`).
+    pub fn apply_mount_policy(&mut self, mount: &MountInfo) {
+        self.options
+            .insert(Self::TTL_MS_OPTION.to_string(), mount.ttl_ms.to_string());
+        self.options.insert(
+            Self::TTL_ACTION_OPTION.to_string(),
+            format!("{:?}", mount.ttl_action),
+        );
+        if let Some(block_size) = mount.block_size {
+            self.options
+                .insert(Self::BLOCK_SIZE_OPTION.to_string(), block_size.to_string());
+        }
+        if let Some(replicas) = mount.replicas {
+            self.set_replicas(replicas);
+        }
+        if let Some(storage_type) = mount.storage_type {
+            self.options.insert(
+                Self::STORAGE_TYPE_OPTION.to_string(),
+                storage_type.as_str_name().to_string(),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,67 +546,91 @@ pub struct TransferTaskCounts {
     pub completed_size: i64,
 }
 
+/// Incremental task summary so callers can aggregate task rows page by page
+/// without materializing a whole job's task table in memory.
+#[derive(Clone, Debug)]
+pub struct TransferSummaryAccumulator {
+    summary: TransferTaskSummary,
+    first_error: String,
+    last_message: String,
+}
+
+impl TransferSummaryAccumulator {
+    pub fn new(update_time: i64) -> Self {
+        Self {
+            summary: TransferTaskSummary {
+                progress: TransferProgress {
+                    update_time,
+                    ..Default::default()
+                },
+                counts: TransferTaskCounts::default(),
+                has_task: false,
+                has_failed: false,
+                all_completed: true,
+            },
+            first_error: String::new(),
+            last_message: String::new(),
+        }
+    }
+
+    pub fn push(&mut self, task: &TransferTaskRecord) {
+        self.summary.has_task = true;
+        self.summary.has_failed |= task.state == TransferTaskState::Failed;
+        self.summary.all_completed &= task.state == TransferTaskState::Completed;
+        self.summary.progress.loaded_size += task.progress.loaded_size;
+        self.summary.progress.total_size += task.progress.total_size;
+
+        match task.state {
+            TransferTaskState::Pending => self.summary.counts.pending += 1,
+            TransferTaskState::Running => self.summary.counts.running += 1,
+            TransferTaskState::Completed => {
+                self.summary.counts.completed += 1;
+                self.summary.counts.completed_size += task.progress.loaded_size.max(0);
+            }
+            TransferTaskState::Failed => self.summary.counts.failed += 1,
+            TransferTaskState::Canceled => self.summary.counts.canceled += 1,
+            TransferTaskState::Stale => self.summary.counts.stale += 1,
+        }
+
+        if !task.progress.message.is_empty() {
+            self.last_message = task.progress.message.clone();
+        }
+        if task.state == TransferTaskState::Failed
+            && self.first_error.is_empty()
+            && !task.progress.message.is_empty()
+        {
+            self.first_error = task.progress.message.clone();
+        }
+    }
+
+    pub fn finish(mut self) -> TransferTaskSummary {
+        if self.summary.counts.failed > 0 {
+            let first_error = if self.first_error.is_empty() {
+                "transfer task failed".to_string()
+            } else {
+                self.first_error
+            };
+            self.summary.progress.message = format!(
+                "{} transfer task(s) failed: {}",
+                self.summary.counts.failed,
+                normalize_summary_message(&first_error)
+            );
+        } else {
+            self.summary.progress.message = self.last_message;
+        }
+        self.summary
+    }
+}
+
 pub fn summarize_transfer_tasks<'a>(
     tasks: impl IntoIterator<Item = &'a TransferTaskRecord>,
     update_time: i64,
 ) -> TransferTaskSummary {
-    let mut summary = TransferTaskSummary {
-        progress: TransferProgress {
-            update_time,
-            ..Default::default()
-        },
-        counts: TransferTaskCounts::default(),
-        has_task: false,
-        has_failed: false,
-        all_completed: true,
-    };
-    let mut failed_count = 0;
-    let mut first_error = String::new();
-    let mut last_message = String::new();
-
+    let mut accumulator = TransferSummaryAccumulator::new(update_time);
     for task in tasks {
-        summary.has_task = true;
-        summary.has_failed |= task.state == TransferTaskState::Failed;
-        summary.all_completed &= task.state == TransferTaskState::Completed;
-        summary.progress.loaded_size += task.progress.loaded_size;
-        summary.progress.total_size += task.progress.total_size;
-
-        match task.state {
-            TransferTaskState::Pending => summary.counts.pending += 1,
-            TransferTaskState::Running => summary.counts.running += 1,
-            TransferTaskState::Completed => {
-                summary.counts.completed += 1;
-                summary.counts.completed_size += task.progress.loaded_size.max(0);
-            }
-            TransferTaskState::Failed => summary.counts.failed += 1,
-            TransferTaskState::Canceled => summary.counts.canceled += 1,
-            TransferTaskState::Stale => summary.counts.stale += 1,
-        }
-
-        if !task.progress.message.is_empty() {
-            last_message = task.progress.message.clone();
-        }
-        if task.state == TransferTaskState::Failed {
-            failed_count += 1;
-            if first_error.is_empty() && !task.progress.message.is_empty() {
-                first_error = task.progress.message.clone();
-            }
-        }
+        accumulator.push(task);
     }
-
-    if failed_count > 0 {
-        if first_error.is_empty() {
-            first_error = "transfer task failed".to_string();
-        }
-        summary.progress.message = format!(
-            "{} transfer task(s) failed: {}",
-            failed_count,
-            normalize_summary_message(&first_error)
-        );
-    } else {
-        summary.progress.message = last_message;
-    }
-    summary
+    accumulator.finish()
 }
 
 fn normalize_summary_message(message: &str) -> String {
@@ -629,6 +782,34 @@ mod tests {
     }
 
     #[test]
+    fn mount_policy_travels_on_the_command() {
+        let mount = crate::MountInfo {
+            ttl_ms: 3_600_000,
+            ttl_action: crate::TtlAction::Free,
+            block_size: Some(8 * 1024 * 1024),
+            replicas: Some(3),
+            storage_type: Some(crate::StorageType::Ssd),
+            ..Default::default()
+        };
+        let mut command = TransferCommand {
+            kind: TransferKind::Load,
+            source_path: "s3://bucket/a".to_string(),
+            target_path: "/data/a".to_string(),
+            client_request_id: "job_shared".to_string(),
+            ..Default::default()
+        };
+        command.apply_mount_policy(&mount);
+        // The policy is a per-job override, not part of the job identity: a
+        // source and its view must keep the same key.
+        assert_eq!(command.client_request_id, "job_shared");
+        assert_eq!(command.ttl_ms(), Some(3_600_000));
+        assert_eq!(command.ttl_action(), Some(crate::TtlAction::Free));
+        assert_eq!(command.block_size(), Some(8 * 1024 * 1024));
+        assert_eq!(command.replicas(), Some(3));
+        assert_eq!(command.storage_type(), Some(crate::StorageType::Ssd));
+    }
+
+    #[test]
     fn overwrite_changes_default_client_request_id() {
         let overwrite = TransferCommand::default_client_request_id_with_overwrite(
             TransferKind::Export,
@@ -712,7 +893,9 @@ pub fn transfer_failure_message(
     match err.kind() {
         ErrorKind::FileNotFound | ErrorKind::Expired => match kind {
             TransferKind::Export => format!("{SOURCE_NOT_FOUND_MARKER} {source_path}"),
-            TransferKind::Load => format!("source object not found: {source_path}"),
+            TransferKind::Load | TransferKind::Resync => {
+                format!("source object not found: {source_path}")
+            }
         },
         ErrorKind::FileAlreadyExists => format!("target already exists: {target_path}"),
         ErrorKind::ParentNotDir | ErrorKind::NotADirectory => {

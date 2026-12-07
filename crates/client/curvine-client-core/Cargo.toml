@@ -44,3 +44,4 @@ tokio-stream = { version = "0.1", features = ["net"] }
 
 [features]
 default = []
+test-util = []

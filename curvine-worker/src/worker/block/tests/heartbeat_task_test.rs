@@ -19,7 +19,8 @@ use curvine_config::{ClusterConf, WorkerConf};
 use curvine_core_error::CommonResult;
 use curvine_io::DataSlice;
 use curvine_model::{
-    BlockReportStatus, DeleteBlockCmd, ExtendedBlock, FileType, StorageType, WorkerCommand,
+    BlockReportInfo, BlockReportStatus, DeleteBlockCmd, ExtendedBlock, FileType, StorageType,
+    WorkerCommand,
 };
 use curvine_runtime::runtime::GroupExecutor;
 use dashmap::{DashMap, DashSet};
@@ -286,6 +287,38 @@ fn quarantined_block_delete_is_parked_not_rescheduled() -> CommonResult<()> {
     Ok(())
 }
 
+/// A newly quarantined block is reported once; the full report carries the same status.
+#[test]
+fn quarantined_block_is_reported_once_as_quarantined() -> CommonResult<()> {
+    let dataset = curvine_storage_local::BlockDataset::new_spdk_test_dataset(1, 1 << 30)?;
+    let store = BlockStore::from_dataset_for_test(dataset);
+    let block = ExtendedBlock::new(11, 4096, StorageType::SpdkDisk, FileType::File);
+    store.open_block(&block)?;
+    store.abort_block_uncertain(&block)?;
+
+    let reports = DashMap::new();
+    HeartbeatTask::report_quarantined_task(&store, &reports);
+    let info = reports.get(&11).expect("quarantine must be reported");
+    assert_eq!(info.status, BlockReportStatus::Quarantined);
+    assert_eq!(info.storage_type, StorageType::SpdkDisk);
+    assert!(!info.corrupted);
+    drop(info);
+
+    // Drained: a second heartbeat reports nothing new.
+    reports.clear();
+    HeartbeatTask::report_quarantined_task(&store, &reports);
+    assert!(reports.is_empty(), "quarantine must be reported once");
+
+    // Re-quarantine (retry path) queues it again.
+    store.abort_block_uncertain(&block)?;
+    HeartbeatTask::report_quarantined_task(&store, &reports);
+    assert_eq!(
+        reports.get(&11).unwrap().status,
+        BlockReportStatus::Quarantined
+    );
+    Ok(())
+}
+
 /// The heartbeat tick itself must retry remembered quarantines: after a
 /// failed lease-drop retry it is the only path left without a client.
 /// Drives `HeartbeatTask::run` against an unreachable master; the RPC
@@ -369,6 +402,106 @@ fn heartbeat_tick_retries_remembered_uncertain_blocks() -> CommonResult<()> {
         "a heartbeat tick must retry remembered quarantines"
     );
     assert!(store.uncertain_unquarantined_for_test().is_empty());
+    // Queued for the incremental report in the same tick despite the failed RPC.
+    assert_eq!(
+        task.report_blocks.get(&block.id).map(|r| r.status),
+        Some(BlockReportStatus::Quarantined),
+        "run() must queue newly quarantined blocks for the report"
+    );
     std::mem::forget(task);
     Ok(())
+}
+
+fn finalized_report(id: i64) -> BlockReportInfo {
+    BlockReportInfo::new(id, BlockReportStatus::Finalized, StorageType::Disk, 10)
+}
+
+/// Drain `report_blocks` the way `HeartbeatTask::get_report_blocks` does.
+fn drain_report_blocks(report_blocks: &DashMap<i64, BlockReportInfo>) -> Vec<BlockReportInfo> {
+    let ids: Vec<i64> = report_blocks.iter().map(|x| *x.key()).collect();
+    ids.into_iter()
+        .filter_map(|id| report_blocks.remove(&id).map(|(_, v)| v))
+        .collect()
+}
+
+#[test]
+fn failed_report_restores_the_drained_batch() {
+    let report_blocks = DashMap::new();
+    report_blocks.insert(1, finalized_report(1));
+    report_blocks.insert(2, BlockReportInfo::with_deleted(2, 10));
+
+    let batch = drain_report_blocks(&report_blocks);
+    assert!(report_blocks.is_empty());
+    HeartbeatTask::requeue_report(&report_blocks, batch);
+
+    assert_eq!(report_blocks.len(), 2);
+    assert_eq!(
+        report_blocks.get(&1).unwrap().status,
+        BlockReportStatus::Finalized
+    );
+    assert_eq!(
+        report_blocks.get(&2).unwrap().status,
+        BlockReportStatus::Deleted
+    );
+}
+
+#[test]
+fn newer_corrupt_delete_survives_requeue_of_a_stale_finalized() {
+    // Issue #2564: replication queues `Finalized(B)`, then the report RPC is in
+    // flight while the corrupt re-check removes B and queues a corrupt
+    // `Deleted(B)`. The failed RPC must not turn that back into `Finalized`.
+    let report_blocks = DashMap::new();
+    report_blocks.insert(7, finalized_report(7));
+    let batch = drain_report_blocks(&report_blocks);
+
+    report_blocks.insert(7, BlockReportInfo::with_corrupted(7, 10));
+    HeartbeatTask::requeue_report(&report_blocks, batch);
+
+    let kept = report_blocks.get(&7).unwrap();
+    assert_eq!(kept.status, BlockReportStatus::Deleted);
+    assert!(kept.corrupted);
+    assert_eq!(report_blocks.len(), 1);
+}
+
+#[test]
+fn requeue_keeps_the_newer_entry_whatever_its_status() {
+    // The rule is recency, not status. A re-created block is not reachable
+    // today (block ids are never reused), but the helper must not depend on it.
+    let report_blocks = DashMap::new();
+    report_blocks.insert(3, BlockReportInfo::with_deleted(3, 10));
+    let batch = drain_report_blocks(&report_blocks);
+
+    report_blocks.insert(3, finalized_report(3));
+    HeartbeatTask::requeue_report(&report_blocks, batch);
+
+    assert_eq!(
+        report_blocks.get(&3).unwrap().status,
+        BlockReportStatus::Finalized
+    );
+}
+
+#[test]
+fn requeue_keeps_unrelated_newer_entries_and_restores_the_rest() {
+    let report_blocks = DashMap::new();
+    report_blocks.insert(1, finalized_report(1));
+    report_blocks.insert(2, finalized_report(2));
+    let batch = drain_report_blocks(&report_blocks);
+
+    report_blocks.insert(2, BlockReportInfo::with_corrupted(2, 10));
+    report_blocks.insert(9, finalized_report(9));
+    HeartbeatTask::requeue_report(&report_blocks, batch);
+
+    assert_eq!(report_blocks.len(), 3);
+    assert_eq!(
+        report_blocks.get(&1).unwrap().status,
+        BlockReportStatus::Finalized
+    );
+    assert_eq!(
+        report_blocks.get(&2).unwrap().status,
+        BlockReportStatus::Deleted
+    );
+    assert_eq!(
+        report_blocks.get(&9).unwrap().status,
+        BlockReportStatus::Finalized
+    );
 }

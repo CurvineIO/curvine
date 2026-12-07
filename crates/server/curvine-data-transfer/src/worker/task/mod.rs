@@ -33,6 +33,9 @@ pub use self::envelope::TaskEnvelope;
 mod transfer_plugin;
 pub use self::transfer_plugin::TransferPlugin;
 
+mod resync_plugin;
+pub use self::resync_plugin::ResyncPlugin;
+
 mod task_manager;
 pub use self::task_manager::TaskManager;
 

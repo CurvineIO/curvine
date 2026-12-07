@@ -14,7 +14,7 @@
 
 use curvine_data_transfer::transfer::{
     AsyncPostgresWorker, PostgresTransferStore, SchedulingPriority, TransferPlanBatch,
-    TransferPlannedTasks, TransferService, TransferStore,
+    TransferPlannedTasks, TransferRequeueUpdate, TransferService, TransferStore,
 };
 use curvine_model::{
     TaskAttemptStart, TransferJobRecord, TransferKind, TransferProgress, TransferState,
@@ -216,6 +216,244 @@ fn postgres_migrates_v1_and_reopens_without_rewriting_legacy_rows() {
 }
 
 #[test]
+fn postgres_ancestor_conflicts_preserve_path_and_request_semantics() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let deep = "/data/a_b%/2026/12/02/shard/part/clip/file";
+    let mut root = transfer_job("root", "/");
+    root.state = TransferState::Completed;
+    store.create_or_get_by_request_id_checked(root).unwrap();
+    let parent = transfer_job("parent", "/data/a_b%");
+    store
+        .create_or_get_by_request_id_checked(parent.clone())
+        .unwrap();
+    let find = |path: &str, request: &str| {
+        store
+            .find_conflicting_active_transfer(path, &parent.submitter, request)
+            .unwrap()
+            .map(|job| job.job_id)
+    };
+    assert_eq!(find(deep, "other"), Some(parent.job_id.clone()));
+    assert_eq!(find(deep, &parent.client_request_id), None);
+    assert_eq!(find("/data/a_b%2/child", "other"), None);
+    assert_eq!(find("/", "other"), Some(parent.job_id));
+
+    // Seed overlapping active ancestors to check which conflict is reported.
+    // Normal submissions reject this combination.
+    let mut db = admin_client(&url).unwrap();
+    let active_root = transfer_job("root", "/");
+    db.execute(
+        "update transfer_jobs set state = $1, record_json = $2 where job_id = $3",
+        &[
+            &(active_root.state as i32),
+            &serde_json::to_string(&active_root).unwrap(),
+            &active_root.job_id,
+        ],
+    )
+    .unwrap();
+    assert_eq!(find(deep, "other"), Some(active_root.job_id));
+}
+
+#[test]
+fn postgres_gate_metric_counts_submit_and_acquire() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let count = |operation: &str| -> u64 {
+        let prefix = format!(
+            "transfer_postgres_gate_acquire_duration_us_count{{operation=\"{operation}\"}} "
+        );
+        curvine_metrics::Metrics::text_output()
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .map_or(0, |value| value.parse().unwrap())
+    };
+    let submits = count("submit");
+    let acquires = count("acquire");
+    store
+        .create_or_get_by_request_id_checked(transfer_job("parent", "/a"))
+        .unwrap();
+    assert!(matches!(
+        store.create_or_get_by_request_id_checked(transfer_job("child", "/a/b")),
+        Err(curvine_error::FsError::TransferTargetConflict(_))
+    ));
+    store
+        .acquire_runnable_transfer("worker", 60_000, 2, 1)
+        .unwrap()
+        .unwrap();
+    // Other test threads may also increment these process-wide histograms.
+    assert!(count("submit") >= submits + 2);
+    assert!(count("acquire") > acquires);
+}
+
+#[test]
+fn postgres_pending_selection_preserves_order_and_tenant_priority() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let submit = |id: &str, tenant: &str, updated_at, due| {
+        let mut job = transfer_job(id, &format!("/{id}"));
+        job.tenant = tenant.to_owned();
+        job.updated_at = updated_at;
+        job.lease_expire_at = due;
+        store.create_or_get_by_request_id_checked(job).unwrap();
+    };
+    let pick = |now| {
+        store
+            .acquire_runnable_transfer_with_priority(
+                "scheduler",
+                60_000,
+                now,
+                16,
+                SchedulingPriority::Admission,
+            )
+            .unwrap()
+            .map(|lease| lease.job_id)
+    };
+    assert_eq!(pick(10), None);
+    submit("delayed", "", 1, 50);
+    assert_eq!(pick(10), None);
+    submit("b", "", 2, 0);
+    submit("a", "", 2, 0);
+    assert_eq!(pick(10).as_deref(), Some("job-a"));
+
+    // A later, idle tenant precedes b even though b is older.
+    submit("new-tenant", "other", 9, 0);
+    assert_eq!(pick(10).as_deref(), Some("job-new-tenant"));
+    assert_eq!(pick(10).as_deref(), Some("job-b"));
+    assert_eq!(pick(49), None);
+    assert_eq!(pick(50).as_deref(), Some("job-delayed"));
+}
+
+#[test]
+fn postgres_pending_acquire_respects_capacity_during_requeue_and_cancel() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let peer = PostgresTransferStore::open(&url).unwrap();
+    let pick = |s: &PostgresTransferStore, owner: &str| {
+        s.acquire_runnable_transfer_with_priority(
+            owner,
+            60_000,
+            10,
+            16,
+            SchedulingPriority::Admission,
+        )
+        .unwrap()
+    };
+    let submit = |id: &str| {
+        store
+            .create_or_get_by_request_id_checked(transfer_job(id, &format!("/{id}")))
+            .unwrap();
+    };
+    for i in 0..15 {
+        submit(&format!("seed-{i}"));
+        pick(&store, "seed").unwrap();
+    }
+    submit("a");
+    submit("b");
+    let barrier = std::sync::Barrier::new(2);
+    let race = |s: &PostgresTransferStore, owner: &str| {
+        barrier.wait();
+        pick(s, owner)
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| race(&store, "first"));
+        let second = race(&peer, "second");
+        (first.join().unwrap(), second)
+    });
+    assert_ne!(first.is_some(), second.is_some());
+    let winner = first.or(second).unwrap();
+    assert_eq!(winner.job_id, "job-a");
+
+    // Admission may observe the full queue or the newly released slot.
+    let (requeued, next) = std::thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            barrier.wait();
+            store
+                .requeue_transfer(TransferRequeueUpdate {
+                    job_id: winner.job_id.clone(),
+                    run_id: winner.run_id,
+                    owner: winner.owner.clone(),
+                    lease_epoch: winner.lease_epoch,
+                    message: "retry later".into(),
+                    next_attempt_at_ms: 50,
+                    now_ms: 10,
+                })
+                .unwrap()
+        });
+        let next = race(&peer, "next");
+        (request.join().unwrap(), next)
+    });
+    assert!(requeued);
+    assert!(!store
+        .renew_lease(
+            &winner.job_id,
+            winner.run_id,
+            &winner.owner,
+            winner.lease_epoch,
+            60_000,
+            10,
+        )
+        .unwrap());
+    let next = next.or_else(|| pick(&peer, "next")).unwrap();
+    assert_eq!(next.job_id, "job-b");
+    std::thread::scope(|scope| {
+        let cancel = scope.spawn(|| {
+            barrier.wait();
+            store.request_cancel(&next.job_id, next.run_id, 10).unwrap()
+        });
+        assert!(race(&peer, "another-owner").is_none());
+        assert!(cancel.join().unwrap());
+    });
+    assert_eq!(store.count_executing_transfers().unwrap(), 16);
+    assert_eq!(
+        store.get_transfer(&next.job_id).unwrap().unwrap().state,
+        TransferState::Canceling
+    );
+}
+
+#[test]
+fn postgres_concurrent_parent_and_child_only_admit_one_job() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let peer = PostgresTransferStore::open(&url).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let parent = transfer_job("parent", "/a/b/c/d/e/f/g/h");
+    let child = transfer_job("child", "/a/b/c/d/e/f/g/h/i/j");
+    let submit = |store: &PostgresTransferStore, job| {
+        barrier.wait();
+        store.create_or_get_by_request_id_checked(job)
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| submit(&store, parent));
+        let second = submit(&peer, child);
+        (first.join().unwrap(), second)
+    });
+    let winner = match (a, b) {
+        (Ok(job), Err(curvine_error::FsError::TransferTargetConflict(_)))
+        | (Err(curvine_error::FsError::TransferTargetConflict(_)), Ok(job)) => job,
+        other => panic!("expected one committed job and one path conflict: {other:?}"),
+    };
+    assert_eq!(store.count_active_transfers().unwrap(), 1);
+    // Replay after the losing transaction has rolled back.
+    assert_eq!(
+        peer.create_or_get_by_request_id_checked(winner.clone())
+            .unwrap()
+            .job_id,
+        winner.job_id
+    );
+}
+
+#[test]
 fn postgres_store_persists_transfer_lifecycle() {
     let Some((url, _schema)) = test_store_url() else {
         eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping PostgreSQL store test");
@@ -389,6 +627,71 @@ fn postgres_store_persists_transfer_lifecycle() {
             .sum::<usize>(),
         1
     );
+}
+
+/// Walk a run with `list_task_progress_page_after`: every task exactly once,
+/// nothing from another run, no result payload, empty after the last cursor.
+/// The IDs mix case so a non-"C" collation and byte order disagree; the walk
+/// must only rely on the predicate and the ordering using the same collation.
+fn verify_progress_page_walk(store: &impl TransferStore, suffix: &str) {
+    let job = transfer_job(suffix, &format!("/postgres-store-page/{suffix}"));
+    let job = store.create_or_get_by_request_id_checked(job).unwrap();
+    let ids = ["task-a", "Task-B", "task-c", "TASK-d", "task-E"];
+    let mut tasks = ids
+        .into_iter()
+        .map(|id| {
+            let mut task = transfer_task(&job);
+            task.task_id = id.to_string();
+            task.result_json = r#"{"count":1}"#.to_string();
+            task
+        })
+        .collect::<Vec<_>>();
+    let mut other_run = transfer_task(&job);
+    other_run.run_id = job.run_id + 1;
+    other_run.task_id = "task-other-run".to_string();
+    tasks.push(other_run);
+    store.insert_tasks(tasks).unwrap();
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = store
+            .list_task_progress_page_after(&job.job_id, job.run_id, cursor.as_deref(), 2)
+            .unwrap();
+        let Some(last) = page.last() else { break };
+        assert!(page.len() <= 2);
+        assert!(page.iter().all(|t| t.result_json.is_empty()));
+        cursor = Some(last.task_id.clone());
+        seen.extend(page.iter().map(|t| t.task_id.clone()));
+        assert!(seen.len() <= ids.len(), "walk repeated rows: {seen:?}");
+    }
+    let mut sorted = seen.clone();
+    sorted.sort();
+    let mut expected = ids.map(String::from).to_vec();
+    expected.sort();
+    assert_eq!(sorted, expected, "walk must cover the run exactly once");
+
+    let rest = store
+        .list_task_progress_page_after(&job.job_id, job.run_id, Some(&seen[1]), 10)
+        .unwrap();
+    assert_eq!(
+        rest.iter().map(|t| t.task_id.clone()).collect::<Vec<_>>(),
+        seen[2..]
+    );
+    assert!(store
+        .list_task_progress_page_after(&job.job_id, job.run_id, seen.last().map(|s| s.as_str()), 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn postgres_progress_page_walk() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping PostgreSQL page test");
+        return;
+    };
+    verify_progress_page_walk(&PostgresTransferStore::open(&url).unwrap(), "page-sync");
+    verify_progress_page_walk(&AsyncPostgresWorker::open(&url).unwrap(), "page-async");
 }
 
 #[tokio::test]

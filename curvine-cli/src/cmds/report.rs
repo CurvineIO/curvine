@@ -47,7 +47,7 @@ pub enum ReportSubCommand {
 
 impl ReportCommand {
     pub async fn execute(&self, fs: UnifiedFileSystem) -> CommonResult<()> {
-        let rep = handle_rpc_result(fs.get_filesystem_info()).await;
+        let rep = fs.get_filesystem_info().await?;
         let report = CurvineReport { info: rep };
         println!("{}", self.render(&report));
         Ok(())

@@ -44,7 +44,6 @@ fn test_filesystem_end_to_end_operations_on_cluster() -> FsResult<()> {
     let mut conf = testing.get_active_cluster_conf()?;
     conf.client.write_chunk_size = 64; // Set to 64 bytes
     conf.client.write_chunk_size_str = "64B".to_string(); // Update string field
-    conf.client.metric_report_enable = true;
 
     // A file's block size may be overridden independently of the client default.
     // Verify both remote and short-circuit writers use the file metadata value.

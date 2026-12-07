@@ -41,8 +41,8 @@ pub(crate) fn validate_transfer_command(kind: TransferKind, replicas: Option<i32
 
 pub(crate) fn infer_transfer_paths(input: Path, peer: Path, kind: TransferKind) -> (Path, Path) {
     match kind {
-        TransferKind::Load if input.is_cv() => (peer, input),
-        TransferKind::Load | TransferKind::Export => (input, peer),
+        TransferKind::Load | TransferKind::Resync if input.is_cv() => (peer, input),
+        TransferKind::Load | TransferKind::Export | TransferKind::Resync => (input, peer),
     }
 }
 
@@ -78,6 +78,11 @@ pub(crate) async fn resolve_transfer_paths(
                 source.full_path(),
                 target.full_path()
             )
+        }
+        // A resync has its own command (`TransferCommand::resync`): it carries
+        // no overwrite/replicas and needs a fresh request id per run.
+        TransferKind::Resync => {
+            return err_box!("resync is not a load/export transfer; submit TransferCommand::resync")
         }
     }
     Ok((source.clone_uri(), target.clone_uri()))
