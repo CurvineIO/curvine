@@ -819,6 +819,15 @@ impl UfsLoader {
         let src = Path::from_str(&e.src)?;
         let dst = Path::from_str(&e.dst)?;
         if let Some((src_ufs_path, mnt)) = self.get_mnt(&src)? {
+            // Same reasoning as in `delete`: a live mount point cannot be
+            // renamed, so this entry predates the mount.
+            if Self::is_ufs_mount_root(&mnt.info.ufs_path, &src_ufs_path)? {
+                warn!(
+                    "rename: {} -> {} predates mount {} and names its root, leaving the UFS alone",
+                    e.src, e.dst, mnt.info.ufs_path
+                );
+                return Ok(());
+            }
             let ufs = mnt.ufs()?;
             if !ufs.exists(&src_ufs_path).await? {
                 warn!(
@@ -895,6 +904,17 @@ impl UfsLoader {
         let Some((ufs_path, mnt)) = self.get_mnt(&path)? else {
             return Ok(());
         };
+        // Entries resolve against the live mount table, and the namespace
+        // refuses to delete a mount point. An entry that maps to a mount's root
+        // was therefore journaled before the path was recreated and mounted:
+        // replaying it would recursively delete everything the mount exposes.
+        if Self::is_ufs_mount_root(&mnt.info.ufs_path, &ufs_path)? {
+            warn!(
+                "delete: {} predates mount {} and names its root, leaving the UFS alone",
+                e.path, mnt.info.ufs_path
+            );
+            return Ok(());
+        }
         // `delete` stats the path itself, so an `exists` pre-check only adds
         // round trips and turns a racing delete into a retried entry. A missing
         // object is the expected steady state here, not an error.

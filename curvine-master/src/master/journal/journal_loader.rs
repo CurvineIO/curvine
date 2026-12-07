@@ -1824,6 +1824,89 @@ mod tests {
         Ok(())
     }
 
+    // The replayer runs behind the namespace and resolves paths against the
+    // live mount table. A delete or rename of `/mnt` journaled before `/mnt`
+    // was recreated and mounted would otherwise hit the mount's UFS root and
+    // take everything under it.
+    #[test]
+    fn stale_delete_and_rename_leave_a_later_mount_root_alone() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("ufs-stale-root-ops", true);
+        let ufs_root = root.join("ufs");
+        fs::create_dir_all(&ufs_root)?;
+        fs::write(ufs_root.join("data"), b"owned by the UFS")?;
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let rt = conf.journal.create_runtime();
+
+        let ufs_uri = format!("file://{}", ufs_root.display()).replace('\\', "/");
+        let info = MountOptions::builder()
+            .write_type(WriteType::FsMode)
+            .access_mode(AccessMode::ReadWrite)
+            .build()
+            .to_info(1, "/mnt", &ufs_uri);
+        loader.apply_entry(JournalEntry::Mkdir(MkdirEntry {
+            op_id: 1,
+            rpc_id: 0,
+            path: "/mnt".to_string(),
+            dir: InodeDir::new(9_000_001, 1),
+        }))?;
+        loader.apply_entry(JournalEntry::Mount(MountEntry {
+            op_id: 2,
+            rpc_id: 0,
+            info,
+        }))?;
+
+        // Entries of an earlier `/mnt`, reached by the replayer only now. On
+        // this local UFS an unguarded rename of the root fails instead of
+        // moving it; the branch that deletes the source is taken by backends
+        // without a native rename.
+        let stale = [
+            JournalEntry::Delete(DeleteEntry {
+                op_id: 3,
+                rpc_id: 0,
+                path: "/mnt".to_string(),
+                mtime: 1,
+            }),
+            JournalEntry::Rename(RenameEntry {
+                op_id: 4,
+                rpc_id: 0,
+                src: "/mnt".to_string(),
+                dst: "/moved".to_string(),
+                mtime: 1,
+                flags: 0,
+                src_inode_id: 0,
+                dst_inode_id: 0,
+            }),
+        ];
+        for entry in &stale {
+            rt.block_on(loader.ufs_loader.apply_entry(entry))?;
+            assert_eq!(
+                fs::read(ufs_root.join("data"))?,
+                b"owned by the UFS",
+                "{entry:?} must not touch the mount's UFS root"
+            );
+        }
+
+        // A delete below the mount point still reaches the UFS.
+        rt.block_on(
+            loader
+                .ufs_loader
+                .apply_entry(&JournalEntry::Delete(DeleteEntry {
+                    op_id: 5,
+                    rpc_id: 0,
+                    path: "/mnt/data".to_string(),
+                    mtime: 1,
+                })),
+        )?;
+        assert!(!ufs_root.join("data").exists());
+        assert!(ufs_root.is_dir());
+
+        drop(loader);
+        js.shutdown();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
     #[test]
     fn follower_aligns_ufs_watermark_from_the_log_marker() -> FsResult<()> {
         let (conf, root) = ignore_reply_error_conf("ufs-marker", true);
