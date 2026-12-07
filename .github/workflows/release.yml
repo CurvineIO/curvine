@@ -187,6 +187,10 @@ jobs:
   runtime-image:
     name: Runtime image
     needs: prepare
+    # A reusable workflow cannot exceed the caller job's permissions.
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/build-runtime-image.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
@@ -197,6 +201,9 @@ jobs:
   csi-image:
     name: CSI image
     needs: prepare
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/build-csi-image.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
@@ -208,6 +215,9 @@ jobs:
   java-sdk:
     name: Java SDK
     needs: [prepare, create-release]
+    permissions:
+      contents: write
+      packages: read
     uses: ./.github/workflows/build-java-sdk.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
