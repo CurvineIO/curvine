@@ -69,23 +69,25 @@ const ALLOCATE_EVERY_SYNC_WORKERS: usize = 128;
 /// with the quota the last one gave that worker.
 ///
 /// That quota does not know what the worker has just reported. A worker
-/// that would be left idle by it is recomputed for at once, see
-/// [`State::left_idle`]. Any other waits for its next sync, which a worker
-/// makes within 250 ms while a task waits for quota. This includes a worker
-/// that reports for the first time while it runs tasks, as all do after the
-/// controller restarts: no recomputation has seen it, so it is told to start
-/// nothing more until its next sync.
+/// that runs nothing, holds no quota and reports new work is recomputed for
+/// at once, see [`State::left_idle`]. Any other waits for its next sync,
+/// which a worker makes within 250 ms while a task waits for quota. This
+/// includes a worker that reports for the first time while it runs tasks,
+/// as workers do after the controller restarts: unless a recomputation is
+/// due no recomputation has seen it, and it is told to start nothing more
+/// until its next sync.
 ///
 /// The `lock_hold_time_by_cluster_size` test measures the cost. On one core
 /// of an i9-11900K a recomputation takes about 0.07 us per worker, 0.15 us
 /// with a connection cap: 65 to 140 us for 1000 workers, which at ten syncs
 /// a second from each of them is most of that core, or more than all of it.
 /// Spaced like this the recomputations take about 5% of the core at most
-/// (near 180 workers) and less in a larger cluster.
+/// (near 180 workers) and 1 to 2% for 1000 to 5000 workers.
 const ALLOCATION_SPACING_PER_WORKER: Duration = Duration::from_micros(10);
 /// Recomputations are never further apart than this: half of the shortest
 /// time between two syncs of one worker, so that a worker's answer includes
-/// at least its previous report however the two were delayed on the way.
+/// at least its previous report even when one of the two took up to 50 ms
+/// longer to arrive than the other.
 const ALLOCATION_SPACING_MAX: Duration = Duration::from_millis(50);
 
 struct State {
@@ -302,9 +304,11 @@ impl State {
     /// budget has room and the worker has no quota yet; without an answer
     /// that includes the task it would sit idle until it asks again.
     ///
-    /// The queue must have grown, so this happens at most once for a task
-    /// that is dispatched: a worker that stays without quota because the
-    /// budget has none for it waits for the spaced recomputations.
+    /// The queue must have grown, so this happens at most twice for a
+    /// dispatch that is granted (the second time while the task counts both
+    /// as on its way and as reported) and once for a worker's first report.
+    /// A worker that stays without quota because the budget has none for it
+    /// waits for the spaced recomputations.
     fn left_idle(&self, worker_id: u32) -> bool {
         let Some(entry) = self.workers.get(&worker_id) else {
             return false;
