@@ -160,6 +160,14 @@ jobs:
         with:
           path: artifacts
 
+      # Consumers that cannot read the release API digest still need an
+      # expected SHA-256; publish one next to the tarball.
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd artifacts/curvine-rocky9-x86_64
+          sha256sum curvine-*.tar.gz > SHA256SUMS
+
       - name: Create Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
