@@ -151,6 +151,11 @@ in via Hadoop configuration (`fs.cosn.impl` / `fs.s3a.impl` plus
 `fs.cv.proxy.*`). Per-job usage and the ZooKeeper global kill switch are
 documented in [hive-cosn-cache.md](hive-cosn-cache.md).
 
+The `-client.jar` contains both proxy classes. They stay inert for plain
+`cv://` use; enabling acceleration additionally requires the vendor connector
+(`hadoop-aws` 3.3.x or `hadoop-cos`) and Curator/ZooKeeper on the host
+classpath, which Hadoop hosts normally already provide.
+
 **`cannot allocate memory in static TLS block`** (large JNI `.so` + glibc): load from a real **`build/dist/lib`** path first (`CurvineNative` scans `java.library.path` entries); if it still fails, try preloading **`LD_PRELOAD`** with the same **`libcurvine_libsdk_<os>_<arch>_64.so`**, or use a host/OS image validated for Curvine JNI.
 
 ### Transfer load routing

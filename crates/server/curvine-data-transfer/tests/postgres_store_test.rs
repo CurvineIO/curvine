@@ -14,7 +14,7 @@
 
 use curvine_data_transfer::transfer::{
     AsyncPostgresWorker, PostgresTransferStore, SchedulingPriority, TransferPlanBatch,
-    TransferPlannedTasks, TransferService, TransferStore,
+    TransferPlannedTasks, TransferRequeueUpdate, TransferService, TransferStore,
 };
 use curvine_model::{
     TaskAttemptStart, TransferJobRecord, TransferKind, TransferProgress, TransferState,
@@ -254,6 +254,135 @@ fn postgres_gate_metric_counts_submit_and_acquire() {
     // Other test threads may also increment these process-wide histograms.
     assert!(count("submit") >= submits + 2);
     assert!(count("acquire") > acquires);
+}
+
+#[test]
+fn postgres_pending_selection_preserves_order_and_tenant_priority() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let submit = |id: &str, tenant: &str, updated_at, due| {
+        let mut job = transfer_job(id, &format!("/{id}"));
+        job.tenant = tenant.to_owned();
+        job.updated_at = updated_at;
+        job.lease_expire_at = due;
+        store.create_or_get_by_request_id_checked(job).unwrap();
+    };
+    let pick = |now| {
+        store
+            .acquire_runnable_transfer_with_priority(
+                "scheduler",
+                60_000,
+                now,
+                16,
+                SchedulingPriority::Admission,
+            )
+            .unwrap()
+            .map(|lease| lease.job_id)
+    };
+    assert_eq!(pick(10), None);
+    submit("delayed", "", 1, 50);
+    assert_eq!(pick(10), None);
+    submit("b", "", 2, 0);
+    submit("a", "", 2, 0);
+    assert_eq!(pick(10).as_deref(), Some("job-a"));
+
+    // A later, idle tenant precedes b even though b is older.
+    submit("new-tenant", "other", 9, 0);
+    assert_eq!(pick(10).as_deref(), Some("job-new-tenant"));
+    assert_eq!(pick(10).as_deref(), Some("job-b"));
+    assert_eq!(pick(49), None);
+    assert_eq!(pick(50).as_deref(), Some("job-delayed"));
+}
+
+#[test]
+fn postgres_pending_acquire_respects_capacity_during_requeue_and_cancel() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let peer = PostgresTransferStore::open(&url).unwrap();
+    let pick = |s: &PostgresTransferStore, owner: &str| {
+        s.acquire_runnable_transfer_with_priority(
+            owner,
+            60_000,
+            10,
+            16,
+            SchedulingPriority::Admission,
+        )
+        .unwrap()
+    };
+    let submit = |id: &str| {
+        store
+            .create_or_get_by_request_id_checked(transfer_job(id, &format!("/{id}")))
+            .unwrap();
+    };
+    for i in 0..15 {
+        submit(&format!("seed-{i}"));
+        pick(&store, "seed").unwrap();
+    }
+    submit("a");
+    submit("b");
+    let barrier = std::sync::Barrier::new(2);
+    let race = |s: &PostgresTransferStore, owner: &str| {
+        barrier.wait();
+        pick(s, owner)
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| race(&store, "first"));
+        let second = race(&peer, "second");
+        (first.join().unwrap(), second)
+    });
+    assert_ne!(first.is_some(), second.is_some());
+    let winner = first.or(second).unwrap();
+    assert_eq!(winner.job_id, "job-a");
+
+    // Admission may observe the full queue or the newly released slot.
+    let (requeued, next) = std::thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            barrier.wait();
+            store
+                .requeue_transfer(TransferRequeueUpdate {
+                    job_id: winner.job_id.clone(),
+                    run_id: winner.run_id,
+                    owner: winner.owner.clone(),
+                    lease_epoch: winner.lease_epoch,
+                    message: "retry later".into(),
+                    next_attempt_at_ms: 50,
+                    now_ms: 10,
+                })
+                .unwrap()
+        });
+        let next = race(&peer, "next");
+        (request.join().unwrap(), next)
+    });
+    assert!(requeued);
+    assert!(!store
+        .renew_lease(
+            &winner.job_id,
+            winner.run_id,
+            &winner.owner,
+            winner.lease_epoch,
+            60_000,
+            10,
+        )
+        .unwrap());
+    let next = next.or_else(|| pick(&peer, "next")).unwrap();
+    assert_eq!(next.job_id, "job-b");
+    std::thread::scope(|scope| {
+        let cancel = scope.spawn(|| {
+            barrier.wait();
+            store.request_cancel(&next.job_id, next.run_id, 10).unwrap()
+        });
+        assert!(race(&peer, "another-owner").is_none());
+        assert!(cancel.join().unwrap());
+    });
+    assert_eq!(store.count_executing_transfers().unwrap(), 16);
+    assert_eq!(
+        store.get_transfer(&next.job_id).unwrap().unwrap().state,
+        TransferState::Canceling
+    );
 }
 
 #[test]

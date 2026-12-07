@@ -60,6 +60,9 @@ pub use self::planner::{
     TaskDispatchContext, TaskPayloadBuilder, TransferPlanner, TransferPlannerPlugin,
 };
 
+mod resync_planner;
+pub use self::resync_planner::ResyncPlanner;
+
 #[cfg(test)]
 #[path = "tests/planner_routing_test.rs"]
 mod planner_routing_test;

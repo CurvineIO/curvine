@@ -108,7 +108,7 @@ where
             batch_load: None,
             enabled_kinds: DEFAULT_ENABLED_TRANSFER_KINDS.into(),
             cache: None,
-            planners: PlannerRegistry::with_load_export(),
+            planners: PlannerRegistry::with_builtin(),
             task_stale_timeout_ms: i64::try_from(task_stale_timeout.as_millis())
                 .unwrap_or(i64::MAX),
             report_dispatcher: None,

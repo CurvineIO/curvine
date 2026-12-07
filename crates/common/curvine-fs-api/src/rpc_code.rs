@@ -51,6 +51,9 @@ pub enum RpcCode {
     Free = 26,
     ListOptions = 27,
     GetCvMetadataSnapshotPage = 28,
+    // Expands a glob pattern into matching paths. `ListStatus` and
+    // `ListOptions` are literal: glob metacharacters are file-name characters.
+    GlobStatus = 64,
     // 29: retired (GetCvMetadataDeltaPage), do not reuse.
 
     // manager interface.
@@ -93,9 +96,10 @@ pub enum RpcCode {
     ListTrash = 61,
     RestoreTrash = 62,
     EmptyTrash = 63,
-    SubmitLoadHints = 64,
+    SubmitLoadHints = 65,
 
     CreateLeaderSnapshot = 70,
+    BindMount = 71,
 
     // block interface.
     WriteBlock = 80,
@@ -124,6 +128,7 @@ impl RpcCode {
                 | Self::Exists
                 | Self::GetBlockLocations
                 | Self::ListOptions
+                | Self::GlobStatus
                 | Self::GetMountTable
                 | Self::GetMountInfo
         )
@@ -163,6 +168,7 @@ mod tests {
             RpcCode::Exists,
             RpcCode::GetBlockLocations,
             RpcCode::ListOptions,
+            RpcCode::GlobStatus,
             RpcCode::GetMountTable,
             RpcCode::GetMountInfo,
         ] {

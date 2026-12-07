@@ -286,6 +286,12 @@ struct SubmitJobBody {
     tenant: Option<String>,
     #[serde(default)]
     force: bool,
+    /// Resync only: count what would change without touching metadata.
+    #[serde(default)]
+    dry_run: bool,
+    /// Resync only: load the data of every entry the resync creates.
+    #[serde(default)]
+    load: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -295,6 +301,75 @@ struct SubmitJobResponse {
     state: String,
     files: usize,
     created: bool,
+}
+
+/// Builds a resync command from either end of the mount: a Curvine path is
+/// mapped to the UFS directory it mirrors, a UFS path to its Curvine path.
+fn resync_command(
+    service: &TransferService<TransferStoreBackend>,
+    path: &str,
+    dry_run: bool,
+    load: bool,
+    submitter: String,
+    tenant: String,
+) -> ApiResult<TransferCommand> {
+    let parsed = curvine_fs_api::Path::from_str(path)
+        .map_err(|_| ApiError::bad_request(format!("invalid source_path: {path}")))?;
+    // The lookup reuses the load/export mapping; name the resync path in the
+    // "not mounted" answer instead of an export source.
+    let unmounted = |err: FsError| match err {
+        FsError::InvalidArgument(_) => {
+            ApiError::bad_request(format!("no mount covers resync path {path}"))
+        }
+        err => ApiError::from_fs(err),
+    };
+    let (ufs_path, cv_path) = if parsed.is_cv() {
+        let ufs_path = service
+            .default_target_for_source(TransferKind::Export, path)
+            .map_err(unmounted)?;
+        (ufs_path, path.to_string())
+    } else {
+        let cv_path = service
+            .default_target_for_source(TransferKind::Resync, path)
+            .map_err(unmounted)?;
+        (path.to_string(), cv_path)
+    };
+    let mut command = TransferCommand::resync(ufs_path.trim(), cv_path.trim(), dry_run, submitter)
+        .with_load(load);
+    command.tenant = tenant;
+    Ok(command)
+}
+
+/// Submits a prepared command. `existing` is the job already bound to the
+/// request id, if any; `force` starts a new run of a finished job.
+fn submit_command(
+    service: &TransferService<TransferStoreBackend>,
+    command: TransferCommand,
+    existing: Option<TransferJobRecord>,
+    force: bool,
+) -> ApiResult<(TransferJobRecord, bool)> {
+    let command_bytes = serde_json::to_vec(&command)
+        .map_err(|err| ApiError::bad_request(format!("invalid command: {err}")))?;
+    let req = SubmitTransferRequest {
+        kind: command.kind as i32,
+        source_path: command.source_path.clone(),
+        target_path: command.target_path.clone(),
+        client_request_id: command.client_request_id.clone(),
+        submitter: command.submitter.clone(),
+        tenant: command.tenant.clone(),
+        command: command_bytes,
+        // Version 1 servers drop the files field and would load the whole root.
+        protocol_version: Some(if command.files.is_empty() { 1 } else { 2 }),
+    };
+    let mut job = service.submit_transfer(req).map_err(ApiError::from_fs)?;
+    let mut created = existing.is_none();
+    if force && job.state.is_terminal() {
+        job = service
+            .retry_transfer(&job.job_id)
+            .map_err(ApiError::from_fs)?;
+        created = true;
+    }
+    Ok((job, created))
 }
 
 fn normalized_files(files: Vec<String>) -> Vec<String> {
@@ -337,6 +412,8 @@ async fn submit_job(
             submitter: params.get("submitter").cloned(),
             tenant: params.get("tenant").cloned(),
             force: params.get("force").is_some_and(|value| value != "false"),
+            dry_run: params.get("dry_run").is_some_and(|value| value != "false"),
+            load: params.get("load").is_some_and(|value| value != "false"),
         }
     };
 
@@ -349,8 +426,19 @@ async fn submit_job(
     {
         "load" => TransferKind::Load,
         "export" => TransferKind::Export,
+        "resync" => TransferKind::Resync,
         other => return Err(ApiError::bad_request(format!("invalid kind '{other}'"))),
     };
+    if body.dry_run && kind != TransferKind::Resync {
+        return Err(ApiError::bad_request(
+            "dry_run is supported for resync jobs only",
+        ));
+    }
+    if body.load && kind != TransferKind::Resync {
+        return Err(ApiError::bad_request(
+            "load is supported for resync jobs only",
+        ));
+    }
     if body.source_path.trim().is_empty() {
         return Err(ApiError::bad_request("source_path is required"));
     }
@@ -376,6 +464,8 @@ async fn submit_job(
         .unwrap_or_else(|| "http-api".to_string());
     let tenant = body.tenant.unwrap_or_default();
     let force = body.force;
+    let dry_run = body.dry_run;
+    let load = body.load;
     let file_count = files.len();
     let service = state.service.clone();
     let permit = match state.submit_slots.clone().try_acquire_owned() {
@@ -400,6 +490,11 @@ async fn submit_job(
             // Hold the slot until the blocking work really finishes, not just
             // until the HTTP caller stops waiting.
             let _permit = permit;
+            if kind == TransferKind::Resync {
+                let command =
+                    resync_command(&service, &source_path, dry_run, load, submitter, tenant)?;
+                return submit_command(&service, command, None, false);
+            }
             let target_path = service
                 .default_target_for_source(kind, &source_path)
                 .map_err(ApiError::from_fs)?;
@@ -449,28 +544,7 @@ async fn submit_job(
                     }
                 }
             }
-            let command_bytes = serde_json::to_vec(&command)
-                .map_err(|err| ApiError::bad_request(format!("invalid command: {err}")))?;
-            let req = SubmitTransferRequest {
-                kind: kind as i32,
-                source_path: command.source_path.clone(),
-                target_path: command.target_path.clone(),
-                client_request_id: command.client_request_id.clone(),
-                submitter: command.submitter.clone(),
-                tenant: command.tenant.clone(),
-                command: command_bytes,
-                // Version 1 servers drop the files field and would load the whole root.
-                protocol_version: Some(if command.files.is_empty() { 1 } else { 2 }),
-            };
-            let mut job = service.submit_transfer(req).map_err(ApiError::from_fs)?;
-            let mut created = existing.is_none();
-            if force && job.state.is_terminal() {
-                job = service
-                    .retry_transfer(&job.job_id)
-                    .map_err(ApiError::from_fs)?;
-                created = true;
-            }
-            Ok::<_, ApiError>((job, created))
+            submit_command(&service, command, existing, force)
         }),
     )
     .await;
@@ -711,8 +785,9 @@ fn parse_kind(value: &str) -> ApiResult<i32> {
     match value.trim().to_ascii_lowercase().as_str() {
         "load" => Ok(TransferKindProto::TransferLoad as i32),
         "export" => Ok(TransferKindProto::TransferExport as i32),
+        "resync" => Ok(TransferKindProto::TransferResync as i32),
         other => Err(ApiError::bad_request(format!(
-            "invalid kind '{other}': expected load or export"
+            "invalid kind '{other}': expected load, export or resync"
         ))),
     }
 }
@@ -826,6 +901,7 @@ fn kind_name(kind: i32) -> String {
     match TransferKindProto::from_i32(kind) {
         Some(TransferKindProto::TransferLoad) => "load",
         Some(TransferKindProto::TransferExport) => "export",
+        Some(TransferKindProto::TransferResync) => "resync",
         None => "unknown",
     }
     .to_string()
@@ -887,7 +963,7 @@ mod tests {
         request_id: &str,
     ) -> String {
         let (source, target) = match kind {
-            TransferKind::Load => (
+            TransferKind::Load | TransferKind::Resync => (
                 format!("s3://bucket/source-{request_id}"),
                 format!("/cv/target-{request_id}"),
             ),
@@ -1199,6 +1275,79 @@ mod tests {
         let err = collect_retry(&service, &job).unwrap_err();
         assert_eq!(err.status, StatusCode::CONFLICT);
         assert!(err.message.contains("running"));
+    }
+
+    #[tokio::test]
+    async fn resync_submissions_are_validated_before_they_reach_the_store() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::MountInfo;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo {
+                ufs_path: "s3://bucket/dir".to_string(),
+                cv_path: "/data/dir".to_string(),
+                ..Default::default()
+            }],
+            workers: Vec::new(),
+            updated_at: 1,
+        });
+        let service = TransferService::with_cache(store.clone(), cache, Duration::from_secs(60));
+        let state = RestState::new(service);
+        let submit = |body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/json".parse().unwrap(),
+                );
+                let body = Bytes::from(serde_json::to_vec(&body).unwrap());
+                submit_job(State(state), Query(StdHashMap::new()), headers, body).await
+            }
+        };
+
+        // dry_run means "plan a resync without applying it"; on a load it
+        // would be silently ignored, so it is refused.
+        let err = submit(serde_json::json!({
+            "kind": "load",
+            "source_path": "s3://bucket/dir",
+            "dry_run": true
+        }))
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // An unmounted Curvine path names the resync path, not an "export
+        // source" the caller never asked for.
+        let err = submit(serde_json::json!({
+            "kind": "resync",
+            "source_path": "/elsewhere/x"
+        }))
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(
+            err.message
+                .contains("no mount covers resync path /elsewhere/x"),
+            "{}",
+            err.message
+        );
+        assert!(store.list_active_transfers().unwrap().is_empty());
     }
 
     #[tokio::test]

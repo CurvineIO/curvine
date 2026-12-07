@@ -247,8 +247,31 @@ impl HeartbeatTask {
     }
 
     pub fn put_missing_report(&self, blocks: Vec<BlockReportInfo>) {
+        Self::requeue_report(&self.report_blocks, blocks);
+    }
+
+    /// Put back a batch whose report failed.
+    ///
+    /// `blocks` was drained before the RPC, so an entry that is in
+    /// `report_blocks` now was queued while the RPC was in flight and is newer
+    /// for that block. It wins: overwriting it with the drained entry would
+    /// lose the newest state for good, since nothing re-derives it and the
+    /// worker sends no full report until it re-registers.
+    ///
+    /// This also drops a drained `Deleted(B)` when the newer entry is a
+    /// re-created `Finalized(B)`, which would leave `B` in `pending_deletes`
+    /// with nothing to acknowledge it. That cannot happen while a block id is
+    /// never handed out twice: master ids are `inode id + per-file sequence`,
+    /// `next_seq` survives an overwrite, `DeleteBlock` is only queued for
+    /// blocks no live file owns, and a block removed as corrupt stays fenced
+    /// against `open_block` until its `Deleted` is acknowledged. If block ids
+    /// ever become reusable, settle the dropped delete here instead.
+    pub(crate) fn requeue_report(
+        report_blocks: &DashMap<i64, BlockReportInfo>,
+        blocks: Vec<BlockReportInfo>,
+    ) {
         for block in blocks {
-            self.report_blocks.insert(block.id, block);
+            report_blocks.entry(block.id).or_insert(block);
         }
     }
 

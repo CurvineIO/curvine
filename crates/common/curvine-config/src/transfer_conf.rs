@@ -41,9 +41,13 @@ pub enum TransferMode {
     Standalone,
 }
 
-/// The legacy kinds are enabled by default and do not need the spec-capable schema.
-pub const DEFAULT_ENABLED_TRANSFER_KINDS: [TransferKind; 2] =
-    [TransferKind::Load, TransferKind::Export];
+/// The built-in kinds are enabled by default. They dispatch the bincode task
+/// payload, so they do not need the spec-capable schema.
+pub const DEFAULT_ENABLED_TRANSFER_KINDS: [TransferKind; 3] = [
+    TransferKind::Load,
+    TransferKind::Export,
+    TransferKind::Resync,
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -551,12 +555,16 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn default_enables_load_and_export_only() {
+    fn default_enables_the_built_in_kinds() {
         let conf: TransferConf = toml::from_str("enabled = true").unwrap();
-        assert_eq!(conf.enabled_kinds, ["load", "export"]);
+        assert_eq!(conf.enabled_kinds, ["load", "export", "resync"]);
         assert_eq!(
             conf.parsed_enabled_kinds().unwrap(),
-            [TransferKind::Load, TransferKind::Export]
+            [
+                TransferKind::Load,
+                TransferKind::Export,
+                TransferKind::Resync
+            ]
         );
     }
 
