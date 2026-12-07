@@ -13,9 +13,12 @@
 // limitations under the License.
 
 use super::*;
-use crate::raft::storage::{ApplyMsg, HashAppStorage, MemLogStorage, RocksLogStorage};
+use crate::raft::storage::{
+    ApplyMsg, HashAppStorage, MemLogStorage, RocksAppStorage, RocksLogStorage,
+};
 use curvine_config::RaftPeer;
 use curvine_net::net::{InetAddr, NetUtils};
+use curvine_runtime::common::{FileUtils, Utils};
 use curvine_runtime::sync::StateCtl;
 use mini_moka::sync::CacheBuilder;
 use raft::eraftpb::{
@@ -1320,6 +1323,183 @@ fn min_commit_with_unreported_voters_trims_nothing() {
     }
 
     assert_eq!(node.min_commit(), Some(0));
+}
+
+/// The leader must not persist a restart dependency on another member's
+/// checkpoint: it takes a private copy first and registers that. The owner's
+/// directory may disappear (checkpoint retention, lost host) without keeping
+/// this member from starting.
+#[test]
+fn reported_peer_snapshot_is_registered_from_a_local_copy() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let app_dir = Utils::test_sub_dir(format!("rocks-app-adopt-{}", Utils::rand_id()));
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(&app_dir);
+    let node = test_rocks_node_with_app(rt.clone(), 1, &mut conf, app, RoleMonitor::new());
+
+    let entries: Vec<Entry> = (1..=10)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            ..Default::default()
+        })
+        .collect();
+    node.storage.append(&entries).unwrap();
+    node.storage.set_hard_state_commit(10).unwrap();
+
+    // A follower's checkpoint, readable on this host so the adoption path
+    // copies it instead of downloading it.
+    let source = Utils::test_sub_dir(format!("peer-snapshot-{}", Utils::rand_id()));
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        std::path::Path::new(&source).join("data.sst"),
+        b"checkpoint bytes",
+    )
+    .unwrap();
+    let applied = AppliedIndex {
+        term: 1,
+        index: 10,
+        op_id: 0,
+        rpc_id: 0,
+    };
+    let reported = RaftUtils::create_file_snapshot(
+        &source,
+        2,
+        FsmState {
+            applied: applied.clone(),
+            ufs_applied: applied,
+        },
+    )
+    .unwrap();
+
+    assert!(node.storage.register_snapshot(reported, None).unwrap());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let first_dir = loop {
+        let registered = node
+            .storage
+            .log_store
+            .latest_snapshot()
+            .unwrap()
+            .map(|snapshot| SnapshotData::decode(snapshot.data.as_ref()).unwrap());
+        if let Some(data) = registered {
+            if data.node_id == node.id() && data.data_dir() != source {
+                let files = data.files_data.as_ref().unwrap();
+                for file in &files.files {
+                    let path = std::path::Path::new(&files.dir).join(&file.path);
+                    assert_eq!(
+                        std::fs::metadata(&path).unwrap().len(),
+                        file.len,
+                        "the registered copy must hold every manifest file"
+                    );
+                }
+
+                // The owner purging its checkpoint must not matter any more.
+                std::fs::remove_dir_all(&source).unwrap();
+                assert!(std::path::Path::new(&files.dir).join("data.sst").exists());
+                break files.dir.clone();
+            }
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the leader never adopted the reported snapshot"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // A newer report must re-anchor the registration at its own index (the
+    // compaction ceiling follows it) and reclaim the copy it supersedes.
+    let newer: Vec<Entry> = (11..=20)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            ..Default::default()
+        })
+        .collect();
+    node.storage.append(&newer).unwrap();
+    node.storage.set_hard_state_commit(20).unwrap();
+
+    let source2 = Utils::test_sub_dir(format!("peer-snapshot-2-{}", Utils::rand_id()));
+    std::fs::create_dir_all(&source2).unwrap();
+    std::fs::write(
+        std::path::Path::new(&source2).join("data.sst"),
+        b"second checkpoint",
+    )
+    .unwrap();
+    let applied20 = AppliedIndex {
+        term: 1,
+        index: 20,
+        op_id: 0,
+        rpc_id: 0,
+    };
+    let reported2 = RaftUtils::create_file_snapshot(
+        &source2,
+        2,
+        FsmState {
+            applied: applied20.clone(),
+            ufs_applied: applied20,
+        },
+    )
+    .unwrap();
+    assert!(node.storage.register_snapshot(reported2, None).unwrap());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(snapshot) = node.storage.log_store.latest_snapshot().unwrap() {
+            if snapshot.get_metadata().index == 20 {
+                let data = SnapshotData::decode(snapshot.data.as_ref()).unwrap();
+                assert_eq!(data.node_id, node.id());
+                break;
+            }
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "a newer report must advance the registered snapshot index"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // The registration is published before the superseded directory is
+    // reclaimed, so poll for the cleanup instead of racing it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::path::Path::new(&first_dir).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the superseded local copy must be reclaimed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Re-reporting an index this member already owns copies is not worth a
+    // transfer and must be answered as not accepted.
+    let source3 = Utils::test_sub_dir(format!("peer-snapshot-3-{}", Utils::rand_id()));
+    std::fs::create_dir_all(&source3).unwrap();
+    std::fs::write(std::path::Path::new(&source3).join("data.sst"), b"stale").unwrap();
+    let stale = RaftUtils::create_file_snapshot(
+        &source3,
+        3,
+        FsmState {
+            applied: AppliedIndex {
+                term: 1,
+                index: 20,
+                ..Default::default()
+            },
+            ufs_applied: AppliedIndex {
+                term: 1,
+                index: 20,
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    assert!(!node.storage.register_snapshot(stale, None).unwrap());
+
+    let _ = FileUtils::delete_path(&app_dir, true);
+    let _ = FileUtils::delete_path(&source2, true);
+    let _ = FileUtils::delete_path(&source3, true);
 }
 
 #[test]

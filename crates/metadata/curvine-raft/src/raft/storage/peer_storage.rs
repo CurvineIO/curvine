@@ -18,13 +18,14 @@ use crate::raft::snapshot::{SnapshotFetcher, SnapshotState};
 use crate::raft::storage::{AppStorage, ApplyMsg, LogStorage};
 use crate::raft::{LibRaftResult, RaftClient, RaftError, RaftResult};
 use curvine_core_error::err_box;
-use curvine_runtime::common::TimeSpent;
+use curvine_runtime::common::{FileUtils, TimeSpent};
 use curvine_runtime::runtime::{GroupExecutor, JobCtl, JobState, RpcRuntime, Runtime};
 use log::{error, info, warn};
 use prost::Message;
 use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
 use raft::{GetEntriesContext, RaftState, StateRole, Storage};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::oneshot;
 
 // raft log packaging class
@@ -408,6 +409,55 @@ where
         snapshot: SnapshotData,
         min_commit: Option<u64>,
     ) -> RaftResult<bool> {
+        // Never make this member's restart depend on another member's
+        // checkpoint: the owner purges checkpoints behind
+        // `retain_checkpoint_num`, and an unavailable owner would then keep
+        // this member from starting and from serving a joining member. Take a
+        // private copy and register that instead.
+        if snapshot.node_id != self.id && snapshot.files_data.is_some() {
+            if let Some(latest) = self.log_store.latest_snapshot()? {
+                let registered_index = latest.get_metadata().index;
+                let reported_index = snapshot.fsm_state.applied.index;
+                if reported_index < registered_index {
+                    return Ok(false);
+                }
+                if reported_index == registered_index {
+                    // Same index: only worth adopting when the registered copy
+                    // is still a peer's directory.
+                    let owned = SnapshotData::decode(latest.data.as_ref())
+                        .map(|registered| registered.node_id == self.id)
+                        .unwrap_or(false);
+                    if owned {
+                        return Ok(false);
+                    }
+                }
+            }
+
+            let ps = self.clone();
+            let snapshot_id = snapshot.snapshot_id;
+            let owner = snapshot.node_id;
+            // The adoption can take as long as the checkpoint is large; never
+            // block the raft driver on a full executor queue.
+            let spawned = self.executor.try_spawn(move || {
+                if let Err(e) = ps.adopt_peer_snapshot(snapshot, min_commit) {
+                    warn!(
+                        "adopt snapshot {} from node {} failed: {}",
+                        snapshot_id, owner, e
+                    );
+                }
+            });
+            return match spawned {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    warn!(
+                        "adopt snapshot {} from node {} not queued: {}",
+                        snapshot_id, owner, e
+                    );
+                    Ok(false)
+                }
+            };
+        }
+
         let spent = TimeSpent::new();
 
         let store = self.log_store.clone();
@@ -441,25 +491,153 @@ where
         if accepted {
             let compact_index = snapshot.fsm_state.compact_upto(min_commit);
             self.executor.spawn(move || {
-                crate::fault_point! {
-                    sync,
-                    name: "raft.snapshot.register.before_compact",
-                    description: "Before the leader compacts behind a reported snapshot",
-                    context: {"compact_index" => compact_index as i64},
-                }
-                if let Err(e) = store.compact(compact_index) {
-                    warn!("log store compact failed: {}", e);
-                }
-                crate::fault_point! {
-                    sync,
-                    name: "raft.snapshot.register.after_compact",
-                    description: "After the leader compacts behind a reported snapshot",
-                    context: {"compact_index" => compact_index as i64},
-                }
+                Self::compact_after_registration(&store, compact_index);
             })?;
         }
 
         Ok(accepted)
+    }
+
+    /// Download a checkpoint another member reported and register this
+    /// member's own copy of it. Runs off the raft driver thread: the download
+    /// may take as long as the checkpoint is large.
+    fn adopt_peer_snapshot(
+        &self,
+        snapshot: SnapshotData,
+        min_commit: Option<u64>,
+    ) -> RaftResult<()> {
+        let snapshot_id = snapshot.snapshot_id;
+        let owner = snapshot.node_id;
+
+        // The owner just reported this checkpoint, so a failure is almost
+        // always transient (RPC retry window). Retry a few times instead of
+        // losing the report until the owner creates its next snapshot.
+        const ADOPT_ATTEMPTS: u32 = 3;
+        let mut fetched = None;
+        let mut last_error = None;
+        for attempt in 1..=ADOPT_ATTEMPTS {
+            match self.create_fetcher(snapshot.clone()) {
+                Ok(fetcher) => match self.rt.block_on(fetcher.fetch()) {
+                    Ok(data) => {
+                        fetched = Some(data);
+                        break;
+                    }
+                    Err(e) => last_error = Some(e),
+                },
+                Err(e) => last_error = Some(e),
+            }
+
+            warn!(
+                "adopt snapshot {} from node {} attempt {}/{} failed: {}",
+                snapshot_id,
+                owner,
+                attempt,
+                ADOPT_ATTEMPTS,
+                last_error
+                    .as_ref()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default()
+            );
+            if attempt < ADOPT_ATTEMPTS {
+                std::thread::sleep(Duration::from_secs(attempt as u64));
+            }
+        }
+        let Some(mut data) = fetched else {
+            return Err(last_error
+                .unwrap_or_else(|| RaftError::other("snapshot adoption produced no data".into())));
+        };
+
+        data.node_id = self.id;
+        let data_dir = data.data_dir();
+        let result = self.install_adopted_snapshot(data, owner, min_commit);
+        if result.is_err() {
+            let _ = FileUtils::delete_path(&data_dir, true);
+        }
+        result
+    }
+
+    fn install_adopted_snapshot(
+        &self,
+        data: SnapshotData,
+        owner: u64,
+        min_commit: Option<u64>,
+    ) -> RaftResult<()> {
+        let snapshot_id = data.snapshot_id;
+        let data_dir = data.data_dir();
+        let fsm_state = data.fsm_state.clone();
+        let compact_index = data.fsm_state.compact_upto(min_commit);
+        let spent = TimeSpent::new();
+
+        crate::fault_point! {
+            sync,
+            name: "raft.snapshot.register.before",
+            description: "Before the leader registers a reported snapshot",
+            context: {"node" => self.id as i64, "snapshot_id" => snapshot_id as i64, "owned" => true},
+        }
+        let previous = self.log_store.replace_snapshot_data(data)?;
+        crate::fault_point! {
+            sync,
+            name: "raft.snapshot.register.after",
+            description: "After the leader registers a reported snapshot",
+            context: {
+                "node" => self.id as i64,
+                "snapshot_id" => snapshot_id as i64,
+                "accepted" => previous.is_some(),
+                "owned" => true,
+            },
+        }
+
+        let Some(previous) = previous else {
+            // A newer report was registered while this copy was downloading.
+            warn!(
+                "snapshot {} from node {} is older than the snapshot registered meanwhile, discarded",
+                snapshot_id, owner
+            );
+            let _ = FileUtils::delete_path(&data_dir, true);
+            return Ok(());
+        };
+
+        // The superseded registration is no longer referenced. Reclaim the copy
+        // this member made for it; a peer-owned directory is left alone.
+        let previous_dir = previous.data_dir();
+        if previous.node_id == self.id && !previous_dir.is_empty() && previous_dir != data_dir {
+            if let Err(e) = FileUtils::delete_path(&previous_dir, true) {
+                warn!(
+                    "delete superseded adopted snapshot {} failed: {}",
+                    previous_dir, e
+                );
+            }
+        }
+
+        info!(
+            "adopted snapshot {} from node {}, dir {}, fsm_state {:?} cost {}ms",
+            snapshot_id,
+            self.client.get_addr_string(owner),
+            data_dir,
+            fsm_state,
+            spent.used_ms()
+        );
+
+        Self::compact_after_registration(&self.log_store, compact_index);
+        Ok(())
+    }
+
+    fn compact_after_registration<L: LogStorage>(store: &L, compact_index: u64) {
+        crate::fault_point! {
+            sync,
+            name: "raft.snapshot.register.before_compact",
+            description: "Before the leader compacts behind a reported snapshot",
+            context: {"compact_index" => compact_index as i64},
+        }
+        if let Err(e) = store.compact(compact_index) {
+            warn!("log store compact failed: {}", e);
+        }
+        crate::fault_point! {
+            sync,
+            name: "raft.snapshot.register.after_compact",
+            description: "After the leader compacts behind a reported snapshot",
+            context: {"compact_index" => compact_index as i64},
+        }
     }
 
     pub fn create_fetcher(&self, data: SnapshotData) -> RaftResult<SnapshotFetcher> {
