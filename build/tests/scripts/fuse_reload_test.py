@@ -23,15 +23,20 @@ This script tests the hot reload functionality of curvine-fuse:
 1. Check if /curvine-fuse is a curvine mount point
 2. Create a file, write 1KB data, close, then read 100 bytes
 3. Create another file and write 1KB data
+3b. Take an exclusive flock that must survive the reload
 4. Send USR1 signal to curvine-fuse process, sleep 3 seconds
 5. Write 1KB to the file, then read and verify data matches
 6. Continue reading the file and verify data matches
-7. Signal the next hot-restart successor while it is still restoring and check
+7. Verify the flock taken before the reload still works: a contender stays
+   blocked while the holder holds it, the holder can unlock and re-lock, and
+   a contender only acquires after the unlock (issue #2693)
+8. Signal the next hot-restart successor while it is still restoring and check
    that the mount keeps serving (#2715)
-8. Optional (CURVINE_FUSE_SIGNAL_TEST_SIGTERM=1): send SIGTERM in the same
+9. Optional (CURVINE_FUSE_SIGNAL_TEST_SIGTERM=1): send SIGTERM in the same
    window and check that the path is unmounted instead of left dead
 """
 
+import fcntl
 import os
 import sys
 import time
@@ -39,7 +44,9 @@ import signal
 import subprocess
 
 
-MNT_PATH = "/curvine-fuse"
+# Mount path under test. Overridable so the scenario can run against a mount
+# at any path (e.g. a non-root CI environment); defaults to the usual mount.
+MNT_PATH = os.environ.get("CURVINE_FUSE_MNT", "/curvine-fuse")
 KB_SIZE = 1024
 
 
@@ -130,10 +137,10 @@ def get_fuse_process_pid():
 
 def send_reload_signal(pid):
     """Send USR1 signal to the process for hot reload.
-    
+
     Args:
         pid: Process ID
-        
+
     Returns:
         bool: True if signal sent successfully
     """
@@ -382,7 +389,7 @@ def test_signal_during_restore():
     Returns:
         bool: True when the mount still serves afterwards
     """
-    print("\n[Step 7] Signalling a hot-restart successor before it serves...")
+    print("\n[Step 8] Signalling a hot-restart successor before it serves...")
 
     holders = list_fuse_pids()
     if not holders:
@@ -457,7 +464,7 @@ def test_sigterm_during_restore():
     Returns:
         bool: True when the path was unmounted cleanly
     """
-    print("\n[Step 8] Sending SIGTERM to a hot-restart successor before it serves...")
+    print("\n[Step 9] Sending SIGTERM to a hot-restart successor before it serves...")
 
     holders = list_fuse_pids()
     if not holders:
@@ -536,6 +543,30 @@ def restore_mount():
         print(f"WARNING: the mount did not come back: {last_error}")
     return ok
 
+def contender_flock_succeeds(file_path):
+    """Whether a contender can take an exclusive flock on file_path right now.
+
+    Uses `flock -n` in a subprocess: exit code 0 means the lock was free and
+    the command ran, exit code 1 means a holder still owns the lock.
+
+    Args:
+        file_path: File to try to lock
+
+    Returns:
+        bool: True if the contender acquired the lock
+    """
+    try:
+        result = subprocess.run(
+            ['flock', '-n', file_path, '-c', 'true'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10
+        )
+        return result.returncode == 0
+    except Exception as e:
+        print(f"WARNING: Failed to run flock contender on {file_path}: {e}")
+        return False
+
 
 def main():
     """Main test function."""
@@ -605,6 +636,24 @@ def main():
             file2_f.close()
         sys.exit(1)
     
+    # Step 3b: Take an exclusive flock that must survive the reload (#2693)
+    print("\n[Step 3b] Taking an exclusive flock on file3 (must survive the hot reload)...")
+    file3_path = os.path.join(MNT_PATH, "curvine_fuse_reload_test_file3.txt")
+    file3_f = None
+
+    try:
+        with open(file3_path, 'wb') as f:
+            f.write(generate_test_data(KB_SIZE))
+        file3_f = open(file3_path, 'rb')
+        fcntl.flock(file3_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        print(f"✓ flock(LOCK_EX) held on {file3_path} before the reload")
+    except Exception as e:
+        print(f"ERROR: Failed to take the flock on file3: {e}")
+        for handle in (file1_f, file2_f, file3_f):
+            if handle:
+                handle.close()
+        sys.exit(1)
+
     # Step 4: Send USR1 signal to curvine-fuse process, sleep 3 seconds
     print("\n[Step 4] Sending USR1 signal to curvine-fuse process for hot reload...")
     fuse_pid = get_fuse_process_pid()
@@ -730,7 +779,48 @@ def main():
             file1_f.close()
         if file2_f:
             file2_f.close()
-    
+
+    # Step 7: Verify the flock held across the reload still behaves correctly
+    # (#2693). A reload must not change the holder's master-side client id:
+    # the unlock has to reach the master, a contender must stay blocked while
+    # the holder holds the lock, and a re-lock must not hit the ghost of the
+    # pre-reload lock.
+    #
+    # Note on the first check below: a same-mount contender is refused by the
+    # kernel's local flock table before the request ever reaches the master
+    # (FUSE_FLOCK_LOCKS is negotiated, so the kernel keeps its own view). The
+    # checks that actually exercise the #2693 fix are the post-unlock contender
+    # attempt and the holder's own re-lock of the same fd, both of which issue
+    # FUSE requests that must match the master-side records under the adopted
+    # client id.
+    print("\n[Step 7] Verifying the flock held across the reload still works...")
+    try:
+        if contender_flock_succeeds(file3_path):
+            print("ERROR: A contender took the exclusive lock while the holder still holds it")
+            sys.exit(1)
+        print("✓ Contender stays blocked while the holder holds the flock")
+
+        fcntl.flock(file3_f, fcntl.LOCK_UN)
+        print("✓ Holder unlocked the flock taken before the reload")
+
+        if not contender_flock_succeeds(file3_path):
+            print("ERROR: Contender still blocked after the holder unlocked:")
+            print("  the unlock did not reach the master under the adopted client id")
+            sys.exit(1)
+        print("✓ Contender acquired the flock after the holder unlocked")
+
+        fcntl.flock(file3_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        print("✓ Holder re-locked without EAGAIN from its own pre-reload lock")
+    except (OSError, IOError) as e:
+        print(f"ERROR: flock operation on file3 failed: {e}")
+        sys.exit(1)
+    finally:
+        try:
+            fcntl.flock(file3_f, fcntl.LOCK_UN)
+        except (OSError, IOError):
+            pass
+        file3_f.close()
+
     # Cleanup
     print("\n[Cleanup] Removing test files...")
     try:
@@ -740,17 +830,20 @@ def main():
         if os.path.exists(file2_path):
             os.remove(file2_path)
             print(f"✓ Removed {file2_path}")
+        if os.path.exists(file3_path):
+            os.remove(file3_path)
+            print(f"✓ Removed {file3_path}")
     except Exception as e:
         print(f"WARNING: Failed to cleanup test files: {e}")
 
-    # Step 7: a signal that reaches the next successor while it is restoring
+    # Step 8: a signal that reaches the next successor while it is restoring
     # must be queued instead of killing it and leaving a dead mount (#2715).
     if not test_signal_during_restore():
         print("\n" + "=" * 60)
         print("FUSE reload signal test FAILED")
         sys.exit(1)
 
-    # Step 8: the same window with SIGTERM. Opt-in because it stops the daemon
+    # Step 9: the same window with SIGTERM. Opt-in because it stops the daemon
     # under test and needs the launcher to bring the mount back.
     if os.environ.get("CURVINE_FUSE_SIGNAL_TEST_SIGTERM") == "1":
         if not test_sigterm_during_restore():
@@ -759,7 +852,7 @@ def main():
             sys.exit(1)
     else:
         print(
-            "\n[Step 8] SIGTERM during restore skipped "
+            "\n[Step 9] SIGTERM during restore skipped "
             "(set CURVINE_FUSE_SIGNAL_TEST_SIGTERM=1 to run it; it stops the daemon)"
         )
 

@@ -15,6 +15,7 @@
 use crate::cli::FuseRuntimeArgs;
 use crate::fs::CurvineFileSystem;
 use crate::fuse_metrics::FuseMetrics;
+use crate::session::reload_client_name;
 use crate::session::FuseSession;
 use crate::web_server::WebServer;
 use curvine_config::FuseConf;
@@ -62,6 +63,15 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
 
     let fuse_rt = rt.clone();
 
+    // A hot-reload successor adopts the previous process's client name, so
+    // file locks and writers registered with the master under that name keep
+    // matching after the reload (#2693). A fresh mount gets `None` and keeps a
+    // generated UUID.
+    let reload_client_name = reload_client_name();
+    if let Some(name) = &reload_client_name {
+        info!("mount: adopting reload client name {}", name);
+    }
+
     rt.block_on(async move {
         // Install the termination and reload handlers before the master handshake
         // and before FuseSession::new, which for a hot-restart successor reopens
@@ -85,7 +95,11 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
         // Stopping a successor in either window needs `kill -9 <pid>` by hand.
         let signals = SignalWatch::install()?;
 
-        let fs = CurvineFileSystem::new(cluster_conf, fuse_rt.clone())?;
+        let fs = CurvineFileSystem::new_with_client_name(
+            cluster_conf,
+            fuse_rt.clone(),
+            reload_client_name,
+        )?;
         let conf = fs.conf().clone();
 
         // Client-master version handshake: report this client's component_info

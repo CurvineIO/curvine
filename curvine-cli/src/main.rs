@@ -238,7 +238,7 @@ fn run() -> CommonResult<()> {
                 cmd.execute_transfer_only(transfer_client.clone()).await
             }
             Some(Commands::Transfer(cmd)) => cmd.execute(transfer_client.clone()).await,
-            Some(Commands::Mount(cmd)) => cmd.execute(curvine_fs).await,
+            Some(Commands::Mount(cmd)) => cmd.execute(curvine_fs, transfer_client.clone()).await,
             Some(Commands::UnMount(cmd)) => cmd.execute(fs_client).await,
             Some(Commands::Node(cmd)) => cmd.execute(fs_client, conf.clone()).await,
             Some(Commands::Snapshot(cmd)) => cmd.execute(fs_client).await,

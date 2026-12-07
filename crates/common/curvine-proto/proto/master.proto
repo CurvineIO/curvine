@@ -43,6 +43,11 @@ message CreateFileOptsProto {
     required string group = 11;
     required bool sync_ufs_meta = 12 [default = false];
     required int64 ufs_len = 13 [default = 0];
+    // Mount resync compare-and-swap: when set, the overwrite only proceeds if
+    // the inode still carries this UFS snapshot. A listing can be minutes old,
+    // and a newer export (or another resync) must not be replaced by it.
+    optional int64 expected_ufs_mtime = 14;
+    optional int64 expected_len = 15;
 }
 
 // Create a file.
@@ -212,6 +217,13 @@ message ListStatusRequest {
 
 message ListStatusResponse {
     repeated FileStatusProto statuses = 1;
+}
+
+// Expand a glob pattern. By default each match is listed (children for a
+// directory); entries_only returns the matched entries themselves.
+message GlobStatusRequest {
+    required string path = 1;
+    optional bool entries_only = 2;
 }
 
 // Rename.
