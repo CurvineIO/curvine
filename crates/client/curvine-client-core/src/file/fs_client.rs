@@ -1010,6 +1010,23 @@ impl FsClient {
         Ok(rep)
     }
 
+    pub async fn bind_mount(
+        &self,
+        cv_path: &Path,
+        source_mount_id: u32,
+        opts: MountOptions,
+    ) -> FsResult<BindMountResponse> {
+        let _mutation_guard = self.mutation_guard([cv_path]);
+        let req = BindMountRequest {
+            cv_path: cv_path.encode(),
+            source_mount_id,
+            mount_options: ProtoUtils::mount_options_to_pb(opts),
+        };
+
+        let rep: BindMountResponse = self.rpc(RpcCode::BindMount, req).await?;
+        Ok(rep)
+    }
+
     pub async fn umount(&self, cv_path: &Path) -> FsResult<UnMountResponse> {
         let _mutation_guard = self.mutation_guard([cv_path]);
         let req = UnMountRequest {

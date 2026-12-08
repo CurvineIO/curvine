@@ -24,6 +24,7 @@ use curvine_config::ClusterConf;
 use curvine_core_error::{err_box, err_ext, try_option, CommonResult};
 use curvine_error::FsError;
 use curvine_error::FsResult;
+use curvine_error::{MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 use curvine_model::{
     BlockLocation, CommitBlock, CreateFileOpts, ExtendedBlock, FileAllocOpts, FileLock, FileStatus,
     FreeResult, LeaderSnapshotInfo, ListOptions, ListResult, MkdirOpts, MountInfo, RenameFlags,
@@ -345,7 +346,7 @@ impl FsDir {
 
         let del_res = self.unprotected_delete(inp, op_ms as i64)?;
         self.journal_writer
-            .log_delete(self, inp.path(), op_ms as i64)?;
+            .log_delete(self, inp.canonical_path(), op_ms as i64)?;
 
         Ok(del_res)
     }
@@ -568,7 +569,7 @@ impl FsDir {
 
         let free_res = self.unprotected_free(inode, op_ms, recursive)?;
         self.journal_writer
-            .log_free(self, inp.path(), op_ms, recursive)?;
+            .log_free(self, inp.canonical_path(), op_ms, recursive)?;
 
         Ok(free_res)
     }
@@ -651,8 +652,8 @@ impl FsDir {
         let res = self.unprotected_rename(src_inp, dst_inp, op_ms, flags, exchange_pre_swap_ids)?;
         self.journal_writer.log_rename(
             self,
-            src_inp.path(),
-            dst_inp.path(),
+            src_inp.canonical_path(),
+            dst_inp.canonical_path(),
             op_ms,
             flags,
             exchange_pre_swap_ids,
@@ -728,7 +729,7 @@ impl FsDir {
                 let x_attr = new_inode.x_attr_mut()?;
                 x_attr.insert(
                     trash::TRASH_XATTR_ORIGIN.to_string(),
-                    src_inp.path().as_bytes().to_vec(),
+                    src_inp.canonical_path().as_bytes().to_vec(),
                 );
                 x_attr.insert(
                     trash::TRASH_XATTR_DELETE_MS.to_string(),
@@ -1042,6 +1043,13 @@ impl FsDir {
     ) -> FsResult<ExtendedBlock> {
         let file = inode.as_file_mut()?;
 
+        // Writes append one block at a time, so the resize guard alone would let
+        // a file truncated to the block cap grow past it. Reject before the
+        // completion/add mutations so the inode stays a legal journal entry.
+        if file.blocks.len() as i64 >= MAX_FILE_BLOCKS || file_len >= MAX_FILE_SIZE {
+            return err_ext!(FsError::file_too_large(file_len));
+        }
+
         let new_block_id = file.next_block_id()?;
 
         // flush file and commit block
@@ -1197,7 +1205,7 @@ impl FsDir {
 
         self.store.apply_reopen_file(&inode, &writers_before)?;
         self.journal_writer
-            .log_reopen_file(self, inp.path(), inode.as_file_ref()?)?;
+            .log_reopen_file(self, inp.canonical_path(), inode.as_file_ref()?)?;
 
         Ok(status)
     }
@@ -1455,7 +1463,35 @@ impl FsDir {
         self.store.store.add_mountpoint(info.mount_id, &info)?;
 
         if send_log {
-            self.journal_writer.log_mount(self, info)?;
+            if let Err(err) = self.journal_writer.log_mount(self, info.clone()) {
+                // The journal is the source of truth; a rejected entry must
+                // not stay in RocksDB and reappear on restore.
+                if let Err(undo) = self.store.store.remove_mountpoint(info.mount_id) {
+                    warn!(
+                        "failed to roll back mount {} after journal error: {}",
+                        info.mount_id, undo
+                    );
+                }
+                return Err(err);
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn store_bind_mount(&mut self, info: MountInfo, send_log: bool) -> FsResult<()> {
+        self.store.store.add_mountpoint(info.mount_id, &info)?;
+
+        if send_log {
+            if let Err(err) = self.journal_writer.log_bind_mount(self, info.clone()) {
+                if let Err(undo) = self.store.store.remove_mountpoint(info.mount_id) {
+                    warn!(
+                        "failed to roll back bind mount {} after journal error: {}",
+                        info.mount_id, undo
+                    );
+                }
+                return Err(err);
+            }
         }
 
         Ok(())
@@ -1466,9 +1502,26 @@ impl FsDir {
         Ok(())
     }
 
+    pub fn unprotected_store_bind_mount(&mut self, info: MountInfo) -> FsResult<()> {
+        self.store.store.add_mountpoint(info.mount_id, &info)?;
+        Ok(())
+    }
+
     pub fn unmount(&mut self, id: u32) -> FsResult<()> {
+        let info = self.store.get_mount_point(id)?;
         self.store.store.remove_mountpoint(id)?;
-        self.journal_writer.log_unmount(self, id)?;
+        if let Err(err) = self.journal_writer.log_unmount(self, id) {
+            // Journal failed: put the row back so memory and RocksDB agree.
+            if let Some(info) = info {
+                if let Err(undo) = self.store.store.add_mountpoint(id, &info) {
+                    warn!(
+                        "failed to restore mount {} after journal error: {}",
+                        id, undo
+                    );
+                }
+            }
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1606,7 +1659,7 @@ impl FsDir {
 
         let link = self.unprotected_symlink(link, new_inode.clone(), force)?;
         self.journal_writer
-            .log_symlink(self, link.path(), new_inode, force)?;
+            .log_symlink(self, link.canonical_path(), new_inode, force)?;
         Ok(())
     }
 
@@ -1660,16 +1713,20 @@ impl FsDir {
         let (original_inode_id, mut original_inode_ptr) = match src_path.get_last_inode() {
             Some(inode) => match inode.as_ref() {
                 File(file) => {
-                    // Hard links to regular files and symlinks are valid; directories are not.
-                    if !matches!(
-                        file.file_type,
-                        curvine_model::FileType::File | curvine_model::FileType::Link
-                    ) {
-                        return err_ext!(FsError::common("Cannot create link to non-regular file"));
+                    // POSIX allows hard links to every non-directory inode,
+                    // including fifo/socket/char/block nodes. Rejecting them
+                    // here surfaced as EIO at the FUSE layer (pjdfstest
+                    // link/00, rename/00, unlink/00).
+                    let file_type = file.file_type;
+                    if file_type == curvine_model::FileType::Dir {
+                        return err_ext!(FsError::common("Cannot create link to directory"));
                     }
                     (file.id, Some(inode.clone()))
                 }
-                FileEntry(e) => (e.id, None), // FileEntry already points to an inode
+                // Unresolved FileEntry: `InodePath::resolve` hydrates entries into a
+                // `File` through the store before this point, so in-memory nlink is
+                // not touched here; `store.apply_link` below is the nlink authority.
+                FileEntry(e) => (e.id, None),
                 Dir(_) => return err_ext!(FsError::common("Cannot create link to directory")),
             },
             None => return err_ext!(FsError::file_not_found(src_path.path())),
@@ -1683,12 +1740,16 @@ impl FsDir {
         }
 
         // Create the link
-        let dst_path_str = dst_path.path().to_string();
+        let dst_path_str = dst_path.canonical_path().to_string();
         self.unprotected_link(dst_path, original_inode_id, op_ms)?;
 
         // Log the operation
-        self.journal_writer
-            .log_link(self, src_path.path(), &dst_path_str, op_ms as i64)?;
+        self.journal_writer.log_link(
+            self,
+            src_path.canonical_path(),
+            &dst_path_str,
+            op_ms as i64,
+        )?;
 
         Ok(())
     }
