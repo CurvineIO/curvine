@@ -21,6 +21,16 @@ use curvine_core_error::err_box;
 use prost::bytes::BytesMut;
 use std::future::Future;
 
+fn list_status_bytes_from(statuses: Vec<FileStatus>) -> FsResult<BytesMut> {
+    let statuses = statuses
+        .into_iter()
+        .map(ProtoUtils::file_status_to_pb)
+        .collect::<Vec<_>>();
+
+    let rep = ListStatusResponse { statuses };
+    Ok(ProtoUtils::encode(rep)?)
+}
+
 pub trait FileSystem<Writer, Reader> {
     fn fs_kind(&self) -> FsKind;
 
@@ -71,32 +81,21 @@ pub trait FileSystem<Writer, Reader> {
     }
 
     fn list_status_bytes(&self, path: &Path) -> impl Future<Output = FsResult<BytesMut>> {
-        async move {
-            let statuses = self.list_status(path).await?;
-            let statuses = statuses
-                .into_iter()
-                .map(ProtoUtils::file_status_to_pb)
-                .collect::<Vec<_>>();
-
-            let rep = ListStatusResponse { statuses };
-            Ok(ProtoUtils::encode(rep)?)
-        }
+        async move { list_status_bytes_from(self.list_status(path).await?) }
     }
 
     /// Serialized variant of [`Self::glob_status`]: the matched entries as a
     /// `ListStatusResponse`, the same shape `list_status_bytes` returns.
     /// Filesystems that keep the default `glob_status` reject this too.
     fn glob_status_bytes(&self, path: &Path) -> impl Future<Output = FsResult<BytesMut>> {
-        async move {
-            let statuses = self.glob_status(path).await?;
-            let statuses = statuses
-                .into_iter()
-                .map(ProtoUtils::file_status_to_pb)
-                .collect::<Vec<_>>();
+        async move { list_status_bytes_from(self.glob_status(path).await?) }
+    }
 
-            let rep = ListStatusResponse { statuses };
-            Ok(ProtoUtils::encode(rep)?)
-        }
+    /// Serialized variant of [`Self::glob_entries`]: the matched entries as a
+    /// `ListStatusResponse`, the same shape `list_status_bytes` returns.
+    /// Filesystems that keep the default `glob_entries` reject this too.
+    fn glob_entries_bytes(&self, path: &Path) -> impl Future<Output = FsResult<BytesMut>> {
+        async move { list_status_bytes_from(self.glob_entries(path).await?) }
     }
 
     fn set_attr(&self, path: &Path, opts: SetAttrOpts) -> impl Future<Output = FsResult<()>>;
@@ -139,5 +138,38 @@ pub trait FileSystem<Writer, Reader> {
         _options: ListOptions,
     ) -> impl Future<Output = FsResult<ListStream>> {
         async move { err_box!("not supported list_stream") }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::*;
+
+    #[test]
+    fn list_status_bytes_from_encodes_every_status() {
+        let statuses = vec![
+            FileStatus {
+                name: "a.txt".to_string(),
+                path: "/dir/a.txt".to_string(),
+                len: 3,
+                ..Default::default()
+            },
+            FileStatus {
+                name: "sub".to_string(),
+                path: "/dir/sub".to_string(),
+                is_dir: true,
+                ..Default::default()
+            },
+        ];
+
+        let bytes = list_status_bytes_from(statuses).unwrap();
+        let rep = ListStatusResponse::decode(bytes).unwrap();
+
+        assert_eq!(rep.statuses.len(), 2);
+        assert_eq!(rep.statuses[0].name, "a.txt");
+        assert_eq!(rep.statuses[0].path, "/dir/a.txt");
+        assert!(rep.statuses[1].is_dir);
     }
 }

@@ -92,12 +92,14 @@ impl LibFilesystem {
             .block_on(async { self.inner().list_status_bytes(&path).await })
     }
 
-    /// Expands a glob pattern server-side and returns the matched entries as
-    /// serialized `ListStatusResponse` bytes (the `list_status` shape).
-    pub fn glob_status(&self, path: impl AsRef<str>) -> FsResult<BytesMut> {
+    /// Expands a glob pattern server-side and returns the matched entries
+    /// themselves as serialized `ListStatusResponse` bytes (the `list_status`
+    /// shape). A literal path yields that path's own status, not its children
+    /// (Hadoop's `globStatus` contract).
+    pub fn glob_entries(&self, path: impl AsRef<str>) -> FsResult<BytesMut> {
         let path = Path::from_str(path)?;
         self.rt()
-            .block_on(async { self.inner().glob_status_bytes(&path).await })
+            .block_on(async { self.inner().glob_entries_bytes(&path).await })
     }
 
     pub fn open(&self, path: impl AsRef<str>) -> FsResult<LibFsReader> {
