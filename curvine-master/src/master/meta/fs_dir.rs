@@ -35,6 +35,8 @@ use curvine_runtime::sync::AtomicCounter;
 use log::{debug, info, warn};
 use std::collections::{HashMap, HashSet, LinkedList};
 use std::mem;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const MODE_SETGID: u32 = 0o2000;
@@ -53,6 +55,8 @@ pub struct FsDir {
     preapply_epoch: AtomicCounter,
     /// Width of the `/.Trash/<checkpoint>` directories new entries land in.
     pub(crate) trash_checkpoint_ms: i64,
+    #[cfg(test)]
+    pub(crate) force_inode_lookup_failure: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -150,6 +154,8 @@ impl FsDir {
                 .master
                 .trash_checkpoint_interval_ms()
                 .min(i64::MAX as u64) as i64,
+            #[cfg(test)]
+            force_inode_lookup_failure: Arc::new(AtomicBool::new(false)),
         };
         fs_dir.update_last_inode_id(last_inode_id)?;
 
@@ -1205,6 +1211,10 @@ impl FsDir {
     }
 
     pub(crate) fn block_inode_state(&self, block_id: i64) -> FsResult<BlockInodeState> {
+        #[cfg(test)]
+        if self.force_inode_lookup_failure.load(Ordering::Acquire) {
+            return err_box!("injected inode lookup failure for block {block_id}");
+        }
         let file_id = InodeId::get_id(block_id);
         let inode = self.store.get_inode(file_id, None)?;
         match inode {
