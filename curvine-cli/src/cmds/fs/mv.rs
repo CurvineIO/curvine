@@ -66,6 +66,16 @@ fn resolve_target(src: &CurvineURI, dst: &CurvineURI, is_dir: bool) -> CommonRes
     CurvineURI::new(format!("{}/{}", dst.full_path(), src.name()))
 }
 
+/// Maps a no-replace rename result: `Some(renamed)` is final, `None` means the
+/// backend takes no rename flags and the caller must fall back.
+fn no_replace_outcome(res: FsResult<bool>) -> FsResult<Option<bool>> {
+    match res {
+        Err(FsError::FileAlreadyExists(_)) => Ok(Some(false)),
+        Err(FsError::Unsupported(_)) => Ok(None),
+        res => res.map(Some),
+    }
+}
+
 /// Renames `src` to `dst` unless `dst` exists. Returns false when it exists.
 async fn rename_no_replace(
     fs: &UnifiedFileSystem,
@@ -73,12 +83,11 @@ async fn rename_no_replace(
     dst: &CurvineURI,
 ) -> FsResult<bool> {
     let flags = RenameFlags::NO_REPLACE;
-    match fs.rename_with_flags(src, dst, flags).await {
-        Err(FsError::FileAlreadyExists(_)) => Ok(false),
+    match no_replace_outcome(fs.rename_with_flags(src, dst, flags).await)? {
+        Some(renamed) => Ok(renamed),
         // Unified mounts take no rename flags, so check first (not atomic).
-        Err(FsError::Unsupported(_)) if fs.exists(dst).await? => Ok(false),
-        Err(FsError::Unsupported(_)) => fs.rename(src, dst).await.map(|_| true),
-        res => res.map(|_| true),
+        None if fs.exists(dst).await? => Ok(false),
+        None => fs.rename(src, dst).await,
     }
 }
 
@@ -115,5 +124,18 @@ mod tests {
         assert!(!dest_is_dir(&dst, Err(FsError::file_not_found("/d"))).unwrap());
         let err = dest_is_dir(&dst, Err(FsError::common("boom"))).unwrap_err();
         assert!(err.to_string().contains("Cannot access destination"));
+    }
+
+    #[test]
+    fn no_replace_outcome_cases() {
+        // Same canonical path (own-parent move): rename reports false, not success.
+        assert_eq!(no_replace_outcome(Ok(false)).unwrap(), Some(false));
+        assert_eq!(no_replace_outcome(Ok(true)).unwrap(), Some(true));
+        let exists = Err(FsError::file_exists("/d"));
+        assert_eq!(no_replace_outcome(exists).unwrap(), Some(false));
+        let unsupported = Err(FsError::unsupported("flags"));
+        assert_eq!(no_replace_outcome(unsupported).unwrap(), None);
+        let err = no_replace_outcome(Err(FsError::common("boom"))).unwrap_err();
+        assert!(err.to_string().contains("boom"));
     }
 }

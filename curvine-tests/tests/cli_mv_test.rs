@@ -58,6 +58,11 @@ fn mv_moves_into_an_existing_directory() -> CommonResult<()> {
 
         mv(&fs, "/cli-mv/a/f.log", "/cli-mv/new.log").await?;
         assert_eq!(cv.read_string(&p("/cli-mv/new.log")?).await?, "new");
+
+        // Moving a file into its own parent moves nothing and must not look like success.
+        let msg = mv(&fs, "/cli-mv/new.log", "/cli-mv").await;
+        assert!(msg.unwrap_err().to_string().contains("already exists"));
+        assert_eq!(cv.read_string(&p("/cli-mv/new.log")?).await?, "new");
         Ok(())
     })
 }
