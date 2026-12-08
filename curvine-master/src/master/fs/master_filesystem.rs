@@ -31,13 +31,14 @@ use crate::master::meta::{
 use crate::master::mount::MountTable;
 
 use crate::master::fs::state::{monotonic_ms, ClientSession, SessionHeartbeat, SessionMap};
-use crate::master::fs::worker_manager::WorkerManager;
+use crate::master::fs::worker_manager::{SettleEntry, WorkerManager};
 use crate::master::fs::{DeleteResult, PurgeStop};
 use crate::master::meta::store::OwnerKind;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
+use crate::master::replication::master_replication_manager::MasterReplicationManager;
 use crate::master::{Master, MasterMonitor, SyncFsDir, SyncSessionMap, SyncWorkerManager};
 use curvine_config::{ClusterConf, MasterConf};
-use curvine_core_error::{err_box, err_ext, try_option, CommonResult};
+use curvine_core_error::{err_box, err_ext, try_option, CommonResult, ErrorExt};
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::*;
@@ -50,11 +51,10 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::mpsc;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
@@ -132,6 +132,9 @@ pub struct MasterFilesystem {
     /// canonicalize through it before taking `fs_dir` (lock order).
     pub mount_table: Arc<MountTable>,
     pub worker_manager: SyncWorkerManager,
+    /// Shared with `BlockMap`; load only while holding `fs_dir` before using a
+    /// zero result to skip `worker_manager`.
+    quarantined_block_count: Arc<AtomicUsize>,
     pub master_monitor: MasterMonitor,
     /// Leader-local client session leases (not journaled).
     pub session_map: SyncSessionMap,
@@ -155,6 +158,9 @@ pub struct MasterFilesystem {
     #[cfg(test)]
     lost_worker_cleanup_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     full_block_reconcile_executor: Arc<GroupExecutor>,
+    /// Set once the manager exists; commit paths queue repair through it.
+    /// `Weak`: the manager owns a clone of this fs, so a strong ref would cycle.
+    replication_manager: Arc<OnceLock<Weak<MasterReplicationManager>>>,
     /// Test-only: fails the Nth (1-based) chunk of the next block-report apply; 0 is off.
     #[cfg(test)]
     force_block_report_apply_failure: Arc<AtomicUsize>,
@@ -386,10 +392,12 @@ impl MasterFilesystem {
             .follower_read_contact_timeout_ms()
             .unwrap_or_default();
         let mount_table = Arc::new(MountTable::new(fs_dir.clone()));
+        let quarantined_block_count = worker_manager.read().quarantined_block_count();
         Self {
             fs_dir,
             mount_table,
             worker_manager,
+            quarantined_block_count,
             master_monitor,
             session_map: ArcRwLock::new(SessionMap::new(conf.master.client_session_timeout_ms())),
             conf: Arc::new(conf.master.clone()),
@@ -401,6 +409,7 @@ impl MasterFilesystem {
             follower_block_report_lock: Default::default(),
             follower_read_contact_timeout_ms,
             full_block_reconciles: Default::default(),
+            replication_manager: Default::default(),
             #[cfg(test)]
             force_block_report_apply_failure: Default::default(),
             #[cfg(test)]
@@ -432,6 +441,7 @@ impl MasterFilesystem {
             fs_dir: js.fs().fs_dir.clone(),
             mount_table: js.fs().mount_table.clone(),
             worker_manager: js.worker_manager(),
+            quarantined_block_count: js.fs().quarantined_block_count.clone(),
             master_monitor: js.master_monitor(),
             // Share the journal system's registry: every handle on the same
             // master must see one set of client sessions.
@@ -445,6 +455,7 @@ impl MasterFilesystem {
             follower_block_report_lock: Default::default(),
             follower_read_contact_timeout_ms,
             full_block_reconciles: Default::default(),
+            replication_manager: js.fs().replication_manager.clone(),
             #[cfg(test)]
             force_block_report_apply_failure: Default::default(),
             #[cfg(test)]
@@ -1912,8 +1923,16 @@ impl MasterFilesystem {
             if !file.blocks.is_empty() || file.len != 0 {
                 return Ok(None);
             }
-            let block =
-                self.allocate_block(&mut fs_dir, path, inode, client_addr, vec![], vec![], 0)?;
+            let block = self.allocate_block(
+                &mut fs_dir,
+                path,
+                inode,
+                client_addr,
+                vec![],
+                vec![],
+                vec![],
+                0,
+            )?;
             let stamps = self.worker_manager.read().schedule_stamps(&block.locs);
             self.register_pre_alloc(
                 block.block.id,
@@ -1974,7 +1993,7 @@ impl MasterFilesystem {
         path: T,
         inode_id: Option<i64>,
         client_addr: ClientAddress,
-        commit_blocks: Vec<CommitBlock>,
+        mut commit_blocks: Vec<CommitBlock>,
         exclude_workers: Vec<u32>,
         file_len: i64,
         last_block: Option<ExtendedBlock>,
@@ -1987,7 +2006,6 @@ impl MasterFilesystem {
         // the fs_mode export selects its UFS target from the journaled path.
         let canonical_path = fs_dir.get_inode_path(inode.id())?;
         let file = inode.as_file_ref()?;
-        self.forget_pre_alloc(commit_blocks.iter().map(|v| v.block_id));
 
         // File allows concurrent writes, 'previous' is the previous block,
         // need to check if the next block has already been allocated。
@@ -2004,22 +2022,33 @@ impl MasterFilesystem {
                 file_type: file.file_type,
                 alloc_opts: next.alloc_opts.clone(),
             };
-            // The block now has a second writer: its creator may no longer
-            // release it.
-            self.forget_pre_alloc([next.id]);
+            // Second writer: the creator may no longer release it. The carried
+            // commit is not applied here, but the client has moved past it.
+            self.forget_pre_alloc(commit_blocks.iter().map(|v| v.block_id).chain([next.id]));
 
             return self.create_locate_block(&canonical_path, extend_block, &locs);
         }
 
-        self.allocate_block(
+        // Only this path applies the carried commit; filter here so the early
+        // return above still hands out the existing block.
+        let settle_blocks = WorkerManager::settle_snapshot(&commit_blocks);
+        // Guard first: a rejected call must keep the block releasable.
+        let dropped =
+            self.drop_quarantined_locations(&mut commit_blocks, file.replicas as usize)?;
+        self.forget_pre_alloc(commit_blocks.iter().map(|v| v.block_id));
+        let located = self.allocate_block(
             &mut fs_dir,
             &canonical_path,
             inode,
             client_addr,
             commit_blocks,
+            settle_blocks,
             exclude_workers,
             file_len,
-        )
+        )?;
+        drop(fs_dir);
+        self.repair_dropped_locations(dropped);
+        Ok(located)
     }
 
     /// Chooses workers and appends a new block; the caller holds `fs_dir`.
@@ -2031,6 +2060,7 @@ impl MasterFilesystem {
         inode: InodePtr,
         client_addr: ClientAddress,
         commit_blocks: Vec<CommitBlock>,
+        settle_blocks: Vec<SettleEntry>,
         exclude_workers: Vec<u32>,
         file_len: i64,
     ) -> FsResult<LocatedBlock> {
@@ -2044,7 +2074,6 @@ impl MasterFilesystem {
             let wm = self.worker_manager.read();
             wm.workers_have_spdk(&choose_workers)
         };
-        let settle_blocks = WorkerManager::settle_snapshot(&commit_blocks);
         let block =
             match fs_dir.acquire_new_block(path, inode, commit_blocks, &choose_workers, file_len) {
                 Ok(block) => block,
@@ -2132,12 +2161,94 @@ impl MasterFilesystem {
         self.complete_file0(path, inode_id, len, commit_blocks, client_name, options)
     }
 
+    /// Called once the replication manager is built; a second call is ignored.
+    pub fn set_replication_manager(&self, manager: &Arc<MasterReplicationManager>) -> bool {
+        self.replication_manager
+            .set(Arc::downgrade(manager))
+            .is_ok()
+    }
+
+    /// Drops locations on workers holding the block `Quarantined` (they refuse
+    /// reads; their later live report adds the location). Returns the blocks
+    /// that lost one, for repair; a block left with none is rejected.
+    /// Caller holds `fs_dir`; `worker_manager` is taken under it.
+    /// `min_replicas` is the file's configured replica count, reported as-is
+    /// on rejection.
+    fn drop_quarantined_locations(
+        &self,
+        commit_blocks: &mut [CommitBlock],
+        min_replicas: usize,
+    ) -> FsResult<Vec<i64>> {
+        // Marker creation takes an `fs_dir` guard, which the caller holds. A
+        // zero observed here therefore cannot race a new marker into this pass.
+        if self.quarantined_block_count.load(Ordering::Acquire) == 0 {
+            return Ok(Vec::new());
+        }
+
+        let wm = self.worker_manager.read();
+        let mut dropped = Vec::new();
+        for commit in commit_blocks.iter_mut() {
+            let quarantined = wm.quarantined_workers(commit.block_id);
+            if quarantined.is_empty() {
+                continue;
+            }
+            let removed: Vec<u32> = commit
+                .locations
+                .iter()
+                .filter(|loc| quarantined.contains(&loc.worker_id))
+                .map(|loc| loc.worker_id)
+                .collect();
+            if removed.is_empty() {
+                continue;
+            }
+            commit
+                .locations
+                .retain(|loc| !quarantined.contains(&loc.worker_id));
+            if commit.locations.is_empty() {
+                // Typed for a client retry policy.
+                return Err(
+                    FsError::min_replicas_not_met(min_replicas, 0, commit.block_id).ctx(format!(
+                        "committed only on quarantined workers {:?}",
+                        removed
+                    )),
+                );
+            }
+            // Repeats per flush while the marker stands, so info.
+            info!(
+                "commit of block {} dropped quarantined workers {:?}; locations not added",
+                commit.block_id, removed
+            );
+            dropped.push(commit.block_id);
+        }
+        Ok(dropped)
+    }
+
+    /// Queue repair for dropped locations. No fs lock; call after `fs_dir`.
+    fn repair_dropped_locations(&self, dropped: Vec<i64>) {
+        if dropped.is_empty() {
+            return;
+        }
+        let Some(manager) = self.replication_manager.get().and_then(Weak::upgrade) else {
+            warn!(
+                "no replication manager: blocks {:?} lost a quarantined location and are not queued for repair",
+                dropped
+            );
+            return;
+        };
+        if let Err(e) = manager.report_under_replicated_blocks(0, dropped) {
+            warn!(
+                "failed to queue repair after dropping quarantined locations: {}",
+                e
+            );
+        }
+    }
+
     fn complete_file0<T: AsRef<str>>(
         &self,
         path: T,
         inode_id: Option<i64>,
         len: i64,
-        commit_blocks: Vec<CommitBlock>,
+        mut commit_blocks: Vec<CommitBlock>,
         client_name: T,
         options: CompleteFileOptions,
     ) -> FsResult<Option<FileBlocks>> {
@@ -2146,6 +2257,12 @@ impl MasterFilesystem {
         self.check_mount_write(path)?;
         let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
         let canonical_path = fs_dir.get_inode_path(inode.id())?;
+        // Snapshot before the filter: a dropped worker still holds the bytes.
+        let settle_blocks = WorkerManager::settle_snapshot(&commit_blocks);
+        let dropped = self.drop_quarantined_locations(
+            &mut commit_blocks,
+            inode.as_file_ref()?.replicas as usize,
+        )?;
         if self.conf.read_cache_reservation_enabled {
             let mut tracker = self.cache_creation_tracker();
             // Complete/flush can update block metadata even on a closed inode.
@@ -2154,7 +2271,6 @@ impl MasterFilesystem {
                 tracker.files.remove(&inode.id());
             }
         }
-        let settle_blocks = WorkerManager::settle_snapshot(&commit_blocks);
         let committed: Vec<i64> = commit_blocks.iter().map(|v| v.block_id).collect();
         // Only the creator of a still-registered pre-allocation may release
         // it. Checked under `fs_dir`, which also serialises the hand-offs in
@@ -2218,6 +2334,7 @@ impl MasterFilesystem {
                 wm.settle_committed_blocks(&releases);
             }
         }
+        self.repair_dropped_locations(dropped);
 
         if let Some(completion) = cache_completion {
             // Best-effort proof must not turn a completed write into an RPC error.
@@ -3221,7 +3338,8 @@ impl MasterFilesystem {
         }
 
         // Repair what this report removes: held before the apply, gone after.
-        // Read after the marker so a racing commit is seen; a resend removes
+        // Read after the marker so a racing commit is seen (it also drops this
+        // worker itself: `drop_quarantined_locations`); a resend removes
         // nothing and so queues nothing.
         let worker_holds = |fs_dir: &FsDir, id: i64| match fs_dir.get_block_locations(id) {
             Ok(locs) => locs.iter().any(|l| l.worker_id == list.worker_id),
@@ -7546,7 +7664,12 @@ mod tests {
         conf.master.block_replication_enabled = true;
         conf.master.block_replication_concurrency_limit = concurrency;
         let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
-        MasterReplicationManager::new(fs, &conf, &rt, &fs.worker_manager).unwrap()
+        let manager = MasterReplicationManager::new(fs, &conf, &rt, &fs.worker_manager).unwrap();
+        assert!(
+            fs.set_replication_manager(&manager),
+            "one manager per fs: commit paths would repair through the first"
+        );
+        manager
     }
 
     /// Uncommitted write: marker set (target exclusion), no repair, not listed.
@@ -8998,6 +9121,317 @@ mod tests {
         );
     }
 
+    #[test]
+    fn no_quarantine_markers_skip_worker_manager_lock_under_fs_dir() {
+        let fs = test_fs("quarantine-empty-fast-path");
+        assert_eq!(
+            fs.quarantined_block_count.load(Ordering::Acquire),
+            0,
+            "test starts without marker blocks"
+        );
+
+        // Model a commit path that owns fs_dir while an unrelated operation owns
+        // worker_manager. The zero-marker path must not wait for the latter.
+        let fs_dir_guard = fs.fs_dir.write();
+        let worker_manager_guard = fs.worker_manager.write();
+        let commit_fs = fs.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let commit_thread = std::thread::spawn(move || {
+            let mut commit_blocks = vec![CommitBlock {
+                block_id: 7,
+                block_len: 1,
+                locations: vec![BlockLocation::with_id(100)],
+            }];
+            let result = commit_fs
+                .drop_quarantined_locations(&mut commit_blocks, 1)
+                .map(|dropped| {
+                    (
+                        dropped,
+                        commit_blocks[0]
+                            .locations
+                            .iter()
+                            .map(|location| location.worker_id)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .map_err(|error| error.to_string());
+            let _ = done_tx.send(result);
+        });
+
+        let outcome = done_rx.recv_timeout(Duration::from_secs(5));
+        drop(worker_manager_guard);
+        drop(fs_dir_guard);
+        commit_thread.join().unwrap();
+        let (dropped, workers) = outcome
+            .unwrap_or_else(|error| panic!("zero-marker fast path waited for worker lock: {error}"))
+            .unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(workers, vec![100]);
+    }
+
+    /// A commit naming a quarantined worker does not add it; the marker stays.
+    #[test]
+    fn complete_file_drops_location_of_quarantined_worker_and_queues_repair() {
+        let fs = test_fs("quarantine-complete-file");
+        let path = "/quarantine-complete-file.log";
+        let block_id = replication_file(&fs, path);
+        let manager = replication_manager_for(&fs);
+        assert_eq!(fs.quarantined_block_count.load(Ordering::Acquire), 0);
+        quarantine_on(&fs, 200, block_id);
+        assert_eq!(
+            fs.quarantined_block_count.load(Ordering::Acquire),
+            1,
+            "the fenced quarantine report must publish its block count before a later commit"
+        );
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
+        // 200 was not a location at report time: no repair yet.
+        assert!(!manager.has_pending_repair(block_id));
+
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 0;
+        commit.locations = vec![BlockLocation::with_id(100), BlockLocation::with_id(200)];
+        fs.complete_file(path, None, 0, vec![commit], "", false, None)
+            .unwrap();
+
+        assert_eq!(
+            location_ids(&fs, block_id),
+            vec![100],
+            "the quarantined worker must not become a location"
+        );
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![200]
+        );
+        assert_eq!(
+            fs.quarantined_block_count.load(Ordering::Acquire),
+            1,
+            "filtering a commit must leave the quarantine marker counted"
+        );
+        assert!(
+            manager.has_pending_repair(block_id),
+            "the dropped replica must be queued for repair"
+        );
+    }
+
+    /// Every location quarantined: rejected, nothing applied.
+    #[test]
+    fn complete_file_rejects_commit_whose_only_location_is_quarantined() {
+        let fs = test_fs("quarantine-complete-file-only");
+        let path = "/quarantine-complete-file-only.log";
+        let block_id = replication_file(&fs, path);
+        let manager = replication_manager_for(&fs);
+        quarantine_on(&fs, 200, block_id);
+        let before = fs.file_status(path).unwrap();
+
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 4096;
+        commit.locations = vec![BlockLocation::with_id(200)];
+        let err = fs
+            .complete_file(path, None, 4096, vec![commit], "", false, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("quarantined"), "{err}");
+
+        let after = fs.file_status(path).unwrap();
+        assert_eq!(after.len, before.len, "the commit must not be applied");
+        assert!(after.is_complete == before.is_complete);
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
+        assert!(!manager.has_pending_repair(block_id));
+    }
+
+    /// Same guard on add_block's commit of the previous block.
+    #[test]
+    fn add_block_drops_quarantined_location_from_committed_previous_block() {
+        let fs = test_fs("quarantine-add-block");
+        let path = "/quarantine-add-block.log";
+        let block_id = replication_file(&fs, path);
+        let manager = replication_manager_for(&fs);
+        quarantine_on(&fs, 200, block_id);
+
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 0;
+        commit.locations = vec![BlockLocation::with_id(100), BlockLocation::with_id(200)];
+        // last_block = the committed block, so a new one is allocated.
+        let last = ExtendedBlock::new(block_id, 0, StorageType::Disk, FileType::File);
+        let next = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![commit],
+                vec![],
+                0,
+                Some(last),
+            )
+            .unwrap();
+        assert_ne!(next.block.id, block_id, "a new block must be allocated");
+
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![200]
+        );
+        assert!(
+            manager.has_pending_repair(block_id),
+            "the dropped replica must be queued for repair"
+        );
+    }
+
+    /// The rejection is typed for a client retry policy.
+    #[test]
+    fn all_quarantined_commit_is_min_replicas_not_met() {
+        let fs = test_fs("quarantine-typed-error");
+        let path = "/quarantine-typed-error.log";
+        let block_id = replication_file(&fs, path);
+        quarantine_on(&fs, 200, block_id);
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.locations = vec![BlockLocation::with_id(200)];
+        let err = fs
+            .complete_file(path, None, 0, vec![commit], "", false, None)
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::MinReplicasNotMet), "{err}");
+    }
+
+    /// A rejected add_block keeps the pre-allocation entry (block releasable).
+    #[test]
+    fn rejected_add_block_keeps_pre_alloc_entry() {
+        let fs = test_fs("quarantine-add-block-prealloc");
+        let path = "/quarantine-add-block-prealloc.log";
+        let block_id = replication_file(&fs, path);
+        quarantine_on(&fs, 200, block_id);
+        fs.register_pre_alloc(
+            block_id,
+            PreAllocBlock {
+                stamps: vec![],
+                alloc_ms: 0,
+            },
+        );
+
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.locations = vec![BlockLocation::with_id(200)];
+        let last = ExtendedBlock::new(block_id, 0, StorageType::Disk, FileType::File);
+        let err = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![commit],
+                vec![],
+                0,
+                Some(last),
+            )
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::MinReplicasNotMet), "{err}");
+        assert!(fs.has_pre_alloc(block_id), "rejected: entry must survive");
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
+    }
+
+    /// Allocation fails after a partial drop: nothing applied, nothing queued.
+    #[test]
+    fn add_block_failure_after_partial_drop_queues_nothing() {
+        let fs = test_fs("quarantine-add-block-alloc-fail");
+        let path = "/quarantine-add-block-alloc-fail.log";
+        let block_id = replication_file(&fs, path);
+        let manager = replication_manager_for(&fs);
+        quarantine_on(&fs, 200, block_id);
+
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.locations = vec![BlockLocation::with_id(100), BlockLocation::with_id(200)];
+        let last = ExtendedBlock::new(block_id, 0, StorageType::Disk, FileType::File);
+        // Every worker excluded: choose_worker_for_file fails.
+        fs.add_block(
+            path,
+            None,
+            ClientAddress::default(),
+            vec![commit],
+            vec![100, 200, 300],
+            0,
+            Some(last),
+        )
+        .unwrap_err();
+
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
+        assert!(
+            !manager.has_pending_repair(block_id),
+            "no repair without a commit"
+        );
+    }
+
+    /// One block filtered and one rejected: nothing applied, nothing queued.
+    #[test]
+    fn commit_with_one_dropped_and_one_rejected_block_applies_nothing() {
+        let fs = test_fs("quarantine-multi-commit");
+        let path = "/quarantine-multi-commit.log";
+        let first = replication_file(&fs, path);
+        let manager = replication_manager_for(&fs);
+        let last = ExtendedBlock::new(first, 0, StorageType::Disk, FileType::File);
+        let second = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                Some(last),
+            )
+            .unwrap()
+            .block
+            .id;
+        quarantine_on(&fs, 200, first);
+        quarantine_on(&fs, 200, second);
+        let before = fs.file_status(path).unwrap();
+
+        let mut c1 = CommitBlock::from(&LocatedBlock::default());
+        c1.block_id = first;
+        c1.locations = vec![BlockLocation::with_id(100), BlockLocation::with_id(200)];
+        let mut c2 = CommitBlock::from(&LocatedBlock::default());
+        c2.block_id = second;
+        c2.locations = vec![BlockLocation::with_id(200)];
+        let err = fs
+            .complete_file(path, None, 0, vec![c1, c2], "", false, None)
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::MinReplicasNotMet), "{err}");
+
+        let after = fs.file_status(path).unwrap();
+        assert_eq!(after.len, before.len);
+        assert_eq!(location_ids(&fs, first), vec![100]);
+        assert!(location_ids(&fs, second).is_empty());
+        assert!(
+            !manager.has_pending_repair(first),
+            "rejected call queues nothing"
+        );
+        assert!(!manager.has_pending_repair(second));
+    }
+
+    /// `flush_file` takes the same path as close.
+    #[test]
+    fn flush_drops_quarantined_location_and_queues_repair() {
+        let fs = test_fs("quarantine-flush");
+        let path = "/quarantine-flush.log";
+        let block_id = replication_file(&fs, path);
+        let manager = replication_manager_for(&fs);
+        quarantine_on(&fs, 200, block_id);
+
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 4096;
+        commit.locations = vec![BlockLocation::with_id(100), BlockLocation::with_id(200)];
+        fs.flush_file(path, None, 4096, vec![commit], "").unwrap();
+
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
+        assert!(manager.has_pending_repair(block_id));
+        assert!(
+            !fs.file_status(path).unwrap().is_complete,
+            "flush does not close"
+        );
+    }
+
     /// A `Quarantined` report from the target lands between the result RPC
     /// arriving and its commit taking `fs_dir`: the report sees no location
     /// to remove (queues nothing), so the commit itself must refuse to publish.
@@ -9112,6 +9546,48 @@ mod tests {
             vec![200]
         );
         assert!(manager.has_pending_repair(block_id));
+    }
+
+    /// Next block already exists: the carried all-quarantined commit is not
+    /// applied there, so the existing block is still returned.
+    #[test]
+    fn add_block_returns_existing_next_block_even_if_carried_commit_is_quarantined() {
+        let fs = test_fs("quarantine-add-block-early-return");
+        let path = "/quarantine-add-block-early-return.log";
+        let block_id = replication_file(&fs, path);
+        // Writer A already allocated the next block.
+        let last = ExtendedBlock::new(block_id, 0, StorageType::Disk, FileType::File);
+        let next = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                Some(last.clone()),
+            )
+            .unwrap();
+
+        quarantine_on(&fs, 200, block_id);
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 0;
+        commit.locations = vec![BlockLocation::with_id(200)];
+        // Writer B carries a commit only on 200 and asks for the next block.
+        let again = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![commit],
+                vec![],
+                0,
+                Some(last),
+            )
+            .expect("the existing next block must still be returned");
+        assert_eq!(again.block.id, next.block.id);
+        assert_eq!(location_ids(&fs, block_id), vec![100]);
     }
 
     #[test]
@@ -11727,6 +12203,49 @@ mod tests {
 
         drop(staging);
         drop(observer);
+        js.shutdown();
+    }
+
+    /// `with_js` handles share `js.fs().replication_manager`: registering the
+    /// manager on `js.fs()` (as `master_server.rs` does) lets a commit on
+    /// another `with_js` handle queue repair for dropped quarantined replicas.
+    #[test]
+    fn with_js_shares_the_replication_manager_slot() {
+        Master::init_test_metrics();
+        let mut conf = ClusterConf::format();
+        conf.testing = true;
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("master-fs-repl/meta-{}", Utils::rand_str(6)));
+        conf.journal.journal_dir =
+            Utils::test_sub_dir(format!("master-fs-repl/journal-{}", Utils::rand_str(6)));
+        let js = JournalSystem::from_conf(&conf).unwrap();
+        let handle = MasterFilesystem::with_js(&conf, &js);
+        handle
+            .master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+
+        let manager = replication_manager_for(&js.fs());
+        let path = "/with-js-quarantine-commit.log";
+        let block_id = replication_file(&handle, path);
+        quarantine_on(&handle, 200, block_id);
+        assert!(!manager.has_pending_repair(block_id));
+
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 0;
+        commit.locations = vec![BlockLocation::with_id(100), BlockLocation::with_id(200)];
+        handle
+            .complete_file(path, None, 0, vec![commit], "", false, None)
+            .unwrap();
+
+        assert_eq!(location_ids(&handle, block_id), vec![100]);
+        assert!(
+            manager.has_pending_repair(block_id),
+            "with_js handle must queue repair through js.fs()'s replication manager"
+        );
+
+        drop(handle);
+        drop(manager);
         js.shutdown();
     }
 

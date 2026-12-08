@@ -15,6 +15,8 @@
 use crate::master::fs::DeleteResult;
 use curvine_model::{DeleteBlockCmd, WorkerCommand};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 // Manage all blocks in the cluster
 pub struct BlockMap {
@@ -22,6 +24,9 @@ pub struct BlockMap {
     remove_blocks: HashMap<u32, HashSet<i64>>,
     /// Workers holding a quarantined replica. In memory only; rebuilt from full reports.
     quarantined: HashMap<i64, HashSet<u32>>,
+    /// Number of block IDs with at least one quarantine marker. Shared with
+    /// commit paths so a zero count can skip the worker-manager lock.
+    quarantined_block_count: Arc<AtomicUsize>,
     /// Active `(block, worker)` marker epoch.
     quarantine_epoch: HashMap<(i64, u32), u64>,
     quarantine_epoch_watchers: HashMap<(i64, u32), u64>,
@@ -39,10 +44,29 @@ impl BlockMap {
         Self {
             remove_blocks: Default::default(),
             quarantined: Default::default(),
+            quarantined_block_count: Default::default(),
             quarantine_epoch: Default::default(),
             quarantine_epoch_watchers: Default::default(),
             next_quarantine_epoch: 0,
         }
+    }
+
+    pub(crate) fn quarantined_block_count(&self) -> Arc<AtomicUsize> {
+        self.quarantined_block_count.clone()
+    }
+
+    fn increment_quarantined_block_count(&self) {
+        self.quarantined_block_count.fetch_add(1, Ordering::Release);
+    }
+
+    fn decrement_quarantined_block_count(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let previous = self
+            .quarantined_block_count
+            .fetch_sub(count, Ordering::AcqRel);
+        debug_assert!(previous >= count, "quarantine block count underflow");
     }
 
     pub fn remove_block(&mut self, worker_id: u32, block_id: i64) {
@@ -65,6 +89,7 @@ impl BlockMap {
                 entry.insert(*block_id);
             }
             if let Some(workers) = self.quarantined.remove(block_id) {
+                self.decrement_quarantined_block_count(1);
                 for worker_id in workers {
                     self.remove_quarantine_epoch_pair(worker_id, *block_id);
                     self.remove_block(worker_id, *block_id);
@@ -112,11 +137,12 @@ impl BlockMap {
     /// already-quarantined pair, so a stale reconcile answer can't match it.
     /// Returns true if the marker is new. The boolean is currently test-facing; production callers ignore whether the marker was new.
     pub fn quarantine_block(&mut self, worker_id: u32, block_id: i64) -> bool {
-        let inserted = self
-            .quarantined
-            .entry(block_id)
-            .or_default()
-            .insert(worker_id);
+        let workers = self.quarantined.entry(block_id).or_default();
+        let block_was_unmarked = workers.is_empty();
+        let inserted = workers.insert(worker_id);
+        if block_was_unmarked {
+            self.increment_quarantined_block_count();
+        }
         self.advance_quarantine_epoch();
         self.quarantine_epoch
             .insert((block_id, worker_id), self.next_quarantine_epoch);
@@ -132,14 +158,19 @@ impl BlockMap {
             .quarantined
             .get_mut(&block_id)
             .is_some_and(|workers| workers.remove(&worker_id));
-        if removed {
-            self.remove_quarantine_epoch_pair(worker_id, block_id);
-            if let Some(workers) = self.quarantined.get_mut(&block_id) {
-                if workers.is_empty() {
-                    self.quarantined.remove(&block_id);
-                }
-            }
+        if !removed {
+            return;
         }
+
+        if self
+            .quarantined
+            .get(&block_id)
+            .is_some_and(HashSet::is_empty)
+        {
+            self.quarantined.remove(&block_id);
+            self.decrement_quarantined_block_count(1);
+        }
+        self.remove_quarantine_epoch_pair(worker_id, block_id);
     }
 
     /// Marker-set count for the pair; 0 if never marked and no reconcile watches it.
@@ -218,32 +249,46 @@ impl BlockMap {
 
     /// Drop all markers of a removed worker.
     pub fn clear_worker_quarantine(&mut self, worker_id: u32) {
-        let removed_blocks: Vec<i64> = self
+        let removed_blocks: Vec<(i64, bool)> = self
             .quarantined
             .iter_mut()
-            .filter_map(|(block_id, workers)| workers.remove(&worker_id).then_some(*block_id))
+            .filter_map(|(block_id, workers)| {
+                workers
+                    .remove(&worker_id)
+                    .then_some((*block_id, workers.is_empty()))
+            })
             .collect();
+        let emptied_blocks = removed_blocks
+            .iter()
+            .filter(|(_, became_empty)| *became_empty)
+            .count();
         self.quarantined.retain(|_, workers| !workers.is_empty());
-        for block_id in removed_blocks {
+        self.decrement_quarantined_block_count(emptied_blocks);
+        for (block_id, _) in removed_blocks {
             self.remove_quarantine_epoch_pair(worker_id, block_id);
         }
     }
 
     /// Drop `worker_id`'s markers for blocks not in its full report `reported`.
     pub fn retain_worker_quarantine(&mut self, worker_id: u32, reported: &HashSet<i64>) {
-        let removed_blocks: Vec<i64> = self
+        let removed_blocks: Vec<(i64, bool)> = self
             .quarantined
             .iter_mut()
             .filter_map(|(block_id, workers)| {
                 if !reported.contains(block_id) && workers.remove(&worker_id) {
-                    Some(*block_id)
+                    Some((*block_id, workers.is_empty()))
                 } else {
                     None
                 }
             })
             .collect();
+        let emptied_blocks = removed_blocks
+            .iter()
+            .filter(|(_, became_empty)| *became_empty)
+            .count();
         self.quarantined.retain(|_, workers| !workers.is_empty());
-        for block_id in removed_blocks {
+        self.decrement_quarantined_block_count(emptied_blocks);
+        for (block_id, _) in removed_blocks {
             self.remove_quarantine_epoch_pair(worker_id, block_id);
         }
     }
@@ -500,5 +545,54 @@ mod tests {
         assert_eq!(map.quarantined_workers(7), vec![300]);
         assert!(map.quarantined_workers(8).is_empty());
         assert_eq!(map.quarantined_blocks(), vec![(7, vec![300])]);
+    }
+
+    #[test]
+    fn quarantine_block_count_tracks_marker_set_transitions() {
+        let mut map = BlockMap::new();
+        let count = map.quarantined_block_count();
+        let current = || count.load(Ordering::Acquire);
+
+        assert_eq!(current(), 0);
+        assert!(map.quarantine_block(200, 7));
+        assert_eq!(current(), 1, "the first worker marks a block");
+        assert!(!map.quarantine_block(200, 7));
+        assert_eq!(current(), 1, "duplicate pairs do not add blocks");
+        assert!(map.quarantine_block(300, 7));
+        assert_eq!(current(), 1, "one block still counts once");
+        assert!(map.quarantine_block(200, 8));
+        assert_eq!(current(), 2);
+
+        map.release_quarantine(200, 7);
+        assert_eq!(current(), 2, "another marker keeps block 7 counted");
+        map.release_quarantine(300, 7);
+        assert_eq!(current(), 1, "releasing the last marker decrements");
+        map.release_quarantine(300, 7);
+        assert_eq!(current(), 1, "duplicate releases do not decrement");
+
+        let mut delete = DeleteResult::default();
+        delete.blocks.insert(8, Vec::new());
+        map.remove_blocks(&delete);
+        assert_eq!(current(), 0, "block removal clears its marker set");
+
+        map.quarantine_block(200, 9);
+        map.quarantine_block(300, 9);
+        map.quarantine_block(200, 10);
+        assert_eq!(current(), 2);
+        map.clear_worker_quarantine(200);
+        assert_eq!(current(), 1, "only the emptied block-10 set disappears");
+        map.clear_worker_quarantine(300);
+        assert_eq!(current(), 0);
+
+        map.quarantine_block(400, 11);
+        map.quarantine_block(500, 11);
+        map.quarantine_block(400, 12);
+        assert_eq!(current(), 2);
+        map.retain_worker_quarantine(400, &HashSet::from([11]));
+        assert_eq!(current(), 1, "pruning worker 400 removes only block 12");
+        map.retain_worker_quarantine(500, &HashSet::new());
+        assert_eq!(current(), 1, "worker 400 still marks block 11");
+        map.retain_worker_quarantine(400, &HashSet::new());
+        assert_eq!(current(), 0);
     }
 }

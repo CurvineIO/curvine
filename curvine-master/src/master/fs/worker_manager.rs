@@ -28,6 +28,8 @@ use curvine_runtime::common::{ByteUnit, LocalTime};
 use log::{info, warn};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Formatter};
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 
 pub struct WorkerManager {
     pub(crate) worker_map: WorkerMap,
@@ -603,6 +605,10 @@ impl WorkerManager {
 
     pub fn quarantined_workers(&self, block_id: i64) -> Vec<u32> {
         self.block_map.quarantined_workers(block_id)
+    }
+
+    pub(crate) fn quarantined_block_count(&self) -> Arc<AtomicUsize> {
+        self.block_map.quarantined_block_count()
     }
 
     pub fn quarantined_blocks(&self) -> Vec<(i64, Vec<u32>)> {
