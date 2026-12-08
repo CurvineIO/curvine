@@ -9789,7 +9789,7 @@ mod tests {
             .unwrap();
 
         // An update must not reach the state creation forbids, from either
-        // side: the source cannot switch write type under an RW view, and the
+        // side: the source cannot switch write type under a view, and the
         // view cannot switch away from its source's.
         let source_fs = MountOptions::builder()
             .update(true)
@@ -9996,6 +9996,62 @@ mod tests {
             .rename("/view/g", "/other/g", RenameFlags::empty())
             .unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::CrossDevice));
+    }
+
+    #[test]
+    fn bind_read_only_view_still_requires_the_source_write_type() {
+        let fs = test_fs("bind-ro-write-type");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-ro-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        // Read-only with the source's write type is the supported view.
+        let ro_same = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadOnly)
+            .build();
+        mount_manager
+            .bind_mount("/view-ro", source_id, "", &ro_same)
+            .unwrap();
+
+        // Read-only does not relax the shared-inode write policy: a view that
+        // declares a different write type is still refused.
+        let ro_fs = MountOptions::builder()
+            .write_type(curvine_model::WriteType::FsMode)
+            .access_mode(curvine_model::AccessMode::ReadOnly)
+            .build();
+        let err = mount_manager
+            .bind_mount("/view-ro-fs", source_id, "", &ro_fs)
+            .unwrap_err();
+        assert!(err.to_string().contains("write type must match"), "{err}");
+        assert!(mount_manager
+            .get_mount_table()
+            .unwrap()
+            .iter()
+            .all(|m| m.cv_path != "/view-ro-fs"));
+
+        mount_manager.umount("/view-ro").unwrap();
+        mount_manager.umount("/data").unwrap();
     }
 
     #[tokio::test]

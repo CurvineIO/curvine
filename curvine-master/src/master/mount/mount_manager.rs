@@ -304,10 +304,10 @@ impl MountManager {
                 merged.ttl_action = source.ttl_action;
             }
         }
-        // Creation enforces that an RW view's write type matches its source.
-        // An update can reach the same forbidden state from either side (flip
-        // the view, or flip the source under an RW view), so re-check after
-        // the merge, before the table changes.
+        // Creation enforces that every view's write type matches its source,
+        // read-only included. An update can reach the same forbidden state
+        // from either side (flip the view, or flip the source under a view),
+        // so re-check after the merge, before the table changes.
         Self::check_bind_write_type(&self.mount_table, &merged)?;
 
         self.mount_table.update_mount(merged.clone())?;
@@ -348,9 +348,11 @@ impl MountManager {
         Ok(())
     }
 
-    /// Rejects a read/write bind view whose write type differs from its
-    /// source's. `merged` is either the updated view or the updated source
-    /// (whose dependent views are then checked).
+    /// Rejects any bind view whose write type differs from its source's,
+    /// read-only included: the view shares the source inode tree, so the
+    /// source's write-back/read-validity policy is the only correct one.
+    /// `merged` is either the updated view or the updated source (whose
+    /// dependent views are then checked).
     fn check_bind_write_type(mount_table: &MountTable, merged: &MountInfo) -> FsResult<()> {
         let incompatible =
             |view: &MountInfo, source: &MountInfo| view.write_type != source.write_type;
