@@ -54,6 +54,7 @@ rand = { workspace = true }
 parking_lot = { workspace = true }
 lru = { workspace = true }
 thiserror = { workspace = true }
+arc-swap = "1.7"
 
 [dev-dependencies]
 bincode = { workspace = true }
