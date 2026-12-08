@@ -104,6 +104,9 @@ impl BlockMap {
 
     /// The worker no longer holds a quarantined replica (deleted or finalized).
     pub fn release_quarantine(&mut self, worker_id: u32, block_id: i64) {
+        if self.quarantined.is_empty() {
+            return;
+        }
         if let Some(workers) = self.quarantined.get_mut(&block_id) {
             workers.remove(&worker_id);
             if workers.is_empty() {
