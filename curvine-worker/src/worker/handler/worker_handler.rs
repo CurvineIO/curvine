@@ -459,6 +459,7 @@ fn submit_task_kind(
     let kind = match TransferKindProto::from_i32(value) {
         Some(TransferKindProto::TransferLoad) => Some(TransferKind::Load),
         Some(TransferKindProto::TransferExport) => Some(TransferKind::Export),
+        Some(TransferKindProto::TransferResync) => Some(TransferKind::Resync),
         _ => None,
     };
     kind.filter(|kind| supported.contains(kind))

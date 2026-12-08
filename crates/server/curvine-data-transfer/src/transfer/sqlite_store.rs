@@ -1789,6 +1789,7 @@ fn transfer_kind_from_i32(value: i32) -> rusqlite::Result<TransferKind> {
     match value {
         1 => Ok(TransferKind::Load),
         2 => Ok(TransferKind::Export),
+        3 => Ok(TransferKind::Resync),
         _ => Err(rusqlite::Error::FromSqlConversionFailure(
             0,
             rusqlite::types::Type::Integer,
