@@ -71,6 +71,18 @@ impl InodeDir {
         self.children = detached.children;
     }
 
+    /// Installs the children a restore read for this empty directory, sorted by
+    /// name; see [`InodeChildren::from_sorted`]. Returns the child directories.
+    pub(crate) fn set_sorted_children(&mut self, mut children: Vec<InodeView>) -> Vec<InodePtr> {
+        debug_assert_eq!(self.children_len(), 0);
+        for child in &mut children {
+            child.set_parent_id(self.id);
+        }
+        let (children, dirs) = InodeChildren::from_sorted(children);
+        self.children = children;
+        dirs
+    }
+
     pub fn new(id: i64, time: i64) -> Self {
         Self {
             id,
