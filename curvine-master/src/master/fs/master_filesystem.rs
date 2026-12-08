@@ -848,6 +848,13 @@ impl MasterFilesystem {
         overwrite: bool,
     ) -> FsResult<RestoredTrashEntry> {
         let mut fs_dir = self.fs_dir.write();
+        // Resolve the effective destination (explicit `dst` or the trashed
+        // entry's origin) before moving anything. An overwrite restore into a
+        // subdirectory view's source root would replace the inode the view
+        // shares while its UFS path still names the old objects.
+        let effective_dst = fs_dir.restore_dst(path.as_ref(), dst)?;
+        let (canonical_dst, _) = self.canonical_for(&effective_dst)?;
+        self.reject_bind_source_mutation(&canonical_dst)?;
         let restored = fs_dir.restore_trash(path.as_ref(), dst, overwrite)?;
         drop(fs_dir);
 
@@ -1035,14 +1042,26 @@ impl MasterFilesystem {
         self.reject_bind_root_mutation(dst)?;
         let src_inp = self.resolve_path(&fs_dir, src)?;
         let dst_inp = self.resolve_path(&fs_dir, dst)?;
-        self.reject_bind_source_mutation(src_inp.canonical_path())?;
-        self.reject_bind_source_mutation(dst_inp.canonical_path())?;
 
         Self::check_not_reserved_path(src_inp.path())?;
         Self::check_not_reserved_path(dst_inp.path())?;
 
         let src_canonical = src_inp.canonical_path();
         let dst_canonical = dst_inp.canonical_path();
+
+        if src_inp.is_root() {
+            return err_box!("Cannot rename root path");
+        }
+
+        // A same-path rename is a no-op even when the path is a view source
+        // root, so answer it before the source guard.
+        if src_canonical == dst_canonical {
+            return Ok(false);
+        }
+
+        self.reject_bind_source_mutation(src_canonical)?;
+        self.reject_bind_source_mutation(dst_canonical)?;
+
         let src_mid = self.mount_table.covering_mount_id(src_canonical)?;
         let dst_mid = self.mount_table.covering_mount_id(dst_canonical)?;
         if src_mid != dst_mid {
@@ -1051,14 +1070,6 @@ impl MasterFilesystem {
                 src_inp.path(),
                 dst_inp.path()
             )));
-        }
-
-        if src_inp.is_root() {
-            return err_box!("Cannot rename root path");
-        }
-
-        if src_canonical == dst_canonical {
-            return Ok(false);
         }
 
         // dst cannot be in the src directory, /a/b -> /a/b/c is not allowed (POSIX EINVAL).
@@ -1675,7 +1686,7 @@ impl MasterFilesystem {
     fn reject_bind_source_mutation(&self, canonical_path: &str) -> FsResult<()> {
         if let Some(view_path) = self.mount_table.bind_view_source_ancestor(canonical_path)? {
             return err_box!(
-                "{} is the source of bind view {}; unmount the view first",
+                "{} is, or contains, the source of bind view {}; unmount the view first",
                 canonical_path,
                 view_path
             );
@@ -9879,9 +9890,14 @@ mod tests {
             .bind_mount("/view", source_id, "ds", &view_opts)
             .unwrap();
 
+        // A same-path rename is a no-op even for a view source root (S1).
+        assert!(!fs
+            .rename("/data/ds", "/data/ds", RenameFlags::empty())
+            .unwrap());
+
         let err = fs.delete("/data/ds", true).unwrap_err();
         assert!(
-            err.to_string().contains("is the source of bind view /view"),
+            err.to_string().contains("source of bind view /view"),
             "{err}"
         );
         assert!(fs.exists("/data/ds").unwrap());
@@ -9889,14 +9905,14 @@ mod tests {
             .rename("/data/ds", "/data/ds2", RenameFlags::empty())
             .unwrap_err();
         assert!(
-            err.to_string().contains("is the source of bind view /view"),
+            err.to_string().contains("source of bind view /view"),
             "{err}"
         );
         let err = fs
             .rename("/data", "/data2", RenameFlags::empty())
             .unwrap_err();
         assert!(
-            err.to_string().contains("is the source of bind view /view"),
+            err.to_string().contains("source of bind view /view"),
             "{err}"
         );
 
@@ -9922,6 +9938,99 @@ mod tests {
         assert!(fs.file_status("/data/ds").is_err());
 
         mount_manager.umount("/root-view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn trash_restore_cannot_replace_a_bind_source_root() {
+        let fs = test_fs_with_trash("bind-trash-source");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-trash-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mount_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &mount_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        fs.mkdir("/data/ds", true).unwrap();
+        fs.create("/data/ds/keep", true).unwrap();
+        let source_id_before = fs.file_status("/data/ds").unwrap().id;
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+
+        // A restore *inside* the source root is not the source root itself.
+        fs.mkdir("/elsewhere/child", true).unwrap();
+        fs.delete_with_mode("/elsewhere/child", true, DeleteMode::Default)
+            .unwrap();
+        let child_entry = fs
+            .list_trash()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.origin == "/elsewhere/child")
+            .unwrap();
+        let restored_child = fs
+            .restore_trash(&child_entry.path, Some("/data/ds/restored-child"), false)
+            .unwrap();
+        assert_eq!(restored_child.dst, "/data/ds/restored-child");
+
+        fs.mkdir("/elsewhere/replacement", true).unwrap();
+        fs.delete_with_mode("/elsewhere/replacement", true, DeleteMode::Default)
+            .unwrap();
+        let entry = fs
+            .list_trash()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.origin == "/elsewhere/replacement")
+            .unwrap();
+
+        let err = fs
+            .restore_trash(&entry.path, Some("/data/ds"), true)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("source of bind view /view"),
+            "{err}"
+        );
+        assert_eq!(fs.file_status("/data/ds").unwrap().id, source_id_before);
+        assert!(fs.exists("/data/ds/keep").unwrap());
+        assert!(fs
+            .list_trash()
+            .unwrap()
+            .iter()
+            .any(|trashed| trashed.path == entry.path));
+
+        // Once the view is gone, the same overwrite restore is allowed and
+        // replaces the old source root. Empty it first: rename-with-replace
+        // does not overwrite a non-empty directory.
+        mount_manager.umount("/view").unwrap();
+        fs.delete("/data/ds/keep", true).unwrap();
+        fs.delete("/data/ds/restored-child", true).unwrap();
+        let restored = fs
+            .restore_trash(&entry.path, Some("/data/ds"), true)
+            .unwrap();
+        assert_eq!(restored.dst, "/data/ds");
+        assert_ne!(fs.file_status("/data/ds").unwrap().id, source_id_before);
+        assert!(!fs.exists("/data/ds/keep").unwrap());
+
         mount_manager.umount("/data").unwrap();
     }
 

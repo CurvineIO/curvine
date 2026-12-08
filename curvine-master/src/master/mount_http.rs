@@ -68,8 +68,9 @@ pub struct MountBody {
     pub auto_cache: Option<bool>,
     /// Cache lifetime in milliseconds; 0 means no expiry (service default).
     pub ttl_ms: Option<i64>,
-    /// When set, create a bind view on this existing Curvine mount path
-    /// instead of mounting a new UFS. `ufs_path` must be empty.
+    /// When set, create a bind view on this existing Curvine mount root or a
+    /// directory below it instead of mounting a new UFS. `ufs_path` must be
+    /// empty.
     #[serde(default)]
     pub bind_source: Option<String>,
 }

@@ -86,6 +86,7 @@ mod mount_integration_tests {
                 auto_cache: true,
                 access_mode: curvine_model::AccessMode::ReadOnly,
                 write_cache: false,
+                bind_of: None,
                 bind_sub_path: None,
             };
 
@@ -278,6 +279,7 @@ mod mount_integration_tests {
                     auto_cache: true,
                     access_mode: curvine_model::AccessMode::ReadOnly,
                     write_cache: false,
+                    bind_of: None,
                     bind_sub_path: None,
                 };
 
@@ -422,6 +424,7 @@ mod mount_integration_tests {
                 auto_cache: true,
                 access_mode: curvine_model::AccessMode::ReadOnly,
                 write_cache: false,
+                bind_of: None,
                 bind_sub_path: None,
             };
 
@@ -475,6 +478,7 @@ mod mount_integration_tests {
                 auto_cache: true,
                 access_mode: curvine_model::AccessMode::ReadOnly,
                 write_cache: false,
+                bind_of: None,
                 bind_sub_path: None,
             };
 

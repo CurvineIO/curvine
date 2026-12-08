@@ -64,6 +64,15 @@ fn bind_view_applied(
     applied.bind_of == Some(source_mount_id)
         && applied.bind_sub_path.as_deref().unwrap_or_default() == expected_sub_path
 }
+
+/// Report what the post-bind cleanup actually achieved. A failed unmount must
+/// not be described as "unmounted": the unexpected root view is still live.
+fn bind_cleanup_status(cleanup: &FsResult<UnMountResponse>) -> String {
+    match cleanup {
+        Ok(_) => "it has been unmounted".to_string(),
+        Err(err) => format!("the root view may still be mounted; unmount it manually: {err}"),
+    }
+}
 const FOLLOWER_RPC_DEADLINE_FRACTION: u32 = 2;
 const FOLLOWER_RPC_MAX_BUDGET: Duration = Duration::from_secs(1);
 const FOLLOWER_PEER_COOLDOWN: Duration = Duration::from_secs(5);
@@ -1057,12 +1066,12 @@ impl FsClient {
         {
             Ok(table) => table,
             Err(err) => {
-                let _ = self.umount(cv_path).await;
+                let cleanup = self.umount(cv_path).await;
                 return err_box!(
-                    "bind view {} was created but its mount record could not be verified: {}; \
-                     it has been unmounted",
+                    "bind view {} was created but its mount record could not be verified: {}; {}",
                     cv_path.path(),
-                    err
+                    err,
+                    bind_cleanup_status(&cleanup)
                 );
             }
         };
@@ -1071,21 +1080,22 @@ impl FsClient {
             .iter()
             .find(|info| info.cv_path == cv_path.path())
         else {
-            let _ = self.umount(cv_path).await;
+            let cleanup = self.umount(cv_path).await;
             return err_box!(
-                "bind view {} was created but is missing from the master mount table; \
-                 it has been unmounted",
-                cv_path.path()
+                "bind view {} was created but is missing from the master mount table; {}",
+                cv_path.path(),
+                bind_cleanup_status(&cleanup)
             );
         };
         let applied_sub_path = applied.bind_sub_path.as_deref().unwrap_or_default();
         if !bind_view_applied(applied, source_mount_id, &expected_sub_path) {
-            let _ = self.umount(cv_path).await;
+            let cleanup = self.umount(cv_path).await;
             return err_box!(
-                "the master did not apply bind_sub_path (expected {:?}, got {:?}); \
+                "the master did not apply bind_sub_path (expected {:?}, got {:?}); {}; \
                  upgrade the master before creating subdirectory bind views",
                 expected_sub_path,
-                applied_sub_path
+                applied_sub_path,
+                bind_cleanup_status(&cleanup)
             );
         }
         Ok(rep)
@@ -2536,6 +2546,18 @@ mod tests {
         // thread to avoid Tokio's blocking-shutdown panic.
         drop(keep_context_runtimes);
         drop(runtime);
+    }
+
+    #[test]
+    fn bind_view_verification_reports_whether_cleanup_removed_the_root_view() {
+        let unmounted: FsResult<UnMountResponse> = Ok(UnMountResponse::default());
+        assert_eq!(bind_cleanup_status(&unmounted), "it has been unmounted");
+
+        let still_mounted: FsResult<UnMountResponse> =
+            Err(FsError::invalid_argument("unmount failed"));
+        let text = bind_cleanup_status(&still_mounted);
+        assert!(text.contains("may still be mounted"), "{text}");
+        assert!(text.contains("unmount failed"), "{text}");
     }
 
     #[test]
