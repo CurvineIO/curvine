@@ -840,19 +840,15 @@ impl<T: FileSystem> FuseSession<T> {
 
     async fn persist_inner(&self, mnts: Vec<FuseMnt>, enabled: bool) -> CommonResult<()> {
         let file = self.state_file();
-        let result = self.persist_to(&file, mnts, enabled).await;
-        if result.is_err() {
-            // The successor never started, so the file it would have consumed
-            // is dead weight in a shared (often tmpfs) state_dir: remove the
-            // file this persist created. A missing file means the failure
-            // happened before creation.
-            discard_state_file(&file, "failed persist");
-        }
-        result
+        persist_state_file(&file, |writer| self.persist_to(writer, mnts, enabled)).await
     }
 
-    async fn persist_to(&self, file: &str, mnts: Vec<FuseMnt>, enabled: bool) -> CommonResult<()> {
-        let mut writer = StateWriter::create_private(file)?;
+    async fn persist_to(
+        &self,
+        mut writer: StateWriter,
+        mnts: Vec<FuseMnt>,
+        enabled: bool,
+    ) -> CommonResult<()> {
         let ts = TimeSpent::new();
         info!("persist: task started, path={}", writer.path());
 
@@ -1001,6 +997,27 @@ impl<T: FileSystem> FuseSession<T> {
     }
 }
 
+/// Writes a reload state file and removes it again if the write fails.
+///
+/// Only a file created here may be removed here: a creation error (including
+/// the exclusive create refusing a name that already exists) propagates as-is
+/// and the cleanup never runs, so a preexisting file that this persist does not
+/// own survives.
+async fn persist_state_file<F, Fut>(file: &str, write: F) -> CommonResult<()>
+where
+    F: FnOnce(StateWriter) -> Fut,
+    Fut: std::future::Future<Output = CommonResult<()>>,
+{
+    let writer = StateWriter::create_private(file)?;
+    let result = write(writer).await;
+    if result.is_err() {
+        // The successor never started, so the file it would have consumed is
+        // dead weight in a shared (often tmpfs) state_dir: remove it.
+        discard_state_file(file, "failed persist");
+    }
+    result
+}
+
 /// Removes a leftover state file, tolerating an absent one.
 fn discard_state_file(file: &str, context: &str) {
     match std::fs::remove_file(file) {
@@ -1012,7 +1029,9 @@ fn discard_state_file(file: &str, context: &str) {
 
 #[cfg(test)]
 mod discard_state_file_tests {
-    use super::discard_state_file;
+    use super::{discard_state_file, persist_state_file};
+    use std::cell::Cell;
+    use std::path::Path;
 
     fn unique_temp_path() -> String {
         let dir = std::env::temp_dir();
@@ -1031,14 +1050,73 @@ mod discard_state_file_tests {
 
         discard_state_file(&path, "test");
 
-        assert!(!std::path::Path::new(&path).exists());
+        assert!(!Path::new(&path).exists());
     }
 
     #[test]
     fn a_missing_file_is_not_an_error() {
         let path = unique_temp_path();
         discard_state_file(&path, "test"); // must not panic
-        assert!(!std::path::Path::new(&path).exists());
+        assert!(!Path::new(&path).exists());
+    }
+
+    // A persist that fails after creating the file owns that file: remove it.
+    #[tokio::test]
+    async fn a_post_creation_persist_failure_removes_the_new_file() {
+        let path = unique_temp_path();
+
+        let result = persist_state_file(&path, |mut writer| async move {
+            writer.write_all(b"partial")?;
+            Err(std::io::Error::other("persist body failed").into())
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert!(
+            !Path::new(&path).exists(),
+            "a failed persist must remove the file it created"
+        );
+    }
+
+    // The successor consumes the file, so a successful persist keeps it until
+    // the successor's restore finishes with it.
+    #[tokio::test]
+    async fn a_successful_persist_keeps_the_state_file() {
+        let path = unique_temp_path();
+
+        persist_state_file(&path, |mut writer| async move {
+            writer.write_all(b"state")?;
+            Ok(())
+        })
+        .await
+        .expect("persist must succeed");
+
+        assert!(Path::new(&path).exists());
+        discard_state_file(&path, "test cleanup");
+    }
+
+    // Creation failed, so this persist created nothing: an existing file with
+    // that name belongs to someone else and must survive.
+    #[tokio::test]
+    async fn a_creation_failure_preserves_a_preexisting_file() {
+        let path = unique_temp_path();
+        std::fs::write(&path, b"preexisting").unwrap();
+        let body_ran = Cell::new(false);
+
+        let result = persist_state_file(&path, |_writer| {
+            body_ran.set(true);
+            async move { Ok(()) }
+        })
+        .await;
+
+        assert!(result.is_err(), "exclusive creation must refuse the name");
+        assert!(!body_ran.get(), "the write body must not run");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"preexisting",
+            "a file this persist did not create must not be removed"
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 }
 
