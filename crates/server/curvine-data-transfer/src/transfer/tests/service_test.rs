@@ -449,8 +449,8 @@ fn batch_hint_rpc_shares_a_manifest_and_rejects_stale_or_invalid_hints() {
     }
     store.request_cancel(&job.job_id, 1, 5000).unwrap();
     store.advance(2).unwrap();
-    let work = store.claim(60000, 3).unwrap();
+    let work = store.claim(60000, 3, 2).unwrap();
     assert_eq!(work.len(), 1);
     assert_eq!(work[0].job.target_path, "/cache/one");
-    assert!(store.claim(60000, 3).unwrap().is_empty());
+    assert!(store.claim(60000, 3, 2).unwrap().is_empty());
 }

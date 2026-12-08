@@ -278,20 +278,21 @@ where
             .store
             .load_batches()
             .ok_or_else(|| FsError::common("missing batch Load store"))?;
-        self.store_call(|| batches.advance(self.conf.max_executing_transfers()))?;
+        let advanced = self.store_call(|| batches.advance(self.conf.max_executing_transfers()))?;
         let Ok(workers) = self.cache.live_workers_for_task(TransferKind::Load) else {
-            return Ok(false);
+            return Ok(advanced);
         };
         if workers.is_empty() {
-            return Ok(false);
+            return Ok(advanced);
         }
         let files = self.store_call(|| {
             batches.claim(
                 duration_ms(self.conf.lease_timeout),
                 self.conf.task_max_retries.saturating_add(1),
+                self.conf.worker_dispatch_concurrency(),
             )
         })?;
-        let busy = !files.is_empty();
+        let busy = advanced || !files.is_empty();
         stream::iter(files)
             .for_each_concurrent(self.conf.worker_dispatch_concurrency(), |file| {
                 let worker = self.choose_worker(&workers);
@@ -323,51 +324,70 @@ where
         file: super::BatchFile,
         worker: WorkerInfo,
     ) -> FsResult<()> {
-        let plan = self.planner.plan_batch_file(&file.job).await?;
-        if plan.skipped_files == 1 {
-            return self.store_call(|| batches.skipped(file.id, plan.skipped_size));
-        }
-        let task = plan
-            .tasks
-            .first()
-            .ok_or_else(|| FsError::common("batch Load file has no planned task"))?;
-        let build = self.planner.prepare_task_payload(&file.job)?;
-        let request = build(&TaskDispatchContext {
-            task,
-            worker: &worker,
-            attempt_id: file.attempt,
-            now_ms: now_ms(),
-            report_endpoints: &self.report_endpoints,
-        })?;
-        let client = self.factory.get_worker_client(&worker.address).await?;
+        let prepare = async {
+            let plan = self.planner.plan_batch_file(&file.job).await?;
+            if plan.skipped_files == 1 {
+                self.store_call(|| batches.skipped(file.id, file.attempt, plan.skipped_size))?;
+                return Ok(None);
+            }
+            let task = plan
+                .tasks
+                .first()
+                .ok_or_else(|| FsError::common("batch Load file has no planned task"))?;
+            let build = self.planner.prepare_task_payload(&file.job)?;
+            let request = build(&TaskDispatchContext {
+                task,
+                worker: &worker,
+                attempt_id: file.attempt,
+                now_ms: now_ms(),
+                report_endpoints: &self.report_endpoints,
+            })?;
+            let client = self.factory.get_worker_client(&worker.address).await?;
+            Ok::<_, FsError>(Some((client, request, plan.total_size)))
+        };
+        let prepared = prepare_with_lease(prepare, self.conf.lease_timeout, || {
+            self.store_call(|| {
+                batches.renew_preparation(
+                    file.id,
+                    file.attempt,
+                    duration_ms(self.conf.lease_timeout),
+                )
+            })
+        })
+        .await?;
+        let Some((client, request, total_size)) = prepared else {
+            return Ok(());
+        };
         if !self.store_call(|| {
             batches.start_file(
                 file.id,
                 file.attempt,
-                plan.total_size,
+                total_size,
                 worker.worker_id(),
                 worker.worker_session_id.clone(),
+                duration_ms(self.conf.lease_timeout),
             )
         })? {
             return Ok(());
         }
-        let reply = client.submit_task_response(request).await?;
-        if !reply.accepted.unwrap_or(true) {
-            if reply.unsupported_kind.unwrap_or(false) {
-                self.cache.reject_worker_kind(
-                    worker.worker_id(),
-                    &worker.worker_session_id,
-                    TransferKind::Load,
-                );
-            }
-            self.store_call(|| {
-                batches.defer(
-                    file.id,
-                    file.attempt,
-                    reply.reject_reason.unwrap_or_default(),
-                    reply.retryable.unwrap_or(false),
-                )
-            })?;
+        let reply = client.submit_task_response(request).await;
+        if reply
+            .as_ref()
+            .is_ok_and(|r| r.accepted == Some(false) && r.unsupported_kind == Some(true))
+        {
+            self.cache.reject_worker_kind(
+                worker.worker_id(),
+                &worker.worker_session_id,
+                TransferKind::Load,
+            );
+        }
+        // A failed rejection update may itself have committed. Leave recovery to
+        // the lease instead of retrying it as a different (non-backpressure) error.
+        if let Err(err) = self.store_call(|| file.finish_submission(batches, reply)) {
+            warn!(
+                "could not record batch Load submit result for file {}: {}",
+                file.id, err
+            );
         }
         Ok(())
     }
@@ -1818,6 +1838,25 @@ fn planning_should_continue(state: TransferState, cancel_requested: bool) -> boo
     state == TransferState::Planning && !cancel_requested
 }
 
+async fn prepare_with_lease<T>(
+    prepare: impl std::future::Future<Output = FsResult<Option<T>>>,
+    lease: Duration,
+    renew: impl Fn() -> FsResult<bool>,
+) -> FsResult<Option<T>> {
+    tokio::pin!(prepare);
+    let interval = planning_renew_interval(lease);
+    loop {
+        tokio::select! {
+            result = &mut prepare => return result,
+            _ = tokio::time::sleep(interval) => {
+                if !renew()? {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
 fn planning_renew_interval(lease_timeout: Duration) -> Duration {
     // Renew at a third of the lease. Do not round up to seconds: a configured
     // subsecond lease must be renewed before it expires.
@@ -2657,6 +2696,36 @@ mod tests {
         assert!(!planning_should_continue(TransferState::Planning, true));
         assert!(!planning_should_continue(TransferState::Canceling, false));
         assert!(!planning_should_continue(TransferState::Running, false));
+    }
+
+    #[tokio::test]
+    async fn slow_batch_preparation_renews_and_stops_on_lost_ownership() {
+        // The planner can finish only after its lease has been renewed twice.
+        let (tx, mut rx) = tokio::sync::watch::channel(0);
+        let prepare = async {
+            rx.wait_for(|count| *count >= 2).await.unwrap();
+            Ok(Some(42))
+        };
+        let lease = Duration::from_millis(30);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            prepare_with_lease(prepare, lease, || {
+                tx.send_modify(|count| *count += 1);
+                Ok(true)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, Some(42));
+        let lost = tokio::time::timeout(
+            Duration::from_secs(2),
+            prepare_with_lease::<i32>(std::future::pending(), lease, || Ok(false)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(lost.is_none());
     }
 
     #[test]

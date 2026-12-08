@@ -312,7 +312,9 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 
 [transfer]
 # Standalone PostgreSQL only. Enable on Transfer servers and auto-cache clients
-# for immutable UFS inputs. Both sizes count files.
+# for immutable UFS inputs. Upgrade all Transfer endpoints before enabling it:
+# replay and retry of newly stored batch manifests require a batch-aware reader.
+# Both sizes count files.
 # enable_batch_load = false
 # batch_size = 256
 # client_batch_size = 32

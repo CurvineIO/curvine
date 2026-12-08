@@ -26,6 +26,34 @@ pub struct BatchFile {
     pub job: TransferJobRecord,
 }
 
+impl BatchFile {
+    /// Once START_FILE commits, only a definite rejection can requeue the copy.
+    pub fn finish_submission(
+        &self,
+        store: &dyn LoadBatchStore,
+        result: FsResult<curvine_proto::SubmitTaskResponse>,
+    ) -> FsResult<()> {
+        match result {
+            Ok(reply) if !reply.accepted.unwrap_or(true) => store.defer(
+                self.id,
+                self.attempt,
+                reply.reject_reason.unwrap_or_default(),
+                reply.retryable.unwrap_or(false),
+            ),
+            Err(err) => {
+                log::warn!(
+                    "ambiguous batch Load submit for file {} attempt {}: {}",
+                    self.id,
+                    self.attempt,
+                    err
+                );
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+        }
+    }
+}
+
 pub trait LoadBatchStore: Send + Sync {
     /// Probe without creating any tables when disabled. Existing tables let an
     /// upgraded standalone server drain work after admission is turned off.
@@ -37,8 +65,9 @@ pub trait LoadBatchStore: Send + Sync {
         size: usize,
         cold: bool,
     ) -> FsResult<TransferJobRecord>;
-    fn advance(&self, max_jobs: u64) -> FsResult<()>;
-    fn claim(&self, lease_ms: i64, max_attempts: usize) -> FsResult<Vec<BatchFile>>;
+    fn advance(&self, max_jobs: u64) -> FsResult<bool>;
+    fn claim(&self, lease_ms: i64, max_attempts: usize, limit: usize) -> FsResult<Vec<BatchFile>>;
+    fn renew_preparation(&self, id: i64, attempt: u64, lease_ms: i64) -> FsResult<bool>;
     fn start_file(
         &self,
         id: i64,
@@ -46,13 +75,14 @@ pub trait LoadBatchStore: Send + Sync {
         total_bytes: i64,
         worker: u32,
         session: String,
+        lease_ms: i64,
     ) -> FsResult<bool>;
     fn complete_files(
         &self,
         successes: Vec<(String, i64)>,
     ) -> FsResult<std::collections::HashSet<String>>;
     fn report(&self, report: TransferTaskReport) -> FsResult<bool>;
-    fn skipped(&self, id: i64, bytes: i64) -> FsResult<()>;
+    fn skipped(&self, id: i64, attempt: u64, bytes: i64) -> FsResult<()>;
     fn defer(&self, id: i64, attempt: u64, message: String, backpressure: bool) -> FsResult<()>;
 }
 

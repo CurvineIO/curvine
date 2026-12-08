@@ -241,11 +241,19 @@ impl super::LoadBatchStore for AsyncPostgresWorker {
     ) -> FsResult<TransferJobRecord> {
         self.call(move |s| s.admit(job, files, size, cold))
     }
-    fn advance(&self, max_jobs: u64) -> FsResult<()> {
+    fn advance(&self, max_jobs: u64) -> FsResult<bool> {
         self.call(move |s| s.advance(max_jobs))
     }
-    fn claim(&self, lease_ms: i64, max_attempts: usize) -> FsResult<Vec<super::BatchFile>> {
-        self.call(move |s| s.claim(lease_ms, max_attempts))
+    fn claim(
+        &self,
+        lease_ms: i64,
+        max_attempts: usize,
+        limit: usize,
+    ) -> FsResult<Vec<super::BatchFile>> {
+        self.call(move |s| s.claim(lease_ms, max_attempts, limit))
+    }
+    fn renew_preparation(&self, id: i64, attempt: u64, lease_ms: i64) -> FsResult<bool> {
+        self.call(move |s| s.renew_preparation(id, attempt, lease_ms))
     }
     fn start_file(
         &self,
@@ -254,8 +262,11 @@ impl super::LoadBatchStore for AsyncPostgresWorker {
         total_bytes: i64,
         worker: u32,
         session: String,
+        lease_ms: i64,
     ) -> FsResult<bool> {
-        self.call(move |store| store.start_file(id, attempt, total_bytes, worker, session))
+        self.call(move |store| {
+            store.start_file(id, attempt, total_bytes, worker, session, lease_ms)
+        })
     }
     fn complete_files(
         &self,
@@ -266,8 +277,8 @@ impl super::LoadBatchStore for AsyncPostgresWorker {
     fn report(&self, report: TransferTaskReport) -> FsResult<bool> {
         self.call(move |s| s.report(report))
     }
-    fn skipped(&self, id: i64, bytes: i64) -> FsResult<()> {
-        self.call(move |s| s.skipped(id, bytes))
+    fn skipped(&self, id: i64, attempt: u64, bytes: i64) -> FsResult<()> {
+        self.call(move |s| s.skipped(id, attempt, bytes))
     }
     fn defer(&self, id: i64, attempt: u64, message: String, backpressure: bool) -> FsResult<()> {
         self.call(move |s| s.defer(id, attempt, message, backpressure))

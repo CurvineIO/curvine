@@ -815,15 +815,15 @@ fn postgres_batch_load_claim_replay_and_shared_cancel() {
     let (first, second) = std::thread::scope(|scope| {
         let first = scope.spawn(|| {
             barrier.wait();
-            a.claim(60000, 3).unwrap()
+            a.claim(60000, 3, 8).unwrap()
         });
         barrier.wait();
-        (b.claim(60000, 3).unwrap(), first.join().unwrap())
+        (b.claim(60000, 3, 8).unwrap(), first.join().unwrap())
     });
     let mut sizes = [first.len(), second.len()];
     sizes.sort();
     assert_eq!(sizes, [1, 2]);
-    assert!(b.claim(60000, 3).unwrap().is_empty());
+    assert!(b.claim(60000, 3, 8).unwrap().is_empty());
     assert_ne!(first[0].id, second[0].id);
     assert!(a.request_cancel(&parent.job_id, 1, 1000).unwrap());
     a.advance(8).unwrap();
@@ -833,14 +833,21 @@ fn postgres_batch_load_claim_replay_and_shared_cancel() {
         .find(|f| f.job.target_path == paths[0].1)
         .unwrap();
     assert!(a
-        .start_file(shared.id, shared.attempt, 123, 7, "worker-session".into())
+        .start_file(
+            shared.id,
+            shared.attempt,
+            123,
+            7,
+            "worker-session".into(),
+            60000
+        )
         .unwrap());
     let mut c = admin_client(&url).unwrap();
     c.batch_execute(
         "update transfer_load_batches set ready_at=now(); update transfer_load_files set due=now()",
     )
     .unwrap();
-    let takeover = b.claim(60000, 3).unwrap();
+    let takeover = b.claim(60000, 3, 8).unwrap();
     assert_eq!(takeover.len(), 1);
     assert_eq!(takeover[0].id, shared.id);
     let report = TransferTaskReport {
@@ -919,17 +926,17 @@ fn postgres_batch_load_retries_backpressure_and_freezes_a_canceled_run() {
     };
     let cold = submit("cold-first");
     pg.advance(2).unwrap();
-    let one = pg.claim(60000, 1).unwrap().pop().unwrap();
+    let one = pg.claim(60000, 1, 8).unwrap().pop().unwrap();
     pg.defer(one.id, one.attempt, "queue full".into(), true)
         .unwrap();
     expire(&mut db);
-    let retry = pg.claim(60000, 1).unwrap().pop().unwrap();
+    let retry = pg.claim(60000, 1, 8).unwrap().pop().unwrap();
     assert!(retry.attempt > one.attempt);
     assert!(!pg
-        .start_file(one.id, one.attempt, 50, 3, "stale".into())
+        .start_file(one.id, one.attempt, 50, 3, "stale".into(), 60000)
         .unwrap());
     assert!(pg
-        .start_file(retry.id, retry.attempt, 50, 3, "live".into())
+        .start_file(retry.id, retry.attempt, 50, 3, "live".into(), 60000)
         .unwrap());
 
     let manifest = submit("prewarm-second");
@@ -965,9 +972,9 @@ fn postgres_batch_load_retries_backpressure_and_freezes_a_canceled_run() {
     // A later cache miss represents fresh demand, even for an identical path.
     let later = submit("after-eviction");
     pg.advance(2).unwrap();
-    let new = pg.claim(60000, 1).unwrap().pop().unwrap();
+    let new = pg.claim(60000, 1, 8).unwrap().pop().unwrap();
     assert_ne!(new.id, one.id);
-    pg.start_file(new.id, new.attempt, 50, 3, "live".into())
+    pg.start_file(new.id, new.attempt, 50, 3, "live".into(), 60000)
         .unwrap();
     pg.request_cancel(&later.job_id, 1, 1001).unwrap();
     pg.advance(2).unwrap();
@@ -980,5 +987,219 @@ fn postgres_batch_load_retries_backpressure_and_freezes_a_canceled_run() {
     assert_eq!(
         pg.get_transfer(&later.job_id).unwrap().unwrap().state,
         TransferState::Canceled
+    );
+}
+
+fn batch_manifest(id: &str, names: &[&str]) -> (TransferJobRecord, Vec<(String, String)>) {
+    let mut job = transfer_job(id, "/cache");
+    job.source_path = "file:///root".into();
+    let cmd = curvine_model::TransferCommand {
+        source_path: job.source_path.clone(),
+        target_path: job.target_path.clone(),
+        submitter: job.submitter.clone(),
+        client_request_id: job.client_request_id.clone(),
+        files: names.iter().map(|n| n.to_string()).collect(),
+        ..Default::default()
+    };
+    job.command_json = serde_json::to_string(&cmd).unwrap();
+    let paths = names
+        .iter()
+        .map(|n| (format!("file:///root/{n}"), format!("/cache/{n}")))
+        .collect();
+    (job, paths)
+}
+
+#[test]
+fn postgres_batch_preparation_lease_fences_expiry_and_takeover() {
+    use curvine_data_transfer::transfer::LoadBatchStore;
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let a = PostgresTransferStore::open(&url).unwrap();
+    let b = PostgresTransferStore::open(&url).unwrap();
+    a.configure(true).unwrap();
+    let (job, paths) = batch_manifest("lease", &["a", "b"]);
+    a.admit(job, paths, 2, false).unwrap();
+    assert!(a.advance(1).unwrap());
+    let first = a.claim(60000, 2, 1).unwrap().pop().unwrap();
+    let mut db = admin_client(&url).unwrap();
+    let due = |db: &mut postgres::Client| -> i64 {
+        db.query_one(
+            "select (extract(epoch from due)*1000000)::bigint from transfer_load_files where id=$1",
+            &[&first.id],
+        )
+        .unwrap()
+        .get(0)
+    };
+    let original_due = due(&mut db);
+    assert!(a
+        .renew_preparation(first.id, first.attempt, 120000)
+        .unwrap());
+    assert!(due(&mut db) > original_due);
+    let sibling = b.claim(240000, 2, 2).unwrap().pop().unwrap();
+    assert_ne!(sibling.id, first.id);
+    assert_eq!(sibling.attempt, 1);
+    // The sibling's longer lease must not postpone recovery of the first file.
+    assert!(db.query_one("select b.ready_at=f.due from transfer_load_files f join transfer_load_batches b on b.id=f.batch_id where f.id=$1",
+        &[&first.id]).unwrap().get::<_, bool>(0));
+    assert!(b.claim(60000, 2, 1).unwrap().is_empty());
+    db.execute(
+        "update transfer_load_files set due=now() where id=$1",
+        &[&first.id],
+    )
+    .unwrap();
+    db.batch_execute("update transfer_load_batches set ready_at=now()")
+        .unwrap();
+    assert!(!a.renew_preparation(first.id, first.attempt, 60000).unwrap());
+    assert!(!a
+        .start_file(first.id, first.attempt, 4, 1, "old".into(), 60000)
+        .unwrap());
+    a.skipped(first.id, first.attempt, 4).unwrap();
+    let replacement = b.claim(60000, 2, 1).unwrap().pop().unwrap();
+    assert_eq!(replacement.id, first.id);
+    assert_eq!(replacement.attempt, first.attempt + 1);
+    assert!(!a.renew_preparation(first.id, first.attempt, 60000).unwrap());
+    a.skipped(first.id, first.attempt, 4).unwrap();
+    assert!(b
+        .start_file(first.id, replacement.attempt, 4, 2, "new".into(), 60000)
+        .unwrap());
+}
+
+#[test]
+fn postgres_batch_lost_submit_reply_preserves_worker_progress() {
+    use curvine_data_transfer::transfer::LoadBatchStore;
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let a = PostgresTransferStore::open(&url).unwrap();
+    let b = PostgresTransferStore::open(&url).unwrap();
+    a.configure(true).unwrap();
+    let (job, paths) = batch_manifest("lost-reply", &["a"]);
+    let job = a.admit(job, paths, 1, true).unwrap();
+    a.advance(1).unwrap();
+    let file = a.claim(60000, 1, 1).unwrap().pop().unwrap();
+    assert!(a
+        .start_file(file.id, file.attempt, 4, 7, "worker".into(), 60000)
+        .unwrap());
+    // The worker accepted the request. Only the RPC response was lost.
+    file.finish_submission(&a, Err(curvine_error::FsError::common("connection reset")))
+        .unwrap();
+    let (observer, paths) = batch_manifest("joined", &["a"]);
+    b.admit(observer, paths, 1, false).unwrap();
+    assert!(b.advance(2).unwrap());
+    assert!(
+        b.claim(60000, 1, 1).unwrap().is_empty(),
+        "joining an active file is progress without new dispatch"
+    );
+    let mut report = TransferTaskReport {
+        job_id: file.job.job_id.clone(),
+        task_id: format!("{}_task_0", file.job.job_id),
+        run_id: 1,
+        attempt_id: file.attempt,
+        worker_id: 7,
+        worker_session_id: "worker".into(),
+        state: TransferTaskState::Running,
+        progress: TransferProgress {
+            loaded_size: 2,
+            ..Default::default()
+        },
+        now_ms: 10,
+        stale_deadline_at: 120010,
+        result_inline: None,
+        result_ref: None,
+        result_size: None,
+    };
+    assert!(b.report(report.clone()).unwrap());
+    let mut db = admin_client(&url).unwrap();
+    let row = db
+        .query_one(
+            "select state,tries,dispatch_seq,bytes from transfer_load_files where id=$1",
+            &[&file.id],
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            row.get::<_, i32>(0),
+            row.get::<_, i64>(1),
+            row.get::<_, i64>(2),
+            row.get::<_, i64>(3)
+        ),
+        (2, 1, 1, 2)
+    );
+    assert!(b.claim(60000, 1, 1).unwrap().is_empty());
+    report.state = TransferTaskState::Completed;
+    report.progress.loaded_size = 4;
+    assert!(a.report(report).unwrap());
+    db.batch_execute("update transfer_load_runs set next_check=now()")
+        .unwrap();
+    assert!(b.advance(2).unwrap());
+    assert!(b.advance(2).unwrap());
+    assert_eq!(
+        b.get_transfer(&job.job_id).unwrap().unwrap().state,
+        TransferState::Completed
+    );
+    assert!(!b.advance(1).unwrap());
+}
+
+#[test]
+fn postgres_batch_manifest_survives_page_consumption_restart_and_retry() {
+    use curvine_data_transfer::transfer::LoadBatchStore;
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let a = PostgresTransferStore::open(&url).unwrap();
+    a.configure(true).unwrap();
+    let (input, paths) = batch_manifest("replay", &["b", "a"]);
+    let job = a.admit(input.clone(), paths.clone(), 1, false).unwrap();
+    assert!(a.advance(1).unwrap());
+    assert!(a.advance(1).unwrap());
+    let mut db = admin_client(&url).unwrap();
+    assert_eq!(
+        db.query_one("select count(*) from transfer_load_pages", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        0
+    );
+    drop(a);
+    let b = PostgresTransferStore::open(&url).unwrap();
+    assert!(b.configure(false).unwrap());
+    assert_eq!(
+        b.admit(input.clone(), paths, 1, false).unwrap().job_id,
+        job.job_id
+    );
+    let (changed, paths) = batch_manifest("replay", &["a", "b"]);
+    assert!(b.admit(changed, paths, 1, false).is_err());
+    for _ in 0..2 {
+        let file = b.claim(60000, 2, 1).unwrap().pop().unwrap();
+        b.complete_files(vec![(file.job.job_id, 4)]).unwrap();
+        db.batch_execute("update transfer_load_runs set next_check=now()")
+            .unwrap();
+        assert!(b.advance(1).unwrap());
+    }
+    let row = db.query_one("select record_json::json->>'command_json',spec_blob from transfer_jobs where job_id=$1", &[&job.job_id]).unwrap();
+    assert_eq!(row.get::<_, String>(0), "");
+    assert_eq!(row.get::<_, Vec<u8>>(1), input.command_json.as_bytes());
+    // A replay through the currently disabled admission path must still see the exact command.
+    assert_eq!(
+        b.create_or_get_by_request_id_checked(input.clone())
+            .unwrap()
+            .job_id,
+        job.job_id
+    );
+    let svc = TransferService::new(Arc::new(b));
+    assert_eq!(
+        svc.get_transfer(&job.job_id).unwrap().command_json,
+        input.command_json
+    );
+    let retry = svc.retry_transfer(&job.job_id).unwrap();
+    let cmd: curvine_model::TransferCommand = serde_json::from_str(&retry.command_json).unwrap();
+    assert_eq!(cmd.files, ["b", "a"]);
+    assert_ne!(retry.client_request_id, job.client_request_id);
+    // Rows admitted by the previous version embedded the command in record_json.
+    db.execute("update transfer_jobs set record_json=jsonb_set(record_json::jsonb,'{command_json}',to_jsonb($2::text))::text, spec_version=0, spec_blob='' where job_id=$1",
+        &[&job.job_id, &input.command_json]).unwrap();
+    assert_eq!(
+        svc.get_transfer(&job.job_id).unwrap().command_json,
+        input.command_json
     );
 }

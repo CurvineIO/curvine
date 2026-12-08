@@ -22,7 +22,7 @@ insert into transfer_load_pages(job_id, files, priority_at)
 select $1, p::jsonb, now()-case when $3 then interval '1 second' else interval '0' end from unnest($2::text[]) as p";
 
 pub(super) const ADMIT_PENDING: &str = "
-select j.record_json, j.spec_version, j.spec_blob from transfer_load_runs r join transfer_jobs j using(job_id)
+select j.record_json from transfer_load_runs r join transfer_jobs j using(job_id)
 where j.state=1 and (select count(*) from transfer_jobs where state in (2,3,4,5)) < $1
 order by j.created_at, j.job_id limit 1 for update of j";
 
@@ -79,18 +79,27 @@ and exists(select 1 from transfer_load_files f where f.batch_id=b.id and f.state
 order by b.ready_at, b.id limit 1 for update of b skip locked";
 
 pub(super) const CLAIM_FILES: &str = "
+with claimed as (
+    select x.id from transfer_load_files x where x.batch_id=$1 and x.state in (1,2) and x.due<=now()
+    and exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id) where m.file_id=x.id and j.state=4)
+    order by x.id limit $4 for update of x)
 update transfer_load_files f set
 state=case when tries >= $3 then 4 else 2 end, tries=least(tries+1, $3), dispatch_seq=dispatch_seq+case when tries >= $3 then 0 else 1 end,
 message=case when tries >= $3 and message='' then 'batch Load retry limit reached' else message end,
-due=now()+$2::bigint*interval '1 millisecond'
-where batch_id=$1 and state in (1,2) and due<=now()
-and exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id) where m.file_id=f.id and j.state=4)
+due=clock_timestamp()+$2::bigint*interval '1 millisecond'
+where f.id in (select id from claimed)
 returning id, source, target, dispatch_seq, state, report_key";
+
+pub(super) const RENEW_PREPARATION: &str = "
+update transfer_load_files set due=clock_timestamp()+$3::bigint*interval '1 millisecond'
+where id=$1 and dispatch_seq=$2 and state=2 and due>clock_timestamp()
+and exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id)
+           where m.file_id=$1 and j.state=4 and not j.cancel_requested)";
 
 pub(super) const START_FILE: &str =
     "
-update transfer_load_files f set total_bytes=$3, worker_id=$4, worker_session=$5
-where id=$1 and dispatch_seq=$2 and state=2 and exists(
+update transfer_load_files f set total_bytes=$3, worker_id=$4, worker_session=$5, due=clock_timestamp()+$6::bigint*interval '1 millisecond'
+where id=$1 and dispatch_seq=$2 and state=2 and due>clock_timestamp() and exists(
     select 1 from transfer_load_members m join transfer_jobs j using(job_id)
     where m.file_id=f.id and j.state=4 and not j.cancel_requested order by j.job_id limit 1 for share of j)";
 
@@ -103,7 +112,7 @@ pub(super) const RENEW_FILE: &str = "
 update transfer_load_files set due=greatest(due, now()+$2::bigint*interval '1 millisecond'), bytes=greatest(bytes, $3) where id=$1 and state=2 and dispatch_seq=$4";
 
 pub(super) const SKIP_FILE: &str = "
-update transfer_load_files set state=3, skipped=(worker_session=''), bytes=$2, total_bytes=$2 where id=$1 and state in (1,2)";
+update transfer_load_files set state=3, skipped=(worker_session=''), bytes=$2, total_bytes=$2 where id=$1 and state=2 and dispatch_seq=$3 and due>clock_timestamp()";
 
 pub(super) const LOCK_BATCH: &str = "
 select b.id from transfer_load_batches b join transfer_load_files f on f.batch_id=b.id where f.id=$1 for update of b";
@@ -113,7 +122,7 @@ update transfer_load_files set state=1, tries=tries-$4::bigint, due=now()+interv
 where id=$1 and state=2 and dispatch_seq=$2 returning batch_id";
 
 pub(super) const NEXT_SUMMARY: &str = "
-select j.record_json, j.spec_version, j.spec_blob from transfer_load_runs r join transfer_jobs j using(job_id)
+select j.record_json from transfer_load_runs r join transfer_jobs j using(job_id)
 where j.state in (4,5) and r.next_check <= now()
 order by j.cancel_requested desc, r.next_check, j.job_id limit 1 for update of j skip locked";
 
@@ -157,7 +166,10 @@ pub(super) const HAS_PENDING: &str =
 
 pub(super) const INSERT_BATCH: &str = "insert into transfer_load_batches(template,ready_at) values($1,$2::text::timestamptz) returning id";
 
-pub(super) const LEASE_BATCH: &str = "update transfer_load_batches set ready_at=now()+$2::bigint*interval '1 millisecond' where id=$1";
+pub(super) const RESCHEDULE_BATCH: &str = "
+update transfer_load_batches set ready_at=coalesce(
+    (select min(due) from transfer_load_files where batch_id=$1 and state in (1,2)),
+    now()+$2::bigint*interval '1 millisecond') where id=$1";
 
 pub(super) const LOCK_COMPLETIONS: &str =
     "select id from transfer_load_files where report_key=any($1) order by id for update";

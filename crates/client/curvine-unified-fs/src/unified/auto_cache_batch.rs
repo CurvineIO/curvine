@@ -100,14 +100,8 @@ pub(super) fn start(
             fs.fs_context().clone_runtime().spawn(async move {
                 let _slot = slot;
                 let time = TimeSpent::new();
-                if let Some(max_items) = supported {
-                    for chunk in hints.chunks(max_items) {
-                        flush(&fs, &client, chunk).await;
-                    }
-                } else {
-                    for hint in &hints {
-                        legacy_hint(&fs, &client, &hint.permit.path).await;
-                    }
+                for chunk in hints.chunks(supported.unwrap_or(limit)) {
+                    flush(&fs, &client, chunk, supported.is_some()).await;
                 }
                 fs.metrics
                     .metadata_operation_duration
@@ -119,9 +113,9 @@ pub(super) fn start(
     Ok(tx)
 }
 
-async fn legacy_hint(fs: &UnifiedFileSystem, client: &TransferClient, path: &str) {
+async fn legacy_hint(fs: &UnifiedFileSystem, client: &TransferClient, path: &Path) {
     let result = async {
-        let command = fs.cache_transfer_command(&Path::from_str(path)?).await?;
+        let command = fs.cache_transfer_command(path).await?;
         submit_transfer_with_backoff(client, command).await
     }
     .await;
@@ -141,25 +135,56 @@ async fn mount_for_hint(fs: &UnifiedFileSystem, hint: &Hint) -> FsResult<Arc<Mou
         .ok_or_else(|| FsError::common("no mount for Load hint"))
 }
 
-async fn flush(fs: &UnifiedFileSystem, client: &TransferClient, hints: &[Hint]) {
+enum HintRoute {
+    Legacy(Path),
+    Batch(String),
+}
+
+fn addressed_path(mount: &MountValue, path: &Path) -> FsResult<Path> {
+    if path.is_cv() {
+        Ok(path.clone())
+    } else {
+        Ok(mount.get_cv_path(path)?)
+    }
+}
+
+fn route_hint(mount: &MountValue, path: &Path, supported: bool) -> FsResult<HintRoute> {
+    if !supported || mount.info.bind_of.is_some() {
+        Ok(HintRoute::Legacy(addressed_path(mount, path)?))
+    } else {
+        let source = if path.is_cv() {
+            mount.get_ufs_path(path)?
+        } else {
+            path.clone()
+        };
+        Ok(HintRoute::Batch(source.clone_uri()))
+    }
+}
+
+async fn flush(fs: &UnifiedFileSystem, client: &TransferClient, hints: &[Hint], supported: bool) {
     let mut groups: HashMap<String, (Arc<MountValue>, Vec<String>)> = HashMap::new();
     for hint in hints {
-        let result = async {
+        let result: FsResult<()> = async {
             let mount = mount_for_hint(fs, hint).await?;
-            let key = mount
-                .info
-                .load_hint_fingerprint()
-                .map_err(|_| FsError::common("invalid mount configuration"))?;
-            Ok::<_, FsError>((key, mount))
+            match route_hint(&mount, &Path::from_str(&hint.permit.path)?, supported)? {
+                HintRoute::Legacy(addressed) => legacy_hint(fs, client, &addressed).await,
+                HintRoute::Batch(source) => {
+                    let key = mount
+                        .info
+                        .load_hint_fingerprint()
+                        .map_err(|_| FsError::common("invalid mount configuration"))?;
+                    groups
+                        .entry(key)
+                        .or_insert_with(|| (mount, Vec::new()))
+                        .1
+                        .push(source);
+                }
+            }
+            Ok(())
         }
         .await;
-        match result {
-            Ok((key, mount)) => groups
-                .entry(key)
-                .or_insert_with(|| (mount, Vec::new()))
-                .1
-                .push(hint.permit.path.clone()),
-            Err(err) => warn!("cannot resolve auto-cache hint: {}", err),
+        if let Err(err) = result {
+            warn!("cannot submit auto-cache hint: {}", err);
         }
     }
     for (fingerprint, (mount, paths)) in groups {
@@ -184,7 +209,7 @@ async fn flush(fs: &UnifiedFileSystem, client: &TransferClient, hints: &[Hint]) 
                 continue;
             }
             if bytes.saturating_add(cost) > LOAD_HINT_BYTES {
-                submit_group(fs, client, req).await;
+                submit_group(fs, client, &mount, req).await;
                 req = base.clone();
                 req.request_id = Utils::uuid();
                 bytes = overhead;
@@ -193,7 +218,7 @@ async fn flush(fs: &UnifiedFileSystem, client: &TransferClient, hints: &[Hint]) 
             req.sources.push(path);
         }
         if !req.sources.is_empty() {
-            submit_group(fs, client, req).await;
+            submit_group(fs, client, &mount, req).await;
         }
     }
 }
@@ -201,6 +226,7 @@ async fn flush(fs: &UnifiedFileSystem, client: &TransferClient, hints: &[Hint]) 
 async fn submit_group(
     fs: &UnifiedFileSystem,
     client: &TransferClient,
+    mount: &MountValue,
     mut req: SubmitLoadHintsRequest,
 ) {
     for attempt in 0..TRANSFER_SUBMIT_MAX_ATTEMPTS {
@@ -239,7 +265,13 @@ async fn submit_group(
             {
                 // The connector can select an older endpoint after the probe.
                 for path in &req.sources {
-                    legacy_hint(fs, client, path).await;
+                    match Path::from_str(path)
+                        .map_err(FsError::from)
+                        .and_then(|source| addressed_path(mount, &source))
+                    {
+                        Ok(addressed) => legacy_hint(fs, client, &addressed).await,
+                        Err(err) => warn!("cannot resolve legacy Load hint {}: {}", path, err),
+                    }
                 }
                 return;
             }
@@ -260,6 +292,73 @@ async fn submit_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bind_view_fallback_preserves_the_addressed_path_and_policy() {
+        use curvine_runtime::runtime::AsyncRuntime;
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.client.mount_update_ttl_ms = 60_000;
+        let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+        let name = Utils::uuid();
+        let file = std::env::temp_dir().join(&name);
+        std::fs::write(&file, b"a").unwrap();
+        let source_mount = MountInfo {
+            mount_id: 7,
+            cv_path: "/cache".into(),
+            ufs_path: format!("file://{}", file.parent().unwrap().display()),
+            ..Default::default()
+        };
+        let view = MountValue::new(MountInfo {
+            mount_id: 8,
+            cv_path: "/read-view".into(),
+            bind_of: Some(7),
+            ttl_ms: 1234,
+            replicas: Some(2),
+            ..source_mount.clone()
+        })
+        .unwrap();
+        fs.mount_cache.insert_mount_for_test(source_mount).unwrap();
+        fs.mount_cache
+            .insert_mount_for_test(view.info.clone())
+            .unwrap();
+        let ufs = format!("file://{}", file.display());
+        let cv = format!("/read-view/{name}");
+        for supported in [true, false] {
+            for input in [&cv, &ufs] {
+                let HintRoute::Legacy(addressed) =
+                    route_hint(&view, &Path::from_str(input).unwrap(), supported).unwrap()
+                else {
+                    panic!("bind views must use the addressed legacy command")
+                };
+                let cmd = rt.block_on(fs.cache_transfer_command(&addressed)).unwrap();
+                assert_eq!(cmd.source_path, ufs);
+                assert_eq!(cmd.target_path, format!("/cache/{name}"));
+                assert_eq!((cmd.ttl_ms(), cmd.replicas()), (Some(1234), Some(2)));
+            }
+        }
+        std::fs::remove_file(file).unwrap();
+        let ordinary = MountValue::new(MountInfo {
+            cv_path: "/cache".into(),
+            ufs_path: "s3://bucket/data".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        for input in ["/cache/a", "s3://bucket/data/a"] {
+            let HintRoute::Batch(source) =
+                route_hint(&ordinary, &Path::from_str(input).unwrap(), true).unwrap()
+            else {
+                panic!("ordinary mount can batch")
+            };
+            assert_eq!(source, "s3://bucket/data/a");
+            let HintRoute::Legacy(addressed) =
+                route_hint(&ordinary, &Path::from_str(&source).unwrap(), false).unwrap()
+            else {
+                panic!("unsupported endpoint requires fallback")
+            };
+            assert_eq!(addressed.path(), "/cache/a");
+        }
+    }
+
     #[tokio::test]
     async fn singleton_flushes_and_full_window_preserves_tail_and_permits() {
         let pending = AsyncCachePending::new(4, 1);

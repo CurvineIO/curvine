@@ -23,6 +23,7 @@ use curvine_model::{TransferCommand, TransferProgress};
 // expired job while a batch run owns it. Public job rows still enforce legacy
 // target conflicts and participate in status, listing and capacity accounting.
 const BATCH_OWNER: &str = "curvine:batch-load";
+pub(super) const MANIFEST_VERSION: u32 = 1;
 const SCHEMA: &str = include_str!("postgres_batch_load.sql");
 
 fn scope(job: &TransferJobRecord, command: &TransferCommand) -> FsResult<String> {
@@ -152,9 +153,21 @@ impl LoadBatchStore for PostgresTransferStore {
         job.owner = BATCH_OWNER.to_owned();
         job.lease_expire_at = i64::MAX;
         command.files.clear();
-        let mut template = job.clone();
-        template.command_json = serde_json::to_string(&command).map_err(json_err)?;
-        let template = serde_json::to_string(&template).map_err(json_err)?;
+        let mut stored = job.clone();
+        let original = std::mem::replace(
+            &mut stored.command_json,
+            serde_json::to_string(&command).map_err(json_err)?,
+        );
+        let template = serde_json::to_string(&stored).map_err(json_err)?;
+        // Keep exact replay bytes outside the mutable public metadata. Jobs
+        // supplied with their own opaque spec retain the original encoding.
+        if stored.spec_version == 0 && stored.spec_blob.is_empty() {
+            stored.command_json.clear();
+            stored.spec_version = MANIFEST_VERSION;
+            stored.spec_blob = original.into_bytes();
+        } else {
+            stored.command_json = original;
+        }
         // Store bounded input pages atomically with admission. Planning can
         // then advance any page independently without rescanning the manifest.
         let pages = encode_pages(&files, size)?;
@@ -187,7 +200,7 @@ impl LoadBatchStore for PostgresTransferStore {
                     )));
                 }
             }
-            insert_job(tx, &job)?;
+            insert_job(tx, &stored)?;
             tx.execute(sql::INSERT_RUN, &[&job.job_id, &domain, &template])
                 .map_err(postgres_err)?;
             tx.execute(sql::INSERT_PAGES, &[&job.job_id, &pages, &cold])
@@ -196,7 +209,7 @@ impl LoadBatchStore for PostgresTransferStore {
         })
     }
 
-    fn advance(&self, max_jobs: u64) -> FsResult<()> {
+    fn advance(&self, max_jobs: u64) -> FsResult<bool> {
         // Observe before taking the admission gate. Claim, dispatch and result
         // reporting never require that global row.
         let pending = self
@@ -204,24 +217,26 @@ impl LoadBatchStore for PostgresTransferStore {
             .query_opt(sql::HAS_PENDING, &[])
             .map_err(postgres_err)?
             .is_some();
+        let mut progressed = false;
         if pending {
-            self.transaction(|tx| {
+            progressed = self.transaction(|tx| {
                 lock_submission_gate(tx)?;
                 let selected = tx
                     .query_opt(sql::ADMIT_PENDING, &[&db_u64(max_jobs)?])
                     .map_err(postgres_err)?;
                 if let Some(row) = selected {
-                    let mut job = job_from_row(&row)?;
+                    let mut job = job_metadata(&row)?;
                     job.state = TransferState::Running;
                     job.updated_at = curvine_runtime::common::LocalTime::mills() as i64;
                     update_job(tx, &job)?;
+                    return Ok(true);
                 }
-                Ok(())
+                Ok(false)
             })?;
         }
-        self.transaction(|tx| {
+        progressed |= self.transaction(|tx| {
             let Some(row) = tx.query_opt(sql::NEXT_PAGE, &[]).map_err(postgres_err)? else {
-                return Ok(());
+                return Ok(false);
             };
             let page: i64 = row.get(0);
             let job: String = row.get(1);
@@ -245,9 +260,9 @@ impl LoadBatchStore for PostgresTransferStore {
                 .map_err(postgres_err)?;
             tx.execute("delete from transfer_load_pages where id=$1", &[&page])
                 .map_err(postgres_err)?;
-            Ok(())
+            Ok(true)
         })?;
-        self.refresh_batch_summary()?;
+        progressed |= self.refresh_batch_summary()?;
         // A busy scheduler can dispatch many batches per second. Pay the cost
         // of scanning retained terminal rows once a minute across all replicas.
         let gc_due = self
@@ -255,7 +270,7 @@ impl LoadBatchStore for PostgresTransferStore {
             .execute(sql::CLAIM_GC, &[])
             .map_err(postgres_err)?;
         if gc_due == 0 {
-            return Ok(());
+            return Ok(progressed);
         }
         self.transaction(|tx| {
             // Membership publication also locks its file. Recheck demand in a
@@ -275,23 +290,29 @@ impl LoadBatchStore for PostgresTransferStore {
         self.conn()?
             .execute(sql::DELETE_EMPTY_BATCHES, &[])
             .map_err(postgres_err)?;
-        Ok(())
+        Ok(progressed)
     }
 
-    fn claim(&self, lease_ms: i64, max_attempts: usize) -> FsResult<Vec<BatchFile>> {
+    fn claim(&self, lease_ms: i64, max_attempts: usize, limit: usize) -> FsResult<Vec<BatchFile>> {
         self.transaction(|tx| {
             let Some(row) = tx.query_opt(sql::CLAIM_BATCH, &[]).map_err(postgres_err)? else {
                 return Ok(Vec::new());
             };
             let group: i64 = row.get(0);
             let template: TransferJobRecord = serde_json::from_str(row.get(1)).map_err(json_err)?;
-            tx.execute(sql::LEASE_BATCH, &[&group, &lease_ms])
-                .map_err(postgres_err)?;
             let rows = tx
                 .query(
                     sql::CLAIM_FILES,
-                    &[&group, &lease_ms, &db_limit(max_attempts.max(1))?],
+                    &[
+                        &group,
+                        &lease_ms,
+                        &db_limit(max_attempts.max(1))?,
+                        &db_limit(limit)?,
+                    ],
                 )
+                .map_err(postgres_err)?;
+            // A partial claim can leave both unclaimed siblings and older leases.
+            tx.execute(sql::RESCHEDULE_BATCH, &[&group, &lease_ms])
                 .map_err(postgres_err)?;
             let mut result = Vec::new();
             for row in rows {
@@ -319,6 +340,13 @@ impl LoadBatchStore for PostgresTransferStore {
         })
     }
 
+    fn renew_preparation(&self, id: i64, attempt: u64, lease_ms: i64) -> FsResult<bool> {
+        self.conn()?
+            .execute(sql::RENEW_PREPARATION, &[&id, &db_u64(attempt)?, &lease_ms])
+            .map(|count| count == 1)
+            .map_err(postgres_err)
+    }
+
     fn start_file(
         &self,
         id: i64,
@@ -326,6 +354,7 @@ impl LoadBatchStore for PostgresTransferStore {
         total_bytes: i64,
         worker: u32,
         session: String,
+        lease_ms: i64,
     ) -> FsResult<bool> {
         let started = self
             .conn()?
@@ -337,6 +366,7 @@ impl LoadBatchStore for PostgresTransferStore {
                     &total_bytes,
                     &i64::from(worker),
                     &session,
+                    &lease_ms,
                 ],
             )
             .map_err(postgres_err)?;
@@ -409,9 +439,9 @@ impl LoadBatchStore for PostgresTransferStore {
         Ok(true)
     }
 
-    fn skipped(&self, id: i64, bytes: i64) -> FsResult<()> {
+    fn skipped(&self, id: i64, attempt: u64, bytes: i64) -> FsResult<()> {
         self.conn()?
-            .execute(sql::SKIP_FILE, &[&id, &bytes])
+            .execute(sql::SKIP_FILE, &[&id, &bytes, &db_u64(attempt)?])
             .map_err(postgres_err)?;
         Ok(())
     }
@@ -439,12 +469,12 @@ impl LoadBatchStore for PostgresTransferStore {
 }
 
 impl PostgresTransferStore {
-    fn refresh_batch_summary(&self) -> FsResult<()> {
+    fn refresh_batch_summary(&self) -> FsResult<bool> {
         self.transaction(|tx| {
             let Some(row) = tx.query_opt(sql::NEXT_SUMMARY, &[]).map_err(postgres_err)? else {
-                return Ok(());
+                return Ok(false);
             };
-            let mut job = job_from_row(&row)?;
+            let mut job = job_metadata(&row)?;
             let previous_summary = job.summary.clone();
             let r = tx
                 .query_one(sql::RUN_TOTALS, &[&job.job_id])
@@ -482,14 +512,15 @@ impl PostgresTransferStore {
                 job.owner.clear();
                 job.summary.message = format!("batch Load {:?}; {failed} failed", job.state);
             }
-            if job.state.is_terminal() || job.summary != previous_summary {
+            let changed = job.state.is_terminal() || job.summary != previous_summary;
+            if changed {
                 job.updated_at = curvine_runtime::common::LocalTime::mills() as i64;
                 job.summary.update_time = job.updated_at;
                 update_job(tx, &job)?;
             }
             tx.execute(sql::NEXT_CHECK, &[&job.job_id])
                 .map_err(postgres_err)?;
-            Ok(())
+            Ok(changed)
         })
     }
 

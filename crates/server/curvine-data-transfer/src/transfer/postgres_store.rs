@@ -622,11 +622,15 @@ fn select_job_by_id_for_update(
     conn: &mut impl GenericClient,
     job_id: &str,
 ) -> FsResult<Option<TransferJobRecord>> {
-    select_job(
-        conn,
-        "select record_json, spec_version, spec_blob from transfer_jobs where job_id = $1 for update",
+    // Mutations only need the fields stored in record_json. Keep the immutable
+    // batch command in its dedicated column when updating the record.
+    conn.query_opt(
+        "select record_json from transfer_jobs where job_id = $1 for update",
         &[&job_id],
     )
+    .map_err(postgres_err)?
+    .map(|row| job_metadata(&row))
+    .transpose()
 }
 
 fn select_job_by_request(
@@ -816,14 +820,26 @@ fn count_rows(
         .map_err(|_| FsError::common("Transfer store returned a negative row count"))
 }
 
+fn job_metadata(row: &Row) -> FsResult<TransferJobRecord> {
+    let value: &str = row.try_get(0).map_err(postgres_err)?;
+    serde_json::from_str(value).map_err(json_err)
+}
+
 // The dedicated columns are authoritative, even after a legacy writer updates JSON.
 fn job_from_row(row: &Row) -> FsResult<TransferJobRecord> {
-    let value: &str = row.try_get(0).map_err(postgres_err)?;
-    let mut job: TransferJobRecord = serde_json::from_str(value).map_err(json_err)?;
+    let mut job = job_metadata(row)?;
     let version: i64 = row.try_get(1).map_err(postgres_err)?;
     job.spec_version = u32::try_from(version)
         .map_err(|_| FsError::common("Invalid PostgreSQL transfer job spec version"))?;
     job.spec_blob = row.try_get(2).map_err(postgres_err)?;
+    if job.job_id.starts_with(super::BATCH_RUN_PREFIX)
+        && job.command_json.is_empty()
+        && job.spec_version == batch::MANIFEST_VERSION
+    {
+        job.command_json = String::from_utf8(std::mem::take(&mut job.spec_blob))
+            .map_err(|_| FsError::common("invalid batch Load command encoding"))?;
+        job.spec_version = 0;
+    }
     Ok(job)
 }
 
