@@ -808,10 +808,10 @@ where
             }
             batches += 1;
             if batches >= MAX_DISPATCH_BATCHES_PER_PASS {
-                // Yield to the next tick without a Dispatching->Running->Dispatching
-                // round trip per pass: the job keeps its fenced lease and the next
-                // tick picks the dispatch path up again.
-                return Ok(());
+                // Stop this pass. The job must leave Dispatching before the
+                // next tick can re-acquire it: only Running and Canceling are
+                // picked up while the lease is valid.
+                break;
             }
         }
 
