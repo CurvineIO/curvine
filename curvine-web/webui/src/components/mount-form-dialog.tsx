@@ -179,7 +179,7 @@ const INITIAL: FormState = {
   // `cv mount --write-type` defaults to fs_mode.
   writeType: 'FsMode',
   accessMode: 'ReadOnly',
-  ttl: '7d',
+  ttl: '60d',
   blockSize: '',
   replicas: '',
   storageType: '',

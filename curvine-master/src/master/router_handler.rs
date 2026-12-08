@@ -846,7 +846,7 @@ fn free_cache_mode(
 /// (`cv mount --update`).
 ///
 /// For a new mount, optional fields left absent keep the `cv mount` defaults
-/// (7d TTL, fs mode, read-only, auto-cache on). For an update, absent
+/// (60d TTL, fs mode, read-only, auto-cache on). For an update, absent
 /// optional fields keep the stored mount's values, and the stored UFS path and
 /// write type are never changed.
 #[derive(Deserialize)]
@@ -1741,7 +1741,7 @@ worker_num{tag=\"lost\"} 1
     fn mount_options_defaults_match_cli_command() {
         let opts = mount_options(&mount_request("/mnt", "file:///tmp/mnt"));
         assert!(!opts.update);
-        assert_eq!(opts.ttl_ms, Some(7 * 24 * 3600 * 1000));
+        assert_eq!(opts.ttl_ms, Some(60 * 24 * 3600 * 1000));
         // `cv mount --write-type` defaults to fs_mode, not the model builder's
         // CacheMode fallback.
         assert_eq!(opts.write_type, WriteType::FsMode);

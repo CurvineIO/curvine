@@ -555,10 +555,10 @@ pub struct MountOptionsBuilder {
 impl MountOptionsBuilder {
     /// Cache lifetime a new mount gets when the caller does not provide one.
     ///
-    /// This is the single Rust definition of the 7d default; the CLI relies on
+    /// This is the single Rust definition of the 60d default; the CLI relies on
     /// it for new mounts, and `--update` clears it through
     /// [`Self::update_only_explicit`] so the stored lifetime is preserved.
-    pub const DEFAULT_TTL_MS: i64 = 7 * DurationUnit::DAY as i64;
+    pub const DEFAULT_TTL_MS: i64 = 60 * DurationUnit::DAY as i64;
 
     pub fn new() -> Self {
         Self {
@@ -928,7 +928,7 @@ mod tests {
         };
 
         // An update that omits the TTL must keep the existing lifetime instead
-        // of resetting it to the builder default (7d).
+        // of resetting it to the builder default (60d).
         let merged = info.clone().merge_with(
             MountOptions::builder()
                 .update(true)

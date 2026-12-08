@@ -27,7 +27,7 @@ import java.util.Objects;
 
 /** Immutable request for creating or updating a Curvine UFS mount. */
 public final class MountRequest {
-    private static final long DEFAULT_TTL_MS = 7L * 24L * 60L * 60L * 1000L;
+    private static final long DEFAULT_TTL_MS = 60L * 24L * 60L * 60L * 1000L;
 
     private final String ufsPath;
     private final String cvPath;

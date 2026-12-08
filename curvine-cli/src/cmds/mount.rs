@@ -67,7 +67,7 @@ pub struct MountCommand {
     read_verify_ufs: Option<bool>,
 
     /// Lifetime of cached data, such as 1h or 7d. 0 means cached data never expires.
-    /// Independent of --auto-cache. Default for new mounts: 7d. Omitted when used with --update.
+    /// Independent of --auto-cache. Default for new mounts: 60d. Omitted when used with --update.
     #[arg(long)]
     ttl_ms: Option<String>,
 
@@ -535,7 +535,7 @@ impl MountCommand {
             .map(WriteType::try_from)
             .transpose()?;
         // `--ttl-ms` only shapes the lifetime that is actually sent; when it is
-        // omitted a new mount keeps the builder default (7d) and an update keeps
+        // omitted a new mount keeps the builder default (60d) and an update keeps
         // the stored lifetime.
         let ttl_ms = self
             .ttl_ms
@@ -826,6 +826,11 @@ mod tests {
         assert_eq!(
             opts.ttl_ms,
             Some(curvine_model::MountOptionsBuilder::DEFAULT_TTL_MS)
+        );
+        assert_eq!(
+            opts.ttl_ms,
+            Some(60 * 24 * 60 * 60 * 1000),
+            "new mounts default to a 60-day cache lifetime"
         );
         // The default write type is fs_mode, so the derived action is Free.
         assert_eq!(opts.ttl_action, Some(TtlAction::Free));

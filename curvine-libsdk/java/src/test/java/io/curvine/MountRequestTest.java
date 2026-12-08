@@ -35,7 +35,7 @@ public class MountRequestTest {
         Assert.assertEquals("oss://bucket/data", request.getUfsPath());
         Assert.assertEquals("/data", request.getCvPath());
         Assert.assertFalse(request.getOptions().getUpdate());
-        Assert.assertEquals(7L * 24L * 60L * 60L * 1000L, request.getOptions().getTtlMs());
+        Assert.assertEquals(60L * 24L * 60L * 60L * 1000L, request.getOptions().getTtlMs());
         Assert.assertEquals(
                 TtlActionProto.TTL_ACTION_PROTO_DELETE, request.getOptions().getTtlAction());
         Assert.assertFalse(request.getOptions().getReadVerifyUfs());
