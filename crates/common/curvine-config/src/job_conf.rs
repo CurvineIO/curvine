@@ -161,8 +161,8 @@ pub struct JobConf {
     //
     // These multiply: one object holds about
     // `load_parallel_streams * ufs_read_concurrent * ufs_read_chunk_size` bytes
-    // of in-flight read buffers (8 * 4 * 2 MiB = 64 MiB with the defaults), and a
-    // worker holds `worker_max_concurrent_tasks` of them (6.4 GiB at 100). Size
+    // of in-flight read buffers (16 * 4 * 4 MiB = 256 MiB with the defaults), and a
+    // worker holds `worker_max_concurrent_tasks` of them (25.6 GiB at 100). Size
     // `[worker] transfer_blocking_threads` and the worker memory limit for that
     // product before raising them; the failure mode of overshooting is a worker
     // OOM, not a slow load. (The 58 TB VAE run used 4 MiB * 8 * 8 streams.)
@@ -175,19 +175,22 @@ pub struct JobConf {
 }
 
 impl JobConf {
-    pub const DEFAULT_TASK_TIMEOUT: &'static str = "1h";
+    /// One task's execution budget. Object-store reads can stall for hours on
+    /// a slow link or a connection reset, and cancelling the task at 1h throws
+    /// away the bytes already transferred and re-reads them.
+    pub const DEFAULT_TASK_TIMEOUT: &'static str = "7d";
     pub const DEFAULT_TASK_REPORT_INTERVAL: &'static str = "10s";
     pub const DEFAULT_WORKER_MAX_CONCURRENT_TASKS: usize = 100;
     pub const MAX_INLINE_RESULT_BYTES: usize = 64 * 1024;
     pub const DEFAULT_WORKER_MAX_INLINE_RESULT_BYTES: usize = Self::MAX_INLINE_RESULT_BYTES;
     /// `0` means "derive it from `worker_max_concurrent_tasks`".
     pub const DEFAULT_WORKER_MAX_QUEUED_TASKS: usize = 0;
-    pub const DEFAULT_LOAD_PARALLEL_STREAMS: usize = 8;
+    pub const DEFAULT_LOAD_PARALLEL_STREAMS: usize = 16;
     pub const DEFAULT_LOAD_MIN_BYTES_PER_STREAM: &'static str = "32MB";
     /// Parsed form of [`Self::DEFAULT_LOAD_MIN_BYTES_PER_STREAM`]; the worker
     /// falls back to it when a task arrives without the mount property.
     pub const DEFAULT_LOAD_MIN_BYTES_PER_STREAM_BYTES: i64 = 32 * 1024 * 1024;
-    pub const DEFAULT_UFS_READ_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+    pub const DEFAULT_UFS_READ_CHUNK_SIZE: usize = 4 * 1024 * 1024;
     pub const DEFAULT_UFS_READ_CONCURRENT: usize = 4;
 
     pub fn init(&mut self) -> FsResult<()> {
@@ -313,10 +316,10 @@ mod load_transfer_conf_tests {
         conf.init().unwrap();
         // 32 MiB per stream: a 128 MiB object gets 4 streams instead of one.
         assert_eq!(conf.load_min_bytes_per_stream, 32 * 1024 * 1024);
-        assert_eq!(conf.load_parallel_streams, 8);
-        // 1 MiB/4 range requests (the opendal defaults) cannot fill a distant
-        // link; the job defaults ask for bigger ranges and more of them.
-        assert_eq!(conf.ufs_read_chunk_size, 2 * 1024 * 1024);
+        assert_eq!(conf.load_parallel_streams, 16);
+        // Small range requests cannot fill a distant link; the job defaults ask
+        // for bigger ranges and more of them.
+        assert_eq!(conf.ufs_read_chunk_size, 4 * 1024 * 1024);
         assert_eq!(conf.ufs_read_concurrent, 4);
     }
 

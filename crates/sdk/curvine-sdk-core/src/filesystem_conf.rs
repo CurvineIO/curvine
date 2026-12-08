@@ -70,8 +70,9 @@ pub struct FilesystemConf {
     pub rpc_timeout_ms: u64,
     pub data_timeout_ms: u64,
 
-    // Number of fs master connections.
-    // Pool size 3 reaches the highest QPS. Pool size 1 supports the most clients, so the default is 1.
+    // Number of fs master connections. Pool size 3 reaches the highest QPS;
+    // 16 removes head-of-line blocking when many FUSE/load RPCs run
+    // concurrently, at the cost of up to 16 sockets per master per client.
     pub master_conn_pool_size: usize,
 
     // Whether to enable pre-reading, it only controls whether short-circuit read and write, and whether it is turned on.
@@ -177,7 +178,7 @@ impl FilesystemConf {
             master_addrs: master_addrs.join(","),
             io_threads: 16,
             worker_threads: 16,
-            master_conn_pool_size: 1,
+            master_conn_pool_size: 16,
             conn_timeout_ms: 30_000,
             rpc_timeout_ms: 120_000,
             data_timeout_ms: rpc_defaults.data_timeout_ms,
@@ -359,12 +360,12 @@ mod tests {
     }
 
     #[test]
-    fn default_master_conn_pool_size_is_one() {
+    fn default_master_conn_pool_size_is_sixteen() {
         let conf = FilesystemConf::with_master_addrs(["master-0:8995"]).unwrap();
-        assert_eq!(conf.master_conn_pool_size, 1);
+        assert_eq!(conf.master_conn_pool_size, 16);
 
         let cluster = conf.into_cluster_conf().unwrap();
-        assert_eq!(cluster.client.master_conn_pool_size, 1);
+        assert_eq!(cluster.client.master_conn_pool_size, 16);
     }
 
     #[test]

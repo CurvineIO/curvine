@@ -175,7 +175,7 @@ pub struct FuseConf {
     // Name search cache time (`DurationUnit`: integer milliseconds or `"1s"` / `"500ms"`).
     // After performing a name search, if the same name is requested again, the kernel will check the cache first.
     // If the buffer record is still valid, the cache result will be returned directly, unlike user space for requests.
-    // Default 1000ms (1 second). Sub-second granularity is supported (e.g. 500 = 0.5s).
+    // Default 60s. Sub-second granularity is supported (e.g. 500 = 0.5s).
     // `entry_timeout_ms` / `--entry-timeout-ms` kept so existing TOML and mount
     // scripts do not silently fall back to the default.
     #[serde(alias = "entry_timeout_ms")]
@@ -192,7 +192,7 @@ pub struct FuseConf {
     // Cache time for file and directory attributes (`DurationUnit`).
     // After a getattr, if the same attribute is requested again, the kernel will first check the cache.
     // If the record is still valid, the cached result is returned without a userspace request.
-    // Default is 1000ms (1 second). Sub-second granularity is supported (e.g. 500 = 0.5s).
+    // Default is 60s. Sub-second granularity is supported (e.g. 500 = 0.5s).
     #[serde(alias = "attr_timeout_ms")]
     #[client_cli(long = "attr-timeout", alias = "attr-timeout-ms")]
     pub attr_timeout: DurationUnit,
@@ -310,15 +310,15 @@ pub struct FuseConf {
 impl FuseConf {
     pub const FS_NAME: &'static str = "curvine-fuse";
 
-    /// Default kernel dentry (name lookup) cache timeout, in milliseconds.
-    pub const DEFAULT_ENTRY_TIMEOUT_MS: u64 = 1000;
+    /// Default kernel dentry (name lookup) cache timeout, in milliseconds (60s).
+    pub const DEFAULT_ENTRY_TIMEOUT_MS: u64 = 60_000;
 
     /// Default kernel negative-lookup (ENOENT) cache timeout, in milliseconds.
     /// `0` disables negative-lookup caching.
     pub const DEFAULT_NEGATIVE_TIMEOUT_MS: u64 = 0;
 
-    /// Default kernel attribute cache timeout, in milliseconds.
-    pub const DEFAULT_ATTR_TIMEOUT_MS: u64 = 1000;
+    /// Default kernel attribute cache timeout, in milliseconds (60s).
+    pub const DEFAULT_ATTR_TIMEOUT_MS: u64 = 60_000;
 
     /// Default umask applied to file-system-generated permission bits (octal 022).
     pub const DEFAULT_UMASK: u32 = 0o22;
@@ -749,8 +749,10 @@ impl Default for FuseConf {
             remember: false,
             web_port: crate::ClusterConf::DEFAULT_FUSE_WEB_PORT,
 
-            max_background: 256,
-            congestion_threshold: 192,
+            // 1024 in-flight kernel requests; the old 256 serialized
+            // concurrent readers, and 768 is the 75% congestion mark.
+            max_background: 1024,
+            congestion_threshold: 768,
 
             enable_meta_cache: None,
             meta_cache_timeout: None,

@@ -344,8 +344,8 @@ log = { level = "info", log_dir = "logs", file_name = "transfer.log" }
 # Kernel-side metadata cache timeouts (`DurationUnit`: integer milliseconds
 # or strings such as "1s" / "500ms"). The previous `*_ms` keys are still
 # accepted as aliases. Bare integers are milliseconds, not seconds.
-attr_timeout = "1s"       # kernel attribute cache; 0 disables it
-entry_timeout = "1s"      # kernel dentry (name lookup) cache; 0 disables it
+attr_timeout = "60s"      # kernel attribute cache; 0 disables it
+entry_timeout = "60s"     # kernel dentry (name lookup) cache; 0 disables it
 negative_timeout = 0      # negative-lookup (ENOENT) cache; 0 = disabled
 
 # User-side metadata cache: the inode/status copies curvine-fuse keeps for
