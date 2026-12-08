@@ -34,7 +34,11 @@ pub struct TransferWorkerCapabilities {
 
 impl TransferWorkerCapabilities {
     pub fn current() -> Self {
-        Self::with_task_types(vec![TransferKind::Load, TransferKind::Export])
+        Self::with_task_types(vec![
+            TransferKind::Load,
+            TransferKind::Export,
+            TransferKind::Resync,
+        ])
     }
 
     pub fn with_task_types(task_types: Vec<TransferKind>) -> Self {

@@ -460,6 +460,7 @@ impl ProtoUtils {
             .filter_map(|&code| match TransferKindProto::from_i32(code)? {
                 TransferKindProto::TransferLoad => Some(TransferKind::Load),
                 TransferKindProto::TransferExport => Some(TransferKind::Export),
+                TransferKindProto::TransferResync => Some(TransferKind::Resync),
             })
             .collect();
         types.sort_unstable_by_key(|kind| i32::from(*kind));
@@ -721,6 +722,8 @@ impl ProtoUtils {
             group: opts.group,
             sync_ufs_meta: opts.sync_ufs_meta,
             ufs_len: opts.ufs_len,
+            expected_ufs_mtime: opts.expected_ufs_mtime,
+            expected_len: opts.expected_len,
         }
     }
 
@@ -728,7 +731,9 @@ impl ProtoUtils {
         CreateFileOpts {
             create_parent: opts.create_parent,
             file_type: FileType::from(opts.file_type),
-            replicas: opts.replicas as u16,
+            // Saturate instead of wrapping: `as u16` turns 65537 into a valid
+            // 1 replica, while a clamped value stays out of range and is rejected.
+            replicas: opts.replicas.clamp(0, u16::MAX as i32) as u16,
             block_size: opts.block_size,
             x_attr: opts.x_attr,
             storage_policy: ProtoUtils::storage_policy_from_pb(opts.storage_policy),
@@ -738,6 +743,8 @@ impl ProtoUtils {
             group: opts.group,
             sync_ufs_meta: opts.sync_ufs_meta,
             ufs_len: opts.ufs_len,
+            expected_ufs_mtime: opts.expected_ufs_mtime,
+            expected_len: opts.expected_len,
         }
     }
 
@@ -794,6 +801,7 @@ impl ProtoUtils {
             auto_cache: Some(info.auto_cache),
             access_mode: Some(info.access_mode.into()),
             write_cache: Some(info.write_cache),
+            bind_of: info.bind_of,
         }
     }
 
@@ -814,6 +822,7 @@ impl ProtoUtils {
             auto_cache: info.auto_cache.unwrap_or(true),
             access_mode: info.access_mode.map(AccessMode::from).unwrap_or_default(),
             write_cache: info.write_cache.unwrap_or(false),
+            bind_of: info.bind_of,
         }
     }
 
@@ -833,6 +842,7 @@ impl ProtoUtils {
             auto_cache: opts.auto_cache,
             access_mode: opts.access_mode.map(|v| v.into()),
             write_cache: opts.write_cache,
+            write_type_explicit: Some(opts.write_type_explicit),
         }
     }
 
@@ -852,6 +862,7 @@ impl ProtoUtils {
             auto_cache: opts.auto_cache,
             access_mode: opts.access_mode.map(AccessMode::from),
             write_cache: opts.write_cache,
+            write_type_explicit: opts.write_type_explicit.unwrap_or(false),
         }
     }
 

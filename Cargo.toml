@@ -31,6 +31,7 @@ members = [
     "crates/adapters/curvine-rocksdb",
     "crates/adapters/curvine-service-discovery",
     "crates/metadata/curvine-raft",
+    "crates/metadata/curvine-openraft",
     "crates/adapters/curvine-storage-local",
     "crates/adapters/curvine-storage-spdk",
     "crates/adapters/curvine-ufs-opendal",
@@ -88,6 +89,7 @@ default-members = [
     "crates/core/curvine-io",
     "crates/adapters/curvine-service-discovery",
     "crates/metadata/curvine-raft",
+    "crates/metadata/curvine-openraft",
     "crates/adapters/curvine-storage-local",
     "crates/server/curvine-data-transfer",
     "curvine-mds",
@@ -272,3 +274,4 @@ arrow-schema = "57.2"
 
 mimalloc = "0.1.48"
 tikv-jemallocator = { version = "0.7.0", features = ["unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-sys = "0.7.1"
