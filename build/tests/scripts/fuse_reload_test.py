@@ -175,13 +175,17 @@ def resolve_state_dir():
 def list_state_files(state_dir):
     """List the reload state files currently present in state_dir.
 
+    The directory is escaped before globbing: `state_dir` is a literal path and
+    may contain glob metacharacters (e.g. `/tmp/state[reload]`), which would
+    otherwise turn the search into a pattern and hide a leftover file.
+
     Args:
         state_dir: Directory to inspect
 
     Returns:
         list: Sorted state file paths
     """
-    return sorted(glob.glob(os.path.join(state_dir, STATE_FILE_PATTERN)))
+    return sorted(glob.glob(os.path.join(glob.escape(state_dir), STATE_FILE_PATTERN)))
 
 
 def check_no_state_file_left(state_dir, files_before_reload):
