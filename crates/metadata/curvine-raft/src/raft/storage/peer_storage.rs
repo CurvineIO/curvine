@@ -570,15 +570,15 @@ where
 
         crate::fault_point! {
             sync,
-            name: "raft.snapshot.register.before",
-            description: "Before the leader registers a reported snapshot",
+            name: "raft.snapshot.adopt.before",
+            description: "Before a member adopts a peer snapshot as its own copy",
             context: {"node" => self.id as i64, "snapshot_id" => snapshot_id as i64, "owned" => true},
         }
         let previous = self.log_store.replace_snapshot_data(data)?;
         crate::fault_point! {
             sync,
-            name: "raft.snapshot.register.after",
-            description: "After the leader registers a reported snapshot",
+            name: "raft.snapshot.adopt.after",
+            description: "After a member adopted a peer snapshot as its own copy",
             context: {
                 "node" => self.id as i64,
                 "snapshot_id" => snapshot_id as i64,
