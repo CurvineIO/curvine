@@ -580,11 +580,26 @@ impl JournalEntry {
                 client: e.client.clone(),
             }),
 
-            JournalEntry::BindMount(e) => PbEntry::BindMount(MountEntryProto {
-                op_id: e.op_id,
-                rpc_id: e.rpc_id,
-                info: ProtoUtils::mount_info_to_pb(e.info.clone()),
-            }),
+            JournalEntry::BindMount(e) => {
+                let entry = MountEntryProto {
+                    op_id: e.op_id,
+                    rpc_id: e.rpc_id,
+                    info: ProtoUtils::mount_info_to_pb(e.info.clone()),
+                };
+                // A root view keeps the original tag so its wire shape is
+                // unchanged. A subdirectory view gets a new oneof tag: an N-1
+                // master then sees an empty oneof and fails loudly instead of
+                // applying the record as a root view.
+                if e.info
+                    .bind_sub_path
+                    .as_deref()
+                    .is_some_and(|sub_path| !sub_path.is_empty())
+                {
+                    PbEntry::BindMountSub(entry)
+                } else {
+                    PbEntry::BindMount(entry)
+                }
+            }
         };
 
         Ok(JournalEntryProto { entry: Some(entry) })
@@ -763,6 +778,33 @@ impl JournalEntry {
                 let info = ProtoUtils::mount_info_from_pb(e.info);
                 if info.bind_of.is_none() {
                     return err_box!("bind_mount journal entry has no source mount");
+                }
+                if info
+                    .bind_sub_path
+                    .as_deref()
+                    .is_some_and(|sub_path| !sub_path.is_empty())
+                {
+                    return err_box!(
+                        "bind_mount journal entry carries a sub path; expected bind_mount_sub"
+                    );
+                }
+                JournalEntry::BindMount(MountEntry {
+                    op_id: e.op_id,
+                    rpc_id: e.rpc_id,
+                    info,
+                })
+            }
+            PbEntry::BindMountSub(e) => {
+                let info = ProtoUtils::mount_info_from_pb(e.info);
+                if info.bind_of.is_none() {
+                    return err_box!("bind_mount_sub journal entry has no source mount");
+                }
+                if !info
+                    .bind_sub_path
+                    .as_deref()
+                    .is_some_and(|sub_path| !sub_path.is_empty())
+                {
+                    return err_box!("bind_mount_sub journal entry has no sub path");
                 }
                 JournalEntry::BindMount(MountEntry {
                     op_id: e.op_id,

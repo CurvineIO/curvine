@@ -604,6 +604,7 @@ impl MasterFilesystem {
         self.check_mount_write(path)?;
         self.reject_bind_root_mutation(path)?;
         let inp = self.resolve_path(fs_dir, path)?;
+        self.reject_bind_source_mutation(inp.canonical_path())?;
 
         // Removing the root would orphan every trashed entry. Entries below it
         // stay permanently deletable so the recycle bin can be emptied.
@@ -1034,6 +1035,8 @@ impl MasterFilesystem {
         self.reject_bind_root_mutation(dst)?;
         let src_inp = self.resolve_path(&fs_dir, src)?;
         let dst_inp = self.resolve_path(&fs_dir, dst)?;
+        self.reject_bind_source_mutation(src_inp.canonical_path())?;
+        self.reject_bind_source_mutation(dst_inp.canonical_path())?;
 
         Self::check_not_reserved_path(src_inp.path())?;
         Self::check_not_reserved_path(dst_inp.path())?;
@@ -1659,6 +1662,22 @@ impl MasterFilesystem {
             return err_box!(
                 "{} is a bind view root; unmount the view instead",
                 mnt.cv_path
+            );
+        }
+        Ok(())
+    }
+
+    /// Reject deleting/renaming a subdirectory view's source root or one of
+    /// its ancestors. Removing the root dangles every path through the view;
+    /// renaming it lets a later same-named directory silently re-target the
+    /// view while its UFS side still points at the old objects. Descendants of
+    /// the source root stay mutable.
+    fn reject_bind_source_mutation(&self, canonical_path: &str) -> FsResult<()> {
+        if let Some(view_path) = self.mount_table.bind_view_source_ancestor(canonical_path)? {
+            return err_box!(
+                "{} is the source of bind view {}; unmount the view first",
+                canonical_path,
+                view_path
             );
         }
         Ok(())
@@ -9644,6 +9663,72 @@ mod tests {
         assert!(matches!(err.kind(), ErrorKind::ReadOnly));
     }
 
+    #[tokio::test]
+    async fn mount_api_creates_subdirectory_bind_view() {
+        let fs = test_fs("mount-api-bind-sub");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root =
+            std::env::temp_dir().join(format!("curvine-mount-bind-sub-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/data".to_string(),
+            ufs_path: format!("file://{}", root.display()),
+            write_type: Some("cache_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+            bind_source: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/view".to_string(),
+            ufs_path: String::new(),
+            write_type: None,
+            access_mode: Some("read_only".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+            bind_source: Some("/data/sub/".to_string()),
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["bind_of"].as_u64(), Some(u64::from(source_id)));
+        assert_eq!(value["bind_sub_path"], "sub");
+        assert_eq!(value["source_cv_path"], "/data/sub");
+
+        let view = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/view")
+            .unwrap();
+        assert_eq!(view.bind_of, Some(source_id));
+        assert_eq!(view.bind_sub_path.as_deref(), Some("sub"));
+        assert_eq!(view.ufs_path, format!("file://{}/sub", root.display()));
+        let parsed = curvine_fs_api::Path::from_str("/view/x").unwrap();
+        let (canonical, _) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/sub/x");
+
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
     #[test]
     fn bind_subdirectory_view_shares_the_source_inode_tree() {
         let fs = test_fs("bind-subdir-view");
@@ -9695,13 +9780,11 @@ mod tests {
         let direct = fs.mount_table.resolve_view(&parsed).unwrap().unwrap();
         assert_eq!(direct.view_path, "/view");
         assert_eq!(direct.source_path, "/data/ds");
-        assert_eq!(direct.sub_path, "ds");
         let (canonical, resolved) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
         assert_eq!(canonical, "/data/ds/f");
         let resolved = resolved.unwrap();
         assert_eq!(resolved.view_path, "/view");
         assert_eq!(resolved.source_path, "/data/ds");
-        assert_eq!(resolved.sub_path, "ds");
 
         let via_view = fs.file_status("/view/f").unwrap();
         assert_eq!(via_view.id, created.id, "view and source share the inode");
@@ -9718,7 +9801,7 @@ mod tests {
         let parsed = curvine_fs_api::Path::from_str("/root-view/ds/f").unwrap();
         let (canonical, resolved) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
         assert_eq!(canonical, "/data/ds/f");
-        assert!(resolved.unwrap().sub_path.is_empty());
+        assert_eq!(resolved.unwrap().source_path, "/data");
         assert_eq!(fs.file_status("/root-view/ds/f").unwrap().id, created.id);
 
         // A subdirectory need not exist yet, but an existing non-directory is
@@ -9758,6 +9841,159 @@ mod tests {
         mount_manager.umount("/root-view").unwrap();
         mount_manager.umount("/view").unwrap();
         mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn bind_subdirectory_view_guards_its_source_root() {
+        let fs = test_fs("bind-source-guard");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-src-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        fs.mkdir("/data/ds", true).unwrap();
+        fs.create("/data/ds/f", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+
+        let err = fs.delete("/data/ds", true).unwrap_err();
+        assert!(
+            err.to_string().contains("is the source of bind view /view"),
+            "{err}"
+        );
+        assert!(fs.exists("/data/ds").unwrap());
+        let err = fs
+            .rename("/data/ds", "/data/ds2", RenameFlags::empty())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("is the source of bind view /view"),
+            "{err}"
+        );
+        let err = fs
+            .rename("/data", "/data2", RenameFlags::empty())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("is the source of bind view /view"),
+            "{err}"
+        );
+
+        // Descendants of the source root stay mutable.
+        fs.mkdir("/data/ds/sub", true).unwrap();
+        fs.rename("/data/ds/sub", "/data/ds/sub2", RenameFlags::empty())
+            .unwrap();
+        assert!(fs.file_status("/data/ds/sub2").is_ok());
+        fs.delete("/data/ds/sub2", true).unwrap();
+
+        // Root views are unchanged: their source is the mount root, so a child
+        // delete/rename stays allowed (the mount root itself is still guarded
+        // by `is_mount_root`).
+        mount_manager
+            .bind_mount("/root-view", source_id, "", &view_opts)
+            .unwrap();
+        fs.mkdir("/data/other", true).unwrap();
+        fs.delete("/data/other", true).unwrap();
+
+        // Unmounting the subdirectory view releases the source root.
+        mount_manager.umount("/view").unwrap();
+        fs.delete("/data/ds", true).unwrap();
+        assert!(fs.file_status("/data/ds").is_err());
+
+        mount_manager.umount("/root-view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn bind_view_ufs_consistency_is_enforced_on_add_replay_and_restore() {
+        let fs = test_fs("bind-ufs-consistency");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-ufs-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(None, "/data", &format!("file://{}", root.display()), &opts)
+            .unwrap();
+        let source = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap();
+
+        let view_opts = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .build();
+        let mut bad =
+            MountInfo::to_bind_info(&source, 90_001, "/bad-view", "ds", &view_opts).unwrap();
+        // `bind_sub_path = "ds"` promises root/ds, but this record says root.
+        bad.ufs_path = source.ufs_path.clone();
+
+        // add_bind_mount's own check, not the manager's pre-validation.
+        let err = fs.mount_table.add_bind_mount(bad.clone()).unwrap_err();
+        assert!(err.to_string().contains("implies"), "{err}");
+
+        // Journal replay path.
+        let err = mount_manager
+            .unprotected_add_bind_mount(bad.clone())
+            .unwrap_err();
+        assert!(err.to_string().contains("implies"), "{err}");
+
+        // Restore path: persist the bad row and start a fresh manager.
+        fs.fs_dir
+            .write()
+            .store_bind_mount(bad.clone(), false)
+            .unwrap();
+        let restored = crate::master::mount::MountManager::new(fs.clone());
+        let err = restored.restore().unwrap_err();
+        assert!(err.to_string().contains("implies"), "{err}");
+
+        // A correct row for the same id restores normally.
+        let mut good = bad;
+        good.ufs_path = curvine_model::join_mount_sub_path(&source.ufs_path, "ds");
+        fs.fs_dir
+            .write()
+            .store_bind_mount(good.clone(), false)
+            .unwrap();
+        let restored = crate::master::mount::MountManager::new(fs.clone());
+        restored.restore().unwrap();
+        let view = restored
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/bad-view")
+            .unwrap();
+        assert_eq!(view.bind_sub_path.as_deref(), Some("ds"));
+        assert_eq!(view.ufs_path, good.ufs_path);
+
+        restored.umount("/bad-view").unwrap();
+        restored.umount("/data").unwrap();
     }
 
     #[test]

@@ -53,6 +53,17 @@ struct CompleteFileOptions {
 // fall back to pinning the full namespace for one sticky window.
 const MAX_ENCODED_MUTATION_PATHS: usize = 1_024;
 const MAX_ENCODED_MUTATION_PATH_BYTES: usize = 4 * 1_024;
+
+/// Whether the master applied exactly the requested bind view. An N-1 master
+/// ignores `bind_sub_path`, so the re-read record is the only way to catch it.
+fn bind_view_applied(
+    applied: &MountInfoProto,
+    source_mount_id: u32,
+    expected_sub_path: &str,
+) -> bool {
+    applied.bind_of == Some(source_mount_id)
+        && applied.bind_sub_path.as_deref().unwrap_or_default() == expected_sub_path
+}
 const FOLLOWER_RPC_DEADLINE_FRACTION: u32 = 2;
 const FOLLOWER_RPC_MAX_BUDGET: Duration = Duration::from_secs(1);
 const FOLLOWER_PEER_COOLDOWN: Duration = Duration::from_secs(5);
@@ -1018,16 +1029,65 @@ impl FsClient {
         opts: MountOptions,
     ) -> FsResult<BindMountResponse> {
         let _mutation_guard = self.mutation_guard([cv_path]);
+        let expected_sub_path = curvine_model::normalize_mount_sub_path(bind_sub_path)
+            .map_err(|err| FsError::invalid_argument(err.to_string()))?;
         let req = BindMountRequest {
             cv_path: cv_path.encode(),
             source_mount_id,
             mount_options: ProtoUtils::mount_options_to_pb(opts),
             // Omit the field for a root view so its request stays the pre-sub-path
             // wire shape.
-            bind_sub_path: (!bind_sub_path.is_empty()).then(|| bind_sub_path.to_string()),
+            bind_sub_path: (!expected_sub_path.is_empty()).then(|| expected_sub_path.clone()),
         };
 
         let rep: BindMountResponse = self.rpc(RpcCode::BindMount, req).await?;
+
+        // An N-1 master ignores `bind_sub_path` and creates a root view, which
+        // silently widens the view to the whole source mount. Re-read the table
+        // and remove the just-created view when the applied record is not what
+        // was requested; a root bind must also verify its empty sub path.
+        // Read the leader directly: GetMountTable is follower-readable, and a
+        // lagging follower could miss the view this RPC just created.
+        let table = match self
+            .raw_rpc::<GetMountTableRequest, GetMountTableResponse>(
+                RpcCode::GetMountTable,
+                GetMountTableRequest {},
+            )
+            .await
+        {
+            Ok(table) => table,
+            Err(err) => {
+                let _ = self.umount(cv_path).await;
+                return err_box!(
+                    "bind view {} was created but its mount record could not be verified: {}; \
+                     it has been unmounted",
+                    cv_path.path(),
+                    err
+                );
+            }
+        };
+        let Some(applied) = table
+            .mount_table
+            .iter()
+            .find(|info| info.cv_path == cv_path.path())
+        else {
+            let _ = self.umount(cv_path).await;
+            return err_box!(
+                "bind view {} was created but is missing from the master mount table; \
+                 it has been unmounted",
+                cv_path.path()
+            );
+        };
+        let applied_sub_path = applied.bind_sub_path.as_deref().unwrap_or_default();
+        if !bind_view_applied(applied, source_mount_id, &expected_sub_path) {
+            let _ = self.umount(cv_path).await;
+            return err_box!(
+                "the master did not apply bind_sub_path (expected {:?}, got {:?}); \
+                 upgrade the master before creating subdirectory bind views",
+                expected_sub_path,
+                applied_sub_path
+            );
+        }
         Ok(rep)
     }
 
@@ -2476,5 +2536,23 @@ mod tests {
         // thread to avoid Tokio's blocking-shutdown panic.
         drop(keep_context_runtimes);
         drop(runtime);
+    }
+
+    #[test]
+    fn bind_view_verification_rejects_a_root_record_for_a_sub_path_request() {
+        let mut applied = ProtoUtils::mount_info_to_pb(MountInfo {
+            bind_of: Some(7),
+            ..Default::default()
+        });
+
+        // What an N-1 master returns for a `bind_sub_path = "ds"` request: a
+        // root view carrying the source id but no sub path.
+        assert!(!bind_view_applied(&applied, 7, "ds"));
+        // A root bind is still accepted on its own terms.
+        assert!(bind_view_applied(&applied, 7, ""));
+
+        applied.bind_sub_path = Some("ds".to_string());
+        assert!(bind_view_applied(&applied, 7, "ds"));
+        assert!(!bind_view_applied(&applied, 8, "ds"));
     }
 }

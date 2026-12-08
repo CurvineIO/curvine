@@ -247,7 +247,14 @@ fn bind_source_mount<'a, 'p>(
         return Err(format!("bind source {} is not a mount", source_path));
     };
     if mount.bind_of.is_some() {
-        return Err(format!("bind source {} is itself a view", source_path));
+        return Err(if sub_path.is_empty() {
+            format!("bind source {} is itself a view", source_path)
+        } else {
+            format!(
+                "bind source {} is inside bind view {}",
+                source_path, mount.cv_path
+            )
+        });
     }
     Ok((mount, sub_path))
 }
@@ -722,6 +729,8 @@ mod tests {
         let table = vec![mount("/data", "s3://bucket/root"), view];
 
         let err = bind_source_mount(&table, "/view/sub").unwrap_err();
+        assert!(err.contains("is inside bind view /view"), "{err}");
+        let err = bind_source_mount(&table, "/view").unwrap_err();
         assert!(err.contains("is itself a view"), "{err}");
     }
 

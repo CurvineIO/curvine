@@ -139,8 +139,9 @@ pub struct MountCommand {
     #[arg(long, short = 'w', default_value_t = false)]
     watch: bool,
 
-    /// Bind this view to an existing Curvine mount (source cv path). The
-    /// source's UFS and inode tree are shared; `ufs_path` must be empty.
+    /// Bind this view to an existing Curvine mount or a directory below it
+    /// (source cv path). The source's UFS and inode tree are shared;
+    /// `ufs_path` must be empty.
     #[arg(long = "bind-source", value_name = "CV_PATH")]
     bind_source: Option<String>,
 
@@ -441,7 +442,14 @@ impl MountCommand {
             std::process::exit(1);
         };
         if source_info.bind_of.is_some() {
-            eprintln!("Error: bind source {} is itself a bind view", source_path);
+            if source_sub_path.is_empty() {
+                eprintln!("Error: bind source {} is itself a bind view", source_path);
+            } else {
+                eprintln!(
+                    "Error: bind source {} is inside bind view {}",
+                    source_path, source_info.cv_path
+                );
+            }
             std::process::exit(1);
         }
         let source_id = source_info.mount_id;

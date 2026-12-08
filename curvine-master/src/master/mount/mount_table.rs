@@ -42,8 +42,6 @@ pub struct ResolvedView {
     pub source_mount_id: u32,
     /// Source prefix, e.g. `/data` or `/data/dsx` for a subdirectory view.
     pub source_path: String,
-    /// Normalized source-relative sub path; empty for a view of the root.
-    pub sub_path: String,
 }
 
 /// Strip a component-safe CV prefix. Shared with the client so master and
@@ -679,6 +677,39 @@ impl MountTable {
         self.get_mount_info(path)
     }
 
+    /// If `path` is an ancestor of (or equal to) the source root of a
+    /// subdirectory bind view, return that view's CV path. Root views are
+    /// excluded: their source is a mount root, which `is_mount_root` already
+    /// protects. The comparison is component-safe, so `/data/ds/x` does not
+    /// match a view source of `/data/ds`.
+    pub fn bind_view_source_ancestor(&self, path: &str) -> FsResult<Option<String>> {
+        let inner = self.snapshot.load();
+        for entry in inner.mountid2entry.values() {
+            let Some(source_id) = entry.bind_of else {
+                continue;
+            };
+            let Some(sub_path) = entry
+                .bind_sub_path
+                .as_deref()
+                .filter(|sub_path| !sub_path.is_empty())
+            else {
+                continue;
+            };
+            let Some(source) = inner.mountid2entry.get(&source_id) else {
+                return err_box!(
+                    "bind view {} references missing source mount {}",
+                    entry.cv_path,
+                    source_id
+                );
+            };
+            let source_root = join_mount_sub_path(&source.cv_path, sub_path);
+            if cv_sub_path(path, &source_root).is_some() {
+                return Ok(Some(entry.cv_path.clone()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Resolve a CV path through a bind view. Returns `None` when the path is
     /// not under a view; the most specific mount wins.
     pub fn resolve_view(&self, path: &Path) -> FsResult<Option<ResolvedView>> {
@@ -713,7 +744,6 @@ impl MountTable {
                 view_path: entry.cv_path.clone(),
                 source_mount_id: source_id,
                 source_path: join_mount_sub_path(&source.cv_path, &sub_path),
-                sub_path,
             }));
         }
         Ok(None)
