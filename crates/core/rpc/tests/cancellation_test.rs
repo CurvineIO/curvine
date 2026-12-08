@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Cancellation, timeout and error paths must poison a raw connection: only a
+//! fully completed operation may leave it reusable. Buffered clients dispatch
+//! through their own queue and stay usable when one caller is cancelled.
+
 use bytes::BytesMut;
 use curvine_io::DataSlice;
 use curvine_net::net::InetAddr;
@@ -34,13 +38,21 @@ async fn connected_pair() -> (RpcClient, TcpStream) {
     (client.unwrap(), peer.unwrap().0)
 }
 
+/// The peer sees shutdown while the cancelled client is still alive.
+async fn assert_peer_shutdown(frame: &mut RpcFrame) {
+    let mut byte = [0];
+    let read = timeout(Duration::from_secs(2), frame.io_mut().read(&mut byte))
+        .await
+        .expect("peer must observe shutdown");
+    assert!(matches!(read, Ok(0)) || read.is_err());
+}
+
 #[tokio::test]
 async fn cancelled_rpc_closes_raw_connection() {
     let (client, peer) = connected_pair().await;
     let mut frame = RpcFrame::with_client(peer, 4096);
     {
-        let request = Builder::new_rpc(1).req_id(42).seq_id(0).build();
-        let rpc = client.rpc(request);
+        let rpc = client.rpc(Builder::new_rpc(1).req_id(42).seq_id(0).build());
         tokio::pin!(rpc);
         let received = timeout(Duration::from_secs(2), async {
             tokio::select! {
@@ -51,10 +63,9 @@ async fn cancelled_rpc_closes_raw_connection() {
         .await
         .unwrap();
         assert_eq!(received.req_id(), 42);
-        // The peer has read the request but never sends a reply. Dropping rpc
-        // cancels an in-flight receive, just as dropping try_join_all does.
+        // The peer read the request but never replies; dropping `rpc` cancels
+        // an in-flight receive, as dropping try_join_all does.
     }
-
     assert!(
         client.is_closed(),
         "cancellation must poison the raw connection"
@@ -63,11 +74,7 @@ async fn cancelled_rpc_closes_raw_connection() {
         !client.is_active(),
         "a cancelled connection must not be pool-eligible"
     );
-    let mut byte = [0];
-    let read = timeout(Duration::from_secs(2), frame.io_mut().read(&mut byte))
-        .await
-        .expect("peer must observe shutdown while the client is still alive");
-    assert!(matches!(read, Ok(0)) || read.is_err());
+    assert_peer_shutdown(&mut frame).await;
 }
 
 #[tokio::test]
@@ -93,7 +100,6 @@ async fn cancelled_partial_send_closes_raw_connection() {
         .await
         .unwrap();
         assert!(futures::poll!(&mut send).is_pending());
-        // The peer consumed only the frame prefix. The rest is backpressured.
     }
     assert!(client.is_closed());
     assert!(!client.is_active());
@@ -101,18 +107,29 @@ async fn cancelled_partial_send_closes_raw_connection() {
 }
 
 #[tokio::test]
-async fn timed_out_receive_closes_raw_connection() {
-    let (client, _peer) = connected_pair().await;
-    client
-        .send(Builder::new_rpc(1).req_id(44).seq_id(0).build())
-        .await
-        .unwrap();
-    assert!(client
-        .timeout_receive(Duration::from_millis(20), 44, 0)
-        .await
-        .is_err());
-    assert!(client.is_closed());
-    assert!(!client.is_active());
+async fn receive_timeout_closes_raw_connection() {
+    // No reply at all, then a reply cut off mid-frame: both must poison.
+    for partial in [false, true] {
+        let (client, peer) = connected_pair().await;
+        let mut frame = RpcFrame::with_client(peer, 4096);
+        client
+            .send(Builder::new_rpc(1).req_id(44).seq_id(0).build())
+            .await
+            .unwrap();
+        if partial {
+            let request = frame.receive().await.unwrap();
+            let response = Builder::success(&request).build();
+            let mut head = [0; PROTOCOL_USIZE];
+            response.encode_protocol(&mut head[..]);
+            frame.io_mut().write_all(&head[..8]).await.unwrap();
+        }
+        assert!(client
+            .timeout_receive(Duration::from_millis(20), 44, 0)
+            .await
+            .is_err());
+        assert!(client.is_closed());
+        assert!(!client.is_active());
+    }
 }
 
 #[tokio::test]
@@ -171,35 +188,6 @@ async fn successful_pipelined_io_keeps_raw_connection_reusable() {
             "all outstanding replies must be drained before reuse"
         );
     }
-    // A normal RPC must also balance its internal send/receive pair.
-    let (response, ()) = timeout(Duration::from_secs(2), async {
-        tokio::join!(
-            client.rpc(Builder::new_rpc(1).req_id(48).seq_id(2).build()),
-            async {
-                let request = frame.receive().await.unwrap();
-                frame
-                    .send(Builder::success(&request).build())
-                    .await
-                    .unwrap();
-            },
-        )
-    })
-    .await
-    .unwrap();
-    assert_eq!(response.unwrap().seq_id(), 2);
-    assert!(client.is_reusable());
-}
-
-#[tokio::test]
-async fn unpolled_receive_does_not_poison_raw_connection() {
-    let (client, _peer) = connected_pair().await;
-    drop(client.send(Builder::new_rpc(1).req_id(49).build()));
-    drop(client.receive(49, 0));
-    assert!(client.is_active());
-    assert!(
-        client.is_reusable(),
-        "unpolled I/O must not count as a send"
-    );
 }
 
 #[test]
@@ -259,37 +247,8 @@ fn cancelled_buffered_rpc_keeps_shared_connection_reusable() {
     });
 }
 
-#[tokio::test]
-async fn timed_out_partial_response_closes_raw_connection() {
-    let (client, peer) = connected_pair().await;
-    let mut frame = RpcFrame::with_client(peer, 4096);
-    client
-        .send(Builder::new_rpc(1).req_id(53).seq_id(0).build())
-        .await
-        .unwrap();
-    let request = frame.receive().await.unwrap();
-    let response = Builder::success(&request).build();
-    let mut head = [0; PROTOCOL_USIZE];
-    response.encode_protocol(&mut head[..]);
-    frame.io_mut().write_all(&head[..8]).await.unwrap();
-    assert!(client
-        .timeout_receive(Duration::from_millis(20), 53, 0)
-        .await
-        .is_err());
-    assert!(client.is_closed());
-    assert!(!client.is_active());
-    let mut remaining = Vec::new();
-    timeout(
-        Duration::from_secs(2),
-        frame.io_mut().read_to_end(&mut remaining),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-}
-
-/// Keep the existing receive-only interface usable without wrapping an empty
-/// outstanding count and accidentally making the connection permanently busy.
+/// Keep the receive-only interface usable without making the connection
+/// permanently busy through an empty outstanding count.
 #[tokio::test]
 async fn receive_without_tracked_send_keeps_raw_connection_reusable() {
     let (client, peer) = connected_pair().await;

@@ -462,8 +462,7 @@ jobs:
           cargo test --locked -p curvine-rpc --lib --test cancellation_test --jobs ${{ env.CARGO_BUILD_JOBS }}
           cargo test --locked -p curvine-client-core --jobs ${{ env.CARGO_BUILD_JOBS }} \
             --test block_client_pool_test \
-            --test block_writer_local_lifecycle_test \
-            --test block_writer_remote_lifecycle_test \
+            --test block_writer_lifecycle_test \
             --test block_writer_open_wiring_test
           cargo test --locked -p curvine-worker --lib worker_connection_lifecycle_tests --jobs ${{ env.CARGO_BUILD_JOBS }}
 

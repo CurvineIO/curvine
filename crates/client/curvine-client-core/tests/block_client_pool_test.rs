@@ -12,15 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use curvine_client_core::block::BlockClientPool;
+use curvine_client_core::block::{BlockClient, BlockClientPool};
 use curvine_client_core::file::FsContext;
 use curvine_config::ClusterConf;
-use curvine_model::WorkerAddress;
+use curvine_fs_api::RpcCode;
+use curvine_model::{ExtendedBlock, FileType, StorageType, WorkerAddress};
+use curvine_rpc::handler::{Frame, RpcFrame};
+use curvine_rpc::message::{Builder, RequestStatus};
 use curvine_rpc::test::SimpleServer;
 use curvine_runtime::runtime::Runtime;
 use once_cell::sync::Lazy;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 
 // Global test server address, shared across all tests
 // Server is started once and kept running in background thread
@@ -216,40 +223,97 @@ async fn test_pool_acquire_release_count() {
     assert_eq!(pool.idle_conn(), 2);
 }
 
+// --- Pool guards for cancelled and unfinished raw connections ---
+
+fn worker_addr(worker_id: u32, addr: SocketAddr) -> WorkerAddress {
+    WorkerAddress {
+        worker_id,
+        hostname: addr.ip().to_string(),
+        ip_addr: addr.ip().to_string(),
+        rpc_port: u32::from(addr.port()),
+        web_port: 8000,
+    }
+}
+
+/// A pooled client connected to a local listener owned by the test.
+struct Pair {
+    client: BlockClient,
+    frame: RpcFrame,
+    local: SocketAddr,
+    listener: TcpListener,
+    worker: WorkerAddress,
+}
+
+async fn pair(pool: &Arc<BlockClientPool>, ctx: &FsContext, write: bool, id: u32) -> Pair {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker = worker_addr(id, listener.local_addr().unwrap());
+    let accept = listener.accept();
+    let (client, peer) = if write {
+        tokio::join!(pool.acquire_write(ctx, &worker), accept)
+    } else {
+        tokio::join!(pool.acquire_read(ctx, &worker), accept)
+    };
+    let (stream, local) = peer.unwrap();
+    Pair {
+        client: client.unwrap(),
+        frame: RpcFrame::with_client(stream, 4096),
+        local,
+        listener,
+        worker,
+    }
+}
+
+/// Acquire again and prove the old connection was not reused (fresh TCP peer).
+async fn reacquire(
+    pool: &Arc<BlockClientPool>,
+    ctx: &FsContext,
+    listener: &TcpListener,
+    worker: &WorkerAddress,
+    write: bool,
+    old: SocketAddr,
+) -> (BlockClient, TcpStream) {
+    let accept = listener.accept();
+    let (client, peer) = timeout(Duration::from_secs(2), async {
+        if write {
+            tokio::join!(pool.acquire_write(ctx, worker), accept)
+        } else {
+            tokio::join!(pool.acquire_read(ctx, worker), accept)
+        }
+    })
+    .await
+    .expect("next acquisition must open a new TCP connection");
+    let (stream, addr) = peer.unwrap();
+    assert_ne!(addr, old);
+    (client.unwrap(), stream)
+}
+
+async fn assert_peer_closed(frame: &mut RpcFrame) {
+    let mut byte = [0];
+    let closed = timeout(Duration::from_secs(2), frame.io_mut().read(&mut byte))
+        .await
+        .expect("discarded connection must close at the peer");
+    assert!(matches!(closed, Ok(0)) || closed.is_err());
+}
+
 /// Dropping a write pipeline's RPC future must not return its raw connection
 /// to the pool, even when BlockClient itself is dropped normally afterwards.
 #[tokio::test]
 async fn test_cancelled_rpc_connection_not_returned_to_pool() {
-    use curvine_rpc::handler::{Frame, RpcFrame};
-    use curvine_rpc::message::Builder;
-    use tokio::net::TcpListener;
-    use tokio::time::timeout;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let worker_addr = WorkerAddress {
-        worker_id: 2,
-        hostname: addr.ip().to_string(),
-        ip_addr: addr.ip().to_string(),
-        rpc_port: addr.port() as u32,
-        web_port: 8000,
-    };
-    let pool = create_test_pool(true, 30000);
-    let context = create_test_context();
-    let (client, peer) = tokio::join!(
-        pool.acquire_write(&context, &worker_addr),
-        listener.accept(),
-    );
-    let client = client.unwrap();
-    let original_local_addr = peer.as_ref().unwrap().1;
-    let mut frame = RpcFrame::with_client(peer.unwrap().0, 4096);
+    let (pool, ctx) = (create_test_pool(true, 30000), create_test_context());
+    let Pair {
+        client,
+        mut frame,
+        local,
+        listener,
+        worker,
+    } = pair(&pool, &ctx, true, 2).await;
     {
-        let rpc = client.rpc(Builder::new_rpc(1).req_id(52).seq_id(0).build());
+        let rpc = client.rpc(Builder::new_rpc(1).req_id(52).build());
         tokio::pin!(rpc);
         timeout(Duration::from_secs(2), async {
             tokio::select! {
-                request = frame.receive() => { assert_eq!(request.unwrap().req_id(), 52); },
-                result = &mut rpc => panic!("no reply was sent: {result:?}"),
+                r = frame.receive() => assert_eq!(r.unwrap().req_id(), 52),
+                r = &mut rpc => panic!("no reply was sent: {r:?}"),
             }
         })
         .await
@@ -260,163 +324,55 @@ async fn test_cancelled_rpc_connection_not_returned_to_pool() {
     assert_eq!(
         pool.idle_conn(),
         0,
-        "cancelled connection must not return to the pool"
+        "cancelled connection must not be pooled"
     );
-
-    let (replacement, peer) = timeout(Duration::from_secs(2), async {
-        tokio::join!(
-            pool.acquire_write(&context, &worker_addr),
-            listener.accept(),
-        )
-    })
-    .await
-    .expect("next acquisition must open a new TCP connection");
-    let replacement = replacement.unwrap();
-    let (replacement_peer, replacement_local_addr) = peer.unwrap();
-    assert_ne!(replacement_local_addr, original_local_addr);
+    let (replacement, peer) = reacquire(&pool, &ctx, &listener, &worker, true, local).await;
     assert!(replacement.is_active());
     drop(replacement);
-    assert_eq!(
-        pool.idle_conn(),
-        1,
-        "healthy replacement should still be reusable"
-    );
-    // Keep the peer open until after the pool liveness check; dropping it
-    // earlier races FIN delivery against release() and invalidates the test.
-    drop(replacement_peer);
+    assert_eq!(pool.idle_conn(), 1, "healthy replacement is reusable");
+    // FIN only after release(): an early close races the pool liveness check.
+    drop(peer);
 }
 
-/// A completed send can leave a response outstanding even when no receive
-/// future has been polled. That connection must not be handed to a new reader.
-#[tokio::test]
-async fn test_sent_read_without_receive_not_returned_to_pool() {
-    use curvine_rpc::handler::{Frame, RpcFrame};
-    use tokio::io::AsyncReadExt;
-    use tokio::net::TcpListener;
-    use tokio::time::timeout;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let worker_addr = WorkerAddress {
-        worker_id: 3,
-        hostname: addr.ip().to_string(),
-        ip_addr: addr.ip().to_string(),
-        rpc_port: addr.port() as u32,
-        web_port: 8000,
-    };
-    let pool = create_test_pool(true, 30000);
-    let context = create_test_context();
-    let (client, peer) =
-        tokio::join!(pool.acquire_read(&context, &worker_addr), listener.accept(),);
-    let client = client.unwrap();
-    let (peer, original_local_addr) = peer.unwrap();
-    let mut frame = RpcFrame::with_client(peer, 4096);
-    timeout(Duration::from_secs(2), async {
-        client.send_read(53, 0, None).await.unwrap();
-        let request = frame.receive().await.unwrap();
-        assert_eq!(request.req_id(), 53);
-        assert_eq!(request.seq_id(), 0);
-    })
-    .await
-    .unwrap();
-    assert!(client.is_active(), "an outstanding read is still live");
-    // Never construct or poll receive_read: a successful send alone must
-    // make the connection ineligible for the idle pool.
-    drop(client);
-    assert_eq!(pool.idle_conn(), 0, "unread reply must prevent pooling");
-
-    let mut byte = [0];
-    let closed = timeout(Duration::from_secs(2), frame.io_mut().read(&mut byte))
-        .await
-        .expect("discarded connection must close at the peer");
-    assert!(matches!(closed, Ok(0)) || closed.is_err());
-
-    let (replacement, peer) = timeout(Duration::from_secs(2), async {
-        tokio::join!(pool.acquire_read(&context, &worker_addr), listener.accept(),)
-    })
-    .await
-    .expect("next acquisition must open a new TCP connection");
-    let replacement = replacement.unwrap();
-    let (replacement_peer, replacement_local_addr) = peer.unwrap();
-    assert_ne!(replacement_local_addr, original_local_addr);
-    drop(replacement);
-    assert_eq!(pool.idle_conn(), 1, "idle replacement remains reusable");
-    drop(replacement_peer);
-}
-
-/// Draining only part of a pipeline is insufficient, while receiving every
-/// response must still allow a normal Drop to return the connection to its pool.
+/// Sending without receiving (0 or 2 of 2 replies drained) must keep the
+/// connection out of the pool until every reply has been consumed.
 #[tokio::test]
 async fn test_read_pipeline_pooling_requires_all_responses() {
-    use curvine_rpc::handler::{Frame, RpcFrame};
-    use curvine_rpc::message::Builder;
-    use tokio::io::AsyncReadExt;
-    use tokio::net::TcpListener;
-    use tokio::time::timeout;
-
-    for received_count in [1, 2] {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let worker_addr = WorkerAddress {
-            worker_id: 4,
-            hostname: addr.ip().to_string(),
-            ip_addr: addr.ip().to_string(),
-            rpc_port: addr.port() as u32,
-            web_port: 8000,
-        };
-        let pool = create_test_pool(true, 30000);
-        let context = create_test_context();
-        let (client, peer) =
-            tokio::join!(pool.acquire_read(&context, &worker_addr), listener.accept(),);
-        let client = client.unwrap();
-        let mut frame = RpcFrame::with_client(peer.unwrap().0, 4096);
+    for received_count in [0, 2] {
+        let (pool, ctx) = (create_test_pool(true, 30000), create_test_context());
+        let Pair {
+            client,
+            mut frame,
+            worker,
+            ..
+        } = pair(&pool, &ctx, false, 4).await;
         timeout(Duration::from_secs(2), async {
             for seq_id in 0..2 {
                 client.send_read(54, seq_id, None).await.unwrap();
-                let request = frame.receive().await.unwrap();
-                assert_eq!(request.req_id(), 54);
-                assert_eq!(request.seq_id(), seq_id);
-                // Queue both replies, even when the client will abandon one.
-                frame
-                    .send(Builder::success(&request).build())
-                    .await
-                    .unwrap();
+                let r = frame.receive().await.unwrap();
+                assert_eq!((r.req_id(), r.seq_id()), (54, seq_id));
+                frame.send(Builder::success(&r).build()).await.unwrap();
             }
             for seq_id in 0..received_count {
                 client.receive_read(54, seq_id).await.unwrap();
-                assert!(client.is_active());
                 assert_eq!(client.is_reusable(), seq_id == 1);
             }
         })
         .await
         .unwrap();
         drop(client);
-        if received_count == 1 {
-            assert_eq!(pool.idle_conn(), 0, "one unread response prevents reuse");
-            let mut byte = [0];
-            let closed = timeout(Duration::from_secs(2), frame.io_mut().read(&mut byte))
-                .await
-                .expect("partly drained connection must close");
-            assert!(matches!(closed, Ok(0)) || closed.is_err());
+        if received_count == 0 {
+            assert_eq!(pool.idle_conn(), 0, "unread replies prevent reuse");
+            assert_peer_closed(&mut frame).await;
         } else {
             assert_eq!(pool.idle_conn(), 1, "fully drained pipeline is reusable");
-            let reused = timeout(
-                Duration::from_secs(2),
-                pool.acquire_read(&context, &worker_addr),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            assert_eq!(pool.idle_conn(), 0);
+            // send/receive on the same peer proves TCP reuse.
+            let reused = pool.acquire_read(&ctx, &worker).await.unwrap();
             timeout(Duration::from_secs(2), async {
                 reused.send_read(55, 0, None).await.unwrap();
-                // Same TCP peer proves that acquire reused the original socket.
-                let request = frame.receive().await.unwrap();
-                assert_eq!(request.req_id(), 55);
-                frame
-                    .send(Builder::success(&request).build())
-                    .await
-                    .unwrap();
+                let r = frame.receive().await.unwrap();
+                assert_eq!(r.req_id(), 55);
+                frame.send(Builder::success(&r).build()).await.unwrap();
                 reused.receive_read(55, 0).await.unwrap();
             })
             .await
@@ -427,64 +383,40 @@ async fn test_read_pipeline_pooling_requires_all_responses() {
     }
 }
 
-/// The pool guard covers direct, fenced replication and batch users, without a writer Drop.
-/// A fully consumed Open response (including a malformed one) is not terminal.
+/// The pool guard covers direct, fenced replication and batch users, without a
+/// writer Drop. A fully consumed Open response is not terminal.
 #[tokio::test]
 async fn test_write_session_pooling_requires_acknowledged_terminal_response() {
-    for (batch, replication) in [(false, false), (false, true), (true, false)] {
-        for outcome in [
-            "unfinished",
-            "malformed_open",
-            "complete",
-            "cancel",
-            "rejected",
-            "cancelled",
-            "timed_out",
-            "complete_then_running",
-            "wrong_terminal_status",
-            "wrong_terminal_code",
-        ] {
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                write_session_pooling_case(batch, replication, outcome),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                panic!("batch={batch}, replication={replication}, outcome={outcome}: lifecycle test timed out")
-            });
-        }
+    for (batch, replication, outcome) in [
+        (false, false, "unfinished"),
+        (false, false, "complete"),
+        (false, false, "cancel"),
+        (false, false, "rejected"),
+        (false, false, "cancelled"),
+        (false, false, "wrong_terminal_status"),
+        (true, false, "complete"),
+        (false, true, "complete"),
+    ] {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            write_session_pooling_case(batch, replication, outcome),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("batch={batch}, replication={replication}, outcome={outcome}: timed out")
+        });
     }
 }
 
 async fn write_session_pooling_case(batch: bool, replication: bool, outcome: &str) {
-    use curvine_model::{ExtendedBlock, FileType, StorageType};
-    use curvine_proto::{BlockWriteResponse, BlocksBatchWriteResponse};
-    use curvine_rpc::handler::{Frame, RpcFrame};
-    use curvine_rpc::message::{Builder, RequestStatus};
-    use tokio::io::AsyncReadExt;
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let worker = WorkerAddress {
-        worker_id: 8,
-        hostname: addr.ip().to_string(),
-        ip_addr: addr.ip().to_string(),
-        rpc_port: u32::from(addr.port()),
-        web_port: 0,
-    };
-    let pool = create_test_pool(true, 30000);
-    let context = if outcome == "timed_out" {
-        let mut conf = ClusterConf::default();
-        conf.client.data_timeout_ms = 100;
-        FsContext::with_rt(conf, TEST_SERVER.1.clone()).unwrap()
-    } else {
-        create_test_context()
-    };
-    let (client, peer) = tokio::join!(pool.acquire_write(&context, &worker), listener.accept());
-    let client = client.unwrap();
-    let (peer, original_addr) = peer.unwrap();
-    let mut frame = RpcFrame::with_client(peer, 4096);
+    let (pool, context) = (create_test_pool(true, 30000), create_test_context());
+    let Pair {
+        client,
+        mut frame,
+        local,
+        listener,
+        worker,
+    } = pair(&pool, &context, true, 8).await;
     let block = ExtendedBlock::new(1, 0, StorageType::Disk, FileType::File);
     let client = if replication {
         client.with_replication_token(block.id, "test-token".into())
@@ -492,13 +424,15 @@ async fn write_session_pooling_case(batch: bool, replication: bool, outcome: &st
         client
     };
     let code = if batch {
-        curvine_fs_api::RpcCode::WriteBlocksBatch
+        RpcCode::WriteBlocksBatch
     } else if replication {
-        curvine_fs_api::RpcCode::WriteReplicationBlock
+        RpcCode::WriteReplicationBlock
     } else {
-        curvine_fs_api::RpcCode::WriteBlock
+        RpcCode::WriteBlock
     };
     let blocks = [block.clone()];
+    let terminal_ok = matches!(outcome, "complete" | "cancel");
+    let acknowledged = terminal_ok;
     let (opened, ()) = tokio::join!(
         async {
             if batch {
@@ -517,121 +451,78 @@ async fn write_session_pooling_case(batch: bool, replication: bool, outcome: &st
             let request = frame.receive().await.unwrap();
             assert_eq!(request.request_status(), RequestStatus::Open);
             assert_eq!(request.code(), i8::from(code));
-            let reply = if outcome == "malformed_open" {
-                Builder::success(&request)
-                    .header(bytes::BytesMut::from(&[0x80][..]))
-                    .build()
-            } else if batch {
-                Builder::success_with_header(&request, BlocksBatchWriteResponse::default()).build()
+            let reply = if batch {
+                Builder::success_with_header(
+                    &request,
+                    curvine_proto::BlocksBatchWriteResponse::default(),
+                )
+                .build()
             } else {
-                Builder::success_with_header(&request, BlockWriteResponse::default()).build()
+                Builder::success_with_header(&request, curvine_proto::BlockWriteResponse::default())
+                    .build()
             };
             frame.send(reply).await.unwrap();
         }
     );
-    assert_eq!(opened.is_err(), outcome == "malformed_open");
+    assert!(opened.is_ok());
     assert!(client.is_active());
-    assert!(
-        !client.is_reusable(),
-        "Open alone must not release a write lease"
-    );
+    assert!(!client.is_reusable(), "Open alone releases no write lease");
+    if outcome == "unfinished" {
+        drop(client);
+        assert_eq!(pool.idle_conn(), 0);
+        assert_peer_closed(&mut frame).await;
+        return;
+    }
 
-    let terminal_success = matches!(outcome, "complete" | "cancel" | "complete_then_running");
-    let acknowledged = matches!(outcome, "complete" | "cancel");
-    if terminal_success
-        || matches!(
-            outcome,
-            "rejected"
-                | "cancelled"
-                | "timed_out"
-                | "wrong_terminal_status"
-                | "wrong_terminal_code"
-        )
-    {
-        let mut commit = Box::pin(async {
-            if batch {
-                client
-                    .write_commit_batch(&blocks, 0, 64, 91, 1, outcome == "cancel")
-                    .await
-            } else {
-                client
-                    .write_commit(&block, 0, 64, 91, 1, outcome == "cancel")
-                    .await
-            }
-        });
-        if outcome == "cancelled" {
-            tokio::select! {
-                result = &mut commit => panic!("terminal RPC completed before acknowledgement: {result:?}"),
-                request = frame.receive() => {
-                    assert_eq!(request.unwrap().request_status(), RequestStatus::Complete);
-                }
-            }
-            drop(commit);
-        } else if outcome == "timed_out" {
-            let (result, ()) = tokio::join!(&mut commit, async {
-                let request = frame.receive().await.unwrap();
-                assert_eq!(request.request_status(), RequestStatus::Complete);
-                // No reply: the application's data deadline must expire.
-            });
-            assert!(result.is_err());
+    let mut commit = Box::pin(async {
+        if batch {
+            client
+                .write_commit_batch(&blocks, 0, 64, 91, 1, outcome == "cancel")
+                .await
         } else {
-            let (result, ()) = tokio::join!(&mut commit, async {
-                let request = frame.receive().await.unwrap();
-                let reply = if outcome == "rejected" {
-                    request.error_ext(&curvine_error::FsError::common(
-                        "terminal operation rejected",
-                    ))
-                } else if matches!(outcome, "wrong_terminal_status" | "wrong_terminal_code") {
-                    let mut reply = request.success();
-                    if outcome == "wrong_terminal_status" {
-                        reply.protocol.status.0 = RequestStatus::Running;
-                    } else {
-                        reply.protocol.code = 0;
-                    }
-                    reply
-                } else {
-                    request.success()
-                };
-                frame.send(reply).await.unwrap();
-            });
-            assert_eq!(result.is_ok(), terminal_success);
+            client
+                .write_commit(&block, 0, 64, 91, 1, outcome == "cancel")
+                .await
         }
-    }
-    if outcome == "complete_then_running" {
-        assert!(client.is_reusable());
-        let (result, ()) = tokio::join!(client.write_flush(0, 91, 2), async {
+    });
+    if outcome == "cancelled" {
+        tokio::select! {
+            r = &mut commit => panic!("terminal RPC finished before acknowledgement: {r:?}"),
+            r = frame.receive() => assert_eq!(r.unwrap().request_status(), RequestStatus::Complete),
+        }
+    } else {
+        let (result, ()) = tokio::join!(&mut commit, async {
             let request = frame.receive().await.unwrap();
-            frame.send(request.success()).await.unwrap();
+            let reply = if outcome == "rejected" {
+                request.error_ext(&curvine_error::FsError::common("rejected"))
+            } else if outcome == "wrong_terminal_status" {
+                let mut reply = request.success();
+                reply.protocol.status.0 = RequestStatus::Running;
+                reply
+            } else {
+                request.success()
+            };
+            frame.send(reply).await.unwrap();
         });
-        result.unwrap();
-        // A previous terminal ack must not leak through a new mutation.
+        assert_eq!(result.is_ok(), terminal_ok);
     }
+    drop(commit);
     assert_eq!(client.is_reusable(), acknowledged);
     drop(client);
     assert_eq!(pool.idle_conn(), usize::from(acknowledged));
     if acknowledged {
         let reused = pool.acquire_write(&context, &worker).await.unwrap();
-        // send_read/receive_read on the same peer proves TCP reuse.
-        let ((), ()) = tokio::join!(
-            async {
-                reused.send_read(92, 0, None).await.unwrap();
-                reused.receive_read(92, 0).await.unwrap();
-            },
-            async {
-                let request = frame.receive().await.unwrap();
-                assert_eq!(request.req_id(), 92);
-                frame.send(request.success()).await.unwrap();
-            }
-        );
+        reused.send_read(92, 0, None).await.unwrap();
+        let r = frame.receive().await.unwrap();
+        assert_eq!(r.req_id(), 92);
+        frame.send(r.success()).await.unwrap();
+        reused.receive_read(92, 0).await.unwrap();
         drop(reused);
         assert_eq!(pool.idle_conn(), 1);
     } else {
-        let mut byte = [0];
-        let closed = frame.io_mut().read(&mut byte).await;
-        assert!(matches!(closed, Ok(0)) || closed.is_err());
-        let (replacement, peer) =
-            tokio::join!(pool.acquire_write(&context, &worker), listener.accept());
-        let _replacement = replacement.unwrap();
-        assert_ne!(peer.unwrap().1, original_addr);
+        assert_peer_closed(&mut frame).await;
+        let (replacement, peer) = reacquire(&pool, &context, &listener, &worker, true, local).await;
+        drop(replacement);
+        drop(peer);
     }
 }

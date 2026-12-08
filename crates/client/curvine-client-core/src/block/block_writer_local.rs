@@ -110,7 +110,7 @@ impl BlockWriterLocal {
             }
         };
 
-        let writer = Self {
+        Ok(Self {
             rt,
             session: Some(LocalWriteSession {
                 client: opening,
@@ -123,9 +123,7 @@ impl BlockWriterLocal {
             seq_id,
             req_id,
             actual_storage_type,
-        };
-
-        Ok(writer)
+        })
     }
 
     fn next_seq_id(&mut self) -> i32 {
@@ -133,8 +131,8 @@ impl BlockWriterLocal {
         self.seq_id
     }
 
-    fn session_mut(&mut self) -> FsResult<&mut LocalWriteSession> {
-        self.session.as_mut().ok_or_else(|| {
+    fn take_session(&mut self) -> FsResult<LocalWriteSession> {
+        self.session.take().ok_or_else(|| {
             FsError::common("Local writer is unavailable after a cancelled or failed operation")
         })
     }
@@ -144,9 +142,7 @@ impl BlockWriterLocal {
         T: Send + 'static,
         F: FnOnce(&mut LocalFile) -> FsResult<T> + Send + 'static,
     {
-        let mut session = self.session.take().ok_or_else(|| {
-            FsError::common("Local writer is unavailable after a cancelled or failed operation")
-        })?;
+        let mut session = self.take_session()?;
         session.client.begin_write_session();
         let (session, result) = self
             .rt
@@ -180,9 +176,7 @@ impl BlockWriterLocal {
     }
 
     pub fn blocking_write(&mut self, chunk: DataSlice) -> FsResult<()> {
-        let mut session = self.session.take().ok_or_else(|| {
-            FsError::common("Local writer is unavailable after a cancelled or failed operation")
-        })?;
+        let mut session = self.take_session()?;
         session.client.begin_write_session();
         session.file.write_all(chunk.as_slice())?;
         self.pos = session.file.pos();
@@ -203,32 +197,21 @@ impl BlockWriterLocal {
 
     pub async fn complete(&mut self) -> FsResult<()> {
         self.flush().await?;
-        let next_seq_id = self.next_seq_id();
-        // The terminal RPC can release the worker lease before its reply is
-        // received. Keep the file/session in the future, not in the writer,
-        // until success is acknowledged; failure or cancellation retires both.
-        let session = self.session.take().expect("flush restored the session");
-        session
-            .client
-            .write_commit(
-                &self.block,
-                self.pos,
-                self.block_size,
-                self.req_id,
-                next_seq_id,
-                false,
-            )
-            .await?;
-        self.session = Some(session);
-        Ok(())
+        self.finish(false).await
     }
 
     pub async fn cancel(&mut self) -> FsResult<()> {
         // Do not send Cancel while a detached local task may still be writing.
         // Its session owns the lease until the task exits and closes it.
-        self.session_mut()?;
+        self.finish(true).await
+    }
+
+    async fn finish(&mut self, cancel: bool) -> FsResult<()> {
+        // The terminal RPC can release the worker lease before its reply is
+        // received. Keep the file/session in the future, not in the writer,
+        // until success is acknowledged; failure or cancellation retires both.
+        let session = self.take_session()?;
         let next_seq_id = self.next_seq_id();
-        let session = self.session.take().expect("session checked above");
         session
             .client
             .write_commit(
@@ -237,7 +220,7 @@ impl BlockWriterLocal {
                 self.block_size,
                 self.req_id,
                 next_seq_id,
-                true,
+                cancel,
             )
             .await?;
         self.session = Some(session);
