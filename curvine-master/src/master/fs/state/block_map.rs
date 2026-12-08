@@ -122,7 +122,8 @@ impl BlockMap {
             .unwrap_or_default()
     }
 
-    /// Every quarantined (block, workers) pair, for operator views.
+    /// Test-only snapshot of every quarantined (block, workers) pair.
+    #[cfg(test)]
     pub fn quarantined_blocks(&self) -> Vec<(i64, Vec<u32>)> {
         self.quarantined
             .iter()

@@ -200,7 +200,8 @@ pub struct BlockReportResult {
     /// Blocks reported as removed for failing checksum verification and
     /// queued for re-replication.
     pub corrupt_blocks: Vec<i64>,
-    /// Newly quarantined on the reporting worker: location dropped, repair queued.
+    /// Test-only observation: newly quarantined blocks processed by this report.
+    #[cfg(test)]
     pub quarantined_blocks: Vec<i64>,
     /// This master never saw the batches before this one, so the worker must
     /// resend the whole full report round.
@@ -3242,6 +3243,7 @@ impl MasterFilesystem {
         Ok(BlockReportResult {
             delete_blocks,
             corrupt_blocks,
+            #[cfg(test)]
             quarantined_blocks,
             restart_full_report: false,
         })

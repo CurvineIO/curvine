@@ -593,6 +593,7 @@ impl WorkerManager {
         self.block_map.quarantined_workers(block_id)
     }
 
+    #[cfg(test)]
     pub fn quarantined_blocks(&self) -> Vec<(i64, Vec<u32>)> {
         self.block_map.quarantined_blocks()
     }
