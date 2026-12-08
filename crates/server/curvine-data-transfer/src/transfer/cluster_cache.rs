@@ -538,8 +538,9 @@ mod tests {
 }
 
 fn target_path_from_mount(kind: TransferKind, source: &str, mount: &MountInfo) -> Option<String> {
-    // A view shares the source's ufs_path; preferring it would produce a view
-    // target and a different transfer job key.
+    // A view shares the source's objects (its ufs_path is the resolved source
+    // subdirectory); preferring it would produce a view target and a different
+    // transfer job key.
     if mount.bind_of.is_some() {
         return None;
     }

@@ -345,10 +345,13 @@ impl UnifiedFileSystem {
         &self,
         cv_path: &Path,
         source_mount_id: u32,
+        bind_sub_path: &str,
         opts: MountOptions,
     ) -> FsResult<()> {
         let fut = async {
-            self.cv.bind_mount(cv_path, source_mount_id, opts).await?;
+            self.cv
+                .bind_mount(cv_path, source_mount_id, bind_sub_path, opts)
+                .await?;
             self.mount_cache.check_update(self, true).await?;
             Ok(())
         };

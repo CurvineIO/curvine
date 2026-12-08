@@ -42,6 +42,7 @@ fn mount_info() -> MountInfo {
         access_mode: AccessMode::ReadWrite,
         write_cache: true,
         bind_of: None,
+        bind_sub_path: None,
     }
 }
 

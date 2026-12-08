@@ -20,8 +20,9 @@ use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_model::ProtoUtils;
 use curvine_model::{
-    is_sensitive_config_key, resync_ufs_start, AccessMode, MountInfo, MountOptions, Provider,
-    StorageType, TransferCommand, TransferState, TtlAction, WriteType,
+    covering_mount_for_cv, is_sensitive_config_key, normalize_mount_cv_path, resync_ufs_start,
+    AccessMode, MountInfo, MountOptions, Provider, StorageType, TransferCommand, TransferState,
+    TtlAction, WriteType,
 };
 use curvine_proto::display::{
     access_mode_to_str, provider_to_str, storage_type_to_str, ttl_action_to_str, write_type_to_str,
@@ -421,25 +422,42 @@ impl MountCommand {
             std::process::exit(1);
         }
 
+        let source_path = match normalize_mount_cv_path(source) {
+            Ok(path) => path,
+            Err(message) => {
+                eprintln!("Error: {message}");
+                std::process::exit(1);
+            }
+        };
         let rep = handle_rpc_result(fs.fs_client().get_mount_table()).await;
-        let source_info = rep
+        let mounts: Vec<MountInfo> = rep
             .mount_table
             .iter()
             .map(|proto| ProtoUtils::mount_info_from_pb(proto.clone()))
-            .find(|mnt| mnt.cv_path == source);
-        let Some(source_info) = source_info else {
-            eprintln!("Error: bind source {} is not a mount", source);
+            .collect();
+        let Some((source_info, source_sub_path)) = covering_mount_for_cv(&mounts, &source_path)
+        else {
+            eprintln!("Error: bind source {} is not a mount", source_path);
             std::process::exit(1);
         };
         if source_info.bind_of.is_some() {
-            eprintln!("Error: bind source {} is itself a bind view", source);
+            eprintln!("Error: bind source {} is itself a bind view", source_path);
             std::process::exit(1);
         }
+        let source_id = source_info.mount_id;
+        let source_sub_path = source_sub_path.to_string();
 
         let opts = self.to_mnt_opts()?;
         let view = Path::from_str(view_path)?;
-        handle_rpc_result(fs.bind_mount(&view, source_info.mount_id, opts)).await;
-        println!("Bound {} to {}", view_path, source);
+        handle_rpc_result(fs.bind_mount(&view, source_id, &source_sub_path, opts)).await;
+        if source_sub_path.is_empty() {
+            println!("Bound {} to {}", view_path, source_path);
+        } else {
+            println!(
+                "Bound {} to {} (subdirectory {})",
+                view_path, source_path, source_sub_path
+            );
+        }
         Ok(())
     }
 
@@ -1103,6 +1121,7 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             write_cache: false,
             bind_of: None,
+            bind_sub_path: None,
         };
 
         let out = format_mount_detail(&mount);

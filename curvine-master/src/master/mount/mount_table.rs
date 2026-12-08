@@ -18,7 +18,7 @@ use curvine_config::{UfsConf, UfsConfBuilder};
 use curvine_core_error::err_box;
 use curvine_error::FsResult;
 use curvine_fs_api::Path;
-use curvine_model::{MountInfo, MountOptions};
+use curvine_model::{cv_sub_path, join_mount_sub_path, MountInfo, MountOptions};
 use log::{info, warn};
 use rand::Rng;
 use std::collections::HashMap;
@@ -40,18 +40,16 @@ pub struct ResolvedView {
     /// View prefix, e.g. `/view`.
     pub view_path: String,
     pub source_mount_id: u32,
-    /// Source prefix, e.g. `/data`.
+    /// Source prefix, e.g. `/data` or `/data/dsx` for a subdirectory view.
     pub source_path: String,
+    /// Normalized source-relative sub path; empty for a view of the root.
+    pub sub_path: String,
 }
 
-/// Strip a component-safe CV prefix. Returns the remainder without a leading
-/// slash, or `None` when `path` is not under `prefix`.
+/// Strip a component-safe CV prefix. Shared with the client so master and
+/// client canonicalization cannot disagree.
 pub(crate) fn strip_cv_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    if path == prefix {
-        return Some("");
-    }
-    path.strip_prefix(prefix)
-        .and_then(|rest| rest.strip_prefix(Path::SEPARATOR))
+    cv_sub_path(prefix, path)
 }
 
 pub struct MountTable {
@@ -191,8 +189,25 @@ impl MountTable {
                     source_id
                 );
             }
-            // A view reuses the source ufs_path; it must not overwrite the
-            // source's UFS index, and its CV path must still be unique.
+            // The view's UFS root is the source's root plus its sub path. A
+            // mismatch means the record was written by a buggy build or the
+            // sub path was lost; binding a view to the wrong objects is worse
+            // than failing the restore.
+            let expected_ufs = join_mount_sub_path(
+                &source.ufs_path,
+                mnt.bind_sub_path.as_deref().unwrap_or_default(),
+            );
+            if mnt.ufs_path != expected_ufs {
+                return err_box!(
+                    "restored bind view {} has ufs_path {} but its source {} implies {}",
+                    mnt.cv_path,
+                    mnt.ufs_path,
+                    source.cv_path,
+                    expected_ufs
+                );
+            }
+            // A view must not overwrite the source's UFS index, and its CV
+            // path must still be unique.
             if restored
                 .mountpath2id
                 .insert(mnt.cv_path.to_string(), mnt.mount_id)
@@ -293,8 +308,8 @@ impl MountTable {
         };
 
         let mut inner = self.write_inner()?;
-        let source_is_view = match inner.mountid2entry.get(&source_id) {
-            Some(source) => source.bind_of.is_some(),
+        let (source_is_view, source_ufs_path) = match inner.mountid2entry.get(&source_id) {
+            Some(source) => (source.bind_of.is_some(), source.ufs_path.clone()),
             None => {
                 return err_box!(
                     "bind mount {} references missing source mount {}",
@@ -308,6 +323,18 @@ impl MountTable {
                 "bind mount {} references another view {}",
                 info.cv_path,
                 source_id
+            );
+        }
+        let expected_ufs = join_mount_sub_path(
+            &source_ufs_path,
+            info.bind_sub_path.as_deref().unwrap_or_default(),
+        );
+        if info.ufs_path != expected_ufs {
+            return err_box!(
+                "bind mount {} has ufs_path {} but its source implies {}",
+                info.cv_path,
+                info.ufs_path,
+                expected_ufs
             );
         }
         match inner.mountpath2id.get(&info.cv_path).copied() {
@@ -380,12 +407,29 @@ impl MountTable {
         }
         Self::check_conflict_locked(&inner, &info.cv_path)?;
 
-        let (source_is_view, source_write_type) = match inner.mountid2entry.get(&source_id) {
-            Some(source) => (source.bind_of.is_some(), source.write_type),
-            None => return err_box!("bind source mount {} not found", source_id),
-        };
+        let (source_is_view, source_write_type, source_ufs_path) =
+            match inner.mountid2entry.get(&source_id) {
+                Some(source) => (
+                    source.bind_of.is_some(),
+                    source.write_type,
+                    source.ufs_path.clone(),
+                ),
+                None => return err_box!("bind source mount {} not found", source_id),
+            };
         if source_is_view {
             return err_box!("bind source mount {} is itself a view", source_id);
+        }
+        let expected_ufs = join_mount_sub_path(
+            &source_ufs_path,
+            info.bind_sub_path.as_deref().unwrap_or_default(),
+        );
+        if info.ufs_path != expected_ufs {
+            return err_box!(
+                "bind view {} has ufs_path {} but its source implies {}",
+                info.cv_path,
+                info.ufs_path,
+                expected_ufs
+            );
         }
         if info.write_type != source_write_type {
             return err_box!(
@@ -430,12 +474,12 @@ impl MountTable {
         if old.cv_path != info.cv_path || old.ufs_path != info.ufs_path {
             return err_box!("cannot change mount path");
         }
-        if old.bind_of != info.bind_of {
+        if old.bind_of != info.bind_of || old.bind_sub_path != info.bind_sub_path {
             return err_box!("cannot change bind source");
         }
 
-        // A view reuses the source's ufs_path; only a regular mount owns the
-        // UFS index entry.
+        // A view never owns the UFS index entry (its ufs_path is the resolved
+        // source subdirectory); only a regular mount owns one.
         if info.bind_of.is_none() {
             inner
                 .ufs2mountid
@@ -663,11 +707,13 @@ impl MountTable {
                     source_id
                 );
             };
+            let sub_path = entry.bind_sub_path.clone().unwrap_or_default();
             return Ok(Some(ResolvedView {
                 view_mount_id: id,
                 view_path: entry.cv_path.clone(),
                 source_mount_id: source_id,
-                source_path: source.cv_path.clone(),
+                source_path: join_mount_sub_path(&source.cv_path, &sub_path),
+                sub_path,
             }));
         }
         Ok(None)

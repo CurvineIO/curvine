@@ -961,6 +961,7 @@ mod legacy {
                 access_mode: self.access_mode,
                 write_cache: false,
                 bind_of: None,
+                bind_sub_path: None,
             }
         }
     }
@@ -1002,6 +1003,7 @@ mod legacy {
                 access_mode: AccessMode::ReadOnly,
                 write_cache: false,
                 bind_of: None,
+                bind_sub_path: None,
             }
         }
     }
@@ -1068,6 +1070,7 @@ mod legacy {
                 access_mode: self.access_mode,
                 write_cache: self.write_cache,
                 bind_of: None,
+                bind_sub_path: None,
             }
         }
     }

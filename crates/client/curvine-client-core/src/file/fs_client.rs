@@ -1014,6 +1014,7 @@ impl FsClient {
         &self,
         cv_path: &Path,
         source_mount_id: u32,
+        bind_sub_path: &str,
         opts: MountOptions,
     ) -> FsResult<BindMountResponse> {
         let _mutation_guard = self.mutation_guard([cv_path]);
@@ -1021,6 +1022,9 @@ impl FsClient {
             cv_path: cv_path.encode(),
             source_mount_id,
             mount_options: ProtoUtils::mount_options_to_pb(opts),
+            // Omit the field for a root view so its request stays the pre-sub-path
+            // wire shape.
+            bind_sub_path: (!bind_sub_path.is_empty()).then(|| bind_sub_path.to_string()),
         };
 
         let rep: BindMountResponse = self.rpc(RpcCode::BindMount, req).await?;
