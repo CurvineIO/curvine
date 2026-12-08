@@ -140,6 +140,13 @@ pub struct JournalConf {
     pub raft_max_committed_size_per_ready: u64,
     pub raft_batch_size: usize,
 
+    // Lets raft fold several append messages to one follower into a single
+    // message. The fold ignores `raft_max_size_per_msg`: a lagging follower can
+    // receive up to `raft_max_inflight_msgs` messages' worth of entries in one
+    // frame, past the 64 MiB RPC frame limit, and the send then fails on every
+    // retry. Off keeps every append within `raft_max_size_per_msg`.
+    pub raft_batch_append: bool,
+
     // Raft requests to retry the cache configuration to prevent duplicate requests.
     pub raft_retry_cache_size: u64,
     pub raft_retry_cache_ttl: String,
@@ -411,7 +418,11 @@ impl Default for JournalConf {
 
             conn_size: 1,
 
-            raft_tick_interval_ms: 1000,
+            // Elections after 3-9 s, heartbeats every 0.9 s. Shorter ticks let a
+            // leader stall of ~1-2 s (fsync jitter, CPU throttling) trigger an
+            // election, and a Curvine election is expensive: the old leader
+            // reinstalls its snapshot and in-memory job state moves.
+            raft_tick_interval_ms: 300,
             raft_election_tick: 10,
             raft_heartbeat_tick: 3,
             raft_min_election_ticks: 10,
@@ -421,6 +432,7 @@ impl Default for JournalConf {
             raft_max_inflight_msgs: 256,
             raft_max_committed_size_per_ready: 16 * 1024 * 1024,
             raft_batch_size: 8,
+            raft_batch_append: false,
 
             raft_retry_cache_size: 100_000,
             raft_retry_cache_ttl: "10m".to_string(),

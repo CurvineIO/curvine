@@ -44,8 +44,26 @@ pub struct CurvineFileSystem {
 
 impl CurvineFileSystem {
     pub fn with_rt(conf: impl Into<ClusterConf>, rt: Arc<Runtime>) -> FsResult<Self> {
+        Self::with_rt_and_client_name(conf, rt, None)
+    }
+
+    /// Build a filesystem that adopts `client_name` instead of a fresh UUID.
+    ///
+    /// Used by the FUSE hot-reload successor to inherit the previous process's
+    /// client name so locks and writer sessions registered under it keep
+    /// matching after the reload (#2693). The heartbeat task started here then
+    /// renews the master session lease under the same name.
+    pub fn with_rt_and_client_name(
+        conf: impl Into<ClusterConf>,
+        rt: Arc<Runtime>,
+        client_name: Option<String>,
+    ) -> FsResult<Self> {
         let conf = conf.into();
-        let fs_context = Arc::new(FsContext::with_rt(conf, rt.clone())?);
+        let fs_context = Arc::new(FsContext::with_rt_and_client_name(
+            conf,
+            rt.clone(),
+            client_name,
+        )?);
         let fs_client = FsClient::new(fs_context.clone());
         let fs = Self {
             fs_context,
@@ -407,6 +425,21 @@ impl CurvineFileSystem {
         }
 
         self.fs_client.mount(ufs_path, cv_path, opts).await?;
+        Ok(())
+    }
+
+    pub async fn bind_mount(
+        &self,
+        cv_path: &Path,
+        source_mount_id: u32,
+        opts: MountOptions,
+    ) -> FsResult<()> {
+        if cv_path.is_root() {
+            return err_box!("bind path can not be root");
+        }
+        self.fs_client
+            .bind_mount(cv_path, source_mount_id, opts)
+            .await?;
         Ok(())
     }
 
