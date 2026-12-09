@@ -293,6 +293,41 @@ async fn submit_group(
 mod tests {
     use super::*;
     #[test]
+    fn overlapping_mounts_admit_each_target_once_in_both_modes() {
+        use curvine_runtime::runtime::AsyncRuntime;
+        for batch in [false, true] {
+            let rt = Arc::new(AsyncRuntime::single());
+            let mut fs = UnifiedFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+            fs.async_cache_pending = AsyncCachePending::new(4, 0);
+            let (tx, _held_hints) = mpsc::channel(4);
+            fs.batch_hints = batch.then_some(tx);
+            let source = Path::from_str("s3://bucket/data/sub/file").unwrap();
+            for (root, target, ufs) in [
+                ("/all", "/all/sub/file", "s3://bucket/data"),
+                ("/subset", "/subset/file", "s3://bucket/data/sub"),
+            ] {
+                let mount = Arc::new(
+                    MountValue::new(MountInfo {
+                        cv_path: root.into(),
+                        ufs_path: ufs.into(),
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                );
+                let path = Path::from_str(target).unwrap();
+                assert_eq!(mount.get_ufs_path(&path).unwrap(), source);
+                fs.async_cache_at_mount(&path, Some(mount.clone())).unwrap();
+                fs.async_cache_at_mount(&source, Some(mount)).unwrap();
+            }
+            assert_eq!(
+                *fs.async_cache_pending.paths.lock(),
+                HashSet::from(["/all/sub/file".to_owned(), "/subset/file".to_owned()])
+            );
+            fs.async_cache_pending.submit_slots.close();
+        }
+    }
+
+    #[test]
     fn bind_view_fallback_preserves_the_addressed_path_and_policy() {
         use curvine_runtime::runtime::AsyncRuntime;
         let rt = Arc::new(AsyncRuntime::single());

@@ -187,6 +187,35 @@ impl SchedulerRun {
     }
 }
 
+// Both loops belong to the same scheduler generation. Shutdown drains both
+// current ticks, including dispatched Worker RPCs, before reporting exit.
+async fn run_batch_loops<M, D>(
+    stop: &AtomicBool,
+    maintain: impl FnMut() -> M,
+    dispatch: impl FnMut() -> D,
+) where
+    M: std::future::Future<Output = FsResult<bool>>,
+    D: std::future::Future<Output = FsResult<bool>>,
+{
+    async fn run<F: std::future::Future<Output = FsResult<bool>>>(
+        stop: &AtomicBool,
+        mut tick: impl FnMut() -> F,
+    ) {
+        while !stop.load(Ordering::Relaxed) {
+            match tick().await {
+                Ok(true) => tokio::task::yield_now().await,
+                result => {
+                    if let Err(err) = result {
+                        warn!("batch Load tick failed: {}", err);
+                    }
+                    tokio::time::sleep(SCHEDULER_TICK_INTERVAL).await;
+                }
+            }
+        }
+    }
+    tokio::join!(run(stop, maintain), run(stop, dispatch));
+}
+
 impl<S> TransferScheduler<S>
 where
     S: TransferStore,
@@ -242,14 +271,12 @@ where
             let stop = stop.clone();
             let done = completion.clone();
             rt.spawn(async move {
-                while !stop.load(Ordering::Relaxed) {
-                    match scheduler.run_batch_tick().await {
-                        Ok(true) => continue,
-                        Err(err) => warn!("batch Load scheduler tick failed: {}", err),
-                        Ok(false) => {}
-                    }
-                    tokio::time::sleep(SCHEDULER_TICK_INTERVAL).await;
-                }
+                run_batch_loops(
+                    &stop,
+                    || scheduler.maintain_batches(),
+                    || scheduler.dispatch_batches(),
+                )
+                .await;
                 done.worker_exited();
             });
         }
@@ -273,11 +300,14 @@ where
         }
     }
 
-    async fn run_batch_tick(&self) -> FsResult<bool> {
-        let batches = self
-            .store
+    fn batch_store(&self) -> FsResult<&dyn super::LoadBatchStore> {
+        self.store
             .load_batches()
-            .ok_or_else(|| FsError::common("missing batch Load store"))?;
+            .ok_or_else(|| FsError::common("missing batch Load store"))
+    }
+
+    async fn maintain_batches(&self) -> FsResult<bool> {
+        let batches = self.batch_store()?;
         let advanced = self.store_call(|| batches.advance(self.conf.max_executing_transfers()))?;
         let cancels = self
             .store_call(|| batches.claim_cancellations(self.conf.worker_dispatch_concurrency()))?;
@@ -312,11 +342,16 @@ where
                 )
                 .await;
         }
+        Ok(advanced)
+    }
+
+    async fn dispatch_batches(&self) -> FsResult<bool> {
+        let batches = self.batch_store()?;
         let Ok(workers) = self.cache.live_workers_for_task(TransferKind::Load) else {
-            return Ok(advanced);
+            return Ok(false);
         };
         if workers.is_empty() {
-            return Ok(advanced);
+            return Ok(false);
         }
         let files = self.store_call(|| {
             batches.claim(
@@ -325,7 +360,7 @@ where
                 self.conf.worker_dispatch_concurrency(),
             )
         })?;
-        let busy = advanced || !files.is_empty();
+        let busy = !files.is_empty();
         stream::iter(files)
             .for_each_concurrent(self.conf.worker_dispatch_concurrency(), |file| {
                 let worker = self.choose_worker(&workers);
@@ -2729,6 +2764,39 @@ mod tests {
         assert!(!planning_should_continue(TransferState::Planning, true));
         assert!(!planning_should_continue(TransferState::Canceling, false));
         assert!(!planning_should_continue(TransferState::Running, false));
+    }
+
+    #[tokio::test]
+    async fn batch_maintenance_progresses_during_dispatch_and_shutdown_drains_it() {
+        use tokio::sync::Notify;
+        let stop = AtomicBool::new(false);
+        let dispatched = Notify::new();
+        let maintained = Notify::new();
+        let release = Notify::new();
+        let run = super::run_batch_loops(
+            &stop,
+            || async {
+                dispatched.notified().await;
+                stop.store(true, Ordering::Relaxed);
+                maintained.notify_one();
+                Ok(true)
+            },
+            || async {
+                dispatched.notify_one();
+                release.notified().await;
+                Ok(true)
+            },
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            _ = &mut run => panic!("scheduler exited with a dispatch in flight"),
+            _ = maintained.notified() => {},
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("dispatch stalled maintenance"),
+        }
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

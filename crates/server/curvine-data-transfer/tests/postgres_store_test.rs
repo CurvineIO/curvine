@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use curvine_data_transfer::transfer::{
-    AsyncPostgresWorker, PostgresTransferStore, SchedulingPriority, TransferPlanBatch,
-    TransferPlannedTasks, TransferRequeueUpdate, TransferService, TransferStore,
+    AsyncPostgresWorker, LoadBatchStore, PostgresTransferStore, SchedulingPriority,
+    TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate, TransferService, TransferStore,
 };
 use curvine_model::{
     TaskAttemptStart, TransferJobRecord, TransferKind, TransferProgress, TransferState,
@@ -770,7 +770,6 @@ fn async_worker_reconnects_after_backend_termination() {
 
 #[test]
 fn postgres_batch_load_claim_replay_and_shared_cancel() {
-    use curvine_data_transfer::transfer::LoadBatchStore;
     use curvine_model::TransferCommand;
     let Some((url, _schema)) = test_store_url() else {
         return;
@@ -893,8 +892,6 @@ fn postgres_batch_load_claim_replay_and_shared_cancel() {
 
 #[test]
 fn postgres_batch_load_retries_backpressure_and_freezes_a_canceled_run() {
-    use curvine_data_transfer::transfer::LoadBatchStore;
-    use curvine_model::TransferCommand;
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
@@ -907,22 +904,8 @@ fn postgres_batch_load_retries_backpressure_and_freezes_a_canceled_run() {
     ).unwrap()
     };
     let submit = |id: &str| {
-        let mut job = transfer_job(id, "/cache");
-        job.source_path = "file:///root".into();
-        job.command_json = serde_json::to_string(&TransferCommand {
-            source_path: job.source_path.clone(),
-            target_path: job.target_path.clone(),
-            files: vec!["a".into()],
-            ..Default::default()
-        })
-        .unwrap();
-        pg.admit(
-            job,
-            vec![("file:///root/a".into(), "/cache/a".into())],
-            1,
-            true,
-        )
-        .unwrap()
+        let (job, paths) = batch_manifest(id, &["a"]);
+        pg.admit(job, paths, 1, true).unwrap()
     };
     let cold = submit("cold-first");
     pg.advance(2).unwrap();
@@ -1011,7 +994,6 @@ fn batch_manifest(id: &str, names: &[&str]) -> (TransferJobRecord, Vec<(String, 
 
 #[test]
 fn postgres_batch_preparation_lease_fences_expiry_and_takeover() {
-    use curvine_data_transfer::transfer::LoadBatchStore;
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
@@ -1067,7 +1049,6 @@ fn postgres_batch_preparation_lease_fences_expiry_and_takeover() {
 
 #[test]
 fn postgres_batch_lost_submit_reply_preserves_worker_progress() {
-    use curvine_data_transfer::transfer::LoadBatchStore;
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
@@ -1143,7 +1124,6 @@ fn postgres_batch_lost_submit_reply_preserves_worker_progress() {
 
 #[test]
 fn postgres_batch_manifest_survives_page_consumption_restart_and_retry() {
-    use curvine_data_transfer::transfer::LoadBatchStore;
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
@@ -1206,7 +1186,6 @@ fn postgres_batch_manifest_survives_page_consumption_restart_and_retry() {
 
 #[test]
 fn postgres_batch_cancel_retries_until_terminal_or_expiry() {
-    use curvine_data_transfer::transfer::LoadBatchStore;
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
@@ -1318,7 +1297,6 @@ fn postgres_batch_cancel_retries_until_terminal_or_expiry() {
 
 #[test]
 fn postgres_batch_cancel_drains_queued_targets_before_replacement() {
-    use curvine_data_transfer::transfer::LoadBatchStore;
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
@@ -1355,7 +1333,6 @@ fn postgres_batch_cancel_drains_queued_targets_before_replacement() {
 
 #[test]
 fn postgres_batch_idle_summaries_only_wake_on_visible_progress() {
-    use curvine_data_transfer::transfer::LoadBatchStore;
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
@@ -1429,7 +1406,6 @@ fn postgres_batch_idle_summaries_only_wake_on_visible_progress() {
 
 #[test]
 fn postgres_batch_cancel_and_concurrent_completion_share_one_task_view() {
-    use curvine_data_transfer::transfer::LoadBatchStore;
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
@@ -1491,7 +1467,6 @@ fn postgres_batch_cancel_and_concurrent_completion_share_one_task_view() {
 
 #[test]
 fn postgres_batch_upgrades_existing_store_while_draining() {
-    use curvine_data_transfer::transfer::LoadBatchStore;
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
@@ -1535,7 +1510,6 @@ fn wait_for_blocked_client(observer: &mut postgres::Client, holder: i32) -> i32 
 
 #[test]
 fn postgres_batch_report_during_summary_parking_wakes_the_run() {
-    use curvine_data_transfer::transfer::LoadBatchStore;
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
@@ -1588,5 +1562,105 @@ fn postgres_batch_report_during_summary_parking_wakes_the_run() {
     assert_eq!(
         store.get_transfer(&job.job_id).unwrap().unwrap().state,
         TransferState::Completed
+    );
+}
+
+#[test]
+fn postgres_batch_attachment_and_completion_lock_overlapping_targets_in_order() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let reporter = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let (job, paths) = batch_manifest("first", &["z", "a"]);
+    store.admit(job, paths, 1, false).unwrap();
+    store.advance(2).unwrap();
+    store.advance(2).unwrap();
+    let mut db = admin_client(&url).unwrap();
+    let rows = db
+        .query(
+            "select target,report_key from transfer_load_files order by id",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rows[0].get::<_, &str>(0), "/cache/z");
+    let results = rows.iter().map(|r| (r.get::<_, String>(1), 4)).collect();
+    let (job, paths) = batch_manifest("overlap", &["z", "a"]);
+    let shared = store.admit(job, paths, 2, false).unwrap();
+    // Pause the attaching transaction after locking A, before its upsert locks Z.
+    db.batch_execute(
+        "create table attach_barrier (id int primary key);
+        insert into attach_barrier values(1);
+        create function pause_z() returns trigger language plpgsql as $$
+        begin perform id from attach_barrier for update; return new; end $$;
+        create trigger pause_z before insert on transfer_load_files for each row
+        when (new.target='/cache/z') execute function pause_z()",
+    )
+    .unwrap();
+    let mut observer = admin_client(&url).unwrap();
+    let mut barrier = db.transaction().unwrap();
+    barrier
+        .batch_execute("set local idle_in_transaction_session_timeout='20s'")
+        .unwrap();
+    let pid: i32 = barrier
+        .query_one(
+            "select pg_backend_pid() from attach_barrier for update",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    std::thread::scope(|s| {
+        let attach = s.spawn(|| store.advance(2));
+        let attaching = wait_for_blocked_client(&mut observer, pid);
+        let complete = s.spawn(|| reporter.complete_files(results));
+        wait_for_blocked_client(&mut observer, attaching);
+        barrier.commit().unwrap();
+        attach.join().unwrap().unwrap();
+        assert_eq!(complete.join().unwrap().unwrap().len(), 2);
+    });
+    let tasks = store.list_task_page(&shared.job_id, 1, 0, 2).unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks
+        .iter()
+        .all(|t| t.state == TransferTaskState::Completed && t.progress.loaded_size == 4));
+}
+
+#[test]
+fn postgres_batch_ingestion_coalesces_summary_scans_until_last_page() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let mut db = admin_client(&url).unwrap();
+    // PARK_SUMMARY is executed once immediately before each RUN_TOTALS query.
+    db.batch_execute(
+        "create table scans(id int);
+        create function count_scan() returns trigger language plpgsql as $$
+        begin insert into scans values(1); return new; end $$;
+        create trigger count_scan after update on transfer_load_runs for each row
+        when (new.next_check='infinity') execute function count_scan()",
+    )
+    .unwrap();
+    let (job, paths) = batch_manifest("pages", &["a", "b", "c", "d", "e", "f", "g", "h"]);
+    let job = store.admit(job, paths, 1, false).unwrap();
+    for _ in 0..8 {
+        assert!(store.advance(1).unwrap());
+    }
+    assert_eq!(
+        db.query_one("select count(*) from scans", &[])
+            .unwrap()
+            .get::<_, i64>(0),
+        2
+    );
+    assert_eq!(
+        store
+            .get_transfer(&job.job_id)
+            .unwrap()
+            .unwrap()
+            .summary
+            .total_files,
+        8
     );
 }

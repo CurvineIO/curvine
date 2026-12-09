@@ -272,13 +272,20 @@ impl LoadBatchStore for PostgresTransferStore {
             }
             tx.execute(sql::DROP_EMPTY_BATCH, &[&group])
                 .map_err(postgres_err)?;
+            // Serialize the final-page check across planners. The next statement
+            // sees earlier committed deletions even when two pages finish together.
             tx.execute(
-                "update transfer_load_runs set next_check=now() where job_id=$1",
+                "delete from transfer_load_pages where id=$1 and exists
+                (select 1 from transfer_load_runs where job_id=$2 for no key update)",
+                &[&page, &job],
+            )
+            .map_err(postgres_err)?;
+            tx.execute(
+                "update transfer_load_runs set next_check=now() where job_id=$1
+                and not exists(select 1 from transfer_load_pages where job_id=$1)",
                 &[&job],
             )
             .map_err(postgres_err)?;
-            tx.execute("delete from transfer_load_pages where id=$1", &[&page])
-                .map_err(postgres_err)?;
             Ok(true)
         })?;
         progressed |= self.refresh_batch_summary()?;

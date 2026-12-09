@@ -624,7 +624,10 @@ impl UnifiedFileSystem {
         source_path: &Path,
         observed: Option<Arc<MountValue>>,
     ) -> FsResult<()> {
-        let source_path = source_path.clone_uri();
+        let source_path = match observed.as_ref() {
+            Some(mount) if !source_path.is_cv() => mount.get_cv_path(source_path)?.clone_uri(),
+            _ => source_path.clone_uri(),
+        };
         let pending_permit = match self.async_cache_pending.try_admit(source_path.clone()) {
             AsyncCacheAdmission::Accepted(pending) => pending,
             AsyncCacheAdmission::AlreadyPending => {
@@ -662,20 +665,6 @@ impl UnifiedFileSystem {
         let fs = self.clone();
         let log = self.audit_logging_enabled;
         let metrics = self.metrics;
-        // The hint carries the UFS path (the load's source side); the legacy
-        // per-hint fallback instead submits the addressed Curvine path (the
-        // observed mount's view of `source_path`), so a read through a bind
-        // view keeps the view's policy on the load. Without an observed mount
-        // the path is submitted as-is and may name either side.
-        let submit_path = match &observed {
-            Some(mount) => Path::from_str(&source_path)
-                .ok()
-                .and_then(|p| mount.get_cv_path(&p).ok())
-                .map(|p| p.clone_uri())
-                .unwrap_or_else(|| source_path.clone()),
-            None => source_path.clone(),
-        };
-
         self.fs_context().rt().spawn(async move {
             let _pending_permit = pending_permit;
             let _submit_permit = match fs
@@ -692,7 +681,7 @@ impl UnifiedFileSystem {
                 }
             };
             let time = TimeSpent::new();
-            let res = fs.submit_async_cache(&submit_path).await;
+            let res = fs.submit_async_cache(&source_path).await;
 
             let used_us = time.used_us();
             let metric_name = res
@@ -1632,14 +1621,10 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
                     .inc();
 
                 if mount.info.auto_cache() {
-                    // Auto-cache is advisory: scheduling failures must not block the
-                    // foreground read from falling back to UFS. The hint carries the
-                    // UFS path (the load's source side), and the legacy per-hint
-                    // fallback submits the addressed Curvine path (not the UFS path)
-                    // so a read through a bind view keeps the view's policy on the
-                    // load.
-                    if let Err(err) = self.async_cache_at_mount(&ufs_path, Some(mount.clone())) {
-                        warn!("skip async cache request for {}: {}", ufs_path, err);
+                    // Admission is per addressed cache target, even when multiple
+                    // mounts read the same UFS object. Batch routing resolves the source.
+                    if let Err(err) = self.async_cache_at_mount(path, Some(mount.clone())) {
+                        warn!("skip async cache request for {}: {}", path, err);
                     }
                 }
 

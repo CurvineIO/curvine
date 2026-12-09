@@ -31,12 +31,14 @@ select p.id, p.job_id, r.template, p.files::text, r.domain, p.priority_at::text,
 join transfer_load_runs r using(job_id) join transfer_jobs j using(job_id)
 where j.state=4 and p.priority_at<=now() order by p.priority_at, p.id limit 1 for share of j skip locked for update of p skip locked";
 
+// Blocking file locks, including upsert conflicts, follow the target column's C collation.
+// Historical rows with the same target are ordered by ID.
 pub(super) const ATTACH_PAGE: &str = "
 with input as (
   select distinct v->>0 as src, v->>1 as dst, v->>2 as report_key from jsonb_array_elements($2::text::jsonb) v
 ), work as (
   insert into transfer_load_files(batch_id, report_key, source, target, domain)
-  select $3, report_key, src, dst, $4 from input order by dst
+  select $3, report_key, src, dst, $4 from input order by dst collate \"C\"
   on conflict (target) where state in (1,2) do update set target=excluded.target
   where transfer_load_files.source=excluded.source and transfer_load_files.domain=excluded.domain
   returning id, target, cancel_retry),
@@ -79,7 +81,7 @@ pub(super) const CLAIM_FILES: &str = "
 with claimed as (
     select x.id from transfer_load_files x where x.batch_id=$1 and x.state in (1,2) and x.cancel_retry is null and x.due<=now()
     and exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id) where m.file_id=x.id and j.state=4)
-    order by x.id limit $4 for update of x)
+    order by x.target, x.id limit $4 for update of x)
 update transfer_load_files f set
 state=case when tries >= $3 then 4 else 2 end, tries=least(tries+1, $3), dispatch_seq=dispatch_seq+case when tries >= $3 then 0 else 1 end,
 message=case when tries >= $3 and message='' then 'batch Load retry limit reached' else message end,
@@ -194,7 +196,7 @@ update transfer_load_batches set ready_at=coalesce(
     'infinity'::timestamptz) where id=$1";
 
 pub(super) const LOCK_COMPLETIONS: &str =
-    "select id from transfer_load_files where report_key=any($1) order by id for update";
+    "select id from transfer_load_files where report_key=any($1) order by target,id for update";
 
 pub(super) const ACK_COMPLETIONS: &str =
     "select report_key from transfer_load_files where report_key=any($1) and state=3";
