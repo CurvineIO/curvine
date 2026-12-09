@@ -446,7 +446,17 @@ pub struct S3GatewayConf {
     pub put_temp_dir: String,
     pub put_memory_buffer_threshold: usize,
     pub put_max_memory_buffer: usize,
+    /// Configured gateway access key.
+    ///
+    /// Never serialized: `ClusterConf` is returned by the master Web API
+    /// (`GET /api/config`) and logged at startup through `to_pretty_toml`, so
+    /// echoing it would publish an operator's static credential. Reading the
+    /// key pair from the configuration file is unaffected.
+    #[serde(skip_serializing)]
     pub access_key: Option<String>,
+    /// Configured gateway secret key. Never serialized, for the same reason as
+    /// [`Self::access_key`].
+    #[serde(skip_serializing)]
     pub secret_key: Option<String>,
     pub enable_distributed_auth: bool,
     pub credentials_path: Option<String>,
@@ -1052,5 +1062,42 @@ mod tests {
         assert_eq!(gateway_log.log_dir, "stdout");
         assert_eq!(gateway_log.level, "INFO");
         assert_eq!(gateway_log.file_name, "");
+    }
+
+    // The configured gateway key pair is read from the file but must never be
+    // echoed by a serializer: `to_pretty_toml` is logged at startup and the
+    // master's `GET /api/config` serializes the same struct. Non-secret
+    // neighbours stay visible. Placeholder values carry spaces so the
+    // repository's credential scanner does not read this test as a leak.
+    #[test]
+    fn s3_gateway_credentials_are_not_serialized() {
+        let access = "test access key";
+        let secret = "test secret key";
+        let conf = load_toml(&format!(
+            r#"
+                [s3_gateway]
+                access_key = "{access}"
+                secret_key = "{secret}"
+                credentials_path = "/etc/curvine/s3-credentials"
+            "#
+        ));
+
+        // Deserialization still carries the pair the gateway needs.
+        assert_eq!(conf.s3_gateway.access_key.as_deref(), Some(access));
+        assert_eq!(conf.s3_gateway.secret_key.as_deref(), Some(secret));
+
+        let toml = conf.to_pretty_toml().unwrap();
+        assert!(!toml.contains(access), "{toml}");
+        assert!(!toml.contains(secret), "{toml}");
+        assert!(!toml.contains("access_key"), "{toml}");
+        assert!(!toml.contains("secret_key"), "{toml}");
+        assert!(toml.contains("credentials_path"), "{toml}");
+
+        let json = serde_json::to_string(&conf).unwrap();
+        assert!(!json.contains(access), "{json}");
+        assert!(!json.contains(secret), "{json}");
+        assert!(!json.contains("access_key"), "{json}");
+        assert!(!json.contains("secret_key"), "{json}");
+        assert!(json.contains("credentials_path"), "{json}");
     }
 }
