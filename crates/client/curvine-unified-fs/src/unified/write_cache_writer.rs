@@ -15,6 +15,7 @@
 use crate::{UfsFileSystem, UfsWriter, UnifiedWriter};
 use bytes::{Bytes, BytesMut};
 use curvine_client_core::file::{CurvineFileSystem, FsWriter};
+use curvine_core_error::err_ext;
 use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{FileSystem, Path, Writer};
 use curvine_io::DataSlice;
@@ -417,7 +418,7 @@ impl Writer for WriteCacheWriter {
         // UFS writers do not support resize. Reject it before flushing buffered
         // writes or abandoning the mirror, so the failed operation has no
         // effect on the writer's pending data and cache state.
-        Err(FsError::unsupported("resize"))
+        err_ext!(FsError::unsupported("resize"))
     }
 }
 
