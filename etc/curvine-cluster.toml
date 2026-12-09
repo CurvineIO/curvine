@@ -318,6 +318,8 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # or lease expiry. After expiry a partitioned Worker or delayed Submit may still
 # publish its old copy. Before reusing a target for different content or options,
 # confirm the old Worker has stopped or use a distinct target.
+# A failed background fill can leave a file cold. Mounts that permit direct UFS
+# reads can still serve it from UFS. See docs/transfer-batch-load.md for job outcomes.
 # Both sizes count files.
 # enable_batch_load = false
 # batch_size = 256
