@@ -2461,6 +2461,150 @@ mod tests {
         );
     }
 
+    /// A dispatch pass stops after `MAX_DISPATCH_BATCHES_PER_PASS` batches. The
+    /// job must then be picked up again one tick later: left in Dispatching it
+    /// is stranded behind the lease the pass just renewed, because only Running
+    /// and Canceling are re-acquired while a lease is valid.
+    #[test]
+    fn capped_dispatch_pass_is_reacquired_on_the_next_tick() {
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use curvine_model::{MountInfo, TransferWorkerCapabilities, WorkerAddress};
+        use curvine_net::net::{ConnState, NetUtils};
+        use curvine_proto::SubmitTaskResponse;
+        use curvine_rpc::handler::{HandlerService, MessageHandler};
+        use curvine_rpc::message::{Message, MessageBuilder};
+        use curvine_rpc::server::{RpcServer, ServerConf};
+
+        /// A worker that accepts every submitted task.
+        struct AcceptingWorker;
+
+        impl MessageHandler for AcceptingWorker {
+            type Error = FsError;
+
+            fn handle(&self, msg: &Message) -> FsResult<Message> {
+                Ok(MessageBuilder::success_with_header(
+                    msg,
+                    SubmitTaskResponse {
+                        accepted: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .build())
+            }
+        }
+
+        impl HandlerService for AcceptingWorker {
+            type Item = Self;
+
+            fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
+                AcceptingWorker
+            }
+        }
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let port = NetUtils::hold_available_port();
+        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+        server_conf.io_threads = 1;
+        server_conf.worker_threads = 1;
+        let mut listener = RpcServer::with_rt(rt.clone(), server_conf, AcceptingWorker).start();
+        rt.block_on(listener.wait_running()).unwrap();
+
+        let mut conf = ClusterConf::default();
+        // ClusterConf::default() is not parsed through validate(), so both
+        // durations are zero; use the parsed defaults. The lease has to outlive
+        // a tick for a stranded job to show, and a zero stale timeout would
+        // turn the dispatched tasks stale on the second pass.
+        conf.transfer.lease_timeout = Duration::from_secs(120);
+        conf.transfer.task_stale_timeout = Duration::from_secs(60);
+        let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
+        let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
+        let cache = ClusterMetadataCache::new(fs.clone());
+        let mut worker = WorkerInfo::new(
+            WorkerAddress {
+                worker_id: 7,
+                hostname: "127.0.0.1".to_string(),
+                ip_addr: "127.0.0.1".to_string(),
+                rpc_port: port as u32,
+                web_port: 0,
+            },
+            1,
+        );
+        worker.worker_session_id = "accepting-worker".to_string();
+        worker.transfer_capabilities =
+            TransferWorkerCapabilities::with_task_types(vec![TransferKind::Load]);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo::default()],
+            workers: vec![worker],
+            updated_at: now_ms(),
+        });
+
+        let store = Arc::new(MemoryTransferStore::new());
+        let mut job = running_job();
+        job.mount_snapshot_json = serde_json::to_string(&MountInfo::default()).unwrap();
+        // A tick only re-acquires an owned job that was last updated before it.
+        job.updated_at -= 1_000;
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let planner = TransferPlanner::new(
+            fs,
+            factory.clone(),
+            cache.clone(),
+            conf.client.clone(),
+            100,
+            1,
+            LoadTransferDefaults::from_job(&conf.job),
+        );
+        let scheduler = TransferScheduler::new(
+            store.clone(),
+            planner,
+            cache,
+            factory,
+            job.owner.clone(),
+            Vec::new(),
+            conf.transfer,
+        );
+        // One task more than a single pass may claim.
+        let one_pass = MAX_DISPATCH_BATCHES_PER_PASS * scheduler.conf.planning_batch_size();
+        store
+            .insert_tasks(
+                (0..=one_pass)
+                    .map(|index| {
+                        named_task(
+                            &format!("task-{index:05}"),
+                            TransferTaskState::Pending,
+                            0,
+                            0,
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        let running_and_pending = || {
+            let counts = store.task_summary(&job.job_id, job.run_id).unwrap().counts;
+            (counts.running, counts.pending)
+        };
+
+        rt.block_on(scheduler.run_once()).unwrap();
+        assert_eq!(
+            running_and_pending(),
+            (one_pass as u64, 1),
+            "one pass must stop at the batch cap"
+        );
+
+        // The worker loop sleeps one tick between two passes.
+        std::thread::sleep(SCHEDULER_TICK_INTERVAL);
+        rt.block_on(scheduler.run_once()).unwrap();
+        assert_eq!(
+            running_and_pending(),
+            (one_pass as u64 + 1, 0),
+            "the next tick must re-acquire the job and dispatch the rest"
+        );
+        assert_eq!(
+            store.get_transfer(&job.job_id).unwrap().unwrap().state,
+            TransferState::Running
+        );
+    }
+
     #[tokio::test]
     async fn generation_is_not_complete_until_every_worker_exits() {
         let completion = WorkerCompletion::new(2);
