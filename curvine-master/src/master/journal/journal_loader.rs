@@ -28,7 +28,7 @@ use curvine_error::FsError;
 use curvine_model::RenameFlags;
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::proto::raft::{AppliedIndex, FsmState, SnapshotData};
-use curvine_raft::raft::storage::{AppStorage, ApplyMsg, LogStorage, RocksLogStorage};
+use curvine_raft::raft::storage::{AppStorage, ApplyMsg, LogStorage, LogStore};
 use curvine_raft::raft::{FollowerReadinessMonitor, RaftClient, RaftResult, RaftUtils};
 use curvine_runtime::common::{FileUtils, TimeSpent};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
@@ -51,7 +51,7 @@ pub struct JournalLoader {
     fs_dir: SyncFsDir,
     mnt_mgr: Arc<MountManager>,
     ufs_loader: UfsLoader,
-    log_store: RocksLogStorage,
+    log_store: LogStore,
     sender: AsyncSender<ApplyMsg>,
     fsm_state: Arc<Mutex<FsmState>>,
     retain_checkpoint_num: usize,
@@ -76,7 +76,7 @@ impl JournalLoader {
         let rt = conf.create_runtime();
         let client = RaftClient::from_conf(rt.clone(), conf);
         let journal_writer = Arc::new(JournalWriter::new(true, client, conf)?);
-        let log_store = RocksLogStorage::from_conf(conf, false);
+        let log_store = LogStore::from_conf(conf, false);
         Self::build(
             rt,
             fs_dir,
@@ -99,7 +99,7 @@ impl JournalLoader {
         mnt_mgr: Arc<MountManager>,
         conf: &JournalConf,
         cluster_conf: &ClusterConf,
-        log_store: RocksLogStorage,
+        log_store: LogStore,
         journal_writer: Arc<JournalWriter>,
         follower_readiness: FollowerReadinessMonitor,
         term: Arc<AtomicU64>,
@@ -127,7 +127,7 @@ impl JournalLoader {
         mnt_mgr: Arc<MountManager>,
         conf: &JournalConf,
         cluster_conf: &ClusterConf,
-        log_store: RocksLogStorage,
+        log_store: LogStore,
         journal_writer: Arc<JournalWriter>,
         follower_readiness: FollowerReadinessMonitor,
         testing: bool,

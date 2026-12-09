@@ -21,7 +21,7 @@ use curvine_model::{
 };
 use curvine_net::net::NetUtils;
 use curvine_raft::proto::raft::{AppliedIndex, FsmState, SnapshotData, SnapshotFileList};
-use curvine_raft::raft::storage::{AppStorage, ApplyMsg};
+use curvine_raft::raft::storage::{AppStorage, ApplyMsg, LogStorage};
 use curvine_raft::raft::{NodeId, RaftPeer};
 use curvine_runtime::common::{FileUtils, Logger, TimeSpent, Utils};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
@@ -34,7 +34,7 @@ use curvine_server::master::{Master, MountManager};
 use log::info;
 use prost::Message;
 use raft::eraftpb::{ConfChange, Entry, EntryType};
-use raft::StateRole;
+use raft::{StateRole, Storage};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -555,9 +555,8 @@ fn test_coalesced_add_block_replays_identically_on_follower() -> CommonResult<()
     // record and one complete_file are the only journal entries for the
     // block-by-block write. If the fold were off (or broken), every block
     // allocation would be its own raft entry and last_index would be ~blocks.
-    let entries = active_log
-        .read()
-        .scan_entries(1, active_log.read().last_index())?;
+    let last_index = active_log.last_index()?;
+    let entries = active_log.scan_entries(1, last_index)?;
     let journal_entries = entries
         .into_iter()
         .filter(|e| e.get_entry_type() == EntryType::EntryNormal && !e.data.is_empty())

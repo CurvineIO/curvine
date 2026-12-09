@@ -15,6 +15,7 @@
 mod data_dir_tests {
     use super::super::*;
     use curvine_config::{JournalConf, MasterConf};
+    use curvine_raft::raft::storage::LogStore;
     use curvine_raft::raft::RaftPeer;
     use curvine_runtime::common::Utils;
 
@@ -101,7 +102,7 @@ mod data_dir_tests {
         let _ = fs::remove_dir_all(&conf.master.meta_dir);
         let _ = fs::remove_dir_all(&conf.journal.journal_dir);
 
-        drop(RocksLogStorage::from_conf(&conf.journal, true));
+        drop(LogStore::from_conf(&conf.journal, true));
 
         // Simulate a crash between deleting the meta store and reopening it.
         let marker = InodeStore::rebuild_marker_path(&conf.db_conf());

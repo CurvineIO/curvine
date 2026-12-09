@@ -26,7 +26,7 @@ use curvine_error::FsResult;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_model::{TransferCommand, TransferKind, TransferState, SOURCE_NOT_FOUND_MARKER};
 use curvine_raft::proto::raft::{AppliedIndex, FsmState};
-use curvine_raft::raft::storage::{LogStorage, RocksLogStorage};
+use curvine_raft::raft::storage::{LogStorage, LogStore};
 use curvine_runtime::common::DurationUnit;
 use curvine_runtime::runtime::Runtime;
 use curvine_transfer_client::TransferClient;
@@ -101,7 +101,7 @@ pub struct UfsLoader {
     stopped: Arc<AtomicBool>,
     /// The log is the work queue: `(ufs_applied, applied]` needs its UFS side
     /// effects, and this worker reads it directly instead of buffering entries.
-    log_store: RocksLogStorage,
+    log_store: LogStore,
     journal_writer: Arc<JournalWriter>,
     fsm_state: Arc<Mutex<FsmState>>,
     retry_interval: Duration,
@@ -135,7 +135,7 @@ impl UfsLoader {
         transfer: TransferClient,
         fs_dir: SyncFsDir,
         conf: &JournalConf,
-        log_store: RocksLogStorage,
+        log_store: LogStore,
         journal_writer: Arc<JournalWriter>,
         fsm_state: Arc<Mutex<FsmState>>,
     ) -> CommonResult<Self> {
