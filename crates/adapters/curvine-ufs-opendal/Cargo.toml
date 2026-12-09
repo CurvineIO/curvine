@@ -20,9 +20,15 @@ futures = { workspace = true }
 log = { workspace = true }
 tokio = { workspace = true }
 opendal = { version = "0.55" }
+http = "1"
 [dependencies.curvine-hdfs-jni]
 workspace = true
 optional = true
+
+[dev-dependencies]
+# Generates the throwaway signing key the data-endpoint tests use, so no key material is checked
+# into the repository.
+rsa = { version = "0.9", features = ["pem", "getrandom"] }
 
 [features]
 default = ["opendal"]
@@ -38,4 +44,8 @@ opendal-hdfs-native = ["opendal", "opendal/services-hdfs-native"]
 
 [[test]]
 name = "s3_blackhole"
+required-features = ["opendal-s3"]
+
+[[test]]
+name = "data_endpoint"
 required-features = ["opendal-s3"]

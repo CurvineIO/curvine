@@ -24,6 +24,9 @@ pub use self::ufs_utils::UfsUtils;
 mod conf;
 pub use self::conf::*;
 
+mod data_endpoint;
+pub use self::data_endpoint::*;
+
 pub const FOLDER_SUFFIX: &str = "/";
 
 #[macro_export]

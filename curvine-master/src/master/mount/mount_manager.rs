@@ -73,6 +73,26 @@ impl MountManager {
         }
 
         let path = Path::from_str(&mount.ufs_path)?;
+
+        // The data endpoint is only honoured by the S3 adapter, so a mount on any other scheme
+        // must not carry it: the reads would silently stay on the primary endpoint. Validation
+        // also catches a typo in the group itself.
+        let data_endpoint = curvine_ufs_api::DataEndpoint::from_properties(&mount.properties)
+            .map_err(|err| {
+                FsError::common(format!(
+                    "Invalid data endpoint configuration for {}: {}",
+                    mount.ufs_path, err
+                ))
+            })?;
+        if data_endpoint.is_some() && !matches!(path.scheme(), Some("s3" | "s3a")) {
+            return err_box!(
+                "{} is only supported for s3:// and s3a:// mounts; {} is a {}:// mount",
+                curvine_ufs_api::URL,
+                mount.ufs_path,
+                path.scheme().unwrap_or("unknown")
+            );
+        }
+
         if !matches!(path.scheme(), Some("s3" | "s3a")) {
             return Ok(());
         }

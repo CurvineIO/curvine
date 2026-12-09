@@ -476,6 +476,8 @@ pub fn is_sensitive_config_key(key: &str) -> bool {
         || key.contains("api_key")
         || key.ends_with(".service_account")
         || key.ends_with(".account_key")
+        // A data endpoint signer key (`ufs.data_endpoint.cloudfront.private_key`).
+        || key.ends_with(".private_key")
 }
 
 #[derive(Debug, Clone)]
