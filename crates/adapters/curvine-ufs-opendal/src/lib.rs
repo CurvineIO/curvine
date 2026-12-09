@@ -30,7 +30,7 @@ use futures::StreamExt;
 use opendal::services::*;
 use opendal::{
     layers::{LoggingLayer, RetryLayer, TimeoutLayer},
-    ErrorKind, Metadata, Operator,
+    ErrorKind, Metadata, Operator, Scheme,
 };
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -575,6 +575,11 @@ pub struct OpendalWriter {
     chunk: BytesMut,
     chunk_size: usize,
     writer: Option<opendal::Writer>,
+    /// Byte offset durably committed to UFS by an earlier [`Writer::flush`].
+    ///
+    /// Used when more bytes are written after a `flush()` so non-append
+    /// object stores preserve `[0..committed_pos)` instead of overwriting from 0.
+    committed_pos: i64,
     /// Hard upper bound for one chunk upload or abort, including opendal's own
     /// retries.
     operation_timeout: Duration,
@@ -659,16 +664,141 @@ impl OpendalWriter {
         }
     }
 
+    fn supports_in_place_append(&self) -> bool {
+        // Only local POSIX files guarantee append-after-close on a normal file;
+        // object stores such as OSS/COS advertise append capability yet reject
+        // appending to objects finalized with PutObject or CompleteMultipartUpload.
+        self.operator.info().scheme() == Scheme::Fs.into_static()
+    }
+
+    async fn init_writer(&mut self, append: bool) -> FsResult<()> {
+        if self.writer.is_some() {
+            return Ok(());
+        }
+        let op = &self.operator;
+        let writer = if append {
+            op.writer_with(&self.object_path).append(true).await
+        } else {
+            op.writer(&self.object_path).await
+        }
+        .map_err(|e| opendal_error("Failed to create writer", &self.object_path, e))?;
+        self.writer = Some(writer);
+        Ok(())
+    }
+
+    async fn reopen_after_flush(&mut self) -> FsResult<()> {
+        let object_path = self.object_path.clone();
+        if self.supports_in_place_append() {
+            return with_deadline(
+                self.operation_timeout,
+                "reopen-append",
+                &object_path,
+                self.init_writer(true),
+            )
+            .await;
+        }
+
+        let total = u64::try_from(self.committed_pos).map_err(|_| {
+            FsError::common(format!("Invalid committed_pos {}", self.committed_pos))
+        })?;
+        let chunk_size = self.chunk_size.max(1) as u64;
+        let mut offset = 0u64;
+        while offset < total {
+            let end = offset.saturating_add(chunk_size).min(total);
+            let expected_len = (end - offset) as usize;
+            let op = self.operator.clone();
+            let read_path = object_path.clone();
+            let buf = with_deadline(
+                self.operation_timeout,
+                "flush-replay-read",
+                &object_path,
+                async move {
+                    op.read_with(&read_path)
+                        .range(offset..end)
+                        .await
+                        .map_err(|e| {
+                            opendal_error(
+                                "Failed to read committed prefix before post-flush write",
+                                &read_path,
+                                e,
+                            )
+                        })
+                },
+            )
+            .await?;
+
+            let bytes = buf.to_bytes();
+            if bytes.len() != expected_len {
+                return err_box!(
+                    "Committed UFS object {} shrank during post-flush reopen: expected {} bytes for {}..{}, got {}",
+                    self.object_path,
+                    expected_len,
+                    offset,
+                    end,
+                    bytes.len()
+                );
+            }
+
+            let timeout = self.operation_timeout;
+            let write_path = object_path.clone();
+            with_deadline(timeout, "flush-replay-write", &object_path, async {
+                self.init_writer(false).await?;
+                let writer = try_option_mut!(self.writer);
+                writer
+                    .write(bytes)
+                    .await
+                    .map_err(|e| opendal_error("Failed to replay committed prefix", &write_path, e))
+            })
+            .await?;
+
+            offset = end;
+        }
+
+        Ok(())
+    }
+
+    /// Commit any open OpenDAL writer under `opendal.commit_timeout` so data
+    /// becomes visible and durable on the backing store.
+    async fn commit_writer(&mut self, operation: &'static str) -> FsResult<()> {
+        if self.writer.is_some() {
+            // `close` uploads the last part and, for a multipart upload, sends
+            // CompleteMultipartUpload, whose duration grows with the number of
+            // parts, so it is bounded by `opendal.commit_timeout`.
+            let timeout = self.commit_timeout;
+            let object_path = self.object_path.clone();
+            let writer = try_option_mut!(self.writer);
+            let res = with_named_deadline(
+                OpendalConf::COMMIT_TIMEOUT,
+                timeout,
+                operation,
+                &object_path,
+                async {
+                    writer
+                        .close()
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| opendal_error("Failed to close writer", &object_path, e))
+                },
+            )
+            .await;
+            if res.is_ok() {
+                self.writer = None;
+                self.committed_pos = self.pos;
+            }
+            self.record_failure(res).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_and_commit(&mut self, operation: &'static str) -> FsResult<()> {
+        self.check_not_failed().await?;
+        self.flush_chunk().await?;
+        self.commit_writer(operation).await
+    }
+
     /// Upload one chunk without the outer deadline; see [`Writer::write_chunk`].
     async fn write_chunk_inner(&mut self, chunk: DataSlice) -> FsResult<i64> {
-        if self.writer.is_none() {
-            self.writer = Some(
-                self.operator
-                    .writer(&self.object_path)
-                    .await
-                    .map_err(|e| opendal_error("Failed to create writer", &self.object_path, e))?,
-            );
-        }
+        self.init_writer(false).await?;
 
         let data = chunk.to_bytes();
         let len = data.len();
@@ -710,6 +840,10 @@ impl Writer for OpendalWriter {
 
     async fn write_chunk(&mut self, chunk: DataSlice) -> FsResult<i64> {
         self.check_not_failed().await?;
+        if self.writer.is_none() && self.committed_pos > 0 {
+            let res = self.reopen_after_flush().await;
+            self.record_failure(res).await?;
+        }
         let timeout = self.operation_timeout;
         let object_path = self.object_path.clone();
         let res = with_deadline(
@@ -723,42 +857,11 @@ impl Writer for OpendalWriter {
     }
 
     async fn flush(&mut self) -> FsResult<()> {
-        self.check_not_failed().await?;
-        self.flush_chunk().await?;
-        Ok(())
+        self.flush_and_commit("flush").await
     }
 
     async fn complete(&mut self) -> FsResult<()> {
-        self.flush().await?;
-
-        if self.writer.is_some() {
-            // `close` uploads the last part and, for a multipart upload, sends
-            // CompleteMultipartUpload, whose duration grows with the number of
-            // parts, so it is bounded by `opendal.commit_timeout`.
-            let timeout = self.commit_timeout;
-            let object_path = self.object_path.clone();
-            let writer = try_option_mut!(self.writer);
-            let res = with_named_deadline(
-                OpendalConf::COMMIT_TIMEOUT,
-                timeout,
-                "complete",
-                &object_path,
-                async {
-                    writer
-                        .close()
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| opendal_error("Failed to close writer", &object_path, e))
-                },
-            )
-            .await;
-            if res.is_ok() {
-                self.writer = None;
-            }
-            self.record_failure(res).await?;
-        }
-
-        Ok(())
+        self.flush_and_commit("complete").await
     }
 
     async fn cancel(&mut self) -> FsResult<()> {
@@ -1364,6 +1467,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
             chunk: BytesMut::with_capacity(8 * 1024 * 1024),
             chunk_size: 8 * 1024 * 1024,
             writer: None,
+            committed_pos: 0,
             operation_timeout: self.operation_timeout,
             commit_timeout: self.commit_timeout,
             failed: None,
@@ -1401,6 +1505,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
                         chunk: BytesMut::from(chunk.to_vec().as_slice()),
                         chunk_size: 8 * 1024 * 1024,
                         writer: None,
+                        committed_pos: 0,
                         operation_timeout: self.operation_timeout,
                         commit_timeout: self.commit_timeout,
                         failed: None,
@@ -1728,6 +1833,44 @@ fn bound_stream_by_idle(
 mod range_read_tests {
     use super::*;
     use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+
+    #[test]
+    fn local_writer_can_continue_after_flush() {
+        let rt = AsyncRuntime::single();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "cv-opendal-flush-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let operator = Operator::new(Fs::default().root(&dir.to_string_lossy()))
+                .unwrap()
+                .finish();
+            let fs = OpendalFileSystem {
+                operator,
+                scheme: "file".to_string(),
+                bucket_or_container: String::new(),
+                read_chunk_size: OpendalConf::DEFAULT_READ_CHUNK_SIZE,
+                read_concurrent: OpendalConf::DEFAULT_READ_CONCURRENT,
+                operation_timeout: Duration::from_secs(30),
+                list_idle_timeout: Duration::from_secs(30),
+                commit_timeout: Duration::from_secs(30),
+            };
+            let path = Path::new("file:///data").unwrap();
+            let mut writer = fs.create(&path, true).await.unwrap();
+            writer.write(b"first").await.unwrap();
+            writer.flush().await.unwrap();
+            assert_eq!(std::fs::read(dir.join("data")).unwrap(), b"first");
+            writer.write(b" second").await.unwrap();
+            writer.complete().await.unwrap();
+            assert_eq!(std::fs::read(dir.join("data")).unwrap(), b"first second");
+            std::fs::remove_dir_all(&dir).unwrap();
+        });
+    }
 
     #[test]
     fn random_read_recovers_to_sequential_stream() {

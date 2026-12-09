@@ -1958,7 +1958,15 @@ impl fs::FileSystem for CurvineFileSystem {
                 return Err(e);
             }
         }
-        handle.flush(Some(reply)).await
+        handle.flush(None).await?;
+        if handle.has_writer() {
+            // Drop any pre-flush metadata that a concurrent stat cached while
+            // the backend flush was still committing.
+            self.state
+                .invalid_cache(op.header.nodeid, None, INVAL_REASON_FLUSH);
+        }
+        reply.send_rep(Ok::<(), FuseError>(())).await?;
+        Ok(())
     }
 
     async fn release(&self, op: Release<'_>, reply: FuseResponse) -> FuseResult<()> {
@@ -2343,13 +2351,14 @@ impl fs::FileSystem for CurvineFileSystem {
             let path = self.state.get_path(op.header.nodeid)?;
             self.ensure_writable_path(&path)?;
         }
-        handle.flush(Some(reply)).await?;
+        handle.flush(None).await?;
 
         if handle.has_writer() {
             self.state
                 .invalid_cache(op.header.nodeid, None, INVAL_REASON_FSYNC);
         }
 
+        reply.send_rep(Ok::<(), FuseError>(())).await?;
         Ok(())
     }
 
