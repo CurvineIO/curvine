@@ -1062,8 +1062,10 @@ impl InodeStore {
 
     /// Phase 2 + 3: Assemble the in-memory directory tree from bulk-loaded data.
     ///
-    /// Repair logic (orphaned edges, duplicate directory edges, name/parent
-    /// mismatches) is preserved exactly from the previous implementation.
+    /// Repair logic: orphaned edges, duplicate directory edges and name/parent
+    /// mismatches. Duplicate directory edges are resolved up front by
+    /// `canonical_directory_edges`; the rest is unchanged from the previous
+    /// implementation.
     fn build_tree_from_data(
         &self,
         data: SnapshotData,
@@ -1089,7 +1091,6 @@ impl InodeStore {
         queue.push_back((root.as_ptr(), ROOT_INODE_ID));
 
         let mut last_inode_id = ROOT_INODE_ID;
-        let mut dir_edges: HashMap<i64, (i64, String)> = HashMap::new();
         let mut ttl_batch: Vec<(i64, FileTtl)> = Vec::with_capacity(RESTORE_TTL_BATCH);
         let mut repair_batch = self.store.new_batch();
         let mut has_repairs = false;
@@ -1120,22 +1121,9 @@ impl InodeStore {
                     }
                 }
 
-                // A directory can only have one parent; if we've already seen this
-                // directory id, the current edge is a duplicate and must be deleted.
-                if let Some((old_parent_id, old_name)) = dir_edges.get(&child_id) {
-                    warn!(
-                        "create_tree: directory inode {} has multiple parent edges: keeping parent {} name '{}', dropping parent {} name '{}'",
-                        child_id, old_parent_id, old_name, parent_id, edge_name
-                    );
-                    repair_batch.delete_child(parent_id, &edge_name)?;
-                    has_repairs = true;
-                    timer.repair_count += 1;
-                    continue;
-                }
-
+                // `canonical_directory_edges` leaves exactly one edge per
+                // directory, so a directory is attached at most once here.
                 if let Some(mut dir) = dirs.remove(&child_id) {
-                    dir_edges.insert(child_id, (parent_id, edge_name.clone()));
-
                     // Name / parent_id mismatch repair
                     if dir.name() != edge_name.as_str()
                         || dir.as_dir_ref()?.parent_id() != parent_id
@@ -1860,6 +1848,28 @@ mod tests {
         assert!(kept_b.get_child("z").is_some());
 
         Ok(())
+    }
+
+    /// Every edge to the directory sits under a parent that is not a directory,
+    /// so none can be attached. The choice must still be deterministic: no edge
+    /// matches the record, so the smallest `(parent_id, name)` is kept.
+    #[test]
+    fn canonical_directory_edges_keeps_smallest_when_no_parent_is_attachable() {
+        let mut x = InodeView::new_dir("x".to_string(), InodeDir::new(7003, 0));
+        x.set_parent_id(9999);
+        let mut data = SnapshotData {
+            edges: HashMap::new(),
+            dirs: HashMap::new(),
+            files: Vec::new(),
+        };
+        data.dirs.insert(x.id(), x);
+        // 7001 and 7002 are not in `dirs`, i.e. they are not directories.
+        data.edges.insert(7002, vec![("x".to_string(), 7003)]);
+        data.edges.insert(7001, vec![("x".to_string(), 7003)]);
+
+        let canonical = InodeStore::canonical_directory_edges(&data);
+        assert_eq!(canonical.len(), 1);
+        assert_eq!(canonical.get(&7003), Some(&(7001, "x".to_string())));
     }
 
     #[test]
