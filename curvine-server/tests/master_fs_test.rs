@@ -2823,11 +2823,14 @@ fn ufs_replay_status_rpc_is_dispatched() -> CommonResult<()> {
     let rep = handler.handle(&msg)?;
     assert!(rep.is_success(), "{}", rep.to_error_msg());
 
+    // Read the way the client does, which also refuses a response that leaves
+    // out a field the master must always set.
     let rep: UfsReplayStatusResponse = rep.parse_header()?;
-    assert_eq!(rep.status.applied, 0);
-    assert_eq!(rep.status.ufs_applied, 0);
-    assert!(rep.status.skip_indexes.is_empty());
-    assert!(rep.status.failing.is_none());
+    let status = ProtoUtils::ufs_replay_status_from_pb(rep.status)?;
+    assert_eq!(status.applied, 0);
+    assert_eq!(status.ufs_applied, 0);
+    assert!(status.skip_indexes.is_empty());
+    assert!(status.failing.is_none());
 
     Ok(())
 }
@@ -2837,7 +2840,8 @@ fn ufs_replay_skip_rpc_is_dispatched_and_validates_the_request() -> CommonResult
     let _serial = master_fs_test_serial();
     let handler = new_handler_with_active_master("ufs-replay-skip", |_| {});
 
-    // An empty request is refused by the replayer itself, which proves the
+    // The request's only field is `repeated`, so it can arrive empty. The
+    // replayer refuses that as an invalid argument, which also proves the
     // code reached it instead of the unsupported-operation fallback.
     let msg = Builder::new_rpc(RpcCode::UfsReplaySkip)
         .proto_header(UfsReplaySkipRequest { indexes: vec![] })
@@ -2845,10 +2849,16 @@ fn ufs_replay_skip_rpc_is_dispatched_and_validates_the_request() -> CommonResult
     let rep = handler.handle(&msg)?;
 
     assert!(!rep.is_success());
+    let err = rep.check_error_ext::<FsError>().unwrap_err();
     assert!(
-        rep.to_error_msg().contains("no journal index given"),
+        matches!(err, FsError::InvalidArgument(_)),
+        "unexpected error: {:?}",
+        err
+    );
+    assert!(
+        err.to_string().contains("no journal index given"),
         "unexpected error: {}",
-        rep.to_error_msg()
+        err
     );
 
     Ok(())
@@ -2880,10 +2890,11 @@ fn ufs_replay_skip_rpc_registers_an_owed_index() -> CommonResult<()> {
     assert!(rep.is_success(), "{}", rep.to_error_msg());
 
     let rep: UfsReplaySkipResponse = rep.parse_header()?;
-    assert!(rep.status.is_leader);
-    assert_eq!(rep.status.applied, 1);
-    assert_eq!(rep.status.ufs_applied, 0);
-    assert_eq!(rep.status.skip_indexes, vec![1]);
+    let status = ProtoUtils::ufs_replay_status_from_pb(rep.status)?;
+    assert!(status.is_leader);
+    assert_eq!(status.applied, 1);
+    assert_eq!(status.ufs_applied, 0);
+    assert_eq!(status.skip_indexes, vec![1]);
 
     Ok(())
 }

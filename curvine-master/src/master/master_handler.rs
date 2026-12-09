@@ -1604,7 +1604,7 @@ impl MasterHandler {
         let _: UfsReplayStatusRequest = ctx.parse_header()?;
         let status = self.fs.ufs_replay_status()?;
         ctx.response(UfsReplayStatusResponse {
-            status: ProtoUtils::ufs_replay_status_to_pb(status),
+            status: Some(ProtoUtils::ufs_replay_status_to_pb(status)),
         })
     }
 
@@ -1625,7 +1625,7 @@ impl MasterHandler {
 
         let status = self.fs.ufs_replay_skip(&req.indexes)?;
         ctx.response(UfsReplaySkipResponse {
-            status: ProtoUtils::ufs_replay_status_to_pb(status),
+            status: Some(ProtoUtils::ufs_replay_status_to_pb(status)),
         })
     }
 
