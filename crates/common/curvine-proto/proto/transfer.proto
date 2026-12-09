@@ -258,11 +258,14 @@ message QueryTransferTaskResponse {
 // is monotonic within one worker session, so the receiver takes differences
 // over its own windows and a lost report loses nothing: the worker carries
 // the peak of a report that did not arrive into the next one. A field the
-// worker does not send counts as 0.
+// worker does not send counts as 0, except the three that identify the
+// report: `worker_id`, `worker_session_id` and `seq` are mandatory. They are
+// declared `optional` so that the receiver decides what their absence means:
+// the worker always sends them and the service refuses a report without one.
 message SyncTransferWorkerRequest {
-  required uint32 worker_id = 1;
-  required string worker_session_id = 2;
-  required uint64 seq = 3;
+  optional uint32 worker_id = 1;
+  optional string worker_session_id = 2;
+  optional uint64 seq = 3;
   // Controller that answered this worker's previous sync; empty on the first.
   optional string controller_id = 4;
   // Byte quota the worker is enforcing now.
@@ -287,8 +290,10 @@ message SyncTransferWorkerRequest {
 }
 
 message SyncTransferWorkerResponse {
-  // False when this transfer service runs no cluster-wide budget.
-  required bool managed = 1;
+  // False when this transfer service runs no cluster-wide budget. Mandatory:
+  // the service always sends it, and a worker takes an answer without it for
+  // a failed sync, never for `false`.
+  optional bool managed = 1;
   optional string controller_id = 2;
   optional int64 quota_bytes = 3;
   // -1: no connection limit.
@@ -315,8 +320,10 @@ message TransferConcurrencyRequest {
 }
 
 message TransferConcurrencyResponse {
-  // False when transfer.global_adaptive_concurrency is off; nothing else is set.
-  required bool enabled = 1;
+  // False when transfer.global_adaptive_concurrency is off; nothing else is
+  // set. Mandatory: the service always sends it, and a reader takes an answer
+  // without it for an error, never for `false`.
+  optional bool enabled = 1;
   optional string controller_id = 2;
   optional int64 target_bytes = 3;
   optional int64 granted_bytes = 4;

@@ -26,13 +26,13 @@ use crate::worker::task::{
 };
 use curvine_client_core::file::{CurvineFileSystem, FsContext};
 use curvine_config::{ClusterConf, JobConf};
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_metrics::{Gauge, GaugeVec, Metrics};
 use curvine_model::{
     TransferKind, TransferTaskInfo, TransferTaskReportInfo, TransferTaskResult, WorkerTaskProgress,
     WorkerTaskState,
 };
-use curvine_proto::SyncTransferWorkerRequest;
+use curvine_proto::{SyncTransferWorkerRequest, SyncTransferWorkerResponse};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_transfer_client::TransferClient;
 use dashmap::mapref::entry::Entry;
@@ -1398,9 +1398,9 @@ impl QuotaSync {
             let peak_bytes = admission.bytes.take_sync_peak();
             let (max_task_bytes, max_task_streams) = admission.live().max();
             let request = SyncTransferWorkerRequest {
-                worker_id: self.worker_id,
-                worker_session_id: self.session.clone(),
-                seq,
+                worker_id: Some(self.worker_id),
+                worker_session_id: Some(self.session.clone()),
+                seq: Some(seq),
                 controller_id: controller_id.clone(),
                 quota_bytes: Some(quota_bytes),
                 used_bytes: Some(admission.bytes.used_bytes()),
@@ -1415,29 +1415,29 @@ impl QuotaSync {
                 max_task_streams: Some(max_task_streams),
                 congestion_errors_total: Some(curvine_ufs_api::egress_retries_total()),
             };
-            let response =
-                match tokio::time::timeout(QUOTA_SYNC_TIMEOUT, self.client.sync_worker(request))
-                    .await
-                {
-                    Ok(Ok(response)) => response,
-                    failed => {
-                        // The peak is a per-report figure; the totals carry
-                        // themselves over to the next report.
-                        admission.bytes.restore_sync_peak(peak_bytes);
-                        let reason = match failed {
-                            Ok(Err(err)) => err.to_string(),
-                            _ => "timed out".to_string(),
-                        };
-                        Self::sync_failed(&mut failures, &reason);
-                        continue;
-                    }
-                };
+            let answer = tokio::time::timeout(QUOTA_SYNC_TIMEOUT, self.client.sync_worker(request))
+                .await
+                .map(|answer| answer.and_then(checked_answer));
+            let (managed, response) = match answer {
+                Ok(Ok(answer)) => answer,
+                failed => {
+                    // The peak is a per-report figure; the totals carry
+                    // themselves over to the next report.
+                    admission.bytes.restore_sync_peak(peak_bytes);
+                    let reason = match failed {
+                        Ok(Err(err)) => err.to_string(),
+                        _ => "timed out".to_string(),
+                    };
+                    Self::sync_failed(&mut failures, &reason);
+                    continue;
+                }
+            };
             if failures > 0 {
                 info!("transfer quota sync recovered after {failures} failed attempts");
                 failures = 0;
             }
 
-            if !response.managed {
+            if !managed {
                 // The service runs no cluster-wide budget, so nobody would
                 // ever grant a quota: admit on the local limits alone.
                 if !std::mem::replace(&mut unmanaged, true) {
@@ -1502,6 +1502,22 @@ impl QuotaSync {
                 failures, reason
             );
         }
+    }
+}
+
+/// Reads `managed` out of a sync answer. It is `optional` on the wire and
+/// mandatory here: an answer without it is a failed sync, so the worker keeps
+/// the quota it holds. Reading its absence as `false` would open the gates to
+/// the local limits on the word of a peer that never said the cluster has no
+/// budget.
+fn checked_answer(
+    response: SyncTransferWorkerResponse,
+) -> FsResult<(bool, SyncTransferWorkerResponse)> {
+    match response.managed {
+        Some(managed) => Ok((managed, response)),
+        None => Err(FsError::common(
+            "SyncTransferWorkerResponse is missing managed",
+        )),
     }
 }
 
@@ -2298,10 +2314,8 @@ mod progress_feed_tests {
 #[cfg(test)]
 mod managed_admission_tests {
     use super::*;
-    use curvine_error::FsError;
     use curvine_fs_api::RpcCode;
     use curvine_net::net::NetUtils;
-    use curvine_proto::SyncTransferWorkerResponse;
     use curvine_rpc::handler::{HandlerService, MessageHandler};
     use curvine_rpc::message::{Message, MessageBuilder};
     use curvine_rpc::server::{RpcServer, ServerConf};
@@ -2313,6 +2327,8 @@ mod managed_admission_tests {
     #[derive(Default)]
     struct FakeService {
         managed: AtomicBool,
+        /// Answer without saying whether the service runs a budget.
+        omit_managed: AtomicBool,
         requests: Mutex<Vec<SyncTransferWorkerRequest>>,
     }
 
@@ -2326,18 +2342,26 @@ mod managed_admission_tests {
             let request: SyncTransferWorkerRequest = msg.parse_header()?;
             self.0.requests.lock().unwrap().push(request);
             let managed = self.0.managed.load(Ordering::Relaxed);
-            Ok(MessageBuilder::success_with_header(
-                msg,
+            let answer = if self.0.omit_managed.load(Ordering::Relaxed) {
+                // Neither "managed" nor "unmanaged", with a quota that no
+                // reading of such an answer may apply.
                 SyncTransferWorkerResponse {
-                    managed,
+                    managed: None,
+                    quota_bytes: Some(1),
+                    quota_streams: Some(1),
+                    ..Default::default()
+                }
+            } else {
+                SyncTransferWorkerResponse {
+                    managed: Some(managed),
                     controller_id: managed.then(|| "controller-1".to_string()),
                     quota_bytes: managed.then_some(48 * 1024 * 1024),
                     quota_streams: managed.then_some(12),
                     sync_interval_ms: Some(100),
                     conflict: Some(false),
-                },
-            )
-            .build())
+                }
+            };
+            Ok(MessageBuilder::success_with_header(msg, answer).build())
         }
     }
 
@@ -2359,11 +2383,11 @@ mod managed_admission_tests {
         }
     }
 
-    #[test]
-    fn a_managed_worker_reports_to_the_service_and_applies_its_quota() {
+    /// A worker with the cluster-wide budget on that syncs with `service`
+    /// every 100 ms once its quota sync is started. The runtime serves the
+    /// fake service.
+    fn managed_worker(service: &Arc<FakeService>) -> (Arc<AsyncRuntime>, TaskManager) {
         let rt = Arc::new(AsyncRuntime::single());
-        let service = Arc::new(FakeService::default());
-        service.managed.store(true, Ordering::Relaxed);
         let port = NetUtils::hold_available_port();
         let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
         server_conf.io_threads = 1;
@@ -2377,8 +2401,16 @@ mod managed_admission_tests {
         conf.transfer.endpoints = vec![format!("127.0.0.1:{port}")];
         conf.transfer.global_adaptive_concurrency.enabled = true;
         conf.transfer.global_adaptive_concurrency.sync_interval = Duration::from_millis(100);
-        let mut manager =
+        let manager =
             TaskManager::with_rt(Arc::new(AsyncRuntime::single()), &conf, "session-1").unwrap();
+        (rt, manager)
+    }
+
+    #[test]
+    fn a_managed_worker_reports_to_the_service_and_applies_its_quota() {
+        let service = Arc::new(FakeService::default());
+        service.managed.store(true, Ordering::Relaxed);
+        let (rt, mut manager) = managed_worker(&service);
         let admission = manager.managed.clone().expect("the worker is managed");
         // Closed until the service has answered: it does not know this worker
         // yet, so it cannot have sent it controlled work.
@@ -2401,9 +2433,9 @@ mod managed_admission_tests {
         {
             let requests = service.requests.lock().unwrap();
             let first = &requests[0];
-            assert_eq!(first.worker_id, 42);
-            assert_eq!(first.worker_session_id, "session-1");
-            assert_eq!(first.seq, 1);
+            assert_eq!(first.worker_id, Some(42));
+            assert_eq!(first.worker_session_id.as_deref(), Some("session-1"));
+            assert_eq!(first.seq, Some(1));
             assert_eq!(first.controller_id, None);
             assert_eq!(first.quota_bytes, Some(0));
             let echoed = requests
@@ -2456,6 +2488,59 @@ mod managed_admission_tests {
             admission.bytes.target_bytes() == i64::MAX
                 && admission.streams.target_bytes() == NO_STREAM_LIMIT
         });
+    }
+
+    #[test]
+    fn an_answer_without_managed_is_a_failed_sync_that_keeps_the_quota() {
+        let service = Arc::new(FakeService::default());
+        service.managed.store(true, Ordering::Relaxed);
+        let (_rt, mut manager) = managed_worker(&service);
+        let admission = manager.managed.clone().expect("the worker is managed");
+        manager.start_quota_sync(42);
+        wait_for("the first grant", || {
+            admission.bytes.target_bytes() == 48 * 1024 * 1024
+                && admission.streams.target_bytes() == 12
+        });
+
+        let failed_syncs = || QUOTA_SYNC_FAILURES.as_ref().unwrap().get();
+        let failed_before = failed_syncs();
+
+        // Every report from index `seen` on is answered without the flag, and
+        // the worker sends a report only once it is done with the previous
+        // answer, so three such answers have been handled when a fourth
+        // report arrives.
+        service.omit_managed.store(true, Ordering::Relaxed);
+        let seen = service.requests.lock().unwrap().len();
+        wait_for("three answers without the flag to be handled", || {
+            service.requests.lock().unwrap().len() > seen + 3
+        });
+
+        // Each was counted as a failed sync. The counter is the process's, so
+        // other tests can only add to it.
+        assert!(failed_syncs() >= failed_before + 3);
+
+        // Taken for `false`, the answer would have opened the gates to the
+        // local limits; taken for `true`, it would have set them to its quota
+        // of 1 and replaced the controller.
+        assert_eq!(admission.bytes.target_bytes(), 48 * 1024 * 1024);
+        assert_eq!(admission.streams.target_bytes(), 12);
+        let requests = service.requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        assert_eq!(last.quota_bytes, Some(48 * 1024 * 1024));
+        assert_eq!(last.controller_id.as_deref(), Some("controller-1"));
+    }
+
+    #[test]
+    fn a_sync_answer_must_say_whether_the_service_runs_a_budget() {
+        let answer = |managed| SyncTransferWorkerResponse {
+            managed,
+            quota_bytes: Some(1),
+            ..Default::default()
+        };
+        assert!(checked_answer(answer(Some(true))).unwrap().0);
+        assert!(!checked_answer(answer(Some(false))).unwrap().0);
+        let err = checked_answer(answer(None)).unwrap_err();
+        assert!(err.to_string().contains("missing managed"), "{err}");
     }
 
     #[test]
