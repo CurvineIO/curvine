@@ -413,10 +413,11 @@ impl Writer for WriteCacheWriter {
         Ok(())
     }
 
-    async fn resize(&mut self, opts: FileAllocOpts) -> FsResult<()> {
-        self.flush_chunk().await?;
-        self.abandon_mirror("writer resized");
-        self.primary.resize(opts).await
+    async fn resize(&mut self, _opts: FileAllocOpts) -> FsResult<()> {
+        // UFS writers do not support resize. Reject it before flushing buffered
+        // writes or abandoning the mirror, so the failed operation has no
+        // effect on the writer's pending data and cache state.
+        Err(FsError::unsupported("resize"))
     }
 }
 

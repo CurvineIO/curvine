@@ -20,7 +20,7 @@ use bytes::BytesMut;
 use curvine_client::unified::{UfsFileSystem, UnifiedFileSystem, UnifiedReader};
 use curvine_fs_api::{FileSystem, Path, Reader, RpcCode, Writer};
 use curvine_io::DataSlice;
-use curvine_model::{AccessMode, MountOptionsBuilder, WriteType};
+use curvine_model::{AccessMode, FileAllocOpts, MountOptionsBuilder, WriteType};
 use curvine_runtime::common::Utils;
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_server::test::MiniCluster;
@@ -53,6 +53,51 @@ fn get_fs_with_trash() -> UnifiedFileSystem {
     testing.start_cluster().unwrap();
     let rt = Arc::new(AsyncRuntime::single());
     testing.get_unified_fs_with_rt(rt.clone()).unwrap()
+}
+
+#[test]
+fn failed_resize_does_not_flush_or_discard_write_cache() {
+    let testing = Testing::builder().workers(1).build().unwrap();
+    let ufs_base = testing.ufs_path.clone();
+    testing.start_cluster().unwrap();
+    let rt = Arc::new(AsyncRuntime::single());
+    let fs = testing.get_unified_fs_with_rt(rt.clone()).unwrap();
+    rt.block_on(async move {
+        let ufs_dir = Path::from_str(format!("{ufs_base}/resize-cache")).unwrap();
+        let mount_path = Path::from_str("/resize-cache").unwrap();
+        let path = Path::from_str("/resize-cache/file").unwrap();
+        let opts = MountOptionsBuilder::new()
+            .write_type(WriteType::CacheMode)
+            .access_mode(AccessMode::ReadWrite)
+            .write_cache(true)
+            .build();
+        let ufs = UfsFileSystem::new(&ufs_dir, opts.add_properties.clone(), None).unwrap();
+        ufs.mkdir(&ufs_dir, true).await.unwrap();
+        fs.mount(&ufs_dir, &mount_path, opts).await.unwrap();
+        let (ufs_path, _) = fs
+            .get_mount(&path, RpcCode::GetMountInfo)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut writer = fs.create(&path, true).await.unwrap();
+        assert!(matches!(
+            writer,
+            curvine_client::unified::UnifiedWriter::WriteCache(_)
+        ));
+        writer.write(b"pending bytes").await.unwrap();
+        assert!(writer
+            .resize(FileAllocOpts::with_truncate(100))
+            .await
+            .is_err());
+        assert_eq!(
+            ufs.open(&ufs_path).await.unwrap().len(),
+            0,
+            "failed resize must not publish buffered data"
+        );
+        writer.complete().await.unwrap();
+        verify_read_data(&fs, &path, b"pending bytes").await;
+        wait_for_cv_ufs_consistency(&fs, &path).await;
+    });
 }
 
 #[test]
