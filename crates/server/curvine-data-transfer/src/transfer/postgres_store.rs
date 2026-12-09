@@ -38,7 +38,7 @@ use url::Url;
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
     apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
-    TransferStore, TransferTaskStateUpdate,
+    TransferStore, TransferTaskOutcome, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
@@ -859,6 +859,37 @@ fn read_u64(row: &Row, index: usize) -> FsResult<u64> {
     u64::try_from(value).map_err(|_| {
         FsError::common("PostgreSQL transfer store contains an invalid unsigned value")
     })
+}
+
+/// Summary message of a run with `failed` failed tasks: the count and the
+/// first non-empty error by task id.
+fn failed_tasks_message(
+    conn: &PgConnection,
+    job_id: &str,
+    run_id: i64,
+    failed: u64,
+) -> FsResult<String> {
+    let first_error = conn
+        .query_opt(
+            "select coalesce(record_json::jsonb->'progress'->>'message', '')
+               from transfer_tasks
+              where job_id = $1 and run_id = $2 and state = 4
+                and coalesce(record_json::jsonb->'progress'->>'message', '') <> ''
+              order by task_id asc
+              limit 1",
+            &[&job_id, &run_id],
+        )
+        .map_err(postgres_err)?
+        .map(|row| {
+            let message: String = row.get(0);
+            message
+        });
+    let first_error = first_error.unwrap_or_else(|| "transfer task failed".to_string());
+    Ok(format!(
+        "{} transfer task(s) failed: {}",
+        failed,
+        normalize_summary_message(&first_error)
+    ))
 }
 
 fn db_u64(value: u64) -> FsResult<i64> {
@@ -1793,8 +1824,11 @@ impl TransferStore for PostgresTransferStore {
             .map_err(postgres_err)
     }
 
-    /// One aggregate query instead of walking millions of task rows: the
-    /// scheduler only needs per-state counts, byte totals and a message.
+    /// One aggregate query instead of walking millions of task rows. It still
+    /// parses `record_json` of every row for the byte totals: 44-63 s measured
+    /// for a 6.7M-task job, longer than one call through `AsyncPostgresWorker`
+    /// may take. The scheduler's terminal transition therefore reads
+    /// `task_outcome`.
     fn task_summary(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskSummary> {
         let run_id = db_u64(run_id)?;
         let now = curvine_runtime::common::LocalTime::mills() as i64;
@@ -1850,28 +1884,9 @@ impl TransferStore for PostgresTransferStore {
                 summary.all_completed = false;
             }
         }
-        let first_error = conn
-            .query_opt(
-                "select coalesce(record_json::jsonb->'progress'->>'message', '')
-                   from transfer_tasks
-                  where job_id = $1 and run_id = $2 and state = 4
-                    and coalesce(record_json::jsonb->'progress'->>'message', '') <> ''
-                  order by task_id asc
-                  limit 1",
-                &[&job_id, &run_id],
-            )
-            .map_err(postgres_err)?
-            .map(|row| {
-                let message: String = row.get(0);
-                message
-            });
         if summary.counts.failed > 0 {
-            let first_error = first_error.unwrap_or_else(|| "transfer task failed".to_string());
-            summary.progress.message = format!(
-                "{} transfer task(s) failed: {}",
-                summary.counts.failed,
-                normalize_summary_message(&first_error)
-            );
+            summary.progress.message =
+                failed_tasks_message(&conn, job_id, run_id, summary.counts.failed)?;
         } else {
             let last_message = conn
                 .query_opt(
@@ -1891,6 +1906,41 @@ impl TransferStore for PostgresTransferStore {
             summary.progress.message = last_message.unwrap_or_default();
         }
         Ok(summary)
+    }
+
+    /// Counts come from the `(job_id, run_id, state)` index and only failed
+    /// rows are parsed for the message, so no statement parses every task
+    /// record.
+    fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskOutcome> {
+        let run_id = db_u64(run_id)?;
+        let conn = self.conn()?;
+        let rows = conn
+            .query(
+                "select state, count(*)
+                   from transfer_tasks
+                  where job_id = $1 and run_id = $2 and state in (3, 4)
+                  group by state",
+                &[&job_id, &run_id],
+            )
+            .map_err(postgres_err)?;
+        let mut outcome = TransferTaskOutcome {
+            completed: 0,
+            failed: 0,
+            failure_message: String::new(),
+        };
+        for row in &rows {
+            let state: i32 = row.get(0);
+            let count: i64 = row.get(1);
+            match TransferTaskState::from(state) {
+                TransferTaskState::Completed => outcome.completed = count as u64,
+                TransferTaskState::Failed => outcome.failed = count as u64,
+                _ => {}
+            }
+        }
+        if outcome.failed > 0 {
+            outcome.failure_message = failed_tasks_message(&conn, job_id, run_id, outcome.failed)?;
+        }
+        Ok(outcome)
     }
 
     /// Move the failed tasks that hold partial data back to Pending in one

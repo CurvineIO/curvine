@@ -15,6 +15,7 @@
 use curvine_data_transfer::transfer::{
     AsyncPostgresWorker, PostgresTransferStore, SchedulingPriority, TransferPlanBatch,
     TransferPlannedTasks, TransferRequeueUpdate, TransferService, TransferStore,
+    TransferStoreBackend, TransferTaskOutcome,
 };
 use curvine_model::{
     TaskAttemptStart, TransferJobRecord, TransferKind, TransferProgress, TransferState,
@@ -951,6 +952,10 @@ fn postgres_task_summary_requeues_and_cancels_in_bulk() {
     }
 
     let summary = store.task_summary(&job.job_id, job.run_id).unwrap();
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        TransferTaskOutcome::from(summary.clone())
+    );
     assert!(summary.has_task);
     assert!(summary.has_failed);
     assert!(!summary.all_completed);
@@ -1083,8 +1088,92 @@ fn postgres_task_summary_requeues_and_cancels_in_bulk() {
     assert_eq!(live[0].state, TransferTaskState::Running);
 
     let summary = store.task_summary(&job.job_id, job.run_id).unwrap();
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        TransferTaskOutcome::from(summary.clone())
+    );
     assert_eq!(summary.counts.canceled, 3);
     assert_eq!(summary.counts.running, 1);
     assert_eq!(summary.counts.completed, 1);
     assert_eq!(summary.counts.failed, 2);
+}
+
+/// The terminal transition reads `task_outcome` through the async worker. It
+/// must not parse `record_json` of every task row: on a multi-million-task job
+/// that outlasts one worker call. A completed row whose record is not JSON
+/// fails any statement that does.
+#[test]
+fn postgres_task_outcome_parses_only_failed_records() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping PostgreSQL outcome test");
+        return;
+    };
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        curvine_runtime::common::LocalTime::mills()
+    );
+    let job = transfer_job(&suffix, &format!("/postgres-outcome-test/{suffix}"));
+    let store = TransferStoreBackend::Postgres(AsyncPostgresWorker::open(&url).unwrap());
+    store
+        .create_or_get_by_request_id_checked(job.clone())
+        .unwrap();
+    let row = |id: &str, state: TransferTaskState, message: &str| {
+        let mut task = transfer_task(&job);
+        task.task_id = id.to_string();
+        task.state = state;
+        task.progress.message = message.to_string();
+        task
+    };
+    store
+        .insert_tasks(vec![row(
+            "task-1",
+            TransferTaskState::Completed,
+            "task completed successfully",
+        )])
+        .unwrap();
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        TransferTaskOutcome {
+            completed: 1,
+            failed: 0,
+            failure_message: String::new(),
+        }
+    );
+
+    store
+        .insert_tasks(vec![
+            row("task-2", TransferTaskState::Failed, ""),
+            row("task-3", TransferTaskState::Failed, "disk  full\nagain"),
+            row("task-4", TransferTaskState::Canceled, "transfer canceled"),
+        ])
+        .unwrap();
+    let expected = TransferTaskOutcome {
+        completed: 1,
+        failed: 2,
+        failure_message: "2 transfer task(s) failed: disk full again".to_string(),
+    };
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        expected
+    );
+    assert_eq!(
+        TransferTaskOutcome::from(store.task_summary(&job.job_id, job.run_id).unwrap()),
+        expected
+    );
+
+    admin_client(&url)
+        .unwrap()
+        .execute(
+            "update transfer_tasks set record_json = 'not json'
+              where job_id = $1 and task_id = 'task-1'",
+            &[&job.job_id],
+        )
+        .unwrap();
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        expected
+    );
+    // The full summary does parse every row, so it cannot serve this path.
+    assert!(store.task_summary(&job.job_id, job.run_id).is_err());
 }

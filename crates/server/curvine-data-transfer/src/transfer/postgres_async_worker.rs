@@ -494,6 +494,11 @@ impl TransferStore for AsyncPostgresWorker {
         self.call(move |store| store.task_summary(&job_id, run_id))
     }
 
+    fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<super::TransferTaskOutcome> {
+        let job_id = job_id.to_owned();
+        self.call(move |store| store.task_outcome(&job_id, run_id))
+    }
+
     fn requeue_failed_tasks_with_progress(
         &self,
         job_id: &str,

@@ -18,7 +18,8 @@ use crate::transfer::store::failed_task_can_retry;
 use crate::transfer::{
     is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
     TaskDispatchContext, TaskPayloadBuilder, TransferPlanBatch, TransferPlannedTasks,
-    TransferPlanner, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    TransferPlanner, TransferRequeueUpdate, TransferStore, TransferTaskOutcome,
+    TransferTaskStateUpdate,
 };
 use curvine_config::TransferConf;
 use curvine_error::FsError;
@@ -26,7 +27,7 @@ use curvine_error::FsResult;
 use curvine_model::{
     TaskAttemptStart, TransferJobRecord, TransferKind, TransferLease, TransferPlanningProgress,
     TransferProgress, TransferState, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
-    TransferTaskState, TransferTaskSummary, WorkerInfo,
+    TransferTaskState, WorkerInfo,
 };
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::RpcRuntime;
@@ -54,10 +55,10 @@ const TASK_SCAN_PAGE: usize = 5_000;
 /// the whole run; the next tick continues where this pass stopped.
 const MAX_DISPATCH_BATCHES_PER_PASS: usize = 8;
 
-fn terminal_state_for_summary(summary: &TransferTaskSummary) -> TransferState {
-    if summary.counts.failed == 0 {
+fn terminal_state_for_outcome(outcome: &TransferTaskOutcome) -> TransferState {
+    if outcome.failed == 0 {
         TransferState::Completed
-    } else if summary.counts.completed > 0 {
+    } else if outcome.completed > 0 {
         TransferState::PartialSuccess
     } else {
         TransferState::Failed
@@ -1296,7 +1297,7 @@ where
             return Ok(());
         }
         let now = now_ms();
-        // Both the retry pass and the summary are store operations now: a
+        // Both the retry pass and the outcome are store operations now: a
         // million-task job must not move a million rows into the scheduler.
         let retried = self.store_call(|| {
             self.store.requeue_failed_tasks_with_progress(
@@ -1322,24 +1323,25 @@ where
             });
             return Ok(());
         }
-        let summary = self.store_call(|| self.store.task_summary(&job.job_id, job.run_id))?;
-        let state = terminal_state_for_summary(&summary);
+        // Only what the transition reads. The full summary parses every task
+        // record, which outlasts a store call on a multi-million-task job.
+        let outcome = self.store_call(|| self.store.task_outcome(&job.job_id, job.run_id))?;
+        let state = terminal_state_for_outcome(&outcome);
         let message = match (state, job.kind) {
             // A resync moves no data: report what it reconciled.
-            (TransferState::Completed, TransferKind::Resync) => format!(
-                "resync complete: {} entries reconciled",
-                summary.counts.completed
-            ),
+            (TransferState::Completed, TransferKind::Resync) => {
+                format!("resync complete: {} entries reconciled", outcome.completed)
+            }
             (TransferState::PartialSuccess, TransferKind::Resync) => format!(
                 "{}; {} entries reconciled",
-                summary.progress.message, summary.counts.completed
+                outcome.failure_message, outcome.completed
             ),
             (TransferState::Completed, _) => "all tasks completed".to_string(),
             (TransferState::PartialSuccess, _) => format!(
                 "{}; {} file(s) completed and remain cached",
-                summary.progress.message, summary.counts.completed
+                outcome.failure_message, outcome.completed
             ),
-            _ => summary.progress.message,
+            _ => outcome.failure_message,
         };
         if self.transition(job, lease, &[TransferState::Running], state, message)? {
             self.failed_scan_watermarks
@@ -1849,19 +1851,19 @@ mod tests {
         let failed = task(TransferTaskState::Failed, 0, 0);
         let summary = summarize_transfer_tasks([&completed, &failed], 1);
         assert_eq!(
-            terminal_state_for_summary(&summary),
+            terminal_state_for_outcome(&summary.into()),
             TransferState::PartialSuccess
         );
 
         let failed_only = summarize_transfer_tasks([&failed], 1);
         assert_eq!(
-            terminal_state_for_summary(&failed_only),
+            terminal_state_for_outcome(&failed_only.into()),
             TransferState::Failed
         );
 
         let completed_only = summarize_transfer_tasks([&completed], 1);
         assert_eq!(
-            terminal_state_for_summary(&completed_only),
+            terminal_state_for_outcome(&completed_only.into()),
             TransferState::Completed
         );
     }

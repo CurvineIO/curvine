@@ -31,6 +31,31 @@ pub(crate) fn failed_task_can_retry(task: &TransferTaskRecord, max_retries: usiz
         && (task.retry_count as usize) < max_retries
 }
 
+/// What the terminal transition reads from one run's task rows: a projection
+/// of [`TransferTaskSummary`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferTaskOutcome {
+    pub completed: u64,
+    pub failed: u64,
+    /// The summary message when a task failed, empty otherwise.
+    pub failure_message: String,
+}
+
+impl From<TransferTaskSummary> for TransferTaskOutcome {
+    fn from(summary: TransferTaskSummary) -> Self {
+        let failed = summary.counts.failed;
+        Self {
+            completed: summary.counts.completed,
+            failed,
+            failure_message: if failed > 0 {
+                summary.progress.message
+            } else {
+                String::new()
+            },
+        }
+    }
+}
+
 /// Selection policy only; all modes share the existing atomic claim and capacity checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulingPriority {
@@ -256,7 +281,8 @@ pub trait TransferStore: Send + Sync + 'static {
     ///
     /// The default walks the task table in pages. Stores with an aggregate
     /// query override it so a million-task job does not move a million rows
-    /// into the scheduler.
+    /// out of the store. The scheduler's terminal transition reads
+    /// [`Self::task_outcome`] instead.
     fn task_summary(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskSummary> {
         let mut accumulator =
             curvine_model::TransferSummaryAccumulator::new(LocalTime::mills() as i64);
@@ -277,6 +303,15 @@ pub trait TransferStore: Send + Sync + 'static {
             }
         }
         Ok(accumulator.finish())
+    }
+
+    /// The part of [`Self::task_summary`] the terminal transition needs, with
+    /// the same values in every store.
+    ///
+    /// The default projects the full summary. A store whose summary is too
+    /// slow for one store call on a huge job overrides it with a cheaper query.
+    fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskOutcome> {
+        self.task_summary(job_id, run_id).map(Into::into)
     }
 
     /// Move failed tasks that hold partial data and still have retries left

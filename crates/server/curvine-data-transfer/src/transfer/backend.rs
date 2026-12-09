@@ -706,6 +706,22 @@ impl TransferStore for TransferStoreBackend {
         })
     }
 
+    fn task_outcome(
+        &self,
+        job_id: &str,
+        run_id: u64,
+    ) -> FsResult<crate::transfer::TransferTaskOutcome> {
+        self.record_store_operation("task_outcome", || match self {
+            Self::Memory(store) => store.task_outcome(job_id, run_id),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.task_outcome(job_id, run_id),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.task_outcome(job_id, run_id),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.task_outcome(job_id, run_id),
+        })
+    }
+
     fn requeue_failed_tasks_with_progress(
         &self,
         job_id: &str,
