@@ -30,12 +30,15 @@ use futures::StreamExt;
 use opendal::services::*;
 use opendal::{
     layers::{LoggingLayer, RetryLayer, TimeoutLayer},
+    raw::HttpClient,
     ErrorKind, Metadata, Operator,
 };
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::Duration;
 use tokio::time::error::Elapsed;
+
+mod data_plane;
 
 fn storage_error(
     operation: impl AsRef<str>,
@@ -778,7 +781,11 @@ impl Writer for OpendalWriter {
 /// OpenDAL file system implementation
 #[derive(Clone)]
 pub struct OpendalFileSystem {
+    /// Control plane: every request except an object body read.
     operator: Operator,
+    /// Data plane: the same accessor, optionally with `ufs.data_endpoint.*` rewrites. Only the
+    /// reader uses it, so a read-modify-write on the control plane never mixes in cached bytes.
+    read_operator: Operator,
     scheme: String,
     bucket_or_container: String,
     /// Per-object Range size (bytes), configured through OpendalConf.
@@ -843,24 +850,68 @@ impl OpendalFileSystem {
         Ok(op)
     }
 
-    pub fn new(path: &Path, conf: HashMap<String, String>) -> FsResult<Self> {
-        let scheme = path
-            .scheme()
-            .ok_or_else(|| FsError::invalid_path(path.full_path(), "Missing scheme"))?;
-
-        let conf = if matches!(scheme, "s3" | "s3a") {
-            curvine_ufs_api::S3Conf::canonicalize_properties(conf)?
-        } else {
-            conf
+    /// Route object reads through `ufs.data_endpoint.*` when the mount configures one.
+    ///
+    /// Only S3 mounts are supported: an object read there is `GET /<key>` with no query, and the
+    /// key can be derived from the path. Every other scheme either puts a query on the read or
+    /// authenticates with headers this adapter does not rewrite, so a mount that asks for a data
+    /// endpoint on one of them fails instead of silently reading from the primary endpoint.
+    fn data_endpoint(
+        scheme: &str,
+        conf: &HashMap<String, String>,
+    ) -> FsResult<Option<(curvine_ufs_api::DataEndpoint, bool)>> {
+        let endpoint = curvine_ufs_api::DataEndpoint::from_properties(conf).map_err(|err| {
+            FsError::common(format!("Invalid data endpoint configuration: {}", err))
+        })?;
+        let Some(endpoint) = endpoint else {
+            return Ok(None);
         };
 
-        let bucket_or_container = path
-            .authority()
-            .ok_or_else(|| {
-                FsError::invalid_path(path.full_path(), "URI missing bucket/container name")
-            })?
-            .to_string();
+        if !matches!(scheme, "s3" | "s3a") {
+            return Err(FsError::unsupported(format!(
+                "{} is only supported for s3:// and s3a:// mounts, not {}://",
+                curvine_ufs_api::URL,
+                scheme
+            )));
+        }
 
+        // Path-style S3 keeps the bucket in the path; virtual-host style puts it in the host.
+        let bucket_in_path = conf
+            .get("s3.force.path.style")
+            .map(|value| value.eq_ignore_ascii_case("true"))
+            .unwrap_or(true);
+
+        Ok(Some((endpoint, bucket_in_path)))
+    }
+
+    /// Install the data plane on the operator that serves object reads.
+    fn with_data_endpoint(
+        op: Operator,
+        endpoint: curvine_ufs_api::DataEndpoint,
+        bucket_in_path: String,
+    ) -> Operator {
+        // `update_http_client` is the only hook that hands over the client the backend is already
+        // using (`HttpClientLayer` would replace it, and the wrapper has to delegate to it).
+        #[allow(deprecated)]
+        op.update_http_client(|client| {
+            HttpClient::with(data_plane::DataPlaneHttp::new(
+                client,
+                endpoint.clone(),
+                bucket_in_path.clone(),
+            ))
+        });
+        op
+    }
+
+    /// Build the operator for `scheme`.
+    ///
+    /// Called twice when a data endpoint is configured: once for the control plane and once
+    /// for the accessor the reader uses.
+    fn create_operator(
+        scheme: &str,
+        bucket_or_container: &str,
+        conf: &HashMap<String, String>,
+    ) -> FsResult<Operator> {
         let operator = match scheme {
             FsKind::SCHEME_FILE => {
                 let builder = Fs::default().root("/");
@@ -868,14 +919,14 @@ impl OpendalFileSystem {
                     .map_err(|e| FsError::common(format!("Failed to create FS operator: {}", e)))?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(base_op, conf)?
             }
 
             // OSS native implementation (higher priority than HDFS-based OSS)
             #[cfg(feature = "opendal-oss")]
             "oss" => {
                 let mut builder = Oss::default();
-                builder = builder.bucket(&bucket_or_container);
+                builder = builder.bucket(bucket_or_container);
 
                 if let Some(endpoint) = conf.get(OssHdfsConf::USER_ENDPOINT) {
                     builder = builder.endpoint(endpoint);
@@ -891,7 +942,7 @@ impl OpendalFileSystem {
                     .map_err(|e| FsError::common(format!("Failed to create OSS operator: {}", e)))?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(base_op, conf)?
             }
 
             #[cfg(any(feature = "opendal-hdfs", feature = "opendal-hdfs-native"))]
@@ -921,7 +972,7 @@ impl OpendalFileSystem {
                     })?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(base_op, conf)?
             }
 
             #[cfg(feature = "opendal-s3")]
@@ -940,20 +991,20 @@ impl OpendalFileSystem {
                 // empty token, gets the same page back, and loops forever (mount/list hangs).
                 // Setting `s3.list_objects_version=v1` switches to ListObjects v1, whose lister
                 // falls back to using the last object key as the marker and advances correctly.
-                let settings = S3OperatorSettings::from_conf(&conf)?;
-                let builder = settings.apply(S3::default().bucket(&bucket_or_container));
+                let settings = S3OperatorSettings::from_conf(conf)?;
+                let builder = settings.apply(S3::default().bucket(bucket_or_container));
 
                 let base_op = Operator::new(builder)
                     .map_err(|e| FsError::common(format!("Failed to create S3 operator: {}", e)))?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(base_op, conf)?
             }
 
             #[cfg(feature = "opendal-gcs")]
             "gcs" | "gs" => {
                 let mut builder = Gcs::default();
-                builder = builder.bucket(&bucket_or_container);
+                builder = builder.bucket(bucket_or_container);
 
                 if let Some(service_account) = conf.get("gcs.service_account") {
                     builder = builder.credential(service_account);
@@ -966,13 +1017,13 @@ impl OpendalFileSystem {
                     .map_err(|e| FsError::common(format!("Failed to create GCS operator: {}", e)))?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(base_op, conf)?
             }
 
             #[cfg(feature = "opendal-azblob")]
             "azblob" => {
                 let mut builder = Azblob::default();
-                builder = builder.container(&bucket_or_container);
+                builder = builder.container(bucket_or_container);
 
                 if let Some(account_name) = conf.get("azure.account_name") {
                     builder = builder.account_name(account_name);
@@ -990,13 +1041,13 @@ impl OpendalFileSystem {
                     })?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(base_op, conf)?
             }
 
             #[cfg(feature = "opendal-cos")]
             "cos" => {
                 let mut builder = Cos::default();
-                builder = builder.bucket(&bucket_or_container);
+                builder = builder.bucket(bucket_or_container);
 
                 if let Some(endpoint) = conf.get("cos.endpoint_url") {
                     builder = builder.endpoint(endpoint);
@@ -1012,7 +1063,7 @@ impl OpendalFileSystem {
                     .map_err(|e| FsError::common(format!("Failed to create COS operator: {}", e)))?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(base_op, conf)?
             }
 
             _ => {
@@ -1023,11 +1074,54 @@ impl OpendalFileSystem {
             }
         };
 
+        Ok(operator)
+    }
+
+    pub fn new(path: &Path, conf: HashMap<String, String>) -> FsResult<Self> {
+        let scheme = path
+            .scheme()
+            .ok_or_else(|| FsError::invalid_path(path.full_path(), "Missing scheme"))?;
+
+        let conf = if matches!(scheme, "s3" | "s3a") {
+            curvine_ufs_api::S3Conf::canonicalize_properties(conf)?
+        } else {
+            conf
+        };
+
+        let bucket_or_container = path
+            .authority()
+            .ok_or_else(|| {
+                FsError::invalid_path(path.full_path(), "URI missing bucket/container name")
+            })?
+            .to_string();
+
+        let operator = Self::create_operator(scheme, &bucket_or_container, &conf)?;
+        // Object reads may go to the mount's data endpoint (CDN / caching proxy). That wrapper
+        // lives on a second accessor: `append` reads the existing object through the control
+        // operator and writes the result back to the origin, so a body served by a cache must not
+        // be mixed into a write.
+        let read_operator = match Self::data_endpoint(scheme, &conf)? {
+            None => operator.clone(),
+            Some((endpoint, bucket_in_path)) => {
+                let bucket_in_path = if bucket_in_path {
+                    bucket_or_container.clone()
+                } else {
+                    String::new()
+                };
+                Self::with_data_endpoint(
+                    Self::create_operator(scheme, &bucket_or_container, &conf)?,
+                    endpoint,
+                    bucket_in_path,
+                )
+            }
+        };
+
         let opendal_conf = OpendalConf::from_map(&conf)
             .map_err(|e| FsError::common(format!("Failed to parse OpenDAL config: {}", e)))?;
 
         Ok(Self {
             operator,
+            read_operator,
             scheme: scheme.to_string(),
             bucket_or_container,
             read_chunk_size: opendal_conf.read_chunk_size,
@@ -1435,7 +1529,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
         let status = Self::read_status(path, &metadata);
 
         Ok(OpendalReader {
-            operator: self.operator.clone(),
+            operator: self.read_operator.clone(),
             path: path.clone(),
             object_path,
             length: status.len,
@@ -1753,6 +1847,7 @@ mod range_read_tests {
             let path = Path::new("file:///range.bin").unwrap();
             for scheme in ["oss", "s3"] {
                 let fs = OpendalFileSystem {
+                    read_operator: operator.clone(),
                     operator: operator.clone(),
                     scheme: scheme.to_string(),
                     bucket_or_container: String::new(),
@@ -1855,6 +1950,7 @@ mod delete_tests {
                 .unwrap()
                 .finish();
             let fs = OpendalFileSystem {
+                read_operator: operator.clone(),
                 operator,
                 scheme: "file".to_string(),
                 bucket_or_container: String::new(),
@@ -2080,6 +2176,7 @@ mod deadline_tests {
                 .unwrap()
                 .finish();
             let fs = OpendalFileSystem {
+                read_operator: operator.clone(),
                 operator,
                 scheme: "file".to_string(),
                 bucket_or_container: String::new(),
