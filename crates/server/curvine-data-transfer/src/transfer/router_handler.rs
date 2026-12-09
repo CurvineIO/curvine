@@ -21,6 +21,7 @@ use axum::Router;
 use curvine_metrics::Metrics;
 use curvine_web::router::RouterHandler;
 use log::warn;
+use tokio::sync::Semaphore;
 
 use crate::transfer::{ClusterMetadataCache, TransferService, TransferStoreBackend};
 
@@ -29,6 +30,8 @@ pub struct TransferRouterHandler {
     store_backend: &'static str,
     service: TransferService<TransferStoreBackend>,
     cluster_cache: ClusterMetadataCache,
+    /// Lets one readiness check run at a time; see `readyz`.
+    readiness_slot: Arc<Semaphore>,
 }
 
 impl TransferRouterHandler {
@@ -43,6 +46,7 @@ impl TransferRouterHandler {
             store_backend,
             service,
             cluster_cache,
+            readiness_slot: Arc::new(Semaphore::new(1)),
         }
     }
 }
@@ -63,6 +67,7 @@ async fn readyz(
     store_backend: &'static str,
     service: TransferService<TransferStoreBackend>,
     cluster_cache: ClusterMetadataCache,
+    readiness_slot: Arc<Semaphore>,
 ) -> (StatusCode, String) {
     if !ready.load(Ordering::Relaxed) {
         return (
@@ -72,10 +77,20 @@ async fn readyz(
     }
 
     // Both checks are synchronous and the store check can wait behind dispatch
-    // traffic for seconds. Run them on the blocking pool so a readiness probe
-    // never parks one of the web runtime's workers, which would starve
-    // `/healthz` and the REST handlers.
-    let checks = tokio::task::spawn_blocking(move || {
+    // traffic for seconds, so they must not park one of the web runtime's
+    // workers, which would starve `/healthz` and the REST handlers. They must
+    // not wait for the runtime's blocking pool either: the REST handlers run
+    // their store calls there, and a probe queued behind a pool full of slow
+    // ones times out. Run them on a thread of their own, one probe at a time,
+    // so probes that pile up behind a slow store cannot pile up threads.
+    let Ok(slot) = readiness_slot.acquire_owned().await else {
+        // Unreachable: the semaphore is never closed.
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not ready: readiness check failed\n".to_string(),
+        );
+    };
+    let run_checks = move || {
         if let Err(err) = service.check_store_available() {
             warn!(
                 "transfer readiness check failed for {store_backend} store: {}",
@@ -95,14 +110,25 @@ async fn readyz(
         }
 
         Ok(())
-    })
-    .await;
+    };
+    let (answer, checks) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("transfer-readyz".to_string())
+        .spawn(move || {
+            let _slot = slot;
+            let _ = answer.send(run_checks());
+        });
+    if let Err(err) = spawned {
+        warn!("transfer readiness check thread failed to start: {err}");
+    }
 
-    match checks {
+    // The sender is dropped without an answer when the thread did not start
+    // or the checks panicked.
+    match checks.await {
         Ok(Ok(())) => (StatusCode::OK, "ok\n".to_string()),
         Ok(Err(message)) => (StatusCode::SERVICE_UNAVAILABLE, message),
         Err(err) => {
-            warn!("transfer readiness check task failed: {err}");
+            warn!("transfer readiness check did not finish: {err}");
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "not ready: readiness check failed\n".to_string(),
@@ -118,6 +144,7 @@ impl RouterHandler for TransferRouterHandler {
         let service = self.service.clone();
         let rest_service = self.service.clone();
         let cluster_cache = self.cluster_cache.clone();
+        let readiness_slot = self.readiness_slot.clone();
         Router::new()
             .route("/healthz", get(healthz))
             .route(
@@ -128,6 +155,7 @@ impl RouterHandler for TransferRouterHandler {
                         store_backend,
                         service.clone(),
                         cluster_cache.clone(),
+                        readiness_slot.clone(),
                     )
                 }),
             )
@@ -139,6 +167,7 @@ impl RouterHandler for TransferRouterHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transfer::cluster_cache::ClusterSnapshot;
     use crate::transfer::MemoryTransferStore;
     use curvine_client_core::file::CurvineFileSystem;
     use curvine_config::ClusterConf;
@@ -162,6 +191,7 @@ mod tests {
             "memory",
             service,
             cache,
+            Arc::new(Semaphore::new(1)),
         ));
         while !store_started.load(Ordering::Relaxed) {
             tokio::task::yield_now().await;
@@ -188,5 +218,99 @@ mod tests {
         // The probe still reports the missing cluster snapshot afterwards.
         let (status, _) = probe.await.unwrap();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// `/readyz` must answer while slow REST store calls hold every thread of
+    /// the web runtime's blocking pool. Queued behind them the probe times out
+    /// and the pod drops out of the Service.
+    #[test]
+    fn readiness_check_does_not_wait_for_the_blocking_pool() {
+        const BLOCKING_THREADS: usize = 2;
+        let web_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(BLOCKING_THREADS)
+            .enable_all()
+            .build()
+            .unwrap();
+        let service = TransferService::new(Arc::new(TransferStoreBackend::Memory(
+            MemoryTransferStore::new(),
+        )));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            updated_at: 1,
+            ..Default::default()
+        });
+
+        let answer = web_rt.block_on(async {
+            // Stand-ins for slow REST store calls: each parks one blocking
+            // thread until its sender is dropped.
+            let mut releases = Vec::new();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            for _ in 0..BLOCKING_THREADS {
+                let (release, parked) = std::sync::mpsc::channel::<()>();
+                let started = started_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    started.send(()).ok();
+                    let _ = parked.recv();
+                });
+                releases.push(release);
+            }
+            for _ in 0..BLOCKING_THREADS {
+                started_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("the blocking pool did not start a stand-in call");
+            }
+
+            let answer = tokio::time::timeout(
+                Duration::from_secs(2),
+                readyz(
+                    Arc::new(AtomicBool::new(true)),
+                    "memory",
+                    service,
+                    cache,
+                    Arc::new(Semaphore::new(1)),
+                ),
+            )
+            .await;
+            drop(releases);
+            answer
+        });
+
+        let (status, _) = answer.expect("readyz waited for the full blocking pool");
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A probe the caller gave up on keeps the readiness slot until its check
+    /// returns, so probes arriving behind a slow store cannot pile up threads.
+    #[tokio::test]
+    async fn abandoned_readiness_check_keeps_its_slot() {
+        let store = MemoryTransferStore::new();
+        let (release, store_started) = store.set_gate();
+        let service = TransferService::new(Arc::new(TransferStoreBackend::Memory(store)));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let slot = Arc::new(Semaphore::new(1));
+
+        let probe = tokio::spawn(readyz(
+            Arc::new(AtomicBool::new(true)),
+            "memory",
+            service,
+            ClusterMetadataCache::new(fs),
+            slot.clone(),
+        ));
+        while !store_started.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+        probe.abort();
+        assert!(probe.await.unwrap_err().is_cancelled());
+        assert_eq!(slot.available_permits(), 0);
+
+        release.send(()).ok();
+        let _released = tokio::time::timeout(Duration::from_secs(2), slot.acquire())
+            .await
+            .expect("the finished check did not release the slot")
+            .unwrap();
     }
 }

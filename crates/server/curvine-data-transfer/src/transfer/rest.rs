@@ -41,8 +41,8 @@ const DEFAULT_JOB_PAGE_SIZE: u32 = 20;
 const DEFAULT_TASK_PAGE_SIZE: u32 = 50;
 const MAX_TASK_PAGE_SIZE: u32 = 1000;
 /// Upper bound on submits that can hold a Tokio blocking-pool thread at once.
-/// The web runtime's blocking pool is shared by `/readyz` and the REST read
-/// handlers, so a submit storm must not take all of it.
+/// The web runtime's blocking pool is shared with the REST read handlers, so
+/// a submit storm must not take all of it.
 const MAX_CONCURRENT_SUBMITS: usize = 64;
 /// A submit still running after this is reported as unavailable; submits are
 /// idempotent by client_request_id, so the caller can safely retry.
