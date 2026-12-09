@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 pub struct BlockReaderLocal {
     rt: Arc<Runtime>,
-    client: BlockClient,
+    client: Option<BlockClient>,
     os_cache: CacheManager,
     last_task: Option<ReadAheadTask>,
     block: ExtendedBlock,
@@ -161,7 +161,7 @@ impl BlockReaderLocal {
 
         let reader = Self {
             rt: fs_context.clone_runtime(),
-            client,
+            client: Some(client),
             os_cache: fs_context.clone_os_cache(),
             last_task: None,
             block,
@@ -247,9 +247,14 @@ impl BlockReaderLocal {
     // Reading is completed and the server needs to be notified.
     pub async fn complete(&mut self) -> FsResult<()> {
         let next_seq_id = self.next_seq_id();
-        self.client
+        let client = self
+            .client
+            .take()
+            .ok_or_else(|| FsError::common("Local reader is closed"))?;
+        client
             .read_commit(&self.block, self.req_id, next_seq_id)
             .await?;
+        client.release();
         Ok(())
     }
 
