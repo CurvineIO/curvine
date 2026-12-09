@@ -244,6 +244,9 @@ impl super::LoadBatchStore for AsyncPostgresWorker {
     fn advance(&self, max_jobs: u64) -> FsResult<bool> {
         self.call(move |s| s.advance(max_jobs))
     }
+    fn claim_cancellations(&self, limit: usize) -> FsResult<Vec<(String, u32, String)>> {
+        self.call(move |store| store.claim_cancellations(limit))
+    }
     fn claim(
         &self,
         lease_ms: i64,

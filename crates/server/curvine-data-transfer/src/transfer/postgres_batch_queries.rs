@@ -29,7 +29,7 @@ order by j.created_at, j.job_id limit 1 for update of j";
 pub(super) const NEXT_PAGE: &str = "
 select p.id, p.job_id, r.template, p.files::text, r.domain, p.priority_at::text, jsonb_array_length(p.files) from transfer_load_pages p
 join transfer_load_runs r using(job_id) join transfer_jobs j using(job_id)
-where j.state=4 order by p.priority_at, p.id limit 1 for share of j skip locked for update of p skip locked";
+where j.state=4 and p.priority_at<=now() order by p.priority_at, p.id limit 1 for share of j skip locked for update of p skip locked";
 
 pub(super) const ATTACH_PAGE: &str = "
 with input as (
@@ -39,14 +39,14 @@ with input as (
   select $3, report_key, src, dst, $4 from input order by dst
   on conflict (target) where state in (1,2) do update set target=excluded.target
   where transfer_load_files.source=excluded.source and transfer_load_files.domain=excluded.domain
-  returning id, target),
+  returning id, target, cancel_retry),
 rejected as (
   insert into transfer_load_files(batch_id, report_key, source, target, domain, state, message)
   select $3, report_key, src, dst, $4,4,'target still owned by a different Load'
   from input where not exists(select 1 from work where work.target=input.dst)
   returning id)
 insert into transfer_load_members(job_id, file_id)
-  select $1, id from work union all select $1, id from rejected";
+  select $1, id from work where cancel_retry is null union all select $1, id from rejected";
 
 pub(super) const CLAIM_GC: &str = "
 update transfer_load_maintenance set next_gc=now()+interval '1 minute' where singleton and next_gc<=now()";
@@ -73,14 +73,11 @@ where not exists(select 1 from transfer_load_files f where f.batch_id=x.id) limi
 
 pub(super) const CLAIM_BATCH: &str = "
 select b.id, b.template from transfer_load_batches b where b.ready_at<=now()
-and exists(select 1 from transfer_load_files f where f.batch_id=b.id and f.state in (1,2) and f.due<=now()
-           and exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id)
-                      where m.file_id=f.id and j.state=4))
 order by b.ready_at, b.id limit 1 for update of b skip locked";
 
 pub(super) const CLAIM_FILES: &str = "
 with claimed as (
-    select x.id from transfer_load_files x where x.batch_id=$1 and x.state in (1,2) and x.due<=now()
+    select x.id from transfer_load_files x where x.batch_id=$1 and x.state in (1,2) and x.cancel_retry is null and x.due<=now()
     and exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id) where m.file_id=x.id and j.state=4)
     order by x.id limit $4 for update of x)
 update transfer_load_files f set
@@ -106,10 +103,11 @@ where id=$1 and dispatch_seq=$2 and state=2 and due>clock_timestamp() and exists
 pub(super) const COMPLETE_FILES: &str = "
 update transfer_load_files f set state=3, bytes=input.bytes, total_bytes=greatest(f.total_bytes,input.bytes), message='completed'
 from unnest($1::text[],$2::bigint[]) as input(key,bytes)
-where f.report_key=input.key and f.state in (1,2)";
+where f.report_key=input.key and f.state in (1,2) and (f.cancel_retry is null or f.due>clock_timestamp())";
 
 pub(super) const RENEW_FILE: &str = "
-update transfer_load_files set due=greatest(due, now()+$2::bigint*interval '1 millisecond'), bytes=greatest(bytes, $3) where id=$1 and state=2 and dispatch_seq=$4";
+update transfer_load_files set due=greatest(due, now()+$2::bigint*interval '1 millisecond'), bytes=greatest(bytes, $3) where id=$1 and state=2 and dispatch_seq=$4 and cancel_retry is null
+and exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id) where m.file_id=$1 and j.state=4)";
 
 pub(super) const SKIP_FILE: &str = "
 update transfer_load_files set state=3, skipped=(worker_session=''), bytes=$2, total_bytes=$2 where id=$1 and state=2 and dispatch_seq=$3 and due>clock_timestamp()";
@@ -118,8 +116,8 @@ pub(super) const LOCK_BATCH: &str = "
 select b.id from transfer_load_batches b join transfer_load_files f on f.batch_id=b.id where f.id=$1 for update of b";
 
 pub(super) const REQUEUE_FILE: &str = "
-update transfer_load_files set state=1, tries=tries-$4::bigint, due=now()+interval '1 second', message=$3
-where id=$1 and state=2 and dispatch_seq=$2 returning batch_id";
+update transfer_load_files set state=case when cancel_retry is null then 1 else 5 end, tries=tries-$4::bigint, due=now()+interval '1 second', message=$3
+where id=$1 and state=2 and dispatch_seq=$2 returning batch_id,state";
 
 pub(super) const NEXT_SUMMARY: &str = "
 select j.record_json from transfer_load_runs r join transfer_jobs j using(job_id)
@@ -131,14 +129,37 @@ select count(*) filter(where not f.skipped), count(*) filter(where f.state=3 and
 count(*) filter(where f.skipped), coalesce(sum(f.bytes) filter(where not f.skipped),0)::bigint,
 coalesce(sum(f.bytes) filter(where f.skipped),0)::bigint, count(*) filter(where f.state=4),
 count(*) filter(where f.state in (1,2)), exists(select 1 from transfer_load_pages where job_id=$1), coalesce(sum(f.total_bytes) filter(where not f.skipped),0)::bigint
-from transfer_load_members m join transfer_load_files f on f.id=m.file_id where m.job_id=$1";
+from (select case when m.canceled_bytes is null then f.state else 5 end as state,
+             (m.canceled_bytes is null and f.skipped) as skipped, coalesce(m.canceled_bytes,f.bytes) as bytes,
+             coalesce(m.canceled_total,f.total_bytes) as total_bytes
+      from transfer_load_members m join transfer_load_files f on f.id=m.file_id where m.job_id=$1) f";
 
-pub(super) const SOLO_IN_FLIGHT: &str = "
+// Attachment locks the same file. Recheck its demand in a fresh snapshot after
+// acquiring the lock so a concurrent compatible consumer wins safely.
+pub(super) const LOCK_CANCEL_FILES: &str = "
+select f.id from transfer_load_members m join transfer_load_files f on f.id=m.file_id
+where m.job_id=$1 and f.state in (1,2) and (f.cancel_retry is null or f.due<=now())
+and not exists(select 1 from transfer_load_members a join transfer_jobs j using(job_id)
+               where a.file_id=f.id and j.state in (1,2,3,4))
+order by f.id limit $2 for update of f skip locked";
+
+pub(super) const RETIRE_FILES: &str = "
+update transfer_load_files f set state=case when state=2 and worker_session<>'' and due>now() then 2 else 5 end,
+    cancel_retry=coalesce(cancel_retry,now())
+where id=any($1) and not exists(select 1 from transfer_load_members a join transfer_jobs j using(job_id)
+                                where a.file_id=f.id and j.state in (1,2,3,4))";
+
+pub(super) const EXCLUSIVE_WORK: &str = "
 select 1 from transfer_load_members m join transfer_load_files f on f.id=m.file_id
-where m.job_id=$1 and f.state=2 and f.worker_session<>'' and f.due>now()
-  and not exists(select 1 from transfer_load_members other join transfer_jobs j using(job_id)
-                 where other.file_id=f.id and other.job_id<>$1 and j.state=4)
-limit 1";
+where m.job_id=$1 and f.state in (1,2)
+and not exists(select 1 from transfer_load_members a join transfer_jobs j using(job_id)
+               where a.file_id=f.id and j.state in (1,2,3,4)) limit 1";
+
+pub(super) const CLAIM_CANCELS: &str = "
+with requests as (select id from transfer_load_files where state=2 and cancel_retry<=now() and due>now()
+                  order by cancel_retry,id limit $1 for update skip locked)
+update transfer_load_files set cancel_retry=now()+interval '1 second' where id in (select id from requests)
+returning report_key,worker_id,worker_session";
 
 pub(super) const FREEZE_CANCELED_TASKS: &str = "
 update transfer_load_members m set canceled_bytes=f.bytes, canceled_total=f.total_bytes
@@ -168,8 +189,9 @@ pub(super) const INSERT_BATCH: &str = "insert into transfer_load_batches(templat
 
 pub(super) const RESCHEDULE_BATCH: &str = "
 update transfer_load_batches set ready_at=coalesce(
-    (select min(due) from transfer_load_files where batch_id=$1 and state in (1,2)),
-    now()+$2::bigint*interval '1 millisecond') where id=$1";
+    (select case when $2 and min(due)<=now() then now()+interval '500 milliseconds' else min(due) end
+     from transfer_load_files where batch_id=$1 and state in (1,2)),
+    'infinity'::timestamptz) where id=$1";
 
 pub(super) const LOCK_COMPLETIONS: &str =
     "select id from transfer_load_files where report_key=any($1) order by id for update";
@@ -179,5 +201,16 @@ pub(super) const ACK_COMPLETIONS: &str =
 
 pub(super) const WAKE_BATCH: &str = "update transfer_load_batches set ready_at=least(ready_at,now()+interval '1 second') where id=$1";
 
-pub(super) const NEXT_CHECK: &str =
-    "update transfer_load_runs set next_check=now()+interval '500 milliseconds' where job_id=$1";
+pub(super) const PARK_SUMMARY: &str =
+    "update transfer_load_runs set next_check='infinity' where job_id=$1";
+
+pub(super) const HAS_CANCEL_RETRY: &str = "
+select exists(select 1 from pg_attribute where attrelid='transfer_load_files'::regclass
+              and attname='cancel_retry' and not attisdropped)";
+
+pub(super) const DEFER_PAGE: &str =
+    "update transfer_load_pages set priority_at=now()+interval '500 milliseconds' where id=$1";
+
+pub(super) const RECHECK_CANCEL: &str = "
+update transfer_load_runs set next_check=case when $2 then now() else now()+interval '500 milliseconds' end
+where job_id=$1";

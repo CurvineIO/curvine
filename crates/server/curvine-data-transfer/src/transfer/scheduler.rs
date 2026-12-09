@@ -279,6 +279,39 @@ where
             .load_batches()
             .ok_or_else(|| FsError::common("missing batch Load store"))?;
         let advanced = self.store_call(|| batches.advance(self.conf.max_executing_transfers()))?;
+        let cancels = self
+            .store_call(|| batches.claim_cancellations(self.conf.worker_dispatch_concurrency()))?;
+        if !cancels.is_empty() {
+            let live = self.cache.live_workers()?;
+            stream::iter(cancels)
+                .for_each_concurrent(
+                    self.conf.worker_dispatch_concurrency(),
+                    |(file, id, session)| {
+                        let worker = live
+                            .iter()
+                            .find(|w| w.worker_id() == id && w.worker_session_id == session);
+                        async move {
+                            if let Some(w) = worker {
+                                let result = async {
+                                    self.factory
+                                        .get_worker_client(&w.address)
+                                        .await?
+                                        .cancel_job(&file)
+                                        .await
+                                }
+                                .await;
+                                if let Err(err) = result {
+                                    warn!(
+                                        "cancel batch file {} on Worker {} failed: {}",
+                                        file, id, err
+                                    );
+                                }
+                            }
+                        }
+                    },
+                )
+                .await;
+        }
         let Ok(workers) = self.cache.live_workers_for_task(TransferKind::Load) else {
             return Ok(advanced);
         };

@@ -1203,3 +1203,390 @@ fn postgres_batch_manifest_survives_page_consumption_restart_and_retry() {
         input.command_json
     );
 }
+
+#[test]
+fn postgres_batch_cancel_retries_until_terminal_or_expiry() {
+    use curvine_data_transfer::transfer::LoadBatchStore;
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let mut db = admin_client(&url).unwrap();
+    for explicit_ack in [true, false] {
+        let key = format!("lease-{explicit_ack}");
+        let (input, paths) = batch_manifest(&key, &["a"]);
+        let job = store.admit(input, paths, 1, false).unwrap();
+        store.advance(2).unwrap();
+        let file = store.claim(60000, 2, 1).unwrap().pop().unwrap();
+        let id = file.job.job_id;
+        assert!(store
+            .start_file(file.id, file.attempt, 64, 7, "session".into(), 60000)
+            .unwrap());
+        store.request_cancel(&job.job_id, 1, 1000).unwrap();
+        store.advance(2).unwrap();
+        // A compatible replacement arriving after cancellation has been fenced
+        // must wait for a fresh identity, even if the original Submit is late.
+        if explicit_ack {
+            let (replacement, paths) = batch_manifest("while-canceling", &["a"]);
+            store.admit(replacement, paths, 1, false).unwrap();
+            store.advance(2).unwrap();
+            assert_eq!(
+                db.query_one("select count(*) from transfer_load_pages", &[])
+                    .unwrap()
+                    .get::<_, i64>(0),
+                1
+            );
+        }
+        let cmd = vec![(id.clone(), 7, "session".to_owned())];
+        assert_eq!(store.claim_cancellations(8).unwrap(), cmd);
+        assert!(store.claim_cancellations(8).unwrap().is_empty());
+
+        // The first cancel could arrive before Submit, or its reply could be lost.
+        let restarted = PostgresTransferStore::open(&url).unwrap();
+        assert!(restarted.configure(false).unwrap());
+        db.execute(
+            "update transfer_load_files set cancel_retry=now() where id=$1",
+            &[&file.id],
+        )
+        .unwrap();
+        assert_eq!(restarted.claim_cancellations(8).unwrap(), cmd);
+        let report = TransferTaskReport {
+            job_id: id.clone(),
+            task_id: format!("{id}_task_0"),
+            run_id: 1,
+            attempt_id: file.attempt,
+            worker_id: 7,
+            worker_session_id: "session".into(),
+            state: TransferTaskState::Running,
+            progress: TransferProgress::default(),
+            now_ms: 1,
+            stale_deadline_at: 990001,
+            result_inline: None,
+            result_ref: None,
+            result_size: None,
+        };
+        let deadline = |db: &mut postgres::Client| {
+            db.query_one(
+                "select due::text from transfer_load_files where id=$1",
+                &[&file.id],
+            )
+            .unwrap()
+            .get::<_, String>(0)
+        };
+        let original = deadline(&mut db);
+        assert!(restarted.report(report.clone()).unwrap());
+        assert_eq!(deadline(&mut db), original);
+        if explicit_ack {
+            assert!(restarted
+                .report(TransferTaskReport {
+                    state: TransferTaskState::Canceled,
+                    ..report
+                })
+                .unwrap());
+        } else {
+            db.execute(
+                "update transfer_load_files set due=now() where id=$1",
+                &[&file.id],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "update transfer_load_runs set next_check=now() where job_id=$1",
+            &[&job.job_id],
+        )
+        .unwrap();
+        restarted.advance(2).unwrap();
+        assert_eq!(
+            restarted.get_transfer(&job.job_id).unwrap().unwrap().state,
+            TransferState::Canceled
+        );
+        assert!(restarted.complete_files(vec![(id, 64)]).unwrap().is_empty());
+        assert!(restarted.claim_cancellations(8).unwrap().is_empty());
+        if explicit_ack {
+            db.batch_execute("update transfer_load_pages set priority_at=now()")
+                .unwrap();
+            restarted.advance(2).unwrap();
+            let replacement = restarted.claim(60000, 2, 1).unwrap().pop().unwrap();
+            assert_ne!(replacement.id, file.id);
+            restarted
+                .complete_files(vec![(replacement.job.job_id, 64)])
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn postgres_batch_cancel_drains_queued_targets_before_replacement() {
+    use curvine_data_transfer::transfer::LoadBatchStore;
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let names: Vec<_> = (0..300).map(|n| n.to_string()).collect();
+    let refs: Vec<_> = names.iter().map(String::as_str).collect();
+    let (input, paths) = batch_manifest("large", &refs);
+    let job = store.admit(input, paths, 128, false).unwrap();
+    for _ in 0..3 {
+        store.advance(2).unwrap();
+    }
+    store.request_cancel(&job.job_id, 1, 1000).unwrap();
+    store.advance(2).unwrap();
+    assert_eq!(
+        store.get_transfer(&job.job_id).unwrap().unwrap().state,
+        TransferState::Canceling
+    );
+    store.advance(2).unwrap();
+    assert_eq!(
+        store.get_transfer(&job.job_id).unwrap().unwrap().state,
+        TransferState::Canceled
+    );
+    let (mut input, paths) = batch_manifest("replacement", &["299"]);
+    let mut command: curvine_model::TransferCommand =
+        serde_json::from_str(&input.command_json).unwrap();
+    command.options.insert("overwrite".into(), "false".into());
+    input.command_json = serde_json::to_string(&command).unwrap();
+    store.admit(input, paths, 1, false).unwrap();
+    store.advance(2).unwrap();
+    let f = store.claim(60000, 2, 1).unwrap().pop().unwrap();
+    assert_eq!(f.job.target_path, "/cache/299");
+}
+
+#[test]
+fn postgres_batch_idle_summaries_only_wake_on_visible_progress() {
+    use curvine_data_transfer::transfer::LoadBatchStore;
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let mut db = admin_client(&url).unwrap();
+    for key in ["one", "two"] {
+        let (input, paths) = batch_manifest(key, &["a"]);
+        store.admit(input, paths, 1, false).unwrap();
+        store.advance(2).unwrap();
+    }
+    let parked = |db: &mut postgres::Client| {
+        db.query_one(
+            "select count(*) from transfer_load_runs where next_check='infinity'",
+            &[],
+        )
+        .unwrap()
+        .get::<_, i64>(0)
+    };
+    assert_eq!(parked(&mut db), 2);
+    let file = store.claim(60000, 2, 1).unwrap().pop().unwrap();
+    assert!(store
+        .renew_preparation(file.id, file.attempt, 60000)
+        .unwrap());
+    assert_eq!(parked(&mut db), 2);
+    store.complete_files(vec![(file.job.job_id, 64)]).unwrap();
+    assert_eq!(parked(&mut db), 0);
+    assert!(db
+        .query_one(
+            "select bool_and(ready_at='infinity') from transfer_load_batches",
+            &[]
+        )
+        .unwrap()
+        .get::<_, bool>(0));
+    assert!(store.claim(60000, 2, 1).unwrap().is_empty());
+
+    for skipped in [true, false] {
+        let (job, paths) = batch_manifest(&format!("retire-{skipped}"), &["b"]);
+        store.admit(job, paths, 1, false).unwrap();
+        store.advance(8).unwrap();
+        let f = store.claim(60000, 1, 1).unwrap().pop().unwrap();
+        if skipped {
+            store.skipped(f.id, f.attempt, 64).unwrap();
+        } else {
+            store.defer(f.id, f.attempt, "retry".into(), false).unwrap();
+            assert!(db
+                .query_one(
+                    "select ready_at<'infinity' from transfer_load_batches b
+                join transfer_load_files f on f.batch_id=b.id where f.id=$1",
+                    &[&f.id]
+                )
+                .unwrap()
+                .get::<_, bool>(0));
+            db.execute(
+                "update transfer_load_files set due=now() where id=$1",
+                &[&f.id],
+            )
+            .unwrap();
+            db.execute("update transfer_load_batches set ready_at=now() where id=(select batch_id from transfer_load_files where id=$1)", &[&f.id]).unwrap();
+            assert!(store.claim(60000, 1, 1).unwrap().is_empty());
+        }
+        assert!(db
+            .query_one(
+                "select bool_and(ready_at='infinity') from transfer_load_batches",
+                &[]
+            )
+            .unwrap()
+            .get::<_, bool>(0));
+    }
+}
+
+#[test]
+fn postgres_batch_cancel_and_concurrent_completion_share_one_task_view() {
+    use curvine_data_transfer::transfer::LoadBatchStore;
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let (input, paths) = batch_manifest("cancel", &["a"]);
+    let job = store.admit(input, paths, 1, false).unwrap();
+    store.advance(2).unwrap();
+    let (input, paths) = batch_manifest("keep", &["a"]);
+    let keep = store.admit(input, paths, 1, false).unwrap();
+    store.advance(2).unwrap();
+    let file = store.claim(60000, 2, 1).unwrap().pop().unwrap();
+    store.request_cancel(&job.job_id, 1, 1000).unwrap();
+
+    let mut db = admin_client(&url).unwrap();
+    let reporter = PostgresTransferStore::open(&url).unwrap();
+    let mut fence = db.transaction().unwrap();
+    fence
+        .batch_execute("set local idle_in_transaction_session_timeout='20s'")
+        .unwrap();
+    fence
+        .query_one(
+            "select file_id from transfer_load_members where job_id=$1 for update",
+            &[&job.job_id],
+        )
+        .unwrap();
+    let holder: i32 = fence
+        .query_one("select pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    std::thread::scope(|s| {
+        let cancel = s.spawn(|| store.advance(2));
+        let mut observer = admin_client(&url).unwrap();
+        wait_for_blocked_client(&mut observer, holder);
+        reporter
+            .complete_files(vec![(file.job.job_id, 64)])
+            .unwrap();
+        fence.commit().unwrap();
+        cancel.join().unwrap().unwrap();
+    });
+    let summary = store.get_transfer(&job.job_id).unwrap().unwrap();
+    let task = store
+        .list_task_page(&job.job_id, 1, 0, 1)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(summary.state, TransferState::Canceled);
+    assert_eq!(summary.summary.loaded_size, task.progress.loaded_size);
+    assert_eq!(
+        summary.summary.loaded_files,
+        u64::from(task.state == TransferTaskState::Completed)
+    );
+    assert_eq!(
+        store.list_task_page(&keep.job_id, 1, 0, 1).unwrap()[0].state,
+        TransferTaskState::Completed
+    );
+    assert!(store.claim_cancellations(8).unwrap().is_empty());
+}
+
+#[test]
+fn postgres_batch_upgrades_existing_store_while_draining() {
+    use curvine_data_transfer::transfer::LoadBatchStore;
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let mut db = admin_client(&url).unwrap();
+    db.batch_execute(include_str!("../src/transfer/postgres_batch_load.sql"))
+        .unwrap();
+    db.execute(
+        "insert into transfer_load_batches(template) values('{}')",
+        &[],
+    )
+    .unwrap();
+    assert!(store.configure(false).unwrap());
+    assert!(store.configure(false).unwrap());
+    assert!(db
+        .query_one("select ready_at='infinity' from transfer_load_batches", &[])
+        .unwrap()
+        .get::<_, bool>(0));
+    assert!(store.claim_cancellations(1).unwrap().is_empty());
+}
+
+fn wait_for_blocked_client(observer: &mut postgres::Client, holder: i32) -> i32 {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(row) = observer
+            .query_opt(
+                "select pid from pg_stat_activity where $1=any(pg_blocking_pids(pid)) limit 1",
+                &[&holder],
+            )
+            .unwrap()
+        {
+            return row.get(0);
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "expected a blocked PostgreSQL connection"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn postgres_batch_report_during_summary_parking_wakes_the_run() {
+    use curvine_data_transfer::transfer::LoadBatchStore;
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    let reporter = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let (input, paths) = batch_manifest("wake", &["a"]);
+    let job = store.admit(input, paths, 1, false).unwrap();
+    store.advance(1).unwrap();
+    let file = store.claim(60000, 2, 1).unwrap().pop().unwrap();
+    let mut observer = admin_client(&url).unwrap();
+    observer
+        .batch_execute(
+            "
+        create table park_barrier(id int primary key);
+        insert into park_barrier values(1);
+        create function pause_park() returns trigger language plpgsql as $$
+        begin perform id from park_barrier for update; return new; end $$;
+        create trigger pause_park after update on transfer_load_runs for each row
+        when (new.next_check='infinity') execute function pause_park();
+        update transfer_load_runs set next_check=now()",
+        )
+        .unwrap();
+    let mut fence_db = admin_client(&url).unwrap();
+    let mut fence = fence_db.transaction().unwrap();
+    fence
+        .batch_execute("set local idle_in_transaction_session_timeout='20s'")
+        .unwrap();
+    let holder: i32 = fence
+        .query_one("select pg_backend_pid() from park_barrier for update", &[])
+        .unwrap()
+        .get(0);
+    std::thread::scope(|s| {
+        let refresh = s.spawn(|| store.advance(1));
+        let refreshing_pid = wait_for_blocked_client(&mut observer, holder);
+        let report = s.spawn(|| reporter.complete_files(vec![(file.job.job_id, 64)]));
+        wait_for_blocked_client(&mut observer, refreshing_pid);
+        fence.commit().unwrap();
+        refresh.join().unwrap().unwrap();
+        assert_eq!(report.join().unwrap().unwrap().len(), 1);
+    });
+    assert!(observer
+        .query_one("select next_check<'infinity' from transfer_load_runs", &[])
+        .unwrap()
+        .get::<_, bool>(0));
+    observer
+        .batch_execute("update transfer_load_runs set next_check=now()")
+        .unwrap();
+    store.advance(1).unwrap();
+    assert_eq!(
+        store.get_transfer(&job.job_id).unwrap().unwrap().state,
+        TransferState::Completed
+    );
+}

@@ -314,6 +314,10 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # Standalone PostgreSQL only. Enable on Transfer servers and auto-cache clients
 # for immutable UFS inputs. Upgrade all Transfer endpoints before enabling it:
 # replay and retry of newly stored batch manifests require a batch-aware reader.
+# Canceling the last consumer retries Worker cancellation until a terminal report
+# or lease expiry. After expiry a partitioned Worker or delayed Submit may still
+# publish its old copy. Before reusing a target for different content or options,
+# confirm the old Worker has stopped or use a distinct target.
 # Both sizes count files.
 # enable_batch_load = false
 # batch_size = 256

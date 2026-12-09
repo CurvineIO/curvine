@@ -19,6 +19,8 @@ use super::*;
 use crate::transfer::{BatchFile, LoadBatchStore, BATCH_FILE_PREFIX, BATCH_RUN_PREFIX};
 use curvine_model::{TransferCommand, TransferProgress};
 
+const CANCEL_CHUNK: i64 = 256;
+
 // Ordinary schedulers, including older binaries, cannot acquire a pending or
 // expired job while a batch run owns it. Public job rows still enforce legacy
 // target conflicts and participate in status, listing and capacity accounting.
@@ -106,33 +108,37 @@ fn encode_pages(files: &[(String, String)], size: usize) -> FsResult<Vec<String>
     Ok(pages)
 }
 
+fn batch_schema_installed(tx: &mut Transaction<'_>) -> FsResult<bool> {
+    Ok(tx
+        .query_one("select to_regclass('transfer_load_runs') is not null", &[])
+        .map_err(postgres_err)?
+        .get(0))
+}
+
 impl LoadBatchStore for PostgresTransferStore {
     fn configure(&self, enable: bool) -> FsResult<bool> {
         self.transaction(|tx| {
-            if enable {
-                tx.query_one("select pg_advisory_xact_lock($1)", &[&TRANSFER_SCHEMA_LOCK])
+            if !enable && !batch_schema_installed(tx)? {
+                return Ok(false);
+            }
+            tx.query_one("select pg_advisory_xact_lock($1)", &[&TRANSFER_SCHEMA_LOCK])
+                .map_err(postgres_err)?;
+            if !batch_schema_installed(tx)? {
+                tx.batch_execute(SCHEMA).map_err(postgres_err)?;
+            }
+            let upgraded: bool = tx
+                .query_one(sql::HAS_CANCEL_RETRY, &[])
+                .map_err(postgres_err)?
+                .get(0);
+            if !upgraded {
+                tx.batch_execute(include_str!("postgres_batch_activity.sql"))
                     .map_err(postgres_err)?;
-                let installed: bool = tx
-                    .query_one("select to_regclass('transfer_load_runs') is not null", &[])
-                    .map_err(postgres_err)?
-                    .get(0);
-                if !installed {
-                    tx.batch_execute(SCHEMA).map_err(postgres_err)?;
-                }
-                Ok(true)
-            } else {
-                let installed: bool = tx
-                    .query_one("select to_regclass('transfer_load_runs') is not null", &[])
-                    .map_err(postgres_err)?
-                    .get(0);
-                if !installed {
-                    return Ok(false);
-                }
-                Ok(tx
+            }
+            Ok(enable
+                || tx
                     .query_opt(sql::HAS_RETAINED_RUNS, &[])
                     .map_err(postgres_err)?
                     .is_some())
-            }
         })
     }
 
@@ -243,6 +249,8 @@ impl LoadBatchStore for PostgresTransferStore {
             let template: String = row.get(2);
             let files: String = row.get(3);
             let domain: String = row.get(4);
+            tx.batch_execute("savepoint attach_page")
+                .map_err(postgres_err)?;
             let group: i64 = tx
                 .query_one(sql::INSERT_BATCH, &[&template, &row.get::<_, String>(5)])
                 .map_err(postgres_err)?
@@ -254,10 +262,21 @@ impl LoadBatchStore for PostgresTransferStore {
                 .map_err(postgres_err)?;
             let expected: i32 = row.get(6);
             if attached != expected as u64 {
-                return Err(FsError::common("batch page membership count mismatch"));
+                // A retiring compatible copy cannot accept a new consumer. Retry
+                // the whole page after its target becomes available.
+                tx.batch_execute("rollback to savepoint attach_page")
+                    .map_err(postgres_err)?;
+                tx.execute(sql::DEFER_PAGE, &[&page])
+                    .map_err(postgres_err)?;
+                return Ok(false);
             }
             tx.execute(sql::DROP_EMPTY_BATCH, &[&group])
                 .map_err(postgres_err)?;
+            tx.execute(
+                "update transfer_load_runs set next_check=now() where job_id=$1",
+                &[&job],
+            )
+            .map_err(postgres_err)?;
             tx.execute("delete from transfer_load_pages where id=$1", &[&page])
                 .map_err(postgres_err)?;
             Ok(true)
@@ -293,11 +312,29 @@ impl LoadBatchStore for PostgresTransferStore {
         Ok(progressed)
     }
 
+    fn claim_cancellations(&self, limit: usize) -> FsResult<Vec<(String, u32, String)>> {
+        self.conn()?
+            .query(sql::CLAIM_CANCELS, &[&db_limit(limit)?])
+            .map_err(postgres_err)?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.get(0),
+                    u32::try_from(read_u64(row, 1)?)
+                        .map_err(|_| FsError::common("invalid Worker ID"))?,
+                    row.get(2),
+                ))
+            })
+            .collect()
+    }
+
     fn claim(&self, lease_ms: i64, max_attempts: usize, limit: usize) -> FsResult<Vec<BatchFile>> {
         self.transaction(|tx| {
             let Some(row) = tx.query_opt(sql::CLAIM_BATCH, &[]).map_err(postgres_err)? else {
                 return Ok(Vec::new());
             };
+            tx.batch_execute("savepoint attach_page")
+                .map_err(postgres_err)?;
             let group: i64 = row.get(0);
             let template: TransferJobRecord = serde_json::from_str(row.get(1)).map_err(json_err)?;
             let rows = tx
@@ -312,7 +349,7 @@ impl LoadBatchStore for PostgresTransferStore {
                 )
                 .map_err(postgres_err)?;
             // A partial claim can leave both unclaimed siblings and older leases.
-            tx.execute(sql::RESCHEDULE_BATCH, &[&group, &lease_ms])
+            tx.execute(sql::RESCHEDULE_BATCH, &[&group, &rows.is_empty()])
                 .map_err(postgres_err)?;
             let mut result = Vec::new();
             for row in rows {
@@ -459,7 +496,7 @@ impl LoadBatchStore for PostgresTransferStore {
                     &[&id, &db_u64(attempt)?, &message, &i64::from(backpressure)],
                 )
                 .map_err(postgres_err)?;
-            if let Some(row) = updated {
+            if let Some(row) = updated.filter(|row| row.get::<_, i32>(1) == 1) {
                 tx.execute(sql::WAKE_BATCH, &[&row.get::<_, i64>(0)])
                     .map_err(postgres_err)?;
             }
@@ -476,6 +513,37 @@ impl PostgresTransferStore {
             };
             let mut job = job_metadata(&row)?;
             let previous_summary = job.summary.clone();
+            if job.cancel_requested {
+                let ids: Vec<i64> = tx
+                    .query(sql::LOCK_CANCEL_FILES, &[&job.job_id, &CANCEL_CHUNK])
+                    .map_err(postgres_err)?
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                if !ids.is_empty() {
+                    tx.execute(sql::RETIRE_FILES, &[&ids])
+                        .map_err(postgres_err)?;
+                }
+                if tx
+                    .query_opt(sql::EXCLUSIVE_WORK, &[&job.job_id])
+                    .map_err(postgres_err)?
+                    .is_some()
+                {
+                    tx.execute(
+                        sql::RECHECK_CANCEL,
+                        &[&job.job_id, &(ids.len() == CANCEL_CHUNK as usize)],
+                    )
+                    .map_err(postgres_err)?;
+                    return Ok(!ids.is_empty());
+                }
+                tx.execute(sql::FREEZE_CANCELED_TASKS, &[&job.job_id])
+                    .map_err(postgres_err)?;
+                job.state = TransferState::Canceled;
+            }
+            // Park before taking the totals snapshot. A concurrent change either
+            // appears in that snapshot or wakes the run after this transaction.
+            tx.execute(sql::PARK_SUMMARY, &[&job.job_id])
+                .map_err(postgres_err)?;
             let r = tx
                 .query_one(sql::RUN_TOTALS, &[&job.job_id])
                 .map_err(postgres_err)?;
@@ -488,17 +556,7 @@ impl PostgresTransferStore {
             let failed = read_u64(&r, 5)?;
             let pending = read_u64(&r, 6)?;
             let has_pages: bool = r.get(7);
-            if job.cancel_requested {
-                if tx
-                    .query_opt(sql::SOLO_IN_FLIGHT, &[&job.job_id])
-                    .map_err(postgres_err)?
-                    .is_none()
-                {
-                    tx.execute(sql::FREEZE_CANCELED_TASKS, &[&job.job_id])
-                        .map_err(postgres_err)?;
-                    job.state = TransferState::Canceled;
-                }
-            } else if !has_pages && pending == 0 {
+            if !job.cancel_requested && !has_pages && pending == 0 {
                 job.state = if failed == 0 {
                     TransferState::Completed
                 } else if job.summary.loaded_files + job.summary.skipped_files > 0 {
@@ -518,8 +576,6 @@ impl PostgresTransferStore {
                 job.summary.update_time = job.updated_at;
                 update_job(tx, &job)?;
             }
-            tx.execute(sql::NEXT_CHECK, &[&job.job_id])
-                .map_err(postgres_err)?;
             Ok(changed)
         })
     }

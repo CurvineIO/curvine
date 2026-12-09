@@ -66,6 +66,8 @@ pub trait LoadBatchStore: Send + Sync {
         cold: bool,
     ) -> FsResult<TransferJobRecord>;
     fn advance(&self, max_jobs: u64) -> FsResult<bool>;
+    /// Stable file job ID, Worker ID and Worker session for each cancellation RPC.
+    fn claim_cancellations(&self, limit: usize) -> FsResult<Vec<(String, u32, String)>>;
     fn claim(&self, lease_ms: i64, max_attempts: usize, limit: usize) -> FsResult<Vec<BatchFile>>;
     fn renew_preparation(&self, id: i64, attempt: u64, lease_ms: i64) -> FsResult<bool>;
     fn start_file(
