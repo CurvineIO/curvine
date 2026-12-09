@@ -3231,17 +3231,43 @@ impl MasterFilesystem {
                 false
             }
         };
-        // Both scans run in apply-sized chunks, the namespace guard released
-        // between them: an incremental report has no size cap, and one guard
-        // across N prefix scans would stall every namespace writer.
+        let workers_holding = |fs_dir: &FsDir, ids: &[i64]| -> HashSet<i64> {
+            match fs_dir.store.get_block_locations_many(ids.iter().copied()) {
+                Ok(locations) => ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        locations.get(id).is_some_and(|locations| {
+                            locations
+                                .iter()
+                                .any(|location| location.worker_id == list.worker_id)
+                        })
+                    })
+                    .collect(),
+                Err(e) => {
+                    warn!(
+                        "block_report batched quarantine location read failed: {}; retrying each block",
+                        e
+                    );
+                    ids.iter()
+                        .copied()
+                        .filter(|id| worker_holds(fs_dir, *id))
+                        .collect()
+                }
+            }
+        };
+        // Both scans run in apply-sized chunks, with one shared RocksDB iterator
+        // and the namespace guard released between chunks. An incremental report
+        // has no size cap, and one guard across all candidates would stall writers.
         let was_location: Vec<i64> = quarantine_candidates
             .chunks(Self::BLOCK_REPORT_WRITE_CHUNK)
             .flat_map(|chunk| {
                 let fs_dir = self.fs_dir.read();
+                let holding = workers_holding(&fs_dir, chunk);
                 chunk
                     .iter()
                     .copied()
-                    .filter(|id| worker_holds(&fs_dir, *id))
+                    .filter(|id| holding.contains(id))
                     .collect::<Vec<_>>()
             })
             .collect();
@@ -3284,10 +3310,11 @@ impl MasterFilesystem {
             .chunks(Self::BLOCK_REPORT_WRITE_CHUNK)
             .flat_map(|chunk| {
                 let fs_dir = self.fs_dir.read();
+                let holding = workers_holding(&fs_dir, chunk);
                 chunk
                     .iter()
                     .copied()
-                    .filter(|id| !worker_holds(&fs_dir, *id))
+                    .filter(|id| !holding.contains(id))
                     .collect::<Vec<_>>()
             })
             .collect();
