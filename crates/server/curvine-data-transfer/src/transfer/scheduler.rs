@@ -187,33 +187,35 @@ impl SchedulerRun {
     }
 }
 
-// Both loops belong to the same scheduler generation. Shutdown drains both
-// current ticks, including dispatched Worker RPCs, before reporting exit.
-async fn run_batch_loops<M, D>(
+async fn run_batch_loop<F: std::future::Future<Output = FsResult<bool>>>(
     stop: &AtomicBool,
-    maintain: impl FnMut() -> M,
-    dispatch: impl FnMut() -> D,
-) where
-    M: std::future::Future<Output = FsResult<bool>>,
-    D: std::future::Future<Output = FsResult<bool>>,
-{
-    async fn run<F: std::future::Future<Output = FsResult<bool>>>(
-        stop: &AtomicBool,
-        mut tick: impl FnMut() -> F,
-    ) {
-        while !stop.load(Ordering::Relaxed) {
-            match tick().await {
-                Ok(true) => tokio::task::yield_now().await,
-                result => {
-                    if let Err(err) = result {
-                        warn!("batch Load tick failed: {}", err);
-                    }
-                    tokio::time::sleep(SCHEDULER_TICK_INTERVAL).await;
+    mut tick: impl FnMut() -> F,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        match tick().await {
+            Ok(true) => tokio::task::yield_now().await,
+            result => {
+                if let Err(err) = result {
+                    warn!("batch Load tick failed: {}", err);
                 }
+                tokio::time::sleep(SCHEDULER_TICK_INTERVAL).await;
             }
         }
     }
-    tokio::join!(run(stop, maintain), run(stop, dispatch));
+}
+
+// A synchronous store call blocks its entire task. Give each loop its own task
+// and drain both current ticks before reporting this generation's exit.
+async fn run_batch_loops(
+    maintain: impl std::future::Future<Output = ()> + Send + 'static,
+    dispatch: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let (maintenance, dispatch) = tokio::join!(tokio::spawn(maintain), tokio::spawn(dispatch));
+    for result in [maintenance, dispatch] {
+        if let Err(err) = result {
+            error!("batch Load scheduler task failed: {}", err);
+        }
+    }
 }
 
 impl<S> TransferScheduler<S>
@@ -271,10 +273,13 @@ where
             let stop = stop.clone();
             let done = completion.clone();
             rt.spawn(async move {
+                let maintenance = scheduler.clone();
+                let maintenance_stop = stop.clone();
                 run_batch_loops(
-                    &stop,
-                    || scheduler.maintain_batches(),
-                    || scheduler.dispatch_batches(),
+                    async move {
+                        run_batch_loop(&maintenance_stop, || maintenance.maintain_batches()).await
+                    },
+                    async move { run_batch_loop(&stop, || scheduler.dispatch_batches()).await },
                 )
                 .await;
                 done.worker_exited();
@@ -2766,37 +2771,98 @@ mod tests {
         assert!(!planning_should_continue(TransferState::Running, false));
     }
 
-    #[tokio::test]
-    async fn batch_maintenance_progresses_during_dispatch_and_shutdown_drains_it() {
-        use tokio::sync::Notify;
-        let stop = AtomicBool::new(false);
-        let dispatched = Notify::new();
-        let maintained = Notify::new();
-        let release = Notify::new();
-        let run = super::run_batch_loops(
-            &stop,
-            || async {
-                dispatched.notified().await;
-                stop.store(true, Ordering::Relaxed);
-                maintained.notify_one();
-                Ok(true)
-            },
-            || async {
-                dispatched.notify_one();
-                release.notified().await;
-                Ok(true)
-            },
-        );
-        tokio::pin!(run);
-        tokio::select! {
-            _ = &mut run => panic!("scheduler exited with a dispatch in flight"),
-            _ = maintained.notified() => {},
-            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("dispatch stalled maintenance"),
-        }
-        release.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), run)
-            .await
+    #[test]
+    fn blocked_batch_store_allows_lease_renewal_and_shutdown_drains_both_loops() {
+        use tokio::sync::{oneshot, Notify};
+
+        let scheduler = test_scheduler(Arc::new(MemoryTransferStore::new()));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
             .unwrap();
+        rt.block_on(async {
+            for release_maintenance_first in [true, false] {
+                let stop = Arc::new(AtomicBool::new(false));
+                let preparing = Arc::new(Notify::new());
+                let blocked = Arc::new(Notify::new());
+                let renewed = Arc::new(Notify::new());
+                let (release_store, store_gate) = crossbeam::channel::bounded(1);
+                let release_dispatch = Arc::new(Notify::new());
+                let (maintenance_done, mut maintenance_exit) = oneshot::channel();
+                let (dispatch_done, mut dispatch_exit) = oneshot::channel();
+                let deadline = Duration::from_secs(5);
+
+                let maintenance = {
+                    let (stop, preparing, blocked) =
+                        (stop.clone(), preparing.clone(), blocked.clone());
+                    let scheduler = scheduler.clone();
+                    async move {
+                        run_batch_loop(&stop, || async {
+                            preparing.notified().await;
+                            scheduler.store_call(|| {
+                                blocked.notify_one();
+                                store_gate
+                                    .recv_timeout(deadline)
+                                    .expect("store call never released");
+                                Ok(true)
+                            })
+                        })
+                        .await;
+                        maintenance_done.send(()).unwrap();
+                    }
+                };
+                let dispatch = {
+                    let (stop, renewed) = (stop.clone(), renewed.clone());
+                    let dispatch_gate = release_dispatch.clone();
+                    async move {
+                        run_batch_loop(&stop, || async {
+                            preparing.notify_one();
+                            blocked.notified().await;
+                            let prepare = async {
+                                dispatch_gate.notified().await;
+                                Ok(Some(()))
+                            };
+                            prepare_with_lease(prepare, Duration::from_millis(30), || {
+                                renewed.notify_one();
+                                Ok(true)
+                            })
+                            .await?;
+                            Ok(true)
+                        })
+                        .await;
+                        dispatch_done.send(()).unwrap();
+                    }
+                };
+                let mut run = tokio::spawn(run_batch_loops(maintenance, dispatch));
+                tokio::time::timeout(deadline, renewed.notified())
+                    .await
+                    .expect("blocked store stalled lease renewal");
+                stop.store(true, Ordering::Relaxed);
+                if release_maintenance_first {
+                    release_store.send(()).unwrap();
+                    tokio::time::timeout(deadline, &mut maintenance_exit)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(tokio::time::timeout(Duration::from_millis(30), &mut run)
+                        .await
+                        .is_err());
+                    release_dispatch.notify_one();
+                } else {
+                    release_dispatch.notify_one();
+                    tokio::time::timeout(deadline, &mut dispatch_exit)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(tokio::time::timeout(Duration::from_millis(30), &mut run)
+                        .await
+                        .is_err());
+                    release_store.send(()).unwrap();
+                }
+                tokio::time::timeout(deadline, run).await.unwrap().unwrap();
+            }
+        });
     }
 
     #[tokio::test]
