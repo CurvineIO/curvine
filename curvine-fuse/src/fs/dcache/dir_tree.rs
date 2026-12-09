@@ -191,6 +191,89 @@ impl DirTree {
         }
     }
 
+    /// Remove any stale `(old_parent, old_name)` or residual multi-link dentries
+    /// pointing to `ino` before placing it at a single-link `(parent, name)`
+    /// destination.
+    fn clear_stale_links_for_move(&mut self, ino: u64, old_parent: u64, old_name: &str) {
+        if self.get_ino(old_parent, Some(old_name)) == Some(ino) {
+            if let Ok(old_dir) = self.get_dir_mut_check(old_parent) {
+                old_dir.remove_child(old_name);
+            }
+            if let Some(inode) = self.get_inode_mut(ino, None) {
+                inode.sub_ref(1);
+            }
+        }
+
+        // Common single-dentry rename reaches ref_ctr == 0 above; only scan if
+        // extra stale dentries (e.g. unlinked former hardlinks) remain.
+        if self.get_inode(ino, None).is_some_and(|i| i.ref_ctr > 0) {
+            for p_inode in self.inodes.values_mut() {
+                if let Some(dir) = p_inode.dir.as_mut() {
+                    dir.children.retain(|_, &mut child_ino| child_ino != ino);
+                }
+            }
+            if let Some(inode) = self.get_inode_mut(ino, None) {
+                inode.ref_ctr = 0;
+            }
+        }
+    }
+
+    /// Detach a stale `(parent, name) -> expected_ino` dentry when the backend
+    /// has removed or replaced it, without inserting a negative tombstone.
+    /// Returns `true` when the dentry was removed.
+    pub fn detach_stale_entry(
+        &mut self,
+        parent: u64,
+        name: &str,
+        expected_ino: u64,
+        has_open_handle: impl Fn(u64) -> bool,
+    ) -> bool {
+        if self.get_ino(parent, Some(name)) != Some(expected_ino) {
+            return false;
+        }
+        let (skip, was_canonical, has_children) = {
+            let Some(inode) = self.inodes.get(&expected_ino) else {
+                return false;
+            };
+            let has_children = inode
+                .dir
+                .as_ref()
+                .is_some_and(|dir| !dir.children.is_empty());
+            (
+                inode.is_dirty() || inode.mark_delete,
+                inode.parent == parent && inode.name == name,
+                has_children,
+            )
+        };
+        if skip {
+            return false;
+        }
+
+        if let Ok(dir) = self.get_dir_mut_check(parent) {
+            dir.remove_child(name);
+        }
+
+        let (should_remove, remaining_refs) = {
+            let Some(inode) = self.inodes.get_mut(&expected_ino) else {
+                return true;
+            };
+            inode.sub_ref(1);
+            inode.sub_link(1);
+            inode.invalid_cache();
+            (inode.should_unref(), inode.ref_ctr)
+        };
+
+        if remaining_refs > 0 && was_canonical {
+            self.repoint_to_surviving_link(expected_ino);
+        }
+
+        if should_remove && !has_children && !has_open_handle(expected_ino) {
+            self.remove_inode(expected_ino);
+        }
+
+        true
+    }
+
     // LOOKUP: create inode and parent directory entry as needed.
     // Materializes the child into the dcache (local dentry ref, taken
     // regardless). `bump_kref` controls the kernel lookup ref (n_lookup += 1):
@@ -208,6 +291,17 @@ impl DirTree {
         status: FileStatus,
         bump_kref: bool,
     ) -> FuseResult<&mut Inode> {
+        self.lookup_with_open_check(parent, name, status, bump_kref, |_| false)
+    }
+
+    pub fn lookup_with_open_check(
+        &mut self,
+        parent: u64,
+        name: &str,
+        status: FileStatus,
+        bump_kref: bool,
+        has_open_handle: impl Fn(u64) -> bool,
+    ) -> FuseResult<&mut Inode> {
         Self::validate_backend_id(status.id)?;
         // Resolve the parent directory before any mutation. `lookup` bumps `n_lookup` for the
         // child, and callers that batch lookups (READDIRPLUS) bail out on the first error: a
@@ -216,64 +310,116 @@ impl DirTree {
         // this function infallible, so a failed lookup does not mutate the tree at all.
         self.get_dir_mut_check(parent)?;
 
-        let ino = match self.get_inode_mut(parent, Some(name)) {
-            Some(inode) => {
-                // Path A: same (parent, name) dentry already cached.
-                if inode.is_deleted() {
+        // Real master directories (`is_dir`) and single-link regular files (`nlink == 1`)
+        // have at most one namespace entry; synthetic unit fixtures (`nlink == 0`) and
+        // multi-link regular hardlinks (`nlink > 1`) retain multiple dentries.
+        let single_link_entry = status.is_dir || status.nlink == 1;
+
+        let path_a_ino = self.get_ino(parent, Some(name));
+
+        if let Some(old_ino) = path_a_ino {
+            let (is_deleted, is_dirty, replaced) = {
+                let inode = self.get_inode_check(old_ino, None)?;
+                let replaced = !inode.is_dirty()
+                    && status.id > FUSE_ROOT_ID as i64
+                    && inode.master_id.is_some_and(|mid| mid != status.id);
+                (inode.is_deleted(), inode.is_dirty(), replaced)
+            };
+
+            if is_deleted {
+                return err_fuse!(
+                    libc::ENOENT,
+                    "inode {} marked for deletion, suppress lookup revive",
+                    old_ino
+                );
+            }
+
+            if replaced && !self.detach_stale_entry(parent, name, old_ino, &has_open_handle) {
+                return err_fuse!(libc::EBUSY, "cannot replace protected inode {}", old_ino);
+            }
+            if !replaced {
+                let (prev_parent, prev_name, ref_ctr) = {
+                    let inode = self.get_inode_mut_check(old_ino, None)?;
+                    let info = (inode.parent, inode.name.clone(), inode.ref_ctr);
+                    if bump_kref {
+                        inode.add_lookup(1);
+                    }
+                    inode.update_status(status);
+                    info
+                };
+
+                if single_link_entry
+                    && !is_dirty
+                    && (ref_ctr > 1 || prev_parent != parent || prev_name != name)
+                {
+                    self.clear_stale_links_for_move(old_ino, prev_parent, &prev_name);
+                    let inode = self.get_inode_mut_check(old_ino, None)?;
+                    inode.add_ref(1);
+                    inode.parent = parent;
+                    inode.name = name.to_owned();
+                }
+
+                let dir = self.get_dir_mut_check(parent)?;
+                dir.add_child(name.to_owned(), old_ino);
+                return self.get_inode_mut_check(old_ino, None);
+            }
+        }
+
+        // Resolve by server-id without holding a borrow across mutation.
+        let existing_ino = if status.id > FUSE_ROOT_ID as i64 {
+            self.get_inode(status.id as u64, None)
+                .filter(|inode| !inode.master_id.is_some_and(|mid| mid != status.id))
+                .map(|i| i.ino)
+        } else {
+            None
+        };
+
+        let ino = match existing_ino {
+            Some(ino) => {
+                let (is_deleted, is_dirty, prev_parent, prev_name) = {
+                    let inode = self.get_inode_check(ino, None)?;
+                    (
+                        inode.is_deleted(),
+                        inode.is_dirty(),
+                        inode.parent,
+                        inode.name.clone(),
+                    )
+                };
+                if is_deleted {
                     return err_fuse!(
                         libc::ENOENT,
                         "inode {} marked for deletion, suppress lookup revive",
-                        inode.ino
+                        ino
                     );
                 }
 
+                let reconcile_move = single_link_entry && !is_dirty;
+                if reconcile_move && (prev_parent != parent || prev_name != name) {
+                    self.clear_stale_links_for_move(ino, prev_parent, &prev_name);
+                }
+
+                let inode = self.get_inode_mut_check(ino, None)?;
                 if bump_kref {
                     inode.add_lookup(1);
                 }
+                if !reconcile_move || inode.ref_ctr == 0 {
+                    inode.add_ref(1);
+                }
                 inode.update_status(status);
-                inode.ino
+                inode.parent = parent;
+                inode.name = name.to_owned();
+                ino
             }
 
+            // Path C: brand-new inode.
             None => {
-                // Resolve by server-id without holding a borrow across mutation.
-                let existing_ino = if status.id > FUSE_ROOT_ID as i64 {
-                    self.get_inode(status.id as u64, None).map(|i| i.ino)
-                } else {
-                    None
-                };
-
-                match existing_ino {
-                    Some(ino) => {
-                        // Cached inode: update lookup/ref/path without reinserting.
-                        let inode = self.get_inode_mut_check(ino, None)?;
-                        if inode.is_deleted() {
-                            return err_fuse!(
-                                libc::ENOENT,
-                                "inode {} marked for deletion, suppress lookup revive",
-                                inode.ino
-                            );
-                        }
-                        if bump_kref {
-                            inode.add_lookup(1);
-                        }
-                        inode.add_ref(1);
-                        inode.update_status(status);
-                        inode.parent = parent;
-                        inode.name = name.to_owned();
-                        ino
-                    }
-
-                    // Path C: brand-new inode.
-                    None => {
-                        let ino = self.next_id(status.id)?;
-                        // Real LOOKUP / READDIRPLUS take a kernel lookup ref
-                        // (n_lookup=1); plain READDIR takes none (n_lookup=0).
-                        let n_lookup = if bump_kref { 1 } else { 0 };
-                        let inode = Inode::with_status(ino, parent, name, status, n_lookup);
-                        self.inodes.insert(ino, inode);
-                        ino
-                    }
-                }
+                let ino = self.next_id(status.id)?;
+                // Real LOOKUP / READDIRPLUS take a kernel lookup ref
+                // (n_lookup=1); plain READDIR takes none (n_lookup=0).
+                let n_lookup = if bump_kref { 1 } else { 0 };
+                let inode = Inode::with_status(ino, parent, name, status, n_lookup);
+                self.inodes.insert(ino, inode);
+                ino
             }
         };
 
@@ -1849,5 +1995,167 @@ mod test {
                 .id,
             12_345
         );
+    }
+
+    fn single_file_st(name: &str, id: i64) -> FileStatus {
+        FileStatus {
+            is_dir: false,
+            nlink: 1,
+            name: name.to_string(),
+            id,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lookup_single_link_move_removes_stale_parent_dentry() {
+        let mut t = DirTree::default();
+        let a = t
+            .lookup(FUSE_ROOT_ID, "A", dir_st("A", 700), true)
+            .unwrap()
+            .ino;
+        let b = t
+            .lookup(FUSE_ROOT_ID, "B", dir_st("B", 701), true)
+            .unwrap()
+            .ino;
+        let f = t
+            .lookup(a, "f", single_file_st("f", 702), true)
+            .unwrap()
+            .ino;
+        assert_eq!(t.get_inode_check(f, None).unwrap().ref_ctr, 1);
+
+        // External mount moved A/f -> B/f; looking up B/f must drop A/f instead of aliasing.
+        t.lookup(b, "f", single_file_st("f", 702), true).unwrap();
+        assert!(t.get_ino(a, Some("f")).is_none());
+        assert_eq!(t.get_ino(b, Some("f")), Some(f));
+        let inode = t.get_inode_check(f, None).unwrap();
+        assert_eq!(inode.parent, b);
+        assert_eq!(inode.name, "f");
+        assert_eq!(inode.ref_ctr, 1);
+        assert_eq!(inode.n_lookup(), 2);
+        assert_eq!(t.try_get_path(f, None).unwrap().full_path(), "/B/f");
+
+        // Subsequent rename back B/f -> A/f must update canonical path (not hit no-op alias).
+        t.rename(b, "f", a, "f").unwrap();
+        assert!(t.get_ino(b, Some("f")).is_none());
+        assert_eq!(t.get_ino(a, Some("f")), Some(f));
+        assert_eq!(t.try_get_path(f, None).unwrap().full_path(), "/A/f");
+    }
+
+    #[test]
+    fn lookup_does_not_remove_dirty_inode_dentry() {
+        let mut t = DirTree::default();
+        let ino = t
+            .lookup(FUSE_ROOT_ID, "old", single_file_st("old", 703), true)
+            .unwrap()
+            .ino;
+        t.get_inode_mut(ino, None).unwrap().mark_dirty().unwrap();
+
+        t.lookup(FUSE_ROOT_ID, "new", single_file_st("new", 703), true)
+            .unwrap();
+
+        assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("old")), Some(ino));
+        assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("new")), Some(ino));
+        assert_eq!(t.get_inode_check(ino, None).unwrap().ref_ctr, 2);
+    }
+
+    #[test]
+    fn lookup_single_link_dir_move_keeps_children_and_updates_path() {
+        let mut t = DirTree::default();
+        let a = t
+            .lookup(FUSE_ROOT_ID, "A", dir_st("A", 710), true)
+            .unwrap()
+            .ino;
+        let b = t
+            .lookup(FUSE_ROOT_ID, "B", dir_st("B", 711), true)
+            .unwrap()
+            .ino;
+        let sub = t.lookup(a, "sub", dir_st("sub", 712), true).unwrap().ino;
+        let child = t
+            .lookup(sub, "child", single_file_st("child", 713), true)
+            .unwrap()
+            .ino;
+
+        t.lookup(b, "sub", dir_st("sub", 712), true).unwrap();
+        assert!(t.get_ino(a, Some("sub")).is_none());
+        assert_eq!(t.get_ino(b, Some("sub")), Some(sub));
+        assert_eq!(t.get_inode_check(sub, None).unwrap().ref_ctr, 1);
+        assert_eq!(
+            t.try_get_path(child, None).unwrap().full_path(),
+            "/B/sub/child"
+        );
+    }
+
+    #[test]
+    fn lookup_replaces_stale_dentry_on_master_id_change() {
+        let mut t = DirTree::default();
+        let d = t
+            .lookup(FUSE_ROOT_ID, "D", dir_st("D", 720), true)
+            .unwrap()
+            .ino;
+
+        // Case 1: unpinned old inode (`forget` balanced) is reclaimed immediately when replaced.
+        let old = t
+            .lookup(d, "f", single_file_st("f", 721), true)
+            .unwrap()
+            .ino;
+        t.forget(old, 1).unwrap();
+        let new_ino = t
+            .lookup(d, "f", single_file_st("f", 722), true)
+            .unwrap()
+            .ino;
+        assert_eq!(new_ino, 722);
+        assert_eq!(t.get_ino(d, Some("f")), Some(722));
+        assert!(t.get_inode(old, None).is_none());
+
+        // Case 2: open-handle old inode stays in dcache as unlinked while d/f binds to replacement.
+        let pinned = t
+            .lookup(d, "pinned", single_file_st("pinned", 723), true)
+            .unwrap()
+            .ino;
+        t.forget(pinned, 1).unwrap();
+        let next = t
+            .lookup_with_open_check(d, "pinned", single_file_st("pinned", 724), true, |ino| {
+                ino == pinned
+            })
+            .unwrap()
+            .ino;
+        assert_eq!(next, 724);
+        assert_eq!(t.get_ino(d, Some("pinned")), Some(724));
+        let old_inode = t.get_inode_check(pinned, None).unwrap();
+        assert!(old_inode.is_unlinked());
+        assert_eq!(old_inode.status.nlink, 0);
+    }
+
+    #[test]
+    fn detach_stale_entry_handles_guards_and_hardlinks() {
+        let mut t = DirTree::default();
+        let h = t
+            .lookup(FUSE_ROOT_ID, "h1", single_file_st("h1", 730), true)
+            .unwrap()
+            .ino;
+        let mut link2 = single_file_st("h2", 730);
+        link2.nlink = 2;
+        t.lookup(FUSE_ROOT_ID, "h2", link2, true).unwrap();
+        assert_eq!(t.get_inode_check(h, None).unwrap().ref_ctr, 2);
+
+        // Wrong expected_ino must be ignored.
+        assert!(!t.detach_stale_entry(FUSE_ROOT_ID, "h2", h + 1, |_| false));
+        // Detaching canonical entry repoints to surviving link h1.
+        assert!(t.detach_stale_entry(FUSE_ROOT_ID, "h2", h, |_| false));
+        assert!(t.get_ino(FUSE_ROOT_ID, Some("h2")).is_none());
+        let surviving = t.get_inode_check(h, None).unwrap();
+        assert_eq!(surviving.ref_ctr, 1);
+        assert_eq!(surviving.name, "h1");
+        assert!(t.check_deleted_child(FUSE_ROOT_ID, Some("h2")).is_ok());
+
+        // Dirty entries are never detached.
+        let dirty = t
+            .lookup(FUSE_ROOT_ID, "dirty", single_file_st("dirty", 731), true)
+            .unwrap()
+            .ino;
+        t.get_inode_mut(dirty, None).unwrap().mark_dirty().unwrap();
+        assert!(!t.detach_stale_entry(FUSE_ROOT_ID, "dirty", dirty, |_| false));
+        assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("dirty")), Some(dirty));
     }
 }

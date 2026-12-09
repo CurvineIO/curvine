@@ -534,11 +534,12 @@ impl CurvineFileSystem {
                 // (kernel returns names only, no lookup count, no FORGET).
                 // `lookup` fails before it bumps that ref (see `DirTree::lookup`),
                 // so bailing out below cannot leave a ref the kernel never repays.
-                let inode = dir.lookup(
+                let inode = dir.lookup_with_open_check(
                     header.nodeid,
                     &entry.status.name,
                     entry.status.as_ref().clone(),
                     plus,
+                    |ino| self.state.has_open_handles(ino),
                 )?;
                 entry.attr.ino = inode.ino;
                 // A dirty inode keeps its local status; report that instead.
