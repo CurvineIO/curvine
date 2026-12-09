@@ -186,7 +186,7 @@ fn loads_run_under_the_cluster_wide_budget() {
         )
         .await;
         let status = transfer.concurrency(read()).await.unwrap();
-        assert!(status.enabled);
+        assert_eq!(status.enabled, Some(true));
         assert_eq!(status.target_bytes, Some(FILE_LEN as i64));
         assert_eq!(status.conflict, Some(false));
 

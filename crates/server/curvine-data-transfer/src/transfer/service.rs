@@ -629,37 +629,20 @@ where
         &self,
         req: SyncTransferWorkerRequest,
     ) -> FsResult<SyncTransferWorkerResponse> {
+        // Checked before anything else, so a service that runs no budget
+        // refuses a malformed report too instead of answering it.
+        let usage = worker_usage_from_proto(req)?;
         let Some(controller) = &self.concurrency else {
             // The worker is configured for a cluster-wide budget this service
             // does not run. Say so instead of handing out a made-up quota.
             return Ok(SyncTransferWorkerResponse {
-                managed: false,
+                managed: Some(false),
                 ..Default::default()
             });
         };
-        let grant = controller.sync(
-            WorkerUsage {
-                worker_id: req.worker_id,
-                session: req.worker_session_id,
-                seq: req.seq,
-                controller_id: req.controller_id.unwrap_or_default(),
-                quota_bytes: req.quota_bytes.unwrap_or(0),
-                used_bytes: req.used_bytes.unwrap_or(0),
-                queued_bytes: req.queued_bytes.unwrap_or(0),
-                peak_bytes: req.peak_bytes.unwrap_or(0),
-                max_task_bytes: req.max_task_bytes.unwrap_or(0),
-                completed_bytes_total: req.completed_bytes_total.unwrap_or(0),
-                released_bytes_total: req.released_bytes_total.unwrap_or(0),
-                released_tasks_total: req.released_tasks_total.unwrap_or(0),
-                used_streams: req.used_streams.unwrap_or(0),
-                queued_streams: req.queued_streams.unwrap_or(0),
-                max_task_streams: req.max_task_streams.unwrap_or(0),
-                congestion_errors_total: req.congestion_errors_total.unwrap_or(0),
-            },
-            Instant::now(),
-        );
+        let grant = controller.sync(usage, Instant::now());
         Ok(SyncTransferWorkerResponse {
-            managed: true,
+            managed: Some(true),
             controller_id: Some(grant.controller_id),
             quota_bytes: Some(grant.quota_bytes),
             quota_streams: Some(grant.quota_streams),
@@ -686,7 +669,7 @@ where
                 ));
             }
             return Ok(TransferConcurrencyResponse {
-                enabled: false,
+                enabled: Some(false),
                 ..Default::default()
             });
         };
@@ -709,7 +692,7 @@ where
         });
         let snapshot = controller.snapshot(Instant::now());
         Ok(TransferConcurrencyResponse {
-            enabled: true,
+            enabled: Some(true),
             controller_id: Some(snapshot.controller_id),
             target_bytes: Some(snapshot.target_bytes),
             granted_bytes: Some(snapshot.granted_bytes),
@@ -1161,6 +1144,36 @@ fn validate_protocol_version(protocol_version: Option<u32>) -> FsResult<()> {
         )));
     }
     Ok(())
+}
+
+/// A worker's report as the controller books it. `worker_id`,
+/// `worker_session_id` and `seq` are `optional` on the wire and mandatory
+/// here: a report without one is refused, never booked to worker 0, an empty
+/// session or sequence 0. Any other field the worker does not send counts as 0.
+fn worker_usage_from_proto(req: SyncTransferWorkerRequest) -> FsResult<WorkerUsage> {
+    let missing = |field: &str| {
+        FsError::invalid_argument(format!("SyncTransferWorkerRequest is missing {field}"))
+    };
+    Ok(WorkerUsage {
+        worker_id: req.worker_id.ok_or_else(|| missing("worker_id"))?,
+        session: req
+            .worker_session_id
+            .ok_or_else(|| missing("worker_session_id"))?,
+        seq: req.seq.ok_or_else(|| missing("seq"))?,
+        controller_id: req.controller_id.unwrap_or_default(),
+        quota_bytes: req.quota_bytes.unwrap_or(0),
+        used_bytes: req.used_bytes.unwrap_or(0),
+        queued_bytes: req.queued_bytes.unwrap_or(0),
+        peak_bytes: req.peak_bytes.unwrap_or(0),
+        max_task_bytes: req.max_task_bytes.unwrap_or(0),
+        completed_bytes_total: req.completed_bytes_total.unwrap_or(0),
+        released_bytes_total: req.released_bytes_total.unwrap_or(0),
+        released_tasks_total: req.released_tasks_total.unwrap_or(0),
+        used_streams: req.used_streams.unwrap_or(0),
+        queued_streams: req.queued_streams.unwrap_or(0),
+        max_task_streams: req.max_task_streams.unwrap_or(0),
+        congestion_errors_total: req.congestion_errors_total.unwrap_or(0),
+    })
 }
 
 fn bounded_page_size(page_size: Option<u32>) -> usize {

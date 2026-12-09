@@ -90,7 +90,7 @@ A dispatch decision reads the whole ledger: one core makes 16,000 to 20,000 of t
 
 A worker starts with its gates closed and opens them on the first answer from the service. A worker that has the section enabled while the service does not logs a warning and admits tasks without a budget: `worker_max_concurrent_tasks`, and the upper bound of `[job.adaptive_concurrency]` if that is enabled. It does not go back to probing on its own. A worker that cannot reach the service at all starts no task that crosses the egress, and keeps warning about it.
 
-When a worker loses contact with the transfer service it keeps its last quota and finishes what it has; after `quota_ttl` the service removes it from the ledger, returns its quota to the pool, and dispatches no controlled task to it until it syncs again.
+When a worker loses contact with the transfer service it keeps its last quota and finishes what it has; after `quota_ttl` the service removes it from the ledger, returns its quota to the pool, and dispatches no controlled task to it until it syncs again. A sync the service answers with an error, or with an answer that does not say whether it runs a budget, is a failed sync as well: the worker keeps its last quota and does not take such an answer as leave to run without a budget.
 
 ## Watching and adjusting
 

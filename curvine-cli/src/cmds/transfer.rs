@@ -408,19 +408,30 @@ impl TransferConcurrencyCommand {
             },
         };
         let response = handle_rpc_result(client.concurrency(request)).await;
-        if self.format == OutputFormat::Json {
-            println!("{}", serde_json::to_string_pretty(&response)?);
-            return Ok(());
-        }
-        print_concurrency(&response);
+        println!("{}", render_concurrency(self.format, &response)?);
         Ok(())
     }
 }
 
-fn print_concurrency(status: &TransferConcurrencyResponse) {
-    if !status.enabled {
-        println!("transfer.global_adaptive_concurrency is not enabled: workers admit tasks on their own.");
-        return;
+/// What `cv transfer concurrency` prints for the service's answer. `enabled`
+/// is `optional` on the wire and mandatory here: an answer without it is an
+/// error in either format, never a budget that is switched off.
+fn render_concurrency(
+    format: OutputFormat,
+    status: &TransferConcurrencyResponse,
+) -> CommonResult<String> {
+    let Some(enabled) = status.enabled else {
+        return err_box!("TransferConcurrencyResponse is missing enabled");
+    };
+    if format == OutputFormat::Json {
+        return Ok(serde_json::to_string_pretty(status)?);
+    }
+    Ok(concurrency_table(enabled, status))
+}
+
+fn concurrency_table(enabled: bool, status: &TransferConcurrencyResponse) -> String {
+    if !enabled {
+        return "transfer.global_adaptive_concurrency is not enabled: workers admit tasks on their own.".to_string();
     }
     let bytes = |value: Option<i64>| bytes_to_string(value.unwrap_or(0));
     let rate = |value: Option<u64>| match value.unwrap_or(0) {
@@ -494,7 +505,7 @@ fn print_concurrency(status: &TransferConcurrencyResponse) {
     for (field, value) in rows {
         table.add_row([field.to_string(), value]);
     }
-    println!("{table}");
+    table.to_string()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1011,5 +1022,31 @@ fn task_state_name(state: i32) -> &'static str {
         5 => "Canceled",
         6 => "Stale",
         _ => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_budget_answer_without_enabled_is_an_error_not_a_disabled_budget() {
+        let answer = |enabled| TransferConcurrencyResponse {
+            enabled,
+            ..Default::default()
+        };
+        for format in [OutputFormat::Table, OutputFormat::Json] {
+            let err = render_concurrency(format, &answer(None)).unwrap_err();
+            assert!(err.to_string().contains("missing enabled"), "{err}");
+        }
+
+        // A budget that is switched off is said to be, in both formats.
+        let off = render_concurrency(OutputFormat::Table, &answer(Some(false))).unwrap();
+        assert!(off.contains("is not enabled"), "{off}");
+        let on = render_concurrency(OutputFormat::Table, &answer(Some(true))).unwrap();
+        assert!(!on.contains("is not enabled"), "{on}");
+        let json = render_concurrency(OutputFormat::Json, &answer(Some(false))).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json["enabled"], serde_json::json!(false));
     }
 }

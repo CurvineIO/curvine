@@ -13,17 +13,20 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::time::Instant;
 
+use curvine_error::FsError;
 use curvine_model::{
     FileStatus, StoragePolicy, StorageState, StorageType, TransferKind, TransferState, TtlAction,
 };
-use curvine_proto::SubmitTransferRequest;
+use curvine_proto::{SubmitTransferRequest, SyncTransferWorkerRequest, TransferConcurrencyRequest};
 
 use super::service::{
     auto_repair_eligible, auto_repair_in_cooldown, cv_cache_target_needs_repair,
     AUTO_REPAIR_COOLDOWN_MS,
 };
 use super::{MemoryTransferStore, TransferService};
+use crate::concurrency::{ConcurrencyController, ControllerConf};
 
 fn load_submit_request(client_request_id: &str) -> SubmitTransferRequest {
     SubmitTransferRequest {
@@ -355,4 +358,85 @@ fn planned_totals_and_completed_files_land_in_the_job_summary() {
     assert_eq!(job.summary.total_size, 100);
     assert_eq!(job.summary.loaded_files, 1);
     assert_eq!(job.summary.loaded_size, 100);
+}
+
+fn service_without_budget() -> TransferService<MemoryTransferStore> {
+    TransferService::new(Arc::new(MemoryTransferStore::new()))
+}
+
+fn service_with_budget() -> (
+    Arc<ConcurrencyController>,
+    TransferService<MemoryTransferStore>,
+) {
+    let controller = Arc::new(ConcurrencyController::new(
+        ControllerConf::default(),
+        "controller-1",
+        Instant::now(),
+    ));
+    let service = service_without_budget().with_concurrency(Some(controller.clone()));
+    (controller, service)
+}
+
+fn sync_report() -> SyncTransferWorkerRequest {
+    SyncTransferWorkerRequest {
+        worker_id: Some(7),
+        worker_session_id: Some("session-1".to_string()),
+        seq: Some(1),
+        ..Default::default()
+    }
+}
+
+/// `worker_id`, `worker_session_id` and `seq` are `optional` on the wire and
+/// mandatory to the service: a report without one is refused, by a service
+/// that runs no budget too, and reaches no ledger.
+#[test]
+fn a_worker_report_without_its_identity_is_refused() {
+    let (controller, with_budget) = service_with_budget();
+    let without_budget = service_without_budget();
+
+    type Strip = fn(&mut SyncTransferWorkerRequest);
+    let cases: [(&str, Strip); 3] = [
+        ("worker_id", |report| report.worker_id = None),
+        ("worker_session_id", |report| {
+            report.worker_session_id = None
+        }),
+        ("seq", |report| report.seq = None),
+    ];
+    for (field, strip) in cases {
+        let mut report = sync_report();
+        strip(&mut report);
+        for service in [&with_budget, &without_budget] {
+            let err = service.sync_worker(report.clone()).unwrap_err();
+            assert!(matches!(err, FsError::InvalidArgument(_)), "{field}: {err}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("SyncTransferWorkerRequest is missing {field}")),
+                "{field}: {err}"
+            );
+        }
+    }
+    assert_eq!(controller.snapshot(Instant::now()).workers, 0);
+
+    // The same report with its identity is booked and answered.
+    let answer = with_budget.sync_worker(sync_report()).unwrap();
+    assert_eq!(answer.managed, Some(true));
+    assert_eq!(controller.snapshot(Instant::now()).workers, 1);
+    let answer = without_budget.sync_worker(sync_report()).unwrap();
+    assert_eq!(answer.managed, Some(false));
+}
+
+/// Readers refuse a status without `enabled`, so the service sends it also
+/// when it is false. It is a boolean in the JSON of the REST API and of
+/// `cv transfer concurrency --format json`, which print this message.
+#[test]
+fn a_budget_status_always_says_whether_the_budget_is_on() {
+    let (_controller, with_budget) = service_with_budget();
+    for (service, enabled) in [(with_budget, true), (service_without_budget(), false)] {
+        let status = service
+            .concurrency_status(TransferConcurrencyRequest::default())
+            .unwrap();
+        assert_eq!(status.enabled, Some(enabled));
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["enabled"], serde_json::json!(enabled));
+    }
 }
