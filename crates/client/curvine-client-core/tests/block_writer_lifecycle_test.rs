@@ -502,3 +502,42 @@ fn remote_writer_retires_unfinished_and_malformed_opens() {
         next.cancel().await.unwrap();
     });
 }
+
+#[test]
+fn cancelled_remote_write_rejects_reuse_and_does_not_pool() {
+    let env = TestEnv::build(Some(RequestStatus::Running), true, false);
+    env.context.clone_runtime().block_on(async {
+        let mut writer = env.remote().await.unwrap();
+        let mut pending = Box::pin(writer.write(DataSlice::from_str("hello")));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                tokio::select! {
+                    result = &mut pending => panic!("withheld Running RPC completed: {result:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                }
+                if env
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .contains(&(0, RequestStatus::Running))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Running RPC must reach the server before cancellation");
+        drop(pending);
+
+        // InFlightGuard poisoned and closed the connection on cancellation.
+        assert!(writer.write(DataSlice::from_str("more")).await.is_err());
+        assert!(writer.complete().await.is_err());
+        assert!(writer.cancel().await.is_err());
+        drop(writer);
+
+        // The next remote writer must open a fresh TCP connection.
+        let mut next = env.remote().await.unwrap();
+        assert_eq!(env.requests(RequestStatus::Open), [0, 1]);
+        next.cancel().await.unwrap();
+    });
+}

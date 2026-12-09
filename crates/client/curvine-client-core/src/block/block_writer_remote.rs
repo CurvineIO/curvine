@@ -75,7 +75,7 @@ impl BlockWriterRemote {
         if block_size != write_context.block_size {
             if rollback_on_failure(&block, pos) {
                 let _ = client
-                    .write_commit(&block, pos, block_size, req_id, 1, true)
+                    .write_commit(&block, pos, block_size, req_id, 0, true)
                     .await;
             }
             return err_box!(
