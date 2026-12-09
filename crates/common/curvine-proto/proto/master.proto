@@ -544,26 +544,33 @@ message CreateLeaderSnapshotResponse {
     required uint64 cost_ms = 2;
 }
 
+// UFS replay status and skip (RpcCode UfsReplayStatus / UfsReplaySkip).
+//
+// Every field of these messages is `optional` or `repeated` on the wire. The
+// sender always sets the optional ones, except `UfsReplayOpProto.dst` and
+// `UfsReplayStatusProto.failing`, which are absent when they do not apply. The
+// receiver rejects a message without an always-set field instead of reading
+// the field as a default.
 message UfsReplayOpProto {
-    required string kind = 1;
-    required string path = 2;
+    optional string kind = 1;
+    optional string path = 2;
     // Rename destination.
     optional string dst = 3;
 }
 
 message UfsReplayFailingProto {
-    required uint64 index = 1;
-    required uint64 failures = 2;
-    required uint64 failing_for_ms = 3;
-    required string error = 4;
+    optional uint64 index = 1;
+    optional uint64 failures = 2;
+    optional uint64 failing_for_ms = 3;
+    optional string error = 4;
     repeated UfsReplayOpProto ops = 5;
 }
 
 message UfsReplayStatusProto {
-    required uint64 applied = 1;
-    required uint64 ufs_applied = 2;
-    required bool stalled = 3;
-    required bool is_leader = 4;
+    optional uint64 applied = 1;
+    optional uint64 ufs_applied = 2;
+    optional bool stalled = 3;
+    optional bool is_leader = 4;
     repeated uint64 skip_indexes = 5;
     optional UfsReplayFailingProto failing = 6;
 }
@@ -572,14 +579,15 @@ message UfsReplayStatusRequest {
 }
 
 message UfsReplayStatusResponse {
-    required UfsReplayStatusProto status = 1;
+    optional UfsReplayStatusProto status = 1;
 }
 
 message UfsReplaySkipRequest {
     // Journal indexes whose UFS side effects the replayer must not perform.
+    // The master rejects an empty list.
     repeated uint64 indexes = 1;
 }
 
 message UfsReplaySkipResponse {
-    required UfsReplayStatusProto status = 1;
+    optional UfsReplayStatusProto status = 1;
 }

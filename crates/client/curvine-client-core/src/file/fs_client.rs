@@ -1264,7 +1264,7 @@ impl FsClient {
         let rep: UfsReplayStatusResponse = self
             .rpc(RpcCode::UfsReplayStatus, UfsReplayStatusRequest {})
             .await?;
-        Ok(ProtoUtils::ufs_replay_status_from_pb(rep.status))
+        ProtoUtils::ufs_replay_status_from_pb(rep.status)
     }
 
     /// Registers journal indexes whose UFS side effects the active master's
@@ -1273,7 +1273,7 @@ impl FsClient {
         let rep: UfsReplaySkipResponse = self
             .rpc(RpcCode::UfsReplaySkip, UfsReplaySkipRequest { indexes })
             .await?;
-        Ok(ProtoUtils::ufs_replay_status_from_pb(rep.status))
+        ProtoUtils::ufs_replay_status_from_pb(rep.status)
     }
 
     pub async fn rpc<T, R>(&self, code: RpcCode, header: T) -> FsResult<R>
@@ -2098,6 +2098,44 @@ mod tests {
             assert!(matches!(error, FsError::FileNotFound(_)));
             assert_eq!(follower_state.counts.file_status.load(Ordering::SeqCst), 1);
             assert_eq!(leader_state.counts.file_status.load(Ordering::SeqCst), 0);
+        });
+
+        drop(keep_context_runtimes);
+        drop(runtime);
+    }
+
+    #[test]
+    fn ufs_replay_calls_refuse_a_response_without_a_status() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let keep_context_runtimes = Arc::new(Mutex::new(Vec::<
+            Arc<curvine_runtime::runtime::Runtime>,
+        >::new()));
+        let keep_context_runtimes_for_test = keep_context_runtimes.clone();
+
+        runtime.block_on(async move {
+            // The fake leader answers both codes with a successful empty body,
+            // which decodes as a response that carries no status.
+            let leader_addr = start_fake_rpc_server(FakeRpcState::new(FAKE_LEADER)).await;
+            let (context, context_runtime) = follower_route_context(false, 250, &leader_addr);
+            keep_context_runtimes_for_test
+                .lock()
+                .unwrap()
+                .push(context_runtime);
+            context
+                .connector
+                .reconcile_nodes(vec![peer(1, &leader_addr)])
+                .unwrap();
+            context.connector.change_leader(1);
+            let client = FsClient::new(context);
+
+            let error = client.ufs_replay_status().await.unwrap_err().to_string();
+            assert!(error.contains("field `status` is missing"), "{}", error);
+            let error = client
+                .ufs_replay_skip(vec![1])
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("field `status` is missing"), "{}", error);
         });
 
         drop(keep_context_runtimes);
