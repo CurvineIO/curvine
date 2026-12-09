@@ -277,11 +277,9 @@ pub trait TransferStore: Send + Sync + 'static {
 
     fn has_recoverable_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool>;
 
-    /// Aggregate summary of one run's task rows.
-    ///
-    /// The default walks the task table in pages. Stores with an aggregate
-    /// query override it so a million-task job does not move a million rows
-    /// out of the store. The scheduler's terminal transition reads
+    /// Summary of one run's task rows: per-state counts, byte totals and the
+    /// summary message. It walks the task table in pages, so its cost grows
+    /// with the run; the scheduler's terminal transition reads
     /// [`Self::task_outcome`] instead.
     fn task_summary(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskSummary> {
         let mut accumulator =
@@ -308,8 +306,8 @@ pub trait TransferStore: Send + Sync + 'static {
     /// The part of [`Self::task_summary`] the terminal transition needs, with
     /// the same values in every store.
     ///
-    /// The default projects the full summary. A store whose summary is too
-    /// slow for one store call on a huge job overrides it with a cheaper query.
+    /// The default projects the full summary. A store that can answer without
+    /// walking every task row overrides it.
     fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskOutcome> {
         self.task_summary(job_id, run_id).map(Into::into)
     }

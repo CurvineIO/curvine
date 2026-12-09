@@ -21,9 +21,9 @@ use crate::transfer::pg_compat::{GenericClient, Row, Transaction};
 use curvine_error::{FsError, FsResult};
 use curvine_model::{
     normalize_summary_message, StaleTaskAttempt, TaskAttemptStart, TransferJobRecord,
-    TransferLease, TransferListFilter, TransferPlanningProgress, TransferProgress, TransferState,
-    TransferStateUpdate, TransferTaskCounts, TransferTaskRecord, TransferTaskReport,
-    TransferTaskState, TransferTaskSummary, TransferTenantSummary,
+    TransferLease, TransferListFilter, TransferPlanningProgress, TransferState,
+    TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
+    TransferTenantSummary,
 };
 use native_tls::{Certificate, TlsConnector};
 use percent_encoding::percent_decode_str;
@@ -1824,93 +1824,9 @@ impl TransferStore for PostgresTransferStore {
             .map_err(postgres_err)
     }
 
-    /// One aggregate query instead of walking millions of task rows. It still
-    /// parses `record_json` of every row for the byte totals: 44-63 s measured
-    /// for a 6.7M-task job, longer than one call through `AsyncPostgresWorker`
-    /// may take. The scheduler's terminal transition therefore reads
-    /// `task_outcome`.
-    fn task_summary(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskSummary> {
-        let run_id = db_u64(run_id)?;
-        let now = curvine_runtime::common::LocalTime::mills() as i64;
-        let conn = self.conn()?;
-        let rows = conn
-            .query(
-                "select state, count(*),
-                        coalesce(sum((record_json::jsonb->'progress'->>'loaded_size')::bigint), 0)::bigint,
-                        coalesce(sum((record_json::jsonb->'progress'->>'total_size')::bigint), 0)::bigint
-                   from transfer_tasks
-                  where job_id = $1 and run_id = $2
-                  group by state",
-                &[&job_id, &run_id],
-            )
-            .map_err(postgres_err)?;
-        let mut summary = TransferTaskSummary {
-            progress: TransferProgress {
-                update_time: now,
-                ..Default::default()
-            },
-            counts: TransferTaskCounts::default(),
-            has_task: false,
-            has_failed: false,
-            all_completed: true,
-        };
-        for row in &rows {
-            let state: i32 = row.get(0);
-            let state = TransferTaskState::from(state);
-            let count: i64 = row.get(1);
-            let loaded: i64 = row.get(2);
-            let total: i64 = row.get(3);
-            if count == 0 {
-                continue;
-            }
-            summary.has_task = true;
-            summary.progress.loaded_size += loaded;
-            summary.progress.total_size += total;
-            match state {
-                TransferTaskState::Pending => summary.counts.pending = count as u64,
-                TransferTaskState::Running => summary.counts.running = count as u64,
-                TransferTaskState::Completed => {
-                    summary.counts.completed = count as u64;
-                    summary.counts.completed_size += loaded.max(0);
-                }
-                TransferTaskState::Failed => {
-                    summary.counts.failed = count as u64;
-                    summary.has_failed = true;
-                }
-                TransferTaskState::Canceled => summary.counts.canceled = count as u64,
-                TransferTaskState::Stale => summary.counts.stale = count as u64,
-            }
-            if state != TransferTaskState::Completed {
-                summary.all_completed = false;
-            }
-        }
-        if summary.counts.failed > 0 {
-            summary.progress.message =
-                failed_tasks_message(&conn, job_id, run_id, summary.counts.failed)?;
-        } else {
-            let last_message = conn
-                .query_opt(
-                    "select coalesce(record_json::jsonb->'progress'->>'message', '')
-                       from transfer_tasks
-                      where job_id = $1 and run_id = $2
-                        and coalesce(record_json::jsonb->'progress'->>'message', '') <> ''
-                      order by task_id desc
-                      limit 1",
-                    &[&job_id, &run_id],
-                )
-                .map_err(postgres_err)?
-                .map(|row| {
-                    let message: String = row.get(0);
-                    message
-                });
-            summary.progress.message = last_message.unwrap_or_default();
-        }
-        Ok(summary)
-    }
-
     /// Counts come from the `(job_id, run_id, state)` index and only failed
-    /// rows are parsed for the message, so no statement parses every task
-    /// record.
+    /// rows are parsed for the message, so a multi-million-task run is not
+    /// read row by row.
     fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskOutcome> {
         let run_id = db_u64(run_id)?;
         let conn = self.conn()?;

@@ -485,15 +485,6 @@ impl TransferStore for AsyncPostgresWorker {
         self.call(move |store| store.has_recoverable_tasks(&job_id, run_id))
     }
 
-    fn task_summary(
-        &self,
-        job_id: &str,
-        run_id: u64,
-    ) -> FsResult<curvine_model::TransferTaskSummary> {
-        let job_id = job_id.to_owned();
-        self.call(move |store| store.task_summary(&job_id, run_id))
-    }
-
     fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<super::TransferTaskOutcome> {
         let job_id = job_id.to_owned();
         self.call(move |store| store.task_outcome(&job_id, run_id))

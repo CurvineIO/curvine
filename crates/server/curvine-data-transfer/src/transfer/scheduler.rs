@@ -1323,8 +1323,8 @@ where
             });
             return Ok(());
         }
-        // Only what the transition reads. The full summary parses every task
-        // record, which outlasts a store call on a multi-million-task job.
+        // Only what the transition reads; the full summary walks every task
+        // record of the run.
         let outcome = self.store_call(|| self.store.task_outcome(&job.job_id, job.run_id))?;
         let state = terminal_state_for_outcome(&outcome);
         let message = match (state, job.kind) {
