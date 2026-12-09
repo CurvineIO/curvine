@@ -167,8 +167,20 @@ impl Mode {
             s
         };
 
-        if let Ok(m) = u32::from_str_radix(s, 8) {
-            return Ok(Mode::Octal(m));
+        // Only plain octal digits make an octal mode. `from_str_radix` alone
+        // also accepts a leading `+`, so `+755` would be read as `755`. A
+        // symbolic mode is masked to 0o7777, so an octal one is bounded the same
+        // way (GNU chmod rejects larger values too) instead of sending file-type
+        // or out-of-range bits to the master.
+        if !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+            return match u32::from_str_radix(s, 8) {
+                Ok(m) if m <= 0o7777 => Ok(Mode::Octal(m)),
+                _ => Err(format!(
+                    "Invalid mode '{}': an octal mode is at most 7777",
+                    mode_str
+                )
+                .into()),
+            };
         }
 
         let mut clauses = vec![];
@@ -263,6 +275,8 @@ mod tests {
         assert_eq!(parse("0o755"), Mode::Octal(0o755));
         assert_eq!(parse(" 644 "), Mode::Octal(0o644));
         assert_eq!(parse("1777"), Mode::Octal(0o1777));
+        assert_eq!(parse("7777"), Mode::Octal(0o7777));
+        assert_eq!(parse("00755"), Mode::Octal(0o755));
         assert_eq!(parse("0"), Mode::Octal(0));
     }
 
@@ -320,5 +334,12 @@ mod tests {
         assert!(parse_err("rwx").contains("expected +, - or ="));
         assert!(parse_err("u+s").contains("Invalid permission character 's'"));
         assert!(parse_err("888").contains("expected +, - or ="));
+        // An octal mode is bounded by 7777, like a symbolic one.
+        assert!(parse_err("10000").contains("at most 7777"));
+        assert!(parse_err("100644").contains("at most 7777"));
+        assert!(parse_err("0o77777").contains("at most 7777"));
+        assert!(parse_err("77777777777777777777").contains("at most 7777"));
+        // A leading sign is not an octal digit.
+        assert!(parse_err("+755").contains("Invalid permission character '7'"));
     }
 }
