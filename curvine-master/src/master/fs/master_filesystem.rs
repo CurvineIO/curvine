@@ -1517,7 +1517,98 @@ impl MasterFilesystem {
         let fs_dir = self.fs_dir.read();
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         let statuses = fs_dir.list_status(&inp)?;
-        Ok(Self::hide_pending(inp.path(), statuses))
+        let statuses = Self::hide_pending(inp.path(), statuses);
+        let (statuses, _) =
+            self.merge_mount_roots(&fs_dir, &inp, statuses, false, &ListOptions::default());
+        Ok(statuses)
+    }
+
+    /// Adds the roots of the mounts that sit directly under `inp` to a listing of it.
+    ///
+    /// A mount root is not a child of its parent in the inode tree: a bind view is an alias of the
+    /// source inode, which already has a parent, and a directory cannot have two. The mount table
+    /// alone knows that the name exists there, so a literal listing of the parent would omit it
+    /// (`ls /staging`), although a lookup of the name resolves it (`ls /staging/<view>`). The
+    /// added entry carries the display path of the listing, so a listing through a view shows the
+    /// mounts below the source under the view's prefix.
+    ///
+    /// The status is the mount root's if the inode tree already holds it, and a synthetic directory
+    /// entry otherwise: a listing never reaches the UFS for an entry that the node has not
+    /// materialized.
+    fn merge_mount_roots(
+        &self,
+        fs_dir: &FsDir,
+        inp: &InodePath,
+        statuses: Vec<FileStatus>,
+        has_more: bool,
+        opts: &ListOptions,
+    ) -> (Vec<FileStatus>, bool) {
+        if !inp.is_full()
+            || inp
+                .get_last_inode()
+                .map(|inode| !inode.is_dir())
+                .unwrap_or(true)
+        {
+            return (statuses, has_more);
+        }
+        let display_dir = inp.path().trim_end_matches(PATH_SEPARATOR);
+        let canonical_dir = inp.canonical_path().trim_end_matches(PATH_SEPARATOR);
+        let present: HashSet<&str> = statuses.iter().map(|status| status.name.as_str()).collect();
+        let mut roots: Vec<FileStatus> = self
+            .mount_table
+            .get_mount_table()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|mount| {
+                let (parent, name) = mount.cv_path.rsplit_once(PATH_SEPARATOR)?;
+                if name.is_empty() || parent != canonical_dir || present.contains(name) {
+                    return None;
+                }
+                if let Some(start_after) = opts.start_after.as_deref() {
+                    if name <= start_after {
+                        return None;
+                    }
+                }
+                let mut status = self
+                    .mount_root_status(fs_dir, &mount.cv_path)
+                    .unwrap_or_else(|| {
+                        // Not materialized: a directory entry with no inode id, which the client
+                        // numbers itself, exactly as it does for any other entry without one.
+                        let mut status = FileStatus::with_name(0, name.to_string(), true);
+                        status.mode = 0o755;
+                        status
+                    });
+                status.name = name.to_string();
+                status.path = format!("{}{}{}", display_dir, PATH_SEPARATOR, name);
+                Some(status)
+            })
+            .collect();
+        if roots.is_empty() {
+            return (statuses, has_more);
+        }
+        roots.extend(statuses);
+        roots.sort_by(|left, right| left.name.cmp(&right.name));
+        let has_more = match opts.limit {
+            Some(limit) if roots.len() > limit => {
+                roots.truncate(limit);
+                true
+            }
+            _ => has_more,
+        };
+        (roots, has_more)
+    }
+
+    /// The status of a mount root when the inode tree already holds the path it resolves to.
+    /// A bind view resolves to its source, which a cache-mode mount may not have materialized yet.
+    /// Never reaches the UFS: a listing must not depend on a remote call.
+    fn mount_root_status(&self, fs_dir: &FsDir, cv_path: &str) -> Option<FileStatus> {
+        let path = curvine_fs_api::Path::from_str(cv_path).ok()?;
+        let (canonical, _) = self.mount_table.canonical_cv_path(&path).ok()?;
+        let inp = InodePath::resolve(fs_dir.root_ptr(), &canonical, &fs_dir.store).ok()?;
+        if !inp.is_full() {
+            return None;
+        }
+        fs_dir.file_status(&inp).ok()
     }
 
     /// Expands a glob pattern and returns the matched entries themselves
@@ -1576,6 +1667,7 @@ impl MasterFilesystem {
     }
 
     fn list_options_at(
+        &self,
         fs_dir: &FsDir,
         inp: &InodePath,
         opts: &ListOptions,
@@ -1600,6 +1692,7 @@ impl MasterFilesystem {
                 (Self::hide_pending(inp.path(), res.statuses), res.has_more)
             }
         };
+        let (statuses, has_more) = self.merge_mount_roots(fs_dir, inp, statuses, has_more, opts);
         Ok(ListResult { statuses, has_more })
     }
 
@@ -1612,7 +1705,7 @@ impl MasterFilesystem {
     pub fn list_options<T: AsRef<str>>(&self, path: T, opts: ListOptions) -> FsResult<ListResult> {
         let fs_dir = self.fs_dir.read();
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
-        Self::list_options_at(&fs_dir, &inp, &opts)
+        self.list_options_at(&fs_dir, &inp, &opts)
     }
 
     /// Resolves a client-supplied path. `/.Trash/.pending` and
@@ -9850,6 +9943,218 @@ mod tests {
 
         mount_manager.umount("/missing-view").unwrap();
         mount_manager.umount("/root-view").unwrap();
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    /// The names of a listing, in the order of the page.
+    fn listed_names(statuses: &[FileStatus]) -> Vec<String> {
+        statuses.iter().map(|status| status.name.clone()).collect()
+    }
+
+    /// A bind view is a mount-table entry, not a child of its parent in the inode tree, so a
+    /// literal listing of the parent has to add it from the mount table. `/` lists the view once,
+    /// with the view's display path and the source's inode; the source's parent lists neither.
+    #[test]
+    fn a_bind_view_appears_in_the_listing_of_its_parent() {
+        let fs = test_fs("bind-view-listing");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-list-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        fs.mkdir("/data/ds", true).unwrap();
+        fs.create("/data/ds/f", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+
+        let listed = fs.list_status("/").unwrap();
+        let views: Vec<&FileStatus> = listed.iter().filter(|s| s.name == "view").collect();
+        assert_eq!(views.len(), 1, "{}", listed_names(&listed).join(","));
+        let view = views[0];
+        assert!(view.is_dir);
+        assert_eq!(view.path, "/view");
+        assert_eq!(
+            view.id,
+            fs.file_status("/data/ds").unwrap().id,
+            "the entry carries the source's inode"
+        );
+
+        // The source's parent does not gain a second name for the view.
+        let source_listing = fs.list_status("/data").unwrap();
+        assert!(
+            !listed_names(&source_listing)
+                .iter()
+                .any(|name| name == "view"),
+            "{}",
+            listed_names(&source_listing).join(",")
+        );
+        // The view lists its source's children.
+        assert_eq!(listed_names(&fs.list_status("/view").unwrap()), ["f"]);
+
+        // Paged listings add it the same way, and it is only listed once.
+        let page = fs.list_options("/", ListOptions::default()).unwrap();
+        assert_eq!(page.statuses.iter().filter(|s| s.name == "view").count(), 1);
+
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    /// A view whose source subdirectory nothing has materialized yet still has to be listed: the
+    /// entry comes from the mount table alone, as a directory the client numbers itself, and the
+    /// listing never asks the UFS.
+    #[test]
+    fn a_bind_view_over_an_unmaterialized_source_is_listed() {
+        let fs = test_fs("bind-view-listing-cold");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-cold-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/cold-view", source_id, "not/yet", &view_opts)
+            .unwrap();
+
+        let listed = fs.list_status("/").unwrap();
+        let view = listed
+            .iter()
+            .find(|status| status.name == "cold-view")
+            .unwrap_or_else(|| panic!("{}", listed_names(&listed).join(",")));
+        assert!(view.is_dir);
+        assert_eq!(view.path, "/cold-view");
+        assert_eq!(view.id, 0, "no inode tree entry exists yet");
+
+        mount_manager.umount("/cold-view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    /// A view is paged with the other entries: every name appears once, in order, and `has_more`
+    /// closes only after the last page.
+    #[test]
+    fn a_bind_view_is_paged_with_its_siblings() {
+        let fs = test_fs("bind-view-listing-pages");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-page-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        fs.mkdir("/data/ds", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+        fs.mkdir("/aaa", true).unwrap();
+        fs.mkdir("/zzz", true).unwrap();
+
+        let expected = listed_names(&fs.list_status("/").unwrap());
+        let mut paged = Vec::new();
+        let mut start_after = None;
+        loop {
+            let page = fs
+                .list_options(
+                    "/",
+                    ListOptions {
+                        limit: Some(2),
+                        start_after: start_after.clone(),
+                    },
+                )
+                .unwrap();
+            assert!(page.statuses.len() <= 2);
+            for status in &page.statuses {
+                paged.push(status.name.clone());
+            }
+            if !page.has_more {
+                break;
+            }
+            start_after = paged.last().cloned();
+        }
+        assert_eq!(paged, expected, "the pages add up to the full listing");
+        assert!(expected.iter().any(|name| name == "view"));
+
+        // `start_after` past the view skips it, as it skips every other entry.
+        let after_view = fs
+            .list_options(
+                "/",
+                ListOptions {
+                    limit: Some(1),
+                    start_after: Some("view".to_string()),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            after_view
+                .statuses
+                .first()
+                .map(|status| status.name.as_str()),
+            Some("zzz")
+        );
+
         mount_manager.umount("/view").unwrap();
         mount_manager.umount("/data").unwrap();
     }
