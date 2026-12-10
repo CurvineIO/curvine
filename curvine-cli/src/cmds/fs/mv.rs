@@ -30,12 +30,10 @@ impl MvCommand {
                 if !source.is_cv() || !destination.is_cv() {
                     return Err("Source and destination must both be curvine URIs".into());
                 }
-                let src_status = match client.get_status(&source).await {
-                    Ok(status) => status,
-                    Err(e) => {
-                        return Err(format!("Cannot access source '{}': {}", source, e).into())
-                    }
-                };
+                let src_status = client
+                    .get_status(&source)
+                    .await
+                    .map_err(|e| format!("Cannot access source '{}': {}", source, e))?;
                 source_slash_check(src_arg, &source, src_status.is_dir)?;
                 let lookup = client.get_status(&destination).await.map(|s| s.is_dir);
                 let is_dir = dest_is_dir(&destination, lookup)?;
