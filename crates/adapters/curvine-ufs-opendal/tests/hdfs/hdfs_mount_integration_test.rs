@@ -86,6 +86,8 @@ mod mount_integration_tests {
                 auto_cache: true,
                 access_mode: curvine_model::AccessMode::ReadOnly,
                 write_cache: false,
+                bind_of: None,
+                bind_sub_path: None,
             };
 
             println!("Creating filesystem with MountInfo...");
@@ -277,6 +279,8 @@ mod mount_integration_tests {
                     auto_cache: true,
                     access_mode: curvine_model::AccessMode::ReadOnly,
                     write_cache: false,
+                    bind_of: None,
+                    bind_sub_path: None,
                 };
 
                 match create_filesystem_from_mount(&mount_info) {
@@ -420,6 +424,8 @@ mod mount_integration_tests {
                 auto_cache: true,
                 access_mode: curvine_model::AccessMode::ReadOnly,
                 write_cache: false,
+                bind_of: None,
+                bind_sub_path: None,
             };
 
             let fs_v1 = create_filesystem_from_mount(&mount_info_v1)
@@ -472,6 +478,8 @@ mod mount_integration_tests {
                 auto_cache: true,
                 access_mode: curvine_model::AccessMode::ReadOnly,
                 write_cache: false,
+                bind_of: None,
+                bind_sub_path: None,
             };
 
             let fs_v2 = create_filesystem_from_mount(&mount_info_v2)

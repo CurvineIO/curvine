@@ -12,15 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use curvine_client_core::block::BlockClientPool;
+use curvine_client_core::block::{BlockClient, BlockClientPool};
 use curvine_client_core::file::FsContext;
 use curvine_config::ClusterConf;
 use curvine_model::WorkerAddress;
+use curvine_rpc::handler::{Frame, RpcFrame};
+use curvine_rpc::message::Builder;
 use curvine_rpc::test::SimpleServer;
 use curvine_runtime::runtime::Runtime;
 use once_cell::sync::Lazy;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 
 // Global test server address, shared across all tests
 // Server is started once and kept running in background thread
@@ -162,9 +168,9 @@ async fn test_clear_idle_connections() {
     }
     assert_eq!(pool.idle_conn(), 0);
 
-    // Release all clients explicitly to avoid blocking in Drop
+    // Release all clients explicitly back to the pool
     for client in clients {
-        drop(client);
+        client.release();
     }
 
     assert_eq!(pool.idle_conn(), 3);
@@ -214,4 +220,151 @@ async fn test_pool_acquire_release_count() {
     pool.release(client3);
     pool.release(client4);
     assert_eq!(pool.idle_conn(), 2);
+}
+
+// --- Pool guards for cancelled and unfinished raw connections ---
+
+fn worker_addr(worker_id: u32, addr: SocketAddr) -> WorkerAddress {
+    WorkerAddress {
+        worker_id,
+        hostname: addr.ip().to_string(),
+        ip_addr: addr.ip().to_string(),
+        rpc_port: u32::from(addr.port()),
+        web_port: 8000,
+    }
+}
+
+/// A pooled client connected to a local listener owned by the test.
+struct Pair {
+    client: BlockClient,
+    frame: RpcFrame,
+    local: SocketAddr,
+    listener: TcpListener,
+    worker: WorkerAddress,
+}
+
+async fn pair(pool: &Arc<BlockClientPool>, ctx: &FsContext, write: bool, id: u32) -> Pair {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker = worker_addr(id, listener.local_addr().unwrap());
+    let accept = listener.accept();
+    let (client, peer) = if write {
+        tokio::join!(pool.acquire_write(ctx, &worker), accept)
+    } else {
+        tokio::join!(pool.acquire_read(ctx, &worker), accept)
+    };
+    let (stream, local) = peer.unwrap();
+    Pair {
+        client: client.unwrap(),
+        frame: RpcFrame::with_client(stream, 4096),
+        local,
+        listener,
+        worker,
+    }
+}
+
+/// Acquire again and prove the old connection was not reused (fresh TCP peer).
+async fn reacquire(
+    pool: &Arc<BlockClientPool>,
+    ctx: &FsContext,
+    listener: &TcpListener,
+    worker: &WorkerAddress,
+    write: bool,
+    old: SocketAddr,
+) -> (BlockClient, TcpStream) {
+    let accept = listener.accept();
+    let (client, peer) = timeout(Duration::from_secs(2), async {
+        if write {
+            tokio::join!(pool.acquire_write(ctx, worker), accept)
+        } else {
+            tokio::join!(pool.acquire_read(ctx, worker), accept)
+        }
+    })
+    .await
+    .expect("next acquisition must open a new TCP connection");
+    let (stream, addr) = peer.unwrap();
+    assert_ne!(addr, old);
+    (client.unwrap(), stream)
+}
+
+async fn assert_peer_closed(frame: &mut RpcFrame) {
+    let mut byte = [0];
+    let closed = timeout(Duration::from_secs(2), frame.io_mut().read(&mut byte))
+        .await
+        .expect("discarded connection must close at the peer");
+    assert!(matches!(closed, Ok(0)) || closed.is_err());
+}
+
+/// Dropping a write pipeline's RPC future poisons the raw connection, and
+/// neither Drop nor explicit release() may return it to the pool.
+#[tokio::test]
+async fn test_cancelled_rpc_connection_not_returned_to_pool() {
+    let (pool, ctx) = (create_test_pool(true, 30000), create_test_context());
+    let Pair {
+        client,
+        mut frame,
+        local,
+        listener,
+        worker,
+    } = pair(&pool, &ctx, true, 2).await;
+    {
+        let rpc = client.rpc(Builder::new_rpc(1).req_id(52).build());
+        tokio::pin!(rpc);
+        timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                r = frame.receive() => assert_eq!(r.unwrap().req_id(), 52),
+                r = &mut rpc => panic!("no reply was sent: {r:?}"),
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert!(!client.is_active());
+    client.release();
+    assert_eq!(
+        pool.idle_conn(),
+        0,
+        "cancelled connection must not be pooled"
+    );
+    let (replacement, peer) = reacquire(&pool, &ctx, &listener, &worker, true, local).await;
+    assert!(replacement.is_active());
+    replacement.release();
+    assert_eq!(pool.idle_conn(), 1, "healthy replacement is reusable");
+    // FIN only after release(): an early close races the pool liveness check.
+    drop(peer);
+}
+
+/// Drop closes a BlockClient without pooling; only explicit release() on an
+/// active connection returns it to the pool.
+#[tokio::test]
+async fn test_drop_closes_without_pooling_and_release_reuses_connection() {
+    let (pool, ctx) = (create_test_pool(true, 30000), create_test_context());
+    let Pair {
+        client,
+        mut frame,
+        local,
+        listener,
+        worker,
+    } = pair(&pool, &ctx, true, 4).await;
+    assert!(client.is_active());
+    drop(client);
+    assert_eq!(pool.idle_conn(), 0, "Drop must not pool the connection");
+    assert_peer_closed(&mut frame).await;
+
+    let (replacement, peer) = reacquire(&pool, &ctx, &listener, &worker, true, local).await;
+    let mut peer_frame = RpcFrame::with_client(peer, 4096);
+    replacement.release();
+    assert_eq!(pool.idle_conn(), 1, "explicit release() pools active conn");
+
+    let reused = pool.acquire_write(&ctx, &worker).await.unwrap();
+    timeout(Duration::from_secs(2), async {
+        reused.send_read(55, 0, None).await.unwrap();
+        let r = peer_frame.receive().await.unwrap();
+        assert_eq!(r.req_id(), 55);
+        peer_frame.send(Builder::success(&r).build()).await.unwrap();
+        reused.receive_read(55, 0).await.unwrap();
+    })
+    .await
+    .unwrap();
+    reused.release();
+    assert_eq!(pool.idle_conn(), 1);
 }

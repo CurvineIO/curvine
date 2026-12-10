@@ -432,13 +432,14 @@ impl CurvineFileSystem {
         &self,
         cv_path: &Path,
         source_mount_id: u32,
+        bind_sub_path: &str,
         opts: MountOptions,
     ) -> FsResult<()> {
         if cv_path.is_root() {
             return err_box!("bind path can not be root");
         }
         self.fs_client
-            .bind_mount(cv_path, source_mount_id, opts)
+            .bind_mount(cv_path, source_mount_id, bind_sub_path, opts)
             .await?;
         Ok(())
     }

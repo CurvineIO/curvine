@@ -31,7 +31,9 @@ use serde_json::{json, Value};
 
 use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path as UfsPath};
-use curvine_model::{AccessMode, FileStatus, ListOptions, MountInfo, MountOptions, WriteType};
+use curvine_model::{
+    covering_mount_for_cv, AccessMode, FileStatus, ListOptions, MountInfo, MountOptions, WriteType,
+};
 use curvine_unified_fs::UfsFileSystem;
 
 use crate::master::fs::MasterFilesystem;
@@ -53,7 +55,9 @@ fn ensure_serving(fs: &MasterFilesystem) -> Option<Response> {
 pub struct MountBody {
     /// The Curvine path the mount appears at (`/staging/<name>` from the board).
     pub cv_path: String,
-    /// The UFS directory behind it, with its scheme.
+    /// The UFS directory behind it, with its scheme. A bind view sends it
+    /// empty, or omits it.
+    #[serde(default)]
     pub ufs_path: String,
     /// `cache_mode` (default) or `fs_mode`.
     pub write_type: Option<String>,
@@ -66,8 +70,9 @@ pub struct MountBody {
     pub auto_cache: Option<bool>,
     /// Cache lifetime in milliseconds; 0 means no expiry (service default).
     pub ttl_ms: Option<i64>,
-    /// When set, create a bind view on this existing Curvine mount path
-    /// instead of mounting a new UFS. `ufs_path` must be empty.
+    /// When set, create a bind view on this existing Curvine mount root or a
+    /// directory below it instead of mounting a new UFS. `ufs_path` must be
+    /// empty.
     #[serde(default)]
     pub bind_source: Option<String>,
 }
@@ -100,22 +105,19 @@ pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Respons
                 "bind_source cannot be combined with ufs_path",
             );
         }
+        let source_path = match normalize_cv_path(source_path) {
+            Ok(path) => path,
+            Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+        };
         let table = match mount_manager.get_mount_table() {
             Ok(table) => table,
             Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         };
-        let Some(source) = table.iter().find(|mnt| mnt.cv_path == source_path) else {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                format!("bind source {} is not a mount", source_path),
-            );
+        let (source, source_sub_path) = match bind_source_mount(&table, &source_path) {
+            Ok(found) => found,
+            Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
         };
-        if source.bind_of.is_some() {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                format!("bind source {} is itself a view", source_path),
-            );
-        }
+        let source_id = source.mount_id;
         // Only fields the caller actually sent override the source; the builder
         // defaults would otherwise pin ttl/access-mode to their defaults.
         let mut options = MountOptions::builder().update(true).update_only_explicit();
@@ -154,16 +156,29 @@ pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Respons
         if let Some(ttl_ms) = body.ttl_ms {
             options = options.ttl_ms(ttl_ms);
         }
-        return match mount_manager.bind_mount(&cv_path, source.mount_id, &options.build()) {
+        return match mount_manager.bind_mount(
+            &cv_path,
+            source_id,
+            source_sub_path,
+            &options.build(),
+        ) {
             Ok(()) => Json(json!({
                 "cv_path": cv_path,
-                "bind_of": source.mount_id,
+                "bind_of": source_id,
+                "bind_sub_path": source_sub_path,
+                "source_cv_path": source_path,
             }))
             .into_response(),
             Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
         };
     }
 
+    if body.ufs_path.trim().is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "ufs_path is required unless bind_source is set",
+        );
+    }
     let ufs_path = match UfsPath::from_str(body.ufs_path.trim()) {
         Ok(path) if !path.is_cv() => path.encode_uri(),
         Ok(_) => {
@@ -227,6 +242,30 @@ pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Respons
         Ok(()) => Json(json!({"cv_path": cv_path, "ufs_path": ufs_path})).into_response(),
         Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
     }
+}
+
+/// The non-view mount a `bind_source` names, and the path below its root.
+/// The most specific mount wins, so `/data/s3/ds/team/run` binds `team` on
+/// `/data/s3/ds/team` rather than a shorter mount that merely shares a prefix.
+/// A path covered by a view is refused: a view may not chain onto another.
+fn bind_source_mount<'a, 'p>(
+    table: &'a [MountInfo],
+    source_path: &'p str,
+) -> Result<(&'a MountInfo, &'p str), String> {
+    let Some((mount, sub_path)) = covering_mount_for_cv(table, source_path) else {
+        return Err(format!("bind source {} is not a mount", source_path));
+    };
+    if mount.bind_of.is_some() {
+        return Err(if sub_path.is_empty() {
+            format!("bind source {} is itself a view", source_path)
+        } else {
+            format!(
+                "bind source {} is inside bind view {}",
+                source_path, mount.cv_path
+            )
+        });
+    }
+    Ok((mount, sub_path))
 }
 
 /// The most specific existing mount whose UFS root contains `ufs_path`: what a
@@ -539,6 +578,7 @@ fn mount_json(mount: &MountInfo) -> Value {
         "read_verify_ufs": mount.read_verify_ufs,
         "ttl_ms": mount.ttl_ms,
         "bind_of": mount.bind_of,
+        "bind_sub_path": mount.bind_sub_path,
     })
 }
 
@@ -659,6 +699,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_bind_view_body_may_omit_ufs_path() {
+        let body: MountBody =
+            serde_json::from_str(r#"{"cv_path":"/staging/x","bind_source":"/data/s3/ds"}"#)
+                .expect("a bind view names no UFS path");
+        assert_eq!("", body.ufs_path);
+        assert_eq!(Some("/data/s3/ds".to_string()), body.bind_source);
+    }
+
+    #[test]
     fn covering_mount_prefers_the_longest_ufs_prefix() {
         let table = vec![
             mount("/data/s3/ds", "s3://bucket/"),
@@ -668,6 +717,52 @@ mod tests {
         assert_eq!("/data/s3/ds/team", picked.cv_path);
         assert!(covering_mount(&table, "s3://other/run/").is_none());
         assert!(covering_mount(&table, "s3://bucketish/run/").is_none());
+    }
+
+    #[test]
+    fn bind_source_resolves_the_longest_mount_and_its_sub_path() {
+        let table = vec![
+            mount("/data/s3/ds", "s3://bucket/"),
+            mount("/data/s3/ds/team", "s3://bucket/team/"),
+        ];
+
+        let (source, sub) = bind_source_mount(&table, "/data/s3/ds/team/run").unwrap();
+        assert_eq!(source.cv_path, "/data/s3/ds/team");
+        assert_eq!(sub, "run");
+
+        let (source, sub) = bind_source_mount(&table, "/data/s3/ds").unwrap();
+        assert_eq!(source.cv_path, "/data/s3/ds");
+        assert!(sub.is_empty());
+
+        // A component prefix must not match: `/data/s3/dsx` is not below
+        // `/data/s3/ds`.
+        let err = bind_source_mount(&table, "/data/s3/dsx").unwrap_err();
+        assert!(err.contains("is not a mount"), "{err}");
+    }
+
+    #[test]
+    fn bind_source_refuses_a_view_as_its_parent() {
+        let mut view = mount("/view", "s3://bucket/root");
+        view.bind_of = Some(1);
+        let table = vec![mount("/data", "s3://bucket/root"), view];
+
+        let err = bind_source_mount(&table, "/view/sub").unwrap_err();
+        assert!(err.contains("is inside bind view /view"), "{err}");
+        let err = bind_source_mount(&table, "/view").unwrap_err();
+        assert!(err.contains("is itself a view"), "{err}");
+    }
+
+    #[test]
+    fn bind_body_parses_a_subdirectory_source() {
+        let body: MountBody = serde_json::from_str(
+            r#"{"cv_path":"/view","ufs_path":"","bind_source":"/data/s3/ds/2025/"}"#,
+        )
+        .unwrap();
+        assert_eq!(body.bind_source.as_deref(), Some("/data/s3/ds/2025/"));
+        assert_eq!(
+            normalize_cv_path(&body.bind_source.unwrap()).unwrap(),
+            "/data/s3/ds/2025"
+        );
     }
 
     fn mount(cv_path: &str, ufs_path: &str) -> MountInfo {
