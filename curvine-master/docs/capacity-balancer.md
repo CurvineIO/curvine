@@ -38,9 +38,12 @@ GET      /api/balancer
 ```
 
 `threshold` is a decimal fraction in `[0, 1]` with at most four fractional digits.
-The default is `0.1` (10 percentage points). Status reports `running`, `stopping`,
-`balanced`, `blocked`, `stopped`, or `leadership_changed`, together with the current
-round, byte budget, admitted bytes, and last detail.
+The default is `0.1` (10 percentage points). Status reports `idle` before the
+first manual start and `disabled` when `master.balancer_enabled` is off; otherwise
+`running`, `stopping`, `balanced`, `blocked`, `stopped`, or `leadership_changed`,
+together with the current round, byte budget, admitted bytes, and last detail.
+`round_admitted_bytes` counts the current round only and resets when a new round
+starts; use `completed_moves` for the run total.
 
 ## CLI
 

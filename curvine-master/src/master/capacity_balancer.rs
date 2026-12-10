@@ -255,7 +255,12 @@ impl State {
         if self.status.phase != Phase::Running {
             return Ok(());
         }
-        let epoch = self.epoch.expect("running balancer has a serving epoch");
+        let Some(epoch) = self.epoch else {
+            // Running without an epoch is a controller bug. Block instead of
+            // panicking so the diagnostic lands in the status field.
+            self.block("running balancer has no serving epoch");
+            return Ok(());
+        };
         if self.round.is_none() {
             self.begin_round(fs)?;
         }
@@ -513,11 +518,8 @@ impl Pending {
             // A successful Move first commits the replacement and then queues
             // the fenced source release. Keep the single in-flight Move fenced
             // until the deletion acknowledgement removes the source metadata.
-            return if workers.has_replica_release(self.block_id, self.request.source) {
-                Ok(None)
-            } else {
-                Ok(Some(false))
-            };
+            // The early return above already ruled out a queued release.
+            return Ok(Some(false));
         }
         if !target_present || state.needs_replica(self.block_id, &workers) {
             return Ok(Some(false));
