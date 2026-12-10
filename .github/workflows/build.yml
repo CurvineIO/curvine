@@ -492,6 +492,16 @@ jobs:
     container:
       image: ghcr.io/curvineio/curvine-tests:rocky9
       options: --privileged --device /dev/fuse
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -521,13 +531,12 @@ jobs:
           echo "Running feature-gated etcd service discovery unit tests"
           cargo test -p curvine-service-discovery --features etcd --jobs ${{ env.CARGO_BUILD_JOBS }}
 
-      # The `transfer` module of curvine-data-transfer is behind a feature, so a
-      # plain `cargo test -p curvine-data-transfer` only runs the worker tests
-      # and would let a regression in the scheduler/planner/store land green.
-      # Enable the bundled SQLite backend to exercise its migration tests too.
-      - name: Run curvine-data-transfer transfer unit tests
+      - name: Run Transfer tests with PostgreSQL
+        env:
+          CURVINE_TRANSFER_POSTGRES_URL: postgresql://postgres@postgres/postgres?sslmode=disable
         run: |
-          cargo test -p curvine-data-transfer --features transfer,transfer-store-sqlite --jobs ${{ env.CARGO_BUILD_JOBS }}
+          : "${CURVINE_TRANSFER_POSTGRES_URL:?PostgreSQL test fixture is required}"
+          cargo test -p curvine-data-transfer --features transfer-server --jobs ${{ env.CARGO_BUILD_JOBS }}
 
       # `clippy --all-targets` only compiles these tests. Without this step an
       # auth or multipart regression in the gateway would land green and only
