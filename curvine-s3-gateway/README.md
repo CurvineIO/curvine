@@ -63,6 +63,13 @@ Put `--conf` before `credential` so the command uses the same credential store a
 
 `--listen` and `--region` override the values from `[s3_gateway]`, except when they equal the built-in defaults (`0.0.0.0:9900`, `us-east-1`). The binary treats those values as "not set", so `--listen 0.0.0.0:9900` falls back to `s3_gateway.listen`.
 
+To run the gateway together with the rest of the cluster:
+
+- **systemd**: `bin/curvine-systemd.sh install` also installs `curvine-s3-gateway.service`, which runs `bin/curvine-s3-gateway.sh run` in the foreground. It is not enabled by default; run `systemctl enable --now curvine-s3-gateway.service` on the hosts that serve S3. See [build/systemd/README.md](../build/systemd/README.md).
+- **Cluster scripts**: set `CURVINE_ENABLE_S3_GATEWAY=1` in `conf/curvine-env.sh`. `bin/local-cluster.sh` and `bin/restart-all.sh` then start the gateway after master and worker and stop it before them. With the flag off (the default) they do not start it, but they still stop a gateway that has a pid file, so a restart never leaves one running unmanaged.
+
+Pick one of the two per host. A gateway under systemd writes no pid file, so while `curvine-s3-gateway.service` is active the scripts skip starting a second gateway and print a message instead.
+
 ### 4. Run several gateways
 
 `worker.enable_s3_gateway` (default `false`) is read by the gateway, not by the worker. It controls where multipart upload parts are staged:
