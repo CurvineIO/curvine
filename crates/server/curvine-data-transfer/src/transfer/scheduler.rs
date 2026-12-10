@@ -3336,10 +3336,15 @@ mod tests {
         // behind them still go out.
         let resync_lease = test_lease(&resync);
         let controller = controller_with(2 * load_price.bytes);
-        controller.update_limits(crate::concurrency::LimitsUpdate {
-            paused: Some(true),
-            ..Default::default()
-        });
+        controller
+            .update_limits(
+                crate::concurrency::LimitsUpdate {
+                    paused: Some(true),
+                    ..Default::default()
+                },
+                Instant::now(),
+            )
+            .unwrap();
         let scheduler = scheduler_with(&controller);
         let started = rt
             .block_on(scheduler.dispatch_batch(
@@ -3361,10 +3366,15 @@ mod tests {
         );
 
         // Resumed, they are charged to the budget like any load.
-        controller.update_limits(crate::concurrency::LimitsUpdate {
-            paused: Some(false),
-            ..Default::default()
-        });
+        controller
+            .update_limits(
+                crate::concurrency::LimitsUpdate {
+                    paused: Some(false),
+                    ..Default::default()
+                },
+                Instant::now(),
+            )
+            .unwrap();
         let started = rt
             .block_on(scheduler.dispatch_batch(
                 &resync,

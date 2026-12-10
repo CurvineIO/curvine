@@ -17,6 +17,7 @@ use std::time::Duration;
 
 mod dispatch;
 mod lifecycle;
+mod operator;
 mod probe;
 mod scale;
 

@@ -42,7 +42,9 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use super::task_result::StoredTaskResult;
-use crate::concurrency::{ConcurrencyController, LimitsUpdate, WorkerUsage};
+use crate::concurrency::{
+    ConcurrencyController, ControllerSnapshot, LimitsUpdate, Refused, WorkerUsage,
+};
 use crate::transfer::{ClusterMetadataCache, PlannerRegistry, TransferMetrics, TransferStore};
 
 const PROGRESS_REPORT_COALESCE_BATCH: usize = 256;
@@ -661,6 +663,7 @@ where
             let changes = req.max_connections.is_some()
                 || req.max_bandwidth.is_some()
                 || req.min_stream_rate.is_some()
+                || req.min_inflight_bytes.is_some()
                 || req.max_inflight_bytes.is_some()
                 || req.paused.is_some();
             if changes {
@@ -678,47 +681,31 @@ where
                 "max_connections must be 0 (unlimited) or greater",
             ));
         }
+        if req.min_inflight_bytes.is_some_and(|value| value <= 0) {
+            return Err(FsError::invalid_argument(
+                "min_inflight_bytes must be greater than 0",
+            ));
+        }
         if req.max_inflight_bytes.is_some_and(|value| value <= 0) {
             return Err(FsError::invalid_argument(
                 "max_inflight_bytes must be greater than 0",
             ));
         }
-        controller.update_limits(LimitsUpdate {
-            max_connections: req.max_connections,
-            max_bandwidth: req.max_bandwidth,
-            min_stream_rate: req.min_stream_rate,
-            max_bytes: req.max_inflight_bytes,
-            paused: req.paused,
-        });
-        let snapshot = controller.snapshot(Instant::now());
-        Ok(TransferConcurrencyResponse {
-            enabled: Some(true),
-            controller_id: Some(snapshot.controller_id),
-            target_bytes: Some(snapshot.target_bytes),
-            granted_bytes: Some(snapshot.granted_bytes),
-            used_bytes: Some(snapshot.used_bytes),
-            queued_bytes: Some(snapshot.queued_bytes),
-            horizon_bytes: Some(snapshot.horizon_bytes),
-            used_streams: Some(snapshot.used_streams),
-            connection_cap: Some(snapshot.connection_cap),
-            max_connections: Some(snapshot.max_connections),
-            max_bandwidth: Some(snapshot.max_bandwidth),
-            min_stream_rate: Some(snapshot.min_stream_rate),
-            min_inflight_bytes: Some(snapshot.min_bytes),
-            max_inflight_bytes: Some(snapshot.max_bytes),
-            goodput_bytes_per_sec: Some(snapshot.goodput_bytes_per_sec),
-            phase: Some(snapshot.phase.to_string()),
-            workers: Some(snapshot.workers.min(u32::MAX as usize) as u32),
-            conflict: Some(snapshot.conflict),
-            paused: Some(snapshot.paused),
-            windows_evaluated: Some(snapshot.windows_evaluated),
-            windows_dropped_warmup: Some(snapshot.windows_dropped_warmup),
-            windows_dropped_idle: Some(snapshot.windows_dropped_idle),
-            windows_dropped_app_limited: Some(snapshot.windows_dropped_app_limited),
-            congestion_cuts: Some(snapshot.congestion_cuts),
-            congestion_errors: Some(snapshot.congestion_errors),
-            dispatch_blocked_budget: Some(snapshot.dispatch_blocked_budget),
-        })
+        let now = Instant::now();
+        controller
+            .update_limits(
+                LimitsUpdate {
+                    max_connections: req.max_connections,
+                    max_bandwidth: req.max_bandwidth,
+                    min_stream_rate: req.min_stream_rate,
+                    min_bytes: req.min_inflight_bytes,
+                    max_bytes: req.max_inflight_bytes,
+                    paused: req.paused,
+                },
+                now,
+            )
+            .map_err(refused)?;
+        Ok(concurrency_status_to_proto(controller.snapshot(now)))
     }
 
     pub fn report_task(&self, req: TransferTaskReportRequest) -> FsResult<bool> {
@@ -1174,6 +1161,41 @@ fn worker_usage_from_proto(req: SyncTransferWorkerRequest) -> FsResult<WorkerUsa
         max_task_streams: req.max_task_streams.unwrap_or(0),
         congestion_errors_total: req.congestion_errors_total.unwrap_or(0),
     })
+}
+
+fn refused(refused: Refused) -> FsError {
+    FsError::invalid_argument(refused.to_string())
+}
+
+fn concurrency_status_to_proto(snapshot: ControllerSnapshot) -> TransferConcurrencyResponse {
+    TransferConcurrencyResponse {
+        enabled: Some(true),
+        controller_id: Some(snapshot.controller_id),
+        target_bytes: Some(snapshot.target_bytes),
+        granted_bytes: Some(snapshot.granted_bytes),
+        used_bytes: Some(snapshot.used_bytes),
+        queued_bytes: Some(snapshot.queued_bytes),
+        horizon_bytes: Some(snapshot.horizon_bytes),
+        used_streams: Some(snapshot.used_streams),
+        connection_cap: Some(snapshot.connection_cap),
+        max_connections: Some(snapshot.max_connections),
+        max_bandwidth: Some(snapshot.max_bandwidth),
+        min_stream_rate: Some(snapshot.min_stream_rate),
+        min_inflight_bytes: Some(snapshot.min_bytes),
+        max_inflight_bytes: Some(snapshot.max_bytes),
+        goodput_bytes_per_sec: Some(snapshot.goodput_bytes_per_sec),
+        phase: Some(snapshot.phase.to_string()),
+        workers: Some(snapshot.workers.min(u32::MAX as usize) as u32),
+        conflict: Some(snapshot.conflict),
+        paused: Some(snapshot.paused),
+        windows_evaluated: Some(snapshot.windows_evaluated),
+        windows_dropped_warmup: Some(snapshot.windows_dropped_warmup),
+        windows_dropped_idle: Some(snapshot.windows_dropped_idle),
+        windows_dropped_app_limited: Some(snapshot.windows_dropped_app_limited),
+        congestion_cuts: Some(snapshot.congestion_cuts),
+        congestion_errors: Some(snapshot.congestion_errors),
+        dispatch_blocked_budget: Some(snapshot.dispatch_blocked_budget),
+    }
 }
 
 fn bounded_page_size(page_size: Option<u32>) -> usize {

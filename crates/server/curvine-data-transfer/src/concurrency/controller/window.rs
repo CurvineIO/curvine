@@ -71,19 +71,25 @@ impl State {
             self.congestion_start = now;
             if self.check_congestion() {
                 // The probe must not judge a window that straddles the cut.
-                self.window_start = now;
-                self.window_completed = 0;
-                self.window_blocked = false;
-                for entry in self.workers.values_mut() {
-                    entry.window_peak_bytes = entry.usage.used_bytes;
-                    entry.window_peak_streams = entry.usage.used_streams;
-                }
+                self.restart_window(now);
             }
         }
         let elapsed = now.saturating_duration_since(self.window_start);
         if elapsed >= self.conf.probe_window {
             self.close_window(elapsed);
             self.window_start = now;
+        }
+    }
+
+    /// Measure from `now`: what the window has counted so far ran under a
+    /// budget that is no longer in force.
+    pub(super) fn restart_window(&mut self, now: Instant) {
+        self.window_start = now;
+        self.window_completed = 0;
+        self.window_blocked = false;
+        for entry in self.workers.values_mut() {
+            entry.window_peak_bytes = entry.usage.used_bytes;
+            entry.window_peak_streams = entry.usage.used_streams;
         }
     }
 

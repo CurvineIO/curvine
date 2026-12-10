@@ -22,7 +22,7 @@ pub use self::prober::{
 mod controller;
 pub use self::controller::{
     BlockReason, ConcurrencyController, ControllerConf, ControllerSnapshot, Dispatch, Grant,
-    LimitsUpdate, TaskPrice, WorkerUsage, UNLIMITED_STREAMS,
+    LimitsUpdate, Refused, TaskPrice, WorkerUsage, UNLIMITED_STREAMS,
 };
 
 mod pricing;

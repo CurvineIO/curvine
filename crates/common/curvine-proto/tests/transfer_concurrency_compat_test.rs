@@ -22,9 +22,14 @@
 //! can meet in one cluster during a rolling upgrade, so the `Required*`
 //! messages below mirror the earlier declaration and the tests exchange
 //! messages with them in both directions.
+//!
+//! `min_inflight_bytes` of `TransferConcurrencyRequest` was added after the
+//! first builds with this feature were deployed. The last test exchanges the
+//! request with the message as those builds declare it.
 
 use curvine_proto::{
-    SyncTransferWorkerRequest, SyncTransferWorkerResponse, TransferConcurrencyResponse,
+    SyncTransferWorkerRequest, SyncTransferWorkerResponse, TransferConcurrencyRequest,
+    TransferConcurrencyResponse,
 };
 use prost::Message;
 
@@ -259,5 +264,58 @@ fn a_missing_mandatory_field_shows_only_under_the_optional_declaration() {
         !RequiredTransferConcurrencyResponse::decode(empty)
             .unwrap()
             .enabled
+    );
+}
+
+/// `TransferConcurrencyRequest` before `min_inflight_bytes` was added.
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct EarlierTransferConcurrencyRequest {
+    #[prost(int64, optional, tag = "1")]
+    max_connections: Option<i64>,
+    #[prost(uint64, optional, tag = "2")]
+    max_bandwidth: Option<u64>,
+    #[prost(uint64, optional, tag = "3")]
+    min_stream_rate: Option<u64>,
+    #[prost(int64, optional, tag = "4")]
+    max_inflight_bytes: Option<i64>,
+    #[prost(bool, optional, tag = "5")]
+    paused: Option<bool>,
+}
+
+/// An earlier service reads a request for both ends of the range as one for
+/// the upper end: it skips the low end without an error. That is why
+/// `cv transfer concurrency` compares the range in the answer with the one
+/// it asked for. An earlier client's request leaves the low end unset.
+#[test]
+fn the_low_end_of_the_range_is_skipped_by_an_earlier_service_and_unset_by_an_earlier_client() {
+    let both_ends = TransferConcurrencyRequest {
+        min_inflight_bytes: Some(128 << 20),
+        max_inflight_bytes: Some(8 << 30),
+        paused: Some(true),
+        ..Default::default()
+    };
+    let seen = EarlierTransferConcurrencyRequest::decode(both_ends.encode_to_vec().as_slice())
+        .expect("an unknown field is skipped");
+    assert_eq!(
+        seen,
+        EarlierTransferConcurrencyRequest {
+            max_inflight_bytes: Some(8 << 30),
+            paused: Some(true),
+            ..Default::default()
+        }
+    );
+
+    let upper_end = EarlierTransferConcurrencyRequest {
+        max_connections: Some(500),
+        max_inflight_bytes: Some(8 << 30),
+        ..Default::default()
+    };
+    assert_eq!(
+        TransferConcurrencyRequest::decode(upper_end.encode_to_vec().as_slice()).unwrap(),
+        TransferConcurrencyRequest {
+            max_connections: Some(500),
+            max_inflight_bytes: Some(8 << 30),
+            ..Default::default()
+        }
     );
 }

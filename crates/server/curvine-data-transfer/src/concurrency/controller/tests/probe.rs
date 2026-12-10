@@ -14,8 +14,70 @@
 
 use super::*;
 
-/// Drive `windows` probe windows in which one worker holds everything it
-/// is granted and completes `goodput(in flight)` bytes per second.
+/// One worker that holds everything it is granted and completes
+/// `goodput(in flight)` bytes per second, reporting once a second. Its
+/// totals go on from one run to the next.
+pub(super) struct Driver {
+    now: Instant,
+    seq: u64,
+    completed: i64,
+    errors: u64,
+    quota_streams: i64,
+}
+
+impl Driver {
+    pub(super) fn new(start: Instant) -> Self {
+        Self {
+            now: start,
+            seq: 10_000,
+            completed: 0,
+            errors: 0,
+            quota_streams: UNLIMITED_STREAMS,
+        }
+    }
+
+    /// Drive `windows` probe windows and return the time they end at.
+    pub(super) fn run(
+        &mut self,
+        controller: &ConcurrencyController,
+        windows: u32,
+        errors_per_window: u64,
+        goodput: impl Fn(i64) -> i64,
+    ) -> Instant {
+        for _ in 0..windows {
+            for _ in 0..10 {
+                self.now += Duration::from_secs(1);
+                self.seq += 1;
+                let target = controller.snapshot(self.now).target_bytes;
+                // 4 MiB per request; a connection cap holds bytes back too.
+                let mut streams = target / (4 * MIB);
+                if self.quota_streams != UNLIMITED_STREAMS {
+                    streams = streams.min(self.quota_streams.max(1));
+                }
+                let in_flight = (streams * 4 * MIB).min(target);
+                self.completed += goodput(in_flight);
+                self.errors += errors_per_window / 10;
+                self.quota_streams = controller
+                    .sync(
+                        WorkerUsage {
+                            used_bytes: in_flight,
+                            peak_bytes: target,
+                            used_streams: streams,
+                            max_task_streams: 1,
+                            completed_bytes_total: self.completed,
+                            congestion_errors_total: self.errors,
+                            ..usage(1, self.seq)
+                        },
+                        self.now,
+                    )
+                    .quota_streams;
+            }
+        }
+        self.now
+    }
+}
+
+/// Drive `windows` probe windows with a [`Driver`] that starts at `start`.
 fn run_windows(
     controller: &ConcurrencyController,
     start: Instant,
@@ -23,41 +85,7 @@ fn run_windows(
     errors_per_window: u64,
     goodput: impl Fn(i64) -> i64,
 ) -> Instant {
-    let mut now = start;
-    let mut seq = 10_000;
-    let mut completed = 0i64;
-    let mut errors = 0u64;
-    let mut quota_streams = UNLIMITED_STREAMS;
-    for _ in 0..windows {
-        for _ in 0..10 {
-            now += Duration::from_secs(1);
-            seq += 1;
-            let target = controller.snapshot(now).target_bytes;
-            // 4 MiB per request; a connection cap holds bytes back too.
-            let mut streams = target / (4 * MIB);
-            if quota_streams != UNLIMITED_STREAMS {
-                streams = streams.min(quota_streams.max(1));
-            }
-            let in_flight = (streams * 4 * MIB).min(target);
-            completed += goodput(in_flight);
-            errors += errors_per_window / 10;
-            quota_streams = controller
-                .sync(
-                    WorkerUsage {
-                        used_bytes: in_flight,
-                        peak_bytes: target,
-                        used_streams: streams,
-                        max_task_streams: 1,
-                        completed_bytes_total: completed,
-                        congestion_errors_total: errors,
-                        ..usage(1, seq)
-                    },
-                    now,
-                )
-                .quota_streams;
-        }
-    }
-    now
+    Driver::new(start).run(controller, windows, errors_per_window, goodput)
 }
 
 #[test]

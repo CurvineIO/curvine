@@ -118,20 +118,29 @@ impl TransferConcurrencyConf {
     pub const DEFAULT_SYNC_INTERVAL: &'static str = "1s";
     pub const DEFAULT_QUOTA_TTL: &'static str = "5s";
 
-    fn init(&mut self) -> FsResult<()> {
-        let range = self.inflight_bytes_range_str.trim();
+    /// The two ends of an `inflight_bytes_range` such as "64MB..64GB", in
+    /// bytes. Also what `cv transfer concurrency --inflight-bytes-range`
+    /// takes, so the option and the configuration file are spelt alike.
+    pub fn parse_inflight_bytes_range(range: &str) -> FsResult<(i64, i64)> {
+        let range = range.trim();
         let Some((lo, hi)) = range.split_once("..").or_else(|| range.split_once('-')) else {
             return Err(FsError::common(format!(
                 "transfer.global_adaptive_concurrency.inflight_bytes_range {range:?} must be \"min..max\""
             )));
         };
-        self.min_bytes = ByteUnit::from_str(lo.trim())?.as_byte() as i64;
-        self.max_bytes = ByteUnit::from_str(hi.trim())?.as_byte() as i64;
-        if self.min_bytes <= 0 || self.max_bytes < self.min_bytes {
+        let min_bytes = ByteUnit::from_str(lo.trim())?.as_byte() as i64;
+        let max_bytes = ByteUnit::from_str(hi.trim())?.as_byte() as i64;
+        if min_bytes <= 0 || max_bytes < min_bytes {
             return Err(FsError::common(format!(
                 "transfer.global_adaptive_concurrency.inflight_bytes_range {range:?} must have 0 < min <= max"
             )));
         }
+        Ok((min_bytes, max_bytes))
+    }
+
+    fn init(&mut self) -> FsResult<()> {
+        (self.min_bytes, self.max_bytes) =
+            Self::parse_inflight_bytes_range(&self.inflight_bytes_range_str)?;
         self.max_bandwidth = Self::parse_rate("max_bandwidth", &self.max_bandwidth_str)?;
         self.min_stream_rate = Self::parse_rate("min_stream_rate", &self.min_stream_rate_str)?;
         self.probe_window = DurationUnit::from_str(&self.probe_window_str)?.as_duration();
