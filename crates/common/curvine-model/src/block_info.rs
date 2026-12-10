@@ -332,6 +332,16 @@ impl WriteFileBlocks {
             // stale resize alloc_opts. Otherwise the next rewrite reopen re-applies
             // an old truncate and shrinks the staging copy (LTP ftest/pwrite).
             lb.block.alloc_opts = None;
+            // Prune any evicted replicas from cached block locations so a later
+            // seek-back reopen targets only surviving committed workers.
+            if !commit.locations.is_empty() {
+                lb.locs.retain(|addr| {
+                    commit
+                        .locations
+                        .iter()
+                        .any(|loc| loc.worker_id == addr.worker_id)
+                });
+            }
         } else {
             return err_box!("Not found block {}", commit.block_id);
         }

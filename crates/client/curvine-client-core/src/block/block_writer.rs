@@ -357,14 +357,54 @@ impl Drop for InflightGuard<'_> {
     }
 }
 
+/// Marks `fatal_err` if dropped before `disarm()` is called, ensuring an
+/// interrupted mutating async operation latches the aggregate `BlockWriter`
+/// unusable so retries cannot duplicate bytes across diverged replicas.
+struct CancelLatch<'a> {
+    fatal_err: &'a mut Option<String>,
+    op_name: &'static str,
+    armed: bool,
+}
+
+impl<'a> CancelLatch<'a> {
+    fn new(fatal_err: &'a mut Option<String>, op_name: &'static str) -> Self {
+        Self {
+            fatal_err,
+            op_name,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelLatch<'_> {
+    fn drop(&mut self) {
+        if self.armed && self.fatal_err.is_none() {
+            *self.fatal_err = Some(format!(
+                "interrupted during {} (replicas may have diverged)",
+                self.op_name
+            ));
+        }
+    }
+}
+
 pub struct BlockWriter {
     inners: Vec<WriterAdapter>,
     locate: LocatedBlock,
     fs_context: Arc<FsContext>,
+    block_size: i64,
     /// True only for freshly allocated multi-replica blocks (`len == 0 && pos == 0`
     /// and `locs.len() >= 2`). Reopened committed blocks cannot drop replicas
     /// without Master removing stale locations, otherwise readers could see stale data.
     allow_degrade: bool,
+    /// Latched fatal error for this writer: set when a strict (`!allow_degrade`)
+    /// operation fails, all replicas fail, or an async mutating operation is
+    /// cancelled mid-flight. Rejects subsequent I/O and `complete()`, while
+    /// `cancel()` remains allowed for best-effort cleanup of surviving replicas.
+    fatal_err: Option<String>,
 }
 
 impl BlockWriter {
@@ -400,38 +440,55 @@ impl BlockWriter {
             inners,
             locate,
             fs_context,
+            block_size,
             allow_degrade,
+            fatal_err: None,
         };
         Ok(writer)
     }
 
-    pub async fn write(&mut self, chunk: DataSlice) -> FsResult<()> {
-        if self.inners.is_empty() {
-            return err_box!("No available replica writer for write");
+    fn check_usable(&self, op_name: &str) -> FsResult<()> {
+        if let Some(reason) = &self.fatal_err {
+            return err_box!("BlockWriter is unusable for {}: {}", op_name, reason);
         }
+        if self.inners.is_empty() {
+            return err_box!("No available replica writer for {}", op_name);
+        }
+        Ok(())
+    }
+
+    pub async fn write(&mut self, chunk: DataSlice) -> FsResult<()> {
+        self.check_usable("write")?;
         let chunk = chunk.freeze();
         let metrics = FsContext::get_metrics();
         let started = TimeSpent::new();
         let inflight = InflightGuard::new(&metrics.write_inflight);
+        let cancel_latch = CancelLatch::new(&mut self.fatal_err, "write");
         let results = join_all(
             self.inners
                 .iter_mut()
                 .map(|writer| writer.write(chunk.clone())),
         )
         .await;
+        cancel_latch.disarm();
         drop(inflight);
         metrics.write_backend_us.observe(started.used_us() as f64);
         let fs_context = &self.fs_context;
-        reconcile_replicas(
+        let res = reconcile_replicas(
             &mut self.inners,
             results,
             self.allow_degrade,
             "write",
             |addr, _| fs_context.add_failed_worker(addr),
-        )
+        );
+        if let Err(ref e) = res {
+            self.fatal_err = Some(e.to_string());
+        }
+        res
     }
 
     pub(crate) async fn write_group(&mut self, chunks: Vec<DataSlice>, bytes: i64) -> FsResult<()> {
+        self.check_usable("write")?;
         if let [Remote(remote)] = self.inners.as_mut_slice() {
             if chunks
                 .iter()
@@ -440,13 +497,17 @@ impl BlockWriter {
                 let metrics = FsContext::get_metrics();
                 let started = TimeSpent::new();
                 let _inflight = InflightGuard::new(&metrics.write_inflight);
+                let cancel_latch = CancelLatch::new(&mut self.fatal_err, "write");
                 let result = remote.write_group(chunks, bytes).await;
+                cancel_latch.disarm();
                 metrics.write_backend_us.observe(started.used_us() as f64);
                 if let Err(e) = result {
                     let addr = remote.worker_address().clone();
                     self.fs_context.add_failed_worker(&addr);
                     self.inners.clear();
-                    return Err(e.ctx(format!("failed to write block on {}", addr)));
+                    let err = e.ctx(format!("failed to write block on {}", addr));
+                    self.fatal_err = Some(err.to_string());
+                    return Err(err);
                 }
                 return Ok(());
             }
@@ -462,33 +523,41 @@ impl BlockWriter {
     }
 
     pub async fn flush(&mut self) -> FsResult<()> {
-        if self.inners.is_empty() {
-            return err_box!("No available replica writer for flush");
-        }
+        self.check_usable("flush")?;
+        let cancel_latch = CancelLatch::new(&mut self.fatal_err, "flush");
         let results = join_all(self.inners.iter_mut().map(WriterAdapter::flush)).await;
+        cancel_latch.disarm();
         let fs_context = &self.fs_context;
-        reconcile_replicas(
+        let res = reconcile_replicas(
             &mut self.inners,
             results,
             self.allow_degrade,
             "flush",
             |addr, _| fs_context.add_failed_worker(addr),
-        )
+        );
+        if let Err(ref e) = res {
+            self.fatal_err = Some(e.to_string());
+        }
+        res
     }
 
     pub async fn complete(&mut self) -> FsResult<CommitBlock> {
-        if self.inners.is_empty() {
-            return err_box!("No available replica writer for complete");
-        }
+        self.check_usable("complete")?;
+        let cancel_latch = CancelLatch::new(&mut self.fatal_err, "complete");
         let results = join_all(self.inners.iter_mut().map(WriterAdapter::complete)).await;
+        cancel_latch.disarm();
         let fs_context = &self.fs_context;
-        reconcile_replicas(
+        let res = reconcile_replicas(
             &mut self.inners,
             results,
             self.allow_degrade,
             "complete",
             |addr, _| fs_context.add_failed_worker(addr),
-        )?;
+        );
+        if let Err(e) = res {
+            self.fatal_err = Some(e.to_string());
+            return Err(e);
+        }
         Ok(self.to_commit_block())
     }
 
@@ -526,19 +595,30 @@ impl BlockWriter {
         if pos < 0 {
             return err_box!("Cannot seek to negative position: {}", pos);
         }
-        if self.inners.is_empty() {
-            return err_box!("No available replica writer for seek");
+        if pos > self.block_size {
+            return err_box!(
+                "Seek position {} exceeds block capacity {}",
+                pos,
+                self.block_size
+            );
         }
+        self.check_usable("seek")?;
 
+        let cancel_latch = CancelLatch::new(&mut self.fatal_err, "seek");
         let results = join_all(self.inners.iter_mut().map(|writer| writer.seek(pos))).await;
+        cancel_latch.disarm();
         let fs_context = &self.fs_context;
-        reconcile_replicas(
+        let res = reconcile_replicas(
             &mut self.inners,
             results,
             self.allow_degrade,
             "seek",
             |addr, _| fs_context.add_failed_worker(addr),
-        )
+        );
+        if let Err(ref e) = res {
+            self.fatal_err = Some(e.to_string());
+        }
+        res
     }
 
     pub fn to_commit_block(&self) -> CommitBlock {
