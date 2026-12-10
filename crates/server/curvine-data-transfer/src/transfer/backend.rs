@@ -698,6 +698,114 @@ impl TransferStore for TransferStoreBackend {
         })
     }
 
+    fn task_summary(
+        &self,
+        job_id: &str,
+        run_id: u64,
+    ) -> FsResult<curvine_model::TransferTaskSummary> {
+        self.record_store_operation("task_summary", || match self {
+            Self::Memory(store) => store.task_summary(job_id, run_id),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.task_summary(job_id, run_id),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.task_summary(job_id, run_id),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.task_summary(job_id, run_id),
+        })
+    }
+
+    fn task_outcome(
+        &self,
+        job_id: &str,
+        run_id: u64,
+    ) -> FsResult<crate::transfer::TransferTaskOutcome> {
+        self.record_store_operation("task_outcome", || match self {
+            Self::Memory(store) => store.task_outcome(job_id, run_id),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.task_outcome(job_id, run_id),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.task_outcome(job_id, run_id),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.task_outcome(job_id, run_id),
+        })
+    }
+
+    fn requeue_failed_tasks_with_progress(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        max_retries: usize,
+        now_ms: i64,
+    ) -> FsResult<usize> {
+        self.record_store_operation("requeue_failed_tasks_with_progress", || match self {
+            Self::Memory(store) => store.requeue_failed_tasks_with_progress(
+                job_id,
+                run_id,
+                owner,
+                lease_epoch,
+                max_retries,
+                now_ms,
+            ),
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => store.requeue_failed_tasks_with_progress(
+                job_id,
+                run_id,
+                owner,
+                lease_epoch,
+                max_retries,
+                now_ms,
+            ),
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => store.requeue_failed_tasks_with_progress(
+                job_id,
+                run_id,
+                owner,
+                lease_epoch,
+                max_retries,
+                now_ms,
+            ),
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => store.requeue_failed_tasks_with_progress(
+                job_id,
+                run_id,
+                owner,
+                lease_epoch,
+                max_retries,
+                now_ms,
+            ),
+        })
+    }
+
+    fn cancel_recoverable_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        message: &str,
+        now_ms: i64,
+    ) -> FsResult<Vec<(u32, String)>> {
+        self.record_store_operation("cancel_recoverable_tasks", || match self {
+            Self::Memory(store) => {
+                store.cancel_recoverable_tasks(job_id, run_id, owner, lease_epoch, message, now_ms)
+            }
+            #[cfg(feature = "transfer-store-sqlite")]
+            Self::Sqlite(store) => {
+                store.cancel_recoverable_tasks(job_id, run_id, owner, lease_epoch, message, now_ms)
+            }
+            #[cfg(feature = "transfer-store-mysql")]
+            Self::Mysql(store) => {
+                store.cancel_recoverable_tasks(job_id, run_id, owner, lease_epoch, message, now_ms)
+            }
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => {
+                store.cancel_recoverable_tasks(job_id, run_id, owner, lease_epoch, message, now_ms)
+            }
+        })
+    }
+
     fn start_task_attempt(&self, start: TaskAttemptStart) -> FsResult<bool> {
         self.record_store_operation("start_task_attempt", || match self {
             Self::Memory(store) => store.start_task_attempt(start),

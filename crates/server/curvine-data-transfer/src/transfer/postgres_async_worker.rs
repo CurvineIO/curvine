@@ -558,6 +558,51 @@ impl TransferStore for AsyncPostgresWorker {
         self.call(move |store| store.has_recoverable_tasks(&job_id, run_id))
     }
 
+    fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<super::TransferTaskOutcome> {
+        let job_id = job_id.to_owned();
+        self.call(move |store| store.task_outcome(&job_id, run_id))
+    }
+
+    fn requeue_failed_tasks_with_progress(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        max_retries: usize,
+        now_ms: i64,
+    ) -> FsResult<usize> {
+        let job_id = job_id.to_owned();
+        let owner = owner.to_owned();
+        self.call(move |store| {
+            store.requeue_failed_tasks_with_progress(
+                &job_id,
+                run_id,
+                &owner,
+                lease_epoch,
+                max_retries,
+                now_ms,
+            )
+        })
+    }
+
+    fn cancel_recoverable_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        message: &str,
+        now_ms: i64,
+    ) -> FsResult<Vec<(u32, String)>> {
+        let job_id = job_id.to_owned();
+        let owner = owner.to_owned();
+        let message = message.to_owned();
+        self.call(move |store| {
+            store.cancel_recoverable_tasks(&job_id, run_id, &owner, lease_epoch, &message, now_ms)
+        })
+    }
+
     fn start_task_attempt(&self, start: TaskAttemptStart) -> FsResult<bool> {
         self.call(move |store| store.start_task_attempt(start))
     }
