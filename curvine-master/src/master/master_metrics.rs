@@ -231,6 +231,10 @@ impl BalancerMetrics {
     }
 
     pub(crate) fn set_state(&self, state: &str) {
+        debug_assert!(
+            BALANCER_STATES.contains(&state),
+            "unknown balancer state {state}"
+        );
         for value in BALANCER_STATES {
             self.state
                 .with_label_values(&[*value])
@@ -888,6 +892,11 @@ mod tests {
         let output = Metrics::text_output().unwrap();
         assert!(output.contains("master_balancer_state{state=\"running\"} 1"));
         assert!(output.contains("master_balancer_state{state=\"disabled\"} 0"));
+        let hot_states: i64 = BALANCER_STATES
+            .iter()
+            .map(|state| metrics.balancer.state.with_label_values(&[*state]).get())
+            .sum();
+        assert_eq!(hot_states, 1, "exactly one balancer state is 1");
         assert!(output.contains("master_balancer_round_bytes_planned_total 100"));
         assert!(output.contains("master_balancer_bytes_admitted_total 64"));
         assert!(output.contains("master_balancer_bytes_moved_total 32"));

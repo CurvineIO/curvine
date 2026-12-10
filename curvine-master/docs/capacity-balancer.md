@@ -72,6 +72,12 @@ IDs, Worker IDs, hostnames, and request details are never metric labels.
 | `master_balancer_errors_total{reason}` | counter | Errors by bounded reason, such as `internal_error`, `no_feasible_move`, or `move_not_settled`. |
 | `master_balancer_skipped_blocks_total{reason}` | counter | Bounded skip reasons such as `busy`, `incomplete`, `oversized_or_invalid`, `no_target`, and `leadership_changed`. |
 
+A Move counts as completed once the designated source release is acknowledged by
+metadata, even if the post-Move capacity reports do not refresh before the settlement
+deadline; that run is reported `blocked` with
+`Move completed but fresh capacity reports were not observed` and still increments
+`completed_moves` and `bytes_moved_total`.
+
 `round_bytes_planned_total` is intentionally different from
 `bytes_admitted_total`: capacity-model budgets do not prove that a concrete block and
 fenced target exist. A rising `rounds_total` with no corresponding admitted bytes is a

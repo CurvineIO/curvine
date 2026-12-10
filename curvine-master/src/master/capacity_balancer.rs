@@ -110,10 +110,11 @@ impl CapacityBalancer {
             state: FastMutex::new(State::default()),
             metrics,
         };
-        balancer
-            .metrics
-            .balancer
-            .set_state(if enabled { "idle" } else { "disabled" });
+        balancer.metrics.balancer.set_state(if enabled {
+            Phase::Idle.as_str()
+        } else {
+            Phase::Disabled.as_str()
+        });
         balancer
     }
 
@@ -134,7 +135,7 @@ impl CapacityBalancer {
                 "threshold must be between 0 and 1",
             ));
         }
-        Self::observe_epoch(fs, &mut state);
+        self.observe_epoch(fs, &mut state);
         if state.status.phase == Phase::Running {
             return if state.status.threshold_bps == Some(threshold) {
                 Ok(state.status.clone())
@@ -159,14 +160,14 @@ impl CapacityBalancer {
             },
             ..Default::default()
         };
-        self.metrics.balancer.set_state("running");
+        self.metrics.balancer.set_state(Phase::Running.as_str());
         Ok(state.status.clone())
     }
 
     pub(crate) fn stop(&self, fs: &MasterFilesystem) -> FsResult<BalanceStatus> {
         let mut state = self.state.lock();
         fs.master_monitor.check_serving()?;
-        Self::observe_epoch(fs, &mut state);
+        self.observe_epoch(fs, &mut state);
         if state.status.phase == Phase::Running {
             state.stop();
         }
@@ -182,7 +183,7 @@ impl CapacityBalancer {
     pub(crate) fn status(&self, fs: &MasterFilesystem) -> FsResult<BalanceStatus> {
         let mut state = self.state.lock();
         fs.master_monitor.check_serving()?;
-        Self::observe_epoch(fs, &mut state);
+        self.observe_epoch(fs, &mut state);
         let phase = if fs.conf.balancer_enabled {
             state.status.phase
         } else {
@@ -199,13 +200,13 @@ impl CapacityBalancer {
         })
     }
 
-    fn observe_epoch(fs: &MasterFilesystem, state: &mut State) {
+    fn observe_epoch(&self, fs: &MasterFilesystem, state: &mut State) {
         if state
             .epoch
             .is_some_and(|epoch| !fs.can_dispatch_drain_deletes(epoch))
             && matches!(state.status.phase, Phase::Running | Phase::Stopping)
         {
-            state.leadership_changed();
+            state.leadership_changed(&self.metrics.balancer);
         }
     }
 
@@ -234,7 +235,7 @@ impl CapacityBalancer {
 
     fn tick(&self, fs: &MasterFilesystem, replication: &MasterReplicationManager) {
         let mut state = self.state.lock();
-        Self::observe_epoch(fs, &mut state);
+        self.observe_epoch(fs, &mut state);
         self.metrics.balancer.set_state(state.status.phase.as_str());
         if let Err(error) = state.advance(fs, replication, &self.metrics.balancer) {
             self.metrics.balancer.error("internal_error");
@@ -254,10 +255,11 @@ impl State {
         };
     }
 
-    fn leadership_changed(&mut self) {
+    fn leadership_changed(&mut self, metrics: &super::master_metrics::BalancerMetrics) {
         self.round = None;
         self.pending = None;
         self.status.inflight_block = None;
+        metrics.inflight_moves.set(0);
         self.status.phase = Phase::LeadershipChanged;
         self.status.detail = Some("serving epoch changed; a new manual start is required".into());
     }
@@ -367,7 +369,7 @@ impl State {
         match plan.outcome {
             PlanOutcome::Balanced => {
                 self.status.phase = Phase::Balanced;
-                metrics.set_state("balanced");
+                metrics.set_state(Phase::Balanced.as_str());
             }
             PlanOutcome::Planned => {
                 self.status.round = self.status.round.saturating_add(1);
@@ -381,17 +383,17 @@ impl State {
             }
             PlanOutcome::NoEligibleWorkers => {
                 self.block("no fresh Worker to plan against");
-                metrics.set_state("blocked");
+                metrics.set_state(Phase::Blocked.as_str());
                 metrics.error("no_feasible_move");
             }
             PlanOutcome::NoFeasibleMove => {
                 self.block("no feasible source and target byte budgets");
-                metrics.set_state("blocked");
+                metrics.set_state(Phase::Blocked.as_str());
                 metrics.error("no_feasible_move");
             }
             PlanOutcome::BudgetExhausted => {
                 self.block("round budget is zero; set master.balancer_bytes_per_iteration");
-                metrics.set_state("blocked");
+                metrics.set_state(Phase::Blocked.as_str());
                 metrics.error("no_feasible_move");
             }
         }
@@ -703,7 +705,9 @@ mod tests {
             epoch: Some(fs.drain_delete_epoch()),
             ..Default::default()
         };
-        state.begin_round(&fs).unwrap();
+        let _serial = Master::metric_test_serial();
+        let metrics = Master::get_metrics().unwrap();
+        state.begin_round(&fs, &metrics.balancer).unwrap();
         assert_eq!(state.status.phase, Phase::Balanced);
         assert_eq!(state.status.detail, None);
     }
@@ -797,6 +801,7 @@ mod tests {
 
     fn pending_move(block_id: i64, source: u32, target: u32) -> Pending {
         Pending {
+            len: 4,
             block_id,
             request: MoveRequest {
                 source,
@@ -834,7 +839,10 @@ mod tests {
         let block = settle_block(&fs, "/move", 2, &[1, 2]);
         let manager = settle_manager(&fs, &conf);
         let mut pending = pending_move(block, 1, 2);
-        assert_eq!(pending.settled(&fs, &manager).unwrap(), Some(false));
+        assert_eq!(
+            pending.settled(&fs, &manager).unwrap(),
+            Some((false, false))
+        );
     }
 
     #[test]
@@ -856,13 +864,13 @@ mod tests {
                 wm.worker_map.workers.get_mut(&id).unwrap().last_update = observed + 1;
             }
         }
-        assert_eq!(pending.settled(&fs, &manager).unwrap(), Some(true));
+        assert_eq!(pending.settled(&fs, &manager).unwrap(), Some((true, true)));
 
         // Missing the refresh deadline reports a failed settlement.
         let mut stale = pending_move(block, 1, 2);
         assert_eq!(stale.settled(&fs, &manager).unwrap(), None);
         stale.refresh_deadline = Some(Instant::now() - Duration::from_millis(1));
-        assert_eq!(stale.settled(&fs, &manager).unwrap(), Some(false));
+        assert_eq!(stale.settled(&fs, &manager).unwrap(), Some((true, false)));
     }
 
     #[test]
@@ -894,6 +902,11 @@ mod tests {
 
     #[test]
     fn leadership_change_clears_only_leader_local_controller_state() {
+        use crate::master::Master;
+
+        let _serial = Master::metric_test_serial();
+        let metrics = Master::get_metrics().unwrap();
+        metrics.balancer.inflight_moves.set(1);
         let mut state = State {
             status: BalanceStatus {
                 phase: Phase::Running,
@@ -914,10 +927,11 @@ mod tests {
             }),
             ..Default::default()
         };
-        state.leadership_changed();
+        state.leadership_changed(&metrics.balancer);
         assert_eq!(state.status.phase, Phase::LeadershipChanged);
         assert!(state.pending.is_none());
         assert!(state.round.is_none());
         assert_eq!(state.status.inflight_block, None);
+        assert_eq!(metrics.balancer.inflight_moves.get(), 0);
     }
 }
