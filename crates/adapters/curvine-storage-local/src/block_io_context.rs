@@ -531,9 +531,10 @@ impl BlockReadContext {
         let head = (start - first.start) as usize;
         let cached = buf.freeze();
         let wanted = cached.slice(head..head + len as usize);
-        self.verified_cache = Some(VerifiedReadCache {
-            start: first.start,
-            data: cached,
+        let tail = (end - first.start) as usize;
+        self.verified_cache = (tail < cached.len()).then(|| VerifiedReadCache {
+            start: end,
+            data: Bytes::copy_from_slice(&cached[tail..]),
         });
         Ok(DataSlice::Bytes(wanted))
     }
