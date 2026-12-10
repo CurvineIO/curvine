@@ -400,7 +400,11 @@ mod tests {
     /// A `SenderTask` wired to an unreachable peer: nothing can be proposed, so
     /// only batch assembly (fold + byte accounting) is under test.
     fn idle_sender(coalesce: bool, flush_batch_bytes: u64) -> SenderTask {
-        idle_sender_with_tracker(coalesce, flush_batch_bytes, Arc::new(CommitTracker::new(false)))
+        idle_sender_with_tracker(
+            coalesce,
+            flush_batch_bytes,
+            Arc::new(CommitTracker::new(false)),
+        )
     }
 
     /// Same, but with a tracker the caller can inspect: a test that asserts
