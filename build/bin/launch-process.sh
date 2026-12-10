@@ -163,7 +163,10 @@ stop() {
       echo "process pid=${PID} cannot be signalled; it may belong to another user. Please check permissions"
       exit 1
     else
+      # The recorded process is gone: drop the stale file so status and the
+      # cluster scripts stop reporting a service that is not there.
       echo "no ${SERVICE_NAME} to stop"
+      rm -f "${PID_FILE}"
     fi
   else
     echo "Not found ${SERVICE_NAME} pid file"

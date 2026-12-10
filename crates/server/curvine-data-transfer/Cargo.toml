@@ -89,3 +89,4 @@ required-features = ["transfer-store-postgres"]
 [dev-dependencies]
 postgres = { workspace = true }
 reqwest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

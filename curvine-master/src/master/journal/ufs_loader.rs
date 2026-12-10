@@ -1059,11 +1059,31 @@ impl UfsLoader {
         }
     }
 
+    /// True when `ufs_path` is the UFS location a mount on `mount_ufs_path`
+    /// points at, whatever the trailing-slash spelling of either.
+    fn is_ufs_mount_root(mount_ufs_path: &str, ufs_path: &Path) -> FsResult<bool> {
+        let root = Path::from_str(mount_ufs_path)?;
+        Ok(ufs_path.full_path().trim_end_matches('/') == root.full_path().trim_end_matches('/'))
+    }
+
     pub async fn mkdir(&self, e: &MkdirEntry) -> CommonResult<()> {
         let path = Path::from_str(&e.path)?;
-        let Some((_, mnt)) = self.get_mnt(&path)? else {
+        let Some((ufs_path, mnt)) = self.get_mnt(&path)? else {
             return Ok(());
         };
+
+        // `mount` creates the mount point in the namespace before it registers
+        // the mount, so by the time this entry is replayed it resolves to the
+        // UFS root. That directory is the mount's precondition, not something
+        // the namespace created: on an object store "create the root" is a
+        // bucket creation request, which fails for good and stalls the replay.
+        if Self::is_ufs_mount_root(&mnt.info.ufs_path, &ufs_path)? {
+            debug!(
+                "mkdir: {} is the root of mount {}, nothing to create on UFS",
+                e.path, mnt.info.ufs_path
+            );
+            return Ok(());
+        }
 
         // A retried batch replays this entry after the rename that moved the
         // inode, so the stale path must not be recreated on UFS.
@@ -1110,6 +1130,15 @@ impl UfsLoader {
         let src = Path::from_str(&e.src)?;
         let dst = Path::from_str(&e.dst)?;
         if let Some((src_ufs_path, mnt)) = self.get_mnt(&src)? {
+            // Same reasoning as in `delete`: a live mount point cannot be
+            // renamed, so this entry predates the mount.
+            if Self::is_ufs_mount_root(&mnt.info.ufs_path, &src_ufs_path)? {
+                warn!(
+                    "rename: {} -> {} predates mount {} and names its root, leaving the UFS alone",
+                    e.src, e.dst, mnt.info.ufs_path
+                );
+                return Ok(());
+            }
             let ufs = mnt.ufs()?;
             if !ufs.exists(&src_ufs_path).await? {
                 warn!(
@@ -1186,6 +1215,17 @@ impl UfsLoader {
         let Some((ufs_path, mnt)) = self.get_mnt(&path)? else {
             return Ok(());
         };
+        // Entries resolve against the live mount table, and the namespace
+        // refuses to delete a mount point. An entry that maps to a mount's root
+        // was therefore journaled before the path was recreated and mounted:
+        // replaying it would recursively delete everything the mount exposes.
+        if Self::is_ufs_mount_root(&mnt.info.ufs_path, &ufs_path)? {
+            warn!(
+                "delete: {} predates mount {} and names its root, leaving the UFS alone",
+                e.path, mnt.info.ufs_path
+            );
+            return Ok(());
+        }
         // `delete` stats the path itself, so an `exists` pre-check only adds
         // round trips and turns a racing delete into a retried entry. A missing
         // object is the expected steady state here, not an error.
@@ -1223,6 +1263,32 @@ mod tests {
     use raft::StateRole;
     use std::fs;
     use std::path::PathBuf;
+
+    // The mount point maps to the mount's UFS path however that was spelled;
+    // a directory below it never does.
+    #[test]
+    fn only_the_mount_point_maps_to_the_ufs_mount_root() {
+        for ufs in [
+            "s3://bucket",
+            "s3://bucket/",
+            "s3://bucket/a",
+            "s3://bucket/a/",
+        ] {
+            let info = MountOptions::builder().build().to_info(1, "/mnt", ufs);
+            let to_ufs = |cv: &str| info.get_ufs_path(&Path::from_str(cv).unwrap()).unwrap();
+
+            let root = to_ufs("/mnt");
+            assert!(
+                UfsLoader::is_ufs_mount_root(&info.ufs_path, &root).unwrap(),
+                "mount on {ufs}: {root} is its root"
+            );
+            let child = to_ufs("/mnt/a");
+            assert!(
+                !UfsLoader::is_ufs_mount_root(&info.ufs_path, &child).unwrap(),
+                "mount on {ufs}: {child} is below its root"
+            );
+        }
+    }
 
     /// A leader whose journal owes two entries on the fs_mode mount `/mnt`:
     /// index 1 creates `/mnt/blocked/child`, which can never succeed because

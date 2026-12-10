@@ -291,6 +291,15 @@ After the findings table, record a **local verdict** (do not post this block to 
 
 Do not choose Approve without evidence of review. A findings table with zero comments is valid when the change is sound; still state what was inspected.
 
+### Generate the local HTML report
+
+After recording the local verdict, use [cv-review-report](../cv-review-report/SKILL.md)
+to produce `.review/pr-<number>/report.html` from the exact reviewed merge base and
+head. Include the reviewed findings, file-level explanations, and hunk-level
+explanations. Report its path to the user before requesting any posting approval.
+If the report cannot be generated, explain the limitation rather than claiming it
+exists. The report is local and does not authorize or replace GitHub review comments.
+
 ## Step 7: Draft the Review Comments Locally
 
 For each draft comment, include:
@@ -405,6 +414,7 @@ Post only the comments the user approved.
 - [ ] Structural findings include a named remedy
 - [ ] Findings table produced with severity (`blocker` / `must-fix` / `suggestion`)
 - [ ] Local verdict recorded (Approve / Request changes / Comment) with evidence
+- [ ] Local HTML report generated, or its generation failure explained
 - [ ] User decided on next action (fix / post / discuss)
 - [ ] Review posted only after explicit approval; posted comments use Critical / Required / Optional prefixes
 - [ ] Wrap-up summary emitted per the Wrap-up Summary section, including its Chinese translation
@@ -427,6 +437,7 @@ Then append the same summary in Chinese under a `### Summary (Chinese)` heading:
 ## Related
 
 * Handle existing reviewer comments → [cv-address-pr-review](../cv-address-pr-review/SKILL.md)
+* Explain the review in a local interactive report → [cv-review-report](../cv-review-report/SKILL.md)
 * Fix findings and update PR → [cv-create-pr](../cv-create-pr/SKILL.md)
 * Review during issue fix → [cv-handle-issue](../cv-handle-issue/SKILL.md)
 * CSI-specific scenarios → [cv-csi-test](../cv-csi-test/SKILL.md)

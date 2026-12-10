@@ -16,8 +16,45 @@ use curvine_error::FsResult;
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
     TransferPlanningProgress, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
-    TransferTaskState, TransferTenantSummary,
+    TransferTaskState, TransferTaskSummary, TransferTenantSummary,
 };
+use curvine_runtime::common::LocalTime;
+use std::collections::HashSet;
+
+/// Task rows read per page by the store-level fallback scans below.
+pub(crate) const STORE_SCAN_PAGE: usize = 5_000;
+
+/// Whether a failed task holds partial data and still has retries left.
+pub(crate) fn failed_task_can_retry(task: &TransferTaskRecord, max_retries: usize) -> bool {
+    task.state == TransferTaskState::Failed
+        && task.progress.loaded_size > 0
+        && (task.retry_count as usize) < max_retries
+}
+
+/// What the terminal transition reads from one run's task rows: a projection
+/// of [`TransferTaskSummary`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferTaskOutcome {
+    pub completed: u64,
+    pub failed: u64,
+    /// The summary message when a task failed, empty otherwise.
+    pub failure_message: String,
+}
+
+impl From<TransferTaskSummary> for TransferTaskOutcome {
+    fn from(summary: TransferTaskSummary) -> Self {
+        let failed = summary.counts.failed;
+        Self {
+            completed: summary.counts.completed,
+            failed,
+            failure_message: if failed > 0 {
+                summary.progress.message
+            } else {
+                String::new()
+            },
+        }
+    }
+}
 
 /// Selection policy only; all modes share the existing atomic claim and capacity checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +276,163 @@ pub trait TransferStore: Send + Sync + 'static {
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool>;
 
     fn has_recoverable_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool>;
+
+    /// Summary of one run's task rows: per-state counts, byte totals and the
+    /// summary message. It walks the task table in pages, so its cost grows
+    /// with the run; the scheduler's terminal transition reads
+    /// [`Self::task_outcome`] instead.
+    fn task_summary(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskSummary> {
+        let mut accumulator =
+            curvine_model::TransferSummaryAccumulator::new(LocalTime::mills() as i64);
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.list_task_progress_page_after(
+                job_id,
+                run_id,
+                after.as_deref(),
+                STORE_SCAN_PAGE,
+            )?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.task_id.clone());
+            for task in &page {
+                accumulator.push(task);
+            }
+        }
+        Ok(accumulator.finish())
+    }
+
+    /// The part of [`Self::task_summary`] the terminal transition needs, with
+    /// the same values in every store.
+    ///
+    /// The default projects the full summary. A store that can answer without
+    /// walking every task row overrides it.
+    fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskOutcome> {
+        self.task_summary(job_id, run_id).map(Into::into)
+    }
+
+    /// Move failed tasks that hold partial data and still have retries left
+    /// back to Pending. Returns how many moved, so the caller can renew the
+    /// lease and let them run. The default moves at most one page; a store with
+    /// a bulk update moves at most one chunk. Callers repeat until a terminal
+    /// transition happens.
+    fn requeue_failed_tasks_with_progress(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        max_retries: usize,
+        now_ms: i64,
+    ) -> FsResult<usize> {
+        let mut requeued = 0usize;
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.list_task_progress_page_after(
+                job_id,
+                run_id,
+                after.as_deref(),
+                STORE_SCAN_PAGE,
+            )?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.task_id.clone());
+            for task in &page {
+                if !failed_task_can_retry(task, max_retries) {
+                    continue;
+                }
+                if self.update_task_state(TransferTaskStateUpdate {
+                    job_id: task.job_id.clone(),
+                    run_id: task.run_id,
+                    owner: owner.to_string(),
+                    lease_epoch,
+                    task_id: task.task_id.clone(),
+                    from_states: vec![TransferTaskState::Failed],
+                    state: TransferTaskState::Pending,
+                    message: format!(
+                        "retrying failed task after receiving {} bytes",
+                        task.progress.loaded_size
+                    ),
+                    now_ms,
+                })? {
+                    requeued += 1;
+                }
+            }
+            if requeued >= STORE_SCAN_PAGE {
+                break;
+            }
+        }
+        Ok(requeued)
+    }
+
+    /// Mark one run's recoverable tasks canceled and return the worker
+    /// sessions that still hold a live attempt, so the caller can stop them.
+    ///
+    /// The default walks the task table in pages. A store with a bulk update
+    /// overrides it so the cancel path is one statement per chunk. Either way
+    /// one call may leave recoverable rows behind: the scheduler keeps calling
+    /// until `has_recoverable_tasks` is false.
+    fn cancel_recoverable_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        message: &str,
+        now_ms: i64,
+    ) -> FsResult<Vec<(u32, String)>> {
+        let mut workers = HashSet::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.list_task_progress_page_after(
+                job_id,
+                run_id,
+                after.as_deref(),
+                STORE_SCAN_PAGE,
+            )?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.task_id.clone());
+            for task in &page {
+                match task.state {
+                    TransferTaskState::Pending | TransferTaskState::Stale => {
+                        let _ = self.update_task_state(TransferTaskStateUpdate {
+                            job_id: task.job_id.clone(),
+                            run_id: task.run_id,
+                            owner: owner.to_string(),
+                            lease_epoch,
+                            task_id: task.task_id.clone(),
+                            from_states: vec![task.state],
+                            state: TransferTaskState::Canceled,
+                            message: message.to_string(),
+                            now_ms,
+                        })?;
+                    }
+                    TransferTaskState::Running if task.stale_deadline_at <= now_ms => {
+                        let _ = self.update_task_state(TransferTaskStateUpdate {
+                            job_id: task.job_id.clone(),
+                            run_id: task.run_id,
+                            owner: owner.to_string(),
+                            lease_epoch,
+                            task_id: task.task_id.clone(),
+                            from_states: vec![task.state],
+                            state: TransferTaskState::Canceled,
+                            message: message.to_string(),
+                            now_ms,
+                        })?;
+                    }
+                    TransferTaskState::Running if task.worker_id != 0 => {
+                        workers.insert((task.worker_id, task.worker_session_id.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(workers.into_iter().collect())
+    }
 
     fn start_task_attempt(&self, start: TaskAttemptStart) -> FsResult<bool>;
 

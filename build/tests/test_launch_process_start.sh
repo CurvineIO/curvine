@@ -71,4 +71,14 @@ output="$(PATH="$SANDBOX/stubs:$PATH" bash "$SANDBOX/bin/launch-process.sh" s3-g
 [[ "$output" == *"s3-gateway start success"* ]] || fail "no success message: $output"
 [ -s "$PID_FILE" ] || fail "no pid file was written"
 
-echo "PASS: launch-process.sh start recognises a truncated process name"
+# `stop` with a pid file whose process is gone must remove the file, or status
+# keeps reporting a stale service after the gateway was switched off.
+kill -9 "$(cat "$PID_FILE")" 2>/dev/null || true
+sleep 0 &
+dead_pid=$!
+wait "$dead_pid"
+echo "$dead_pid" > "$PID_FILE"
+output="$(bash "$SANDBOX/bin/launch-process.sh" s3-gateway stop 2>&1)" || fail "stop failed: $output"
+[ ! -e "$PID_FILE" ] || fail "stop left a stale pid file behind: $output"
+
+echo "PASS: launch-process.sh start recognises a truncated process name and stop drops a stale pid file"

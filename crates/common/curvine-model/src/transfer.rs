@@ -633,7 +633,7 @@ pub fn summarize_transfer_tasks<'a>(
     accumulator.finish()
 }
 
-fn normalize_summary_message(message: &str) -> String {
+pub fn normalize_summary_message(message: &str) -> String {
     message
         .split_whitespace()
         .collect::<Vec<_>>()
