@@ -632,6 +632,7 @@ impl MasterFilesystem {
         self.check_mount_write(path)?;
         self.reject_bind_root_mutation(path)?;
         let inp = self.resolve_path(fs_dir, path)?;
+        self.reject_bind_source_mutation(inp.canonical_path())?;
 
         // Removing the root would orphan every trashed entry. Entries below it
         // stay permanently deletable so the recycle bin can be emptied.
@@ -875,6 +876,13 @@ impl MasterFilesystem {
         overwrite: bool,
     ) -> FsResult<RestoredTrashEntry> {
         let mut fs_dir = self.fs_dir.write();
+        // Resolve the effective destination (explicit `dst` or the trashed
+        // entry's origin) before moving anything. An overwrite restore into a
+        // subdirectory view's source root would replace the inode the view
+        // shares while its UFS path still names the old objects.
+        let effective_dst = fs_dir.restore_dst(path.as_ref(), dst)?;
+        let (canonical_dst, _) = self.canonical_for(&effective_dst)?;
+        self.reject_bind_source_mutation(&canonical_dst)?;
         let restored = fs_dir.restore_trash(path.as_ref(), dst, overwrite)?;
         drop(fs_dir);
 
@@ -1068,6 +1076,20 @@ impl MasterFilesystem {
 
         let src_canonical = src_inp.canonical_path();
         let dst_canonical = dst_inp.canonical_path();
+
+        if src_inp.is_root() {
+            return err_box!("Cannot rename root path");
+        }
+
+        // A same-path rename is a no-op even when the path is a view source
+        // root, so answer it before the source guard.
+        if src_canonical == dst_canonical {
+            return Ok(false);
+        }
+
+        self.reject_bind_source_mutation(src_canonical)?;
+        self.reject_bind_source_mutation(dst_canonical)?;
+
         let src_mid = self.mount_table.covering_mount_id(src_canonical)?;
         let dst_mid = self.mount_table.covering_mount_id(dst_canonical)?;
         if src_mid != dst_mid {
@@ -1076,14 +1098,6 @@ impl MasterFilesystem {
                 src_inp.path(),
                 dst_inp.path()
             )));
-        }
-
-        if src_inp.is_root() {
-            return err_box!("Cannot rename root path");
-        }
-
-        if src_canonical == dst_canonical {
-            return Ok(false);
         }
 
         // dst cannot be in the src directory, /a/b -> /a/b/c is not allowed (POSIX EINVAL).
@@ -1531,7 +1545,98 @@ impl MasterFilesystem {
         let fs_dir = self.fs_dir.read();
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         let statuses = fs_dir.list_status(&inp)?;
-        Ok(Self::hide_pending(inp.path(), statuses))
+        let statuses = Self::hide_pending(inp.path(), statuses);
+        let (statuses, _) =
+            self.merge_mount_roots(&fs_dir, &inp, statuses, false, &ListOptions::default());
+        Ok(statuses)
+    }
+
+    /// Adds the roots of the mounts that sit directly under `inp` to a listing of it.
+    ///
+    /// A mount root is not a child of its parent in the inode tree: a bind view is an alias of the
+    /// source inode, which already has a parent, and a directory cannot have two. The mount table
+    /// alone knows that the name exists there, so a literal listing of the parent would omit it
+    /// (`ls /staging`), although a lookup of the name resolves it (`ls /staging/<view>`). The
+    /// added entry carries the display path of the listing, so a listing through a view shows the
+    /// mounts below the source under the view's prefix.
+    ///
+    /// The status is the mount root's if the inode tree already holds it, and a synthetic directory
+    /// entry otherwise: a listing never reaches the UFS for an entry that the node has not
+    /// materialized.
+    fn merge_mount_roots(
+        &self,
+        fs_dir: &FsDir,
+        inp: &InodePath,
+        statuses: Vec<FileStatus>,
+        has_more: bool,
+        opts: &ListOptions,
+    ) -> (Vec<FileStatus>, bool) {
+        if !inp.is_full()
+            || inp
+                .get_last_inode()
+                .map(|inode| !inode.is_dir())
+                .unwrap_or(true)
+        {
+            return (statuses, has_more);
+        }
+        let display_dir = inp.path().trim_end_matches(PATH_SEPARATOR);
+        let canonical_dir = inp.canonical_path().trim_end_matches(PATH_SEPARATOR);
+        let present: HashSet<&str> = statuses.iter().map(|status| status.name.as_str()).collect();
+        let mut roots: Vec<FileStatus> = self
+            .mount_table
+            .get_mount_table()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|mount| {
+                let (parent, name) = mount.cv_path.rsplit_once(PATH_SEPARATOR)?;
+                if name.is_empty() || parent != canonical_dir || present.contains(name) {
+                    return None;
+                }
+                if let Some(start_after) = opts.start_after.as_deref() {
+                    if name <= start_after {
+                        return None;
+                    }
+                }
+                let mut status = self
+                    .mount_root_status(fs_dir, &mount.cv_path)
+                    .unwrap_or_else(|| {
+                        // Not materialized: a directory entry with no inode id, which the client
+                        // numbers itself, exactly as it does for any other entry without one.
+                        let mut status = FileStatus::with_name(0, name.to_string(), true);
+                        status.mode = 0o755;
+                        status
+                    });
+                status.name = name.to_string();
+                status.path = format!("{}{}{}", display_dir, PATH_SEPARATOR, name);
+                Some(status)
+            })
+            .collect();
+        if roots.is_empty() {
+            return (statuses, has_more);
+        }
+        roots.extend(statuses);
+        roots.sort_by(|left, right| left.name.cmp(&right.name));
+        let has_more = match opts.limit {
+            Some(limit) if roots.len() > limit => {
+                roots.truncate(limit);
+                true
+            }
+            _ => has_more,
+        };
+        (roots, has_more)
+    }
+
+    /// The status of a mount root when the inode tree already holds the path it resolves to.
+    /// A bind view resolves to its source, which a cache-mode mount may not have materialized yet.
+    /// Never reaches the UFS: a listing must not depend on a remote call.
+    fn mount_root_status(&self, fs_dir: &FsDir, cv_path: &str) -> Option<FileStatus> {
+        let path = curvine_fs_api::Path::from_str(cv_path).ok()?;
+        let (canonical, _) = self.mount_table.canonical_cv_path(&path).ok()?;
+        let inp = InodePath::resolve(fs_dir.root_ptr(), &canonical, &fs_dir.store).ok()?;
+        if !inp.is_full() {
+            return None;
+        }
+        fs_dir.file_status(&inp).ok()
     }
 
     /// Expands a glob pattern and returns the matched entries themselves
@@ -1590,6 +1695,7 @@ impl MasterFilesystem {
     }
 
     fn list_options_at(
+        &self,
         fs_dir: &FsDir,
         inp: &InodePath,
         opts: &ListOptions,
@@ -1614,6 +1720,7 @@ impl MasterFilesystem {
                 (Self::hide_pending(inp.path(), res.statuses), res.has_more)
             }
         };
+        let (statuses, has_more) = self.merge_mount_roots(fs_dir, inp, statuses, has_more, opts);
         Ok(ListResult { statuses, has_more })
     }
 
@@ -1626,7 +1733,7 @@ impl MasterFilesystem {
     pub fn list_options<T: AsRef<str>>(&self, path: T, opts: ListOptions) -> FsResult<ListResult> {
         let fs_dir = self.fs_dir.read();
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
-        Self::list_options_at(&fs_dir, &inp, &opts)
+        self.list_options_at(&fs_dir, &inp, &opts)
     }
 
     /// Resolves a client-supplied path. `/.Trash/.pending` and
@@ -1687,6 +1794,22 @@ impl MasterFilesystem {
             return err_box!(
                 "{} is a bind view root; unmount the view instead",
                 mnt.cv_path
+            );
+        }
+        Ok(())
+    }
+
+    /// Reject deleting/renaming a subdirectory view's source root or one of
+    /// its ancestors. Removing the root dangles every path through the view;
+    /// renaming it lets a later same-named directory silently re-target the
+    /// view while its UFS side still points at the old objects. Descendants of
+    /// the source root stay mutable.
+    fn reject_bind_source_mutation(&self, canonical_path: &str) -> FsResult<()> {
+        if let Some(view_path) = self.mount_table.bind_view_source_ancestor(canonical_path)? {
+            return err_box!(
+                "{} is, or contains, the source of bind view {}; unmount the view first",
+                canonical_path,
+                view_path
             );
         }
         Ok(())
@@ -10515,6 +10638,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mount_api_rejects_a_body_without_a_ufs_path() {
+        let fs = test_fs("mount-api-no-ufs");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+
+        let body: crate::master::mount_http::MountBody =
+            serde_json::from_str(r#"{"cv_path":"/staging/x"}"#).unwrap();
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("ufs_path is required"));
+    }
+
+    #[tokio::test]
     async fn mount_api_creates_read_only_bind_view() {
         let fs = test_fs("mount-api-bind");
         let mount_manager = crate::master::mount::MountManager::new(fs.clone());
@@ -10567,6 +10705,649 @@ mod tests {
         assert!(matches!(err.kind(), ErrorKind::ReadOnly));
     }
 
+    #[tokio::test]
+    async fn mount_api_creates_subdirectory_bind_view() {
+        let fs = test_fs("mount-api-bind-sub");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root =
+            std::env::temp_dir().join(format!("curvine-mount-bind-sub-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/data".to_string(),
+            ufs_path: format!("file://{}", root.display()),
+            write_type: Some("cache_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+            bind_source: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/view".to_string(),
+            ufs_path: String::new(),
+            write_type: None,
+            access_mode: Some("read_only".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+            bind_source: Some("/data/sub/".to_string()),
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["bind_of"].as_u64(), Some(u64::from(source_id)));
+        assert_eq!(value["bind_sub_path"], "sub");
+        assert_eq!(value["source_cv_path"], "/data/sub");
+
+        let view = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/view")
+            .unwrap();
+        assert_eq!(view.bind_of, Some(source_id));
+        assert_eq!(view.bind_sub_path.as_deref(), Some("sub"));
+        assert_eq!(view.ufs_path, format!("file://{}/sub", root.display()));
+        let parsed = curvine_fs_api::Path::from_str("/view/x").unwrap();
+        let (canonical, _) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/sub/x");
+
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn bind_subdirectory_view_shares_the_source_inode_tree() {
+        let fs = test_fs("bind-subdir-view");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-sub-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let rw = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(None, "/data", &format!("file://{}", root.display()), &rw)
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        fs.mkdir("/data/ds", true).unwrap();
+        let created = fs.create("/data/ds/f", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+
+        let view = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/view")
+            .unwrap();
+        assert_eq!(view.bind_sub_path.as_deref(), Some("ds"));
+        assert_eq!(
+            view.ufs_path,
+            format!("file://{}/ds", root.display()),
+            "the view stores the resolved UFS subdirectory"
+        );
+
+        // The view owns no inode subtree: `/view/f` resolves into `/data/ds/f`
+        // and displays as the path the caller used.
+        let parsed = curvine_fs_api::Path::from_str("/view/f").unwrap();
+        let direct = fs.mount_table.resolve_view(&parsed).unwrap().unwrap();
+        assert_eq!(direct.view_path, "/view");
+        assert_eq!(direct.source_path, "/data/ds");
+        let (canonical, resolved) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/ds/f");
+        let resolved = resolved.unwrap();
+        assert_eq!(resolved.view_path, "/view");
+        assert_eq!(resolved.source_path, "/data/ds");
+
+        let via_view = fs.file_status("/view/f").unwrap();
+        assert_eq!(via_view.id, created.id, "view and source share the inode");
+        assert_eq!(via_view.path, "/view/f");
+
+        // A create through the view lands in the source subtree.
+        let through_view = fs.create("/view/g", true).unwrap();
+        assert_eq!(fs.file_status("/data/ds/g").unwrap().id, through_view.id);
+
+        // Root binding still maps the entire source tree.
+        mount_manager
+            .bind_mount("/root-view", source_id, "", &view_opts)
+            .unwrap();
+        let parsed = curvine_fs_api::Path::from_str("/root-view/ds/f").unwrap();
+        let (canonical, resolved) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/ds/f");
+        assert_eq!(resolved.unwrap().source_path, "/data");
+        assert_eq!(fs.file_status("/root-view/ds/f").unwrap().id, created.id);
+
+        // A subdirectory need not exist yet, but an existing non-directory is
+        // refused.
+        mount_manager
+            .bind_mount("/missing-view", source_id, "not/yet", &view_opts)
+            .unwrap();
+        // The sub path survives the persisted record and its UFS root must
+        // still agree with the source after restore.
+        let restored = crate::master::mount::MountManager::new(fs.clone());
+        restored.restore().unwrap();
+        let restored_view = restored
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/view")
+            .unwrap();
+        assert_eq!(restored_view.bind_sub_path.as_deref(), Some("ds"));
+        assert_eq!(
+            restored_view.ufs_path,
+            format!("file://{}/ds", root.display())
+        );
+
+        fs.create("/data/plain-file", true).unwrap();
+        let err = mount_manager
+            .bind_mount("/bad-view", source_id, "plain-file", &view_opts)
+            .unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
+
+        // A view may not contain its own source prefix.
+        let err = mount_manager
+            .bind_mount("/data/ds/self", source_id, "ds/self", &view_opts)
+            .unwrap_err();
+        assert!(err.to_string().contains("inside its source"), "{err}");
+
+        mount_manager.umount("/missing-view").unwrap();
+        mount_manager.umount("/root-view").unwrap();
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    /// The names of a listing, in the order of the page.
+    fn listed_names(statuses: &[FileStatus]) -> Vec<String> {
+        statuses.iter().map(|status| status.name.clone()).collect()
+    }
+
+    /// A bind view is a mount-table entry, not a child of its parent in the inode tree, so a
+    /// literal listing of the parent has to add it from the mount table. `/` lists the view once,
+    /// with the view's display path and the source's inode; the source's parent lists neither.
+    #[test]
+    fn a_bind_view_appears_in_the_listing_of_its_parent() {
+        let fs = test_fs("bind-view-listing");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-list-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        fs.mkdir("/data/ds", true).unwrap();
+        fs.create("/data/ds/f", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+
+        let listed = fs.list_status("/").unwrap();
+        let views: Vec<&FileStatus> = listed.iter().filter(|s| s.name == "view").collect();
+        assert_eq!(views.len(), 1, "{}", listed_names(&listed).join(","));
+        let view = views[0];
+        assert!(view.is_dir);
+        assert_eq!(view.path, "/view");
+        assert_eq!(
+            view.id,
+            fs.file_status("/data/ds").unwrap().id,
+            "the entry carries the source's inode"
+        );
+
+        // The source's parent does not gain a second name for the view.
+        let source_listing = fs.list_status("/data").unwrap();
+        assert!(
+            !listed_names(&source_listing)
+                .iter()
+                .any(|name| name == "view"),
+            "{}",
+            listed_names(&source_listing).join(",")
+        );
+        // The view lists its source's children.
+        assert_eq!(listed_names(&fs.list_status("/view").unwrap()), ["f"]);
+
+        // Paged listings add it the same way, and it is only listed once.
+        let page = fs.list_options("/", ListOptions::default()).unwrap();
+        assert_eq!(page.statuses.iter().filter(|s| s.name == "view").count(), 1);
+
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    /// A view whose source subdirectory nothing has materialized yet still has to be listed: the
+    /// entry comes from the mount table alone, as a directory the client numbers itself, and the
+    /// listing never asks the UFS.
+    #[test]
+    fn a_bind_view_over_an_unmaterialized_source_is_listed() {
+        let fs = test_fs("bind-view-listing-cold");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-cold-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/cold-view", source_id, "not/yet", &view_opts)
+            .unwrap();
+
+        let listed = fs.list_status("/").unwrap();
+        let view = listed
+            .iter()
+            .find(|status| status.name == "cold-view")
+            .unwrap_or_else(|| panic!("{}", listed_names(&listed).join(",")));
+        assert!(view.is_dir);
+        assert_eq!(view.path, "/cold-view");
+        assert_eq!(view.id, 0, "no inode tree entry exists yet");
+
+        mount_manager.umount("/cold-view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    /// A view is paged with the other entries: every name appears once, in order, and `has_more`
+    /// closes only after the last page.
+    #[test]
+    fn a_bind_view_is_paged_with_its_siblings() {
+        let fs = test_fs("bind-view-listing-pages");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-page-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        fs.mkdir("/data/ds", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+        fs.mkdir("/aaa", true).unwrap();
+        fs.mkdir("/zzz", true).unwrap();
+
+        let expected = listed_names(&fs.list_status("/").unwrap());
+        let mut paged = Vec::new();
+        let mut start_after = None;
+        loop {
+            let page = fs
+                .list_options(
+                    "/",
+                    ListOptions {
+                        limit: Some(2),
+                        start_after: start_after.clone(),
+                    },
+                )
+                .unwrap();
+            assert!(page.statuses.len() <= 2);
+            for status in &page.statuses {
+                paged.push(status.name.clone());
+            }
+            if !page.has_more {
+                break;
+            }
+            start_after = paged.last().cloned();
+        }
+        assert_eq!(paged, expected, "the pages add up to the full listing");
+        assert!(expected.iter().any(|name| name == "view"));
+
+        // `start_after` past the view skips it, as it skips every other entry.
+        let after_view = fs
+            .list_options(
+                "/",
+                ListOptions {
+                    limit: Some(1),
+                    start_after: Some("view".to_string()),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            after_view
+                .statuses
+                .first()
+                .map(|status| status.name.as_str()),
+            Some("zzz")
+        );
+
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn bind_subdirectory_view_guards_its_source_root() {
+        let fs = test_fs("bind-source-guard");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-src-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        fs.mkdir("/data/ds", true).unwrap();
+        fs.create("/data/ds/f", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+
+        // A same-path rename is a no-op even for a view source root (S1).
+        assert!(!fs
+            .rename("/data/ds", "/data/ds", RenameFlags::empty())
+            .unwrap());
+
+        let err = fs.delete("/data/ds", true).unwrap_err();
+        assert!(
+            err.to_string().contains("source of bind view /view"),
+            "{err}"
+        );
+        assert!(fs.exists("/data/ds").unwrap());
+        let err = fs
+            .rename("/data/ds", "/data/ds2", RenameFlags::empty())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("source of bind view /view"),
+            "{err}"
+        );
+        let err = fs
+            .rename("/data", "/data2", RenameFlags::empty())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("source of bind view /view"),
+            "{err}"
+        );
+
+        // Descendants of the source root stay mutable.
+        fs.mkdir("/data/ds/sub", true).unwrap();
+        fs.rename("/data/ds/sub", "/data/ds/sub2", RenameFlags::empty())
+            .unwrap();
+        assert!(fs.file_status("/data/ds/sub2").is_ok());
+        fs.delete("/data/ds/sub2", true).unwrap();
+
+        // Root views are unchanged: their source is the mount root, so a child
+        // delete/rename stays allowed (the mount root itself is still guarded
+        // by `is_mount_root`).
+        mount_manager
+            .bind_mount("/root-view", source_id, "", &view_opts)
+            .unwrap();
+        fs.mkdir("/data/other", true).unwrap();
+        fs.delete("/data/other", true).unwrap();
+
+        // Unmounting the subdirectory view releases the source root.
+        mount_manager.umount("/view").unwrap();
+        fs.delete("/data/ds", true).unwrap();
+        assert!(fs.file_status("/data/ds").is_err());
+
+        mount_manager.umount("/root-view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn trash_restore_cannot_replace_a_bind_source_root() {
+        let fs = test_fs_with_trash("bind-trash-source");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-trash-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mount_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &mount_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        fs.mkdir("/data/ds", true).unwrap();
+        fs.create("/data/ds/keep", true).unwrap();
+        let source_id_before = fs.file_status("/data/ds").unwrap().id;
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+
+        // A restore *inside* the source root is not the source root itself.
+        fs.mkdir("/elsewhere/child", true).unwrap();
+        fs.delete_with_mode("/elsewhere/child", true, DeleteMode::Default)
+            .unwrap();
+        let child_entry = fs
+            .list_trash()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.origin == "/elsewhere/child")
+            .unwrap();
+        let restored_child = fs
+            .restore_trash(&child_entry.path, Some("/data/ds/restored-child"), false)
+            .unwrap();
+        assert_eq!(restored_child.dst, "/data/ds/restored-child");
+
+        fs.mkdir("/elsewhere/replacement", true).unwrap();
+        fs.delete_with_mode("/elsewhere/replacement", true, DeleteMode::Default)
+            .unwrap();
+        let entry = fs
+            .list_trash()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.origin == "/elsewhere/replacement")
+            .unwrap();
+
+        let err = fs
+            .restore_trash(&entry.path, Some("/data/ds"), true)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("source of bind view /view"),
+            "{err}"
+        );
+        assert_eq!(fs.file_status("/data/ds").unwrap().id, source_id_before);
+        assert!(fs.exists("/data/ds/keep").unwrap());
+        assert!(fs
+            .list_trash()
+            .unwrap()
+            .iter()
+            .any(|trashed| trashed.path == entry.path));
+
+        // Once the view is gone, the same overwrite restore is allowed and
+        // replaces the old source root. Empty it first: rename-with-replace
+        // does not overwrite a non-empty directory.
+        mount_manager.umount("/view").unwrap();
+        fs.delete("/data/ds/keep", true).unwrap();
+        fs.delete("/data/ds/restored-child", true).unwrap();
+        let restored = fs
+            .restore_trash(&entry.path, Some("/data/ds"), true)
+            .unwrap();
+        assert_eq!(restored.dst, "/data/ds");
+        assert_ne!(fs.file_status("/data/ds").unwrap().id, source_id_before);
+        assert!(!fs.exists("/data/ds/keep").unwrap());
+
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn bind_view_ufs_consistency_is_enforced_on_add_replay_and_restore() {
+        let fs = test_fs("bind-ufs-consistency");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-ufs-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(None, "/data", &format!("file://{}", root.display()), &opts)
+            .unwrap();
+        let source = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap();
+
+        let view_opts = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .build();
+        let mut bad =
+            MountInfo::to_bind_info(&source, 90_001, "/bad-view", "ds", &view_opts).unwrap();
+        // `bind_sub_path = "ds"` promises root/ds, but this record says root.
+        bad.ufs_path = source.ufs_path.clone();
+
+        // add_bind_mount's own check, not the manager's pre-validation.
+        let err = fs.mount_table.add_bind_mount(bad.clone()).unwrap_err();
+        assert!(err.to_string().contains("implies"), "{err}");
+
+        // Journal replay path.
+        let err = mount_manager
+            .unprotected_add_bind_mount(bad.clone())
+            .unwrap_err();
+        assert!(err.to_string().contains("implies"), "{err}");
+
+        // Restore path: persist the bad row and start a fresh manager.
+        fs.fs_dir
+            .write()
+            .store_bind_mount(bad.clone(), false)
+            .unwrap();
+        let restored = crate::master::mount::MountManager::new(fs.clone());
+        let err = restored.restore().unwrap_err();
+        assert!(err.to_string().contains("implies"), "{err}");
+
+        // A correct row for the same id restores normally.
+        let mut good = bad;
+        good.ufs_path = curvine_model::join_mount_sub_path(&source.ufs_path, "ds");
+        fs.fs_dir
+            .write()
+            .store_bind_mount(good.clone(), false)
+            .unwrap();
+        let restored = crate::master::mount::MountManager::new(fs.clone());
+        restored.restore().unwrap();
+        let view = restored
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/bad-view")
+            .unwrap();
+        assert_eq!(view.bind_sub_path.as_deref(), Some("ds"));
+        assert_eq!(view.ufs_path, good.ufs_path);
+
+        restored.umount("/bad-view").unwrap();
+        restored.umount("/data").unwrap();
+    }
+
     #[test]
     fn bind_view_survives_restore_and_guards_source_unmount() {
         let fs = test_fs("bind-restore");
@@ -10592,11 +11373,11 @@ mod tests {
             .access_mode(curvine_model::AccessMode::ReadWrite)
             .build();
         mount_manager
-            .bind_mount("/view", source_id, &view_rw)
+            .bind_mount("/view", source_id, "", &view_rw)
             .unwrap();
 
         // An update must not reach the state creation forbids, from either
-        // side: the source cannot switch write type under an RW view, and the
+        // side: the source cannot switch write type under a view, and the
         // view cannot switch away from its source's.
         let source_fs = MountOptions::builder()
             .update(true)
@@ -10618,7 +11399,7 @@ mod tests {
             .add_property("s3.endpoint_url", "http://other.example.com")
             .build();
         assert!(mount_manager
-            .bind_mount("/view2", source_id, &with_prop)
+            .bind_mount("/view2", source_id, "", &with_prop)
             .is_err());
         let update_prop = MountOptions::builder()
             .update(true)
@@ -10744,13 +11525,13 @@ mod tests {
             .access_mode(curvine_model::AccessMode::ReadWrite)
             .build();
         mount_manager
-            .bind_mount("/view", source_id, &view_rw)
+            .bind_mount("/view", source_id, "", &view_rw)
             .unwrap();
         let view_ro = MountOptions::builder()
             .access_mode(curvine_model::AccessMode::ReadOnly)
             .build();
         mount_manager
-            .bind_mount("/ro", source_id, &view_ro)
+            .bind_mount("/ro", source_id, "", &view_ro)
             .unwrap();
 
         let created = fs.create("/view/f", true).unwrap();
@@ -10795,7 +11576,7 @@ mod tests {
             .write_type(curvine_model::WriteType::FsMode)
             .build();
         let err = mount_manager
-            .bind_mount("/view-fs", source_id, &fs_mode)
+            .bind_mount("/view-fs", source_id, "", &fs_mode)
             .unwrap_err();
         assert!(err.to_string().contains("write type must match"));
 
@@ -10803,6 +11584,62 @@ mod tests {
             .rename("/view/g", "/other/g", RenameFlags::empty())
             .unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::CrossDevice));
+    }
+
+    #[test]
+    fn bind_read_only_view_still_requires_the_source_write_type() {
+        let fs = test_fs("bind-ro-write-type");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-ro-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        // Read-only with the source's write type is the supported view.
+        let ro_same = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadOnly)
+            .build();
+        mount_manager
+            .bind_mount("/view-ro", source_id, "", &ro_same)
+            .unwrap();
+
+        // Read-only does not relax the shared-inode write policy: a view that
+        // declares a different write type is still refused.
+        let ro_fs = MountOptions::builder()
+            .write_type(curvine_model::WriteType::FsMode)
+            .access_mode(curvine_model::AccessMode::ReadOnly)
+            .build();
+        let err = mount_manager
+            .bind_mount("/view-ro-fs", source_id, "", &ro_fs)
+            .unwrap_err();
+        assert!(err.to_string().contains("write type must match"), "{err}");
+        assert!(mount_manager
+            .get_mount_table()
+            .unwrap()
+            .iter()
+            .all(|m| m.cv_path != "/view-ro-fs"));
+
+        mount_manager.umount("/view-ro").unwrap();
+        mount_manager.umount("/data").unwrap();
     }
 
     #[tokio::test]

@@ -152,6 +152,7 @@ ls -la .github/skills .cursor/skills .claude/skills
 | `cv-create-pr` | PR |
 | `cv-csi-test` | Testing |
 | `cv-handle-issue` | Issue |
+| `cv-review-report` | PR — local interactive review report |
 | `cv-submit-pr-review` | PR |
 | `cv-address-pr-review` | PR |
 | `cv-run-workflow` | CI |

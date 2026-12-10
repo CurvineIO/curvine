@@ -41,7 +41,7 @@ stage_home() {
     cp -R "$ROOT/build/systemd/." "$home/systemd/"
     # Stub binaries report their PID and arguments, one per line.
     local bin
-    for bin in curvine-server curvine-fuse; do
+    for bin in curvine-server curvine-fuse curvine-s3-gateway; do
         cat > "$home/lib/$bin" <<'EOF'
 #!/usr/bin/env bash
 echo "pid=$$"
@@ -63,6 +63,13 @@ grep -qx 'arg=master' <<< "$out" || fail "master run lost the service name: $out
 grep -qx "arg=$HOME_DIR/conf/curvine-cluster.toml" <<< "$out" || fail "master run lost --conf: $out"
 grep -qx 'arg=worker' <<< "$("$HOME_DIR/bin/curvine-worker.sh" run)" || fail "worker run did not start the worker"
 [[ ! -e "$HOME_DIR/master.pid" ]] || fail "run must not write a PID file"
+
+# The gateway unit relies on the same exec: systemd must track the binary.
+out=$(bash -c 'echo "shell=$$"; exec "$1" run' _ "$HOME_DIR/bin/curvine-s3-gateway.sh")
+shell_pid=$(sed -n 's/^shell=//p' <<< "$out")
+[[ "$(sed -n 's/^pid=//p' <<< "$out")" == "$shell_pid" ]] || fail "s3-gateway run did not exec the gateway: $out"
+grep -qx "arg=$HOME_DIR/conf/curvine-cluster.toml" <<< "$out" || fail "s3-gateway run lost --conf: $out"
+[[ ! -e "$HOME_DIR/logs/s3-gateway.pid" ]] || fail "s3-gateway run must not write a PID file"
 
 # The FUSE run action prepares the mount path and passes the options through.
 MNT="$WORK/mnt/fuse"
@@ -89,7 +96,7 @@ done
 # Render the units into a staging directory.
 UNIT_DIR="$WORK/units"
 "$HOME_DIR/bin/curvine-systemd.sh" install --user "$(id -un)" --unit-dir "$UNIT_DIR" > /dev/null
-for unit in curvine-master.service curvine-worker.service curvine-fuse@.service; do
+for unit in curvine-master.service curvine-worker.service curvine-s3-gateway.service curvine-fuse@.service; do
     file="$UNIT_DIR/$unit"
     [[ -f "$file" ]] || fail "$unit was not rendered"
     if grep -n '@CURVINE_[A-Z]*@' "$file"; then
@@ -103,6 +110,8 @@ grep -qx "ExecStart=$HOME_DIR/bin/curvine-master.sh run" "$UNIT_DIR/curvine-mast
     || fail "master unit has the wrong ExecStart="
 grep -qx "ExecStart=$HOME_DIR/bin/curvine-worker.sh run" "$UNIT_DIR/curvine-worker.service" \
     || fail "worker unit has the wrong ExecStart="
+grep -qx "ExecStart=$HOME_DIR/bin/curvine-s3-gateway.sh run" "$UNIT_DIR/curvine-s3-gateway.service" \
+    || fail "s3-gateway unit has the wrong ExecStart="
 grep -qx "ExecStart=$HOME_DIR/bin/curvine-fuse.sh run --mnt-path %f --mnt-number 1 \$CURVINE_FUSE_OPTS" "$UNIT_DIR/curvine-fuse@.service" \
     || fail "fuse unit has the wrong ExecStart="
 grep -q '^ExecStopPost=.*mount-path-ready' "$UNIT_DIR/curvine-fuse@.service" \
@@ -111,11 +120,12 @@ grep -q '^ExecStopPost=.*mount-path-ready' "$UNIT_DIR/curvine-fuse@.service" \
 if command -v systemd-analyze > /dev/null 2>&1; then
     # verify exits 0 on unknown keys or bad values and only warns, so any output
     # about the rendered units is a failure. It also warns about unrelated units
-    # on the host, so only lines that mention the three units are considered.
+    # on the host, so only lines that mention the four units are considered.
     # The FUSE template is checked through an instance.
     verify_out=$(systemd-analyze verify "$UNIT_DIR/curvine-master.service" "$UNIT_DIR/curvine-worker.service" \
+        "$UNIT_DIR/curvine-s3-gateway.service" \
         "$UNIT_DIR/curvine-fuse@curvine\\x2dfuse.service" 2>&1 || true)
-    verify_out=$(grep -E 'curvine-(master|worker)\.service|curvine-fuse@' <<< "$verify_out" || true)
+    verify_out=$(grep -E 'curvine-(master|worker|s3-gateway)\.service|curvine-fuse@' <<< "$verify_out" || true)
     [[ -z "$verify_out" ]] || fail "systemd-analyze verify reported problems: $verify_out"
 fi
 

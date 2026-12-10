@@ -216,10 +216,32 @@ transfer_standalone() {
     return 0
 }
 
+# The gateway is optional and not part of the bare master+worker cluster that CI
+# starts, so it joins the lifecycle only when the operator asks for it.
+s3_gateway_enabled() {
+    case "$(printf '%s' "${CURVINE_ENABLE_S3_GATEWAY:-0}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|on) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# A gateway run by curvine-s3-gateway.service writes no pid file, so these
+# scripts cannot see it, and a second instance started next to it cannot bind
+# its ports. Use either the unit or CURVINE_ENABLE_S3_GATEWAY on a host.
+s3_gateway_under_systemd() {
+    command -v systemctl > /dev/null 2>&1 &&
+        systemctl is-active --quiet curvine-s3-gateway.service 2>/dev/null
+}
+
 active_services() {
     local services=("${SERVICES[@]}")
     if transfer_standalone || [ -f "$LOG_DIR/transfer.pid" ]; then
         services+=("transfer")
+    fi
+    # A gateway that is already running is always managed, even with the flag
+    # off, so stop/status never lose track of it. One under systemd is not ours.
+    if { s3_gateway_enabled && ! s3_gateway_under_systemd; } || [ -f "$LOG_DIR/s3-gateway.pid" ]; then
+        services+=("s3-gateway")
     fi
     echo "${services[@]}"
 }
@@ -262,8 +284,50 @@ start_all() {
         "$BIN_DIR/curvine-transfer.sh" start
         wait_service_ready "transfer" "$transfer_port" 60 || return 1
     fi
+
+    if s3_gateway_enabled && s3_gateway_under_systemd; then
+        print_warn "Skipping s3-gateway: curvine-s3-gateway.service is active, manage it with systemctl"
+    elif s3_gateway_enabled; then
+        local s3_gateway_port=$(read_str "s3_gateway" "web_port" 9005)
+        print_info "Starting s3-gateway..."
+        "$BIN_DIR/curvine-s3-gateway.sh" start || return 1
+        wait_service_ready "s3-gateway" "$s3_gateway_port" 60 || return 1
+    fi
     
     print_info "All services started. Use 'status' to check cluster status."
+}
+
+# Process name of a service as launch-process.sh starts it.
+service_process_name() {
+    case "$1" in
+        master|worker|mds|transfer) echo "curvine-server" ;;
+        s3-gateway) echo "curvine-s3-gateway" ;;
+        fuse) echo "curvine-fuse" ;;
+        *) echo "" ;;
+    esac
+}
+
+# Whether the PID recorded for a service may be SIGKILLed. It must be an
+# integer above 1 (`kill -9 0` signals our own process group, `kill -9 -1`
+# every process we own), it must be alive, and when ps is available it must
+# still run the service's binary: a pid file left from before a reboot or a
+# container restart can name a reused PID. Without ps (minimal images) the
+# name check is skipped.
+pid_is_service() {
+    local service=$1 pid=$2 expected comm
+    case "$pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$pid" -gt 1 ] || return 1
+    kill -0 "$pid" > /dev/null 2>&1 || return 1
+    if command -v ps > /dev/null 2>&1; then
+        expected="$(service_process_name "$service")"
+        [ -n "$expected" ] || return 1
+        comm="$(ps -p "$pid" -o comm= 2>/dev/null)"
+        # Linux keeps at most 15 characters of a process name.
+        [[ "$comm" == *"${expected:0:15}"* ]] || return 1
+    fi
+    return 0
 }
 
 # Stop all services
@@ -286,18 +350,28 @@ stop_all() {
             local pid=$(cat "$LOG_DIR/${service}.pid")
             if kill -0 "$pid" > /dev/null 2>&1; then
                 print_warn "$service is still running (PID: $pid)"
-                Still_running=true
+                still_running=true
             fi
         fi
     done
     
     if [ "$still_running" = true ] && [ "$1" = "force" ]; then
-        print_warn "Force killing remaining processes..."
-        pkill -9 -f "curvine"
+        print_warn "Force killing services that ignored the graceful stop..."
+        # Signal only the PIDs these services recorded. Matching on the command
+        # line instead (`pkill -f curvine`) also kills an editor open in a
+        # curvine checkout, a `tail` on a log, or another deployment on the
+        # same host.
         for service in "${services[@]}"; do
-            if [ -f "$LOG_DIR/${service}.pid" ]; then
-                rm -f "$LOG_DIR/${service}.pid"
+            local pid_file="$LOG_DIR/${service}.pid"
+            [ -f "$pid_file" ] || continue
+            local pid=$(cat "$pid_file")
+            if pid_is_service "$service" "$pid"; then
+                kill -9 "$pid" > /dev/null 2>&1
+                print_warn "killed $service (PID: $pid)"
+            else
+                print_warn "$pid_file does not name a running $service process (PID: $pid); removed it without signalling"
             fi
+            rm -f "$pid_file"
         done
     fi
     
