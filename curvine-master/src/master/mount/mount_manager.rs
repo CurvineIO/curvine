@@ -21,7 +21,10 @@ use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{self, CurvineURI, Path};
-use curvine_model::{MkdirOpts, MountInfo, MountOptions, WriteType};
+use curvine_model::{
+    cv_sub_path, join_mount_sub_path, normalize_mount_sub_path, MkdirOpts, MountInfo, MountOptions,
+    WriteType,
+};
 use curvine_ufs_api::S3Conf;
 use log::{info, warn};
 use std::sync::Arc;
@@ -162,12 +165,21 @@ impl MountManager {
             .add_mount(assign_id, &mount_path, ufs_path, &normalized_options)
     }
 
-    /// Create a bind view on an existing mount. The view shares the source
-    /// inode tree and UFS; only policy fields are overridden.
+    /// Create a bind view on a source mount root or a directory below it. The
+    /// view shares the source inode tree and UFS; only policy fields are
+    /// overridden.
+    ///
+    /// `source_sub_path` is relative to the source mount root (empty for the
+    /// root). A relative sub path (rather than the fully resolved source CV
+    /// path) keeps the authoritative `source_mount_id` chosen by the caller:
+    /// re-resolving a path here could bind a view to a different mount if the
+    /// table changes in between. It is normalized here so the RPC can name
+    /// `dsx/` while the stored view always carries `dsx`.
     pub fn bind_mount(
         &self,
         view_cv_path: &str,
         source_mount_id: u32,
+        source_sub_path: &str,
         mnt_opt: &MountOptions,
     ) -> FsResult<()> {
         let _guard = self
@@ -194,6 +206,35 @@ impl MountManager {
         if crate::master::meta::trash::is_reserved_path(&source.cv_path) {
             return err_box!("bind source {} is reserved", source.cv_path);
         }
+        let source_sub_path = normalize_mount_sub_path(source_sub_path)
+            .map_err(|e| FsError::invalid_argument(e.to_string()))?;
+        let source_path = join_mount_sub_path(&source.cv_path, &source_sub_path);
+        // The view prefix must not contain (or sit inside) its own source
+        // prefix: that would make canonicalization feed the view's own inode
+        // tree back into itself.
+        if view_cv_path == source_path || cv_sub_path(&source_path, view_cv_path).is_some() {
+            return err_box!(
+                "bind view {} is inside its source {}",
+                view_cv_path,
+                source_path
+            );
+        }
+        if cv_sub_path(view_cv_path, &source_path).is_some() {
+            return err_box!(
+                "bind source {} is inside the view {}",
+                source_path,
+                view_cv_path
+            );
+        }
+        // A subdirectory need not be materialized yet (a regular nested mount
+        // has the same contract), but an existing entry of another type would
+        // become an unusable view root.
+        if !source_sub_path.is_empty() && self.master_fs.exists(&source_path)? {
+            let status = self.master_fs.file_status(&source_path)?;
+            if !status.is_dir {
+                return err_box!("bind source {} is not a directory", source_path);
+            }
+        }
         // The view shares the source's inode/cache, so it must also share the
         // UFS the inode is exported to. Changing the endpoint, region,
         // credentials or provider here would let a cache hit and a UFS read
@@ -201,8 +242,9 @@ impl MountManager {
         Self::check_bind_no_ufs_overrides(mnt_opt)?;
 
         let assign_id = self.mount_table.assign_mount_id()?;
-        let mut info = MountInfo::to_bind_info(&source, assign_id, view_cv_path, mnt_opt)
-            .map_err(|e| FsError::common(e.to_string()))?;
+        let mut info =
+            MountInfo::to_bind_info(&source, assign_id, view_cv_path, &source_sub_path, mnt_opt)
+                .map_err(|e| FsError::common(e.to_string()))?;
         Self::normalize_mount_config(&mut info, self.master_fs.conf.s3_allow_env_credentials)?;
         // Master UFS write-back and read validity are selected by the canonical
         // source mount. A view must not switch write_type at all: an fs_mode
@@ -262,10 +304,10 @@ impl MountManager {
                 merged.ttl_action = source.ttl_action;
             }
         }
-        // Creation enforces that an RW view's write type matches its source.
-        // An update can reach the same forbidden state from either side (flip
-        // the view, or flip the source under an RW view), so re-check after
-        // the merge, before the table changes.
+        // Creation enforces that every view's write type matches its source,
+        // read-only included. An update can reach the same forbidden state
+        // from either side (flip the view, or flip the source under a view),
+        // so re-check after the merge, before the table changes.
         Self::check_bind_write_type(&self.mount_table, &merged)?;
 
         self.mount_table.update_mount(merged.clone())?;
@@ -306,9 +348,11 @@ impl MountManager {
         Ok(())
     }
 
-    /// Rejects a read/write bind view whose write type differs from its
-    /// source's. `merged` is either the updated view or the updated source
-    /// (whose dependent views are then checked).
+    /// Rejects any bind view whose write type differs from its source's,
+    /// read-only included: the view shares the source inode tree, so the
+    /// source's write-back/read-validity policy is the only correct one.
+    /// `merged` is either the updated view or the updated source (whose
+    /// dependent views are then checked).
     fn check_bind_write_type(mount_table: &MountTable, merged: &MountInfo) -> FsResult<()> {
         let incompatible =
             |view: &MountInfo, source: &MountInfo| view.write_type != source.write_type;
