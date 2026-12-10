@@ -172,4 +172,107 @@ mod tests {
         assert_eq!(rep.statuses[0].path, "/dir/a.txt");
         assert!(rep.statuses[1].is_dir);
     }
+
+    /// Distinguishes the two glob dialects: `glob_status` expands a literal
+    /// directory to its children, `glob_entries` returns the entry itself.
+    struct EntrySemanticsFs;
+
+    fn entry(path: &str, is_dir: bool) -> FileStatus {
+        FileStatus {
+            name: path.rsplit('/').next().unwrap().to_string(),
+            path: path.to_string(),
+            is_dir,
+            ..Default::default()
+        }
+    }
+
+    impl FileSystem<(), ()> for EntrySemanticsFs {
+        fn fs_kind(&self) -> FsKind {
+            FsKind::File
+        }
+
+        async fn mkdir(&self, _: &Path, _: bool) -> FsResult<bool> {
+            err_box!("unused")
+        }
+
+        async fn create(&self, _: &Path, _: bool) -> FsResult<()> {
+            err_box!("unused")
+        }
+
+        async fn append(&self, _: &Path) -> FsResult<()> {
+            err_box!("unused")
+        }
+
+        async fn exists(&self, _: &Path) -> FsResult<bool> {
+            err_box!("unused")
+        }
+
+        async fn open(&self, _: &Path) -> FsResult<()> {
+            err_box!("unused")
+        }
+
+        async fn rename(&self, _: &Path, _: &Path) -> FsResult<bool> {
+            err_box!("unused")
+        }
+
+        async fn delete(&self, _: &Path, _: bool) -> FsResult<DeleteResult> {
+            err_box!("unused")
+        }
+
+        async fn get_status(&self, _: &Path) -> FsResult<FileStatus> {
+            err_box!("unused")
+        }
+
+        async fn list_status(&self, _: &Path) -> FsResult<Vec<FileStatus>> {
+            err_box!("unused")
+        }
+
+        async fn set_attr(&self, _: &Path, _: SetAttrOpts) -> FsResult<()> {
+            err_box!("unused")
+        }
+
+        async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+            if path.path().ends_with('*') {
+                Ok(vec![entry("/dir/sub/child.txt", false)])
+            } else {
+                Ok(vec![entry("/dir/a.txt", false)])
+            }
+        }
+
+        async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+            if path.path().ends_with('*') {
+                Ok(vec![entry("/dir/sub", true)])
+            } else {
+                Ok(vec![entry("/dir", true)])
+            }
+        }
+    }
+
+    #[test]
+    fn glob_entries_bytes_returns_a_literal_entry_not_its_children() {
+        use futures::executor::block_on;
+
+        let fs = EntrySemanticsFs;
+        let bytes = block_on(fs.glob_entries_bytes(&Path::from_str("/dir").unwrap())).unwrap();
+        let rep = ListStatusResponse::decode(bytes).unwrap();
+
+        assert_eq!(rep.statuses.len(), 1);
+        assert_eq!(rep.statuses[0].name, "dir");
+        assert_eq!(rep.statuses[0].path, "/dir");
+        assert!(rep.statuses[0].is_dir);
+    }
+
+    #[test]
+    fn glob_entries_bytes_returns_matched_directories_themselves() {
+        use futures::executor::block_on;
+
+        let fs = EntrySemanticsFs;
+        let bytes = block_on(fs.glob_entries_bytes(&Path::from_str("/dir/*").unwrap())).unwrap();
+        let rep = ListStatusResponse::decode(bytes).unwrap();
+
+        assert_eq!(rep.statuses.len(), 1);
+        assert_eq!(rep.statuses[0].name, "sub");
+        assert_eq!(rep.statuses[0].path, "/dir/sub");
+        assert!(rep.statuses[0].is_dir);
+    }
 }
