@@ -266,6 +266,39 @@ start_all() {
     print_info "All services started. Use 'status' to check cluster status."
 }
 
+# Process name of a service as launch-process.sh starts it.
+service_process_name() {
+    case "$1" in
+        master|worker|mds|transfer) echo "curvine-server" ;;
+        s3-gateway) echo "curvine-s3-gateway" ;;
+        fuse) echo "curvine-fuse" ;;
+        *) echo "" ;;
+    esac
+}
+
+# Whether the PID recorded for a service may be SIGKILLed. It must be an
+# integer above 1 (`kill -9 0` signals our own process group, `kill -9 -1`
+# every process we own), it must be alive, and when ps is available it must
+# still run the service's binary: a pid file left from before a reboot or a
+# container restart can name a reused PID. Without ps (minimal images) the
+# name check is skipped.
+pid_is_service() {
+    local service=$1 pid=$2 expected comm
+    case "$pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$pid" -gt 1 ] || return 1
+    kill -0 "$pid" > /dev/null 2>&1 || return 1
+    if command -v ps > /dev/null 2>&1; then
+        expected="$(service_process_name "$service")"
+        [ -n "$expected" ] || return 1
+        comm="$(ps -p "$pid" -o comm= 2>/dev/null)"
+        # Linux keeps at most 15 characters of a process name.
+        [[ "$comm" == *"${expected:0:15}"* ]] || return 1
+    fi
+    return 0
+}
+
 # Stop all services
 stop_all() {
     print_info "Stopping Curvine local cluster..."
@@ -301,9 +334,11 @@ stop_all() {
             local pid_file="$LOG_DIR/${service}.pid"
             [ -f "$pid_file" ] || continue
             local pid=$(cat "$pid_file")
-            if kill -0 "$pid" > /dev/null 2>&1; then
+            if pid_is_service "$service" "$pid"; then
                 kill -9 "$pid" > /dev/null 2>&1
                 print_warn "killed $service (PID: $pid)"
+            else
+                print_warn "$pid_file does not name a running $service process (PID: $pid); removed it without signalling"
             fi
             rm -f "$pid_file"
         done
