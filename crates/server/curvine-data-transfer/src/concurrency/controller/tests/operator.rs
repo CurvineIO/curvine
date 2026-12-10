@@ -267,8 +267,9 @@ fn the_probe_continues_from_a_budget_set_by_hand() {
     }
 
     // Nothing pins it there. The probe's next cycle starts from it: the
-    // down test finds the smaller budget just as good and keeps it.
-    let now = worker.run(&controller, 8, 0, link);
+    // down test waits a window for the tasks above it to finish, finds the
+    // smaller budget just as good and keeps it.
+    let now = worker.run(&controller, 9, 0, link);
     assert_eq!(controller.snapshot(now).target_bytes, 1536 * MIB);
 }
 

@@ -76,7 +76,7 @@ pub(super) struct Claim {
 }
 
 impl Claim {
-    fn need(&self) -> i64 {
+    pub(super) fn need(&self) -> i64 {
         need(self.used, self.queued, self.horizon, self.unit)
     }
 }

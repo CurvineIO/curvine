@@ -120,14 +120,192 @@ fn max_bandwidth_holds_goodput_near_the_cap() {
     );
     controller.sync(usage(1, 1), t0);
     let link = |target: i64| (target / 4).min(100 * MIB);
-    let now = run_windows(&controller, t0, 30, 0, link);
-    let goodput = link(controller.snapshot(now).target_bytes);
+    let mut worker = Driver::new(t0);
+    // The ramp takes six windows. From then on the budget is where goodput
+    // meets the cap, except while the probe tries a quarter less.
+    worker.run(&controller, 6, 0, link);
+    let mut total = 0;
+    let mut highest = 0;
+    for _ in 0..24 {
+        let now = worker.run(&controller, 1, 0, link);
+        let goodput = link(controller.snapshot(now).target_bytes);
+        total += goodput;
+        highest = highest.max(goodput);
+    }
+    let goodput = total / 24;
     assert!(
-        (40 * MIB..=56 * MIB).contains(&goodput),
-        "goodput {} MiB/s at {} MiB",
-        goodput / MIB,
-        controller.snapshot(now).target_bytes / MIB
+        (45 * MIB..=55 * MIB).contains(&goodput),
+        "goodput {} MiB/s on average",
+        goodput / MIB
     );
+    assert!(highest <= 55 * MIB, "goodput {} MiB/s", highest / MIB);
+}
+
+/// One worker that reports `in_flight` as running, whatever the budget is,
+/// and copies `rate` a second.
+struct Held<'a> {
+    controller: &'a ConcurrencyController,
+    start: Instant,
+    seconds: u64,
+    completed: i64,
+    /// Price of its largest task.
+    max_task_bytes: i64,
+}
+
+impl<'a> Held<'a> {
+    fn new(controller: &'a ConcurrencyController, start: Instant) -> Self {
+        Self {
+            controller,
+            start,
+            seconds: 0,
+            completed: 0,
+            max_task_bytes: 16 * MIB,
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.start + Duration::from_secs(self.seconds)
+    }
+
+    fn run(&mut self, windows: u32, in_flight: i64, rate: i64) -> ControllerSnapshot {
+        for _ in 0..windows * 10 {
+            self.seconds += 1;
+            self.completed += rate;
+            self.controller.sync(
+                WorkerUsage {
+                    used_bytes: in_flight,
+                    peak_bytes: in_flight,
+                    used_streams: in_flight / (4 * MIB),
+                    completed_bytes_total: self.completed,
+                    max_task_bytes: self.max_task_bytes,
+                    ..usage(1, 1 + self.seconds)
+                },
+                self.now(),
+            );
+        }
+        self.controller.snapshot(self.now())
+    }
+}
+
+/// A controller with `max_bandwidth = 50 MiB/s` whose one worker has
+/// 1024 MiB in flight at twice that: the cap scales the budget down to
+/// about half. Returns the budget it cuts to.
+fn cut_by_the_cap(worker: &mut Held) -> i64 {
+    let cut = worker.run(1, 1024 * MIB, 100 * MIB).target_bytes;
+    assert!(
+        (500 * MIB..=600 * MIB).contains(&cut),
+        "cut to {} MiB",
+        cut / MIB
+    );
+    cut
+}
+
+fn capped_at_50(start: Instant) -> ConcurrencyController {
+    let controller = ConcurrencyController::new(
+        ControllerConf {
+            max_bandwidth: 50 * MIB as u64,
+            ..conf()
+        },
+        "c1",
+        start,
+    );
+    controller.sync(usage(1, 1), start);
+    controller.override_target(1024 * MIB, start).unwrap();
+    controller
+}
+
+/// Running tasks are not preempted, so a budget that was lowered is not
+/// what the cluster runs at until enough of them have finished.
+#[test]
+fn a_lowered_budget_is_not_judged_until_the_cluster_has_drained_to_it() {
+    let t0 = Instant::now();
+    let controller = capped_at_50(t0);
+    let mut worker = Held::new(&controller, t0);
+    let cut = cut_by_the_cap(&mut worker);
+    // The tasks that were running go on for three windows, at the goodput
+    // they had. It is not the goodput of the new budget: the cap does not
+    // cut again for it.
+    assert_eq!(worker.run(3, 1024 * MIB, 100 * MIB).target_bytes, cut);
+    // They finish, the cluster is at the cap, and the budget stays.
+    assert_eq!(worker.run(4, cut, 50 * MIB).target_bytes, cut);
+}
+
+/// Tasks that never finish do not stop the controller for good: after
+/// thirty windows it judges what it sees again. That is still the goodput
+/// of what is in flight, not of the budget the cap has cut to: the cap
+/// scales what is in flight, and does not cut again and again while the
+/// tasks run.
+#[test]
+fn a_cap_does_not_cut_twice_for_tasks_that_outlast_the_wait() {
+    let t0 = Instant::now();
+    let controller = capped_at_50(t0);
+    let mut worker = Held::new(&controller, t0);
+    let cut = cut_by_the_cap(&mut worker);
+    let waiting = worker.run(30, 1024 * MIB, 100 * MIB);
+    assert_eq!(waiting.target_bytes, cut);
+    assert_eq!(waiting.windows_evaluated, 0);
+    // 1024 MiB in flight at twice the cap are worth the cap at 512 MiB,
+    // whatever the budget is by now. Nor is there a cut after the next
+    // wait.
+    assert_eq!(worker.run(4, 1024 * MIB, 100 * MIB).target_bytes, 512 * MIB);
+    assert_eq!(
+        worker.run(34, 1024 * MIB, 100 * MIB).target_bytes,
+        512 * MIB
+    );
+}
+
+/// The probe tries a quarter less, and the tasks that were running go on
+/// for longer than it waits. What they copy is no verdict on the smaller
+/// budget: the probe goes back to where the test began and on to its up
+/// test.
+#[test]
+fn a_down_test_that_running_tasks_outlast_is_abandoned() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c1", t0);
+    controller.sync(usage(1, 1), t0);
+    controller.override_target(1024 * MIB, t0).unwrap();
+    let mut worker = Held::new(&controller, t0);
+    // One window of warm-up and ten that the budget limited.
+    let steady = worker.run(11, 1024 * MIB, 100 * MIB);
+    assert_eq!(
+        (steady.target_bytes, steady.phase),
+        (768 * MIB, "probe_down")
+    );
+
+    let waiting = worker.run(29, 1024 * MIB, 100 * MIB);
+    assert_eq!(
+        (waiting.target_bytes, waiting.phase),
+        (768 * MIB, "probe_down")
+    );
+    assert_eq!(waiting.windows_evaluated, steady.windows_evaluated);
+    let abandoned = worker.run(1, 1024 * MIB, 100 * MIB);
+    assert_eq!(
+        (abandoned.target_bytes, abandoned.phase),
+        (1280 * MIB, "probe_up")
+    );
+    // A quarter more buys nothing: back to the budget the cycle began at.
+    let after = worker.run(1, 1280 * MIB, 100 * MIB);
+    assert_eq!((after.target_bytes, after.phase), (1024 * MIB, "steady"));
+}
+
+/// One task runs whatever the budget. A budget below the price of a task
+/// has been drained to when one task is all that runs, and is probed from
+/// there like any other: with the default low end of 64 MB and tasks of
+/// 80 MiB the wait would otherwise never end by itself.
+#[test]
+fn a_budget_below_one_task_is_drained_to_when_one_task_runs() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c1", t0);
+    controller.sync(usage(1, 1), t0);
+    controller.override_target(256 * MIB, t0).unwrap();
+    let mut worker = Held::new(&controller, t0);
+    worker.max_task_bytes = 80 * MIB;
+    worker.run(1, 80 * MIB, 12 * MIB);
+    controller.override_target(72 * MIB, worker.now()).unwrap();
+    // One window of warm-up, ten that the budget limited, and the probe
+    // tries one task more.
+    let tested = (1..=14).find(|_| worker.run(1, 80 * MIB, 12 * MIB).phase == "probe_up");
+    assert_eq!(tested, Some(11));
 }
 
 #[test]

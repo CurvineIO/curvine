@@ -37,6 +37,14 @@ use std::time::Duration;
 /// `min_probe_interval_rounds`) probe down 25%, then up 25%, and keep the
 /// direction that wins by `probe_gain_percent`. Down-probing is what pulls a
 /// budget that is too large back during a plateau.
+///
+/// With `ramp_after_gain`, an up test that buys at least half of what its
+/// step is worth where the budget alone limits goodput resumes the startup
+/// ramp from the budget it won at: such a budget is below the knee, and one
+/// step per probe cycle may take hours to reach it. The gain is counted
+/// from the best window of the recent baseline, not from the one window the
+/// test started at: goodput moves by itself from window to window, and a
+/// test that follows a poor window would win by that alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbePolicy {
     pub min_bytes: i64,
@@ -56,6 +64,8 @@ pub struct ProbePolicy {
     /// can only buy a 4.7% gain even under perfect scaling, so it could never
     /// pass its own acceptance bar.
     pub probe_step_percent: u32,
+    /// Whether an up test that wins clearly resumes the startup ramp.
+    pub ramp_after_gain: bool,
 }
 
 impl ProbePolicy {
@@ -92,6 +102,7 @@ impl ProbePolicy {
             drop_percent: Self::DEFAULT_DROP_PERCENT,
             probe_gain_percent: Self::DEFAULT_PROBE_GAIN_PERCENT,
             probe_step_percent: Self::DEFAULT_PROBE_STEP_PERCENT,
+            ramp_after_gain: false,
         }
     }
 }
@@ -190,6 +201,8 @@ pub struct BudgetProber {
     /// against.
     probe_base_w: i64,
     probe_base_g: u64,
+    /// Upper bound of the ramp alone; up tests may go past it.
+    ramp_ceiling: i64,
 }
 
 impl BudgetProber {
@@ -206,6 +219,7 @@ impl BudgetProber {
             baseline: VecDeque::with_capacity(policy.baseline_rounds.max(1) as usize),
             probe_base_w: policy.min_bytes,
             probe_base_g: 0,
+            ramp_ceiling: i64::MAX,
         }
     }
 
@@ -223,6 +237,24 @@ impl BudgetProber {
     /// Bound growth below `policy.max_bytes`. `i64::MAX` removes the bound.
     pub fn set_ceiling(&mut self, bytes: i64) {
         self.ceiling = bytes;
+    }
+
+    /// Bound the ramp, and only the ramp: past `bytes` the budget grows by
+    /// up tests, one step per probe cycle. `i64::MAX` removes the bound.
+    pub fn set_ramp_ceiling(&mut self, bytes: i64) {
+        self.ramp_ceiling = bytes;
+    }
+
+    /// The caller could not measure the down test (it gave up waiting for
+    /// the work in flight to drain to the smaller budget). The cycle goes on
+    /// as after a down test that lost: with the up test, from the budget it
+    /// began with. Returns the budget to apply; `None` when no down test is
+    /// running.
+    pub fn abandon_down(&mut self, max_permit: i64) -> Option<i64> {
+        if self.phase != ProbePhase::ProbeDown {
+            return None;
+        }
+        self.start_up_test(self.probe_base_g, max_permit.max(1))
     }
 
     /// Replace the probe range, keeping the current phase.
@@ -260,6 +292,8 @@ impl BudgetProber {
         }
         let goodput = (sample.delta as f64 / sample.elapsed.as_secs_f64().max(0.001)) as u64;
         let baseline_rounds = self.policy.baseline_rounds.max(1) as usize;
+        // The best of the windows before this one.
+        let best = self.baseline.iter().copied().max().unwrap_or(0);
         if self.baseline.len() >= baseline_rounds {
             self.baseline.pop_front();
         }
@@ -271,7 +305,7 @@ impl BudgetProber {
             ProbePhase::Startup => self.probe_startup(target, goodput, max_permit),
             ProbePhase::Steady => self.probe_steady(target, goodput, max_permit),
             ProbePhase::ProbeDown => self.probe_down(target, goodput, max_permit),
-            ProbePhase::ProbeUp => self.probe_up(target, goodput),
+            ProbePhase::ProbeUp => self.probe_up(target, goodput, max_permit, best),
         };
         ProbeOutcome::Evaluated {
             goodput,
@@ -282,7 +316,8 @@ impl BudgetProber {
     fn grow_target(&self, target: i64, max_permit: i64) -> i64 {
         let ratio_step = target as i128 * self.policy.growth_percent as i128 / 100;
         let step = ratio_step.max(max_permit as i128).max(1);
-        (target as i128 + step).min(self.max_bytes() as i128) as i64
+        let ceiling = self.max_bytes().min(self.ramp_ceiling);
+        (target as i128 + step).min(ceiling as i128) as i64
     }
 
     fn probe_startup(&mut self, target: i64, goodput: u64, max_permit: i64) -> Option<i64> {
@@ -391,6 +426,10 @@ impl BudgetProber {
             self.probe_base_w = target;
             self.probe_base_g = goodput;
         }
+        self.start_up_test(goodput, max_permit)
+    }
+
+    fn start_up_test(&mut self, goodput: u64, max_permit: i64) -> Option<i64> {
         // The up step is `probe_step_percent` but never less than one task, so
         // a budget that fits only one task can still discover a second one.
         let ratio = self.probe_base_w as i128 * self.policy.probe_step_percent as i128 / 100;
@@ -411,9 +450,35 @@ impl BudgetProber {
         Some(up)
     }
 
-    fn probe_up(&mut self, target: i64, goodput: u64) -> Option<i64> {
+    fn probe_up(&mut self, target: i64, goodput: u64, max_permit: i64, best: u64) -> Option<i64> {
         let accept =
             goodput * 100 >= self.probe_base_g * (100 + self.policy.probe_gain_percent as u64);
+        // Where the budget is all that limits goodput, a larger budget buys
+        // goodput in proportion. Half of that, over the best the baseline
+        // has seen, says the knee is above. The acceptance bar alone is
+        // within what goodput moves by itself from one window to the next.
+        let base = self.probe_base_w.max(1) as u128;
+        let step = (target - self.probe_base_w).max(0) as u128;
+        let reference = best.max(self.probe_base_g) as u128;
+        let scales = goodput as u128 * 2 * base >= reference * (2 * base + step);
+        if accept && scales && self.policy.ramp_after_gain {
+            let grown = self.grow_target(target, max_permit);
+            if grown > target {
+                // Go on as the ramp does after a window that gained: grow,
+                // and settle back here if that buys nothing.
+                self.phase = ProbePhase::Startup;
+                self.flat_rounds = 0;
+                self.prev_goodput = goodput;
+                self.last_good_target = target;
+                log::info!(
+                    "inflight byte probe: up test won at {} bytes ({} B/s), ramping to {}",
+                    target,
+                    goodput,
+                    grown
+                );
+                return Some(grown);
+            }
+        }
         let final_target = if accept { target } else { self.probe_base_w };
         self.phase = ProbePhase::Steady;
         self.rounds_since_probe = 0;
@@ -499,5 +564,99 @@ mod tests {
         // The first steady round probes down from the rebased budget, not from
         // the range minimum.
         assert_eq!(target_of(prober.on_window(sample(400, 500))), Some(300));
+    }
+
+    #[test]
+    fn an_up_test_that_scales_resumes_the_ramp_when_the_policy_says_so() {
+        // The budget is 400 and the down test loses a quarter of the
+        // goodput, so the up test starts from 400 and tries 500. Returns
+        // the probe after an up test that copied `delta`.
+        let up_test = |ramp_after_gain: bool, delta: i64| {
+            let mut prober = BudgetProber::new(ProbePolicy {
+                ramp_after_gain,
+                ..policy()
+            });
+            prober.rebase(400);
+            assert_eq!(target_of(prober.on_window(sample(400, 400))), Some(300));
+            assert_eq!(target_of(prober.on_window(sample(300, 300))), Some(500));
+            let decided = target_of(prober.on_window(sample(500, delta)));
+            (prober, decided)
+        };
+
+        // A quarter more budget bought a quarter more goodput: the knee is
+        // above. Grow as the ramp does while it gains, and return to the
+        // last budget that gained when it stops.
+        let (mut prober, decided) = up_test(true, 500);
+        assert_eq!(decided, Some(1000));
+        assert_eq!(prober.phase(), ProbePhase::Startup);
+        assert_eq!(target_of(prober.on_window(sample(1000, 1000))), Some(2000));
+        assert_eq!(target_of(prober.on_window(sample(2000, 1000))), Some(1000));
+        assert_eq!(prober.phase(), ProbePhase::Steady);
+
+        // 7.5% more goodput passes the acceptance bar, and is less than
+        // half of what the step is worth: kept, and no ramp.
+        let (prober, decided) = up_test(true, 430);
+        assert_eq!(decided, Some(500));
+        assert_eq!(prober.phase(), ProbePhase::Steady);
+
+        // A policy without it keeps the budget that won and holds.
+        let (prober, decided) = up_test(false, 500);
+        assert_eq!(decided, Some(500));
+        assert_eq!(prober.phase(), ProbePhase::Steady);
+    }
+
+    #[test]
+    fn an_up_test_is_measured_against_the_best_of_the_baseline() {
+        let mut prober = BudgetProber::new(ProbePolicy {
+            ramp_after_gain: true,
+            probe_interval_rounds: 2,
+            ..policy()
+        });
+        prober.rebase(400);
+        // Goodput at 400 moves by itself: 400 in one window, 320 in the
+        // next, which is the one the probe cycle starts from.
+        assert_eq!(target_of(prober.on_window(sample(400, 400))), None);
+        assert_eq!(target_of(prober.on_window(sample(400, 320))), Some(300));
+        assert_eq!(target_of(prober.on_window(sample(300, 240))), Some(500));
+        // 400 again is a quarter more than that window had, and nothing
+        // that 400 had not had before: kept by the acceptance bar, no ramp.
+        assert_eq!(target_of(prober.on_window(sample(500, 400))), Some(500));
+        assert_eq!(prober.phase(), ProbePhase::Steady);
+    }
+
+    #[test]
+    fn a_ramp_ceiling_bounds_the_ramp_and_not_the_up_test() {
+        // As above: an up test from 400 to 500 that buys a quarter more.
+        let up_test = |ramp_ceiling: i64| {
+            let mut prober = BudgetProber::new(ProbePolicy {
+                ramp_after_gain: true,
+                ..policy()
+            });
+            prober.rebase(400);
+            prober.set_ramp_ceiling(ramp_ceiling);
+            assert_eq!(target_of(prober.on_window(sample(400, 400))), Some(300));
+            assert_eq!(target_of(prober.on_window(sample(300, 300))), Some(500));
+            let decided = target_of(prober.on_window(sample(500, 500)));
+            (prober.phase(), decided)
+        };
+        // The up test went past the ceiling, and the ramp does not go on.
+        assert_eq!(up_test(400), (ProbePhase::Steady, Some(500)));
+        // The ramp goes up to the ceiling.
+        assert_eq!(up_test(800), (ProbePhase::Startup, Some(800)));
+    }
+
+    #[test]
+    fn an_abandoned_down_test_goes_on_with_the_up_test() {
+        let mut prober = BudgetProber::new(policy());
+        prober.rebase(400);
+        // Nothing to abandon outside a down test.
+        assert_eq!(prober.abandon_down(90), None);
+        assert_eq!(target_of(prober.on_window(sample(400, 400))), Some(300));
+        // From the budget the cycle began with, not from the smaller one.
+        assert_eq!(prober.abandon_down(90), Some(500));
+        assert_eq!(prober.phase(), ProbePhase::ProbeUp);
+        // And judged against the goodput that budget had.
+        assert_eq!(target_of(prober.on_window(sample(500, 410))), Some(400));
+        assert_eq!(prober.phase(), ProbePhase::Steady);
     }
 }

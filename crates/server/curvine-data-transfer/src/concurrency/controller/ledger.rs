@@ -59,6 +59,8 @@ pub(super) struct WorkerEntry {
     pub(super) starved_since: Option<Instant>,
     /// What was queued here when the quotas were last recomputed.
     pub(super) allocated_queue: i64,
+    /// What the worker needed when the quotas were last recomputed.
+    pub(super) allocated_need: i64,
 }
 
 /// A worker's load in one dimension of the budget.
@@ -81,6 +83,18 @@ impl Demand {
 
     pub(super) fn need(&self) -> i64 {
         need(self.used, self.queued, self.horizon, self.unit)
+    }
+
+    /// What the running tasks release within the horizon, in whole tasks.
+    /// Quota comes back a task at a time: the fraction of a task that the
+    /// smoothed rate adds up to is a chance that one finishes in time, not
+    /// room for another. The tasks are counted in the size of the one to
+    /// be placed, `price`, or in the worker's largest if that is smaller: a
+    /// worker whose small tasks finish quickly next to one large task makes
+    /// room for another small one.
+    pub(super) fn released(&self, price: i64) -> i64 {
+        let unit = price.min(self.unit).max(1);
+        self.horizon / unit * unit
     }
 }
 
@@ -194,6 +208,7 @@ impl State {
                     refusing_until: None,
                     starved_since: None,
                     allocated_queue: 0,
+                    allocated_need: 0,
                 },
             );
             return;
