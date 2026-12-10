@@ -46,6 +46,9 @@ PYTHON="$(command -v python3 || command -v python)" || fail "python is required 
 
 setup_sandbox() {
   SANDBOX="$TMP_DIR/sandbox"
+  # Start clean: a pid file or curvine-env.sh left by the previous scenario
+  # would change what restart-all.sh decides to stop.
+  rm -rf "$SANDBOX"
   mkdir -p "$SANDBOX/bin" "$SANDBOX/logs" "$SANDBOX/conf"
   CALLS_LOG="$SANDBOX/calls.log"
   : > "$CALLS_LOG"
@@ -243,5 +246,61 @@ CURVINE_LOG_DIR="$SANDBOX/logs" \
 assert_stop_sequence "curvine-fuse.sh stop" "curvine-transfer.sh stop" "curvine-worker.sh stop" "curvine-master.sh stop"
 grep -qF 'curvine-transfer.sh start' "$CALLS_LOG" &&
   fail "a leftover transfer pid file made the script start a standalone transfer"
+
+# --- scenario 6: CURVINE_LOG_DIR set only in conf/curvine-env.sh -----------
+# The launchers source conf/curvine-env.sh, so the pid files live in the
+# directory it names. restart-all.sh must read the same file: here the leftover
+# transfer.pid is only in that directory, and nothing is exported in the shell.
+
+setup_sandbox
+write_conf '[master]
+rpc_port = 18945
+[worker]
+rpc_port = 18947
+[transfer]
+mode = "embedded"'
+mkdir -p "$SANDBOX/env-logs"
+echo 1 > "$SANDBOX/env-logs/transfer.pid"
+cat > "$SANDBOX/conf/curvine-env.sh" <<EOF
+export CURVINE_LOG_DIR=\${CURVINE_LOG_DIR:-$SANDBOX/env-logs}
+export CURVINE_CONF_FILE=\${CURVINE_CONF_FILE:-$SANDBOX/conf/curvine-cluster.toml}
+EOF
+spawn_listeners 18945 18947
+spawn_service_probes master worker transfer
+
+env -u CURVINE_LOG_DIR -u CURVINE_CONF_FILE -u CURVINE_CONF_DIR bash "$SANDBOX/bin/restart-all.sh" \
+  > "$SANDBOX/run.log" 2>&1 || fail "restart-all.sh exited non-zero, log: $(tail -5 "$SANDBOX/run.log")"
+
+assert_stop_sequence "curvine-fuse.sh stop" "curvine-transfer.sh stop" "curvine-worker.sh stop" "curvine-master.sh stop"
+
+# --- scenario 7: CURVINE_CONF_FILE set only in conf/curvine-env.sh ---------
+# The config the launchers read selects a standalone transfer; the default
+# conf/curvine-cluster.toml (embedded, other ports) must not be used.
+
+setup_sandbox
+write_conf '[master]
+rpc_port = 18925
+[worker]
+rpc_port = 18927'
+mkdir -p "$SANDBOX/alt-conf"
+printf '%b\n' '[master]
+rpc_port = 18935
+[worker]
+rpc_port = 18937
+[transfer]
+mode = "standalone"
+rpc_port = 18939' > "$SANDBOX/alt-conf/cluster.toml"
+cat > "$SANDBOX/conf/curvine-env.sh" <<EOF
+export CURVINE_CONF_FILE=\${CURVINE_CONF_FILE:-$SANDBOX/alt-conf/cluster.toml}
+EOF
+spawn_listeners 18935 18937 18939
+spawn_service_probes master worker transfer
+
+env -u CURVINE_LOG_DIR -u CURVINE_CONF_FILE -u CURVINE_CONF_DIR bash "$SANDBOX/bin/restart-all.sh" \
+  > "$SANDBOX/run.log" 2>&1 || fail "restart-all.sh exited non-zero, log: $(tail -5 "$SANDBOX/run.log")"
+
+assert_stop_sequence "curvine-fuse.sh stop" "curvine-transfer.sh stop" "curvine-worker.sh stop" "curvine-master.sh stop"
+grep -qF 'curvine-transfer.sh start' "$CALLS_LOG" ||
+  fail "the config named in conf/curvine-env.sh selects a standalone transfer, but it was not started"
 
 echo "PASS: restart-all.sh stops only the managed services, in reverse start order"
