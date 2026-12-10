@@ -35,6 +35,7 @@ impl MvCommand {
                     .await
                     .map_err(|e| format!("Cannot access source '{}': {}", source, e))?;
                 source_slash_check(src_arg, &source, src_status.is_dir)?;
+                reject_same_path(&source, &destination)?;
                 let lookup = client.get_status(&destination).await.map(|s| s.is_dir);
                 let is_dir = dest_is_dir(&destination, lookup)?;
                 let target = resolve_target(&source, &destination, is_dir)?;
@@ -78,16 +79,23 @@ fn source_slash_check(raw: &str, src: &CurvineURI, is_dir: bool) -> CommonResult
     Ok(())
 }
 
+/// `mv a a` moves nothing. Checked before the rename because unified mounts
+/// report a same-path rename as success.
+fn reject_same_path(src: &CurvineURI, dst: &CurvineURI) -> CommonResult<()> {
+    if src.full_path() == dst.full_path() {
+        return Err(format!(
+            "'{}' and '{}' are the same path; nothing was moved",
+            src, dst
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// A plain rename that reports `false` moved nothing, so it must not look like success.
 fn rename_outcome(renamed: bool, src: &CurvineURI, dst: &CurvineURI) -> CommonResult<()> {
     if renamed {
         Ok(())
-    } else if src.full_path() == dst.full_path() {
-        Err(format!(
-            "'{}' and '{}' are the same path; nothing was moved",
-            src, dst
-        )
-        .into())
     } else {
         Err(format!("'{}' was not moved to '{}'", src, dst).into())
     }
@@ -173,10 +181,17 @@ mod tests {
             CurvineURI::new("/d/b").unwrap(),
         );
         assert!(rename_outcome(true, &a, &b).is_ok());
-        let err = rename_outcome(false, &a, &a).unwrap_err().to_string();
-        assert!(err.contains("same path"), "{err}");
         let err = rename_outcome(false, &a, &b).unwrap_err().to_string();
         assert!(err.contains("was not moved"), "{err}");
+    }
+
+    #[test]
+    fn reject_same_path_cases() {
+        let a = CurvineURI::new("/d/a").unwrap();
+        let err = reject_same_path(&a, &a).unwrap_err().to_string();
+        assert!(err.contains("same path"), "{err}");
+        let b = CurvineURI::new("/d/b").unwrap();
+        assert!(reject_same_path(&a, &b).is_ok());
     }
 
     #[test]
