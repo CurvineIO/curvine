@@ -22,30 +22,13 @@ import yaml
 READ = 1
 WRITE = 2
 
-# Scopes accepted under `permissions:`. `metadata` is always read-only and
-# cannot be requested explicitly, so it is not listed.
-SCOPES = (
-    "actions",
-    "artifact-metadata",
-    "attestations",
-    "checks",
-    "contents",
-    "deployments",
-    "discussions",
-    "id-token",
-    "issues",
-    "models",
-    "packages",
-    "pages",
-    "pull-requests",
-    "repository-projects",
-    "security-events",
-    "statuses",
-)
-# `id-token` only accepts write/none, so `read-all` leaves it unset.
-WRITE_ONLY_SCOPES = {"id-token"}
-# `models` caps at read even under `write-all`.
-READ_ONLY_SCOPES = {"models"}
+# Level caps GitHub applies to individual scopes. Every other scope supports
+# both read and write, so `read-all` / `write-all` are kept symbolic (below)
+# instead of being expanded over an enumerated scope list: GitHub adds
+# permissions over time and a hard-coded list drifts into false violations.
+# `metadata` is always read-only and cannot be requested explicitly.
+WRITE_ONLY_SCOPES = {"copilot-requests", "id-token"}
+READ_ONLY_SCOPES = {"models", "vulnerability-alerts"}
 
 
 def level_name(level):
@@ -71,28 +54,53 @@ def supported_level(scope, level):
     return level
 
 
-def granted(perms):
-    """Permission block as concrete {scope: level}.
+class Shorthand:
+    """Symbolic grant for `read-all` / `write-all`.
 
-    `read-all`/`write-all` are expanded into the supported scopes so a caller
-    granting each scope explicitly compares equal to one using the shorthand,
-    and a shorthand callee request is compared scope by scope.
+    The shorthand means "every permission GitHub defines", a list this script
+    cannot copy without drifting as GitHub adds scopes, so it answers per scope
+    on demand instead of expanding up front.
     """
+
+    def __init__(self, level):
+        self.level = level
+
+    def level_for(self, scope):
+        return supported_level(scope, self.level)
+
+
+ALL_READ = Shorthand(READ)
+ALL_WRITE = Shorthand(WRITE)
+
+
+def granted(perms):
+    """Permission block as a grant: a {scope: level} map or a shorthand."""
     if perms is None:
         return {}
-    if perms in ("write-all", "read-all"):
-        level = WRITE if perms == "write-all" else READ
-        return {
-            scope: supported_level(scope, level)
-            for scope in SCOPES
-            if supported_level(scope, level)
-        }
+    if perms == "read-all":
+        return ALL_READ
+    if perms == "write-all":
+        return ALL_WRITE
     if not isinstance(perms, dict):
         raise ValueError(f"unsupported permissions block {perms!r}")
     return {
         scope: supported_level(scope, level_of(level))
         for scope, level in perms.items()
     }
+
+
+def granted_level(grant, scope):
+    if isinstance(grant, Shorthand):
+        return grant.level_for(scope)
+    if not grant:
+        return 0
+    return grant.get(scope, 0)
+
+
+def grant_text(grant):
+    if isinstance(grant, Shorthand):
+        return f"{level_name(grant.level)}-all"
+    return "no permissions" if not grant else "an explicit scope list"
 
 
 def effective(doc, job, inherited=None):
@@ -158,8 +166,18 @@ def check(root):
                 if not isinstance(callee_job, dict):
                     continue
                 request = effective(callee, callee_job, caller_grant)
-                for scope, need in (request or {}).items():
-                    have = caller_grant.get(scope, 0)
+                if isinstance(request, Shorthand):
+                    # An all-scope request needs an all-scope grant of at least
+                    # the same level; an explicit list always leaves some scope unset.
+                    if not (isinstance(caller_grant, Shorthand) and caller_grant.level >= request.level):
+                        errors.append(
+                            f"{path.name}: job {job_id!r} grants {grant_text(caller_grant)} "
+                            f"but {callee_path.name} job {callee_job_id!r} requests "
+                            f"{level_name(request.level)}-all"
+                        )
+                    continue
+                for scope, need in request.items():
+                    have = granted_level(caller_grant, scope)
                     if have < need:
                         errors.append(
                             f"{path.name}: job {job_id!r} grants {scope}: {level_name(have)} "

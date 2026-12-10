@@ -9,6 +9,7 @@ on:
     paths:
       - '.github/workflows/**'
       - 'scripts/check-workflow-permissions.py'
+      - 'scripts/test_check_workflow_permissions.py'
 
 permissions: {}
 
@@ -28,3 +29,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet pyyaml
           "$RUNNER_TEMP/venv/bin/python" scripts/check-workflow-permissions.py
+
+      - name: Test the permission checker
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" scripts/test_check_workflow_permissions.py
