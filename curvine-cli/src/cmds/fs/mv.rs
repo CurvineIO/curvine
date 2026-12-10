@@ -7,7 +7,7 @@ use curvine_unified_fs::UnifiedFileSystem;
 
 #[derive(Subcommand, Debug)]
 pub enum MvCommand {
-    /// Move a file or directory
+    /// Move a file or directory, or move it into an existing directory
     Mv {
         #[clap(help = "Source path to move")]
         source: String,
