@@ -295,6 +295,40 @@ def wait_until_serving(timeout=30.0):
     return False, last_error
 
 
+def wait_until_reload_settled(timeout=60.0, stable_polls=3):
+    """Wait until the mount serves and no reload is still in flight.
+
+    A SIGUSR1 queued during the restore makes the successor reload once more
+    after it starts serving, so a probe that succeeds between the two restores
+    is not the end state: the steps after this one would then run against a
+    mount that is being swapped again. Requiring the same daemon pid set on
+    `stable_polls` consecutive probes waits for the final process instead of
+    hoping the first successful probe happens to be it.
+
+    Args:
+        timeout: Total time to wait
+        stable_polls: Consecutive probes that must agree on the pid set
+
+    Returns:
+        tuple: (ok, last_error)
+    """
+    deadline = time.time() + timeout
+    last_error = None
+    previous = None
+    stable = 0
+    while time.time() < deadline:
+        pids = sorted(list_fuse_pids())
+        ok, last_error = wait_until_serving(timeout=1.0)
+        if ok and pids and pids == previous:
+            stable += 1
+            if stable >= stable_polls:
+                return True, None
+        else:
+            stable = 0
+        previous = pids
+    return False, last_error
+
+
 def mount_listed():
     """Check whether the mount still appears in the table, mounted or dead."""
     with open("/proc/self/mountinfo", "r") as f:
@@ -491,7 +525,9 @@ def test_signal_during_restore():
             print(f"ERROR: failed to signal the successor: {e}")
             return False
 
-        ok, last_error = wait_until_serving(timeout=30.0)
+        # The queued SIGUSR1 makes the successor reload once more after it serves,
+        # so wait for the final pid instead of the first successful probe.
+        ok, last_error = wait_until_reload_settled(timeout=60.0)
     finally:
         release_open_files(hold_dir, fds)
 

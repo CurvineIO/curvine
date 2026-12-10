@@ -126,14 +126,18 @@ impl SignalWatch {
     /// reload when both are already pending, because shutting down is the
     /// conservative action. Each `recv` is cancel safe and the streams stay owned
     /// by the watch, so dropping this future loses nothing.
-    pub async fn next(&mut self) -> SysResult<SignalEvent> {
+    ///
+    /// Infallible on purpose: `Signal::recv` reports a closed process-global
+    /// driver as `None` rather than an error, and the `_` patterns turn that into
+    /// a termination, so there is no failure a caller could handle.
+    pub async fn next(&mut self) -> SignalEvent {
         tokio::select! {
             biased;
-            _ = self.terminate.recv() => Ok(SignalEvent::Quit(SignalKind::Terminate)),
-            _ = self.interrupt.recv() => Ok(SignalEvent::Quit(SignalKind::Interrupt)),
-            _ = self.quit.recv() => Ok(SignalEvent::Quit(SignalKind::Quit)),
-            _ = self.hangup.recv() => Ok(SignalEvent::Quit(SignalKind::Hangup)),
-            _ = self.user1.recv() => Ok(SignalEvent::User1),
+            _ = self.terminate.recv() => SignalEvent::Quit(SignalKind::Terminate),
+            _ = self.interrupt.recv() => SignalEvent::Quit(SignalKind::Interrupt),
+            _ = self.quit.recv() => SignalEvent::Quit(SignalKind::Quit),
+            _ = self.hangup.recv() => SignalEvent::Quit(SignalKind::Hangup),
+            _ = self.user1.recv() => SignalEvent::User1,
         }
     }
 }
@@ -149,9 +153,11 @@ impl SignalWatch {
         Ok(Self)
     }
 
-    pub async fn next(&mut self) -> SysResult<SignalEvent> {
-        tokio::signal::ctrl_c().await?;
-        Ok(SignalEvent::Quit(SignalKind::Interrupt))
+    pub async fn next(&mut self) -> SignalEvent {
+        // A failed Ctrl-C registration has no better recovery than treating it as
+        // the signal it was meant to deliver.
+        let _ = tokio::signal::ctrl_c().await;
+        SignalEvent::Quit(SignalKind::Interrupt)
     }
 }
 
@@ -186,14 +192,12 @@ mod signal_watch_tests {
 
         let first = tokio::time::timeout(Duration::from_secs(5), watch.next())
             .await
-            .expect("a buffered signal must be delivered, not dropped")
-            .expect("the signal stream must not fail");
+            .expect("a buffered signal must be delivered, not dropped");
         assert_eq!(first, SignalEvent::Quit(SignalKind::Terminate));
 
         let second = tokio::time::timeout(Duration::from_secs(5), watch.next())
             .await
-            .expect("the SIGUSR1 raised during startup must still be delivered")
-            .expect("the signal stream must not fail");
+            .expect("the SIGUSR1 raised during startup must still be delivered");
         assert_eq!(second, SignalEvent::User1);
     }
 }

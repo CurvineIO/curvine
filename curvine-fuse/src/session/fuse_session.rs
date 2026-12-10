@@ -594,16 +594,6 @@ impl<T: FileSystem> FuseSession<T> {
             }
 
             event = signals.next() => {
-                let event = match event {
-                    Ok(event) => event,
-                    Err(e) => {
-                        // A broken signal stream would leave the session running
-                        // with no way to stop it: treat it as a termination.
-                        error!("error waiting for signal: {:?}", e);
-                        SignalEvent::Quit(SignalKind::Terminate)
-                    }
-                };
-
                 match event {
                     SignalEvent::Quit(kind) => {
                         info!("received termination signal {}, initiating graceful shutdown of FUSE session...", kind);
