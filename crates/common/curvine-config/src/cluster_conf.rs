@@ -90,6 +90,8 @@ impl ClusterConf {
     pub const DEFAULT_MASTER_WEB_PORT: u16 = 9001;
     pub const DEFAULT_WORKER_WEB_PORT: u16 = 9002;
     pub const DEFAULT_FUSE_WEB_PORT: u16 = 9003;
+    // Not 9003: a single host often runs FUSE and the S3 gateway side by side.
+    pub const DEFAULT_S3_GATEWAY_WEB_PORT: u16 = 9005;
 
     pub const ENV_MASTER_HOSTNAME: &'static str = "CURVINE_MASTER_HOSTNAME";
     pub const ENV_MDS_HOSTNAME: &'static str = "CURVINE_MDS_HOSTNAME";
@@ -502,7 +504,7 @@ impl Default for S3GatewayConf {
             credentials_path: None,
             cache_refresh_interval_secs: 30,
             get_chunk_size_mb: 1.0,
-            web_port: 9003,
+            web_port: ClusterConf::DEFAULT_S3_GATEWAY_WEB_PORT,
             signed_chunk_spool_dir: "/tmp/curvine-signed-spool".to_string(),
             signed_chunk_spool_max_bytes: 10 << 30,
             log: None,
@@ -515,6 +517,30 @@ mod tests {
     use super::ClusterConf;
     use crate::{RaftPeer, TransferMode};
     use curvine_runtime::common::Utils;
+
+    // Components that can share a host must not default to the same web port;
+    // the S3 gateway and FUSE both used 9003 before (#2876).
+    #[test]
+    fn default_web_ports_are_distinct() {
+        let conf = ClusterConf::default();
+        let ports = [
+            ("master", conf.master.web_port),
+            ("worker", conf.worker.web_port),
+            ("fuse", conf.fuse.web_port),
+            ("mds", conf.mds.web_port),
+            ("transfer", conf.transfer.web_port),
+            ("s3_gateway", conf.s3_gateway.web_port),
+        ];
+        for (i, (a, pa)) in ports.iter().enumerate() {
+            for (b, pb) in &ports[i + 1..] {
+                assert_ne!(pa, pb, "{a} and {b} both default to web port {pa}");
+            }
+        }
+        assert_eq!(
+            conf.s3_gateway.web_port,
+            ClusterConf::DEFAULT_S3_GATEWAY_WEB_PORT
+        );
+    }
 
     struct EnvVarsGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
