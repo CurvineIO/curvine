@@ -37,7 +37,8 @@ impl MvCommand {
                 let is_dir = dest_is_dir(&destination, lookup)?;
                 let target = resolve_target(&source, &destination, is_dir)?;
                 if target.full_path() == destination.full_path() {
-                    client.rename(&source, &destination).await?;
+                    let renamed = client.rename(&source, &destination).await?;
+                    rename_outcome(renamed, &source, &destination)?;
                 } else if !rename_no_replace(&client, &source, &target).await? {
                     return Err(format!("'{}' already exists", target).into());
                 }
@@ -64,6 +65,21 @@ fn resolve_target(src: &CurvineURI, dst: &CurvineURI, is_dir: bool) -> CommonRes
     }
     // `CurvineURI` collapses the `//` this makes when `dst` is a root.
     CurvineURI::new(format!("{}/{}", dst.full_path(), src.name()))
+}
+
+/// A plain rename that reports `false` moved nothing, so it must not look like success.
+fn rename_outcome(renamed: bool, src: &CurvineURI, dst: &CurvineURI) -> CommonResult<()> {
+    if renamed {
+        Ok(())
+    } else if src.full_path() == dst.full_path() {
+        Err(format!(
+            "'{}' and '{}' are the same path; nothing was moved",
+            src, dst
+        )
+        .into())
+    } else {
+        Err(format!("'{}' was not moved to '{}'", src, dst).into())
+    }
 }
 
 /// Maps a no-replace rename result: `Some(renamed)` is final, `None` means the
@@ -137,5 +153,18 @@ mod tests {
         assert_eq!(no_replace_outcome(unsupported).unwrap(), None);
         let err = no_replace_outcome(Err(FsError::common("boom"))).unwrap_err();
         assert!(err.to_string().contains("boom"));
+    }
+
+    #[test]
+    fn rename_outcome_cases() {
+        let (a, b) = (
+            CurvineURI::new("/d/a").unwrap(),
+            CurvineURI::new("/d/b").unwrap(),
+        );
+        assert!(rename_outcome(true, &a, &b).is_ok());
+        let err = rename_outcome(false, &a, &a).unwrap_err().to_string();
+        assert!(err.contains("same path"), "{err}");
+        let err = rename_outcome(false, &a, &b).unwrap_err().to_string();
+        assert!(err.contains("was not moved"), "{err}");
     }
 }

@@ -63,6 +63,12 @@ fn mv_moves_into_an_existing_directory() -> CommonResult<()> {
         let msg = mv(&fs, "/cli-mv/new.log", "/cli-mv").await;
         assert!(msg.unwrap_err().to_string().contains("already exists"));
         assert_eq!(cv.read_string(&p("/cli-mv/new.log")?).await?, "new");
+
+        // Renaming a path onto itself moves nothing and must not look like success.
+        cv.write_string(&p("/cli-mv/same.log")?, "same").await?;
+        let msg = mv(&fs, "/cli-mv/same.log", "/cli-mv/same.log").await;
+        assert!(msg.unwrap_err().to_string().contains("same path"));
+        assert_eq!(cv.read_string(&p("/cli-mv/same.log")?).await?, "same");
         Ok(())
     })
 }
