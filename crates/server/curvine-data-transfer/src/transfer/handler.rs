@@ -59,7 +59,7 @@ where
             // Status-only poll: the job summary is enough; skip listing and
             // sorting every task.
             (
-                self.service.get_transfer(&req.job_id)?,
+                self.service.get_transfer_metadata(&req.job_id)?,
                 TransferTaskCounts::default(),
                 Vec::new(),
                 None,

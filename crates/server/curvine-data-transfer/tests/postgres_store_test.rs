@@ -1145,6 +1145,59 @@ fn postgres_batch_status_pages_all_members_without_reading_the_manifest() {
 }
 
 #[test]
+fn postgres_batch_summary_rpc_reads_only_job_metadata() {
+    use curvine_data_transfer::transfer::{progress_to_proto, TransferHandler};
+    use curvine_fs_api::RpcCode;
+    use curvine_proto::{GetTransferStatusRequest, GetTransferStatusResponse};
+    use curvine_rpc::{handler::MessageHandler, message::Builder};
+
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = Arc::new(AsyncPostgresWorker::open(&url).unwrap());
+    store.configure(true).unwrap();
+    let (input, paths) = batch_manifest("summary-rpc", &["a"]);
+    let job = store.admit(input, paths, 1, false).unwrap();
+    store.advance(1).unwrap();
+    let file = store.claim(60000, 1, 1).unwrap().pop().unwrap();
+    store.complete_files(vec![(file.job.job_id, 64)]).unwrap();
+    let mut db = admin_client(&url).unwrap();
+    db.batch_execute("update transfer_load_runs set next_check=now()")
+        .unwrap();
+    store.advance(1).unwrap();
+    let expected = store.get_transfer(&job.job_id).unwrap().unwrap();
+    assert_eq!(expected.summary.loaded_size, 64);
+
+    // In this private schema, make full-command decoding and task aggregation
+    // independently fail. A summary-only RPC needs neither dependency.
+    db.execute(
+        "update transfer_jobs set spec_blob=$2 where job_id=$1",
+        &[&job.job_id, &vec![0xff_u8]],
+    )
+    .unwrap();
+    db.batch_execute("alter table transfer_load_members rename to hidden_members")
+        .unwrap();
+
+    let handler = TransferHandler::new(TransferService::new(store));
+    let msg = Builder::new()
+        .code(RpcCode::GetTransferStatus)
+        .proto_header(GetTransferStatusRequest {
+            job_id: job.job_id.clone(),
+            include_tasks: Some(false),
+            ..Default::default()
+        })
+        .build();
+    let response: GetTransferStatusResponse = handler.handle(&msg).unwrap().parse_header().unwrap();
+    assert_eq!(response.job_id, job.job_id);
+    assert_eq!(response.run_id, expected.run_id);
+    assert_eq!(response.state, expected.state as i32);
+    assert_eq!(response.progress, progress_to_proto(expected.summary));
+    assert!(response.tasks.is_empty());
+    assert!(response.task_summary.is_none());
+    assert!(response.next_page_token.is_none());
+}
+
+#[test]
 fn postgres_batch_progress_counts_completed_bytes_and_only_known_totals() {
     let Some((url, _schema)) = test_store_url() else {
         return;

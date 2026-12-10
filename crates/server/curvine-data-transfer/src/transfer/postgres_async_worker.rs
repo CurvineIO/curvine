@@ -244,6 +244,10 @@ impl super::LoadBatchStore for AsyncPostgresWorker {
     fn advance(&self, max_jobs: u64) -> FsResult<bool> {
         self.call(move |s| s.advance(max_jobs))
     }
+    fn batch_metadata(&self, job_id: &str) -> FsResult<TransferJobRecord> {
+        let job_id = job_id.to_owned();
+        self.call(move |store| store.batch_metadata(&job_id))
+    }
     fn batch_status(&self, job_id: &str) -> FsResult<(TransferJobRecord, TransferTaskCounts)> {
         let job_id = job_id.to_owned();
         self.call(move |store| store.batch_status(&job_id))

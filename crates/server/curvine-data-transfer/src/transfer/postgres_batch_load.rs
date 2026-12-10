@@ -319,6 +319,16 @@ impl LoadBatchStore for PostgresTransferStore {
         Ok(progressed)
     }
 
+    fn batch_metadata(&self, job_id: &str) -> FsResult<TransferJobRecord> {
+        let sql = format!("select {DISPLAY_METADATA} from transfer_jobs where job_id=$1");
+        let row = self
+            .conn()?
+            .query_opt(&sql, &[&job_id])
+            .map_err(postgres_err)?
+            .ok_or_else(|| FsError::job_not_found(job_id))?;
+        job_metadata(&row)
+    }
+
     fn batch_status(&self, job_id: &str) -> FsResult<(TransferJobRecord, TransferTaskCounts)> {
         let conn = self.conn()?;
         let sql = format!(

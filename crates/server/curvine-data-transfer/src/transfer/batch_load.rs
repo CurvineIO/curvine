@@ -116,6 +116,8 @@ pub trait LoadBatchStore: Send + Sync {
         cold: bool,
     ) -> FsResult<TransferJobRecord>;
     fn advance(&self, max_jobs: u64) -> FsResult<bool>;
+    /// Public job metadata for summary-only polling, without reading task rows.
+    fn batch_metadata(&self, job_id: &str) -> FsResult<TransferJobRecord>;
     /// Display metadata and counts for the same visible members as the task page.
     fn batch_status(&self, job_id: &str) -> FsResult<(TransferJobRecord, TransferTaskCounts)>;
     /// Stable file job ID, Worker ID and Worker session for each cancellation RPC.

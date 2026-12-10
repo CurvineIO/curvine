@@ -601,6 +601,19 @@ where
             .ok_or_else(|| FsError::job_not_found(job_id))
     }
 
+    fn batch_store_for_job(&self, job_id: &str) -> Option<&dyn super::LoadBatchStore> {
+        self.store
+            .load_batches()
+            .filter(|_| job_id.starts_with(super::BATCH_RUN_PREFIX))
+    }
+
+    pub(super) fn get_transfer_metadata(&self, job_id: &str) -> FsResult<TransferJobRecord> {
+        match self.batch_store_for_job(job_id) {
+            Some(batches) => batches.batch_metadata(job_id),
+            None => self.get_transfer(job_id),
+        }
+    }
+
     pub fn retry_transfer(&self, job_id: &str) -> FsResult<TransferJobRecord> {
         let job = self.retry_transfer_inner(job_id)?;
         self.record_submit_accepted(&job);
@@ -648,11 +661,7 @@ where
         page_size: Option<u32>,
         page_token: Option<String>,
     ) -> FsResult<TransferStatusPage> {
-        let (job, counts) = if let Some(batches) = self
-            .store
-            .load_batches()
-            .filter(|_| job_id.starts_with(super::BATCH_RUN_PREFIX))
-        {
+        let (job, counts) = if let Some(batches) = self.batch_store_for_job(job_id) {
             batches.batch_status(job_id)?
         } else {
             let job = self.get_transfer(job_id)?;
