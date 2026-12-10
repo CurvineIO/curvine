@@ -31,7 +31,7 @@ master_addrs = [
 ]
 ```
 
-Gateway settings live in the `[s3_gateway]` section, see [Configuration File](#configuration-file). The S3 API listens on `s3_gateway.listen` (default `0.0.0.0:9900`) and the metrics server on `s3_gateway.web_port` (default `9003`). The FUSE client also uses port `9003` by default, so change one of them if both run on the same host.
+Gateway settings live in the `[s3_gateway]` section, see [Configuration File](#configuration-file). The S3 API listens on `s3_gateway.listen` (default `0.0.0.0:9900`) and the metrics server on `s3_gateway.web_port` (default `9005`). The default stays clear of the master, worker and FUSE web ports (`9001`, `9002`, `9003`), so the gateway and FUSE can run on the same host without overrides. Releases before #2876 defaulted to `9003`; set `web_port = 9003` explicitly to keep scraping `/metrics` or probing `/healthz` on the old port.
 
 ### 2. Create a credential
 
@@ -147,8 +147,8 @@ enable_distributed_auth = false
 cache_refresh_interval_secs = 30
 # GET read chunk size in MiB
 get_chunk_size_mb = 1.0
-# Gateway metrics/health web port
-web_port = 9003
+# Gateway metrics/health web port (9003 before #2876)
+web_port = 9005
 
 # Optional dedicated logging for this gateway process, see Logging Configuration
 # [s3_gateway.log]
@@ -388,7 +388,7 @@ curl http://localhost:9900/healthz
 
 The gateway refuses to start when it finds no credential: none in `[s3_gateway]`, none in the credential store and none in the environment. Create one first, see [Create a credential](#2-create-a-credential), or set `CURVINE_S3_ALLOW_EMPTY_CREDENTIALS=1` to start it anyway.
 
-On a running gateway, `/healthz` on the S3 port needs no signature. It answers `200 ok`, or `503 no credentials configured` while the credential store is empty, for example after a start with `CURVINE_S3_ALLOW_EMPTY_CREDENTIALS=1` or after every credential was removed. A credential added while the gateway runs is picked up within `s3_gateway.cache_refresh_interval_secs` (default `30`). The web port (`s3_gateway.web_port`, default `9003`) also serves `/healthz`, which always answers `ok` without checking credentials, and Prometheus metrics at `/metrics`.
+On a running gateway, `/healthz` on the S3 port needs no signature. It answers `200 ok`, or `503 no credentials configured` while the credential store is empty, for example after a start with `CURVINE_S3_ALLOW_EMPTY_CREDENTIALS=1` or after every credential was removed. A credential added while the gateway runs is picked up within `s3_gateway.cache_refresh_interval_secs` (default `30`). The web port (`s3_gateway.web_port`, default `9005`) also serves `/healthz`, which always answers `ok` without checking credentials, and Prometheus metrics at `/metrics`.
 
 ### Logging Configuration
 

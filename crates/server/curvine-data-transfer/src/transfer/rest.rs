@@ -41,7 +41,8 @@ const DEFAULT_JOB_PAGE_SIZE: u32 = 20;
 const DEFAULT_TASK_PAGE_SIZE: u32 = 50;
 const MAX_TASK_PAGE_SIZE: u32 = 1000;
 /// Upper bound on submits that can hold a Tokio blocking-pool thread at once.
-/// The data path shares that pool, so a submit storm must not take all of it.
+/// The web runtime's blocking pool is shared with the REST read handlers, so
+/// a submit storm must not take all of it.
 const MAX_CONCURRENT_SUBMITS: usize = 64;
 /// A submit still running after this is reported as unavailable; submits are
 /// idempotent by client_request_id, so the caller can safely retry.
@@ -111,6 +112,24 @@ struct ApiError {
 }
 
 type ApiResult<T> = Result<T, ApiError>;
+
+/// Transfer store calls are synchronous and can wait seconds behind dispatch
+/// traffic (the PostgreSQL store parks the caller until a worker answers).
+/// Run them on the blocking pool so a slow store never parks a web runtime
+/// worker, which would starve `/healthz` and every other endpoint.
+async fn on_blocking_pool<T, F>(work: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> ApiResult<T> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(err) => {
+            log::error!("transfer REST blocking task failed: {err}");
+            Err(ApiError::internal("transfer request failed"))
+        }
+    }
+}
 
 impl ApiError {
     fn bad_request(message: impl Into<String>) -> Self {
@@ -600,7 +619,8 @@ async fn list_jobs(
     State(state): State<RestState>,
     Query(query): Query<ListJobsQuery>,
 ) -> ApiResult<Json<JobsResponse>> {
-    collect_jobs(&state.service, &query).map(Json)
+    let service = state.service.clone();
+    on_blocking_pool(move || collect_jobs(&service, &query).map(Json)).await
 }
 
 async fn get_job(
@@ -608,7 +628,8 @@ async fn get_job(
     Path(job_id): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<JobDetailResponse>> {
-    collect_job(&state.service, &job_id, &query).map(Json)
+    let service = state.service.clone();
+    on_blocking_pool(move || collect_job(&service, &job_id, &query).map(Json)).await
 }
 
 async fn list_tasks(
@@ -616,14 +637,16 @@ async fn list_tasks(
     Path(job_id): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<TasksResponse>> {
-    collect_tasks(&state.service, &job_id, &query).map(Json)
+    let service = state.service.clone();
+    on_blocking_pool(move || collect_tasks(&service, &job_id, &query).map(Json)).await
 }
 
 async fn list_tenants(
     State(state): State<RestState>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<TenantsResponse>> {
-    collect_tenants(&state.service, &query).map(Json)
+    let service = state.service.clone();
+    on_blocking_pool(move || collect_tenants(&service, &query).map(Json)).await
 }
 
 async fn list_mounts(State(state): State<RestState>) -> ApiResult<Json<Vec<MountDto>>> {
@@ -644,14 +667,16 @@ async fn cancel_job(
     State(state): State<RestState>,
     Path(job_id): Path<String>,
 ) -> ApiResult<Json<JobStateResponse>> {
-    collect_cancel(&state.service, &job_id).map(Json)
+    let service = state.service.clone();
+    on_blocking_pool(move || collect_cancel(&service, &job_id).map(Json)).await
 }
 
 async fn retry_job(
     State(state): State<RestState>,
     Path(job_id): Path<String>,
 ) -> ApiResult<Json<JobDto>> {
-    collect_retry(&state.service, &job_id).map(Json)
+    let service = state.service.clone();
+    on_blocking_pool(move || collect_retry(&service, &job_id).map(Json)).await
 }
 
 /// State of the cluster-wide in-flight budget (`enabled: false` when
@@ -1899,5 +1924,47 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("is not enabled"), "{}", err.message);
+    }
+
+    /// A store read that waits on the database must not park the runtime worker
+    /// that serves the other handlers. With a single worker, a synchronous read
+    /// freezes every request (including `/healthz`, which probes hit) until the
+    /// store answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn slow_store_read_does_not_stall_other_handlers() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let store = MemoryTransferStore::new();
+        let (release, store_started) = store.set_gate();
+        let service = TransferService::new(Arc::new(TransferStoreBackend::Memory(store)));
+
+        let slow = tokio::spawn(list_jobs(
+            State(RestState::new(service.clone())),
+            Query(ListJobsQuery::default()),
+        ));
+        while !store_started.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+
+        // Both requests must be runtime tasks: the test future itself runs on
+        // the block_on thread, which stays free even when a worker is parked.
+        // Wait on a process channel: a tokio timer cannot fire while the only
+        // runtime worker is blocked, so a regression would hang instead of
+        // failing.
+        let (ran_tx, ran_rx) = std::sync::mpsc::sync_channel(1);
+        let cheap = tokio::spawn(async move {
+            let result = list_mounts(State(RestState::new(service))).await;
+            ran_tx.send(()).ok();
+            result
+        });
+        assert!(
+            ran_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "a request did not run while the store call was blocked"
+        );
+        let _ = cheap.await.unwrap();
+
+        release.send(()).ok();
+        assert!(slow.await.unwrap().is_ok());
     }
 }

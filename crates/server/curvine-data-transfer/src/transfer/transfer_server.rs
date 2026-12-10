@@ -24,7 +24,7 @@ use curvine_net::net::ConnState;
 use curvine_rpc::handler::HandlerService;
 use curvine_rpc::server::{RpcServer, ServerStateListener};
 use curvine_runtime::common::Logger;
-use curvine_runtime::runtime::RpcRuntime;
+use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_web::server::{WebHandlerService, WebServer};
 use log::info;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -167,9 +167,19 @@ impl TransferServer {
             conf.transfer.task_stale_timeout.as_millis(),
         );
         let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone())?;
+        // The refresh loop's RPC futures run on its client's runtime. Keep that
+        // client on a runtime of its own so dispatch parking the shared workers
+        // cannot freeze the snapshot the readiness probe reads.
+        let refresh_rt = Arc::new(Runtime::new(
+            format!("{}-transfer-refresh", conf.cluster_id),
+            1,
+            1,
+        ));
+        let refresh_fs = CurvineFileSystem::with_rt(conf.clone(), refresh_rt)?;
         let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
-        let cache = ClusterMetadataCache::with_snapshot_policy(
+        let cache = ClusterMetadataCache::with_refresh_fs(
             fs.clone(),
+            refresh_fs,
             conf.transfer.cluster_snapshot_max_staleness,
             conf.transfer.allow_submit_with_stale_snapshot,
         );
@@ -226,7 +236,14 @@ impl TransferServer {
         );
         let rpc_server =
             RpcServer::with_rt(rt.clone(), conf.transfer_server_conf(), service.clone());
-        let web_server = WebServer::with_rt(rt, conf.transfer_web_conf(), service);
+        // The REST and readiness handlers call the synchronous transfer store,
+        // which parks the calling thread until the store answers. When the web
+        // server shared the RPC runtime, those calls could occupy every worker
+        // and `/healthz` was not polled for tens of seconds while dispatch ran
+        // (a 3s liveness probe then killed the pod mid-transfer). Give the web
+        // server its own runtime, as the master already does for its web server
+        // and as the embedded transfer does for its scheduler runtime.
+        let web_server = WebServer::new(conf.transfer_web_conf(), service);
         let stop_on_rpc_stop = stop.clone();
         rpc_server.add_shutdown_hook(move || {
             stop_on_rpc_stop.store(true, Ordering::Relaxed);
@@ -242,26 +259,37 @@ impl TransferServer {
     }
 
     pub async fn start(self) -> CommonResult<ServerStateListener> {
-        let ready = self.ready.clone();
-        let web_name = self.web_server.server_name().to_string();
-        let bind_addr = self.web_server.resolve_bind_addr();
-        let mut web_status = self.web_server.start();
-        WebServer::<TransferRpcService>::wait_bind(&mut web_status, &web_name, &bind_addr).await?;
+        let Self {
+            rpc_server,
+            web_server,
+            cluster_cache,
+            scheduler,
+            ready,
+            stop,
+        } = self;
+        let shutdown = stop.clone();
+        let web_name = web_server.server_name().to_string();
+        let bind_addr = web_server.resolve_bind_addr();
+        let mut web_status = web_server.start();
+        if let Err(err) =
+            WebServer::<TransferRpcService>::wait_bind(&mut web_status, &web_name, &bind_addr).await
+        {
+            shutdown.store(true, Ordering::Relaxed);
+            return Err(err);
+        }
 
         let result = async {
-            self.cluster_cache.refresh().await?;
-            self.scheduler
-                .start(self.rpc_server.clone_rt(), self.stop.clone());
-            info!("Starting curvine-transfer rpc server");
-            let mut rpc_status = self.rpc_server.start();
-            rpc_status.wait_running().await?;
-            ready.store(true, Ordering::Relaxed);
-            Ok(rpc_status)
+            cluster_cache.refresh().await?;
+            let scheduler_rt = rpc_server.clone_rt();
+            serve_then_schedule(rpc_server, &ready, move || {
+                scheduler.start(scheduler_rt, stop);
+            })
+            .await
         }
         .await;
 
         if result.is_err() {
-            self.stop.store(true, Ordering::Relaxed);
+            shutdown.store(true, Ordering::Relaxed);
         }
         result
     }
@@ -276,6 +304,29 @@ impl TransferServer {
             Ok(())
         })
     }
+}
+
+/// Starts the RPC server and runs `start_scheduler` only once its listener is
+/// bound and the service is marked ready. A scheduler that starts first can
+/// park every runtime worker on its first tick (recovering a whole-job cancel,
+/// dispatching a million tasks) before the bind task is polled, which left the
+/// pod unreachable for minutes.
+///
+/// `scheduler_starts_after_rpc_bind_and_ready` pins this order here rather
+/// than through `TransferServer::start`: that needs a live master for the
+/// snapshot refresh, and against a small fixture the old order passes as well,
+/// because the failure needs a first tick heavy enough to starve the runtime.
+async fn serve_then_schedule(
+    rpc_server: RpcServer<TransferRpcService>,
+    ready: &AtomicBool,
+    start_scheduler: impl FnOnce(),
+) -> CommonResult<ServerStateListener> {
+    info!("Starting curvine-transfer rpc server");
+    let mut rpc_status = rpc_server.start();
+    rpc_status.wait_running().await?;
+    ready.store(true, Ordering::Relaxed);
+    start_scheduler();
+    Ok(rpc_status)
 }
 
 #[cfg(test)]
@@ -296,6 +347,40 @@ mod tests {
             .err()
             .expect("must fail before opening the store");
         assert!(err.to_string().contains("Unsupported transfer kind"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_starts_after_rpc_bind_and_ready() {
+        use curvine_net::net::NetUtils;
+        use curvine_rpc::server::{ServerConf, ServerState};
+
+        let rt = Arc::new(Runtime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap();
+        let ready = Arc::new(AtomicBool::new(false));
+        let service = TransferRpcService::new(
+            TransferService::new(Arc::new(TransferStoreBackend::Memory(
+                MemoryTransferStore::new(),
+            ))),
+            ready.clone(),
+            "memory",
+            ClusterMetadataCache::new(fs),
+        );
+        let conf = ServerConf::with_hostname("127.0.0.1", NetUtils::hold_available_port());
+        let rpc_server = RpcServer::with_rt(rt, conf, service);
+        let rpc_state = rpc_server.new_state_ctl();
+
+        let mut seen_at_scheduler_start = None;
+        serve_then_schedule(rpc_server, &ready, || {
+            seen_at_scheduler_start = Some((
+                rpc_state.state::<ServerState>(),
+                ready.load(Ordering::Relaxed),
+            ));
+        })
+        .await
+        .unwrap();
+
+        // Running is only reached after the listener is bound.
+        assert_eq!(seen_at_scheduler_start, Some((ServerState::Running, true)));
     }
 
     #[test]

@@ -8,7 +8,6 @@ use curvine_io::LocalFile;
 use curvine_model::{ExtendedBlock, StorageType, WorkerAddress};
 use curvine_runtime::common::Utils;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
-use curvine_sys::RawPtr;
 use std::sync::Arc;
 
 pub struct BatchBlockWriterLocal {
@@ -16,7 +15,7 @@ pub struct BatchBlockWriterLocal {
     blocks: Vec<ExtendedBlock>,
     worker_address: WorkerAddress,
     client: BlockClient,
-    files: Vec<RawPtr<LocalFile>>,
+    files: Vec<Option<LocalFile>>,
     block_size: i64,
     pos: i64,
     req_id: i64,
@@ -74,7 +73,7 @@ impl BatchBlockWriterLocal {
                             return Err(error.into());
                         }
                     };
-                    files.push(RawPtr::from_owned(file));
+                    files.push(Some(file));
                 }
                 None => {
                     // No local path available (e.g. SPDK bdev without filesystem path).
@@ -134,14 +133,23 @@ impl BatchBlockWriterLocal {
     }
 
     pub async fn flush(&mut self) -> FsResult<()> {
-        for file in &mut self.files {
-            let file_clone = file.clone();
-            self.rt
+        for slot in &mut self.files {
+            let mut local_file = slot.take().ok_or_else(|| {
+                FsError::common(
+                    "Batch local writer is unavailable after a cancelled or failed operation",
+                )
+            })?;
+            let (local_file, result) = self
+                .rt
                 .spawn_blocking(move || {
-                    file_clone.as_mut().flush()?;
-                    Ok::<(), FsError>(())
+                    let result = local_file.flush();
+                    (local_file, result)
                 })
-                .await??;
+                .await?;
+            // On cancellation or JoinError the blocking task owns and drops the
+            // file; on I/O error drop it here. Neither path permits reuse.
+            result?;
+            *slot = Some(local_file);
         }
         Ok(())
     }
@@ -156,15 +164,22 @@ impl BatchBlockWriterLocal {
 
     pub async fn write(&mut self, files: &[(&Path, &str)]) -> FsResult<()> {
         for (index, file) in files.iter().enumerate() {
-            let local_file = self.files[index].clone();
+            let mut local_file = self.files[index].take().ok_or_else(|| {
+                FsError::common(
+                    "Batch local writer is unavailable after a cancelled or failed operation",
+                )
+            })?;
             let current_pos = file.1.len() as i64;
             let content_owned = file.1.to_string();
-            let handle = self.rt.spawn_blocking(move || {
-                let bytes_content = bytes::Bytes::copy_from_slice(content_owned.as_bytes());
-                local_file.as_mut().write_all(&bytes_content)?;
-                Ok::<(), FsError>(())
-            });
-            handle.await??;
+            let (local_file, result) = self
+                .rt
+                .spawn_blocking(move || {
+                    let result = local_file.write_all(content_owned.as_bytes());
+                    (local_file, result)
+                })
+                .await?;
+            result?;
+            self.files[index] = Some(local_file);
 
             // update length of block
             if current_pos > self.blocks[index].len {

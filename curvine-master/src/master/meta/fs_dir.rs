@@ -683,6 +683,13 @@ impl FsDir {
             if flags.no_replace() {
                 return err_ext!(FsError::file_exists(dst_inp.path()));
             }
+            // Two names of one inode (hard links): POSIX makes this a no-op
+            // and both names stay. Replacing would unlink the destination and
+            // then write back this stale copy of the source, whose nlink still
+            // counts the name just removed.
+            if src_inode.id() == dst_inode.id() {
+                return Ok(None);
+            }
             if src_is_file && !dst_is_file {
                 return err_ext!(FsError::is_a_directory(dst_inp.path()));
             }

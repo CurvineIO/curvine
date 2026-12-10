@@ -142,7 +142,7 @@ impl BlockClientPool {
 
                 if !client.is_active() {
                     debug!(
-                        "connection for worker {} is closed, not returning to pool",
+                        "connection for worker {} is closed or inactive; not returning to pool",
                         client.worker_addr()
                     );
                     client.clear_pool();
