@@ -162,6 +162,180 @@ fn fast_draining_workers_keep_a_queue_and_slow_ones_do_not() {
     );
 }
 
+/// The dispatch allowance is what all workers drain in two sync intervals.
+/// A task goes out on it only behind a worker that drains a task's worth by
+/// itself: behind any other it would wait for quota, not for a slot.
+#[test]
+fn a_task_is_not_queued_on_the_small_allowances_of_many_workers() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c1", t0);
+    // Four workers run one 16 MiB task each, the whole budget, and each
+    // finishes `rate(worker)` MiB of tasks a second.
+    let mut released = [0i64; 4];
+    let mut seconds = 0u64;
+    let mut run = |rate: fn(u32) -> i64| {
+        for _ in 0..12 {
+            seconds += 1;
+            for id in 1..=4u32 {
+                released[id as usize - 1] += rate(id) * MIB;
+                controller.sync(
+                    WorkerUsage {
+                        used_bytes: 16 * MIB,
+                        peak_bytes: 16 * MIB,
+                        released_bytes_total: released[id as usize - 1],
+                        ..usage(id, seconds)
+                    },
+                    t0 + Duration::from_secs(seconds),
+                );
+            }
+        }
+        t0 + Duration::from_secs(seconds)
+    };
+
+    // 4 MiB a second each: 8 MiB of allowance per worker and 32 MiB, two
+    // tasks' worth, between them.
+    let now = run(|_| 4);
+    let headroom = controller.headroom_bytes(now);
+    assert!(
+        (28 * MIB..=32 * MIB).contains(&headroom),
+        "headroom {} MiB",
+        headroom / MIB
+    );
+    assert_eq!(
+        dispatch(&controller, &[1, 2, 3, 4], price(16), now),
+        Dispatch::Blocked(BlockReason::Budget)
+    );
+
+    // Worker 3 now finishes a task a second: one queued behind it starts
+    // within its next syncs.
+    let now = run(|id| if id == 3 { 16 } else { 4 });
+    assert_eq!(
+        dispatch(&controller, &[1, 2, 3, 4], price(16), now),
+        Dispatch::Worker(3)
+    );
+}
+
+/// A worker frees quota a task at a time. What it drains in two sync
+/// intervals counts towards a task on the allowance in whole tasks: a
+/// fraction of one, added to a fraction of a task of quota the worker has
+/// spare, is no slot for a task.
+#[test]
+fn drain_counts_towards_the_allowance_in_whole_tasks() {
+    // One worker with two 24 MiB tasks running and a third queued, which
+    // finishes `rate` MiB of tasks a second. The budget of 64 MiB leaves it
+    // 16 MiB that no task fits. Returns where a fourth task goes.
+    let fourth = |rate: i64| {
+        let t0 = Instant::now();
+        let controller = ConcurrencyController::new(conf(), "c1", t0);
+        let mut now = t0;
+        for seq in 1..=12u64 {
+            now += Duration::from_secs(1);
+            controller.sync(
+                WorkerUsage {
+                    used_bytes: 48 * MIB,
+                    peak_bytes: 48 * MIB,
+                    queued_bytes: 24 * MIB,
+                    max_task_bytes: 24 * MIB,
+                    released_bytes_total: seq as i64 * rate * MIB,
+                    ..usage(1, seq)
+                },
+                now,
+            );
+        }
+        dispatch(&controller, &[1], price(24), now)
+    };
+    // 40 MiB within the horizon: the queued task starts, and the 16 MiB
+    // that are left of it and the 16 MiB to spare are not a fourth task.
+    assert_eq!(fourth(20), Dispatch::Blocked(BlockReason::Budget));
+    // Two tasks within the horizon: the queued one and the fourth.
+    assert_eq!(fourth(36), Dispatch::Worker(1));
+}
+
+/// The whole tasks are of the size that is placed. A worker that runs one
+/// task of 240 MiB and small ones that finish quickly makes room for
+/// another small one within the horizon, though for no fraction of the
+/// large one.
+#[test]
+fn drain_is_counted_in_tasks_of_the_size_that_is_placed() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(
+        ControllerConf {
+            min_bytes: 256 * MIB,
+            ..conf()
+        },
+        "c1",
+        t0,
+    );
+    // The budget is in use: 240 MiB and four tasks of 4 MiB, of which two
+    // finish every second.
+    let mut now = t0;
+    for seq in 1..=12u64 {
+        now += Duration::from_secs(1);
+        controller.sync(
+            WorkerUsage {
+                used_bytes: 256 * MIB,
+                peak_bytes: 256 * MIB,
+                max_task_bytes: 240 * MIB,
+                released_bytes_total: seq as i64 * 8 * MIB,
+                ..usage(1, seq)
+            },
+            now,
+        );
+    }
+    assert_eq!(
+        dispatch(&controller, &[1], price(4), now),
+        Dispatch::Worker(1)
+    );
+}
+
+/// On the allowance a task waits for a slot on its worker, and a slot is
+/// bytes and connections: a worker that has the bytes and frees no
+/// connection soon enough does not hold the task. The byte budget is not
+/// what refuses it, and is no larger for it.
+#[test]
+fn a_task_is_not_queued_behind_a_worker_without_connections_for_it() {
+    // Two workers run one task of 16 MiB and 4 requests each, and each
+    // finishes 8 MiB of tasks a second: half a task within the horizon.
+    // Returns where a third task goes under a cap of `max_connections`,
+    // and whether its refusal counts as one by the byte budget.
+    let third = |max_connections: i64| {
+        let t0 = Instant::now();
+        let controller = ConcurrencyController::new(
+            ControllerConf {
+                max_connections,
+                ..conf()
+            },
+            "c1",
+            t0,
+        );
+        let mut now = t0;
+        for seq in 1..=12u64 {
+            now += Duration::from_secs(1);
+            for id in [1, 2] {
+                controller.sync(
+                    WorkerUsage {
+                        used_bytes: 16 * MIB,
+                        peak_bytes: 16 * MIB,
+                        used_streams: 4,
+                        max_task_streams: 4,
+                        released_bytes_total: seq as i64 * 8 * MIB,
+                        ..usage(id, seq)
+                    },
+                    now,
+                );
+            }
+        }
+        let outcome = dispatch(&controller, &[1, 2], price(16), now);
+        let blocked = controller.state.lock().window_blocked;
+        (outcome, blocked)
+    };
+    // The cap is in use. Each worker has quota for 32 MiB, and what the two
+    // drain together passes the dispatch gate in bytes and in connections.
+    assert_eq!(third(8), (Dispatch::Blocked(BlockReason::Budget), false));
+    // A cap with room for the task: it goes to the worker that has it.
+    assert!(matches!(third(12), (Dispatch::Worker(_), false)));
+}
+
 #[test]
 fn quotas_follow_demand_and_sum_to_the_budget() {
     let t0 = Instant::now();

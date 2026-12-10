@@ -90,6 +90,33 @@ fn a_stale_answer_is_corrected_by_the_next_sync() {
     );
 }
 
+/// The quota of the last recomputation, less what it was for tasks the
+/// worker has finished since. Kept, it would be room for the next task on a
+/// worker that already runs one, and the dispatcher would send it there
+/// instead of to a worker that runs nothing.
+#[test]
+fn a_spaced_answer_does_not_keep_quota_for_tasks_that_have_finished() {
+    let t0 = Instant::now();
+    let controller = cluster(200, t0);
+    let t1 = t0 + Duration::from_secs(1);
+    let two_tasks = WorkerUsage {
+        used_bytes: 32 * MIB,
+        ..usage(100, 2)
+    };
+    assert_eq!(controller.sync(two_tasks, t1).quota_bytes, 32 * MIB);
+    let t2 = t1 + Duration::from_micros(100);
+    assert_eq!(
+        controller.sync(running(100, 3, 0), t2).quota_bytes,
+        16 * MIB
+    );
+    // Quota for work it has is not taken away between recomputations.
+    let t3 = t2 + Duration::from_micros(100);
+    assert_eq!(
+        controller.sync(running(100, 4, 0), t3).quota_bytes,
+        16 * MIB
+    );
+}
+
 #[test]
 fn the_spacing_stays_below_the_time_between_two_syncs_of_a_worker() {
     let t0 = Instant::now();

@@ -117,24 +117,33 @@ impl ConcurrencyController {
         //    dispatch allowance: behind running work on a worker that holds
         //    quota, where the local gate admits it the moment a task
         //    finishes. An idle worker would hold it without ever being owed a
-        //    quota for it.
+        //    quota for it. The worker must itself drain what the task
+        //    needs, in bytes and in connections, before its next syncs: the
+        //    allowance is the sum over all workers, and many small shares of
+        //    it are not a place for a task. Queued behind a worker that does
+        //    not make room for it, the task claims quota for itself, which
+        //    is taken from whoever finishes a task next, and task by task
+        //    the budget gathers on a few workers while the others idle.
         // The cursor rotates ties so equal workers share the load.
         let needed: i64 = state
             .workers
             .values()
             .map(|entry| entry.bytes(sync_interval).need())
             .sum();
-        let budget_has_room = needed.saturating_add(price.bytes) <= state.target
+        let bytes_have_room = needed.saturating_add(price.bytes) <= state.target;
+        let budget_has_room = bytes_have_room
             && stream_cap.is_none_or(|cap| {
                 let needed: i64 = streams.iter().map(Demand::need).sum();
                 needed.saturating_add(price.streams) <= cap
             });
+        // Nothing outstanding: the task runs alone, whatever its price.
+        let on_allowance = !budget_has_room && outstanding > 0;
         state.cursor = state.cursor.wrapping_add(1);
         let offset = state.cursor % live.len();
-        let chosen = (0..live.len())
+        let (rank, chosen) = (0..live.len())
             .map(|i| live[(i + offset) % live.len()])
-            .min_by_key(|id| {
-                let entry = &state.workers[id];
+            .map(|id| {
+                let entry = &state.workers[&id];
                 let outstanding = entry.outstanding_bytes();
                 let fits = entry.sent_bytes.saturating_sub(outstanding) >= price.bytes
                     && (entry.sent_streams == UNLIMITED_STREAMS
@@ -142,19 +151,42 @@ impl ConcurrencyController {
                             .sent_streams
                             .saturating_sub(entry.outstanding_streams())
                             >= price.streams);
-                if fits {
-                    (0, false, outstanding)
-                } else if budget_has_room {
-                    (1, false, outstanding)
+                let rank = if fits {
+                    (0, outstanding)
+                } else if !on_allowance {
+                    (1, outstanding)
                 } else {
-                    (
-                        1,
-                        entry.sent_bytes <= 0,
-                        outstanding - entry.sent_bytes - entry.horizon_bytes(sync_interval),
-                    )
-                }
+                    // What the worker's quotas still lack for the task
+                    // once it has drained for two sync intervals.
+                    let short = outstanding
+                        .saturating_add(price.bytes)
+                        .saturating_sub(entry.sent_bytes)
+                        .saturating_sub(entry.bytes(sync_interval).released(price.bytes));
+                    let short_streams = if entry.sent_streams == UNLIMITED_STREAMS {
+                        0
+                    } else {
+                        let streams = entry.streams(sync_interval);
+                        streams
+                            .outstanding()
+                            .saturating_add(price.streams)
+                            .saturating_sub(entry.sent_streams)
+                            .saturating_sub(streams.released(price.streams))
+                    };
+                    let holds = entry.sent_bytes > 0 && short <= 0 && short_streams <= 0;
+                    (if holds { 1 } else { 2 }, short)
+                };
+                (rank, id)
             })
+            .min_by_key(|(rank, _)| *rank)
             .expect("live is not empty");
+        if rank.0 == 2 {
+            // The budget is taken, and no worker makes room for the task
+            // soon enough to hold it. As above, only a refusal by the byte
+            // budget says that it may be too small.
+            state.window_blocked |= !bytes_have_room;
+            state.dispatch_blocked_budget += 1;
+            return Dispatch::Blocked(BlockReason::Budget);
+        }
         let entry = state.workers.get_mut(&chosen).expect("chosen is live");
         entry.unacked.push(Unacked {
             price,
@@ -206,7 +238,10 @@ impl ConcurrencyController {
         }
     }
 
-    /// Bytes that may still be dispatched before the budget blocks.
+    /// Bytes that may still be dispatched before the budget blocks: what
+    /// the budget has free and the dispatch allowance. A task goes out on
+    /// the allowance only behind a worker that drains that much by itself,
+    /// so [`Self::try_dispatch`] may refuse a task smaller than this.
     pub fn headroom_bytes(&self, now: Instant) -> i64 {
         let mut state = self.state.lock();
         state.tick(now);

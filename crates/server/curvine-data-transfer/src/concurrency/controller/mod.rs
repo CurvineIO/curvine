@@ -115,11 +115,19 @@ struct State {
     /// Connection cap in force after a congestion cut, below the configured one.
     conn_backoff: Option<i64>,
     hold_windows: u32,
-    /// Budget at which goodput reached `max_bandwidth`. Growth stops there
-    /// until a window at that budget stays under the cap.
+    /// Budget that a window within a tenth of `max_bandwidth` showed to be
+    /// worth the cap. Growth stops there until a window at that budget
+    /// stays under the cap.
     bandwidth_ceiling: Option<i64>,
     /// Consecutive windows over `max_bandwidth` with the budget at its floor.
     over_cap_at_floor: u32,
+    /// Set while the cluster drains to a budget that was lowered: the
+    /// windows dropped since. Windows are not judged meanwhile; see
+    /// [`State::settle_after`].
+    settling: Option<u32>,
+    /// The budget the last congestion cut left, larger with every window
+    /// since. The probe's ramp stops there.
+    ramp_ceiling: Option<i64>,
     /// Quotas reported by workers a previous controller was serving, and until
     /// when further ones still count towards the budget to resume from.
     inherited_bytes: i64,
@@ -142,7 +150,10 @@ struct State {
 
 impl State {
     fn new(conf: ControllerConf, id: String, now: Instant) -> Self {
-        let policy = ProbePolicy::new(conf.min_bytes, conf.max_bytes, conf.probe_window);
+        let policy = ProbePolicy {
+            ramp_after_gain: true,
+            ..ProbePolicy::new(conf.min_bytes, conf.max_bytes, conf.probe_window)
+        };
         Self {
             target: policy.min_bytes,
             prober: BudgetProber::new(policy),
@@ -164,6 +175,8 @@ impl State {
             hold_windows: 0,
             bandwidth_ceiling: None,
             over_cap_at_floor: 0,
+            settling: None,
+            ramp_ceiling: None,
             inherited_bytes: 0,
             inherit_until: None,
             conflict_first: None,
@@ -248,6 +261,8 @@ impl ConcurrencyController {
         state.record_usage(usage.clone(), now);
         if state.allocation_due(now) || state.left_idle(usage.worker_id) {
             state.allocate(now);
+        } else {
+            state.withdraw_unneeded(usage.worker_id);
         }
         let conflict = state.conflict_active(now);
         let entry = state
@@ -278,9 +293,11 @@ impl State {
     }
 
     fn set_target(&mut self, target: i64) {
+        let previous = self.target;
         self.target = target.clamp(self.conf.min_bytes, self.conf.max_bytes);
         let target = self.target;
         self.prober.rebase(target);
+        self.settle_after(previous);
     }
 
     /// Whether enough time has passed since the quotas were last recomputed;
@@ -317,6 +334,29 @@ impl State {
         used <= 0
             && entry.outstanding_bytes() - used > entry.allocated_queue
             && (entry.quota_bytes <= 0 || entry.quota_streams == 0)
+    }
+
+    /// The quotas are not recomputed for this report, and the worker would
+    /// be told a quota that was worked out from an earlier one. Where it
+    /// has since finished tasks, or a task that counted both as on its way
+    /// and as reported has stopped counting twice, that quota has room the
+    /// worker was never meant to have: the dispatcher would see room for a
+    /// task on a worker that already runs some, and send it there instead
+    /// of where least is running. Each such task raises what the worker
+    /// needs, and the budget gathers on few workers. So the worker is told
+    /// only what its report still needs, and the headroom it had; what it
+    /// gives up is shared out by the next recomputation. Its connection
+    /// quota stays: a task is placed by both quotas, and the bytes withhold
+    /// it.
+    fn withdraw_unneeded(&mut self, worker_id: u32) {
+        let sync_interval = self.conf.sync_interval;
+        let Some(entry) = self.workers.get_mut(&worker_id) else {
+            return;
+        };
+        let need = entry.bytes(sync_interval).need();
+        let headroom = (entry.quota_bytes - entry.allocated_need).max(0);
+        entry.quota_bytes = entry.quota_bytes.min(need.saturating_add(headroom));
+        entry.allocated_need = entry.allocated_need.min(need);
     }
 
     /// Give every worker a quota; see [`split_in_units`].
@@ -367,6 +407,7 @@ impl State {
                 .as_ref()
                 .map_or(UNLIMITED_STREAMS, |streams| streams[index]);
             entry.allocated_queue = byte_claims[index].queued;
+            entry.allocated_need = byte_claims[index].need();
         }
     }
 }

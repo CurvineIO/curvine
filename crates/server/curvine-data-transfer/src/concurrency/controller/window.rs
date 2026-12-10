@@ -39,6 +39,26 @@ const CONGESTION_MIN_ERRORS: u64 = 3;
 /// there are not failing because of concurrency (a broken endpoint, a bad
 /// credential), and one connection for the whole cluster would not help.
 const CONGESTION_MIN_CONNECTIONS: i64 = 8;
+/// The ramp does not go past the budget the last congestion cut left: it
+/// would be back where the requests failed within a few windows, and be cut
+/// again. Past it the budget grows by up tests, a step per probe cycle, as
+/// it did before there was a ramp to resume. The cut is forgotten
+/// gradually: that budget counts as this fraction larger with every window,
+/// twice as large after 45 of them. That is slower than up tests grow a
+/// budget they win at, so after a cut the rest of a climb goes at their
+/// pace; the ramp is for a budget that has come to lie below the bound.
+/// A cut that leaves the budget at the low end sets no bound: requests that
+/// are retried there are not retried for the budget, and a bound there
+/// would keep the ramp from the whole climb.
+const CONGESTION_MEMORY_DIVISOR: i64 = 64;
+/// While the cluster drains to a lowered budget its windows are not judged.
+/// It has arrived when what is in flight is within a sixteenth of the
+/// budget: quotas move without a handshake, so that level moves by a few
+/// percent on its own.
+const SETTLE_TOLERANCE_DIVISOR: i64 = 16;
+/// The longest the wait lasts. With tasks that run for longer, a smaller
+/// budget the probe is trying cannot be measured, and the test is abandoned.
+const SETTLE_WINDOWS_MAX: u32 = 30;
 
 impl ConcurrencyController {
     /// Advance time without a worker report: expire workers, close the window.
@@ -131,6 +151,7 @@ impl State {
         });
         self.conn_backoff = Some((base * percent / 100).max(floor));
         self.hold_windows = CONGESTION_HOLD_WINDOWS;
+        self.ramp_ceiling = (self.target > self.conf.min_bytes).then_some(self.target);
         self.congestion_skip = CONGESTION_COOLDOWN_CHECKS;
         self.congestion_cuts += 1;
         log::warn!(
@@ -143,6 +164,42 @@ impl State {
             self.conn_backoff.unwrap_or(0)
         );
         true
+    }
+
+    /// The budget was `previous` a moment ago. Running tasks are never
+    /// preempted: when the budget goes down, the cluster keeps in flight
+    /// what it had until enough tasks have finished, and with tasks that
+    /// outlast a probe window that takes several windows. What is copied
+    /// meanwhile was earned by the old budget. Judged as the goodput of the
+    /// new one it says that the cut cost nothing: a probe that tries a
+    /// smaller budget would keep it every time, and a cap would cut again
+    /// for goodput its last cut has yet to take away.
+    pub(super) fn settle_after(&mut self, previous: i64) {
+        if self.target < previous && !self.drained() {
+            // The wait is bounded from the last time the budget went down.
+            self.settling = Some(0);
+        }
+    }
+
+    /// Price of the running tasks.
+    fn in_flight(&self) -> i64 {
+        self.workers.values().fold(0i64, |sum, entry| {
+            sum.saturating_add(entry.usage.used_bytes)
+        })
+    }
+
+    /// Whether what is in flight is down to the budget. One task runs
+    /// whatever the budget, so that much in flight is never too much: a
+    /// budget below the price of a task would never count as drained.
+    fn drained(&self) -> bool {
+        let tolerance = self.target / SETTLE_TOLERANCE_DIVISOR;
+        let largest = self
+            .workers
+            .values()
+            .map(|entry| entry.usage.max_task_bytes)
+            .max()
+            .unwrap_or(0);
+        self.in_flight() <= self.target.saturating_add(tolerance).max(largest)
     }
 
     fn close_window(&mut self, elapsed: Duration) {
@@ -179,13 +236,56 @@ impl State {
         if self.hold_windows > 0 {
             self.hold_windows -= 1;
         }
+        if let Some(ceiling) = self.ramp_ceiling {
+            let next = ceiling.saturating_add((ceiling / CONGESTION_MEMORY_DIVISOR).max(1));
+            self.ramp_ceiling = (next < self.conf.max_bytes).then_some(next);
+        }
+
+        // A window that began before the cluster had drained to a lowered
+        // budget is not a measurement of that budget. Nothing is decided on
+        // it: not by the probe, and not by the caps below.
+        if let Some(waited) = self.settling {
+            self.windows_dropped[0] += 1;
+            if self.drained() {
+                self.settling = None;
+            } else if waited + 1 < SETTLE_WINDOWS_MAX {
+                self.settling = Some(waited + 1);
+            } else {
+                // The tasks outlast the wait. What they copy says nothing
+                // about a smaller budget the probe is trying, so that test
+                // ends without a verdict. Any other cut stands, and the
+                // windows from here on are judged again.
+                self.settling = None;
+                if let Some(next) = self.prober.abandon_down(max_task) {
+                    self.target = next.clamp(self.conf.min_bytes, self.conf.max_bytes);
+                    log::info!(
+                        "transfer concurrency: budget {} -> {} bytes, {} bytes were still in flight after {} windows",
+                        target,
+                        self.target,
+                        self.in_flight(),
+                        SETTLE_WINDOWS_MAX
+                    );
+                }
+            }
+            return;
+        }
 
         let cap = self.conf.max_bandwidth;
+        // Where the budget alone limits goodput, this much budget is worth
+        // the cap: growth stops there, whatever the size of its step. In
+        // whole tasks, or a budget a fraction short of one would run a task
+        // less than the cap allows.
+        let worth_cap = if cap > 0 && goodput > 0 {
+            let bytes = (target as f64 * cap as f64 / goodput as f64) as i64;
+            bytes.saturating_add(max_task - 1) / max_task * max_task
+        } else {
+            i64::MAX
+        };
         let at_cap = cap > 0 && goodput.saturating_mul(100) >= cap.saturating_mul(90);
         if cap == 0 {
             self.bandwidth_ceiling = None;
         } else if at_cap {
-            self.bandwidth_ceiling = Some(target);
+            self.bandwidth_ceiling = Some(target.max(worth_cap));
         } else if self
             .bandwidth_ceiling
             .is_some_and(|ceiling| target >= ceiling)
@@ -213,8 +313,10 @@ impl State {
         self.prober.set_ceiling(if self.hold_windows > 0 {
             target
         } else {
-            self.bandwidth_ceiling.unwrap_or(i64::MAX)
+            self.bandwidth_ceiling.unwrap_or(i64::MAX).min(worth_cap)
         });
+        self.prober
+            .set_ramp_ceiling(self.ramp_ceiling.unwrap_or(i64::MAX));
 
         // The budget limited the window when it was (nearly) full, when one
         // more task could not fit, or when the scheduler was refused.
@@ -242,14 +344,18 @@ impl State {
                 self.windows_evaluated += 1;
                 if let Some(decided) = decided {
                     self.target = decided.clamp(self.conf.min_bytes, self.conf.max_bytes);
+                    self.settle_after(target);
                 }
             }
         }
 
         // Policy caps. Concurrency is the actuator: there is no data-path rate
         // limiter, so the budget is scaled by how far goodput is over the cap.
+        // What earned the goodput is what was in flight: more than the budget
+        // when tasks that outlast the wait above are still running.
         if cap > 0 && goodput.saturating_mul(100) > cap.saturating_mul(105) {
-            let scaled = (target as f64 * cap as f64 / goodput as f64) as i64;
+            let earned_by = target.max(self.in_flight());
+            let scaled = (earned_by as f64 * cap as f64 / goodput as f64) as i64;
             if scaled < self.target {
                 self.set_target(scaled);
                 self.bandwidth_ceiling = Some(self.target);
