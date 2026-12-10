@@ -43,6 +43,19 @@ fail() {
 # The gateway opt-in may be exported by the caller; each scenario sets it.
 unset CURVINE_ENABLE_S3_GATEWAY
 
+# A host's real systemd must not decide the outcome: the scripts skip the
+# gateway while curvine-s3-gateway.service is active. This stub reports the
+# unit active only when FAKE_S3_GATEWAY_UNIT_ACTIVE=1.
+mkdir -p "$TMP_DIR/fakebin"
+cat > "$TMP_DIR/fakebin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+[ "$1" = "is-active" ] && [ "${FAKE_S3_GATEWAY_UNIT_ACTIVE:-0}" = "1" ]
+STUB
+chmod +x "$TMP_DIR/fakebin/systemctl"
+export PATH="$TMP_DIR/fakebin:$PATH"
+unset FAKE_S3_GATEWAY_UNIT_ACTIVE
+
+
 PYTHON="$(command -v python3 || command -v python)" || fail "python is required to fake RPC listeners"
 
 # --- fixtures ---------------------------------------------------------------
@@ -373,5 +386,24 @@ CURVINE_CONF_FILE="$SANDBOX/conf/curvine-cluster.toml" bash "$SANDBOX/bin/restar
 grep -qF 'curvine-fuse.sh start' "$CALLS_LOG" && fail "fuse was started although lib/curvine-fuse is missing"
 grep -qF 'Skipping fuse' "$SANDBOX/run.log" || fail "the skipped fuse start was not reported"
 grep -qF 'curvine-s3-gateway.sh' "$CALLS_LOG" && fail "the gateway was managed with the flag off and no pid file"
+
+# --- scenario 11: flag on, but curvine-s3-gateway.service is active --------
+# The systemd gateway writes no pid file; a second instance would fail to bind
+# its ports and fail the restart. The script leaves the gateway to systemd.
+
+setup_sandbox
+write_conf '[master]
+rpc_port = 18885
+[worker]
+rpc_port = 18887'
+spawn_listeners 18885 18887
+spawn_service_probes master worker
+
+FAKE_S3_GATEWAY_UNIT_ACTIVE=1 CURVINE_ENABLE_S3_GATEWAY=1 \
+  CURVINE_CONF_FILE="$SANDBOX/conf/curvine-cluster.toml" bash "$SANDBOX/bin/restart-all.sh" \
+  > "$SANDBOX/run.log" 2>&1 || fail "restart-all.sh failed next to a systemd gateway, log: $(tail -5 "$SANDBOX/run.log")"
+
+grep -qF 'curvine-s3-gateway.sh' "$CALLS_LOG" && fail "the scripts managed a gateway that systemd runs"
+grep -qF 'curvine-s3-gateway.service is active' "$SANDBOX/run.log" || fail "the skipped gateway was not reported"
 
 echo "PASS: restart-all.sh stops only the managed services, in reverse start order"

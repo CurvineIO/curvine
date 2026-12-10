@@ -138,6 +138,14 @@ s3_gateway_enabled() {
     esac
 }
 
+# A gateway run by curvine-s3-gateway.service writes no pid file, so these
+# scripts cannot see it, and a second instance started next to it cannot bind
+# its ports. Use either the unit or CURVINE_ENABLE_S3_GATEWAY on a host.
+s3_gateway_under_systemd() {
+    command -v systemctl > /dev/null 2>&1 &&
+        systemctl is-active --quiet curvine-s3-gateway.service 2>/dev/null
+}
+
 # Function to wait for a process to start
 wait_for_process() {
     local service_name=$1
@@ -210,7 +218,7 @@ umount -l /curvine-fuse 2>/dev/null || true
 # The gateway is a cluster client too: stop it before the worker and master it
 # talks to. A gateway left behind by an earlier deployment is stopped even when
 # the flag is off; the start below stays gated on the flag.
-if s3_gateway_enabled || [ -f "$LOG_DIR/s3-gateway.pid" ]; then
+if { s3_gateway_enabled && ! s3_gateway_under_systemd; } || [ -f "$LOG_DIR/s3-gateway.pid" ]; then
     "${BIN_DIR}/curvine-s3-gateway.sh" stop
 fi
 # The transfer service may still be running standalone even though the config
@@ -247,7 +255,9 @@ if transfer_standalone; then
     wait_for_port "transfer" "$TRANSFER_PORT" 60 || exit 1
 fi
 
-if s3_gateway_enabled; then
+if s3_gateway_enabled && s3_gateway_under_systemd; then
+    echo "Skipping s3-gateway: curvine-s3-gateway.service is active, manage it with systemctl"
+elif s3_gateway_enabled; then
     S3_GATEWAY_PORT=$(read_str "s3_gateway" "web_port" 9005)
     ${BIN_DIR}/curvine-s3-gateway.sh start || exit 1
     wait_for_process "s3-gateway" || exit 1

@@ -225,14 +225,22 @@ s3_gateway_enabled() {
     esac
 }
 
+# A gateway run by curvine-s3-gateway.service writes no pid file, so these
+# scripts cannot see it, and a second instance started next to it cannot bind
+# its ports. Use either the unit or CURVINE_ENABLE_S3_GATEWAY on a host.
+s3_gateway_under_systemd() {
+    command -v systemctl > /dev/null 2>&1 &&
+        systemctl is-active --quiet curvine-s3-gateway.service 2>/dev/null
+}
+
 active_services() {
     local services=("${SERVICES[@]}")
     if transfer_standalone || [ -f "$LOG_DIR/transfer.pid" ]; then
         services+=("transfer")
     fi
     # A gateway that is already running is always managed, even with the flag
-    # off, so stop/status never lose track of it.
-    if s3_gateway_enabled || [ -f "$LOG_DIR/s3-gateway.pid" ]; then
+    # off, so stop/status never lose track of it. One under systemd is not ours.
+    if { s3_gateway_enabled && ! s3_gateway_under_systemd; } || [ -f "$LOG_DIR/s3-gateway.pid" ]; then
         services+=("s3-gateway")
     fi
     echo "${services[@]}"
@@ -277,7 +285,9 @@ start_all() {
         wait_service_ready "transfer" "$transfer_port" 60 || return 1
     fi
 
-    if s3_gateway_enabled; then
+    if s3_gateway_enabled && s3_gateway_under_systemd; then
+        print_warn "Skipping s3-gateway: curvine-s3-gateway.service is active, manage it with systemctl"
+    elif s3_gateway_enabled; then
         local s3_gateway_port=$(read_str "s3_gateway" "web_port" 9005)
         print_info "Starting s3-gateway..."
         "$BIN_DIR/curvine-s3-gateway.sh" start || return 1

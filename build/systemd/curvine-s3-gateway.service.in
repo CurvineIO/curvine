@@ -22,8 +22,9 @@ Description=Curvine S3 gateway
 Documentation=https://github.com/CurvineIO/curvine/tree/main/build/systemd
 Wants=network-online.target
 After=network-online.target curvine-master.service curvine-worker.service
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# Keep retrying without a limit: the unit is ordered after the master but cannot
+# require it, so the gateway may fail until a slow or restarting master serves.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -32,7 +33,7 @@ Group=@CURVINE_GROUP@
 WorkingDirectory=@CURVINE_HOME@
 ExecStart=@CURVINE_HOME@/bin/curvine-s3-gateway.sh run
 Restart=on-failure
-RestartSec=5s
+RestartSec=10s
 KillSignal=SIGTERM
 TimeoutStopSec=15s
 LimitNOFILE=1048576

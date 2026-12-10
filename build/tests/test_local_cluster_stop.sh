@@ -57,6 +57,18 @@ fail() {
   exit 1
 }
 
+# A host's real systemd must not decide the outcome: the scripts skip the
+# gateway while curvine-s3-gateway.service is active. This stub reports the
+# unit active only when FAKE_S3_GATEWAY_UNIT_ACTIVE=1.
+mkdir -p "$TMP_DIR/fakebin"
+cat > "$TMP_DIR/fakebin/systemctl" <<'STUB'
+#!/usr/bin/env bash
+[ "$1" = "is-active" ] && [ "${FAKE_S3_GATEWAY_UNIT_ACTIVE:-0}" = "1" ]
+STUB
+chmod +x "$TMP_DIR/fakebin/systemctl"
+export PATH="$TMP_DIR/fakebin:$PATH"
+unset FAKE_S3_GATEWAY_UNIT_ACTIVE
+
 mkdir -p "$TMP_DIR/lib"
 ln -s "$(command -v bash)" "$TMP_DIR/lib/curvine-server"
 ln -s "$(command -v bash)" "$TMP_DIR/lib/curvine-s3-gateway"
@@ -214,5 +226,13 @@ run_stop
 stops="$(tr '\n' ' ' < "$SANDBOX/calls.log")"
 [ "$stops" = "curvine-s3-gateway.sh stop curvine-worker.sh stop curvine-master.sh stop " ] ||
   fail "unexpected stop order with the gateway enabled: $stops"
+
+# --- scenario 7: flag on, but curvine-s3-gateway.service is active ---------
+# That gateway belongs to systemd and has no pid file: stop leaves it alone.
+
+setup_sandbox systemd-gateway
+echo 'export CURVINE_ENABLE_S3_GATEWAY=${CURVINE_ENABLE_S3_GATEWAY:-1}' >> "$SANDBOX/conf/curvine-env.sh"
+FAKE_S3_GATEWAY_UNIT_ACTIVE=1 run_stop
+grep -qF 'curvine-s3-gateway.sh' "$SANDBOX/calls.log" && fail "stop managed a gateway that systemd runs"
 
 echo "PASS: local-cluster.sh stop force kills only the services in its pid files"
