@@ -804,7 +804,8 @@ impl<T: FileSystem> FuseSession<T> {
             }
 
             for sender in channel.senders {
-                workers.spawn(async move { sender.start().await });
+                let shutdown_rx = shutdown_rx.clone();
+                workers.spawn(async move { sender.start(shutdown_rx).await });
             }
         }
 
