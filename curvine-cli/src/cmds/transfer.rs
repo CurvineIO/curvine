@@ -233,6 +233,7 @@ pub struct TransferConcurrencySetTargetCommand {
     #[arg(value_name = "BYTES")]
     bytes: String,
 
+    /// Output format; goes after `set-target`, like the budget
     #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
     format: OutputFormat,
 }
@@ -1217,6 +1218,10 @@ mod tests {
         assert!(concurrency(&["--pause", "set-target", "512MB"]).is_err());
         let with_limit = ["--max-bandwidth", "1GB/s", "set-target", "512MB"];
         assert!(concurrency(&with_limit).is_err());
+        // Nor is any other option of the limits command: its own `--format`
+        // goes after it.
+        let format_first = ["--format", "json", "set-target", "512MB"];
+        assert!(concurrency(&format_first).is_err());
         // The limits command is what it was.
         let limits = concurrency(&["--max-bandwidth", "1GB/s", "--pause"]).unwrap();
         assert!(limits.debug.is_none());
