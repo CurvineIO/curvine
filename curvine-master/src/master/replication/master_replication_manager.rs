@@ -167,13 +167,7 @@ impl MasterReplicationManager {
         worker_manager: &SyncWorkerManager,
     ) -> CommonResult<Arc<Self>> {
         let async_runtime = rt.clone();
-        let repair_limit = conf.master.block_replication_concurrency_limit;
-        let drain_limit = conf.master.decommission_max_inflight;
-        if repair_limit > Semaphore::MAX_PERMITS
-            || !(1..=Semaphore::MAX_PERMITS).contains(&drain_limit)
-        {
-            return err_box!("Invalid Master replication or drain concurrency limit");
-        }
+        let (repair_limit, drain_limit) = Self::admission_limits(conf)?;
         // Repair demand persists in RepairQueue if its staging queue fills.
         // Drain candidates can be rediscovered by the bounded monitor scan.
         let (repair_sender, repair_receiver) = tokio::sync::mpsc::channel(1024);
@@ -219,6 +213,17 @@ impl MasterReplicationManager {
 
         info!("Master replication manager is initialized");
         Ok(manager)
+    }
+
+    fn admission_limits(conf: &ClusterConf) -> CommonResult<(usize, usize)> {
+        let repair_limit = conf.master.block_replication_concurrency_limit;
+        let drain_limit = conf.master.decommission_max_inflight;
+        if !(1..=Semaphore::MAX_PERMITS).contains(&repair_limit)
+            || !(1..=Semaphore::MAX_PERMITS).contains(&drain_limit)
+        {
+            return err_box!("Invalid Master replication or drain concurrency limit");
+        }
+        Ok((repair_limit, drain_limit))
     }
 
     async fn next_admitted_request(
@@ -1242,6 +1247,28 @@ fn target_duration(deadline: Instant) -> CommonResult<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_limits_reject_zero_and_oversized_budgets() {
+        let mut conf = ClusterConf::default();
+        assert_eq!(
+            MasterReplicationManager::admission_limits(&conf).unwrap(),
+            (
+                conf.master.block_replication_concurrency_limit,
+                conf.master.decommission_max_inflight
+            )
+        );
+
+        conf.master.block_replication_concurrency_limit = 0;
+        assert!(MasterReplicationManager::admission_limits(&conf).is_err());
+
+        let mut conf = ClusterConf::default();
+        conf.master.decommission_max_inflight = 0;
+        assert!(MasterReplicationManager::admission_limits(&conf).is_err());
+
+        conf.master.decommission_max_inflight = Semaphore::MAX_PERMITS + 1;
+        assert!(MasterReplicationManager::admission_limits(&conf).is_err());
+    }
 
     #[tokio::test]
     async fn independent_admission_budgets_do_not_block_repair() {

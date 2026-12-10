@@ -417,6 +417,16 @@ impl WorkerManager {
         }
     }
 
+    /// Whether a Worker may take another replication reservation for `block_id`.
+    pub(crate) fn accepts_replication_reservation(
+        worker: &WorkerInfo,
+        block_id: i64,
+        limit: usize,
+    ) -> bool {
+        worker.replication_reservations.len() < limit
+            && !worker.replication_reservations.contains_key(&block_id)
+    }
+
     /// Select and charge capacity under the same Worker write guard used by
     /// foreground placement. No anonymous credit is left for another caller.
     pub(crate) fn reserve_replication_target(
@@ -431,9 +441,7 @@ impl WorkerManager {
         exclude.extend(self.worker_map.workers.iter().filter_map(|(&id, worker)| {
             // The reservation belongs to this registration and remains charged
             // through an uncertain result, until reconciliation proves cleanup.
-            (worker.replication_reservations.len() >= limit
-                || worker.replication_reservations.contains_key(&block_id))
-            .then_some(id)
+            (!Self::accepts_replication_reservation(worker, block_id, limit)).then_some(id)
         }));
         let ctx = ChooseContext::with_num(1, block_len, exclude);
         let chosen = self.worker_policy.choose(self.worker_map.workers(), ctx)?;

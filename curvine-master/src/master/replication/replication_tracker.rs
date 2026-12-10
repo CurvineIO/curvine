@@ -602,6 +602,7 @@ impl ReplicationTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::master::replication::master_replication_manager::DrainRequest;
     use curvine_proto::StorageTypeProto;
     use std::sync::Arc;
     use tokio::sync::{Barrier, Semaphore};
@@ -627,6 +628,36 @@ mod tests {
             message: None,
             attempt_id: attempt_id.map(str::to_string),
         }
+    }
+
+    fn drain_request(worker_id: u32, session: &str, epoch: (u64, u64)) -> DrainRequest {
+        DrainRequest {
+            worker_id,
+            session: session.to_string(),
+            epoch,
+        }
+    }
+
+    #[test]
+    fn has_drain_matches_only_the_queued_drain_request() {
+        let tracker = ReplicationTracker::new(100);
+        let request = drain_request(7, "drain-session", (1, 2));
+        assert!(tracker.queue_for(
+            1,
+            0,
+            ReplicationReason::Drain(drain_request(7, "drain-session", (1, 2)))
+        ));
+
+        assert!(tracker.has_drain(1, &request));
+        assert!(!tracker.has_drain(1, &drain_request(7, "drain-session", (1, 3))));
+        assert!(!tracker.has_drain(1, &drain_request(8, "drain-session", (1, 2))));
+        assert!(!tracker.has_drain(2, &request));
+
+        assert!(tracker.queue_for(2, 0, ReplicationReason::Repair));
+        assert!(!tracker.has_drain(2, &request));
+
+        assert!(tracker.cancel_queued(1));
+        assert!(!tracker.has_drain(1, &request));
     }
 
     #[test]

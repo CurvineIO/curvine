@@ -6045,6 +6045,7 @@ mod tests {
         let fs = test_fs_with("drain-blockers", |conf| {
             conf.master.decommission_drain_enabled = true;
             conf.master.decommission_blocks_per_scan = 1;
+            conf.master.replication_max_inflight_per_target = 1;
         });
         let path = "/drain-blocked";
         let block = replication_file(&fs, path);
@@ -6089,6 +6090,33 @@ mod tests {
         assert_eq!(capacity.remaining_bytes, 1024);
         assert_eq!(
             capacity.blockers.get(&DrainBlocker::NoTargetCapacity),
+            Some(&1)
+        );
+
+        let mut target = WorkerInfo::new(
+            WorkerAddress {
+                worker_id: 101,
+                hostname: "target-host".into(),
+                ..Default::default()
+            },
+            1,
+        );
+        target.worker_session_id = "target-session".into();
+        target.add_storage(StorageInfo {
+            dir_id: 1,
+            storage_id: "target-storage".into(),
+            capacity: 4096,
+            available: 4096,
+            ..Default::default()
+        });
+        target
+            .replication_reservations
+            .insert(block, ("attempt".into(), 1024));
+        fs.add_test_worker(target);
+        let capped = row(&mut monitor);
+        assert_eq!(capped.state, DrainState::Blocked);
+        assert_eq!(
+            capped.blockers.get(&DrainBlocker::NoTargetCapacity),
             Some(&1)
         );
 
