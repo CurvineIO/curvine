@@ -45,8 +45,7 @@ use futures::future::BoxFuture;
 
 use crate::master::fs::{DeleteMode, MasterFilesystem, SessionSummary};
 use crate::master::meta::parse_glob_pattern;
-use crate::master::mount::MountManager;
-use crate::master::mount_http::normalize_cv_path;
+use crate::master::mount::{normalize_cv_path, MountManager};
 use crate::master::MasterMetrics;
 // Aliased: `axum::extract::Path` (the mount-id extractor) keeps the plain name.
 use curvine_fs_api::{FileSystem, Path as FsPath};
@@ -374,9 +373,18 @@ async fn browse(
     let fs = &instance.fs;
     let root_path = fs.fs_dir.read().root_dir().name().to_string();
     let path = params.get("path").unwrap_or(&root_path);
-    let files = match browse_list_options(path, &params)? {
-        Some(opts) => fs.list_options(path, opts)?.take(),
-        None => fs.list_status(path)?,
+    let files = if parse_glob_pattern(path).0 {
+        // Glob paths keep the historical "expand and return the full listing"
+        // behavior; `list_options` cannot paginate a pattern.
+        fs.glob_status(path)?
+    } else {
+        // The listing APIs are literal: an escaped metacharacter in the name
+        // must be unescaped before the lookup.
+        let literal = curvine_fs_api::glob::unescape_glob(path);
+        match browse_list_options(path, &params)? {
+            Some(opts) => fs.list_options(&literal, opts)?.take(),
+            None => fs.list_status(&literal)?,
+        }
     };
     Ok(Json(files))
 }
@@ -682,26 +690,45 @@ fn masked_mount_info(mut info: MountInfo) -> MountInfo {
     info
 }
 
+/// One mount for the JSON API. `MountInfo` skips `bind_of` in serde (its
+/// bincode layout is positional and must not grow), so add it here for the
+/// human-readable responses.
+fn mount_api_json(info: MountInfo) -> Value {
+    let mut info = masked_mount_info(info);
+    let bind_of = info.bind_of.take();
+    let bind_sub_path = info.bind_sub_path.take();
+    let mut value = serde_json::to_value(&info).unwrap_or(Value::Null);
+    if let Value::Object(map) = &mut value {
+        if let Some(bind_of) = bind_of {
+            map.insert("bind_of".to_string(), json!(bind_of));
+        }
+        if let Some(bind_sub_path) = bind_sub_path {
+            map.insert("bind_sub_path".to_string(), json!(bind_sub_path));
+        }
+    }
+    value
+}
+
 async fn mounts(
     Extension(instance): Extension<Arc<MasterRouterHandler>>,
-) -> FsResult<Json<Vec<MountInfo>>> {
+) -> FsResult<Json<Vec<Value>>> {
     let mut table = instance.mount_manager.get_mount_table()?;
     // cv_path order keeps the listing contract of the mount-space API (#2666).
     table.sort_by(|a, b| a.cv_path.cmp(&b.cv_path));
-    Ok(Json(table.into_iter().map(masked_mount_info).collect()))
+    Ok(Json(table.into_iter().map(mount_api_json).collect()))
 }
 
 async fn mount_info(
     Extension(instance): Extension<Arc<MasterRouterHandler>>,
     Query(params): Query<HashMap<String, String>>,
-) -> FsResult<Json<Option<MountInfo>>> {
+) -> FsResult<Json<Option<Value>>> {
     let path = match params.get("path") {
         Some(p) => p,
         None => return err_box!("missing path parameter"),
     };
     let path = FsPath::from_str(path)?;
     let info = instance.mount_manager.get_mount_info(&path)?;
-    Ok(Json(info.map(masked_mount_info)))
+    Ok(Json(info.map(mount_api_json)))
 }
 
 /// Pure gate for the Web write APIs: both the configuration flag and active
@@ -880,7 +907,10 @@ fn mount_options(req: &MountRequest) -> MountOptions {
             block_size: req.block_size,
             replicas: req.replicas,
             remove_properties: Vec::new(),
+            // An update never changes the write type: absent means "keep the
+            // stored one" (`MountManager::update_mount` rejects any change).
             write_type: req.write_type.unwrap_or(WriteType::FsMode),
+            write_type_explicit: req.write_type.is_some(),
             provider: req.provider,
             auto_cache: req.auto_cache,
             access_mode: req.access_mode,
@@ -898,6 +928,7 @@ fn mount_options(req: &MountRequest) -> MountOptions {
         replicas: req.replicas,
         remove_properties: Vec::new(),
         write_type: req.write_type.unwrap_or(WriteType::FsMode),
+        write_type_explicit: req.write_type.is_some(),
         provider: req.provider,
         auto_cache: req.auto_cache.or(defaults.auto_cache),
         access_mode: req.access_mode.or(defaults.access_mode),
@@ -2065,6 +2096,99 @@ worker_num{tag=\"lost\"} 1
             .get_mount_info(&FsPath::from_str("/web-umount-id").unwrap())
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn umount_accepts_a_non_canonical_path_spelling() {
+        use curvine_runtime::common::Utils;
+        let handler = test_handler(true, true);
+
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/umount-slash-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut req = mount_request("/web-umount-slash", &format!("file://{dir}"));
+        req.check_path_consist = Some(false);
+        let _ = call_mount(&handler, req).await.unwrap();
+
+        // The mount table keys on the canonical path; a trailing/doubled slash
+        // spelling must still resolve to the same entry as `mount`/`free` do.
+        let _ = call_umount(&handler, umount_by_path("/web-umount-slash///"))
+            .await
+            .unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-umount-slash").unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn umount_resolves_a_raw_spelling_stored_through_the_rpc_path() {
+        use curvine_runtime::common::Utils;
+        let handler = test_handler(true, true);
+
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/umount-raw-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The RPC Mount handler hands the caller's cv_path to the manager
+        // untouched; storage must still key on the canonical spelling.
+        let opts = MountOptions::builder().build();
+        handler
+            .mount_manager
+            .mount(None, "/web-umount-raw/", &format!("file://{dir}"), &opts)
+            .unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-umount-raw").unwrap())
+            .unwrap()
+            .is_some());
+
+        // The raw spelling resolves through umount too.
+        let _ = call_umount(&handler, umount_by_path("/web-umount-raw/"))
+            .await
+            .unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&FsPath::from_str("/web-umount-raw").unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn umount_by_id_removes_a_legacy_raw_spelling_entry() {
+        use curvine_runtime::common::Utils;
+        let handler = test_handler(true, true);
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/umount-raw-by-id-{}",
+            Utils::rand_str(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // An entry stored before the mount side canonicalized (or restored
+        // from the journal) keeps its raw key. By-id removal must still reach
+        // it: `unmount_by_id` operates on the exact stored key, and
+        // `UnMountRequest` carries only cv_path so no other path reaches it.
+        let info =
+            MountOptions::builder()
+                .build()
+                .to_info(7, "/web-raw-by-id/", &format!("file://{dir}"));
+        handler.mount_manager.unprotected_add_mount(info).unwrap();
+
+        let _ = call_umount(
+            &handler,
+            UmountRequest {
+                cv_path: None,
+                mount_id: Some(7),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!handler.mount_manager.has_mounted(7).unwrap());
     }
 
     #[tokio::test]

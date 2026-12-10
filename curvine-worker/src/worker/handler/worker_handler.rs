@@ -58,7 +58,7 @@ impl ConnectionPeer {
 
 pub struct WorkerHandler {
     pub store: BlockStore,
-    pub handler: FastMutex<Option<BlockHandler>>,
+    pub handler: FastMutex<Option<(i64, BlockHandler)>>,
     pub task_manager: Arc<TaskManager>,
     pub rt: Arc<Runtime>,
     pub replication_handler: WorkerReplicationHandler,
@@ -88,7 +88,7 @@ impl MessageHandler for WorkerHandler {
     fn is_sync(&self, msg: &Message) -> bool {
         !self.store.has_file_io_ring()
             || !Self::is_owned_read_frame(msg)
-            || !matches!(self.handler.lock().as_ref(), Some(BlockHandler::Reader(reader)) if reader.can_read_owned())
+            || !matches!(self.handler.lock().as_ref(), Some((id, BlockHandler::Reader(reader))) if *id == msg.req_id() && reader.can_read_owned())
     }
 
     #[cfg(all(target_os = "linux", not(feature = "fault-injection")))]
@@ -98,9 +98,9 @@ impl MessageHandler for WorkerHandler {
         }
         let active = {
             let mut slot = self.handler.lock();
-            slot.take_if(|handler| matches!(handler, BlockHandler::Reader(reader) if reader.can_read_owned()))
+            slot.take_if(|handler| matches!(handler, (id, BlockHandler::Reader(reader)) if *id == msg.req_id() && reader.can_read_owned()))
         };
-        let Some(BlockHandler::Reader(mut reader)) = active else {
+        let Some((id, BlockHandler::Reader(mut reader))) = active else {
             return err_box!("no active owned read session");
         };
 
@@ -108,15 +108,20 @@ impl MessageHandler for WorkerHandler {
         // before dispatching another frame. A cancelled stream drops the
         // session; the executor still drains any accepted read.
         let result = reader.read_owned(&msg).await;
-        let _ = self.handler.lock().replace(BlockHandler::Reader(reader));
+        let _ = self
+            .handler
+            .lock()
+            .replace((id, BlockHandler::Reader(reader)));
         Ok(result.unwrap_or_else(|err| msg.error_ext(&err)))
     }
 
     #[cfg(all(target_os = "linux", not(feature = "fault-injection")))]
     fn buffered_batch_limit(&self, request: &Message) -> usize {
         if self.store.has_file_io_ring() && Self::is_owned_read_frame(request) {
-            if let Some(BlockHandler::Reader(reader)) = self.handler.lock().as_ref() {
-                return reader.buffered_batch_limit(request);
+            if let Some((id, BlockHandler::Reader(reader))) = self.handler.lock().as_ref() {
+                if *id == request.req_id() {
+                    return reader.buffered_batch_limit(request);
+                }
             }
         }
         1
@@ -125,16 +130,18 @@ impl MessageHandler for WorkerHandler {
     #[cfg(all(target_os = "linux", not(feature = "fault-injection")))]
     async fn handle_buffered_batch(&self, requests: Vec<Message>) -> Vec<Message> {
         let active = self.handler.lock().take_if(
-            |handler| matches!(handler, BlockHandler::Reader(reader) if reader.can_read_owned()),
+            |handler| matches!(handler, (id, BlockHandler::Reader(reader)) if requests.iter().all(|request| request.req_id() == *id) && reader.can_read_owned()),
         );
-        let Some(BlockHandler::Reader(mut reader)) = active else {
+        let Some((id, BlockHandler::Reader(mut reader))) = active else {
             return requests
                 .iter()
                 .map(|request| request.error_ext(&FsError::common("no active owned read session")))
                 .collect();
         };
         let responses = reader.read_buffered_batch(&requests).await;
-        self.handler.lock().replace(BlockHandler::Reader(reader));
+        self.handler
+            .lock()
+            .replace((id, BlockHandler::Reader(reader)));
         responses
     }
 
@@ -419,22 +426,38 @@ impl WorkerHandler {
     fn get_handler<'a>(
         &self,
         msg: &Message,
-        handler: &'a mut Option<BlockHandler>,
+        handler: &'a mut Option<(i64, BlockHandler)>,
     ) -> FsResult<&'a mut BlockHandler> {
         let code = RpcCode::from(msg.code());
         let status = msg.request_status();
+
+        if status != RequestStatus::Open {
+            if let Some((session_req_id, _)) = handler.as_ref() {
+                if *session_req_id != msg.req_id() {
+                    let expected = *session_req_id;
+                    let _ = handler.take();
+                    return err_box!(
+                        "Session req_id mismatch, expected {}, actual {}",
+                        expected,
+                        msg.req_id()
+                    );
+                }
+            }
+        }
 
         // WriteBlock Running is the batch flush alias, not a way to close a
         // batch. Reject before dispatch or replacement so neither handler can
         // act on the batch's pending blocks using a single-block frame.
         if code == RpcCode::WriteBlock
-            && matches!(handler.as_ref(), Some(BlockHandler::BatchWriter(_)))
+            && matches!(handler.as_ref(), Some((_, BlockHandler::BatchWriter(_))))
             && matches!(status, RequestStatus::Complete | RequestStatus::Cancel)
         {
             return err_box!("use WriteBlocksBatch to complete or cancel a batch write");
         }
 
-        let matches_active = Self::handler_matches_code(handler, code, status);
+        let matches_active = handler
+            .as_ref()
+            .is_some_and(|(_, active)| Self::handler_matches_code(active, code, status));
         // A continuation must not replace a live batch or staged writer.
         // An Open can still start a new stream; stateless terminal handling
         // on idle connections is unchanged.
@@ -442,8 +465,8 @@ impl WorkerHandler {
             && handler.is_some()
             && !matches_active
             && (code == RpcCode::WriteBlocksBatch
-                || matches!(handler.as_ref(), Some(BlockHandler::BatchWriter(_)))
-                || matches!(handler.as_ref(), Some(BlockHandler::Writer(writer)) if writer.file.as_ref().is_some_and(|file| file.is_owned())))
+                || matches!(handler.as_ref(), Some((_, BlockHandler::BatchWriter(_))))
+                || matches!(handler.as_ref(), Some((_, BlockHandler::Writer(writer))) if writer.file.as_ref().is_some_and(|file| file.is_owned())))
         {
             return err_box!(
                 "request {:?}/{:?} does not match the active handler",
@@ -453,36 +476,27 @@ impl WorkerHandler {
         }
 
         if status == RequestStatus::Open || !matches_active {
-            let _ = handler.replace(BlockHandler::new(
-                code,
-                self.store.clone(),
-                self.client_addr.clone(),
-            )?);
+            let _ = handler.replace((
+                msg.req_id(),
+                BlockHandler::new(code, self.store.clone(), self.client_addr.clone())?,
+            ));
         }
 
         match handler.as_mut() {
             None => err_box!("The request is not initialized"),
-            Some(v) => Ok(v),
+            Some((_, v)) => Ok(v),
         }
     }
 
     // Check if the current handler type matches the request code
-    fn handler_matches_code(
-        handler: &Option<BlockHandler>,
-        code: RpcCode,
-        status: RequestStatus,
-    ) -> bool {
+    fn handler_matches_code(handler: &BlockHandler, code: RpcCode, status: RequestStatus) -> bool {
         matches!(
             (handler, code, status),
-            (Some(BlockHandler::Writer(_)), RpcCode::WriteBlock, _)
-                | (Some(BlockHandler::Reader(_)), RpcCode::ReadBlock, _)
+            (BlockHandler::Writer(_), RpcCode::WriteBlock, _)
+                | (BlockHandler::Reader(_), RpcCode::ReadBlock, _)
+                | (BlockHandler::BatchWriter(_), RpcCode::WriteBlocksBatch, _)
                 | (
-                    Some(BlockHandler::BatchWriter(_)),
-                    RpcCode::WriteBlocksBatch,
-                    _
-                )
-                | (
-                    Some(BlockHandler::BatchWriter(_)),
+                    BlockHandler::BatchWriter(_),
                     RpcCode::WriteBlock,
                     RequestStatus::Running
                 )
@@ -573,6 +587,7 @@ fn submit_task_kind(
     let kind = match TransferKindProto::from_i32(value) {
         Some(TransferKindProto::TransferLoad) => Some(TransferKind::Load),
         Some(TransferKindProto::TransferExport) => Some(TransferKind::Export),
+        Some(TransferKindProto::TransferResync) => Some(TransferKind::Resync),
         _ => None,
     };
     kind.filter(|kind| supported.contains(kind))
@@ -1129,11 +1144,16 @@ mod tests {
         Ok(service.get_message_handler(None))
     }
 
-    fn write_frame(block: &ExtendedBlock, status: RequestStatus, seq_id: i32) -> Message {
+    fn write_frame_with_req(
+        block: &ExtendedBlock,
+        status: RequestStatus,
+        req_id: i64,
+        seq_id: i32,
+    ) -> Message {
         Builder::new()
             .code(RpcCode::WriteBlock)
             .request(status)
-            .req_id(1)
+            .req_id(req_id)
             .seq_id(seq_id)
             .proto_header(BlockWriteRequest {
                 block: ProtoUtils::extend_block_to_pb(block.clone()),
@@ -1147,6 +1167,10 @@ mod tests {
             })
             .data(DataSlice::Empty)
             .build()
+    }
+
+    fn write_frame(block: &ExtendedBlock, status: RequestStatus, seq_id: i32) -> Message {
+        write_frame_with_req(block, status, 1, seq_id)
     }
 
     fn has_handler(worker: &WorkerHandler) -> bool {
@@ -1211,7 +1235,7 @@ mod tests {
         send(&worker, &open)?;
         {
             let mut handler = worker.handler.lock();
-            let Some(BlockHandler::Reader(reader)) = handler.as_mut() else {
+            let Some((_, BlockHandler::Reader(reader))) = handler.as_mut() else {
                 panic!("read open did not install a reader");
             };
             // Worker::get_conf() is process-wide. Set the session policy before
@@ -1248,14 +1272,18 @@ mod tests {
                 });
             }
             let stale = stale.build();
-            let result = if worker.is_sync(&stale) {
-                worker.handle(&stale)?
-            } else {
-                worker.rt.block_on(worker.async_handle(stale))?
-            };
-            assert!(!result.is_success());
-            assert!(result.to_error_msg().contains("Request id mismatch"));
+            assert!(worker.is_sync(&stale));
+            let error = worker.handle(&stale).unwrap_err();
+            assert!(error.to_string().contains("Session req_id mismatch"));
+            assert!(!has_handler(&worker));
             assert_eq!(ring_read_bytes.load(Ordering::Relaxed), 0);
+            send(&worker, &open)?;
+            let mut handler = worker.handler.lock();
+            let Some((_, BlockHandler::Reader(reader))) = handler.as_mut() else {
+                panic!("read open did not install a reader");
+            };
+            reader.enable_send_file = false;
+            reader.open(&open)?;
         }
 
         let mut expected_ring_bytes = 0;
@@ -1307,7 +1335,7 @@ mod tests {
         if enable_io_uring {
             {
                 let mut handlers = worker.handler.lock();
-                let Some(BlockHandler::Reader(reader)) = handlers.as_mut() else {
+                let Some((_, BlockHandler::Reader(reader))) = handlers.as_mut() else {
                     unreachable!()
                 };
                 reader.open(&open)?;
@@ -1332,7 +1360,7 @@ mod tests {
             }
             assert_eq!(worker.buffered_batch_limit(&frame(4)), 1);
             let mut handlers = worker.handler.lock();
-            let Some(BlockHandler::Reader(reader)) = handlers.as_mut() else {
+            let Some((_, BlockHandler::Reader(reader))) = handlers.as_mut() else {
                 unreachable!()
             };
             reader.open(&open_frame(128 * 1024, false))?;
@@ -1505,6 +1533,36 @@ mod tests {
         assert!(
             !has_handler(&worker),
             "a successful Complete must retire the handler"
+        );
+        Ok(())
+    }
+
+    /// A non-Open frame with a different req_id must drop the active handler
+    /// (releasing its lease) and return an error, rather than letting another
+    /// session touch or leave behind the previous session's handler.
+    #[test]
+    fn non_open_frame_with_mismatched_req_id_drops_handler_and_errors() -> FsResult<()> {
+        let worker = worker_handler("mismatched-req-id-drops-handler")?;
+        let block = ExtendedBlock::new(73, 1024, StorageType::Disk, FileType::File);
+
+        send(
+            &worker,
+            &write_frame_with_req(&block, RequestStatus::Open, 10, 1),
+        )?;
+        assert!(has_handler(&worker));
+
+        let err = send(
+            &worker,
+            &write_frame_with_req(&block, RequestStatus::Running, 99, 2),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Session req_id mismatch"),
+            "expected session req_id mismatch error, got: {err}"
+        );
+        assert!(
+            !has_handler(&worker),
+            "mismatched non-Open frame must drop the active handler"
         );
         Ok(())
     }

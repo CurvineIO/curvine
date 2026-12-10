@@ -19,8 +19,9 @@ use crate::fs::plock_wait_registry::{
 };
 use crate::fs::state::{FileHandle, NodeState};
 use crate::fuse_metrics::{
-    ReaddirTimer, INVAL_REASON_FLUSH, INVAL_REASON_FSYNC, INVAL_REASON_MKDIR, INVAL_REASON_RELEASE,
-    INVAL_REASON_RENAME, INVAL_REASON_RESIZE,
+    ReaddirTimer, INVAL_REASON_CREATE, INVAL_REASON_FLUSH, INVAL_REASON_FSYNC, INVAL_REASON_LINK,
+    INVAL_REASON_MKDIR, INVAL_REASON_RELEASE, INVAL_REASON_RENAME, INVAL_REASON_RESIZE,
+    INVAL_REASON_SYMLINK, INVAL_REASON_UNLINK,
 };
 use crate::raw::fuse_abi::*;
 use crate::raw::FuseDirentList;
@@ -56,8 +57,6 @@ struct ReaddirEntry {
     status: Arc<FileStatus>,
     attr: fuse_attr,
     is_child: bool,
-    // Boxed: only in-flight dirty inodes set it, so keep the common entry small.
-    dirty: Option<Box<FileStatus>>,
 }
 
 pub struct CurvineFileSystem {
@@ -113,10 +112,25 @@ impl CurvineFileSystem {
     }
 
     pub fn new(conf: ClusterConf, rt: Arc<Runtime>) -> FuseResult<Self> {
+        Self::new_with_client_name(conf, rt, None)
+    }
+
+    /// Build the FUSE filesystem that adopts `client_name` instead of a fresh
+    /// UUID.
+    ///
+    /// Called by the mount entry point with the client name inherited from the
+    /// previous process when starting as a hot-reload successor, so restored
+    /// file locks (and writers) still match their master-side records after the
+    /// reload (#2693).
+    pub fn new_with_client_name(
+        conf: ClusterConf,
+        rt: Arc<Runtime>,
+        client_name: Option<String>,
+    ) -> FuseResult<Self> {
         FuseMetrics::ensure_init()?;
 
         let fuse_conf = conf.fuse.clone();
-        let fs = UnifiedFileSystem::with_rt(conf, rt)?;
+        let fs = UnifiedFileSystem::with_rt_and_client_name(conf, rt, client_name)?;
         let state = Arc::new(NodeState::new(fs.clone())?);
 
         CleanerTask::start(fuse_conf.node_cache_ttl.as_millis() as u64, state.clone())?;
@@ -506,18 +520,28 @@ impl CurvineFileSystem {
                 status,
                 attr,
                 is_child,
-                dirty: None,
             });
         }
 
         {
             let mut dir = self.state.dir_write();
+
+            // Phase 1: preflight the whole batch without mutating the dcache.
+            // A later entry may be stale (concurrent unlink); committing earlier
+            // entries first would bump their lookup refs for dirents the kernel
+            // never receives, i.e. refs it can never repay with FORGET.
             for entry in pending.iter_mut().filter(|e| e.is_child) {
-                // READDIRPLUS takes a kernel lookup ref (kernel caches the
-                // dentry and will send a FORGET); plain READDIR must not
-                // (kernel returns names only, no lookup count, no FORGET).
-                // `lookup` fails before it bumps that ref (see `DirTree::lookup`),
-                // so bailing out below cannot leave a ref the kernel never repays.
+                let display_status = dir.preview_lookup_status(
+                    header.nodeid,
+                    &entry.status.name,
+                    entry.status.as_ref(),
+                )?;
+                entry.attr = FuseUtils::status_to_attr(&self.conf, &display_status)?;
+            }
+
+            // Phase 2: commit. Any failure here is still propagated, but the
+            // expected failure modes were already rejected by the preflight.
+            for entry in pending.iter_mut().filter(|e| e.is_child) {
                 let inode = dir.lookup(
                     header.nodeid,
                     &entry.status.name,
@@ -525,22 +549,15 @@ impl CurvineFileSystem {
                     plus,
                 )?;
                 entry.attr.ino = inode.ino;
-                // A dirty inode keeps its local status; report that instead.
-                if inode.is_dirty() {
-                    entry.dirty = Some(Box::new(inode.status.clone()));
-                }
             }
         }
 
         for entry in pending {
-            let mut attr = entry.attr;
+            let attr = entry.attr;
             if entry.is_child {
                 // readdir materializes the child into the dcache; count it as a
                 // status-cache put (mirrors the pre-refactor read_dir_common).
                 self.state.record_status_put();
-                if let Some(status) = &entry.dirty {
-                    attr = FuseUtils::status_to_attr(&self.conf, status)?;
-                }
             }
 
             let out = FuseUtils::create_entry_out(&self.conf, attr);
@@ -934,6 +951,32 @@ impl CurvineFileSystem {
         (valid & (FATTR_UID | FATTR_GID)) != 0 || valid == 0
     }
 
+    /// `truncate(2)` needs a write check on the named file; `ftruncate(2)` carries
+    /// `FATTR_FH` and was already authorized by the kernel at open(2).
+    fn setattr_requires_write_check(valid: u32, check_permission: bool, uid: u32) -> bool {
+        (valid & FATTR_SIZE) != 0 && (valid & FATTR_FH) == 0 && check_permission && uid != 0
+    }
+
+    /// Linux clears S_ISUID, and S_ISGID only when the file is group-executable,
+    /// on a chown by an unprivileged user. Directories keep their bits (pjdfstest
+    /// marks that case TODO) and symlink modes are not chmod-able. Returns `None`
+    /// when the inode type is exempt, otherwise the mode to persist.
+    fn chown_cleared_mode(
+        file_type: FileType,
+        cur_mode: u32,
+        opts_mode: Option<u32>,
+    ) -> Option<u32> {
+        if matches!(file_type, FileType::Dir | FileType::Link) {
+            return None;
+        }
+        let mut new_mode = opts_mode.unwrap_or(cur_mode);
+        new_mode &= !libc::S_ISUID as u32;
+        if (new_mode & 0o010) != 0 {
+            new_mode &= !libc::S_ISGID as u32;
+        }
+        Some(new_mode & 0o7777)
+    }
+
     /// POSIX permission model for SETATTR issued by a non-root caller.
     ///
     /// `target_uid`/`target_gid` are the *normalized* chown targets: the caller is expected
@@ -1170,6 +1213,23 @@ impl CurvineFileSystem {
             minor: FUSE_KERNEL_MINOR_VERSION,
             ..Default::default()
         }
+    }
+
+    /// Build the kernel attr for `ino` from a master status.
+    ///
+    /// `status_to_attr` clamps nlink 0 to 1 because UFS-origin statuses leave
+    /// the field unset. A master-backed inode whose cached nlink is 0 is
+    /// unlinked-but-open (deferred delete or a rename victim), and POSIX fstat
+    /// on it must report 0 - including the SETATTR reply after ftruncate/fchmod
+    /// on the open fd, which is why the dcache count (not the reply status)
+    /// decides here.
+    fn attr_for_status(&self, ino: u64, status: &FileStatus) -> FuseResult<fuse_attr> {
+        let mut attr = FuseUtils::status_to_attr(&self.conf, status)?;
+        attr.ino = ino;
+        if self.state.master_backed_nlink(ino) == Some(0) {
+            attr.nlink = 0;
+        }
+        Ok(attr)
     }
 }
 
@@ -1477,8 +1537,7 @@ impl fs::FileSystem for CurvineFileSystem {
 
         let status = self.state.fs_stat_guarded(op.header.nodeid).await?;
 
-        let mut fuse_attr = FuseUtils::status_to_attr(&self.conf, &status)?;
-        fuse_attr.ino = op.header.nodeid;
+        let mut fuse_attr = self.attr_for_status(op.header.nodeid, &status)?;
         self.state.update_writer_len(&mut fuse_attr).await;
         let (_, _, attr_valid, attr_valid_nsec) = FuseUtils::kernel_cache_timeouts(&self.conf);
         let attr = fuse_attr_out {
@@ -1546,7 +1605,15 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         // truncate(2) / ftruncate: write permission required on the named file.
-        if (op.arg.valid & FATTR_SIZE) != 0 && self.conf.check_permission && op.header.uid != 0 {
+        // fh-based ftruncate(FATTR_FH) was already authorized by the kernel at
+        // open(2); re-checking the mode makes an fd opened on a mode-0000 file
+        // fail EACCES even though the caller owns it (pjdfstest ftruncate/00
+        // case 24).
+        if Self::setattr_requires_write_check(
+            op.arg.valid,
+            self.conf.check_permission,
+            op.header.uid,
+        ) {
             self.check_access_permissions(&cur_status, op.header, libc::W_OK as u32)?;
         }
 
@@ -1566,21 +1633,16 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         // Clear setuid/setgid on chown (FATTR_UID/GID, or valid==0 for chown(-1,-1)).
-        let chown_effective = Self::chown_should_clear_setid_bits(op.arg.valid);
-        if chown_effective && cur_status.file_type == FileType::File {
-            let mut new_mode = if let Some(mode) = opts.mode {
-                mode
-            } else {
-                cur_status.mode
-            };
-            // Always clear S_ISUID on chown
-            new_mode &= !libc::S_ISUID as u32;
-            // Clear S_ISGID when file is group-executable; keep it when not group-executable
-            let group_exec = (new_mode & 0o010) != 0;
-            if group_exec {
-                new_mode &= !libc::S_ISGID as u32;
+        // Linux clears them for every non-directory inode type, not only regular
+        // files: pjdfstest chown/00 exercises fifo/block/char/socket and expects
+        // 06555 -> 0555 after an unprivileged owner chown. Directories keep their
+        // bits on Linux (pjdfstest marks that case TODO).
+        if Self::chown_should_clear_setid_bits(op.arg.valid) {
+            if let Some(mode) =
+                Self::chown_cleared_mode(cur_status.file_type, cur_status.mode, opts.mode)
+            {
+                opts.mode = Some(mode);
             }
-            opts.mode = Some(new_mode & 0o7777);
         }
 
         let mut status = self.state.fs_set_attr(op.header.nodeid, opts).await?;
@@ -1598,8 +1660,7 @@ impl fs::FileSystem for CurvineFileSystem {
             }
         }
 
-        let mut attr = FuseUtils::status_to_attr(&self.conf, &status)?;
-        attr.ino = op.header.nodeid;
+        let mut attr = self.attr_for_status(op.header.nodeid, &status)?;
         // Metadata-only setattr may race ahead of writer commit; never shrink below accepted bytes.
         self.state.update_writer_len(&mut attr).await;
         let (_, _, attr_valid, attr_valid_nsec) = FuseUtils::kernel_cache_timeouts(&self.conf);
@@ -1836,6 +1897,10 @@ impl fs::FileSystem for CurvineFileSystem {
 
         let (entry_valid, entry_valid_nsec, attr_valid, attr_valid_nsec) =
             FuseUtils::kernel_cache_timeouts(&self.conf);
+        // Creating a name bumps the parent's mtime/ctime on the master, but the
+        // daemon's metadata cache would otherwise keep serving the old times to
+        // the kernel's post-create GETATTR (pjdfstest open/00 33-34).
+        self.state.invalid_cache(ino, None, INVAL_REASON_CREATE);
         let r = fuse_create_out(
             fuse_entry_out {
                 nodeid: handle.ino(),
@@ -2051,6 +2116,10 @@ impl fs::FileSystem for CurvineFileSystem {
         // delete rpc and would not reject a read_only cache_mode mount.
         let _ = self.fs.get_mount(&path, RpcCode::Delete).await?;
         self.state.fs_unlink(op.header.nodeid, name).await?;
+        // Removing a name updates the parent directory's mtime/ctime on the
+        // master; drop the cached attrs so stat(2) sees the new times.
+        self.state
+            .invalid_cache(op.header.nodeid, None, INVAL_REASON_UNLINK);
         Ok(())
     }
 
@@ -2130,6 +2199,8 @@ impl fs::FileSystem for CurvineFileSystem {
         // would otherwise under-count). Master FileType::Link hardlink support
         // covers LTP link01 dangling-symlink targets.
         let attr = self.state.lookup_link(parent_ino, name, oldnodeid).await?;
+        self.state
+            .invalid_cache(parent_ino, None, INVAL_REASON_LINK);
 
         let result = FuseUtils::create_entry_out(&self.conf, attr);
         Ok(result)
@@ -2206,6 +2277,7 @@ impl fs::FileSystem for CurvineFileSystem {
             .await?;
 
         let attr = self.state.lookup_common(id, linkname).await?;
+        self.state.invalid_cache(id, None, INVAL_REASON_SYMLINK);
         Ok(FuseUtils::create_entry_out(&self.conf, attr))
     }
 
@@ -2334,6 +2406,8 @@ impl fs::FileSystem for CurvineFileSystem {
             let opts = FuseUtils::mknod_opts(&op, &self.fs, file_type, mode);
             self.fs.create_special_node(&path, opts).await?;
             let attr = self.state.lookup_common(op.header.nodeid, name).await?;
+            self.state
+                .invalid_cache(op.header.nodeid, None, INVAL_REASON_CREATE);
             Ok(FuseUtils::create_entry_out(&self.conf, attr))
         } else {
             err_fuse!(libc::EPERM)
@@ -2560,6 +2634,10 @@ impl fs::FileSystem for CurvineFileSystem {
     async fn restore(&self, reader: &mut StateReader) -> FuseResult<()> {
         self.state.restore(reader).await
     }
+
+    fn client_name(&self) -> Option<String> {
+        Some(self.fs.fs_context().clone_client_name())
+    }
 }
 
 #[cfg(test)]
@@ -2567,8 +2645,8 @@ mod tests {
     use crate::fs::dcache::Inode;
     use crate::raw::fuse_abi::fuse_in_header;
     use crate::{
-        FATTR_ATIME_NOW, FATTR_GID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_UID,
-        FUSE_INIT_EXT,
+        FATTR_ATIME_NOW, FATTR_FH, FATTR_GID, FATTR_MODE, FATTR_MTIME, FATTR_MTIME_NOW, FATTR_SIZE,
+        FATTR_UID, FUSE_INIT_EXT,
     };
     use curvine_config::FuseConf;
     use curvine_model::{FileAllocMode, FileStatus, FileType, INTERNAL_CTIME_XATTR};
@@ -2586,6 +2664,50 @@ mod tests {
             pid,
             padding: 0,
         }
+    }
+
+    #[test]
+    fn new_with_client_name_adopts_the_reload_identity() {
+        use super::CurvineFileSystem;
+        use crate::fs::FileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let conf = ClusterConf::default();
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::new_with_client_name(
+            conf,
+            rt,
+            Some("reload-inherited-name".to_string()),
+        )
+        .unwrap();
+
+        // The master keys locks and writer sessions by this client id, so a
+        // hot-reload successor must keep its predecessor's identity (#2693).
+        assert_eq!(
+            fs.fs().fs_context().clone_client_name(),
+            "reload-inherited-name"
+        );
+        // The persist path forwards exactly this value to the successor.
+        assert_eq!(
+            FileSystem::client_name(&fs).as_deref(),
+            Some("reload-inherited-name")
+        );
+    }
+
+    #[test]
+    fn new_without_a_client_name_keeps_a_generated_identity() {
+        use super::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let conf = ClusterConf::default();
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::new(conf, rt).unwrap();
+
+        assert!(!fs.fs().fs_context().clone_client_name().is_empty());
     }
 
     #[test]
@@ -3185,6 +3307,55 @@ mod tests {
         assert!(CFS::chown_should_clear_setid_bits(FATTR_UID | FATTR_GID));
     }
 
+    /// ftruncate(2) carries FATTR_FH and was authorized at open(2); truncate(2)
+    /// by a non-root caller still needs the write check.
+    #[test]
+    fn setattr_write_check_skips_fd_truncate() {
+        use super::CurvineFileSystem as CFS;
+        assert!(!CFS::setattr_requires_write_check(
+            FATTR_FH | FATTR_SIZE,
+            true,
+            65534
+        ));
+        assert!(CFS::setattr_requires_write_check(FATTR_SIZE, true, 65534));
+        assert!(!CFS::setattr_requires_write_check(FATTR_SIZE, true, 0));
+        assert!(!CFS::setattr_requires_write_check(FATTR_SIZE, false, 65534));
+        assert!(!CFS::setattr_requires_write_check(FATTR_MODE, true, 65534));
+    }
+
+    /// pjdfstest chown/00: 06555 -> 0555 after an unprivileged owner chown, for
+    /// every non-directory type; symlink modes are not chmod-able.
+    #[test]
+    fn chown_clears_setid_for_special_files_but_not_dirs_or_links() {
+        use super::CurvineFileSystem as CFS;
+        use curvine_model::FileType;
+        for ft in [
+            FileType::File,
+            FileType::Fifo,
+            FileType::Char,
+            FileType::Block,
+            FileType::Socket,
+        ] {
+            assert_eq!(
+                CFS::chown_cleared_mode(ft, 0o6555, None),
+                Some(0o555),
+                "{ft:?}"
+            );
+        }
+        assert_eq!(CFS::chown_cleared_mode(FileType::Dir, 0o6555, None), None);
+        assert_eq!(CFS::chown_cleared_mode(FileType::Link, 0o777, None), None);
+        // S_ISGID is kept when the group-execute bit is absent.
+        assert_eq!(
+            CFS::chown_cleared_mode(FileType::File, 0o6445, None),
+            Some(0o2445)
+        );
+        // An explicit chmod in the same setattr call wins over the stored mode.
+        assert_eq!(
+            CFS::chown_cleared_mode(FileType::File, 0o644, Some(0o6755)),
+            Some(0o755)
+        );
+    }
+
     /// Linux matrix under HANDLE_KILLPRIV: UID/GID FATTR clear; empty valid is chown(-1,-1).
     #[test]
     fn chown_should_clear_setid_bits_on_any_fattr_uid_or_gid() {
@@ -3754,6 +3925,85 @@ mod tests {
         assert!(
             dir.get_inode(FUSE_ROOT_ID, Some("c")).is_none(),
             "an entry the kernel never received must not take a lookup ref"
+        );
+    }
+
+    // A stale entry later in the batch must fail the preflight BEFORE any earlier
+    // entry is committed: committing first would bump lookup refs for dirents the
+    // kernel never receives, i.e. refs it can never repay with FORGET.
+    #[test]
+    fn readdirplus_preflight_failure_leaves_earlier_entries_unreferenced() {
+        use super::CurvineFileSystem;
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::fuse_read_in;
+        use crate::raw::FuseDirentList;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        // `b` is still listed by the directory stream but was concurrently
+        // unlinked: two lookup refs keep the deleted inode cached, so the
+        // preflight for `b` fails with ENOENT while `a` is perfectly valid.
+        let stale = FileStatus::with_name(101, "b".to_string(), false);
+        {
+            let mut tree = fs.state.dir_write();
+            tree.lookup(FUSE_ROOT_ID, "b", stale.clone(), true).unwrap();
+            tree.lookup(FUSE_ROOT_ID, "b", stale.clone(), true).unwrap();
+            tree.unlink(FUSE_ROOT_ID, "b", true).unwrap();
+        }
+        assert!(
+            fs.state
+                .dir_read()
+                .get_inode(101, None)
+                .map(|inode| inode.is_deleted())
+                .unwrap_or(false),
+            "fixture: b must stay cached as a deleted inode"
+        );
+
+        let children = vec![FileStatus::with_name(100, "a".to_string(), false), stale];
+        let path = fs.state.get_path(FUSE_ROOT_ID).unwrap();
+        let fh = 9;
+        fs.state.insert_dir_handle(Arc::new(DirHandle::new(
+            FUSE_ROOT_ID,
+            fh,
+            &path,
+            16,
+            ListStream::from_vec(children),
+        )));
+
+        let size: usize = ["a", "b"]
+            .iter()
+            .map(|name| FuseDirentList::dirent_len(true, name))
+            .sum();
+        let arg = fuse_read_in {
+            fh,
+            offset: 0,
+            size: size as u32,
+            ..Default::default()
+        };
+        let mut header = hdr(0, 0, 0);
+        header.nodeid = FUSE_ROOT_ID;
+
+        let err = rt
+            .block_on(fs.read_dir_common_inner(&header, &arg, true))
+            .expect_err("a stale later entry must fail the whole batch");
+        assert_eq!(err.errno(), libc::ENOENT);
+
+        // Nothing was committed for the valid earlier entry: no dentry, inode or
+        // lookup ref the kernel could never FORGET.
+        assert!(
+            fs.state
+                .dir_read()
+                .get_inode(FUSE_ROOT_ID, Some("a"))
+                .is_none(),
+            "the earlier entry must not gain a dentry when a later one fails"
         );
     }
 
@@ -4547,6 +4797,57 @@ mod tests {
                 assert_ne!(errno, 0, "the first cleanup error must reach the reply");
                 assert!(!fs.state.has_open_handles(ino), "handle still released");
                 assert!(fs.state.find_writer(ino).await.is_none(), "writer released");
+            });
+        }
+
+        /// SETATTR after a deferred unlink refreshes the status from the master
+        /// (still nlink 1); the reply must keep reporting 0.
+        #[test]
+        fn deferred_unlink_attr_reports_zero_nlink() {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let rt = Arc::new(AsyncRuntime::single());
+            rt.block_on(async {
+                let fs = CurvineFileSystem::new(rpc_conf(), rt.clone()).unwrap();
+
+                let ino = {
+                    let mut tree = fs.state.dir_write();
+                    let mut st = FileStatus::with_name(310, "gone".to_string(), false);
+                    st.path = "/gone".to_string();
+                    st.nlink = 1;
+                    let ino = tree.lookup(FUSE_ROOT_ID, "gone", st, true).unwrap().ino;
+                    let inode = tree.get_inode_mut(ino, None).unwrap();
+                    inode.mark_delete = true;
+                    inode.sub_link(1);
+                    ino
+                };
+
+                let mut master_status = FileStatus::with_name(310, "gone".to_string(), false);
+                master_status.nlink = 1;
+                let attr = fs.attr_for_status(ino, &master_status).unwrap();
+                assert_eq!(attr.nlink, 0, "deferred unlink must report nlink 0");
+
+                // UFS-origin entries have no master inode; their nlink 0 still
+                // clamps to 1 as before.
+                let ufs_ino = {
+                    let mut tree = fs.state.dir_write();
+                    let mut st = FileStatus::with_name(0, "ufs".to_string(), false);
+                    st.path = "/ufs".to_string();
+                    st.nlink = 0;
+                    tree.lookup(FUSE_ROOT_ID, "ufs", st, true).unwrap().ino
+                };
+                let mut ufs_status = FileStatus::with_name(0, "ufs".to_string(), false);
+                ufs_status.nlink = 0;
+                let attr = fs.attr_for_status(ufs_ino, &ufs_status).unwrap();
+                assert_eq!(attr.nlink, 1, "UFS-origin rows keep the 0 -> 1 clamp");
+
+                // A buffered UFS open (and the read-only CREATE path) repoints
+                // `status.id` at the FUSE ino before keep_cache; the synthetic
+                // id must not turn the still-linked file into nlink 0.
+                let mut opened = ufs_status.clone();
+                opened.id = ufs_ino as i64;
+                fs.state.keep_cache(ufs_ino, &opened);
+                let attr = fs.attr_for_status(ufs_ino, &opened).unwrap();
+                assert_eq!(attr.nlink, 1, "UFS open must not report nlink 0");
             });
         }
     }

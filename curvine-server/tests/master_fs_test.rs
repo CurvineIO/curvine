@@ -14,16 +14,16 @@
 
 use curvine_config::{ClusterConf, MasterConf};
 use curvine_core_error::CommonResult;
-use curvine_error::FsError;
+use curvine_error::{FsError, MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 use curvine_fs_api::RpcCode;
 use curvine_fs_api::{CurvineURI, Path};
 use curvine_model::MountOptions;
 use curvine_model::ProtoUtils;
 use curvine_model::{
     BlockLocation, BlockReportInfo, BlockReportList, BlockReportStatus, ClientAddress, CommitBlock,
-    CreateFileOpts, CreateFileOptsBuilder, DeleteResult, FileAllocOpts, HeartbeatStatus,
-    LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress, WorkerCommand,
-    WorkerInfo, WorkerStatus, WriteType,
+    CreateFileOpts, CreateFileOptsBuilder, DeleteResult, ExtendedBlock, FileAllocOpts, FileType,
+    HeartbeatStatus, LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress,
+    WorkerCommand, WorkerInfo, WorkerStatus, WriteType,
 };
 use curvine_model::{OpenFlags, RenameFlags, SetAttrOptsBuilder};
 use curvine_proto::{
@@ -2054,10 +2054,10 @@ fn get_file_info(fs: &MasterFilesystem) -> CommonResult<()> {
     Ok(())
 }
 
-fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
+fn glob_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
     // test 1
     let list_1 = fs
-        .list_status("/*/*.log")
+        .glob_status("/*/*.log")
         .expect("list_1 failed to get status");
     assert_eq!(list_1.len(), 2, "Should find exactly 2 log files");
 
@@ -2075,7 +2075,7 @@ fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
 
     // test 2
     let list_2 = fs
-        .list_status("/a/[ac]2.*")
+        .glob_status("/a/[ac]2.*")
         .expect("list_2 failed to get status");
     assert_eq!(list_2.len(), 1, "Should find exactly 1 log files");
 
@@ -2087,8 +2087,8 @@ fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
     assert_eq!(sorted_list_2[0].path, "/a/c2.txt", "file path mismatch");
     assert_eq!(sorted_list_2[0].name, "c2.txt", "file name mismatch");
 
-    // test 3: /a/* matches direct children; list_status expands matched dirs (e.g. /a/b -> xx.log).
-    let list_3 = fs.list_status("/a/*").expect("list_3 failed to get status");
+    // test 3: /a/* matches direct children; glob_status expands matched dirs (e.g. /a/b -> xx.log).
+    let list_3 = fs.glob_status("/a/*").expect("list_3 failed to get status");
     assert_eq!(
         list_3.len(),
         5,
@@ -2113,10 +2113,17 @@ fn list_status_with_glob(fs: &MasterFilesystem) -> CommonResult<()> {
     assert_eq!(sorted_list_3[4].path, "/a/b/xx.log", "file path mismatch");
     assert_eq!(sorted_list_3[4].name, "xx.log", "file name mismatch");
 
-    // test 4
-    assert!(fs.list_status("/a/[a").is_err());
+    // test 4: an unmatched `[` is not a valid pattern and is not a real name
+    // either, so the glob endpoint reports it as missing.
+    assert!(fs.glob_status("/a/[a").is_err());
 
-    let list_5 = fs.list_status("/*").expect("list_5 failed to get status");
+    // `list_status` is literal: a pattern is just a (missing) file name.
+    assert!(
+        fs.list_status("/a/[ac]2.*").is_err(),
+        "list_status must not expand patterns"
+    );
+
+    let list_5 = fs.glob_status("/*").expect("list_5 failed to get status");
     assert_eq!(list_5.len(), 11, "should find exactly 11 log files");
 
     Ok(())
@@ -2154,7 +2161,7 @@ fn list_status(fs: &MasterFilesystem) -> CommonResult<()> {
 
     fs.print_tree();
 
-    let _ = list_status_with_glob(fs);
+    let _ = glob_status_with_glob(fs);
     let _ = list_status_without_glob(fs);
     Ok(())
 }
@@ -2236,9 +2243,48 @@ fn test_hardlink_creation_and_nlink_counting() -> CommonResult<()> {
     assert!(fs.exists("/a/b/file3.log")?);
     fs.print_tree();
 
-    //let nlink_t = fs.file_status("/a/b/file3.log")?.nlink;
-    //assert_eq!(nlink_t, 2);
+    Ok(())
+}
 
+/// Special inodes (fifo/socket/device) are hard-linkable like regular files.
+/// The second link goes through a hard-link name (FileEntry source), and the
+/// leader must agree with a journal replay on nlink and file type.
+#[test]
+fn test_hardlink_special_file_types_and_replay() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (fs, js, loader, _js2, fs2) = setup_pair("link_special");
+
+    for (path, file_type) in [
+        ("/fifo", curvine_model::FileType::Fifo),
+        ("/socket", curvine_model::FileType::Socket),
+    ] {
+        let opts = CreateFileOptsBuilder::new().file_type(file_type).build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())?;
+    }
+
+    fs.link("/fifo", "/fifo2")?;
+    fs.link("/fifo2", "/fifo3")?;
+    fs.link("/socket", "/socket2")?;
+    replay_all_then_duplicate_last(&js, &loader)?;
+
+    for (f, tag) in [(&fs, "leader"), (&fs2, "replay")] {
+        for path in ["/fifo", "/fifo2", "/fifo3"] {
+            let st = f.file_status(path)?;
+            assert_eq!(st.nlink, 3, "{tag} {path} nlink");
+            assert_eq!(
+                st.file_type,
+                curvine_model::FileType::Fifo,
+                "{tag} {path} type"
+            );
+        }
+        let socket = f.file_status("/socket2")?;
+        assert_eq!(socket.nlink, 2, "{tag} socket nlink");
+        assert_eq!(socket.file_type, curvine_model::FileType::Socket);
+    }
+
+    fs.delete("/fifo", false)?;
+    assert!(!fs.exists("/fifo")?);
+    assert_eq!(fs.file_status("/fifo2")?.nlink, 2);
     Ok(())
 }
 
@@ -4011,6 +4057,56 @@ fn resize_rejects_extreme_file_size() {
 }
 
 #[test]
+fn append_past_block_cap_is_rejected() {
+    let _serial = master_fs_test_serial();
+    let fs = new_fs(true, "block-cap-append");
+    let block_size = 1 << 20; // 1 MiB keeps the 262144-block cap at 256 GiB
+    let opts = CreateFileOptsBuilder::new().block_size(block_size).build();
+    fs.create_with_opts(
+        "/cap.log",
+        opts,
+        OpenFlags::new_create().set_overwrite(true),
+    )
+    .unwrap();
+
+    let cap_len = MAX_FILE_BLOCKS * block_size;
+    let file_id = fs.file_status("/cap.log").unwrap().id;
+    fs.resize("/cap.log", FileAllocOpts::with_truncate(cap_len))
+        .unwrap();
+
+    // One append would need block 262145; the resize guard must not be the only
+    // enforcement point for ordinary writes.
+    let last_id = InodeId::create_block_id(file_id, MAX_FILE_BLOCKS - 1).unwrap();
+    let last = ExtendedBlock::new(last_id, block_size, StorageType::Disk, FileType::File);
+    let err = fs
+        .add_block(
+            "/cap.log",
+            None,
+            ClientAddress::default(),
+            vec![],
+            vec![],
+            cap_len,
+            Some(last),
+        )
+        .unwrap_err();
+    assert!(matches!(err, FsError::InvalidFileSize(_)));
+
+    // A client length beyond the cap must be rejected before commit mutations.
+    let err = fs
+        .complete_file(
+            "/cap.log",
+            None,
+            MAX_FILE_SIZE + block_size,
+            vec![],
+            "",
+            false,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, FsError::InvalidFileSize(_)));
+}
+
+#[test]
 fn only_flush_persists_block_without_returning_file_snapshot() -> CommonResult<()> {
     let _serial = master_fs_test_serial();
     let fs = new_fs(true, "only-flush-no-snapshot");
@@ -5196,5 +5292,193 @@ fn released_first_block_replays_to_the_same_tree() -> CommonResult<()> {
     replay_all_then_duplicate_last(&js, &loader)?;
     assert_eq!(fs.sum_hash()?, fs2.sum_hash()?);
     assert!(fs2.get_block_locations(path)?.block_locs.is_empty());
+    Ok(())
+}
+
+// Two names of one inode (hard links): renaming one onto the other is a POSIX
+// no-op. The rename used to unlink the destination and then write back a
+// stale clone of the source inode, persisting nlink = 2 for a single edge.
+#[derive(Debug, PartialEq, Eq)]
+struct HardLinkState {
+    a: Option<(i64, u32)>,
+    b: Option<(i64, u32)>,
+    persisted_nlink: Option<u32>,
+    edges_to_inode: usize,
+    file_counts: (i64, i64),
+    sum_hash: u128,
+}
+
+fn hard_link_state(fs: &MasterFilesystem, ino: i64) -> HardLinkState {
+    // Resolve paths before taking the namespace read guard: the lock is not
+    // reentrant.
+    let status = |path: &str| fs.file_status(path).ok().map(|s| (s.id, s.nlink));
+    let (a, b) = (status("/a"), status("/b"));
+    let file_counts = fs.get_file_counts();
+    let sum_hash = fs.sum_hash().unwrap();
+    let guard = fs.fs_dir.read();
+    let rocks = guard.get_rocks_store();
+    let persisted_nlink = rocks.get_inode(ino).unwrap().map(|v| v.nlink().unwrap());
+    let mut edges_to_inode = 0;
+    for kv in rocks.iter_cf("edges").unwrap() {
+        let (_key, value) = kv.unwrap();
+        if i64::from_be_bytes(value[..8].try_into().unwrap()) == ino {
+            edges_to_inode += 1;
+        }
+    }
+    HardLinkState {
+        a,
+        b,
+        persisted_nlink,
+        edges_to_inode,
+        file_counts,
+        sum_hash,
+    }
+}
+
+fn create_file_with_block_on_worker(
+    fs: &MasterFilesystem,
+    path: &str,
+) -> CommonResult<(i64, i64, WorkerAddress)> {
+    let client = ClientAddress::default();
+    let status = fs.create(path, true)?;
+    let block = fs.add_block(path, None, client.clone(), vec![], vec![], 0, None)?;
+    let worker_address = block.locs[0].clone();
+    fs.fs_dir.write().add_block_location(
+        block.block.id,
+        BlockLocation::with_id(worker_address.worker_id),
+    )?;
+    fs.complete_file(
+        path,
+        None,
+        status.block_size,
+        vec![full_commit(&block, status.block_size)],
+        &client.client_name,
+        false,
+        None,
+    )?;
+    Ok((status.id, block.block.id, worker_address))
+}
+
+// Block deletes the master queued for a worker, as the worker sees them in its
+// next heartbeat reply.
+fn queued_block_deletes(
+    handler: &MasterHandler,
+    worker_address: &WorkerAddress,
+) -> CommonResult<HashSet<i64>> {
+    let heartbeat = Builder::new_rpc(RpcCode::WorkerHeartbeat)
+        .proto_header(WorkerHeartbeatRequest {
+            cluster_id: ClusterConf::format().cluster_id,
+            worker_id: worker_address.worker_id,
+            fs_ctime: 0,
+            address: ProtoUtils::worker_address_to_pb(worker_address),
+            failed_dirs: 0,
+            status: HeartbeatStatus::Running.into(),
+            software_version: String::new(),
+            ..Default::default()
+        })
+        .build();
+    let mut ctx = RpcContext::new(&heartbeat);
+    let rep: WorkerHeartbeatResponse = handler.worker_heartbeat(&mut ctx)?.parse_header()?;
+    Ok(ProtoUtils::worker_cmd_from_pb(rep.cmds)
+        .into_iter()
+        .flat_map(|cmd| match cmd {
+            WorkerCommand::DeleteBlock(cmd) => cmd.blocks,
+        })
+        .collect())
+}
+
+fn create_file_with_block(fs: &MasterFilesystem, path: &str) -> CommonResult<(i64, i64)> {
+    let client = ClientAddress::default();
+    let status = fs.create(path, true)?;
+    let block = fs.add_block(path, None, client.clone(), vec![], vec![], 0, None)?;
+    fs.complete_file(
+        path,
+        None,
+        status.block_size,
+        vec![full_commit(&block, status.block_size)],
+        &client.client_name,
+        false,
+        None,
+    )?;
+    Ok((status.id, block.id))
+}
+
+#[test]
+fn test_rename_onto_own_hard_link_is_noop() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let handler = new_handler_with_conf("rename-own-hard-link", |_| {});
+    let fs = handler.clone_fs();
+    let (ino, block_id, worker_address) = create_file_with_block_on_worker(&fs, "/a")?;
+    fs.link("/a", "/b")?;
+    let linked = hard_link_state(&fs, ino);
+    assert_eq!(linked.a, Some((ino, 2)));
+    assert_eq!(linked.b, Some((ino, 2)));
+    assert_eq!(linked.persisted_nlink, Some(2));
+    assert_eq!(linked.edges_to_inode, 2);
+
+    // RENAME_NOREPLACE still reports the existing destination.
+    let err = fs
+        .rename("/a", "/b", RenameFlags::new(1))
+        .expect_err("NOREPLACE onto an existing name must fail");
+    assert!(err.to_string().contains("already exists"), "got: {err}");
+    assert_eq!(hard_link_state(&fs, ino), linked);
+
+    // RENAME_EXCHANGE of two names of one inode stays a no-op.
+    fs.rename("/a", "/b", RenameFlags::new(2))?;
+    assert_eq!(hard_link_state(&fs, ino), linked);
+
+    // A plain rename keeps both names and the link count.
+    fs.rename("/a", "/b", RenameFlags::empty())?;
+    let renamed = hard_link_state(&fs, ino);
+    assert_eq!(renamed.a, Some((ino, 2)), "/a must survive: {renamed:?}");
+    assert_eq!(renamed.b, Some((ino, 2)), "/b must survive: {renamed:?}");
+    assert_eq!(renamed.persisted_nlink, Some(2), "{renamed:?}");
+    assert_eq!(renamed.edges_to_inode, 2, "{renamed:?}");
+    assert_eq!(renamed.file_counts, linked.file_counts);
+
+    // Dropping the first name keeps the file; dropping the last reclaims the
+    // inode and its blocks.
+    let first = fs.delete("/a", false)?;
+    assert_eq!(first.inodes, 0, "inode freed with a name left");
+    assert!(
+        !queued_block_deletes(&handler, &worker_address)?.contains(&block_id),
+        "block queued for removal while a name remains"
+    );
+    let kept = hard_link_state(&fs, ino);
+    assert_eq!(kept.b, Some((ino, 1)), "{kept:?}");
+    assert_eq!(kept.persisted_nlink, Some(1), "{kept:?}");
+    assert_eq!(kept.edges_to_inode, 1, "{kept:?}");
+
+    let last = fs.delete("/b", false)?;
+    assert_eq!(last.inodes, 1, "last unlink must free the inode");
+    let queued = queued_block_deletes(&handler, &worker_address)?;
+    assert!(
+        queued.contains(&block_id),
+        "block {block_id} was not queued for removal: {queued:?}"
+    );
+    let gone = hard_link_state(&fs, ino);
+    assert_eq!(gone.persisted_nlink, None, "inode leaked: {gone:?}");
+    assert_eq!(gone.edges_to_inode, 0, "{gone:?}");
+    Ok(())
+}
+
+#[test]
+fn test_idempotent_rename_onto_own_hard_link() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (fs, js, loader, _js2, fs2) = setup_pair("rename-own-hard-link");
+    let (ino, _block_id) = create_file_with_block(&fs, "/a")?;
+    fs.link("/a", "/b")?;
+    fs.rename("/a", "/b", RenameFlags::empty())?;
+
+    let entries = js.fs().fs_dir.read().take_entries();
+    apply_entries(&loader, &entries, 1)?;
+
+    let live = hard_link_state(&fs, ino);
+    let replayed = hard_link_state(&fs2, ino);
+    assert_eq!(live, replayed, "replay must match the live namespace");
+    assert_eq!(replayed.a, Some((ino, 2)), "{replayed:?}");
+    assert_eq!(replayed.b, Some((ino, 2)), "{replayed:?}");
+    assert_eq!(replayed.persisted_nlink, Some(2), "{replayed:?}");
+    assert_eq!(replayed.edges_to_inode, 2, "{replayed:?}");
     Ok(())
 }

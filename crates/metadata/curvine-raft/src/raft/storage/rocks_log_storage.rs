@@ -115,6 +115,10 @@ impl LogStorage for RocksLogStorage {
         Ok(())
     }
 
+    fn replace_snapshot_data(&self, data: SnapshotData) -> RaftResult<Option<SnapshotData>> {
+        self.write().replace_snapshot_data(data)
+    }
+
     fn apply_snapshot(&self, snapshot: Snapshot) -> RaftResult<()> {
         let mut store = self.write();
         store.apply_snapshot(snapshot)?;
@@ -165,9 +169,10 @@ impl Storage for RocksLogStorage {
         }
 
         let max_size = max_size.into();
-        let mut entries = core.get_entries(low, high).map_err(Self::lib_error)?;
-
-        // @todo I don't understand the meaning of calling this method.
+        let mut entries = core
+            .get_entries(low, high, max_size)
+            .map_err(Self::lib_error)?;
+        // Same trim raft applies; the bounded read above already stops there.
         limit_size(&mut entries, max_size);
         Ok(entries)
     }
@@ -240,7 +245,9 @@ impl Storage for RocksLogStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conf::JournalConfExt;
     use curvine_runtime::common::{FileUtils, Utils};
+    use prost::Message as _;
 
     fn test_store(
         name: &str,
@@ -477,5 +484,160 @@ mod tests {
                  unavailable, got {err:?}"
             );
         }
+    }
+
+    fn sized_entries(low: u64, high: u64, data_len: usize) -> Vec<Entry> {
+        (low..=high)
+            .map(|index| Entry {
+                index,
+                term: 1,
+                data: vec![7u8; data_len],
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    // The bounded read must hand raft exactly what `limit_size` would keep from
+    // the full range, including the "at least one entry" rule.
+    #[test]
+    fn entries_stop_where_limit_size_would_trim() {
+        let store = test_store("bounded-read", 0, 0);
+        store.append(&sized_entries(1, 50, 100)).unwrap();
+        let one = sized_entries(1, 1, 100)[0].encoded_len() as u64;
+
+        for max in [0, one - 1, one, 3 * one + 1, 1_000_000, u64::MAX] {
+            let mut expected = store.scan_entries(1, 51).unwrap();
+            limit_size(&mut expected, Some(max));
+            let got = store
+                .entries(1, 51, max, GetEntriesContext::empty(false))
+                .unwrap();
+            assert_eq!(got, expected, "max_size {max}");
+        }
+        let all = store
+            .entries(1, 51, None, GetEntriesContext::empty(false))
+            .unwrap();
+        assert_eq!(all.len(), 50);
+    }
+
+    /// Node 1 leading a 3-member group, built with the production raft config
+    /// from `conf`, over a committed log of `entries`.
+    fn leader_over(
+        name: &str,
+        mut conf: JournalConf,
+        entries: Vec<Entry>,
+    ) -> raft::RawNode<RocksLogStorage> {
+        use raft::eraftpb::{Message, MessageType};
+
+        conf.journal_dir =
+            Utils::test_sub_dir(format!("rocks-catchup-{}-{}", name, Utils::rand_id()));
+        FileUtils::delete_path(&conf.journal_dir, true).unwrap();
+        let last = entries.last().map_or(0, |e| e.index);
+        let store = RocksLogStorage::from_conf(&conf, true);
+        store
+            .set_conf_state(&ConfState {
+                voters: vec![1, 2, 3],
+                ..Default::default()
+            })
+            .unwrap();
+        store.append(&entries).unwrap();
+        store
+            .set_hard_state(&HardState {
+                term: 1,
+                vote: 0,
+                commit: last,
+            })
+            .unwrap();
+        let config = conf.new_raft_conf(1, last);
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        let mut node = raft::RawNode::new(&config, store, &logger).unwrap();
+        node.campaign().unwrap();
+        fn vote(node: &mut raft::RawNode<RocksLogStorage>, msg_type: MessageType, term: u64) {
+            node.step(Message {
+                msg_type: msg_type.into(),
+                from: 2,
+                to: 1,
+                term,
+                ..Default::default()
+            })
+            .unwrap()
+        }
+        if node.raft.state == raft::StateRole::PreCandidate {
+            let term = node.raft.term + 1;
+            vote(&mut node, MessageType::MsgRequestPreVoteResponse, term);
+        }
+        let term = node.raft.term;
+        vote(&mut node, MessageType::MsgRequestVoteResponse, term);
+        assert_eq!(node.raft.state, raft::StateRole::Leader);
+        node.raft.msgs.clear();
+        node
+    }
+
+    /// Node 2 answers the leader's first probe with "my log is empty".
+    fn follower_2_is_empty(
+        node: &mut raft::RawNode<RocksLogStorage>,
+    ) -> Vec<raft::eraftpb::Message> {
+        use raft::eraftpb::{Message, MessageType};
+        let probe = node.raft.prs().get(2).unwrap().next_idx - 1;
+        node.step(Message {
+            msg_type: MessageType::MsgAppendResponse.into(),
+            from: 2,
+            to: 1,
+            term: node.raft.term,
+            index: probe,
+            reject: true,
+            reject_hint: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        node.raft.msgs.drain(..).filter(|m| m.to == 2).collect()
+    }
+
+    // Once the follower accepts the probe, raft sends up to
+    // `raft_max_inflight_msgs` appends at once. With batching on, raft-rs folds
+    // them into one message with no size cap (a 247 MB frame against a 64 MiB
+    // RPC limit was observed); the default must keep each within the cap.
+    #[test]
+    fn catch_up_appends_stay_within_the_message_size_cap() {
+        use raft::eraftpb::{Message, MessageType};
+        let max_size = 64 * 1024;
+        let conf = JournalConf {
+            raft_max_size_per_msg: max_size,
+            ..Default::default()
+        };
+        let mut node = leader_over("frame-cap", conf, sized_entries(1, 4_000, 1024));
+        let probe = follower_2_is_empty(&mut node);
+        assert_eq!(kinds(&probe), vec![MessageType::MsgAppend]);
+        let accepted = probe[0].entries.last().unwrap().index;
+
+        node.step(Message {
+            msg_type: MessageType::MsgAppendResponse.into(),
+            from: 2,
+            to: 1,
+            term: node.raft.term,
+            index: accepted,
+            ..Default::default()
+        })
+        .unwrap();
+        let appends: Vec<_> = node
+            .raft
+            .msgs
+            .drain(..)
+            .filter(|m| m.to == 2 && m.get_msg_type() == MessageType::MsgAppend)
+            .collect();
+        assert!(appends.len() > 1, "replicate state sends several appends");
+        for m in &appends {
+            let bytes: u64 = m.entries.iter().map(|e| e.encoded_len() as u64).sum();
+            assert!(
+                m.entries.len() == 1 || bytes <= max_size,
+                "append of {} entries carries {} bytes, cap {}",
+                m.entries.len(),
+                bytes,
+                max_size
+            );
+        }
+    }
+
+    fn kinds(msgs: &[raft::eraftpb::Message]) -> Vec<raft::eraftpb::MessageType> {
+        msgs.iter().map(|m| m.get_msg_type()).collect()
     }
 }

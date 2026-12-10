@@ -37,6 +37,13 @@ back to the existing backend. A successful probe on the host as an administrator
 does not establish support inside a restricted worker. Leave the fallback in
 place if deployment policy prohibits io_uring.
 
+The startup read/write probe uses a temporary file in the worker's temporary
+directory. It does not test each configured data filesystem. After startup,
+an io_uring operation that a data filesystem rejects fails the operation;
+the worker does not automatically switch that filesystem to LocalFile.
+Verify the data filesystems in the intended deployment before enabling the
+backend.
+
 To reproduce the startup fallback on Linux without changing host policy, run
 this test with a version of `strace` that supports syscall injection and is
 allowed to trace a child process:

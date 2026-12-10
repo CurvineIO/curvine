@@ -57,6 +57,9 @@ pub use self::planner::{
     TaskDispatchContext, TaskPayloadBuilder, TransferPlanner, TransferPlannerPlugin,
 };
 
+mod resync_planner;
+pub use self::resync_planner::ResyncPlanner;
+
 #[cfg(test)]
 #[path = "tests/planner_routing_test.rs"]
 mod planner_routing_test;
@@ -64,6 +67,10 @@ mod planner_routing_test;
 #[cfg(test)]
 #[path = "tests/planner_test.rs"]
 mod planner_test;
+
+#[cfg(test)]
+#[path = "tests/planner_walk_test.rs"]
+mod planner_walk_test;
 
 mod service;
 pub use self::service::{progress_to_proto, task_summary_to_proto, TransferService};

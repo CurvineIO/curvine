@@ -460,6 +460,7 @@ impl ProtoUtils {
             .filter_map(|&code| match TransferKindProto::from_i32(code)? {
                 TransferKindProto::TransferLoad => Some(TransferKind::Load),
                 TransferKindProto::TransferExport => Some(TransferKind::Export),
+                TransferKindProto::TransferResync => Some(TransferKind::Resync),
             })
             .collect();
         types.sort_unstable_by_key(|kind| i32::from(*kind));
@@ -721,6 +722,8 @@ impl ProtoUtils {
             group: opts.group,
             sync_ufs_meta: opts.sync_ufs_meta,
             ufs_len: opts.ufs_len,
+            expected_ufs_mtime: opts.expected_ufs_mtime,
+            expected_len: opts.expected_len,
         }
     }
 
@@ -728,7 +731,9 @@ impl ProtoUtils {
         CreateFileOpts {
             create_parent: opts.create_parent,
             file_type: FileType::from(opts.file_type),
-            replicas: opts.replicas as u16,
+            // Saturate instead of wrapping: `as u16` turns 65537 into a valid
+            // 1 replica, while a clamped value stays out of range and is rejected.
+            replicas: opts.replicas.clamp(0, u16::MAX as i32) as u16,
             block_size: opts.block_size,
             x_attr: opts.x_attr,
             storage_policy: ProtoUtils::storage_policy_from_pb(opts.storage_policy),
@@ -738,6 +743,8 @@ impl ProtoUtils {
             group: opts.group,
             sync_ufs_meta: opts.sync_ufs_meta,
             ufs_len: opts.ufs_len,
+            expected_ufs_mtime: opts.expected_ufs_mtime,
+            expected_len: opts.expected_len,
         }
     }
 
@@ -794,6 +801,8 @@ impl ProtoUtils {
             auto_cache: Some(info.auto_cache),
             access_mode: Some(info.access_mode.into()),
             write_cache: Some(info.write_cache),
+            bind_of: info.bind_of,
+            bind_sub_path: info.bind_sub_path,
         }
     }
 
@@ -814,6 +823,8 @@ impl ProtoUtils {
             auto_cache: info.auto_cache.unwrap_or(true),
             access_mode: info.access_mode.map(AccessMode::from).unwrap_or_default(),
             write_cache: info.write_cache.unwrap_or(false),
+            bind_of: info.bind_of,
+            bind_sub_path: info.bind_sub_path,
         }
     }
 
@@ -833,6 +844,7 @@ impl ProtoUtils {
             auto_cache: opts.auto_cache,
             access_mode: opts.access_mode.map(|v| v.into()),
             write_cache: opts.write_cache,
+            write_type_explicit: Some(opts.write_type_explicit),
         }
     }
 
@@ -852,6 +864,7 @@ impl ProtoUtils {
             auto_cache: opts.auto_cache,
             access_mode: opts.access_mode.map(AccessMode::from),
             write_cache: opts.write_cache,
+            write_type_explicit: opts.write_type_explicit.unwrap_or(false),
         }
     }
 
@@ -1158,6 +1171,25 @@ mod tests {
     }
 
     #[test]
+    fn test_mount_info_proto_carries_bind_sub_path() {
+        let info = MountInfo {
+            cv_path: "/view".to_string(),
+            ufs_path: "s3://bucket/root/ds".to_string(),
+            mount_id: 9,
+            bind_of: Some(7),
+            bind_sub_path: Some("ds".to_string()),
+            ..Default::default()
+        };
+
+        let pb = ProtoUtils::mount_info_to_pb(info);
+        assert_eq!(pb.bind_of, Some(7));
+        assert_eq!(pb.bind_sub_path.as_deref(), Some("ds"));
+        let round_trip = ProtoUtils::mount_info_from_pb(pb);
+        assert_eq!(round_trip.bind_of, Some(7));
+        assert_eq!(round_trip.bind_sub_path.as_deref(), Some("ds"));
+    }
+
+    #[test]
     fn test_mount_options_proto_round_trip_auto_cache_and_access_mode() {
         let opts = MountOptions::builder()
             .auto_cache(false)
@@ -1359,5 +1391,42 @@ mod tests {
         assert!(pb.min_worker_version.is_none());
         assert!(pb.min_client_version.is_none());
         assert!(pb.blocked_versions.is_empty());
+    }
+
+    /// Quarantined round-trips; unknown values (older masters) decode as Writing.
+    #[test]
+    fn block_report_quarantined_status_round_trip_and_legacy_default() {
+        use crate::proto::{BlockReportInfoProto, BlockReportListRequest, BlockReportStatusProto};
+        use crate::{BlockReportStatus, StorageType};
+
+        let info = |status: i32| BlockReportInfoProto {
+            id: 7,
+            status,
+            block_size: 4096,
+            storage_type: StorageType::SpdkDisk.into(),
+            corrupted: None,
+        };
+        let list = |status: i32| BlockReportListRequest {
+            cluster_id: "c".into(),
+            worker_id: 1,
+            full_report: false,
+            total_len: 0,
+            blocks: vec![info(status)],
+            report_id: None,
+            batch_index: None,
+            worker_session_id: None,
+        };
+
+        let quarantined =
+            ProtoUtils::block_report_list_from_pb(list(BlockReportStatusProto::Quarantined as i32));
+        assert_eq!(quarantined.blocks[0].status, BlockReportStatus::Quarantined);
+        assert_eq!(
+            i32::from(BlockReportStatus::Quarantined),
+            BlockReportStatusProto::Quarantined as i32
+        );
+
+        // num_enum default: unknown values decode as Writing.
+        let legacy = ProtoUtils::block_report_list_from_pb(list(99));
+        assert_eq!(legacy.blocks[0].status, BlockReportStatus::Writing);
     }
 }

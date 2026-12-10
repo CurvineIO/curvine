@@ -161,7 +161,7 @@ jobs:
           path: artifacts
 
       - name: Create Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           # Explicit tag: on a manual dispatch from main, this job's event ref
           # is the branch, not the requested release tag.
@@ -187,6 +187,12 @@ jobs:
   runtime-image:
     name: Runtime image
     needs: prepare
+    # Reusable workflows cannot elevate caller permissions: each nested job's
+    # `permissions:` must be granted by this caller job, so packages: write is
+    # declared here explicitly (the workflow-level default is only read).
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/build-runtime-image.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
@@ -197,6 +203,9 @@ jobs:
   csi-image:
     name: CSI image
     needs: prepare
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/build-csi-image.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
@@ -208,6 +217,11 @@ jobs:
   java-sdk:
     name: Java SDK
     needs: [prepare, create-release]
+    # The nested `publish` job requests contents: write to upload the JARs to
+    # the GitHub Release, so it must be granted here.
+    permissions:
+      contents: write
+      packages: read
     uses: ./.github/workflows/build-java-sdk.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
@@ -263,6 +277,11 @@ jobs:
   helm-dispatch:
     name: Helm release dispatch
     needs: [prepare, verify]
+    # trigger-helm-release.yml needs contents/actions/packages: read.
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     uses: ./.github/workflows/trigger-helm-release.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}

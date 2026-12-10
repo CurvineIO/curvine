@@ -20,9 +20,10 @@ use crate::transfer::pg_compat::SqlState;
 use crate::transfer::pg_compat::{GenericClient, Row, Transaction};
 use curvine_error::{FsError, FsResult};
 use curvine_model::{
-    StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
-    TransferPlanningProgress, TransferState, TransferStateUpdate, TransferTaskRecord,
-    TransferTaskReport, TransferTaskState, TransferTenantSummary,
+    normalize_summary_message, StaleTaskAttempt, TaskAttemptStart, TransferJobRecord,
+    TransferLease, TransferListFilter, TransferPlanningProgress, TransferState,
+    TransferStateUpdate, TransferTaskRecord, TransferTaskReport, TransferTaskState,
+    TransferTenantSummary,
 };
 use native_tls::{Certificate, TlsConnector};
 use percent_encoding::percent_decode_str;
@@ -31,17 +32,22 @@ use std::error::Error as _;
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Instant;
 use url::Url;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
     apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
-    TransferStore, TransferTaskStateUpdate,
+    TransferStore, TransferTaskOutcome, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
 const TRANSFER_SCHEMA_VERSION: i64 = SPEC_SCHEMA_VERSION as i64;
 const TRANSFER_SCHEMA_LOCK: i64 = 8_195_260_721_118_841;
+/// Task rows one bulk cancel/requeue statement touches. Large enough that a
+/// million-task cancel is a few hundred statements, small enough that one
+/// statement stays a short transaction.
+const BULK_TASK_PAGE: usize = 50_000;
 
 type PgConnection = pg::Client;
 
@@ -90,6 +96,26 @@ impl PostgresTransferStore {
         let result = f(&mut tx)?;
         tx.commit().map_err(postgres_err)?;
         Ok(result)
+    }
+
+    fn gated_transaction<T>(
+        &self,
+        operation: &'static str,
+        f: impl FnOnce(&mut Transaction<'_>) -> FsResult<T>,
+    ) -> FsResult<T> {
+        let mut elapsed = None;
+        let result = self.transaction(|tx| {
+            let start = Instant::now();
+            lock_submission_gate(tx)?;
+            elapsed = Some(start.elapsed());
+            f(tx)
+        });
+        if let Some(elapsed) = elapsed {
+            if let Ok(metrics) = super::TransferMetrics::get() {
+                metrics.observe_postgres_gate_acquire(operation, elapsed.as_micros());
+            }
+        }
+        result
     }
 }
 
@@ -238,6 +264,8 @@ fn init_schema(conn: &mut PgConnection) -> FsResult<()> {
             on transfer_jobs(target_path, state);
         create index if not exists transfer_jobs_state_lease_idx
             on transfer_jobs(state, lease_expire_at);
+        create index if not exists transfer_jobs_pending_tenant_order_idx
+            on transfer_jobs(tenant, updated_at, job_id) where state = 1;
         create index if not exists transfer_jobs_owner_state_updated_idx
             on transfer_jobs(owner, state, updated_at);
         create index if not exists transfer_jobs_tenant_state_updated_idx
@@ -363,6 +391,39 @@ fn select_pending_runnable(
     conn: &mut impl GenericClient,
     now_ms: i64,
 ) -> FsResult<Option<(String, u64, u64, i32)>> {
+    // The ends of the partial index identify a single Pending tenant. Its
+    // first job then wins the fair ordering if eligible. Probe and lock in one
+    // snapshot since requeue can add a Pending job without the admission gate.
+    // No row means the queue is empty. A NULL candidate triggers the fair
+    // query. A non-NULL job_id identifies the head we locked.
+    let Some(row) = conn
+        .query_opt(
+            "select candidate.job_id, candidate.run_id, candidate.lease_epoch, candidate.state
+             from (select job_id, tenant from transfer_jobs where state = 1
+                   order by tenant, updated_at, job_id limit 1) head
+             left join lateral (
+                 select job_id, run_id, lease_epoch, state from transfer_jobs
+                 where job_id = head.job_id and state = 1 and lease_expire_at <= $1
+                   and head.tenant = (select tenant from transfer_jobs where state = 1
+                                      order by tenant desc, updated_at desc, job_id desc limit 1)
+                 for update
+             ) candidate on true",
+            &[&now_ms],
+        )
+        .map_err(postgres_err)?
+    else {
+        return Ok(None);
+    };
+    if let Some(job_id) = row.get::<_, Option<String>>(0) {
+        return Ok(Some((
+            job_id,
+            read_u64(&row, 1)?,
+            read_u64(&row, 2)?,
+            row.get(3),
+        )));
+    }
+    // Mixed tenants or a delayed/withdrawn head use the existing fair query.
+    // Keep its Pending-state and lease-expiry checks in sync with the probe.
     select_lease_candidate(
         conn,
         "select pending.job_id, pending.run_id, pending.lease_epoch, pending.state
@@ -624,22 +685,22 @@ fn select_conflicting_active_transfer(
         return Ok(exact_or_child);
     }
 
-    for ancestor in ancestor_paths(target_path) {
-        let conflict = select_job(
-            conn,
-            "select record_json, spec_version, spec_blob from transfer_jobs
-             where state not in (6, 7, 8, 9)
-               and not (submitter = $1 and client_request_id = $2)
-               and target_path = $3
-             limit 1
-             for update",
-            &[&submitter, &client_request_id, &ancestor],
-        )?;
-        if conflict.is_some() {
-            return Ok(conflict);
-        }
+    let ancestors = ancestor_paths(target_path);
+    if ancestors.is_empty() {
+        return Ok(None);
     }
-    Ok(None)
+    // Preserve the shallowest-first conflict returned by ancestor_paths.
+    select_job(
+        conn,
+        "select record_json, spec_version, spec_blob from transfer_jobs
+         where state not in (6, 7, 8, 9)
+           and not (submitter = $1 and client_request_id = $2)
+           and target_path = any($3::text[])
+         order by array_position($3::text[], target_path)
+         limit 1
+         for update",
+        &[&submitter, &client_request_id, &ancestors],
+    )
 }
 
 fn select_job(
@@ -800,6 +861,37 @@ fn read_u64(row: &Row, index: usize) -> FsResult<u64> {
     })
 }
 
+/// Summary message of a run with `failed` failed tasks: the count and the
+/// first non-empty error by task id.
+fn failed_tasks_message(
+    conn: &PgConnection,
+    job_id: &str,
+    run_id: i64,
+    failed: u64,
+) -> FsResult<String> {
+    let first_error = conn
+        .query_opt(
+            "select coalesce(record_json::jsonb->'progress'->>'message', '')
+               from transfer_tasks
+              where job_id = $1 and run_id = $2 and state = 4
+                and coalesce(record_json::jsonb->'progress'->>'message', '') <> ''
+              order by task_id asc
+              limit 1",
+            &[&job_id, &run_id],
+        )
+        .map_err(postgres_err)?
+        .map(|row| {
+            let message: String = row.get(0);
+            message
+        });
+    let first_error = first_error.unwrap_or_else(|| "transfer task failed".to_string());
+    Ok(format!(
+        "{} transfer task(s) failed: {}",
+        failed,
+        normalize_summary_message(&first_error)
+    ))
+}
+
 fn db_u64(value: u64) -> FsResult<i64> {
     i64::try_from(value)
         .map_err(|_| FsError::common("Transfer metadata value exceeds PostgreSQL BIGINT range"))
@@ -916,11 +1008,8 @@ impl TransferStore for PostgresTransferStore {
         &self,
         job: TransferJobRecord,
     ) -> FsResult<TransferJobRecord> {
-        self.transaction(|tx| {
-            // PostgreSQL does not take MySQL-style next-key locks for an absent path range.
-            // This stable row serializes only submissions, so overlapping targets cannot pass
-            // their conflict checks concurrently.
-            lock_submission_gate(tx)?;
+        // PostgreSQL needs the shared gate to serialize checks on absent path ranges.
+        self.gated_transaction("submit", |tx| {
             if let Some(existing) =
                 select_job_by_request(tx, &job.submitter, &job.client_request_id)?
             {
@@ -1243,8 +1332,7 @@ impl TransferStore for PostgresTransferStore {
         priority: SchedulingPriority,
     ) -> FsResult<Option<TransferLease>> {
         let max_executing_transfers = db_u64(max_executing_transfers)?;
-        self.transaction(|tx| {
-            lock_submission_gate(tx)?;
+        self.gated_transaction("acquire", |tx| {
             let executing = count_rows(
                 tx,
                 "select count(*) from transfer_jobs where state in (2, 3, 4, 5)",
@@ -1734,6 +1822,180 @@ impl TransferStore for PostgresTransferStore {
             )
             .map(|row| row.is_some())
             .map_err(postgres_err)
+    }
+
+    /// Counts come from the `(job_id, run_id, state)` index and only failed
+    /// rows are parsed for the message, so a multi-million-task run is not
+    /// read row by row.
+    fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskOutcome> {
+        let run_id = db_u64(run_id)?;
+        let conn = self.conn()?;
+        let rows = conn
+            .query(
+                "select state, count(*)
+                   from transfer_tasks
+                  where job_id = $1 and run_id = $2 and state in (3, 4)
+                  group by state",
+                &[&job_id, &run_id],
+            )
+            .map_err(postgres_err)?;
+        let mut outcome = TransferTaskOutcome {
+            completed: 0,
+            failed: 0,
+            failure_message: String::new(),
+        };
+        for row in &rows {
+            let state: i32 = row.get(0);
+            let count: i64 = row.get(1);
+            match TransferTaskState::from(state) {
+                TransferTaskState::Completed => outcome.completed = count as u64,
+                TransferTaskState::Failed => outcome.failed = count as u64,
+                _ => {}
+            }
+        }
+        if outcome.failed > 0 {
+            outcome.failure_message = failed_tasks_message(&conn, job_id, run_id, outcome.failed)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Move the failed tasks that hold partial data back to Pending in one
+    /// update per chunk, instead of one transaction per task.
+    fn requeue_failed_tasks_with_progress(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        max_retries: usize,
+        now_ms: i64,
+    ) -> FsResult<usize> {
+        let run_id = db_u64(run_id)?;
+        let lease_epoch = db_u64(lease_epoch)?;
+        let max_retries = i64::try_from(max_retries).unwrap_or(i64::MAX);
+        let limit = db_limit(BULK_TASK_PAGE)?;
+        let updated = self
+            .conn()?
+            .execute(
+                "update transfer_tasks t
+                    set state = 1,
+                        result_json = '',
+                        updated_at = $5,
+                        record_json = jsonb_set(
+                            jsonb_set(
+                                jsonb_set(
+                                    jsonb_set(
+                                        jsonb_set(t.record_json::jsonb,
+                                            '{state}', to_jsonb('Pending'::text)),
+                                        '{retry_count}',
+                                        to_jsonb(coalesce(
+                                            (t.record_json::jsonb->>'retry_count')::bigint, 0)
+                                            + 1)),
+                                    '{updated_at}', to_jsonb($5::bigint)),
+                                '{progress,update_time}', to_jsonb($5::bigint)),
+                            '{progress,message}',
+                            to_jsonb('retrying failed task after receiving '
+                                || coalesce(t.record_json::jsonb->'progress'->>'loaded_size', '0')
+                                || ' bytes'))
+                  from (
+                      select task_id from transfer_tasks
+                       where job_id = $1 and run_id = $2 and state = 4
+                         and coalesce((record_json::jsonb->>'retry_count')::bigint, 0) < $4
+                         and coalesce((record_json::jsonb->'progress'->>'loaded_size')::bigint, 0) > 0
+                       limit $6
+                  ) s
+                 where t.job_id = $1 and t.run_id = $2 and t.task_id = s.task_id
+                   and t.state = 4
+                   and coalesce((t.record_json::jsonb->>'retry_count')::bigint, 0) < $4
+                   and coalesce((t.record_json::jsonb->'progress'->>'loaded_size')::bigint, 0) > 0
+                   and exists (
+                       select 1 from transfer_jobs j
+                        where j.job_id = $1 and j.run_id = $2 and j.owner = $3
+                          and j.lease_epoch = $7 and j.lease_expire_at > $5
+                          and j.state not in (6, 7, 8, 9)
+                   )",
+                &[
+                    &job_id,
+                    &run_id,
+                    &owner,
+                    &max_retries,
+                    &now_ms,
+                    &limit,
+                    &lease_epoch,
+                ],
+            )
+            .map_err(postgres_err)?;
+        Ok(usize::try_from(updated).unwrap_or(usize::MAX))
+    }
+
+    fn cancel_recoverable_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        message: &str,
+        now_ms: i64,
+    ) -> FsResult<Vec<(u32, String)>> {
+        let run_id = db_u64(run_id)?;
+        let lease_epoch = db_u64(lease_epoch)?;
+        let limit = db_limit(BULK_TASK_PAGE)?;
+        let conn = self.conn()?;
+        conn.execute(
+            "update transfer_tasks t
+                set state = 5,
+                    updated_at = $4,
+                    record_json = jsonb_set(
+                        jsonb_set(
+                            jsonb_set(
+                                jsonb_set(t.record_json::jsonb,
+                                    '{state}', to_jsonb('Canceled'::text)),
+                                '{updated_at}', to_jsonb($4::bigint)),
+                            '{progress,update_time}', to_jsonb($4::bigint)),
+                        '{progress,message}', to_jsonb($3::text))
+              from (
+                  select task_id from transfer_tasks
+                   where job_id = $1 and run_id = $2
+                     and (state in (1, 6) or (state = 2 and stale_deadline_at <= $4))
+                   limit $5
+              ) s
+             where t.job_id = $1 and t.run_id = $2 and t.task_id = s.task_id
+               and (t.state in (1, 6)
+                    or (t.state = 2 and t.stale_deadline_at <= $4))
+               and exists (
+                   select 1 from transfer_jobs j
+                    where j.job_id = $1 and j.run_id = $2 and j.owner = $6
+                      and j.lease_epoch = $7 and j.lease_expire_at > $4
+                      and j.state not in (6, 7, 8, 9)
+               )",
+            &[
+                &job_id,
+                &run_id,
+                &message,
+                &now_ms,
+                &limit,
+                &owner,
+                &lease_epoch,
+            ],
+        )
+        .map_err(postgres_err)?;
+        let rows = conn
+            .query(
+                "select distinct worker_id, worker_session_id from transfer_tasks
+                  where job_id = $1 and run_id = $2 and state = 2
+                    and stale_deadline_at > $3 and worker_id <> 0",
+                &[&job_id, &run_id, &now_ms],
+            )
+            .map_err(postgres_err)?;
+        let mut workers = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let worker_id: i64 = row.get(0);
+            let worker_id = u32::try_from(worker_id)
+                .map_err(|_| FsError::common("transfer worker id is out of range"))?;
+            let session: String = row.get(1);
+            workers.push((worker_id, session));
+        }
+        Ok(workers)
     }
 
     fn start_task_attempt(&self, start: TaskAttemptStart) -> FsResult<bool> {

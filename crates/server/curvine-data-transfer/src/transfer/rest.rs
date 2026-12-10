@@ -41,7 +41,8 @@ const DEFAULT_JOB_PAGE_SIZE: u32 = 20;
 const DEFAULT_TASK_PAGE_SIZE: u32 = 50;
 const MAX_TASK_PAGE_SIZE: u32 = 1000;
 /// Upper bound on submits that can hold a Tokio blocking-pool thread at once.
-/// The data path shares that pool, so a submit storm must not take all of it.
+/// The web runtime's blocking pool is shared with the REST read handlers, so
+/// a submit storm must not take all of it.
 const MAX_CONCURRENT_SUBMITS: usize = 64;
 /// A submit still running after this is reported as unavailable; submits are
 /// idempotent by client_request_id, so the caller can safely retry.
@@ -103,6 +104,24 @@ struct ApiError {
 }
 
 type ApiResult<T> = Result<T, ApiError>;
+
+/// Transfer store calls are synchronous and can wait seconds behind dispatch
+/// traffic (the PostgreSQL store parks the caller until a worker answers).
+/// Run them on the blocking pool so a slow store never parks a web runtime
+/// worker, which would starve `/healthz` and every other endpoint.
+async fn on_blocking_pool<T, F>(work: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> ApiResult<T> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(err) => {
+            log::error!("transfer REST blocking task failed: {err}");
+            Err(ApiError::internal("transfer request failed"))
+        }
+    }
+}
 
 impl ApiError {
     fn bad_request(message: impl Into<String>) -> Self {
@@ -286,6 +305,12 @@ struct SubmitJobBody {
     tenant: Option<String>,
     #[serde(default)]
     force: bool,
+    /// Resync only: count what would change without touching metadata.
+    #[serde(default)]
+    dry_run: bool,
+    /// Resync only: load the data of every entry the resync creates.
+    #[serde(default)]
+    load: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -295,6 +320,75 @@ struct SubmitJobResponse {
     state: String,
     files: usize,
     created: bool,
+}
+
+/// Builds a resync command from either end of the mount: a Curvine path is
+/// mapped to the UFS directory it mirrors, a UFS path to its Curvine path.
+fn resync_command(
+    service: &TransferService<TransferStoreBackend>,
+    path: &str,
+    dry_run: bool,
+    load: bool,
+    submitter: String,
+    tenant: String,
+) -> ApiResult<TransferCommand> {
+    let parsed = curvine_fs_api::Path::from_str(path)
+        .map_err(|_| ApiError::bad_request(format!("invalid source_path: {path}")))?;
+    // The lookup reuses the load/export mapping; name the resync path in the
+    // "not mounted" answer instead of an export source.
+    let unmounted = |err: FsError| match err {
+        FsError::InvalidArgument(_) => {
+            ApiError::bad_request(format!("no mount covers resync path {path}"))
+        }
+        err => ApiError::from_fs(err),
+    };
+    let (ufs_path, cv_path) = if parsed.is_cv() {
+        let ufs_path = service
+            .default_target_for_source(TransferKind::Export, path)
+            .map_err(unmounted)?;
+        (ufs_path, path.to_string())
+    } else {
+        let cv_path = service
+            .default_target_for_source(TransferKind::Resync, path)
+            .map_err(unmounted)?;
+        (path.to_string(), cv_path)
+    };
+    let mut command = TransferCommand::resync(ufs_path.trim(), cv_path.trim(), dry_run, submitter)
+        .with_load(load);
+    command.tenant = tenant;
+    Ok(command)
+}
+
+/// Submits a prepared command. `existing` is the job already bound to the
+/// request id, if any; `force` starts a new run of a finished job.
+fn submit_command(
+    service: &TransferService<TransferStoreBackend>,
+    command: TransferCommand,
+    existing: Option<TransferJobRecord>,
+    force: bool,
+) -> ApiResult<(TransferJobRecord, bool)> {
+    let command_bytes = serde_json::to_vec(&command)
+        .map_err(|err| ApiError::bad_request(format!("invalid command: {err}")))?;
+    let req = SubmitTransferRequest {
+        kind: command.kind as i32,
+        source_path: command.source_path.clone(),
+        target_path: command.target_path.clone(),
+        client_request_id: command.client_request_id.clone(),
+        submitter: command.submitter.clone(),
+        tenant: command.tenant.clone(),
+        command: command_bytes,
+        // Version 1 servers drop the files field and would load the whole root.
+        protocol_version: Some(if command.files.is_empty() { 1 } else { 2 }),
+    };
+    let mut job = service.submit_transfer(req).map_err(ApiError::from_fs)?;
+    let mut created = existing.is_none();
+    if force && job.state.is_terminal() {
+        job = service
+            .retry_transfer(&job.job_id)
+            .map_err(ApiError::from_fs)?;
+        created = true;
+    }
+    Ok((job, created))
 }
 
 fn normalized_files(files: Vec<String>) -> Vec<String> {
@@ -337,6 +431,8 @@ async fn submit_job(
             submitter: params.get("submitter").cloned(),
             tenant: params.get("tenant").cloned(),
             force: params.get("force").is_some_and(|value| value != "false"),
+            dry_run: params.get("dry_run").is_some_and(|value| value != "false"),
+            load: params.get("load").is_some_and(|value| value != "false"),
         }
     };
 
@@ -349,8 +445,19 @@ async fn submit_job(
     {
         "load" => TransferKind::Load,
         "export" => TransferKind::Export,
+        "resync" => TransferKind::Resync,
         other => return Err(ApiError::bad_request(format!("invalid kind '{other}'"))),
     };
+    if body.dry_run && kind != TransferKind::Resync {
+        return Err(ApiError::bad_request(
+            "dry_run is supported for resync jobs only",
+        ));
+    }
+    if body.load && kind != TransferKind::Resync {
+        return Err(ApiError::bad_request(
+            "load is supported for resync jobs only",
+        ));
+    }
     if body.source_path.trim().is_empty() {
         return Err(ApiError::bad_request("source_path is required"));
     }
@@ -376,6 +483,8 @@ async fn submit_job(
         .unwrap_or_else(|| "http-api".to_string());
     let tenant = body.tenant.unwrap_or_default();
     let force = body.force;
+    let dry_run = body.dry_run;
+    let load = body.load;
     let file_count = files.len();
     let service = state.service.clone();
     let permit = match state.submit_slots.clone().try_acquire_owned() {
@@ -400,6 +509,11 @@ async fn submit_job(
             // Hold the slot until the blocking work really finishes, not just
             // until the HTTP caller stops waiting.
             let _permit = permit;
+            if kind == TransferKind::Resync {
+                let command =
+                    resync_command(&service, &source_path, dry_run, load, submitter, tenant)?;
+                return submit_command(&service, command, None, false);
+            }
             let target_path = service
                 .default_target_for_source(kind, &source_path)
                 .map_err(ApiError::from_fs)?;
@@ -449,28 +563,7 @@ async fn submit_job(
                     }
                 }
             }
-            let command_bytes = serde_json::to_vec(&command)
-                .map_err(|err| ApiError::bad_request(format!("invalid command: {err}")))?;
-            let req = SubmitTransferRequest {
-                kind: kind as i32,
-                source_path: command.source_path.clone(),
-                target_path: command.target_path.clone(),
-                client_request_id: command.client_request_id.clone(),
-                submitter: command.submitter.clone(),
-                tenant: command.tenant.clone(),
-                command: command_bytes,
-                // Version 1 servers drop the files field and would load the whole root.
-                protocol_version: Some(if command.files.is_empty() { 1 } else { 2 }),
-            };
-            let mut job = service.submit_transfer(req).map_err(ApiError::from_fs)?;
-            let mut created = existing.is_none();
-            if force && job.state.is_terminal() {
-                job = service
-                    .retry_transfer(&job.job_id)
-                    .map_err(ApiError::from_fs)?;
-                created = true;
-            }
-            Ok::<_, ApiError>((job, created))
+            submit_command(&service, command, existing, force)
         }),
     )
     .await;
@@ -518,7 +611,8 @@ async fn list_jobs(
     State(state): State<RestState>,
     Query(query): Query<ListJobsQuery>,
 ) -> ApiResult<Json<JobsResponse>> {
-    collect_jobs(&state.service, &query).map(Json)
+    let service = state.service.clone();
+    on_blocking_pool(move || collect_jobs(&service, &query).map(Json)).await
 }
 
 async fn get_job(
@@ -526,7 +620,8 @@ async fn get_job(
     Path(job_id): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<JobDetailResponse>> {
-    collect_job(&state.service, &job_id, &query).map(Json)
+    let service = state.service.clone();
+    on_blocking_pool(move || collect_job(&service, &job_id, &query).map(Json)).await
 }
 
 async fn list_tasks(
@@ -534,14 +629,16 @@ async fn list_tasks(
     Path(job_id): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<TasksResponse>> {
-    collect_tasks(&state.service, &job_id, &query).map(Json)
+    let service = state.service.clone();
+    on_blocking_pool(move || collect_tasks(&service, &job_id, &query).map(Json)).await
 }
 
 async fn list_tenants(
     State(state): State<RestState>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Json<TenantsResponse>> {
-    collect_tenants(&state.service, &query).map(Json)
+    let service = state.service.clone();
+    on_blocking_pool(move || collect_tenants(&service, &query).map(Json)).await
 }
 
 async fn list_mounts(State(state): State<RestState>) -> ApiResult<Json<Vec<MountDto>>> {
@@ -562,14 +659,16 @@ async fn cancel_job(
     State(state): State<RestState>,
     Path(job_id): Path<String>,
 ) -> ApiResult<Json<JobStateResponse>> {
-    collect_cancel(&state.service, &job_id).map(Json)
+    let service = state.service.clone();
+    on_blocking_pool(move || collect_cancel(&service, &job_id).map(Json)).await
 }
 
 async fn retry_job(
     State(state): State<RestState>,
     Path(job_id): Path<String>,
 ) -> ApiResult<Json<JobDto>> {
-    collect_retry(&state.service, &job_id).map(Json)
+    let service = state.service.clone();
+    on_blocking_pool(move || collect_retry(&service, &job_id).map(Json)).await
 }
 
 fn collect_jobs<S: TransferStore>(
@@ -711,8 +810,9 @@ fn parse_kind(value: &str) -> ApiResult<i32> {
     match value.trim().to_ascii_lowercase().as_str() {
         "load" => Ok(TransferKindProto::TransferLoad as i32),
         "export" => Ok(TransferKindProto::TransferExport as i32),
+        "resync" => Ok(TransferKindProto::TransferResync as i32),
         other => Err(ApiError::bad_request(format!(
-            "invalid kind '{other}': expected load or export"
+            "invalid kind '{other}': expected load, export or resync"
         ))),
     }
 }
@@ -826,6 +926,7 @@ fn kind_name(kind: i32) -> String {
     match TransferKindProto::from_i32(kind) {
         Some(TransferKindProto::TransferLoad) => "load",
         Some(TransferKindProto::TransferExport) => "export",
+        Some(TransferKindProto::TransferResync) => "resync",
         None => "unknown",
     }
     .to_string()
@@ -887,7 +988,7 @@ mod tests {
         request_id: &str,
     ) -> String {
         let (source, target) = match kind {
-            TransferKind::Load => (
+            TransferKind::Load | TransferKind::Resync => (
                 format!("s3://bucket/source-{request_id}"),
                 format!("/cv/target-{request_id}"),
             ),
@@ -1199,6 +1300,79 @@ mod tests {
         let err = collect_retry(&service, &job).unwrap_err();
         assert_eq!(err.status, StatusCode::CONFLICT);
         assert!(err.message.contains("running"));
+    }
+
+    #[tokio::test]
+    async fn resync_submissions_are_validated_before_they_reach_the_store() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::MountInfo;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo {
+                ufs_path: "s3://bucket/dir".to_string(),
+                cv_path: "/data/dir".to_string(),
+                ..Default::default()
+            }],
+            workers: Vec::new(),
+            updated_at: 1,
+        });
+        let service = TransferService::with_cache(store.clone(), cache, Duration::from_secs(60));
+        let state = RestState::new(service);
+        let submit = |body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/json".parse().unwrap(),
+                );
+                let body = Bytes::from(serde_json::to_vec(&body).unwrap());
+                submit_job(State(state), Query(StdHashMap::new()), headers, body).await
+            }
+        };
+
+        // dry_run means "plan a resync without applying it"; on a load it
+        // would be silently ignored, so it is refused.
+        let err = submit(serde_json::json!({
+            "kind": "load",
+            "source_path": "s3://bucket/dir",
+            "dry_run": true
+        }))
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        // An unmounted Curvine path names the resync path, not an "export
+        // source" the caller never asked for.
+        let err = submit(serde_json::json!({
+            "kind": "resync",
+            "source_path": "/elsewhere/x"
+        }))
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(
+            err.message
+                .contains("no mount covers resync path /elsewhere/x"),
+            "{}",
+            err.message
+        );
+        assert!(store.list_active_transfers().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1559,5 +1733,47 @@ mod tests {
         assert_ne!(retried.job_id, job);
         assert_eq!(retried.kind, "load");
         assert_eq!(retried.state, "pending");
+    }
+
+    /// A store read that waits on the database must not park the runtime worker
+    /// that serves the other handlers. With a single worker, a synchronous read
+    /// freezes every request (including `/healthz`, which probes hit) until the
+    /// store answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn slow_store_read_does_not_stall_other_handlers() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let store = MemoryTransferStore::new();
+        let (release, store_started) = store.set_gate();
+        let service = TransferService::new(Arc::new(TransferStoreBackend::Memory(store)));
+
+        let slow = tokio::spawn(list_jobs(
+            State(RestState::new(service.clone())),
+            Query(ListJobsQuery::default()),
+        ));
+        while !store_started.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+
+        // Both requests must be runtime tasks: the test future itself runs on
+        // the block_on thread, which stays free even when a worker is parked.
+        // Wait on a process channel: a tokio timer cannot fire while the only
+        // runtime worker is blocked, so a regression would hang instead of
+        // failing.
+        let (ran_tx, ran_rx) = std::sync::mpsc::sync_channel(1);
+        let cheap = tokio::spawn(async move {
+            let result = list_mounts(State(RestState::new(service))).await;
+            ran_tx.send(()).ok();
+            result
+        });
+        assert!(
+            ran_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "a request did not run while the store call was blocked"
+        );
+        let _ = cheap.await.unwrap();
+
+        release.send(()).ok();
+        assert!(slow.await.unwrap().is_ok());
     }
 }

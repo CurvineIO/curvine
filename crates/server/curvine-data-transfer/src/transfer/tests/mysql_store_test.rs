@@ -15,7 +15,7 @@
 use super::init_schema_with_timeout;
 use super::MysqlTransferStore;
 use crate::transfer::store_test::{
-    assert_records, job, records_with_spec, task, verify_progress_page_walk,
+    assert_records, job, records_with_spec, task, verify_progress_page_walk, verify_task_outcome,
 };
 use crate::transfer::task_result_test::verify_result_lifecycle;
 use crate::transfer::TransferStore;
@@ -112,6 +112,12 @@ fn mysql_report_result_lifecycle() {
 fn mysql_progress_page_walk() {
     let Some(db) = TestDb::new() else { return };
     verify_progress_page_walk(&db.open());
+}
+
+#[test]
+fn mysql_task_outcome() {
+    let Some(db) = TestDb::new() else { return };
+    verify_task_outcome(&db.open());
 }
 
 #[test]

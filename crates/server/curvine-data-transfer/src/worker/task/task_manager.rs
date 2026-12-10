@@ -19,8 +19,8 @@ use crate::worker::task::inflight_gate::{
     task_inflight_bytes, InflightBytesGate, InflightPermit, ProbePolicy,
 };
 use crate::worker::task::{
-    JobExecutor, JobRegistry, ProgressReporter, ResourceClass, TaskContext, TaskEnvelope,
-    TaskOutcome, TaskStore, TaskTerminalReport, TransferPlugin,
+    JobExecutor, JobRegistry, ProgressReporter, ResourceClass, ResyncPlugin, TaskContext,
+    TaskEnvelope, TaskOutcome, TaskStore, TaskTerminalReport, TransferPlugin,
 };
 use curvine_client_core::file::{CurvineFileSystem, FsContext};
 use curvine_config::{ClusterConf, JobConf};
@@ -258,6 +258,12 @@ impl TaskManager {
         );
         let mut registry = JobRegistry::new();
         registry.register(transfer_plugin)?;
+        registry.register(ResyncPlugin::new(
+            fs.clone(),
+            factory.clone(),
+            conf.job.task_report_interval.as_millis() as u64,
+            conf.job.task_timeout.as_millis() as u64,
+        ))?;
         let registry = Arc::new(registry);
         let (inflight_gate, probe) = if conf.job.adaptive_concurrency.enabled {
             info!(
@@ -458,7 +464,12 @@ impl TaskManager {
         let report_pending = self.terminal_report_pending.clone();
         let recovery_sender = self.terminal_recovery.sender();
         let stopped = self.terminal_recovery.stopped();
-        let gate = self.inflight_gate.clone();
+        // The byte budget paces data copies; a resync task moves no data.
+        let gate = if envelope.task_kind == TransferKind::Resync {
+            None
+        } else {
+            self.inflight_gate.clone()
+        };
         let sampled_bytes = self.sampled_bytes.clone();
         let declared_bytes = task_inflight_bytes(&context.info);
         let slot_guard = slot;

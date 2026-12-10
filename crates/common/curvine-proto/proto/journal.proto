@@ -43,6 +43,13 @@ message JournalEntryProto {
         CacheInvalidationEntryProto cache_invalidation = 18;
         TrashPurgeEntryProto trash_purge = 20;
         ReleaseWriterEntryProto release_writer = 22;
+        // New in the bind-mount build. An older master decodes this as an empty
+        // oneof and fails loudly instead of applying a plain Mount.
+        MountEntryProto bind_mount = 23;
+        // A bind view of a directory below the source mount. A separate tag is
+        // required so an N-1 master fails closed (empty oneof) instead of
+        // decoding a root view and silently dropping `bind_sub_path`.
+        MountEntryProto bind_mount_sub = 24;
     }
 }
 

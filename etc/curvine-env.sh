@@ -43,3 +43,10 @@ export CURVINE_CONF_FILE=${CURVINE_CONF_FILE:-$CURVINE_CONF_DIR/curvine-cluster.
 # Directory for service stdout files (*.out) and pid files. The internal log
 # files of each service are controlled by log_dir in curvine-cluster.toml.
 export CURVINE_LOG_DIR=${CURVINE_LOG_DIR:-$CURVINE_HOME/logs}
+
+# Whether local-cluster.sh and restart-all.sh manage the S3 gateway. Off by
+# default: the gateway is an optional process, and CI starts a bare master plus
+# worker. Installations that want it in the cluster lifecycle set this to 1 in
+# this file or in the environment. A gateway that is already running is always
+# stopped, even with the flag off, so it cannot be left behind.
+export CURVINE_ENABLE_S3_GATEWAY=${CURVINE_ENABLE_S3_GATEWAY:-0}

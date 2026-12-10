@@ -23,6 +23,12 @@ message MountInfoProto {
     optional bool auto_cache = 13 [default = true];
     optional AccessModeProto access_mode = 14 [default = ACCESS_MODE_PROTO_READ_ONLY];
     optional bool write_cache = 15 [default = false];
+    // Source mount id for a bind view; absent for a normal mount.
+    optional uint32 bind_of = 16;
+    // For a bind view of a directory below the source mount root, the path of
+    // that directory relative to the source mount (no leading slash). Absent
+    // for a normal mount and for a view of the source root.
+    optional string bind_sub_path = 17;
 }
 
 message MountOptionsProto {
@@ -42,6 +48,9 @@ message MountOptionsProto {
     optional bool auto_cache = 13;
     optional AccessModeProto access_mode = 14;
     optional bool write_cache = 15;
+    // True when the caller explicitly supplied write_type; absent means inherit
+    // the stored/source value on an update or bind.
+    optional bool write_type_explicit = 16 [default = false];
 }
 
 enum ProviderProto {
@@ -64,6 +73,19 @@ message MountRequest {
 
 message MountResponse {
 }
+
+/// Create a bind view on an existing mount. The view shares the source mount's
+/// inode tree and blocks; `mount_options` carries only the overrides.
+message BindMountRequest {
+    required string cv_path = 1;
+    required uint32 source_mount_id = 2;
+    required MountOptionsProto mount_options = 3;
+    // Directory below the source mount root to expose; absent or empty means
+    // the source root (the pre-sub-path behavior).
+    optional string bind_sub_path = 4;
+}
+
+message BindMountResponse {}
 
 message UnMountOptions {
     map<string, string> properties = 1;

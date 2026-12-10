@@ -98,6 +98,7 @@ impl MasterHandler {
             code,
             RpcCode::FileStatus
                 | RpcCode::ListStatus
+                | RpcCode::GlobStatus
                 | RpcCode::Exists
                 | RpcCode::GetBlockLocations
                 | RpcCode::ListOptions
@@ -172,6 +173,7 @@ impl MasterHandler {
             RpcCode::OpenFile => self.retry_check_open_file(ctx),
             RpcCode::FileStatus => self.file_status(ctx),
             RpcCode::ListStatus => self.list_status(ctx),
+            RpcCode::GlobStatus => self.glob_status(ctx),
             RpcCode::Exists => self.exists(ctx),
             RpcCode::GetBlockLocations => self.get_block_locations(ctx),
             RpcCode::ListOptions => self.list_options(ctx),
@@ -210,6 +212,7 @@ impl MasterHandler {
             | RpcCode::AssignWorker
             | RpcCode::SetLock
             | RpcCode::Mount
+            | RpcCode::BindMount
             | RpcCode::UnMount
             | RpcCode::RestoreTrash
             | RpcCode::EmptyTrash
@@ -710,6 +713,24 @@ impl MasterHandler {
 
     fn process_list_status(fs: MasterFilesystem, path: String) -> FsResult<Vec<FileStatus>> {
         fs.list_status(&path)
+    }
+
+    pub fn glob_status(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: GlobStatusRequest = ctx.parse_header()?;
+        ctx.set_audit(Some(header.path.to_string()), None);
+
+        let list = if header.entries_only.unwrap_or(false) {
+            self.fs.glob_entries(&header.path)?
+        } else {
+            self.fs.glob_status(&header.path)?
+        };
+        let res = list
+            .into_iter()
+            .map(ProtoUtils::file_status_to_pb)
+            .collect();
+
+        let rep_header = ListStatusResponse { statuses: res };
+        ctx.response(rep_header)
     }
 
     // The add block internally determines whether it is a retry request.
@@ -1395,6 +1416,20 @@ impl MasterHandler {
         ctx.response(rep_header)
     }
 
+    fn bind_mount(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let request: BindMountRequest = ctx.parse_header()?;
+        let mnt_opt = ProtoUtils::mount_options_from_pb(request.mount_options);
+        ctx.set_audit(Some(request.cv_path.to_string()), None);
+
+        self.mount_manager.bind_mount(
+            &request.cv_path,
+            request.source_mount_id,
+            request.bind_sub_path.as_deref().unwrap_or_default(),
+            &mnt_opt,
+        )?;
+        ctx.response(BindMountResponse::default())
+    }
+
     fn umount(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let request: UnMountRequest = ctx.parse_header()?;
         ctx.set_audit(Some(request.cv_path.to_string()), None);
@@ -1889,6 +1924,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::Free => self.retry_check_free(ctx),
                 RpcCode::Rename => self.retry_check_rename(ctx),
                 RpcCode::ListStatus => self.list_status(ctx),
+                RpcCode::GlobStatus => self.glob_status(ctx),
                 RpcCode::ListOptions => self.list_options(ctx),
                 RpcCode::GetBlockLocations => self.get_block_locations(ctx),
                 RpcCode::GetFileBlockDetails => self.get_file_block_details(ctx),
@@ -1902,6 +1938,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::SetLock => self.set_lock(ctx),
 
                 RpcCode::Mount => self.mount(ctx),
+                RpcCode::BindMount => self.bind_mount(ctx),
                 RpcCode::UnMount => self.umount(ctx),
                 RpcCode::GetMountTable => self.get_mount_table(ctx),
                 RpcCode::GetMountInfo => self.get_mount_info(ctx),

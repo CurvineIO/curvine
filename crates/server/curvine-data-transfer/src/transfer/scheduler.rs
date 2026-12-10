@@ -14,18 +14,20 @@
 
 use super::SchedulingPriority;
 use crate::common::UfsFactory;
+use crate::transfer::store::failed_task_can_retry;
 use crate::transfer::{
     is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
     TaskDispatchContext, TaskPayloadBuilder, TransferPlanBatch, TransferPlannedTasks,
-    TransferPlanner, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    TransferPlanner, TransferRequeueUpdate, TransferStore, TransferTaskOutcome,
+    TransferTaskStateUpdate,
 };
 use curvine_config::TransferConf;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     TaskAttemptStart, TransferJobRecord, TransferKind, TransferLease, TransferPlanningProgress,
-    TransferProgress, TransferState, TransferStateUpdate, TransferSummaryAccumulator,
-    TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTaskSummary, WorkerInfo,
+    TransferProgress, TransferState, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
+    TransferTaskState, WorkerInfo,
 };
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::RpcRuntime;
@@ -44,18 +46,19 @@ const PLANNING_REQUEUE_DELAY_MS: i64 = 1_000;
 const PLAN_PERSIST_BATCH: usize = 5_000;
 /// Task rows read per page when a whole-job scan (finalize, cancel) cannot
 /// avoid walking every task. Bounds the scan memory for large jobs.
+/// Test-only: generate jobs larger than one store page. The store owns the
+/// real page size (`STORE_SCAN_PAGE`).
+#[cfg(test)]
 const TASK_SCAN_PAGE: usize = 5_000;
+/// Pending-task batches one dispatch pass may claim. A million-task job then
+/// yields to the other work instead of holding the store and its workers for
+/// the whole run; the next tick continues where this pass stopped.
+const MAX_DISPATCH_BATCHES_PER_PASS: usize = 8;
 
-fn failed_task_can_retry(task: &TransferTaskRecord, max_retries: usize) -> bool {
-    task.state == TransferTaskState::Failed
-        && task.progress.loaded_size > 0
-        && (task.retry_count as usize) < max_retries
-}
-
-fn terminal_state_for_summary(summary: &TransferTaskSummary) -> TransferState {
-    if summary.counts.failed == 0 {
+fn terminal_state_for_outcome(outcome: &TransferTaskOutcome) -> TransferState {
+    if outcome.failed == 0 {
         TransferState::Completed
-    } else if summary.counts.completed > 0 {
+    } else if outcome.completed > 0 {
         TransferState::PartialSuccess
     } else {
         TransferState::Failed
@@ -650,10 +653,12 @@ where
         }
 
         if planned.tasks.is_empty() {
-            let message = format!(
-                "incremental transfer complete: skipped_files={} skipped_size={}",
-                planned.skipped_files, planned.skipped_size
-            );
+            let message = planned.message.clone().unwrap_or_else(|| {
+                format!(
+                    "incremental transfer complete: skipped_files={} skipped_size={}",
+                    planned.skipped_files, planned.skipped_size
+                )
+            });
             let persisted = self.persist_planned(TransferPlannedTasks {
                 job_id: job.job_id.clone(),
                 run_id: job.run_id,
@@ -696,6 +701,11 @@ where
         let total_size = planned.total_size;
         let skipped_files = planned.skipped_files;
         let skipped_size = planned.skipped_size;
+        let message = planned.message.unwrap_or_else(|| {
+            format!(
+                "planned total_size={total_size} skipped_files={skipped_files} skipped_size={skipped_size}"
+            )
+        });
         let persisted = self.persist_planned(TransferPlannedTasks {
             job_id: job.job_id.clone(),
             run_id: job.run_id,
@@ -706,9 +716,7 @@ where
             total_size,
             skipped_files: skipped_files as u64,
             skipped_size,
-            message: format!(
-                "planned total_size={total_size} skipped_files={skipped_files} skipped_size={skipped_size}"
-            ),
+            message,
             now_ms: now_ms(),
         })?;
         if !persisted {
@@ -736,6 +744,7 @@ where
         lease: TransferLease,
     ) -> FsResult<()> {
         let mut dispatched = 0usize;
+        let mut batches = 0usize;
         loop {
             if self.cancel_requested(&job, &lease).await? {
                 return Ok(());
@@ -797,6 +806,13 @@ where
                     lease.job_id, lease.owner, lease.lease_epoch
                 );
                 return Ok(());
+            }
+            batches += 1;
+            if batches >= MAX_DISPATCH_BATCHES_PER_PASS {
+                // Stop this pass. The job must leave Dispatching before the
+                // next tick can re-acquire it: only Running and Canceling are
+                // picked up while the lease is valid.
+                break;
             }
         }
 
@@ -1258,12 +1274,22 @@ where
         lease: &TransferLease,
     ) -> FsResult<()> {
         if !self.store.has_failed_tasks(&job.job_id, job.run_id)? {
+            let message = if job.kind == TransferKind::Resync {
+                // A resync moves no data: report what it reconciled. Every
+                // planned task is terminal and none failed here.
+                format!(
+                    "resync complete: {} entries reconciled",
+                    job.summary.total_files
+                )
+            } else {
+                "all tasks completed".to_string()
+            };
             if self.transition(
                 job,
                 lease,
                 &[TransferState::Running],
                 TransferState::Completed,
-                "all tasks completed",
+                &message,
             )? {
                 self.clear_failed_scan_watermark(job);
                 record_metric(|metrics| metrics.inc_terminal("completed", "all_tasks_completed"));
@@ -1271,26 +1297,19 @@ where
             return Ok(());
         }
         let now = now_ms();
-        let mut summary = TransferSummaryAccumulator::new(now);
-        let mut retried = false;
-        let mut after_task_id: Option<String> = None;
-        loop {
-            let page = self.store.list_task_progress_page_after(
+        // Both the retry pass and the outcome are store operations now: a
+        // million-task job must not move a million rows into the scheduler.
+        let retried = self.store_call(|| {
+            self.store.requeue_failed_tasks_with_progress(
                 &job.job_id,
                 job.run_id,
-                after_task_id.as_deref(),
-                TASK_SCAN_PAGE,
-            )?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after_task_id = Some(last.task_id.clone());
-            for task in &page {
-                summary.push(task);
-                retried |= self.requeue_failed_task(task, lease, now)?;
-            }
-        }
-        if retried {
+                &lease.owner,
+                lease.lease_epoch,
+                self.conf.task_max_retries,
+                now,
+            )
+        })?;
+        if retried > 0 {
             let renewed = self.store.renew_lease(
                 &lease.job_id,
                 lease.run_id,
@@ -1304,15 +1323,25 @@ where
             });
             return Ok(());
         }
-        let summary = summary.finish();
-        let state = terminal_state_for_summary(&summary);
-        let message = match state {
-            TransferState::Completed => "all tasks completed".to_string(),
-            TransferState::PartialSuccess => format!(
-                "{}; {} file(s) completed and remain cached",
-                summary.progress.message, summary.counts.completed
+        // Only what the transition reads; the full summary walks every task
+        // record of the run.
+        let outcome = self.store_call(|| self.store.task_outcome(&job.job_id, job.run_id))?;
+        let state = terminal_state_for_outcome(&outcome);
+        let message = match (state, job.kind) {
+            // A resync moves no data: report what it reconciled.
+            (TransferState::Completed, TransferKind::Resync) => {
+                format!("resync complete: {} entries reconciled", outcome.completed)
+            }
+            (TransferState::PartialSuccess, TransferKind::Resync) => format!(
+                "{}; {} entries reconciled",
+                outcome.failure_message, outcome.completed
             ),
-            _ => summary.progress.message,
+            (TransferState::Completed, _) => "all tasks completed".to_string(),
+            (TransferState::PartialSuccess, _) => format!(
+                "{}; {} file(s) completed and remain cached",
+                outcome.failure_message, outcome.completed
+            ),
+            _ => outcome.failure_message,
         };
         if self.transition(job, lease, &[TransferState::Running], state, message)? {
             self.failed_scan_watermarks
@@ -1338,49 +1367,20 @@ where
         lease: &TransferLease,
         message: &str,
     ) -> FsResult<()> {
-        let mut workers = HashSet::new();
-        let now = now_ms();
-        let mut after_task_id: Option<String> = None;
-        loop {
-            let page = self.store.list_task_progress_page_after(
+        // The store cancels the recoverable rows in bulk and tells us which
+        // worker sessions still hold a live attempt; walking the whole task
+        // table here is what made a big-job cancel take minutes.
+        let canceled = self.store_call(|| {
+            self.store.cancel_recoverable_tasks(
                 &job.job_id,
                 job.run_id,
-                after_task_id.as_deref(),
-                TASK_SCAN_PAGE,
-            )?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after_task_id = Some(last.task_id.clone());
-            for task in &page {
-                if !matches!(
-                    task.state,
-                    TransferTaskState::Pending
-                        | TransferTaskState::Running
-                        | TransferTaskState::Stale
-                ) {
-                    continue;
-                }
-                if task.state == TransferTaskState::Pending
-                    || task.state == TransferTaskState::Stale
-                    || (task.state == TransferTaskState::Running && task.stale_deadline_at <= now)
-                {
-                    let _ = self.store.update_task_state(TransferTaskStateUpdate {
-                        job_id: task.job_id.clone(),
-                        run_id: task.run_id,
-                        owner: lease.owner.clone(),
-                        lease_epoch: lease.lease_epoch,
-                        task_id: task.task_id.clone(),
-                        from_states: vec![task.state],
-                        state: TransferTaskState::Canceled,
-                        message: message.to_string(),
-                        now_ms: now,
-                    })?;
-                } else if task.worker_id != 0 {
-                    workers.insert((task.worker_id, task.worker_session_id.clone()));
-                }
-            }
-        }
+                &lease.owner,
+                lease.lease_epoch,
+                message,
+                now_ms(),
+            )
+        })?;
+        let workers: HashSet<(u32, String)> = canceled.into_iter().collect();
 
         let live_workers = match self.cache.live_workers() {
             Ok(workers) => workers,
@@ -1851,19 +1851,19 @@ mod tests {
         let failed = task(TransferTaskState::Failed, 0, 0);
         let summary = summarize_transfer_tasks([&completed, &failed], 1);
         assert_eq!(
-            terminal_state_for_summary(&summary),
+            terminal_state_for_outcome(&summary.into()),
             TransferState::PartialSuccess
         );
 
         let failed_only = summarize_transfer_tasks([&failed], 1);
         assert_eq!(
-            terminal_state_for_summary(&failed_only),
+            terminal_state_for_outcome(&failed_only.into()),
             TransferState::Failed
         );
 
         let completed_only = summarize_transfer_tasks([&completed], 1);
         assert_eq!(
-            terminal_state_for_summary(&completed_only),
+            terminal_state_for_outcome(&completed_only.into()),
             TransferState::Completed
         );
     }
@@ -2457,6 +2457,150 @@ mod tests {
             .unwrap());
         rt.block_on(scheduler.dispatch_pending_tasks(job.clone(), recovered))
             .unwrap();
+        assert_eq!(
+            store.get_transfer(&job.job_id).unwrap().unwrap().state,
+            TransferState::Running
+        );
+    }
+
+    /// A dispatch pass stops after `MAX_DISPATCH_BATCHES_PER_PASS` batches. The
+    /// job must then be picked up again one tick later: left in Dispatching it
+    /// is stranded behind the lease the pass just renewed, because only Running
+    /// and Canceling are re-acquired while a lease is valid.
+    #[test]
+    fn capped_dispatch_pass_is_reacquired_on_the_next_tick() {
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use curvine_model::{MountInfo, TransferWorkerCapabilities, WorkerAddress};
+        use curvine_net::net::{ConnState, NetUtils};
+        use curvine_proto::SubmitTaskResponse;
+        use curvine_rpc::handler::{HandlerService, MessageHandler};
+        use curvine_rpc::message::{Message, MessageBuilder};
+        use curvine_rpc::server::{RpcServer, ServerConf};
+
+        /// A worker that accepts every submitted task.
+        struct AcceptingWorker;
+
+        impl MessageHandler for AcceptingWorker {
+            type Error = FsError;
+
+            fn handle(&self, msg: &Message) -> FsResult<Message> {
+                Ok(MessageBuilder::success_with_header(
+                    msg,
+                    SubmitTaskResponse {
+                        accepted: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .build())
+            }
+        }
+
+        impl HandlerService for AcceptingWorker {
+            type Item = Self;
+
+            fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
+                AcceptingWorker
+            }
+        }
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let port = NetUtils::hold_available_port();
+        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+        server_conf.io_threads = 1;
+        server_conf.worker_threads = 1;
+        let mut listener = RpcServer::with_rt(rt.clone(), server_conf, AcceptingWorker).start();
+        rt.block_on(listener.wait_running()).unwrap();
+
+        let mut conf = ClusterConf::default();
+        // ClusterConf::default() is not parsed through validate(), so both
+        // durations are zero; use the parsed defaults. The lease has to outlive
+        // a tick for a stranded job to show, and a zero stale timeout would
+        // turn the dispatched tasks stale on the second pass.
+        conf.transfer.lease_timeout = Duration::from_secs(120);
+        conf.transfer.task_stale_timeout = Duration::from_secs(60);
+        let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
+        let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
+        let cache = ClusterMetadataCache::new(fs.clone());
+        let mut worker = WorkerInfo::new(
+            WorkerAddress {
+                worker_id: 7,
+                hostname: "127.0.0.1".to_string(),
+                ip_addr: "127.0.0.1".to_string(),
+                rpc_port: port as u32,
+                web_port: 0,
+            },
+            1,
+        );
+        worker.worker_session_id = "accepting-worker".to_string();
+        worker.transfer_capabilities =
+            TransferWorkerCapabilities::with_task_types(vec![TransferKind::Load]);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo::default()],
+            workers: vec![worker],
+            updated_at: now_ms(),
+        });
+
+        let store = Arc::new(MemoryTransferStore::new());
+        let mut job = running_job();
+        job.mount_snapshot_json = serde_json::to_string(&MountInfo::default()).unwrap();
+        // A tick only re-acquires an owned job that was last updated before it.
+        job.updated_at -= 1_000;
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let planner = TransferPlanner::new(
+            fs,
+            factory.clone(),
+            cache.clone(),
+            conf.client.clone(),
+            100,
+            1,
+            LoadTransferDefaults::from_job(&conf.job),
+        );
+        let scheduler = TransferScheduler::new(
+            store.clone(),
+            planner,
+            cache,
+            factory,
+            job.owner.clone(),
+            Vec::new(),
+            conf.transfer,
+        );
+        // One task more than a single pass may claim.
+        let one_pass = MAX_DISPATCH_BATCHES_PER_PASS * scheduler.conf.planning_batch_size();
+        store
+            .insert_tasks(
+                (0..=one_pass)
+                    .map(|index| {
+                        named_task(
+                            &format!("task-{index:05}"),
+                            TransferTaskState::Pending,
+                            0,
+                            0,
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        let running_and_pending = || {
+            let counts = store.task_summary(&job.job_id, job.run_id).unwrap().counts;
+            (counts.running, counts.pending)
+        };
+
+        rt.block_on(scheduler.run_once()).unwrap();
+        assert_eq!(
+            running_and_pending(),
+            (one_pass as u64, 1),
+            "one pass must stop at the batch cap"
+        );
+
+        // The worker loop sleeps one tick between two passes.
+        std::thread::sleep(SCHEDULER_TICK_INTERVAL);
+        rt.block_on(scheduler.run_once()).unwrap();
+        assert_eq!(
+            running_and_pending(),
+            (one_pass as u64 + 1, 0),
+            "the next tick must re-acquire the job and dispatch the rest"
+        );
         assert_eq!(
             store.get_transfer(&job.job_id).unwrap().unwrap().state,
             TransferState::Running

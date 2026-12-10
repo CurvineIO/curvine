@@ -205,6 +205,8 @@ pub struct BlockStore {
     /// `open_block` refuses them: a replacement finalized before the report
     /// lands would otherwise lose its location to that stale report.
     fenced_blocks: Arc<DashSet<i64>>,
+    /// Quarantined since the last heartbeat; reported so the master drops the location.
+    quarantined_blocks: Arc<DashSet<i64>>,
     /// Blocks known uncertain whose quarantine failed (raw meta still
     /// `Writing`). Outlives the handler; retried on lease drop and every
     /// heartbeat until the meta reads `Quarantined`.
@@ -241,6 +243,7 @@ impl BlockStore {
             block_locks: Arc::new((0..BLOCK_LOCK_STRIPES).map(|_| Mutex::new(())).collect()),
             corrupt_blocks: Arc::new(DashMap::new()),
             fenced_blocks: Arc::new(DashSet::new()),
+            quarantined_blocks: Arc::new(DashSet::new()),
             uncertain_unquarantined: Arc::new(DashSet::new()),
             #[cfg(test)]
             force_transient_finalize_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -285,6 +288,7 @@ impl BlockStore {
             block_locks: Arc::new((0..BLOCK_LOCK_STRIPES).map(|_| Mutex::new(())).collect()),
             corrupt_blocks: Arc::new(DashMap::new()),
             fenced_blocks: Arc::new(DashSet::new()),
+            quarantined_blocks: Arc::new(DashSet::new()),
             uncertain_unquarantined: Arc::new(DashSet::new()),
             force_transient_finalize_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             force_transient_abort_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -814,7 +818,7 @@ impl BlockStore {
         {
             return curvine_core_error::err_box!("injected transient abort failure for test");
         }
-        self.with_dataset_write(op, |state| {
+        let result = self.with_dataset_write(op, |state| {
             if !own_spdk_extent && state.get_block(block.id).is_some_and(|m| m.is_final()) {
                 return Ok(());
             }
@@ -823,13 +827,15 @@ impl BlockStore {
             } else {
                 state.abort_block(block)
             }
-        })?;
-        self.forget_staged_handoff(block.id);
-        // Leave the set only once the quarantine is durable: a persist error
-        // leaves the in-memory state Quarantined but the record not.
+        });
         if uncertain && self.is_quarantined_raw(block.id) {
-            self.uncertain_unquarantined.remove(&block.id);
+            self.quarantined_blocks.insert(block.id);
+            if result.is_ok() {
+                self.uncertain_unquarantined.remove(&block.id);
+            }
         }
+        result?;
+        self.forget_staged_handoff(block.id);
         Ok(())
     }
 
@@ -1226,6 +1232,20 @@ impl BlockStore {
         let ids: Vec<i64> = self.corrupt_blocks.iter().map(|e| *e.key()).collect();
         ids.into_iter()
             .filter_map(|id| self.corrupt_blocks.remove(&id))
+            .collect()
+    }
+
+    /// Drain blocks quarantined since the last call; removed/unquarantined ones are skipped.
+    /// Removing the id before the lookup is safe: `get_raw_block_opt` cannot fail
+    /// (`read()` aborts on poison; the rest is a map lookup).
+    pub fn take_quarantined_blocks(&self) -> Vec<BlockMeta> {
+        let ids: Vec<i64> = self.quarantined_blocks.iter().map(|e| *e.key()).collect();
+        ids.into_iter()
+            .filter_map(|id| {
+                self.quarantined_blocks.remove(&id);
+                self.get_raw_block_opt(id).ok().flatten()
+            })
+            .filter(|meta| meta.is_quarantined())
             .collect()
     }
 

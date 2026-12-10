@@ -834,6 +834,8 @@ impl JournalLoader {
             JournalEntry::SetLocks(e) => self.set_locks(e),
             JournalEntry::ReleaseWriter(e) => self.release_writer(e),
 
+            JournalEntry::BindMount(e) => self.bind_mount(e),
+
             JournalEntry::UfsApplied(e) => self.ufs_applied(e),
 
             JournalEntry::TrashPurge(e) => self.trash_purge(e),
@@ -1026,6 +1028,15 @@ impl JournalLoader {
 
         let mut fs_dir = self.fs_dir.write();
         fs_dir.unprotected_store_mount(entry.info)?;
+        Ok(())
+    }
+
+    pub fn bind_mount(&self, entry: MountEntry) -> CommonResult<()> {
+        self.mnt_mgr
+            .unprotected_add_bind_mount(entry.info.clone())?;
+
+        let mut fs_dir = self.fs_dir.write();
+        fs_dir.unprotected_store_bind_mount(entry.info)?;
         Ok(())
     }
 
@@ -1750,6 +1761,145 @@ mod tests {
             !ufs_root.join("a").exists(),
             "a retried mkdir must not recreate the directory at its stale path"
         );
+
+        drop(loader);
+        js.shutdown();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    // `mount` journals the creation of the mount point right before the mount
+    // itself, so the replayer meets that mkdir with the mount already in the
+    // table. It must not be sent to the UFS: there it names the UFS root, and
+    // an object store answers "create the bucket root" with a permanent error
+    // that pins the replay on this entry.
+    #[test]
+    fn mount_point_mkdir_is_not_replayed_onto_the_ufs_root() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("ufs-mount-root-mkdir", true);
+        // The UFS root does not exist, so a replay that reaches the UFS is
+        // visible as a created directory.
+        let ufs_root = root.join("ufs");
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let rt = conf.journal.create_runtime();
+
+        let mkdir = |op_id: u64, path: &str, id: i64| {
+            JournalEntry::Mkdir(MkdirEntry {
+                op_id,
+                rpc_id: 0,
+                path: path.to_string(),
+                dir: InodeDir::new(id, 1),
+            })
+        };
+        let mount_point = mkdir(1, "/mnt", 9_000_001);
+        loader.apply_entry(mount_point.clone())?;
+
+        let ufs_uri = format!("file://{}", ufs_root.display()).replace('\\', "/");
+        let info = MountOptions::builder()
+            .write_type(WriteType::FsMode)
+            .access_mode(AccessMode::ReadWrite)
+            .build()
+            .to_info(1, "/mnt", &ufs_uri);
+        loader.apply_entry(JournalEntry::Mount(MountEntry {
+            op_id: 2,
+            rpc_id: 0,
+            info,
+        }))?;
+
+        rt.block_on(loader.ufs_loader.apply_entry(&mount_point))?;
+        assert!(
+            !ufs_root.exists(),
+            "the mount point's mkdir must not reach the UFS root"
+        );
+
+        // A directory below the mount point is still created, parents included.
+        let child = mkdir(3, "/mnt/a", 9_000_002);
+        loader.apply_entry(child.clone())?;
+        rt.block_on(loader.ufs_loader.apply_entry(&child))?;
+        assert!(ufs_root.join("a").is_dir());
+
+        drop(loader);
+        js.shutdown();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    // The replayer runs behind the namespace and resolves paths against the
+    // live mount table. A delete or rename of `/mnt` journaled before `/mnt`
+    // was recreated and mounted would otherwise hit the mount's UFS root and
+    // take everything under it.
+    #[test]
+    fn stale_delete_and_rename_leave_a_later_mount_root_alone() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("ufs-stale-root-ops", true);
+        let ufs_root = root.join("ufs");
+        fs::create_dir_all(&ufs_root)?;
+        fs::write(ufs_root.join("data"), b"owned by the UFS")?;
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let rt = conf.journal.create_runtime();
+
+        let ufs_uri = format!("file://{}", ufs_root.display()).replace('\\', "/");
+        let info = MountOptions::builder()
+            .write_type(WriteType::FsMode)
+            .access_mode(AccessMode::ReadWrite)
+            .build()
+            .to_info(1, "/mnt", &ufs_uri);
+        loader.apply_entry(JournalEntry::Mkdir(MkdirEntry {
+            op_id: 1,
+            rpc_id: 0,
+            path: "/mnt".to_string(),
+            dir: InodeDir::new(9_000_001, 1),
+        }))?;
+        loader.apply_entry(JournalEntry::Mount(MountEntry {
+            op_id: 2,
+            rpc_id: 0,
+            info,
+        }))?;
+
+        // Entries of an earlier `/mnt`, reached by the replayer only now. On
+        // this local UFS an unguarded rename of the root fails instead of
+        // moving it; the branch that deletes the source is taken by backends
+        // without a native rename.
+        let stale = [
+            JournalEntry::Delete(DeleteEntry {
+                op_id: 3,
+                rpc_id: 0,
+                path: "/mnt".to_string(),
+                mtime: 1,
+            }),
+            JournalEntry::Rename(RenameEntry {
+                op_id: 4,
+                rpc_id: 0,
+                src: "/mnt".to_string(),
+                dst: "/moved".to_string(),
+                mtime: 1,
+                flags: 0,
+                src_inode_id: 0,
+                dst_inode_id: 0,
+            }),
+        ];
+        for entry in &stale {
+            rt.block_on(loader.ufs_loader.apply_entry(entry))?;
+            assert_eq!(
+                fs::read(ufs_root.join("data"))?,
+                b"owned by the UFS",
+                "{entry:?} must not touch the mount's UFS root"
+            );
+        }
+
+        // A delete below the mount point still reaches the UFS.
+        rt.block_on(
+            loader
+                .ufs_loader
+                .apply_entry(&JournalEntry::Delete(DeleteEntry {
+                    op_id: 5,
+                    rpc_id: 0,
+                    path: "/mnt/data".to_string(),
+                    mtime: 1,
+                })),
+        )?;
+        assert!(!ufs_root.join("data").exists());
+        assert!(ufs_root.is_dir());
 
         drop(loader);
         js.shutdown();

@@ -332,7 +332,7 @@ enable_fair_scheduling = false
 
 # Allow new submissions and retries for these kinds. [] disables both without
 # stopping existing transfers. See docs/transfer-enabled-kinds.md for upgrades.
-# enabled_kinds = ["load", "export"]
+# enabled_kinds = ["load", "export", "resync"]
 rpc_port = 9010
 web_port = 9011
 # Maximum distinct auto-cache requests waiting for client-side submission.

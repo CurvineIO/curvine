@@ -1,15 +1,15 @@
 # Transfer HTTP API
 
-The transfer service owns load/export jobs. The master no longer exposes a
-separate load-job API. Transfer paths below are served by the transfer process
-(`transfer.web_port`, default `9011`); the master-owned mount reads are called
-out separately.
+The transfer service owns load, export and resync jobs. The master no longer
+exposes a separate load-job or resync API. Transfer paths below are served by
+the transfer process (`transfer.web_port`, default `9011`); the master-owned
+mount reads are called out separately.
 
 ## Endpoint inventory
 
 | Method | Path | Purpose | Success |
 | --- | --- | --- | --- |
-| POST | `/api/transfer/jobs` | Submit a load or export job | `202` new, `200` idempotent replay |
+| POST | `/api/transfer/jobs` | Submit a load, export, or resync job | `202` new, `200` idempotent replay |
 | GET | `/api/transfer/jobs` | List jobs | `200` |
 | GET | `/api/transfer/jobs/{job_id}` | Job detail and task page | `200` |
 | GET | `/api/transfer/jobs/{job_id}/tasks` | Task page | `200` |
@@ -37,7 +37,7 @@ Curvine path. For example, a load of `s3://bucket/dir/sub/a.parquet` under a
 }
 ```
 
-- `kind`: `load` (default) or `export`.
+- `kind`: `load` (default), `export`, or `resync` (see below).
 - `source_path`: required UFS file/directory for load.
 - `files`: load-only explicit file list. Relative entries are resolved against
   `source_path`; empty entries and `#` comment lines are ignored.
@@ -75,6 +75,65 @@ Response:
 }
 ```
 
+## Submit a resync
+
+A resync reconciles the Curvine metadata of an `fs_mode` mount (or one subtree
+of it) with what the UFS holds: objects that exist only in the UFS get UFS-only
+metadata, and inodes whose UFS object changed are re-pointed at it. By default
+no data is copied, and a rewrite never writes back to the UFS.
+
+```json
+{
+  "kind": "resync",
+  "source_path": "/data/s3/team",
+  "dry_run": false,
+  "load": false,
+  "submitter": "clusterboard"
+}
+```
+
+- `source_path`: a Curvine path at or below an `fs_mode` mount, or the UFS path
+  it mirrors; the other end is derived from the mount. A path at the mount point
+  walks the whole mount; a path below it walks only that subtree. A bind view
+  is refused (400): it shares its source mount's UFS path and files, so resync
+  the source instead.
+- `dry_run`: plan and count without changing metadata. The job completes with no
+  tasks and the counts in `progress.message`.
+- `load`: an entry the resync creates also loads its data, with the same copy
+  and commit (temp output, rename, `overwrite=false`) a load job uses, so it is
+  cached when the job completes instead of read through on first access.
+  Rewrites stay metadata only. A dry run ignores it.
+- `files`, `overwrite` and `force` do not apply. Every submission starts a new
+  run; while one is active for the same paths a second one answers `409`.
+
+The planner walks the UFS subtree and compares every object with the Curvine
+entry at the same path. Entries already in sync are counted in
+`skipped_files`. Each entry to rewrite or create becomes one task, and so does
+each entry that needs a human (Curvine and UFS disagree on the type, the inode
+is shared by another name, an object and a `name/` prefix both exist, a
+directory cannot be listed): its task fails with the reason and is not
+retried, so the job ends `partial_success` (`failed` when nothing else needed a
+change) and the task list names the path. The worker reads the
+Curvine entry again just before it writes, and the master refuses a rewrite if
+the inode changed since. The plan summary is the job `message` while the job
+plans, e.g. `resync planned: rewrite=3 create=120 refused=1 unchanged=4000
+unflushed=0 writing=0`.
+
+The start path must name an existing UFS directory or object; a prefix with no
+children fails the job instead of creating an empty directory. Submitting for a
+`cache_mode` mount, an unmounted path, or a mismatched source/target pair is
+`400`. A resync is limited to `transfer.max_tasks_per_transfer` entries to
+change; resync subtrees for larger imports.
+
+```shell
+curl -X POST "http://transfer:9011/api/transfer/jobs" \
+  -H 'Content-Type: application/json' \
+  --data '{"kind": "resync", "source_path": "/data/s3/team", "dry_run": true}'
+```
+
+`cv mount resync <cv_path> [--dry-run] [--load] [--watch]` submits the same job over the
+transfer RPC; follow or cancel it with `cv transfer status|cancel <job_id>`.
+
 ## Progress and files
 
 `GET /api/transfer/jobs/{job_id}` returns the job and a task page. The
@@ -91,7 +150,9 @@ While `state=planning`, `total_files` and `total_size` are the number of source
 entries and bytes discovered so far, not the final plan; `message` is
 `planning transfer: discovered N files, X bytes`. They are replaced by the final
 task totals when planning completes. A newly started plan may still report zero
-until the first progress interval (1024 files or one second).
+until its first progress update. A plan that walks a directory tree updates at
+most once a second while it discovers directories or files; a file-list or
+resync plan updates every 1024 files or one second.
 
 ## Errors
 
