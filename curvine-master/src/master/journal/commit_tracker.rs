@@ -245,7 +245,9 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(35));
         assert!(matches!(err.kind(), ErrorKind::NotLeaderMaster));
         assert!(err.to_string().contains("40 ms"));
-        assert!(err.to_string().contains("not be durable"));
+        // The error must state the at-least-once contract: a timeout means the
+        // commit was not observed, not that the write is dropped.
+        assert!(err.to_string().contains("may still take effect"));
     }
 
     #[test]
