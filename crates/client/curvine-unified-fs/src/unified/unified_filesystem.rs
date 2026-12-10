@@ -257,6 +257,12 @@ impl UnifiedFileSystem {
         Ok(())
     }
 
+    /// Whether `path` is the root of `mount`: the mount point itself rather than an entry inside
+    /// the mounted tree.
+    fn is_mount_root(path: &Path, mount: &MountInfo) -> bool {
+        path.path() == mount.cv_path
+    }
+
     fn is_mount_write_rpc(rpc_code: RpcCode) -> bool {
         matches!(
             rpc_code,
@@ -1187,6 +1193,17 @@ impl UnifiedFileSystem {
                     Ok(Some(status))
                 }
 
+                // The root of a mount is a directory the mount itself describes, so its mode
+                // and owner belong to the master: chmod/chown on a mount point changes the
+                // inode the mount aliases (for a bind view, the source directory), exactly as
+                // a bind mount of a local directory does.
+                Some((_, mount)) if Self::is_mount_root(path, &mount.info) => {
+                    let status = self.cv.set_attr(path, opts).await?;
+                    Ok(Some(status))
+                }
+
+                // An entry under a mount carries the UFS object's attributes; Curvine does not
+                // own them.
                 Some(_) => Ok(None),
             }
         };
@@ -1648,6 +1665,13 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
                 Some((_, mnt)) if mnt.info.is_fs_mode() => self.cv.get_status(path).await,
 
                 Some((ufs_path, mnt)) => match self.cv.get_status(path).await {
+                    // A mount point is a directory the mount describes, not cached data: the
+                    // master holds its mode and owner (set through chmod/chown on the mount
+                    // point), while the UFS status of an object store carries none. Reading the
+                    // master here also keeps two names of a shared inode — a bind view and its
+                    // source — in agreement.
+                    Ok(status) if Self::is_mount_root(path, &mnt.info) => Ok(status),
+
                     Ok(mut v) => match self.check_cache_validity(&v, &ufs_path, &mnt).await? {
                         CacheValidity::Valid => {
                             v.apply_ufs_fields();
@@ -1759,14 +1783,17 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
 
     async fn set_attr(&self, path: &Path, opts: SetAttrOpts) -> FsResult<()> {
         let fut = async {
-            if self
-                .get_mount_checked(path, RpcCode::SetAttr)
-                .await?
-                .is_none()
-            {
-                self.cv.set_attr(path, opts).await?;
+            match self.get_mount_checked(path, RpcCode::SetAttr).await? {
+                None => {
+                    self.cv.set_attr(path, opts).await?;
+                }
+                // A mount point is a directory of the mount, so its mode and owner are the
+                // master's (see `fuse_set_attr`); other entries under a mount are the UFS's.
+                Some((_, mount)) if Self::is_mount_root(path, &mount.info) => {
+                    self.cv.set_attr(path, opts).await?;
+                }
+                Some(_) => {}
             }
-            // ignore setting attr on ufs mount paths
             Ok(())
         };
         self.track("SetAttr", path.path(), "", fut).await

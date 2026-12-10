@@ -1,0 +1,125 @@
+// Copyright 2026 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// The unified filesystem futures nest deeply; the test binary exceeds rustc's
+// default query depth without this.
+#![recursion_limit = "256"]
+
+//! chmod/chown of a mount point: a bind view aliases a source directory, and the mount point
+//! takes the mode and owner of that shared inode, materializing it when nothing has yet.
+
+use curvine_error::ErrorKind;
+use curvine_fs_api::{FileSystem, Path};
+use curvine_model::{AccessMode, MountOptionsBuilder, SetAttrOptsBuilder, WriteType};
+use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+use curvine_tests::Testing;
+use std::sync::Arc;
+
+#[test]
+fn a_bind_view_root_takes_chmod_and_chown() {
+    let testing = Testing::builder().workers(1).build().unwrap();
+    let _cluster = testing.start_cluster().unwrap();
+    let rt = Arc::new(AsyncRuntime::single());
+    let fs = testing.get_unified_fs_with_rt(rt.clone()).unwrap();
+    let ufs_base = testing.ufs_path.clone();
+
+    rt.block_on(async move {
+        let ufs_root = format!("{ufs_base}/bind-attrs");
+        std::fs::create_dir_all(format!("{ufs_root}/ds")).unwrap();
+
+        let ufs = Path::from_str(format!("file://{ufs_root}")).unwrap();
+        let source = Path::from_str("/bind-attrs").unwrap();
+        let source_opts = MountOptionsBuilder::new()
+            .write_type(WriteType::CacheMode)
+            .access_mode(AccessMode::ReadWrite)
+            .build();
+        fs.mount(&ufs, &source, source_opts).await.unwrap();
+        let source_mount = fs
+            .fs_client()
+            .get_mount_info(&source)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let view = Path::from_str("/bind-attrs-view").unwrap();
+        let view_opts = MountOptionsBuilder::new()
+            .access_mode(AccessMode::ReadWrite)
+            .build();
+        fs.bind_mount(&view, source_mount.mount_id, "ds", view_opts)
+            .await
+            .unwrap();
+
+        // The mounted subdirectory exists only in the UFS so far.
+        let source_dir = Path::from_str("/bind-attrs/ds").unwrap();
+        assert!(fs.fs_client().file_status(&source_dir).await.is_err());
+
+        // chmod/chown of the mount point, as FUSE sends it.
+        let attrs = SetAttrOptsBuilder::new()
+            .mode(0o750)
+            .owner("120964")
+            .group("120964")
+            .build();
+        let status = fs
+            .fuse_set_attr(&view, attrs)
+            .await
+            .unwrap()
+            .expect("a mount point takes setattr");
+        assert_eq!(status.mode & 0o7777, 0o750);
+        assert_eq!(status.owner, "120964");
+
+        // The mount point and its source are one inode.
+        let shared = fs.fs_client().file_status(&source_dir).await.unwrap();
+        assert_eq!(shared.id, status.id);
+        assert_eq!(shared.mode & 0o7777, 0o750);
+        assert_eq!(shared.owner, "120964");
+
+        // FUSE's getattr of the mount point reports the master's attributes: the UFS status of
+        // an object store carries no mode or owner.
+        let got = fs.get_status(&view).await.unwrap();
+        assert_eq!(got.mode & 0o7777, 0o750);
+        assert_eq!(got.owner, "120964");
+
+        // The CLI's set_attr path reaches the same inode.
+        fs.set_attr(&view, SetAttrOptsBuilder::new().mode(0o700).build())
+            .await
+            .unwrap();
+        assert_eq!(fs.get_status(&view).await.unwrap().mode & 0o7777, 0o700);
+
+        // An entry inside the mounted tree is not a mount point: its attributes stay the UFS's.
+        let inside = Path::from_str("/bind-attrs-view/a-file").unwrap();
+        let ignored = fs
+            .fuse_set_attr(&inside, SetAttrOptsBuilder::new().mode(0o600).build())
+            .await
+            .unwrap();
+        assert!(ignored.is_none());
+
+        // A read-only view still refuses the write, as a read-only mount does.
+        let read_only = Path::from_str("/bind-attrs-ro").unwrap();
+        fs.bind_mount(
+            &read_only,
+            source_mount.mount_id,
+            "ds",
+            MountOptionsBuilder::new()
+                .access_mode(AccessMode::ReadOnly)
+                .build(),
+        )
+        .await
+        .unwrap();
+        let err = fs
+            .set_attr(&read_only, SetAttrOptsBuilder::new().mode(0o700).build())
+            .await
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::ReadOnly), "{err}");
+    });
+}
