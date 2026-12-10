@@ -62,7 +62,7 @@ A rolling restart briefly shows two services; the conflict only takes effect whe
 
 Embedded transfer is a single service by construction: only the serving master schedules.
 
-The budget is not persisted. After a restart or a master failover the new controller resumes from the quotas workers still hold instead of ramping from the minimum. Limits changed at runtime and a pause are not carried over: a restarted service, and a master that starts serving, begin from the configuration file.
+The budget is not persisted. After a restart or a master failover the new controller resumes from the quotas workers still hold instead of ramping from the minimum. Limits changed at runtime (the budget range among them) and a pause are not carried over: a restarted service, and a master that starts serving, begin from the configuration file.
 
 ## Cluster size
 
@@ -101,11 +101,15 @@ cv transfer concurrency
 cv transfer concurrency --max-bandwidth 200MB/s      # leave room for other traffic
 cv transfer concurrency --max-bandwidth 0            # remove the cap
 cv transfer concurrency --max-connections 500
+cv transfer concurrency --inflight-bytes-range 256MB..16GB   # both ends of the budget range
+cv transfer concurrency --max-inflight-bytes 8GB     # the upper end alone
 cv transfer concurrency --pause                      # stop dispatching controlled tasks
 cv transfer concurrency --resume
 ```
 
-A standalone transfer service also serves `GET` and `PUT /api/transfer/concurrency` on its web port. The `PUT` body is JSON with any of `max_connections`, `max_bandwidth`, `min_stream_rate` (bytes per second), `max_inflight_bytes` and `paused`; an unknown field is an error.
+`--inflight-bytes-range` is written like the configuration key. The range that results must have `0 < min <= max`: a request that would leave it otherwise is refused and changes nothing, which includes an upper end below the low end in force. A budget outside the new range moves to its nearest end, the probe continues from there, and workers receive their new quotas at their next sync. A transfer service that does not know the option yet changes the upper end only, and `cv` reports that as an error.
+
+A standalone transfer service also serves `GET` and `PUT /api/transfer/concurrency` on its web port. The `PUT` body is JSON with any of `max_connections`, `max_bandwidth`, `min_stream_rate` (bytes per second), `min_inflight_bytes`, `max_inflight_bytes` and `paused`; an unknown field is an error.
 
 Metrics on the transfer service:
 

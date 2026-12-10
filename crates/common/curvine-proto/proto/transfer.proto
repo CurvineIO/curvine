@@ -304,7 +304,8 @@ message SyncTransferWorkerResponse {
 }
 
 // Read the cluster-wide transfer budget and, when any field is set, change
-// its limits first. Changes last until the transfer service restarts; the
+// its limits first. Changes last until the transfer service restarts (or,
+// when transfer is embedded, until another master takes over); the
 // configuration file is not rewritten.
 message TransferConcurrencyRequest {
   // 0 = unlimited.
@@ -317,6 +318,11 @@ message TransferConcurrencyRequest {
   optional int64 max_inflight_bytes = 4;
   // Stop dispatching tasks under the budget.
   optional bool paused = 5;
+  // Low end of the probed budget range. The range that results from this
+  // field and `max_inflight_bytes` (an end that is not set stays as it is)
+  // must have 0 < min <= max, or the request is refused and changes nothing.
+  // A budget outside the new range moves to its nearest end.
+  optional int64 min_inflight_bytes = 6;
 }
 
 message TransferConcurrencyResponse {

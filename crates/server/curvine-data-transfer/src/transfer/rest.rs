@@ -674,6 +674,7 @@ struct ConcurrencyUpdateBody {
     min_stream_rate: Option<u64>,
     max_inflight_bytes: Option<i64>,
     paused: Option<bool>,
+    min_inflight_bytes: Option<i64>,
 }
 
 /// Change limits of the cluster-wide budget until the service restarts.
@@ -691,6 +692,7 @@ async fn put_concurrency(
             min_stream_rate: update.min_stream_rate,
             max_inflight_bytes: update.max_inflight_bytes,
             paused: update.paused,
+            min_inflight_bytes: update.min_inflight_bytes,
         })
         .map(Json)
         .map_err(ApiError::from_fs)
@@ -1758,5 +1760,66 @@ mod tests {
         assert_ne!(retried.job_id, job);
         assert_eq!(retried.kind, "load");
         assert_eq!(retried.state, "pending");
+    }
+
+    fn budget_state() -> (Arc<crate::concurrency::ConcurrencyController>, RestState) {
+        let controller = Arc::new(crate::concurrency::ConcurrencyController::new(
+            crate::concurrency::ControllerConf::default(),
+            "controller-1",
+            std::time::Instant::now(),
+        ));
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let service = TransferService::new(store).with_concurrency(Some(controller.clone()));
+        (controller, RestState::new(service))
+    }
+
+    const MIB: i64 = 1024 * 1024;
+
+    #[tokio::test]
+    async fn put_concurrency_sets_both_ends_of_the_budget_range() {
+        let (controller, state) = budget_state();
+        let put = |body: &'static str| {
+            put_concurrency(State(state.clone()), Bytes::from_static(body.as_bytes()))
+        };
+
+        let Json(status) =
+            put(r#"{"min_inflight_bytes": 134217728, "max_inflight_bytes": 1073741824}"#)
+                .await
+                .unwrap();
+        assert_eq!(
+            (
+                status.min_inflight_bytes,
+                status.target_bytes,
+                status.max_inflight_bytes
+            ),
+            (Some(128 * MIB), Some(128 * MIB), Some(1024 * MIB))
+        );
+
+        let cases = [
+            (r#"{"min_inflight_byte": 268435456}"#, "unknown field"),
+            (
+                r#"{"min_inflight_bytes": 0}"#,
+                "min_inflight_bytes must be greater than 0",
+            ),
+            (
+                r#"{"max_inflight_bytes": 1048576, "max_connections": 9}"#,
+                "0 < min <= max",
+            ),
+        ];
+        for (body, message) in cases {
+            let err = put(body).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(err.message.contains(message), "{body}: {}", err.message);
+        }
+        let snapshot = controller.snapshot(std::time::Instant::now());
+        assert_eq!(
+            (
+                snapshot.min_bytes,
+                snapshot.target_bytes,
+                snapshot.max_bytes
+            ),
+            (128 * MIB, 128 * MIB, 1024 * MIB)
+        );
+        assert_eq!(snapshot.max_connections, 0);
     }
 }

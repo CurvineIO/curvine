@@ -440,3 +440,70 @@ fn a_budget_status_always_says_whether_the_budget_is_on() {
         assert_eq!(json["enabled"], serde_json::json!(enabled));
     }
 }
+
+const MIB: i64 = 1024 * 1024;
+
+fn range_request(min_mib: Option<i64>, max_mib: Option<i64>) -> TransferConcurrencyRequest {
+    TransferConcurrencyRequest {
+        min_inflight_bytes: min_mib.map(|mib| mib * MIB),
+        max_inflight_bytes: max_mib.map(|mib| mib * MIB),
+        ..Default::default()
+    }
+}
+
+/// Both ends of the budget range are limits like the others. A range that
+/// cannot be is refused, with everything else the request asked for.
+#[test]
+fn the_budget_range_is_changed_through_the_limits_request() {
+    let (controller, service) = service_with_budget();
+    let status = service
+        .concurrency_status(range_request(Some(128), Some(1024)))
+        .unwrap();
+    assert_eq!(
+        (
+            status.min_inflight_bytes,
+            status.target_bytes,
+            status.max_inflight_bytes
+        ),
+        (Some(128 * MIB), Some(128 * MIB), Some(1024 * MIB))
+    );
+
+    let cases = [
+        (
+            range_request(Some(0), None),
+            "min_inflight_bytes must be greater than 0",
+        ),
+        (
+            range_request(None, Some(0)),
+            "max_inflight_bytes must be greater than 0",
+        ),
+        (range_request(Some(2048), None), "0 < min <= max"),
+        // An upper end below the low end is refused, not raised to it.
+        (range_request(None, Some(64)), "0 < min <= max"),
+    ];
+    for (request, message) in cases {
+        let request = TransferConcurrencyRequest {
+            max_connections: Some(9),
+            ..request
+        };
+        let err = service.concurrency_status(request.clone()).unwrap_err();
+        assert!(
+            matches!(err, FsError::InvalidArgument(_)),
+            "{request:?}: {err}"
+        );
+        assert!(err.to_string().contains(message), "{request:?}: {err}");
+        let snapshot = controller.snapshot(Instant::now());
+        assert_eq!(
+            (snapshot.min_bytes, snapshot.max_bytes),
+            (128 * MIB, 1024 * MIB)
+        );
+        assert_eq!(snapshot.max_connections, 0);
+    }
+
+    // A service that runs no budget has no range to change, and says so.
+    let err = service_without_budget()
+        .concurrency_status(range_request(Some(128), None))
+        .unwrap_err();
+    assert!(matches!(err, FsError::InvalidArgument(_)), "{err}");
+    assert!(err.to_string().contains("is not enabled"), "{err}");
+}

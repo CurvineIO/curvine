@@ -93,19 +93,35 @@ fn a_restart_returns_to_the_configured_limits() {
     let t0 = Instant::now();
     let controller = ConcurrencyController::new(conf(), "c1", t0);
     controller.sync(usage(1, 1), t0);
-    controller.update_limits(LimitsUpdate {
-        max_connections: Some(7),
-        paused: Some(true),
-        ..LimitsUpdate::default()
-    });
+    controller
+        .update_limits(
+            LimitsUpdate {
+                max_connections: Some(7),
+                min_bytes: Some(128 * MIB),
+                max_bytes: Some(1024 * MIB),
+                paused: Some(true),
+                ..LimitsUpdate::default()
+            },
+            t0,
+        )
+        .unwrap();
     let before = controller.snapshot(t0);
     assert!(before.paused);
     assert_eq!(before.max_connections, 7);
+    assert_eq!(
+        (before.min_bytes, before.target_bytes, before.max_bytes),
+        (128 * MIB, 128 * MIB, 1024 * MIB)
+    );
 
     controller.restart(t0);
     let after = controller.snapshot(t0);
     assert!(!after.paused);
     assert_eq!(after.max_connections, 0);
+    // The range is not carried over.
+    assert_eq!(
+        (after.min_bytes, after.target_bytes, after.max_bytes),
+        (64 * MIB, 64 * MIB, 4096 * MIB)
+    );
     assert_eq!(after.workers, 0);
     // Workers must see a new controller, or it could not tell the quotas
     // it inherits from quotas it granted.
@@ -177,20 +193,30 @@ fn limits_can_change_at_runtime() {
     let t0 = Instant::now();
     let controller = ConcurrencyController::new(conf(), "c1", t0);
     controller.sync(usage(1, 1), t0);
-    controller.update_limits(LimitsUpdate {
-        paused: Some(true),
-        max_connections: Some(10),
-        ..LimitsUpdate::default()
-    });
+    controller
+        .update_limits(
+            LimitsUpdate {
+                paused: Some(true),
+                max_connections: Some(10),
+                ..LimitsUpdate::default()
+            },
+            t0,
+        )
+        .unwrap();
     assert_eq!(
         dispatch(&controller, &[1], price(1), t0),
         Dispatch::Blocked(BlockReason::Paused)
     );
     assert_eq!(controller.sync(usage(1, 2), t0).quota_streams, 10);
-    controller.update_limits(LimitsUpdate {
-        paused: Some(false),
-        ..LimitsUpdate::default()
-    });
+    controller
+        .update_limits(
+            LimitsUpdate {
+                paused: Some(false),
+                ..LimitsUpdate::default()
+            },
+            t0,
+        )
+        .unwrap();
     assert_eq!(
         dispatch(&controller, &[1], price(1), t0),
         Dispatch::Worker(1)

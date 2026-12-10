@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use comfy_table::{presets::ASCII_MARKDOWN, Table};
+use curvine_config::TransferConcurrencyConf;
 use curvine_core_error::{err_box, CommonResult};
 use curvine_model::{TransferKind, TransferState};
 use curvine_proto::{
@@ -193,7 +194,12 @@ pub struct TransferConcurrencyCommand {
     #[arg(long)]
     min_stream_rate: Option<String>,
 
-    /// Upper end of the probed in-flight budget, such as 8GB
+    /// Range the in-flight budget is probed in, written as in the
+    /// configuration file, such as 64MB..64GB
+    #[arg(long, conflicts_with = "max_inflight_bytes")]
+    inflight_bytes_range: Option<String>,
+
+    /// Upper end of that range alone, such as 8GB
     #[arg(long)]
     max_inflight_bytes: Option<String>,
 
@@ -383,8 +389,21 @@ fn parse_rate(option: &str, value: &str) -> CommonResult<u64> {
 }
 
 impl TransferConcurrencyCommand {
-    async fn execute(&self, client: TransferClient) -> CommonResult<()> {
-        let request = TransferConcurrencyRequest {
+    /// The limits the options ask to change; none without options.
+    fn request(&self) -> CommonResult<TransferConcurrencyRequest> {
+        let range = match self.inflight_bytes_range.as_deref() {
+            Some(value) => match TransferConcurrencyConf::parse_inflight_bytes_range(value) {
+                Ok(range) => Some(range),
+                Err(err) => return err_box!("Invalid --inflight-bytes-range {}: {}", value, err),
+            },
+            None => None,
+        };
+        let max_inflight_bytes = self
+            .max_inflight_bytes
+            .as_deref()
+            .map(|value| parse_rate("--max-inflight-bytes", value).map(|bytes| bytes as i64))
+            .transpose()?;
+        Ok(TransferConcurrencyRequest {
             max_connections: self.max_connections,
             max_bandwidth: self
                 .max_bandwidth
@@ -396,21 +415,42 @@ impl TransferConcurrencyCommand {
                 .as_deref()
                 .map(|value| parse_rate("--min-stream-rate", value))
                 .transpose()?,
-            max_inflight_bytes: self
-                .max_inflight_bytes
-                .as_deref()
-                .map(|value| parse_rate("--max-inflight-bytes", value).map(|bytes| bytes as i64))
-                .transpose()?,
+            min_inflight_bytes: range.map(|(min_bytes, _)| min_bytes),
+            max_inflight_bytes: range.map(|(_, max_bytes)| max_bytes).or(max_inflight_bytes),
             paused: match (self.pause, self.resume) {
                 (true, _) => Some(true),
                 (_, true) => Some(false),
                 _ => None,
             },
-        };
-        let response = handle_rpc_result(client.concurrency(request)).await;
-        println!("{}", render_concurrency(self.format, &response)?);
-        Ok(())
+        })
     }
+
+    async fn execute(&self, client: TransferClient) -> CommonResult<()> {
+        let request = self.request()?;
+        let response = handle_rpc_result(client.concurrency(request.clone())).await;
+        println!("{}", render_concurrency(self.format, &response)?);
+        check_low_end_applied(&request, &response)
+    }
+}
+
+/// A transfer service that does not know `min_inflight_bytes` yet skips the
+/// field and changes the upper end alone. Its answer carries the range in
+/// force, which tells.
+fn check_low_end_applied(
+    request: &TransferConcurrencyRequest,
+    status: &TransferConcurrencyResponse,
+) -> CommonResult<()> {
+    let Some(asked) = request.min_inflight_bytes else {
+        return Ok(());
+    };
+    if status.min_inflight_bytes == Some(asked) {
+        return Ok(());
+    }
+    err_box!(
+        "The low end of the budget range is {} bytes, not the {} asked for. A transfer service older than this cv changes the upper end alone",
+        status.min_inflight_bytes.unwrap_or(0),
+        asked
+    )
 }
 
 /// What `cv transfer concurrency` prints for the service's answer. `enabled`
@@ -1048,5 +1088,67 @@ mod tests {
         let json = render_concurrency(OutputFormat::Json, &answer(Some(false))).unwrap();
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(json["enabled"], serde_json::json!(false));
+    }
+
+    fn concurrency(args: &[&str]) -> Result<TransferConcurrencyCommand, clap::Error> {
+        TransferConcurrencyCommand::try_parse_from(
+            std::iter::once("concurrency").chain(args.iter().copied()),
+        )
+    }
+
+    #[test]
+    fn the_budget_range_is_given_as_in_the_configuration_file() {
+        let request = |args: &[&str]| concurrency(args).unwrap().request();
+        let range = |request: TransferConcurrencyRequest| {
+            (request.min_inflight_bytes, request.max_inflight_bytes)
+        };
+
+        let both = request(&["--inflight-bytes-range", "64MB..8GB"]).unwrap();
+        assert_eq!(range(both), (Some(64 << 20), Some(8 << 30)));
+        // The upper end alone keeps its option, and leaves the low end out.
+        let upper = request(&["--max-inflight-bytes", "8GB"]).unwrap();
+        assert_eq!(range(upper), (None, Some(8 << 30)));
+        // Without options nothing is changed.
+        assert_eq!(request(&[]).unwrap(), TransferConcurrencyRequest::default());
+
+        // Two options for the upper end do not go together.
+        let two = [
+            "--inflight-bytes-range",
+            "64MB..8GB",
+            "--max-inflight-bytes",
+            "8GB",
+        ];
+        assert!(concurrency(&two).is_err());
+        for bad in ["8GB", "8GB..64MB", "0..8GB", "64MB..lots"] {
+            let err = request(&["--inflight-bytes-range", bad]).unwrap_err();
+            assert!(err.to_string().contains("--inflight-bytes-range"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_service_that_skipped_the_low_end_is_reported() {
+        let asked = TransferConcurrencyRequest {
+            min_inflight_bytes: Some(128 << 20),
+            max_inflight_bytes: Some(8 << 30),
+            ..Default::default()
+        };
+        let answer = |min_inflight_bytes| TransferConcurrencyResponse {
+            enabled: Some(true),
+            min_inflight_bytes,
+            max_inflight_bytes: Some(8 << 30),
+            ..Default::default()
+        };
+        assert!(check_low_end_applied(&asked, &answer(Some(128 << 20))).is_ok());
+        // An older service changed the upper end and left the low end.
+        for unchanged in [Some(64 << 20), None] {
+            let err = check_low_end_applied(&asked, &answer(unchanged)).unwrap_err();
+            assert!(err.to_string().contains("older than this cv"), "{err}");
+        }
+        // Nothing was asked of the low end: any answer will do.
+        let upper_only = TransferConcurrencyRequest {
+            max_inflight_bytes: Some(8 << 30),
+            ..Default::default()
+        };
+        assert!(check_low_end_applied(&upper_only, &answer(Some(64 << 20))).is_ok());
     }
 }

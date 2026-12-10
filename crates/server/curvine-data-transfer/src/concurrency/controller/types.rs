@@ -16,6 +16,7 @@
 //! callers: worker reports and grants, dispatch verdicts, limits, the snapshot.
 
 use curvine_config::ClusterConf;
+use std::fmt;
 use std::time::Duration;
 
 /// Stream quota meaning "no connection limit".
@@ -151,14 +152,39 @@ pub enum Dispatch {
     Blocked(BlockReason),
 }
 
-/// Limits an operator may change while the controller runs.
+/// Limits an operator may change while the controller runs. `None` leaves
+/// a limit as it is.
 #[derive(Debug, Clone, Default)]
 pub struct LimitsUpdate {
     pub max_connections: Option<i64>,
     pub max_bandwidth: Option<u64>,
     pub min_stream_rate: Option<u64>,
+    /// Upper end of the budget range.
     pub max_bytes: Option<i64>,
     pub paused: Option<bool>,
+    /// Low end of the budget range.
+    pub min_bytes: Option<i64>,
+}
+
+/// Why the controller refused what an operator asked for. Nothing was changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The update would leave the budget range without `0 < min <= max`.
+    Range { min_bytes: i64, max_bytes: i64 },
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Range {
+                min_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "the budget range would be {min_bytes}..{max_bytes} bytes; it must have 0 < min <= max"
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

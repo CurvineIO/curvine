@@ -15,13 +15,28 @@
 //! The operator's side: limits changed at runtime and the snapshot behind
 //! the metrics, the REST endpoint and the CLI.
 
-use super::types::{ControllerSnapshot, LimitsUpdate, UNLIMITED_STREAMS};
-use super::ConcurrencyController;
+use super::types::{ControllerSnapshot, LimitsUpdate, Refused, UNLIMITED_STREAMS};
+use super::{ConcurrencyController, State};
 use std::time::Instant;
 
 impl ConcurrencyController {
-    pub fn update_limits(&self, update: LimitsUpdate) {
+    /// Change limits until the service restarts. A budget range that would
+    /// not have `0 < min <= max` is refused before anything is applied. A
+    /// budget outside the new range moves to its nearest end.
+    pub fn update_limits(&self, update: LimitsUpdate, now: Instant) -> Result<(), Refused> {
         let mut state = self.state.lock();
+        let old_range = (state.conf.min_bytes, state.conf.max_bytes);
+        let (min_bytes, max_bytes) = (
+            update.min_bytes.unwrap_or(old_range.0),
+            update.max_bytes.unwrap_or(old_range.1),
+        );
+        let range_changes = (min_bytes, max_bytes) != old_range;
+        if range_changes && (min_bytes <= 0 || max_bytes < min_bytes) {
+            return Err(Refused::Range {
+                min_bytes,
+                max_bytes,
+            });
+        }
         if let Some(value) = update.max_connections {
             state.conf.max_connections = value.max(0);
             state.conn_backoff = None;
@@ -32,18 +47,23 @@ impl ConcurrencyController {
         if let Some(value) = update.min_stream_rate {
             state.conf.min_stream_rate = value;
         }
-        if let Some(value) = update.max_bytes {
-            let max_bytes = value.max(state.conf.min_bytes);
+        if range_changes {
+            // Everything that reads an end of the range reads it from here:
+            // the floor of a cut, the bounds of a budget resumed from what
+            // workers hold, the snapshot. A budget that is still being
+            // resumed goes on being resumed, inside the new range.
+            state.conf.min_bytes = min_bytes;
             state.conf.max_bytes = max_bytes;
-            let min_bytes = state.conf.min_bytes;
             state.prober.set_range(min_bytes, max_bytes);
-            if state.target > max_bytes {
-                state.set_target(max_bytes);
+            let target = state.target.clamp(min_bytes, max_bytes);
+            if target != state.target {
+                state.jump_to(target, now);
             }
         }
         if let Some(value) = update.paused {
             state.paused = value;
         }
+        Ok(())
     }
 
     pub fn snapshot(&self, now: Instant) -> ControllerSnapshot {
@@ -80,5 +100,23 @@ impl ConcurrencyController {
             congestion_errors: state.congestion_errors,
             dispatch_blocked_budget: state.dispatch_blocked_budget,
         }
+    }
+}
+
+impl State {
+    /// The operator moved the budget by moving the range past it. As after
+    /// a congestion cut, the probe starts over from the
+    /// new budget and the window is measured afresh: goodput and peaks
+    /// counted under the old budget would be judged against the new one.
+    /// The next sync recomputes the quotas, however recently they were.
+    ///
+    /// What the guard rails know stays: retried requests counted so far,
+    /// the hold after a cut, the connection back-off and the budget at which
+    /// goodput reached the bandwidth cap are about the egress, not about
+    /// where the probe was, and the next window corrects that last one.
+    fn jump_to(&mut self, target: i64, now: Instant) {
+        self.set_target(target);
+        self.restart_window(now);
+        self.allocated_at = None;
     }
 }

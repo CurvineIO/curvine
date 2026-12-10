@@ -217,5 +217,30 @@ fn loads_run_under_the_cluster_wide_budget() {
             .await
             .unwrap();
         assert_eq!(updated.max_connections, Some(7));
+
+        // So do both ends of the budget range, which started as 2MB..2MB.
+        let megabyte = 1024 * 1024;
+        let widened = transfer
+            .concurrency(TransferConcurrencyRequest {
+                min_inflight_bytes: Some(megabyte),
+                max_inflight_bytes: Some(8 * megabyte),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(widened.min_inflight_bytes, Some(megabyte));
+        assert_eq!(widened.max_inflight_bytes, Some(8 * megabyte));
+        assert_eq!(widened.target_bytes, Some(FILE_LEN as i64));
+        let impossible = transfer
+            .concurrency(TransferConcurrencyRequest {
+                min_inflight_bytes: Some(16 * megabyte),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            impossible.to_string().contains("0 < min <= max"),
+            "{impossible}"
+        );
     });
 }

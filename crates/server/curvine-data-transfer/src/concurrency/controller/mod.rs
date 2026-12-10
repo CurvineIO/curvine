@@ -43,8 +43,8 @@ mod types;
 mod window;
 
 pub use self::types::{
-    BlockReason, ControllerConf, ControllerSnapshot, Dispatch, Grant, LimitsUpdate, TaskPrice,
-    WorkerUsage, UNLIMITED_STREAMS,
+    BlockReason, ControllerConf, ControllerSnapshot, Dispatch, Grant, LimitsUpdate, Refused,
+    TaskPrice, WorkerUsage, UNLIMITED_STREAMS,
 };
 
 use self::allocation::{split_in_units, Claim};
