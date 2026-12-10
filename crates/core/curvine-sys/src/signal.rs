@@ -127,9 +127,10 @@ impl SignalWatch {
     /// conservative action. Each `recv` is cancel safe and the streams stay owned
     /// by the watch, so dropping this future loses nothing.
     ///
-    /// Infallible on purpose: `Signal::recv` reports a closed process-global
-    /// driver as `None` rather than an error, and the `_` patterns turn that into
-    /// a termination, so there is no failure a caller could handle.
+    /// Infallible by construction: `Signal::recv` wraps `RxFuture::recv` and
+    /// always returns `Some(())`, so the select has no error case for a caller to
+    /// act on. Tokio documents the `Option` as accidentally exposed and says it
+    /// never yields `None` (`tokio-1.54.1/src/signal/unix.rs`, `Signal::recv`).
     pub async fn next(&mut self) -> SignalEvent {
         tokio::select! {
             biased;
