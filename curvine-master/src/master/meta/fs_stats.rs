@@ -18,6 +18,12 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 /// File system statistics tracker for maintaining real-time counts
 /// of files and directories without expensive traversal operations.
+///
+/// The instance-local atomics are the authoritative source for `counts()`;
+/// the `inode_*_num` Prometheus gauges are the exported mirror kept in
+/// sync by `apply`. Production constructs exactly one instance per
+/// master, so the two always agree there; independent instances (tests)
+/// stay isolated from the shared gauges.
 #[derive(Debug)]
 pub struct FileSystemStats {
     metrics: &'static MasterMetrics,
@@ -35,28 +41,36 @@ impl FileSystemStats {
     }
 
     pub fn increment_file_count(&self) {
-        self.file_count.fetch_add(1, Ordering::Relaxed);
-        self.metrics.inode_file_num.inc();
+        self.apply(1, 0);
     }
 
     pub fn increment_dir_count(&self) {
-        self.dir_count.fetch_add(1, Ordering::Relaxed);
-        self.metrics.inode_dir_num.inc()
+        self.apply(0, 1);
     }
 
     pub fn decrement_file_count(&self) {
-        self.file_count.fetch_sub(1, Ordering::Relaxed);
-        self.metrics.inode_file_num.dec();
+        self.apply(-1, 0);
     }
 
     pub fn add_file_count(&self, count: i64) {
-        self.file_count.fetch_add(count, Ordering::Relaxed);
-        self.metrics.inode_file_num.add(count);
+        self.apply(count, 0);
     }
 
     pub fn add_dir_count(&self, count: i64) {
-        self.dir_count.fetch_add(count, Ordering::Relaxed);
-        self.metrics.inode_dir_num.add(count)
+        self.apply(0, count);
+    }
+
+    /// Single funnel for all counter mutators so the instance-local
+    /// atomics and the exported gauges can never diverge.
+    fn apply(&self, delta_file: i64, delta_dir: i64) {
+        if delta_file != 0 {
+            self.file_count.fetch_add(delta_file, Ordering::Relaxed);
+            self.metrics.inode_file_num.add(delta_file);
+        }
+        if delta_dir != 0 {
+            self.dir_count.fetch_add(delta_dir, Ordering::Relaxed);
+            self.metrics.inode_dir_num.add(delta_dir);
+        }
     }
 
     pub fn counts(&self) -> (i64, i64) {
@@ -66,6 +80,9 @@ impl FileSystemStats {
         )
     }
 
+    /// Overwrite both counts. Only sound when no inode mutation can
+    /// interleave (bootstrap tree scans); the isolation test relies on it
+    /// to prove per-instance independence.
     pub fn set_counts(&self, file_count: i64, dir_count: i64) {
         self.file_count.store(file_count, Ordering::Relaxed);
         self.dir_count.store(dir_count, Ordering::Relaxed);
