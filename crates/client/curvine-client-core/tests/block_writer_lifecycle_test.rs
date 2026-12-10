@@ -710,21 +710,63 @@ fn three_replica_write_survives_one_failed_worker_and_commits_two() {
         );
 
         // Surviving w1 & w2 connections returned to pool; failed w3 did not.
+        // Background best-effort Cancel opens a fresh connection on w3 to
+        // reclaim its partial Writing replica.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !observed_connections(&obs3, RequestStatus::Cancel).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("evicted fresh replica must receive async best-effort Cancel");
+
         let mut next1 = BlockWriterRemote::new(&ctx, TestEnv::block(0), w1, 0, 64)
             .await
             .unwrap();
         let mut next2 = BlockWriterRemote::new(&ctx, TestEnv::block(0), w2, 0, 64)
             .await
             .unwrap();
-        let mut next3 = BlockWriterRemote::new(&ctx, TestEnv::block(0), w3, 0, 64)
-            .await
-            .unwrap();
         assert_eq!(observed_connections(&obs1, RequestStatus::Open), [0, 0]);
         assert_eq!(observed_connections(&obs2, RequestStatus::Open), [0, 0]);
         assert_eq!(observed_connections(&obs3, RequestStatus::Open), [0, 1]);
+        assert_eq!(observed_connections(&obs3, RequestStatus::Cancel), [1]);
         next1.cancel().await.unwrap();
         next2.cancel().await.unwrap();
-        next3.cancel().await.unwrap();
+    });
+}
+
+#[test]
+fn three_replica_open_degrades_when_one_worker_fails() {
+    let (w1, _obs1) = spawn_mock_worker(61, None);
+    let (w2, _obs2) = spawn_mock_worker(62, Some(RequestStatus::Open));
+    let (w3, _obs3) = spawn_mock_worker(63, None);
+    let ctx = remote_test_context();
+
+    ctx.clone_runtime().block_on(async {
+        let block = ExtendedBlock::new(105, 0, StorageType::Disk, FileType::File);
+        let locate = LocatedBlock::new(block, vec![w1.clone(), w2.clone(), w3.clone()]);
+        let mut writer = BlockWriter::new(ctx.clone(), locate, 0, 64).await.unwrap();
+        assert!(ctx.is_failed_worker(&w2));
+        assert!(!ctx.is_failed_worker(&w1));
+        assert!(!ctx.is_failed_worker(&w3));
+
+        writer
+            .write(DataSlice::from_str("open-degrade"))
+            .await
+            .unwrap();
+        let commit = writer.complete().await.unwrap();
+        let committed_ids: Vec<u32> = commit.locations.iter().map(|l| l.worker_id).collect();
+        assert_eq!(committed_ids, vec![61, 63]);
+
+        // Committed reopen must still fail when any replica fails to open.
+        let committed = ExtendedBlock::new(106, 64, StorageType::Disk, FileType::File);
+        let locate_committed = LocatedBlock::new(committed, vec![w1, w2, w3]);
+        assert!(BlockWriter::new(ctx.clone(), locate_committed, 0, 64)
+            .await
+            .is_err());
     });
 }
 

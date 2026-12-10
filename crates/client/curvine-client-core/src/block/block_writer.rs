@@ -99,42 +99,71 @@ where
     finish_all_cancellations(futures).await
 }
 
-// Opens one replica at a time. If a later replica fails to open and
-// `cancel_on_failure` is set, the adapters already opened in this round are
-// cancelled best-effort and the original open error is returned. `open` is
-// injectable for tests.
-async fn open_all<T, F, Fut>(
+// Opens each replica in `0..num_replicas`.
+//
+// When `allow_degrade` is true, individual open failures are reported via
+// `on_failure` and skipped as long as at least one replica opens; if all
+// replicas fail, the first open error is returned.
+//
+// When `allow_degrade` is false and a replica fails to open, any adapters
+// already opened in this round are cancelled best-effort when `cancel_on_failure`
+// is set, and the original open error is returned.
+async fn open_all<T, F, Fut, OnFail>(
     num_replicas: usize,
     cancel_on_failure: bool,
+    allow_degrade: bool,
     mut open: F,
+    mut on_failure: OnFail,
 ) -> FsResult<Vec<T>>
 where
     F: FnMut(usize) -> Fut,
     Fut: std::future::Future<Output = FsResult<T>>,
     T: OpenedAdapter,
+    OnFail: FnMut(usize, &FsError),
 {
     let mut inners = Vec::with_capacity(num_replicas);
+    let mut first_err: Option<FsError> = None;
+
     for idx in 0..num_replicas {
         match open(idx).await {
             Ok(adapter) => inners.push(adapter),
             Err(e) => {
-                // Partial open failure: best-effort cancel the replicas opened
-                // in this round so worker-side write state is reclaimed.
-                // Cancellation errors are logged only; the original open
-                // error remains the primary error returned to the caller.
-                if cancel_on_failure {
-                    if let Err(cancel_err) = cancel_opened(&mut inners).await {
-                        warn!(
-                            "failed to cancel {} replicas opened before open failure: {}",
-                            inners.len(),
-                            cancel_err
-                        );
+                on_failure(idx, &e);
+                if !allow_degrade {
+                    // Partial open failure: best-effort cancel the replicas opened
+                    // in this round so worker-side write state is reclaimed.
+                    // Cancellation errors are logged only; the original open
+                    // error remains the primary error returned to the caller.
+                    if cancel_on_failure {
+                        if let Err(cancel_err) = cancel_opened(&mut inners).await {
+                            warn!(
+                                "failed to cancel {} replicas opened before open failure: {}",
+                                inners.len(),
+                                cancel_err
+                            );
+                        }
                     }
+                    return Err(e);
                 }
-                return Err(e);
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
             }
         }
     }
+
+    if inners.is_empty() {
+        return Err(first_err.unwrap_or_else(|| FsError::common("No available replica writer")));
+    }
+
+    if let Some(err) = first_err {
+        warn!(
+            "degrading block write pipeline on open: replica open failed ({}), {} surviving replica(s) remain",
+            err,
+            inners.len()
+        );
+    }
+
     Ok(inners)
 }
 
@@ -420,20 +449,22 @@ impl BlockWriter {
 
         let is_fresh = rollback_on_failure(&locate.block, pos);
         let allow_degrade = is_fresh && locate.locs.len() >= 2;
-        let inners = open_all(locate.locs.len(), is_fresh, |idx| {
-            let fs_context = fs_context.clone();
-            let locate = &locate;
-            async move {
-                let addr = &locate.locs[idx];
-                match WriterAdapter::new(fs_context.clone(), locate, addr, pos, block_size).await {
-                    Ok(adapter) => Ok(adapter),
-                    Err(e) => {
-                        fs_context.add_failed_worker(addr);
-                        Err(e)
-                    }
+        let inners = open_all(
+            locate.locs.len(),
+            is_fresh,
+            allow_degrade,
+            |idx| {
+                let fs_context = fs_context.clone();
+                let locate = &locate;
+                async move {
+                    let addr = &locate.locs[idx];
+                    WriterAdapter::new(fs_context, locate, addr, pos, block_size).await
                 }
-            }
-        })
+            },
+            |idx, _| {
+                fs_context.add_failed_worker(&locate.locs[idx]);
+            },
+        )
         .await?;
 
         let writer = Self {
@@ -457,6 +488,59 @@ impl BlockWriter {
         Ok(())
     }
 
+    /// Best-effort async Cancel on a fresh connection for an evicted fresh replica
+    /// so its partial `Writing` block on the worker can be reclaimed without
+    /// blocking the write pipeline.
+    fn spawn_best_effort_cancel(&self, addr: WorkerAddress) {
+        let fs_context = self.fs_context.clone();
+        let block = self.locate.block.clone();
+        let block_size = self.block_size;
+        let rt = fs_context.clone_runtime();
+        rt.spawn(async move {
+            let cancel_fut = async {
+                let mut writer =
+                    BlockWriterRemote::new(&fs_context, block, addr.clone(), 0, block_size).await?;
+                writer.cancel().await
+            };
+            match tokio::time::timeout(std::time::Duration::from_secs(5), cancel_fut).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(
+                        "best-effort cancel for evicted replica {} failed: {}",
+                        addr, e
+                    );
+                }
+                Err(_) => {
+                    warn!("best-effort cancel for evicted replica {} timed out", addr);
+                }
+            }
+        });
+    }
+
+    fn reconcile_op(&mut self, results: Vec<FsResult<()>>, op_name: &str) -> FsResult<()> {
+        let mut evicted = Vec::new();
+        let fs_context = &self.fs_context;
+        let res = reconcile_replicas(
+            &mut self.inners,
+            results,
+            self.allow_degrade,
+            op_name,
+            |addr, _| {
+                fs_context.add_failed_worker(addr);
+                evicted.push(addr.clone());
+            },
+        );
+        if self.allow_degrade {
+            for addr in evicted {
+                self.spawn_best_effort_cancel(addr);
+            }
+        }
+        if let Err(ref e) = res {
+            self.fatal_err = Some(e.to_string());
+        }
+        res
+    }
+
     pub async fn write(&mut self, chunk: DataSlice) -> FsResult<()> {
         self.check_usable("write")?;
         let chunk = chunk.freeze();
@@ -473,18 +557,7 @@ impl BlockWriter {
         cancel_latch.disarm();
         drop(inflight);
         metrics.write_backend_us.observe(started.used_us() as f64);
-        let fs_context = &self.fs_context;
-        let res = reconcile_replicas(
-            &mut self.inners,
-            results,
-            self.allow_degrade,
-            "write",
-            |addr, _| fs_context.add_failed_worker(addr),
-        );
-        if let Err(ref e) = res {
-            self.fatal_err = Some(e.to_string());
-        }
-        res
+        self.reconcile_op(results, "write")
     }
 
     pub(crate) async fn write_group(&mut self, chunks: Vec<DataSlice>, bytes: i64) -> FsResult<()> {
@@ -527,18 +600,7 @@ impl BlockWriter {
         let cancel_latch = CancelLatch::new(&mut self.fatal_err, "flush");
         let results = join_all(self.inners.iter_mut().map(WriterAdapter::flush)).await;
         cancel_latch.disarm();
-        let fs_context = &self.fs_context;
-        let res = reconcile_replicas(
-            &mut self.inners,
-            results,
-            self.allow_degrade,
-            "flush",
-            |addr, _| fs_context.add_failed_worker(addr),
-        );
-        if let Err(ref e) = res {
-            self.fatal_err = Some(e.to_string());
-        }
-        res
+        self.reconcile_op(results, "flush")
     }
 
     pub async fn complete(&mut self) -> FsResult<CommitBlock> {
@@ -546,18 +608,7 @@ impl BlockWriter {
         let cancel_latch = CancelLatch::new(&mut self.fatal_err, "complete");
         let results = join_all(self.inners.iter_mut().map(WriterAdapter::complete)).await;
         cancel_latch.disarm();
-        let fs_context = &self.fs_context;
-        let res = reconcile_replicas(
-            &mut self.inners,
-            results,
-            self.allow_degrade,
-            "complete",
-            |addr, _| fs_context.add_failed_worker(addr),
-        );
-        if let Err(e) = res {
-            self.fatal_err = Some(e.to_string());
-            return Err(e);
-        }
+        self.reconcile_op(results, "complete")?;
         Ok(self.to_commit_block())
     }
 
@@ -607,18 +658,7 @@ impl BlockWriter {
         let cancel_latch = CancelLatch::new(&mut self.fatal_err, "seek");
         let results = join_all(self.inners.iter_mut().map(|writer| writer.seek(pos))).await;
         cancel_latch.disarm();
-        let fs_context = &self.fs_context;
-        let res = reconcile_replicas(
-            &mut self.inners,
-            results,
-            self.allow_degrade,
-            "seek",
-            |addr, _| fs_context.add_failed_worker(addr),
-        );
-        if let Err(ref e) = res {
-            self.fatal_err = Some(e.to_string());
-        }
-        res
+        self.reconcile_op(results, "seek")
     }
 
     pub fn to_commit_block(&self) -> CommitBlock {
@@ -750,18 +790,24 @@ mod tests {
         // error of replica 1 must be returned.
         let script = vec![(false, false), (true, false)]; // (fail_open, fail_cancel)
 
-        let err = open_all(2, true, |idx| {
-            let script = script.clone();
-            let calls = calls.clone();
-            async move {
-                let (fail_open, fail_cancel) = script[idx];
-                if fail_open {
-                    Err(FsError::common("injected open failure"))
-                } else {
-                    Ok(ScriptedWriter::new(calls, fail_cancel, idx as u32))
+        let err = open_all(
+            2,
+            true,
+            false,
+            |idx| {
+                let script = script.clone();
+                let calls = calls.clone();
+                async move {
+                    let (fail_open, fail_cancel) = script[idx];
+                    if fail_open {
+                        Err(FsError::common("injected open failure"))
+                    } else {
+                        Ok(ScriptedWriter::new(calls, fail_cancel, idx as u32))
+                    }
                 }
-            }
-        })
+            },
+            |_, _| {},
+        )
         .await;
 
         assert!(err.is_err());
@@ -784,18 +830,24 @@ mod tests {
         // open. The caller must still get the original open error of replica 1.
         let script = vec![(false, true), (true, false)];
 
-        let err = open_all(2, true, |idx| {
-            let script = script.clone();
-            let calls = calls.clone();
-            async move {
-                let (fail_open, fail_cancel) = script[idx];
-                if fail_open {
-                    Err(FsError::common("injected open failure"))
-                } else {
-                    Ok(ScriptedWriter::new(calls, fail_cancel, idx as u32))
+        let err = open_all(
+            2,
+            true,
+            false,
+            |idx| {
+                let script = script.clone();
+                let calls = calls.clone();
+                async move {
+                    let (fail_open, fail_cancel) = script[idx];
+                    if fail_open {
+                        Err(FsError::common("injected open failure"))
+                    } else {
+                        Ok(ScriptedWriter::new(calls, fail_cancel, idx as u32))
+                    }
                 }
-            }
-        })
+            },
+            |_, _| {},
+        )
         .await;
 
         assert!(err.is_err());
@@ -815,10 +867,16 @@ mod tests {
     async fn successful_open_never_cancels_any_adapter() {
         let calls = Arc::new(AtomicUsize::new(0));
 
-        let inners = open_all(3, true, |idx| {
-            let calls = calls.clone();
-            async move { Ok(ScriptedWriter::new(calls, false, idx as u32)) }
-        })
+        let inners = open_all(
+            3,
+            true,
+            true,
+            |idx| {
+                let calls = calls.clone();
+                async move { Ok(ScriptedWriter::new(calls, false, idx as u32)) }
+            },
+            |_, _| {},
+        )
         .await
         .unwrap();
 
@@ -828,6 +886,72 @@ mod tests {
             0,
             "no cancellation when all replicas open successfully"
         );
+    }
+
+    #[tokio::test]
+    async fn open_all_degrades_on_single_failure_when_allowed() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let failed_indices = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let script = vec![false, true, false];
+
+        let inners = open_all(
+            3,
+            true,
+            true,
+            |idx| {
+                let script = script.clone();
+                let calls = calls.clone();
+                async move {
+                    if script[idx] {
+                        Err(FsError::common("injected open failure"))
+                    } else {
+                        Ok(ScriptedWriter::new(calls, false, idx as u32))
+                    }
+                }
+            },
+            |idx, _| {
+                failed_indices.lock().unwrap().push(idx);
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(inners.len(), 2);
+        assert_eq!(
+            inners.iter().map(|w| w.worker_id).collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        assert_eq!(*failed_indices.lock().unwrap(), vec![1]);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "surviving replicas must not be cancelled when open degrades"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_all_fails_when_all_replicas_fail_even_when_degrade_allowed() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let failed_indices = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let err =
+            open_all(
+                2,
+                true,
+                true,
+                |idx| async move {
+                    Err::<ScriptedWriter, _>(FsError::common(format!("open err {idx}")))
+                },
+                |idx, _| {
+                    failed_indices.lock().unwrap().push(idx);
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("open err 0"));
+        assert_eq!(*failed_indices.lock().unwrap(), vec![0, 1]);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
