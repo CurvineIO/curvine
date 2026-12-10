@@ -24,22 +24,7 @@ pub use mount_table::MountTable;
 /// Lives in the mount module (not the web layer) so `mount_http` and
 /// `mount_manager` share one spelling without a web <-> domain import cycle.
 pub(crate) fn normalize_cv_path(raw: &str) -> Result<String, String> {
-    if !raw.starts_with('/') && !raw.is_empty() {
-        return Err(format!("Curvine path must be absolute: {raw}"));
-    }
-    let mut parts = Vec::new();
-    for part in raw.split('/') {
-        match part {
-            "" => {}
-            "." | ".." => return Err(format!("path must not contain '{part}'")),
-            part => parts.push(part),
-        }
-    }
-    if parts.is_empty() {
-        Ok("/".to_string())
-    } else {
-        Ok(format!("/{}", parts.join("/")))
-    }
+    curvine_model::normalize_mount_cv_path(raw)
 }
 
 #[cfg(test)]

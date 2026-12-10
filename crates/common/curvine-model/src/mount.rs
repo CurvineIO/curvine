@@ -167,6 +167,15 @@ pub struct MountInfo {
     /// workers. The persisted codec and proto carry `bind_of` independently.
     #[serde(skip)]
     pub bind_of: Option<u32>,
+    /// Path of the viewed directory relative to the source mount root, with no
+    /// leading or trailing slash. `None` for a normal mount and for a view of
+    /// the source root. The view's `ufs_path` is already the resolved UFS
+    /// subdirectory (`source.ufs_path + bind_sub_path`), so path conversion
+    /// still maps a view path onto the source inode tree with one prefix
+    /// replacement. Like `bind_of`, this stays out of the serde/bincode layout
+    /// and travels in the persisted codec and proto.
+    #[serde(skip)]
+    pub bind_sub_path: Option<String>,
 }
 
 /// Extension tag for the optional `bind_of` tail on a persisted `MountInfo`.
@@ -177,6 +186,11 @@ pub struct MountInfo {
 /// mount tables. A bind record is rejected loudly by an older binary (trailing
 /// bytes), which is the intended fail-closed behavior.
 const MOUNT_BIND_EXT: u8 = 0xB1;
+
+/// Extension tag for the optional sub-path tail that follows `MOUNT_BIND_EXT`.
+/// A root view keeps the pre-sub-path bytes unchanged; only a view of a
+/// directory below the source mount carries this extension.
+const MOUNT_BIND_SUB_EXT: u8 = 0xB2;
 
 impl Encode for MountInfo {
     #[inline(always)]
@@ -199,6 +213,13 @@ impl Encode for MountInfo {
         if let Some(bind_of) = self.bind_of {
             writer.put_u8(MOUNT_BIND_EXT)?;
             writer.put_u32(bind_of)?;
+            // A root view encodes exactly the pre-sub-path bytes. An empty
+            // string is treated as the root so a caller that normalizes late
+            // cannot produce a needlessly extended record.
+            if let Some(sub_path) = self.bind_sub_path.as_deref().filter(|sub| !sub.is_empty()) {
+                writer.put_u8(MOUNT_BIND_SUB_EXT)?;
+                sub_path.encode(writer)?;
+            }
         }
         Ok(())
     }
@@ -208,33 +229,142 @@ impl Decode for MountInfo {
     #[inline(always)]
     fn decode(reader: &mut Reader<'_>) -> CodecResult<Self> {
         // Field order mirrors `encode`; append new fields at the end.
-        Ok(Self {
-            cv_path: String::decode(reader)?,
-            ufs_path: String::decode(reader)?,
-            mount_id: reader.get_u32()?,
-            properties: HashMap::decode(reader)?,
-            ttl_ms: reader.get_i64()?,
-            ttl_action: TtlAction::decode(reader)?,
-            read_verify_ufs: reader.get_bool()?,
-            storage_type: Option::<StorageType>::decode(reader)?,
-            block_size: Option::<i64>::decode(reader)?,
-            replicas: Option::<i32>::decode(reader)?,
-            write_type: WriteType::decode(reader)?,
-            provider: Option::<Provider>::decode(reader)?,
-            auto_cache: reader.get_bool()?,
-            access_mode: AccessMode::decode(reader)?,
-            write_cache: reader.get_bool()?,
-            bind_of: if reader.is_empty() {
+        let cv_path = String::decode(reader)?;
+        let ufs_path = String::decode(reader)?;
+        let mount_id = reader.get_u32()?;
+        let properties = HashMap::decode(reader)?;
+        let ttl_ms = reader.get_i64()?;
+        let ttl_action = TtlAction::decode(reader)?;
+        let read_verify_ufs = reader.get_bool()?;
+        let storage_type = Option::<StorageType>::decode(reader)?;
+        let block_size = Option::<i64>::decode(reader)?;
+        let replicas = Option::<i32>::decode(reader)?;
+        let write_type = WriteType::decode(reader)?;
+        let provider = Option::<Provider>::decode(reader)?;
+        let auto_cache = reader.get_bool()?;
+        let access_mode = AccessMode::decode(reader)?;
+        let write_cache = reader.get_bool()?;
+
+        let (bind_of, bind_sub_path) = if reader.is_empty() {
+            (None, None)
+        } else {
+            let tag = reader.get_u8()?;
+            if tag != MOUNT_BIND_EXT {
+                return Err(CodecError::invalid_tag("MountInfo.extension", tag as i64));
+            }
+            let bind_of = reader.get_u32()?;
+            let bind_sub_path = if reader.is_empty() {
                 None
             } else {
                 let tag = reader.get_u8()?;
-                if tag != MOUNT_BIND_EXT {
-                    return Err(CodecError::invalid_tag("MountInfo.extension", tag as i64));
+                if tag != MOUNT_BIND_SUB_EXT {
+                    return Err(CodecError::invalid_tag(
+                        "MountInfo.bind_sub_path",
+                        tag as i64,
+                    ));
                 }
-                Some(reader.get_u32()?)
-            },
+                Some(String::decode(reader)?)
+            };
+            (Some(bind_of), bind_sub_path)
+        };
+
+        Ok(Self {
+            cv_path,
+            ufs_path,
+            mount_id,
+            properties,
+            ttl_ms,
+            ttl_action,
+            read_verify_ufs,
+            storage_type,
+            block_size,
+            replicas,
+            write_type,
+            provider,
+            auto_cache,
+            access_mode,
+            write_cache,
+            bind_of,
+            bind_sub_path,
         })
     }
+}
+
+/// Strip a component-safe CV prefix. Returns the remainder without a leading
+/// slash, or `None` when `path` is not under `prefix`. `/data/s3/dsx` is not
+/// under `/data/s3/ds`.
+pub fn cv_sub_path<'a>(prefix: &str, path: &'a str) -> Option<&'a str> {
+    let prefix = prefix.trim_end_matches('/');
+    if prefix.is_empty() {
+        return path.strip_prefix('/');
+    }
+    if path == prefix {
+        return Some("");
+    }
+    path.strip_prefix(prefix)?.strip_prefix('/')
+}
+
+/// Join a mount root and a relative sub path without producing `//` when the
+/// root already ends with a separator (`s3://bucket/` + `ds`).
+pub fn join_mount_sub_path(root: &str, sub: &str) -> String {
+    if sub.is_empty() {
+        return root.to_string();
+    }
+    if root.ends_with('/') {
+        format!("{root}{sub}")
+    } else {
+        format!("{root}/{sub}")
+    }
+}
+
+/// Normalize a mount-relative sub path: no leading or trailing slash, doubled
+/// separators collapsed, and no `.`/`..`. An empty input (or `/`) is the mount
+/// root.
+pub fn normalize_mount_sub_path(raw: &str) -> CommonResult<String> {
+    let mut parts = Vec::new();
+    for part in raw.trim_matches('/').split('/') {
+        match part {
+            "" => {}
+            "." | ".." => return err_box!("invalid mount sub path '{}'", raw),
+            part => parts.push(part),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+/// Normalize a Curvine mount path: absolute, no `.`/`..`, no doubled or
+/// trailing separators. Shared by the master HTTP/CLI entry points so a
+/// `bind_source` names the same path everywhere.
+pub fn normalize_mount_cv_path(raw: &str) -> Result<String, String> {
+    if !raw.starts_with('/') && !raw.is_empty() {
+        return Err(format!("Curvine path must be absolute: {raw}"));
+    }
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" => {}
+            "." | ".." => return Err(format!("path must not contain '{part}'")),
+            part => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", parts.join("/")))
+    }
+}
+
+/// The most specific mount whose `cv_path` contains `path`, together with the
+/// relative path below that mount. Component-boundary aware: `/data/s3/dsx`
+/// does not match `/data/s3/ds`.
+pub fn covering_mount_for_cv<'a, 'p>(
+    mounts: &'a [MountInfo],
+    path: &'p str,
+) -> Option<(&'a MountInfo, &'p str)> {
+    mounts
+        .iter()
+        .filter_map(|mount| cv_sub_path(&mount.cv_path, path).map(|sub_path| (mount, sub_path)))
+        .max_by_key(|(mount, _)| mount.cv_path.trim_end_matches('/').len())
 }
 
 impl MountInfo {
@@ -365,6 +495,7 @@ impl MountInfo {
             access_mode: mnt_opt.access_mode.unwrap_or(self.access_mode),
             write_cache: mnt_opt.write_cache.unwrap_or(self.write_cache),
             bind_of: self.bind_of,
+            bind_sub_path: self.bind_sub_path,
         }
     }
 
@@ -377,8 +508,14 @@ impl MountInfo {
         source: &MountInfo,
         mount_id: u32,
         cv_path: &str,
+        sub_path: &str,
         opts: &MountOptions,
     ) -> CommonResult<MountInfo> {
+        // `sub_path` is relative to the source mount root. The view stores the
+        // already-resolved UFS subdirectory so `get_ufs_path` keeps its single
+        // prefix replacement, while `bind_sub_path` keeps the Curvine-side
+        // relative path for canonicalization and record validation.
+        let sub_path = normalize_mount_sub_path(sub_path)?;
         // The view shares the source's inode/cache, so it must share the UFS
         // connection too: property/provider overrides are rejected by the
         // manager and ignored here, keeping cache hits and UFS reads on the
@@ -421,7 +558,7 @@ impl MountInfo {
 
         Ok(MountInfo {
             cv_path: cv_path.to_string(),
-            ufs_path: source.ufs_path.clone(),
+            ufs_path: join_mount_sub_path(&source.ufs_path, &sub_path),
             mount_id,
             properties,
             ttl_ms: opts.ttl_ms.unwrap_or(source.ttl_ms),
@@ -436,6 +573,7 @@ impl MountInfo {
             access_mode,
             write_cache,
             bind_of: Some(source.mount_id),
+            bind_sub_path: (!sub_path.is_empty()).then_some(sub_path),
         })
     }
 }
@@ -531,6 +669,7 @@ impl MountOptions {
             access_mode: self.access_mode.unwrap_or_default(),
             write_cache: self.write_cache.unwrap_or(false),
             bind_of: None,
+            bind_sub_path: None,
         }
     }
 }
@@ -752,7 +891,8 @@ impl Decode for WriteType {
 #[cfg(test)]
 mod tests {
     use crate::state::{
-        is_sensitive_config_key, AccessMode, MountInfo, MountOptions, Provider, StorageType,
+        covering_mount_for_cv, cv_sub_path, is_sensitive_config_key, normalize_mount_cv_path,
+        normalize_mount_sub_path, AccessMode, MountInfo, MountOptions, Provider, StorageType,
         TtlAction, WriteType,
     };
     use crate::CurvinePath;
@@ -1199,6 +1339,7 @@ mod tests {
             access_mode: AccessMode::ReadWrite,
             write_cache: true,
             bind_of: None,
+            bind_sub_path: None,
         }
     }
 
@@ -1235,6 +1376,98 @@ mod tests {
     }
 
     #[test]
+    fn mount_info_bind_sub_path_uses_second_tail() {
+        let mut info = full_mount_info();
+        info.bind_of = Some(77);
+        let root_bytes = Codec::encode_unversioned(&info).unwrap();
+        let root = MountInfo::decode(&mut Reader::new(&root_bytes, 1).unwrap()).unwrap();
+        assert_eq!(root.bind_of, Some(77));
+        assert_eq!(root.bind_sub_path, None, "old root bind has no sub path");
+
+        info.bind_sub_path = Some("ds/2025".to_string());
+        let bytes = Codec::encode_unversioned(&info).unwrap();
+        assert!(
+            bytes.len() > root_bytes.len(),
+            "sub path appends tag + string after the bind id"
+        );
+        let decoded = MountInfo::decode(&mut Reader::new(&bytes, 1).unwrap()).unwrap();
+        assert_eq!(decoded.bind_of, Some(77));
+        assert_eq!(decoded.bind_sub_path.as_deref(), Some("ds/2025"));
+        assert_eq!(decoded, info);
+
+        // An unknown tag after the bind id is not silently tolerated.
+        let mut bad = root_bytes.clone();
+        bad.push(0xBF);
+        assert!(MountInfo::decode(&mut Reader::new(&bad, 1).unwrap()).is_err());
+
+        // `/` and an empty string are the root and keep the old layout.
+        info.bind_sub_path = Some(String::new());
+        let empty = Codec::encode_unversioned(&info).unwrap();
+        assert_eq!(empty, root_bytes);
+    }
+
+    #[test]
+    fn bind_info_on_subdirectory_joins_ufs_and_paths() {
+        let mut source = full_mount_info();
+        source.cv_path = "/data".to_string();
+        source.ufs_path = "s3://bucket/root".to_string();
+        let opts = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .access_mode(AccessMode::ReadOnly)
+            .build();
+
+        let view = MountInfo::to_bind_info(&source, 9, "/view", "ds/2025/", &opts).unwrap();
+        assert_eq!(view.bind_of, Some(source.mount_id));
+        assert_eq!(view.bind_sub_path.as_deref(), Some("ds/2025"));
+        assert_eq!(view.ufs_path, "s3://bucket/root/ds/2025");
+
+        let cv = TestPath::from_str("/view/a/b.txt").unwrap();
+        let ufs = view.get_ufs_path(&cv).unwrap();
+        assert_eq!(ufs.full_path(), "s3://bucket/root/ds/2025/a/b.txt");
+        assert_eq!(view.get_cv_path(&ufs).unwrap().full_path(), "/view/a/b.txt");
+
+        // A UFS root that already ends in `/` must not double the separator.
+        source.ufs_path = "s3://bucket/root/".to_string();
+        let view = MountInfo::to_bind_info(&source, 9, "/view", "ds", &opts).unwrap();
+        assert_eq!(view.ufs_path, "s3://bucket/root/ds");
+    }
+
+    #[test]
+    fn mount_sub_path_normalization_and_lookup() {
+        assert!(normalize_mount_sub_path("").unwrap().is_empty());
+        assert!(normalize_mount_sub_path("/").unwrap().is_empty());
+        assert_eq!(normalize_mount_sub_path("/ds//x/").unwrap(), "ds/x");
+        assert!(normalize_mount_sub_path("ds/../x").is_err());
+        assert!(normalize_mount_sub_path("ds/./x").is_err());
+
+        assert_eq!(cv_sub_path("/data/s3/ds", "/data/s3/ds"), Some(""));
+        assert_eq!(cv_sub_path("/data/s3/ds", "/data/s3/ds/x"), Some("x"));
+        assert_eq!(cv_sub_path("/data/s3/ds", "/data/s3/dsx"), None);
+        assert_eq!(cv_sub_path("/", "/a/b"), Some("a/b"));
+
+        let mounts = vec![
+            MountInfo {
+                cv_path: "/data/s3/ds".to_string(),
+                mount_id: 1,
+                ..Default::default()
+            },
+            MountInfo {
+                cv_path: "/data/s3/ds/team".to_string(),
+                mount_id: 2,
+                ..Default::default()
+            },
+        ];
+        let (mount, sub) = covering_mount_for_cv(&mounts, "/data/s3/ds/team/run").unwrap();
+        assert_eq!(mount.mount_id, 2);
+        assert_eq!(sub, "run");
+        assert!(covering_mount_for_cv(&mounts, "/data/s3/dsx").is_none());
+
+        assert_eq!(normalize_mount_cv_path("/data//s3/").unwrap(), "/data/s3");
+        assert!(normalize_mount_cv_path("/data/../s3").is_err());
+    }
+
+    #[test]
     fn bind_info_inherits_source_and_applies_overrides() {
         let source = full_mount_info();
         let opts = MountOptions::builder()
@@ -1242,9 +1475,10 @@ mod tests {
             .update_only_explicit()
             .access_mode(AccessMode::ReadOnly)
             .build();
-        let view = MountInfo::to_bind_info(&source, 9, "/view", &opts).unwrap();
+        let view = MountInfo::to_bind_info(&source, 9, "/view", "", &opts).unwrap();
 
         assert_eq!(view.bind_of, Some(source.mount_id));
+        assert_eq!(view.bind_sub_path, None);
         assert_eq!(view.ufs_path, source.ufs_path);
         assert_eq!(view.write_type, source.write_type);
         assert_eq!(view.ttl_ms, source.ttl_ms);

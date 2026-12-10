@@ -15,6 +15,7 @@
 use curvine_data_transfer::transfer::{
     AsyncPostgresWorker, PostgresTransferStore, SchedulingPriority, TransferPlanBatch,
     TransferPlannedTasks, TransferRequeueUpdate, TransferService, TransferStore,
+    TransferStoreBackend, TransferTaskOutcome,
 };
 use curvine_model::{
     TaskAttemptStart, TransferJobRecord, TransferKind, TransferProgress, TransferState,
@@ -800,4 +801,379 @@ fn async_worker_reconnects_after_backend_termination() {
         }
     }
     panic!("PostgreSQL worker did not reconnect: {last_error:?}");
+}
+
+fn insert_task_row(client: &mut Client, task: &TransferTaskRecord) {
+    let record_json = serde_json::to_string(task).unwrap();
+    client
+        .execute(
+            "insert into transfer_tasks
+                (job_id, run_id, task_id, state, attempt_id, worker_id,
+                 worker_session_id, stale_deadline_at, record_json, updated_at,
+                 spec_blob, result_json)
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+            &[
+                &task.job_id,
+                &(task.run_id as i64),
+                &task.task_id,
+                &(task.state as i32),
+                &(task.attempt_id as i64),
+                &(task.worker_id as i64),
+                &task.worker_session_id,
+                &task.stale_deadline_at,
+                &record_json,
+                &task.updated_at,
+                &task.spec_blob,
+                &task.result_json,
+            ],
+        )
+        .unwrap();
+}
+
+#[test]
+fn postgres_task_summary_requeues_and_cancels_in_bulk() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping PostgreSQL bulk task test");
+        return;
+    };
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        curvine_runtime::common::LocalTime::mills()
+    );
+    let job = transfer_job(&suffix, &format!("/postgres-bulk-test/{suffix}"));
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store
+        .create_or_get_by_request_id_checked(job.clone())
+        .unwrap();
+    let now = curvine_runtime::common::LocalTime::mills() as i64;
+    let lease = store
+        .acquire_runnable_transfer("postgres-store-test", 60_000, now, 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.job_id, job.job_id);
+    let mut client = admin_client(&url).unwrap();
+    let task_row = |id: &str,
+                    state: TransferTaskState,
+                    loaded: i64,
+                    retry: u32,
+                    worker: u32,
+                    session: &str,
+                    stale_deadline_at: i64,
+                    message: &str| {
+        let mut task = transfer_task(&job);
+        task.task_id = id.to_string();
+        task.state = state;
+        task.retry_count = retry;
+        task.worker_id = worker;
+        task.worker_session_id = session.to_string();
+        task.stale_deadline_at = stale_deadline_at;
+        task.progress.loaded_size = loaded;
+        task.progress.total_size = 100;
+        task.progress.message = message.to_string();
+        task.updated_at = now;
+        task
+    };
+    let mut failed_with_result = task_row(
+        "t-2-failed",
+        TransferTaskState::Failed,
+        10,
+        0,
+        0,
+        "",
+        0,
+        "disk full",
+    );
+    failed_with_result.result_json = r#"{"partial":true}"#.to_string();
+    for task in [
+        task_row(
+            "t-1-completed",
+            TransferTaskState::Completed,
+            100,
+            0,
+            0,
+            "",
+            0,
+            "done",
+        ),
+        failed_with_result,
+        task_row(
+            "t-3-failed-max",
+            TransferTaskState::Failed,
+            10,
+            3,
+            0,
+            "",
+            0,
+            "",
+        ),
+        task_row(
+            "t-3b-failed-empty",
+            TransferTaskState::Failed,
+            0,
+            0,
+            0,
+            "",
+            0,
+            "",
+        ),
+        task_row(
+            "t-4-pending",
+            TransferTaskState::Pending,
+            0,
+            0,
+            0,
+            "",
+            0,
+            "",
+        ),
+        task_row(
+            "t-5-running-live",
+            TransferTaskState::Running,
+            0,
+            0,
+            13,
+            "s13",
+            now + 60_000,
+            "",
+        ),
+        task_row(
+            "t-6-running-dead",
+            TransferTaskState::Running,
+            0,
+            0,
+            14,
+            "s14",
+            now - 1,
+            "",
+        ),
+    ] {
+        insert_task_row(&mut client, &task);
+    }
+
+    let summary = store.task_summary(&job.job_id, job.run_id).unwrap();
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        TransferTaskOutcome::from(summary.clone())
+    );
+    assert!(summary.has_task);
+    assert!(summary.has_failed);
+    assert!(!summary.all_completed);
+    assert_eq!(summary.counts.completed, 1);
+    assert_eq!(summary.counts.failed, 3);
+    assert_eq!(summary.counts.pending, 1);
+    assert_eq!(summary.counts.running, 2);
+    assert_eq!(summary.counts.completed_size, 100);
+    assert_eq!(summary.progress.loaded_size, 120);
+    assert_eq!(summary.progress.total_size, 700);
+    assert!(
+        summary
+            .progress
+            .message
+            .contains("3 transfer task(s) failed"),
+        "{}",
+        summary.progress.message
+    );
+    assert!(summary.progress.message.contains("disk full"));
+
+    assert_eq!(
+        store
+            .requeue_failed_tasks_with_progress(
+                &job.job_id,
+                job.run_id,
+                "nobody",
+                lease.lease_epoch,
+                2,
+                now,
+            )
+            .unwrap(),
+        0,
+        "a stale owner must not requeue tasks"
+    );
+    assert_eq!(
+        store
+            .requeue_failed_tasks_with_progress(
+                &job.job_id,
+                job.run_id,
+                &lease.owner,
+                lease.lease_epoch,
+                2,
+                now,
+            )
+            .unwrap(),
+        1
+    );
+    let pending = store
+        .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
+        .unwrap();
+    let requeued = pending
+        .iter()
+        .find(|task| task.task_id == "t-2-failed")
+        .expect("the failed task with partial data is requeued");
+    assert_eq!(requeued.retry_count, 1);
+    assert_eq!(requeued.state, TransferTaskState::Pending);
+    assert_eq!(requeued.progress.update_time, now);
+    assert!(
+        requeued.result_json.is_empty(),
+        "a retried task drops its result"
+    );
+    let updated_at: i64 = admin_client(&url)
+        .unwrap()
+        .query_one(
+            "select updated_at from transfer_tasks where job_id = $1 and task_id = $2",
+            &[&job.job_id, &"t-2-failed".to_string()],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(updated_at, now, "the updated_at column follows record_json");
+    let pending = store
+        .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
+        .unwrap();
+    assert!(
+        pending
+            .iter()
+            .all(|task| task.task_id != "t-3b-failed-empty"),
+        "a failed task without partial data is not requeued"
+    );
+
+    store
+        .cancel_recoverable_tasks(
+            &job.job_id,
+            job.run_id,
+            "nobody",
+            lease.lease_epoch,
+            "transfer canceled",
+            now,
+        )
+        .unwrap();
+    assert!(
+        store
+            .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Canceled, 10)
+            .unwrap()
+            .is_empty(),
+        "a stale owner must not cancel tasks"
+    );
+
+    let workers = store
+        .cancel_recoverable_tasks(
+            &job.job_id,
+            job.run_id,
+            &lease.owner,
+            lease.lease_epoch,
+            "transfer canceled",
+            now,
+        )
+        .unwrap();
+    assert_eq!(workers, vec![(13, "s13".to_string())]);
+    assert!(store
+        .has_recoverable_tasks(&job.job_id, job.run_id)
+        .unwrap());
+    let canceled = store
+        .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Canceled, 10)
+        .unwrap();
+    assert!(canceled
+        .iter()
+        .all(|task| task.state == TransferTaskState::Canceled));
+    let mut canceled_ids: Vec<_> = canceled.iter().map(|task| task.task_id.as_str()).collect();
+    canceled_ids.sort_unstable();
+    assert_eq!(
+        canceled_ids,
+        vec!["t-2-failed", "t-4-pending", "t-6-running-dead"]
+    );
+    let live = store
+        .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Running, 10)
+        .unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].task_id, "t-5-running-live");
+    assert_eq!(live[0].state, TransferTaskState::Running);
+
+    let summary = store.task_summary(&job.job_id, job.run_id).unwrap();
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        TransferTaskOutcome::from(summary.clone())
+    );
+    assert_eq!(summary.counts.canceled, 3);
+    assert_eq!(summary.counts.running, 1);
+    assert_eq!(summary.counts.completed, 1);
+    assert_eq!(summary.counts.failed, 2);
+}
+
+/// The terminal transition reads `task_outcome` through the async worker. It
+/// must not parse `record_json` of every task row: on a multi-million-task job
+/// that outlasts one worker call. A completed row whose record is not JSON
+/// fails any statement that does.
+#[test]
+fn postgres_task_outcome_parses_only_failed_records() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping PostgreSQL outcome test");
+        return;
+    };
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        curvine_runtime::common::LocalTime::mills()
+    );
+    let job = transfer_job(&suffix, &format!("/postgres-outcome-test/{suffix}"));
+    let store = TransferStoreBackend::Postgres(AsyncPostgresWorker::open(&url).unwrap());
+    store
+        .create_or_get_by_request_id_checked(job.clone())
+        .unwrap();
+    let row = |id: &str, state: TransferTaskState, message: &str| {
+        let mut task = transfer_task(&job);
+        task.task_id = id.to_string();
+        task.state = state;
+        task.progress.message = message.to_string();
+        task
+    };
+    store
+        .insert_tasks(vec![row(
+            "task-1",
+            TransferTaskState::Completed,
+            "task completed successfully",
+        )])
+        .unwrap();
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        TransferTaskOutcome {
+            completed: 1,
+            failed: 0,
+            failure_message: String::new(),
+        }
+    );
+
+    store
+        .insert_tasks(vec![
+            row("task-2", TransferTaskState::Failed, ""),
+            row("task-3", TransferTaskState::Failed, "disk  full\nagain"),
+            row("task-4", TransferTaskState::Canceled, "transfer canceled"),
+        ])
+        .unwrap();
+    let expected = TransferTaskOutcome {
+        completed: 1,
+        failed: 2,
+        failure_message: "2 transfer task(s) failed: disk full again".to_string(),
+    };
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        expected
+    );
+    assert_eq!(
+        TransferTaskOutcome::from(store.task_summary(&job.job_id, job.run_id).unwrap()),
+        expected
+    );
+
+    admin_client(&url)
+        .unwrap()
+        .execute(
+            "update transfer_tasks set record_json = 'not json'
+              where job_id = $1 and task_id = 'task-1'",
+            &[&job.job_id],
+        )
+        .unwrap();
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        expected
+    );
+    // The full summary does parse every row, so it cannot serve this path.
+    assert!(store.task_summary(&job.job_id, job.run_id).is_err());
 }
