@@ -194,7 +194,11 @@ impl JournalSystem {
             invalid_dirs.push(format!("meta={}", meta_db_conf.data_dir));
         }
         if !journal_ok {
-            invalid_dirs.push(format!("journal={}", journal_db_conf.data_dir));
+            let journal_path = match conf.journal.log_backend {
+                LogBackend::Rocksdb => &journal_db_conf.data_dir,
+                LogBackend::RaftEngine => &journal_db_conf.base_dir,
+            };
+            invalid_dirs.push(format!("journal={journal_path}"));
         }
 
         err_box!(
@@ -221,7 +225,7 @@ impl JournalSystem {
         if Self::looks_like_rocksdb_data_dir(data_dir) {
             return MasterDataDirState::RocksDb;
         }
-        if log_backend == LogBackend::RaftEngine && Self::looks_like_raft_engine_data_dir(data_dir)
+        if log_backend == LogBackend::RaftEngine && Self::looks_like_raft_engine_data_dir(base_dir)
         {
             return MasterDataDirState::RaftEngine;
         }
@@ -293,21 +297,23 @@ impl JournalSystem {
             .unwrap_or(false)
     }
 
-    // A raft-engine directory holds a LOCK file and append-queue log files
-    // named with a zero-padded sequence and a `.log` suffix.
+    // A successful Engine::open creates an append-queue file even before the
+    // first write. LOCK alone can be left by an incomplete or damaged open;
+    // accepting it would let the engine silently recreate an empty journal.
     fn looks_like_raft_engine_data_dir(path: &str) -> bool {
         let path = Path::new(path);
         if !path.is_dir() || !path.join("LOCK").is_file() {
             return false;
         }
-
         fs::read_dir(path)
             .map(|entries| {
                 entries.filter_map(Result::ok).any(|entry| {
-                    entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.ends_with(".log"))
+                    entry.path().is_file()
+                        && entry.file_name().to_str().is_some_and(|name| {
+                            name.strip_suffix(".raftlog").is_some_and(|seq| {
+                                seq.len() == 16 && seq.bytes().all(|byte| byte.is_ascii_digit())
+                            })
+                        })
                 })
             })
             .unwrap_or(false)
