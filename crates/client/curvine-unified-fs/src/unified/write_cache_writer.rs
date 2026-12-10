@@ -15,11 +15,10 @@
 use crate::{UfsFileSystem, UfsWriter, UnifiedWriter};
 use bytes::{Bytes, BytesMut};
 use curvine_client_core::file::{CurvineFileSystem, FsWriter};
-use curvine_core_error::err_ext;
 use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{FileSystem, Path, Writer};
 use curvine_io::DataSlice;
-use curvine_model::{CreateFileOpts, FileAllocOpts, FileStatus, OpenFlags, SetAttrOpts};
+use curvine_model::{CreateFileOpts, FileStatus, OpenFlags, SetAttrOpts};
 use curvine_runtime::runtime::RpcRuntime;
 use log::{debug, warn};
 use std::time::Duration;
@@ -412,13 +411,6 @@ impl Writer for WriteCacheWriter {
             self.pos = pos;
         }
         Ok(())
-    }
-
-    async fn resize(&mut self, _opts: FileAllocOpts) -> FsResult<()> {
-        // UFS writers do not support resize. Reject it before flushing buffered
-        // writes or abandoning the mirror, so the failed operation has no
-        // effect on the writer's pending data and cache state.
-        err_ext!(FsError::unsupported("resize"))
     }
 }
 
