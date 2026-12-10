@@ -747,7 +747,7 @@ impl MasterHandler {
             .collect();
 
         let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
-        let located_block = self.fs.add_block(
+        let located_block = self.fs.add_block_with_replication(
             path,
             req.inode_id,
             client_addr,
@@ -755,6 +755,7 @@ impl MasterHandler {
             req.exclude_workers,
             req.file_len,
             last_block,
+            self.replication_handler.as_ref(),
         )?;
         let rep_header = ProtoUtils::located_block_to_pb(located_block);
         ctx.response(rep_header)
@@ -796,7 +797,7 @@ impl MasterHandler {
         } else {
             req.set_attr_opts.map(ProtoUtils::set_attr_opts_from_pb)
         };
-        self.fs.complete_file_with_opts(
+        self.fs.complete_file_with_replication(
             req.path,
             req.inode_id,
             req.len,
@@ -808,6 +809,7 @@ impl MasterHandler {
                 set_attr_opts,
                 release_block_id: req.release_block_id,
             },
+            self.replication_handler.as_ref(),
         )
     }
 
@@ -847,7 +849,7 @@ impl MasterHandler {
                 .collect();
 
             let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
-            let located_block = self.fs.add_block(
+            let located_block = self.fs.add_block_with_replication(
                 path,
                 req.inode_id,
                 client_addr,
@@ -855,6 +857,7 @@ impl MasterHandler {
                 req.exclude_workers,
                 req.file_len,
                 last_block,
+                self.replication_handler.as_ref(),
             )?;
             results.push(ProtoUtils::located_block_to_pb(located_block));
         }

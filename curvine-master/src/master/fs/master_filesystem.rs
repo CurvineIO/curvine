@@ -114,6 +114,39 @@ pub struct SessionSummary {
     pub writer_hints: usize,
 }
 
+/// Returns committed block IDs that carry durable data (`block_len > 0` and at
+/// least one reported location) but fewer locations than `replicas`.
+fn under_replicated_commit_ids(commit_blocks: &[CommitBlock], replicas: u8) -> Vec<i64> {
+    let target = usize::from(replicas);
+    if target <= 1 {
+        return Vec::new();
+    }
+    commit_blocks
+        .iter()
+        .filter(|c| c.block_len > 0 && !c.locations.is_empty() && c.locations.len() < target)
+        .map(|c| c.block_id)
+        .collect()
+}
+
+fn report_under_replicated_commits(
+    replication_handler: Option<&MasterReplicationHandler>,
+    block_ids: Vec<i64>,
+) {
+    if block_ids.is_empty() {
+        return;
+    }
+    let Some(handler) = replication_handler else {
+        return;
+    };
+    let count = block_ids.len();
+    if let Err(e) = handler.report_under_replicated_blocks(0, block_ids) {
+        error!(
+            "Errors on reporting {} under-replicated committed blocks: {:?}",
+            count, e
+        );
+    }
+}
+
 #[derive(Default)]
 pub struct CompleteFileOptions {
     pub only_flush: bool,
@@ -2078,6 +2111,30 @@ impl MasterFilesystem {
         file_len: i64,
         last_block: Option<ExtendedBlock>,
     ) -> FsResult<LocatedBlock> {
+        self.add_block_with_replication(
+            path,
+            inode_id,
+            client_addr,
+            commit_blocks,
+            exclude_workers,
+            file_len,
+            last_block,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn add_block_with_replication<T: AsRef<str>>(
+        &self,
+        path: T,
+        inode_id: Option<i64>,
+        client_addr: ClientAddress,
+        commit_blocks: Vec<CommitBlock>,
+        exclude_workers: Vec<u32>,
+        file_len: i64,
+        last_block: Option<ExtendedBlock>,
+        replication_handler: Option<&MasterReplicationHandler>,
+    ) -> FsResult<LocatedBlock> {
         let path = path.as_ref();
         let mut fs_dir = self.fs_dir.write();
         self.check_mount_write(path)?;
@@ -2110,7 +2167,8 @@ impl MasterFilesystem {
             return self.create_locate_block(&canonical_path, extend_block, &locs);
         }
 
-        self.allocate_block(
+        let under_replicated = under_replicated_commit_ids(&commit_blocks, file.replicas);
+        let located = self.allocate_block(
             &mut fs_dir,
             &canonical_path,
             inode,
@@ -2118,7 +2176,11 @@ impl MasterFilesystem {
             commit_blocks,
             exclude_workers,
             file_len,
-        )
+        )?;
+        drop(fs_dir);
+
+        report_under_replicated_commits(replication_handler, under_replicated);
+        Ok(located)
     }
 
     /// Chooses workers and appends a new block; the caller holds `fs_dir`.
@@ -2191,6 +2253,7 @@ impl MasterFilesystem {
                 set_attr_opts,
                 release_block_id: None,
             },
+            None,
         )
     }
 
@@ -2215,6 +2278,7 @@ impl MasterFilesystem {
                 set_attr_opts: None,
                 release_block_id: None,
             },
+            None,
         )
         .map(|_| ())
     }
@@ -2228,9 +2292,40 @@ impl MasterFilesystem {
         client_name: T,
         options: CompleteFileOptions,
     ) -> FsResult<Option<FileBlocks>> {
-        self.complete_file0(path, inode_id, len, commit_blocks, client_name, options)
+        self.complete_file0(
+            path,
+            inode_id,
+            len,
+            commit_blocks,
+            client_name,
+            options,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn complete_file_with_replication<T: AsRef<str>>(
+        &self,
+        path: T,
+        inode_id: Option<i64>,
+        len: i64,
+        commit_blocks: Vec<CommitBlock>,
+        client_name: T,
+        options: CompleteFileOptions,
+        replication_handler: Option<&MasterReplicationHandler>,
+    ) -> FsResult<Option<FileBlocks>> {
+        self.complete_file0(
+            path,
+            inode_id,
+            len,
+            commit_blocks,
+            client_name,
+            options,
+            replication_handler,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn complete_file0<T: AsRef<str>>(
         &self,
         path: T,
@@ -2239,6 +2334,7 @@ impl MasterFilesystem {
         commit_blocks: Vec<CommitBlock>,
         client_name: T,
         options: CompleteFileOptions,
+        replication_handler: Option<&MasterReplicationHandler>,
     ) -> FsResult<Option<FileBlocks>> {
         let path = path.as_ref();
         let mut fs_dir = self.fs_dir.write();
@@ -2253,6 +2349,13 @@ impl MasterFilesystem {
                 tracker.files.remove(&inode.id());
             }
         }
+        let mut under_replicated = if !options.only_flush {
+            let replicas = inode.as_file_ref()?.replicas;
+            under_replicated_commit_ids(&commit_blocks, replicas)
+        } else {
+            Vec::new()
+        };
+        let check_tail_block = !options.only_flush && commit_blocks.is_empty();
         let settle_blocks = WorkerManager::settle_snapshot(&commit_blocks);
         let committed: Vec<i64> = commit_blocks.iter().map(|v| v.block_id).collect();
         // Only the creator of a still-registered pre-allocation may release
@@ -2271,6 +2374,35 @@ impl MasterFilesystem {
             options.set_attr_opts,
             release_block_id,
         )?;
+        let file_completed = !options.only_flush && inode.as_file_ref()?.is_complete();
+        if !file_completed {
+            under_replicated.clear();
+        } else if check_tail_block {
+            // A file that degraded during an earlier `only_flush` may close with
+            // an empty `commit_blocks` list; check the trailing block once
+            // (best-effort so a read error never fails an already-committed close).
+            let file = inode.as_file_ref()?;
+            if file.replicas > 1 {
+                if let Some(last) = file.blocks.last() {
+                    if !last.is_empty() {
+                        match fs_dir.get_block_locations(last.id) {
+                            Ok(locs)
+                                if !locs.is_empty() && locs.len() < usize::from(file.replicas) =>
+                            {
+                                under_replicated.push(last.id);
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                warn!(
+                                    "skip tail under-replicated check for block {}: {}",
+                                    last.id, e
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let cache_completion = if self.conf.read_cache_reservation_enabled
             && !options.only_flush
             && inode.as_file_ref()?.is_complete()
@@ -2324,6 +2456,7 @@ impl MasterFilesystem {
                 warn!("skip read-cache reservation confirmation: {error}");
             }
         }
+        report_under_replicated_commits(replication_handler, under_replicated);
         res
     }
 
@@ -6387,6 +6520,235 @@ mod tests {
             locations.iter().map(|l| l.worker_id).collect::<Vec<_>>(),
             vec![100]
         );
+    }
+
+    #[test]
+    fn under_replicated_commit_ids_filters_by_target_replicas_and_data() {
+        let mk = |id, len, workers: &[u32]| CommitBlock {
+            block_id: id,
+            block_len: len,
+            locations: workers
+                .iter()
+                .copied()
+                .map(BlockLocation::with_id)
+                .collect(),
+        };
+        let commits = vec![
+            mk(1, 64, &[100, 200]),      // under-replicated (2 < 3)
+            mk(2, 64, &[100, 200, 300]), // full replicas (3 == 3)
+            mk(3, 0, &[100]),            // empty block
+            mk(4, 64, &[]),              // no locations
+        ];
+
+        assert_eq!(under_replicated_commit_ids(&commits, 3), vec![1]);
+        assert!(under_replicated_commit_ids(&commits, 1).is_empty());
+    }
+
+    fn three_replica_test_env(
+        name: &str,
+        path: &str,
+    ) -> (
+        MasterFilesystem,
+        i64,
+        Arc<crate::master::replication::master_replication_manager::MasterReplicationManager>,
+        MasterReplicationHandler,
+    ) {
+        use crate::master::replication::master_replication_manager::MasterReplicationManager;
+
+        let fs = test_fs(name);
+        for worker_id in [100, 200, 300] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = worker_id;
+            fs.add_test_worker(worker);
+        }
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(3)
+            .client_name("client-1".to_string())
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        let mut conf = ClusterConf::format();
+        conf.master.block_replication_enabled = true;
+        let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+        let handler = MasterReplicationHandler::new(manager.clone());
+        (fs, block.block.id, manager, handler)
+    }
+
+    #[test]
+    fn complete_file_close_enqueues_under_replicated_committed_block() {
+        let path = "/under-replicated-close.log";
+        let (fs, block_id, manager, handler) =
+            three_replica_test_env("under-replicated-close", path);
+
+        let commit = CommitBlock {
+            block_id,
+            block_len: 128,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        fs.complete_file_with_replication(
+            path,
+            None,
+            128,
+            vec![commit],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: false,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+
+        assert!(manager.has_pending_repair(block_id));
+    }
+
+    #[test]
+    fn complete_file_full_replicas_does_not_enqueue_repair() {
+        let path = "/full-replica-close.log";
+        let (fs, block_id, manager, handler) = three_replica_test_env("full-replica-close", path);
+
+        let commit = CommitBlock {
+            block_id,
+            block_len: 128,
+            locations: vec![
+                BlockLocation::with_id(100),
+                BlockLocation::with_id(200),
+                BlockLocation::with_id(300),
+            ],
+        };
+        fs.complete_file_with_replication(
+            path,
+            None,
+            128,
+            vec![commit],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: false,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+
+        assert!(!manager.has_pending_repair(block_id));
+    }
+
+    #[test]
+    fn complete_file_only_flush_defers_repair_until_close() {
+        let path = "/under-replicated-flush-then-close.log";
+        let (fs, block_id, manager, handler) =
+            three_replica_test_env("under-replicated-flush-then-close", path);
+
+        let commit = CommitBlock {
+            block_id,
+            block_len: 128,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        // Flush must not trigger replication while the file is still open.
+        fs.complete_file_with_replication(
+            path,
+            None,
+            128,
+            vec![commit],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: true,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(!manager.has_pending_repair(block_id));
+
+        // Closing from an unrelated writer leaves `client-1` open (`!is_complete()`),
+        // so repair must still wait until the last writer closes the file.
+        fs.complete_file_with_replication(
+            path,
+            None,
+            128,
+            vec![],
+            "other-client",
+            CompleteFileOptions {
+                only_flush: false,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(!manager.has_pending_repair(block_id));
+
+        // Closing later with no new commits still catches the degraded tail block.
+        fs.complete_file_with_replication(
+            path,
+            None,
+            128,
+            vec![],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: false,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(manager.has_pending_repair(block_id));
+    }
+
+    #[test]
+    fn add_block_enqueues_under_replicated_previous_block() {
+        let path = "/under-replicated-add-block.log";
+        let (fs, block_id, manager, handler) =
+            three_replica_test_env("under-replicated-add-block", path);
+
+        let commit = CommitBlock {
+            block_id,
+            block_len: 256,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        let next = fs
+            .add_block_with_replication(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![commit],
+                vec![],
+                256,
+                Some(ExtendedBlock::new(
+                    block_id,
+                    256,
+                    StorageType::Disk,
+                    FileType::File,
+                )),
+                Some(&handler),
+            )
+            .unwrap();
+
+        assert_ne!(next.block.id, block_id);
+        assert!(manager.has_pending_repair(block_id));
+        assert!(!manager.has_pending_repair(next.block.id));
     }
 
     /// Quarantined report: location dropped, marker set, delete cleared, repair queued.
