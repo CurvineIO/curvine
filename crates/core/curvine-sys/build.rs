@@ -99,9 +99,11 @@ fn emit_git_rerun_if_changed() {
         if let Some(git_ref) = contents.strip_prefix("ref: ") {
             let git_ref = git_ref.trim();
             // A packed branch has no loose file; its tip updates land in
-            // packed-refs, which is watched below.
+            // packed-refs, which is watched below. The first commit after
+            // packing creates a loose ref instead, so fall back to the
+            // nearest existing ancestor directory to notice that creation.
             if let Some(ref_path) = git_path(git_ref) {
-                watch_if_exists(&ref_path);
+                watch_ref(&ref_path);
             }
         }
     }
@@ -129,6 +131,24 @@ fn emit_git_rerun_if_changed() {
             // No tags yet: watch the parent so creating refs/tags is noticed.
             watch_if_exists(&refs_dir);
         }
+    }
+}
+
+/// Watch a loose ref directly, or the nearest existing ancestor directory when
+/// the ref is packed and has no loose file yet. Watching the ancestor is what
+/// makes a later commit that materializes the loose ref trigger a rebuild.
+fn watch_ref(path: &Path) {
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+        return;
+    }
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        if dir.is_dir() {
+            println!("cargo:rerun-if-changed={}", dir.display());
+            return;
+        }
+        ancestor = dir.parent();
     }
 }
 
