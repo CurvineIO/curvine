@@ -16,7 +16,7 @@
 mod sql;
 
 use super::*;
-use crate::transfer::{BatchFile, LoadBatchStore, BATCH_FILE_PREFIX, BATCH_RUN_PREFIX};
+use crate::transfer::{BatchFile, BatchProbe, LoadBatchStore, BATCH_FILE_PREFIX, BATCH_RUN_PREFIX};
 use curvine_model::{TransferCommand, TransferProgress};
 
 const CANCEL_CHUNK: i64 = 256;
@@ -356,7 +356,10 @@ impl LoadBatchStore for PostgresTransferStore {
                 )
                 .map_err(postgres_err)?;
             // A partial claim can leave both unclaimed siblings and older leases.
-            tx.execute(sql::RESCHEDULE_BATCH, &[&group, &rows.is_empty()])
+            // Keep due unchanged for the CAS after the RPC. Pace another scheduler
+            // probing the same expired assignment while the first query is in flight.
+            let idle = rows.is_empty() || rows.iter().any(|row| !row.get::<_, &str>(7).is_empty());
+            tx.execute(sql::RESCHEDULE_BATCH, &[&group, &idle])
                 .map_err(postgres_err)?;
             let mut result = Vec::new();
             for row in rows {
@@ -376,12 +379,44 @@ impl LoadBatchStore for PostgresTransferStore {
                 job.command_json = serde_json::to_string(&cmd).map_err(json_err)?;
                 result.push(BatchFile {
                     id,
+                    probe: if row.get::<_, &str>(7).is_empty() {
+                        None
+                    } else {
+                        Some(BatchProbe {
+                            worker_id: row.get::<_, i64>(6) as u32,
+                            session: row.get(7),
+                            due: row.get(8),
+                            overdue_ms: row.get(9),
+                        })
+                    },
                     attempt: read_u64(&row, 3)?,
                     job,
                 });
             }
             Ok(result)
         })
+    }
+
+    fn finish_probe(
+        &self,
+        id: i64,
+        attempt: u64,
+        probe: BatchProbe,
+        renewal_ms: Option<i64>,
+    ) -> FsResult<()> {
+        self.conn()?
+            .execute(
+                sql::FINISH_PROBE,
+                &[
+                    &id,
+                    &db_u64(attempt)?,
+                    &probe.session,
+                    &probe.due,
+                    &renewal_ms,
+                ],
+            )
+            .map_err(postgres_err)?;
+        Ok(())
     }
 
     fn renew_preparation(&self, id: i64, attempt: u64, lease_ms: i64) -> FsResult<bool> {

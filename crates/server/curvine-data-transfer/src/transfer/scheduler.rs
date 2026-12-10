@@ -367,9 +367,16 @@ where
         })?;
         let busy = !files.is_empty();
         stream::iter(files)
-            .for_each_concurrent(self.conf.worker_dispatch_concurrency(), |file| {
-                let worker = self.choose_worker(&workers);
+            .for_each_concurrent(self.conf.worker_dispatch_concurrency(), |mut file| {
+                let workers = &workers;
                 async move {
+                    if let Some(probe) = file.probe.take() {
+                        if let Err(err) = self.probe_batch_file(batches, &file, probe).await {
+                            warn!("batch Load probe for file {} failed: {}", file.id, err);
+                        }
+                        return;
+                    }
+                    let worker = self.choose_worker(workers);
                     let id = file.id;
                     let attempt = file.attempt;
                     match self.dispatch_batch_file(batches, file, worker).await {
@@ -389,6 +396,48 @@ where
             })
             .await;
         Ok(busy)
+    }
+
+    async fn probe_batch_file(
+        &self,
+        batches: &dyn super::LoadBatchStore,
+        file: &super::BatchFile,
+        probe: super::BatchProbe,
+    ) -> FsResult<()> {
+        let job = &file.job.job_id;
+        let query = async {
+            let workers = self.cache.live_workers()?;
+            let Some(worker) = workers
+                .iter()
+                .find(|w| w.worker_id() == probe.worker_id && w.worker_session_id == probe.session)
+            else {
+                return Ok(None);
+            };
+            let client = self.factory.get_worker_client(&worker.address).await?;
+            let response = client
+                .query_transfer_task(
+                    job,
+                    1,
+                    format!("{job}_task_0"),
+                    file.attempt,
+                    &probe.session,
+                )
+                .await?;
+            Ok::<_, FsError>(response.found.then_some(response))
+        };
+        let result = tokio::time::timeout(self.conf.lease_timeout, query)
+            .await
+            .map_err(|err| FsError::common(err.to_string()))
+            .and_then(|result| result);
+        self.store_call(|| {
+            probe.reconcile(
+                file,
+                batches,
+                result,
+                duration_ms(self.conf.lease_timeout),
+                duration_ms(self.conf.task_stale_timeout),
+            )
+        })
     }
 
     async fn dispatch_batch_file(

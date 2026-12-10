@@ -79,15 +79,34 @@ order by b.ready_at, b.id limit 1 for update of b skip locked";
 
 pub(super) const CLAIM_FILES: &str = "
 with claimed as (
-    select x.id from transfer_load_files x where x.batch_id=$1 and x.state in (1,2) and x.cancel_retry is null and x.due<=now()
-    and exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id) where m.file_id=x.id and j.state=4)
-    order by x.target, x.id limit $4 for update of x)
+    select x.id, x.source, x.target, x.dispatch_seq, x.state, x.report_key, x.worker_id, x.worker_session, x.due,
+           (x.state=2 and x.worker_session<>'') as probe
+    from transfer_load_files x where x.batch_id=$1 and x.state in (1,2) and x.cancel_retry is null and x.due<=now()
+    and exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id) where m.file_id=x.id and j.state=4 and not j.cancel_requested)
+    order by x.target, x.id limit $4 for update of x),
+dispatched as (
+    update transfer_load_files f set
+    state=case when tries >= $3 then 4 else 2 end, tries=least(tries+1, $3), dispatch_seq=f.dispatch_seq+case when tries >= $3 then 0 else 1 end,
+    message=case when tries >= $3 and message='' then 'batch Load retry limit reached' else message end,
+    worker_id=0, worker_session='', due=clock_timestamp()+$2::bigint*interval '1 millisecond'
+    from claimed c where f.id=c.id and not c.probe
+    returning f.id, f.source, f.target, f.dispatch_seq, f.state, f.report_key, f.worker_id, f.worker_session, f.due)
+select id, source, target, dispatch_seq, state, report_key, worker_id, worker_session, due, 0::bigint from dispatched
+union all
+select f.id, f.source, f.target, f.dispatch_seq, f.state, f.report_key, f.worker_id, f.worker_session,
+       f.due, (extract(epoch from (clock_timestamp()-f.due))*1000)::bigint
+from claimed f where f.probe";
+
+// The next claim will allocate a new attempt only after a fenced requeue.
+pub(super) const FINISH_PROBE: &str = "
 update transfer_load_files f set
-state=case when tries >= $3 then 4 else 2 end, tries=least(tries+1, $3), dispatch_seq=dispatch_seq+case when tries >= $3 then 0 else 1 end,
-message=case when tries >= $3 and message='' then 'batch Load retry limit reached' else message end,
-due=clock_timestamp()+$2::bigint*interval '1 millisecond'
-where f.id in (select id from claimed)
-returning id, source, target, dispatch_seq, state, report_key";
+    state=case when $5::bigint is null then 1 else 2 end,
+    due=clock_timestamp()+coalesce($5,0)*interval '1 millisecond',
+    worker_session=case when $5 is null then '' else worker_session end,
+    worker_id=case when $5 is null then 0 else worker_id end
+where id=$1 and dispatch_seq=$2 and worker_session=$3 and due=$4 and state=2 and cancel_retry is null
+and exists(select 1 from transfer_load_members m join transfer_jobs j using(job_id)
+           where m.file_id=f.id and j.state=4 and not j.cancel_requested)";
 
 pub(super) const RENEW_PREPARATION: &str = "
 update transfer_load_files set due=clock_timestamp()+$3::bigint*interval '1 millisecond'

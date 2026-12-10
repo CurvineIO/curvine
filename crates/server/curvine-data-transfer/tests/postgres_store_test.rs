@@ -849,6 +849,15 @@ fn postgres_batch_load_claim_replay_and_shared_cancel() {
     let takeover = b.claim(60000, 3, 8).unwrap();
     assert_eq!(takeover.len(), 1);
     assert_eq!(takeover[0].id, shared.id);
+    let expired = takeover.into_iter().next().unwrap();
+    assert_eq!(expired.attempt, shared.attempt);
+    b.finish_probe(expired.id, expired.attempt, expired.probe.unwrap(), None)
+        .unwrap();
+    c.batch_execute("update transfer_load_batches set ready_at=now()")
+        .unwrap();
+    let next = b.claim(60000, 3, 8).unwrap().pop().unwrap();
+    assert_eq!((next.id, next.attempt), (shared.id, shared.attempt + 1));
+    assert!(next.probe.is_none());
     let report = TransferTaskReport {
         job_id: shared.job.job_id.clone(),
         run_id: 1,
@@ -1045,6 +1054,120 @@ fn postgres_batch_preparation_lease_fences_expiry_and_takeover() {
     assert!(b
         .start_file(first.id, replacement.attempt, 4, 2, "new".into(), 60000)
         .unwrap());
+}
+
+#[test]
+fn postgres_batch_queued_attempt_survives_expiry_at_retry_limit() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let a = PostgresTransferStore::open(&url).unwrap();
+    let b = PostgresTransferStore::open(&url).unwrap();
+    a.configure(true).unwrap();
+    let (job, paths) = batch_manifest("queued", &["a"]);
+    let job = a.admit(job, paths, 1, false).unwrap();
+    a.advance(1).unwrap();
+    let file = a.claim(60000, 1, 1).unwrap().pop().unwrap();
+    assert!(a
+        .start_file(file.id, file.attempt, 10, 7, "session".into(), 60000)
+        .unwrap());
+    let mut db = admin_client(&url).unwrap();
+    let expired = |db: &mut postgres::Client| {
+        db.batch_execute("update transfer_load_files set due=now()-interval '1 minute'; update transfer_load_batches set ready_at=now()").unwrap();
+        let claimed = b
+            .claim(60000, 1, 1)
+            .unwrap()
+            .pop()
+            .expect("an expired dispatched attempt must be probed even at its retry limit");
+        assert_eq!(claimed.attempt, file.attempt);
+        let probe = claimed.probe.unwrap();
+        assert_eq!((probe.worker_id, probe.session.as_str()), (7, "session"));
+        probe
+    };
+    // Queued with zero bytes across two lease periods. A delayed negative
+    // answer from the same probe cannot supersede a newer renewal.
+    for _ in 0..2 {
+        let probe = expired(&mut db);
+        let running = curvine_proto::QueryTransferTaskResponse {
+            found: true,
+            state: curvine_proto::TransferTaskStateProto::TransferTaskRunning as i32,
+            ..Default::default()
+        };
+        probe
+            .clone()
+            .reconcile(&file, &b, Ok(Some(running)), 60000, 120000)
+            .unwrap();
+        probe.reconcile(&file, &a, Ok(None), 60000, 120000).unwrap();
+        let row = db
+            .query_one(
+                "select state, tries, dispatch_seq, bytes, due>now() from transfer_load_files",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                row.get::<_, i32>(0),
+                row.get::<_, i64>(1),
+                row.get::<_, i64>(2),
+                row.get::<_, i64>(3),
+                row.get::<_, bool>(4)
+            ),
+            (2, 1, 1, 0, true)
+        );
+    }
+    let late = expired(&mut db);
+    a.complete_files(vec![(file.job.job_id.clone(), 10)])
+        .unwrap();
+    b.finish_probe(file.id, file.attempt, late, None).unwrap();
+    db.batch_execute("update transfer_load_runs set next_check=now()")
+        .unwrap();
+    b.advance(1).unwrap();
+    let done = b.get_transfer(&job.job_id).unwrap().unwrap();
+    assert_eq!(
+        (
+            done.state,
+            done.summary.loaded_files,
+            done.summary.loaded_size
+        ),
+        (TransferState::Completed, 1, 10)
+    );
+}
+
+#[test]
+fn postgres_batch_cancel_wins_over_in_flight_probe() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let (job, paths) = batch_manifest("cancel-probe", &["f"]);
+    let job = store.admit(job, paths, 1, false).unwrap();
+    store.advance(1).unwrap();
+    let file = store.claim(60000, 1, 1).unwrap().pop().unwrap();
+    store
+        .start_file(file.id, file.attempt, 1, 7, "session".into(), 60000)
+        .unwrap();
+    let mut db = admin_client(&url).unwrap();
+    db.batch_execute(
+        "update transfer_load_files set due=now(); update transfer_load_batches set ready_at=now()",
+    )
+    .unwrap();
+    let probe = store
+        .claim(60000, 1, 1)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .probe
+        .unwrap();
+    store.request_cancel(&job.job_id, 1, 1000).unwrap();
+    store
+        .finish_probe(file.id, file.attempt, probe, Some(60000))
+        .unwrap();
+    store.advance(1).unwrap();
+    assert_eq!(
+        store.get_transfer(&job.job_id).unwrap().unwrap().state,
+        TransferState::Canceled
+    );
 }
 
 #[test]

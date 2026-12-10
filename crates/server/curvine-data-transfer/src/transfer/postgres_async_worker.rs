@@ -255,6 +255,15 @@ impl super::LoadBatchStore for AsyncPostgresWorker {
     ) -> FsResult<Vec<super::BatchFile>> {
         self.call(move |s| s.claim(lease_ms, max_attempts, limit))
     }
+    fn finish_probe(
+        &self,
+        id: i64,
+        attempt: u64,
+        probe: super::BatchProbe,
+        renewal_ms: Option<i64>,
+    ) -> FsResult<()> {
+        self.call(move |s| s.finish_probe(id, attempt, probe, renewal_ms))
+    }
     fn renew_preparation(&self, id: i64, attempt: u64, lease_ms: i64) -> FsResult<bool> {
         self.call(move |s| s.renew_preparation(id, attempt, lease_ms))
     }

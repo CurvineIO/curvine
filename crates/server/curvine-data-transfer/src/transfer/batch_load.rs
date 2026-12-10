@@ -20,7 +20,57 @@ use curvine_model::{TransferJobRecord, TransferTaskReport};
 pub const BATCH_FILE_PREFIX: &str = "batch-file-";
 pub const BATCH_RUN_PREFIX: &str = "batch-run-";
 
+/// Snapshot of the expired assignment. The due time fences a probe racing a report.
+#[derive(Clone)]
+pub struct BatchProbe {
+    pub worker_id: u32,
+    pub session: String,
+    pub due: std::time::SystemTime,
+    pub overdue_ms: i64,
+}
+
+impl BatchProbe {
+    /// A missing task is confirmed by the recorded worker or by its session being replaced.
+    /// An RPC error is inconclusive until the original lease has exceeded the stale grace.
+    pub fn reconcile(
+        self,
+        file: &BatchFile,
+        store: &dyn LoadBatchStore,
+        result: FsResult<Option<curvine_proto::QueryTransferTaskResponse>>,
+        lease_ms: i64,
+        stale_ms: i64,
+    ) -> FsResult<()> {
+        use curvine_proto::TransferTaskStateProto::*;
+        let renewal = match result {
+            Ok(Some(response)) => match response.state() {
+                TransferTaskCompleted => {
+                    store.complete_files(vec![(
+                        file.job.job_id.clone(),
+                        response.progress.loaded_size,
+                    )])?;
+                    return Ok(());
+                }
+                TransferTaskRunning | TransferTaskPending => Some(lease_ms),
+                _ => None,
+            },
+            Ok(None) => None,
+            Err(_) if self.overdue_ms < stale_ms => return Ok(()),
+            Err(err) => {
+                log::warn!(
+                    "batch Load probe for file {} attempt {} exceeded the stale timeout: {}",
+                    file.id,
+                    file.attempt,
+                    err
+                );
+                None
+            }
+        };
+        store.finish_probe(file.id, file.attempt, self, renewal)
+    }
+}
+
 pub struct BatchFile {
+    pub probe: Option<BatchProbe>,
     pub id: i64,
     pub attempt: u64,
     pub job: TransferJobRecord,
@@ -69,6 +119,14 @@ pub trait LoadBatchStore: Send + Sync {
     /// Stable file job ID, Worker ID and Worker session for each cancellation RPC.
     fn claim_cancellations(&self, limit: usize) -> FsResult<Vec<(String, u32, String)>>;
     fn claim(&self, lease_ms: i64, max_attempts: usize, limit: usize) -> FsResult<Vec<BatchFile>>;
+    /// None requeues the expired assignment. Some extends it after the worker confirms ownership.
+    fn finish_probe(
+        &self,
+        id: i64,
+        attempt: u64,
+        probe: BatchProbe,
+        renewal_ms: Option<i64>,
+    ) -> FsResult<()>;
     fn renew_preparation(&self, id: i64, attempt: u64, lease_ms: i64) -> FsResult<bool>;
     fn start_file(
         &self,
