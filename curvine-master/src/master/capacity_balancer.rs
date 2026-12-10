@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::capacity_balance::{
-    plan_capacity_balance, PlanOutcome, WorkerCapacity, DEFAULT_THRESHOLD_BPS,
+    plan_capacity_balance, BalancePlan, PlanOutcome, WorkerCapacity, DEFAULT_THRESHOLD_BPS,
 };
 use super::fs::policy::{ChooseContext, WeightedWorkerPolicy, WorkerPolicy};
 use super::fs::MasterFilesystem;
@@ -302,31 +302,18 @@ impl State {
         )
         .map_err(|error| FsError::invalid_argument(error.to_string()))?;
         match plan.outcome {
-            PlanOutcome::Balanced if sessions.len() >= 2 => self.status.phase = Phase::Balanced,
+            PlanOutcome::Balanced => self.status.phase = Phase::Balanced,
             PlanOutcome::Planned => {
                 self.status.round = self.status.round.saturating_add(1);
                 self.status.round_budget_bytes = plan.total_bytes;
                 self.status.round_admitted_bytes = 0;
-                self.round = Some(Round {
-                    sources: plan
-                        .sources
-                        .into_iter()
-                        .filter(|b| b.limit_bytes > 0)
-                        .map(|b| (b.worker_id, b.limit_bytes))
-                        .collect(),
-                    targets: plan
-                        .targets
-                        .into_iter()
-                        .filter(|b| b.limit_bytes > 0)
-                        .map(|b| (b.worker_id, b.limit_bytes))
-                        .collect(),
-                    sessions,
-                    source_index: 0,
-                    cursor: None,
-                    remaining: plan.total_bytes,
-                });
+                self.round = Some(Round::from_plan(plan, sessions));
             }
-            _ => self.block("no feasible source and target byte budgets"),
+            PlanOutcome::NoEligibleWorkers => self.block("no fresh Worker to plan against"),
+            PlanOutcome::NoFeasibleMove => self.block("no feasible source and target byte budgets"),
+            PlanOutcome::BudgetExhausted => {
+                self.block("round budget is zero; set master.balancer_bytes_per_iteration")
+            }
         }
         Ok(())
     }
@@ -340,6 +327,30 @@ fn fresh(fs: &MasterFilesystem, worker: &WorkerInfo, now: u64) -> bool {
 }
 
 impl Round {
+    fn from_plan(plan: BalancePlan, sessions: BTreeMap<u32, String>) -> Self {
+        Self {
+            // `planned_bytes` sum to `total_bytes` on each side. Using the
+            // per-Worker `limit_bytes` instead would let the round admit more
+            // than its configured byte budget.
+            sources: plan
+                .sources
+                .into_iter()
+                .filter(|b| b.planned_bytes > 0)
+                .map(|b| (b.worker_id, b.planned_bytes))
+                .collect(),
+            targets: plan
+                .targets
+                .into_iter()
+                .filter(|b| b.planned_bytes > 0)
+                .map(|b| (b.worker_id, b.planned_bytes))
+                .collect(),
+            sessions,
+            source_index: 0,
+            cursor: None,
+            remaining: plan.total_bytes,
+        }
+    }
+
     /// Read at most one reverse-index page, without holding the namespace lock
     /// across ticks. Consume both budgets only when the tracker admits a Move.
     fn scan(
@@ -378,7 +389,10 @@ impl Round {
             let Some(block) = dir.replication_block_state(block_id)? else {
                 continue;
             };
-            if !block.complete || block.len <= 0 || block.len as u64 > source_left {
+            if !block.complete
+                || block.len <= 0
+                || block.len as u64 > source_left.min(self.remaining)
+            {
                 continue;
             }
             let len = block.len as u64;
@@ -535,6 +549,234 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::master::journal::JournalSystem;
+    use crate::master::Master;
+    use curvine_config::ClusterConf;
+    use curvine_model::*;
+    use curvine_runtime::common::Utils;
+    use curvine_runtime::runtime::AsyncRuntime;
+
+    fn worker_capacity(
+        worker_id: u32,
+        capacity_bytes: i64,
+        used: i64,
+        weight: u32,
+    ) -> WorkerCapacity {
+        WorkerCapacity {
+            worker_id,
+            weight,
+            capacity_bytes,
+            available_bytes: capacity_bytes - used,
+            cache_used_bytes: used,
+            allocatable_bytes: capacity_bytes - used,
+        }
+    }
+
+    #[test]
+    fn round_budgets_never_exceed_the_planned_round_total() {
+        let plan = plan_capacity_balance(
+            &[
+                worker_capacity(7, 300, 150, 3),
+                worker_capacity(2, 100, 100, 1),
+            ],
+            DEFAULT_THRESHOLD_BPS,
+            60,
+        )
+        .unwrap();
+        assert_eq!(plan.outcome, PlanOutcome::Planned);
+        assert_eq!(plan.total_bytes, 60);
+        assert_eq!(plan.sources[0].limit_bytes, 75);
+
+        let round = Round::from_plan(plan, BTreeMap::new());
+        assert_eq!(round.remaining, 60);
+        assert_eq!(
+            round.sources.iter().map(|(_, bytes)| *bytes).sum::<u64>(),
+            60
+        );
+        assert_eq!(round.targets.values().sum::<u64>(), 60);
+        assert!(round
+            .sources
+            .iter()
+            .all(|(_, bytes)| *bytes <= round.remaining));
+        assert!(round
+            .targets
+            .values()
+            .all(|bytes| *bytes <= round.remaining));
+    }
+
+    #[test]
+    fn single_fresh_worker_is_reported_as_balanced_not_blocked() {
+        let (fs, _conf) = settle_fs("single-worker");
+        add_move_workers(&fs, &[1]);
+        let mut state = State {
+            status: BalanceStatus {
+                phase: Phase::Running,
+                ..Default::default()
+            },
+            epoch: Some(fs.drain_delete_epoch()),
+            ..Default::default()
+        };
+        state.begin_round(&fs).unwrap();
+        assert_eq!(state.status.phase, Phase::Balanced);
+        assert_eq!(state.status.detail, None);
+    }
+
+    fn settle_fs(name: &str) -> (MasterFilesystem, ClusterConf) {
+        Master::init_test_metrics();
+        let mut conf = ClusterConf::format();
+        conf.testing = true;
+        conf.journal.enable = false;
+        conf.master.decommission_drain_enabled = true;
+        conf.master.meta_dir = Utils::test_sub_dir(format!(
+            "capacity-balancer-test/meta-{}-{}",
+            name,
+            Utils::rand_str(6)
+        ));
+        conf.journal.journal_dir = Utils::test_sub_dir(format!(
+            "capacity-balancer-test/journal-{}-{}",
+            name,
+            Utils::rand_str(6)
+        ));
+        let fs = JournalSystem::fs_only_for_test(&conf).unwrap();
+        (fs, conf)
+    }
+
+    fn add_move_workers(fs: &MasterFilesystem, ids: &[u32]) {
+        for id in ids {
+            let mut worker = WorkerInfo::new(
+                WorkerAddress {
+                    worker_id: *id,
+                    ..Default::default()
+                },
+                1,
+            );
+            worker.worker_session_id = format!("session-{id}");
+            worker.last_update = LocalTime::mills();
+            worker.add_storage(StorageInfo {
+                dir_id: *id,
+                storage_id: format!("storage-{id}"),
+                capacity: 1 << 30,
+                available: 1 << 30,
+                ..Default::default()
+            });
+            fs.add_test_worker(worker);
+        }
+    }
+
+    fn settle_block(fs: &MasterFilesystem, path: &str, replicas: i32, locations: &[u32]) -> i64 {
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(replicas)
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap()
+            .block
+            .id;
+        fs.complete_file(
+            path,
+            None,
+            4,
+            vec![CommitBlock {
+                block_id: block,
+                block_len: 4,
+                locations: locations
+                    .iter()
+                    .map(|worker_id| BlockLocation::with_id(*worker_id))
+                    .collect(),
+            }],
+            "",
+            false,
+            None,
+        )
+        .unwrap();
+        block
+    }
+
+    fn settle_manager(fs: &MasterFilesystem, conf: &ClusterConf) -> Arc<MasterReplicationManager> {
+        let rt = Arc::new(AsyncRuntime::single());
+        MasterReplicationManager::new(fs, conf, &rt, &fs.worker_manager).unwrap()
+    }
+
+    fn pending_move(block_id: i64, source: u32, target: u32) -> Pending {
+        Pending {
+            block_id,
+            request: MoveRequest {
+                source,
+                target,
+                source_session: format!("session-{source}"),
+                target_session: format!("session-{target}"),
+            },
+            observed_at_ms: None,
+            refresh_deadline: None,
+        }
+    }
+
+    #[test]
+    fn settlement_keeps_a_move_fenced_until_the_source_release_is_acknowledged() {
+        let (fs, conf) = settle_fs("release-pending");
+        add_move_workers(&fs, &[1, 2, 3]);
+        let block = settle_block(&fs, "/move", 2, &[1, 2, 3]);
+        let manager = settle_manager(&fs, &conf);
+        let epoch = fs.drain_delete_epoch();
+        {
+            let dir = fs.fs_dir.read();
+            let state = dir.replication_block_state(block).unwrap().unwrap();
+            fs.worker_manager
+                .write()
+                .queue_move_release(block, 1, &state, 2, epoch);
+        }
+        assert!(fs.worker_manager.read().has_replica_release(block, 1));
+
+        let mut pending = pending_move(block, 1, 2);
+        assert_eq!(pending.settled(&fs, &manager).unwrap(), None);
+
+        // Without the queued release a source still in metadata is not settled.
+        let (fs, conf) = settle_fs("source-present");
+        add_move_workers(&fs, &[1, 2]);
+        let block = settle_block(&fs, "/move", 2, &[1, 2]);
+        let manager = settle_manager(&fs, &conf);
+        let mut pending = pending_move(block, 1, 2);
+        assert_eq!(pending.settled(&fs, &manager).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn settlement_requires_fresh_capacity_reports_after_the_move() {
+        let (fs, conf) = settle_fs("fresh-capacity");
+        add_move_workers(&fs, &[1, 2]);
+        let block = settle_block(&fs, "/move", 1, &[2]);
+        let manager = settle_manager(&fs, &conf);
+        let mut pending = pending_move(block, 1, 2);
+
+        // The first observation captures a watermark; pre-move reports cannot
+        // settle the Move.
+        assert_eq!(pending.settled(&fs, &manager).unwrap(), None);
+        let observed = pending.observed_at_ms.unwrap();
+
+        {
+            let mut wm = fs.worker_manager.write();
+            for id in [1, 2] {
+                wm.worker_map.workers.get_mut(&id).unwrap().last_update = observed + 1;
+            }
+        }
+        assert_eq!(pending.settled(&fs, &manager).unwrap(), Some(true));
+
+        // Missing the refresh deadline reports a failed settlement.
+        let mut stale = pending_move(block, 1, 2);
+        assert_eq!(stale.settled(&fs, &manager).unwrap(), None);
+        stale.refresh_deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(stale.settled(&fs, &manager).unwrap(), Some(false));
+    }
 
     #[test]
     fn stop_keeps_a_pending_move_for_settlement_without_new_admission() {
