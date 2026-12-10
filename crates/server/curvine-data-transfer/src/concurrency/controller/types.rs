@@ -171,6 +171,12 @@ pub struct LimitsUpdate {
 pub enum Refused {
     /// The update would leave the budget range without `0 < min <= max`.
     Range { min_bytes: i64, max_bytes: i64 },
+    /// The budget asked for is outside the budget range.
+    Target {
+        target_bytes: i64,
+        min_bytes: i64,
+        max_bytes: i64,
+    },
 }
 
 impl fmt::Display for Refused {
@@ -182,6 +188,14 @@ impl fmt::Display for Refused {
             } => write!(
                 f,
                 "the budget range would be {min_bytes}..{max_bytes} bytes; it must have 0 < min <= max"
+            ),
+            Self::Target {
+                target_bytes,
+                min_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "a budget of {target_bytes} bytes is outside the budget range {min_bytes}..{max_bytes} bytes; change the range first or pick a value inside it"
             ),
         }
     }

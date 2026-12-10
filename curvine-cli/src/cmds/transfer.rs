@@ -21,7 +21,8 @@ use curvine_core_error::{err_box, CommonResult};
 use curvine_model::{TransferKind, TransferState};
 use curvine_proto::{
     CancelTransferResponse, GetTransferStatusResponse, ListTransferTenantsResponse,
-    ListTransfersResponse, SubmitTransferResponse, TransferConcurrencyRequest,
+    ListTransfersResponse, SetTransferConcurrencyTargetRequest,
+    SetTransferConcurrencyTargetResponse, SubmitTransferResponse, TransferConcurrencyRequest,
     TransferConcurrencyResponse, TransferJobStatusProto, TransferTaskStatusProto,
     TransferTaskSummaryProto, TransferTenantSummaryProto,
 };
@@ -181,7 +182,11 @@ pub struct TransferTenantsCommand {
 }
 
 #[derive(Parser, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct TransferConcurrencyCommand {
+    #[command(subcommand)]
+    debug: Option<TransferConcurrencyDebugCommand>,
+
     /// Cap on in-flight UFS requests across the cluster; 0 removes the cap
     #[arg(long)]
     max_connections: Option<i64>,
@@ -210,6 +215,23 @@ pub struct TransferConcurrencyCommand {
     /// Dispatch again after --pause
     #[arg(long)]
     resume: bool,
+
+    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
+    format: OutputFormat,
+}
+
+#[derive(Subcommand, Debug)]
+enum TransferConcurrencyDebugCommand {
+    /// Debug: set the budget the probe is at, once. Not configuration: the
+    /// probe moves on from it, and a restart of the transfer service forgets it
+    SetTarget(TransferConcurrencySetTargetCommand),
+}
+
+#[derive(Parser, Debug)]
+pub struct TransferConcurrencySetTargetCommand {
+    /// The budget, such as 512MB; must be inside the budget range
+    #[arg(value_name = "BYTES")]
+    bytes: String,
 
     #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
     format: OutputFormat,
@@ -388,6 +410,18 @@ fn parse_rate(option: &str, value: &str) -> CommonResult<u64> {
     }
 }
 
+/// "512MB" or a number of bytes.
+fn parse_bytes(what: &str, value: &str) -> CommonResult<i64> {
+    let bytes = match ByteUnit::from_str(value.trim()) {
+        Ok(size) => i64::try_from(size.as_byte()).ok(),
+        Err(err) => return err_box!("Invalid {} {}: {}", what, value, err),
+    };
+    match bytes {
+        Some(bytes) => Ok(bytes),
+        None => err_box!("Invalid {} {}: too large", what, value),
+    }
+}
+
 impl TransferConcurrencyCommand {
     /// The limits the options ask to change; none without options.
     fn request(&self) -> CommonResult<TransferConcurrencyRequest> {
@@ -426,6 +460,9 @@ impl TransferConcurrencyCommand {
     }
 
     async fn execute(&self, client: TransferClient) -> CommonResult<()> {
+        if let Some(TransferConcurrencyDebugCommand::SetTarget(cmd)) = &self.debug {
+            return cmd.execute(client).await;
+        }
         let request = self.request()?;
         let response = handle_rpc_result(client.concurrency(request.clone())).await;
         println!("{}", render_concurrency(self.format, &response)?);
@@ -451,6 +488,33 @@ fn check_low_end_applied(
         status.min_inflight_bytes.unwrap_or(0),
         asked
     )
+}
+
+impl TransferConcurrencySetTargetCommand {
+    fn request(&self) -> CommonResult<SetTransferConcurrencyTargetRequest> {
+        Ok(SetTransferConcurrencyTargetRequest {
+            target_bytes: Some(parse_bytes("budget", &self.bytes)?),
+        })
+    }
+
+    async fn execute(&self, client: TransferClient) -> CommonResult<()> {
+        let request = self.request()?;
+        let response = handle_rpc_result(client.set_concurrency_target(request)).await;
+        let status = target_status(response)?;
+        println!("{}", render_concurrency(self.format, &status)?);
+        Ok(())
+    }
+}
+
+/// The budget after `set-target`. `status` is `optional` on the wire and
+/// mandatory here: an answer without it does not say what the budget is now.
+fn target_status(
+    response: SetTransferConcurrencyTargetResponse,
+) -> CommonResult<TransferConcurrencyResponse> {
+    match response.status {
+        Some(status) => Ok(status),
+        None => err_box!("SetTransferConcurrencyTargetResponse is missing status"),
+    }
 }
 
 /// What `cv transfer concurrency` prints for the service's answer. `enabled`
@@ -1096,6 +1160,13 @@ mod tests {
         )
     }
 
+    fn set_target(args: &[&str]) -> TransferConcurrencySetTargetCommand {
+        match concurrency(args).unwrap().debug {
+            Some(TransferConcurrencyDebugCommand::SetTarget(command)) => command,
+            None => panic!("{args:?} did not parse as set-target"),
+        }
+    }
+
     #[test]
     fn the_budget_range_is_given_as_in_the_configuration_file() {
         let request = |args: &[&str]| concurrency(args).unwrap().request();
@@ -1126,6 +1197,35 @@ mod tests {
     }
 
     #[test]
+    fn set_target_is_a_command_of_its_own_and_takes_no_limits() {
+        let command = set_target(&["set-target", "512MB", "--format", "json"]);
+        assert_eq!(command.request().unwrap().target_bytes, Some(512 << 20));
+        assert_eq!(command.format, OutputFormat::Json);
+        assert_eq!(
+            set_target(&["set-target", "1048576"])
+                .request()
+                .unwrap()
+                .target_bytes,
+            Some(1 << 20)
+        );
+        let err = set_target(&["set-target", "lots"]).request().unwrap_err();
+        assert!(err.to_string().contains("Invalid budget lots"), "{err}");
+
+        // It is not one of the limits, and is not given with them.
+        assert!(concurrency(&["set-target"]).is_err());
+        assert!(concurrency(&["--set-target", "512MB"]).is_err());
+        assert!(concurrency(&["--pause", "set-target", "512MB"]).is_err());
+        let with_limit = ["--max-bandwidth", "1GB/s", "set-target", "512MB"];
+        assert!(concurrency(&with_limit).is_err());
+        // The limits command is what it was.
+        let limits = concurrency(&["--max-bandwidth", "1GB/s", "--pause"]).unwrap();
+        assert!(limits.debug.is_none());
+        let request = limits.request().unwrap();
+        assert_eq!(request.max_bandwidth, Some(1 << 30));
+        assert_eq!(request.paused, Some(true));
+    }
+
+    #[test]
     fn a_service_that_skipped_the_low_end_is_reported() {
         let asked = TransferConcurrencyRequest {
             min_inflight_bytes: Some(128 << 20),
@@ -1150,5 +1250,21 @@ mod tests {
             ..Default::default()
         };
         assert!(check_low_end_applied(&upper_only, &answer(Some(64 << 20))).is_ok());
+    }
+
+    #[test]
+    fn a_set_target_answer_without_the_status_is_an_error() {
+        let err = target_status(SetTransferConcurrencyTargetResponse::default()).unwrap_err();
+        assert!(err.to_string().contains("missing status"), "{err}");
+
+        let status = TransferConcurrencyResponse {
+            enabled: Some(true),
+            target_bytes: Some(512 << 20),
+            ..Default::default()
+        };
+        let answer = SetTransferConcurrencyTargetResponse {
+            status: Some(status.clone()),
+        };
+        assert_eq!(target_status(answer).unwrap(), status);
     }
 }

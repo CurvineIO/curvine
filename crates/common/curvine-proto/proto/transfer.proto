@@ -357,3 +357,20 @@ message TransferConcurrencyResponse {
   optional uint64 congestion_errors = 25;
   optional uint64 dispatch_blocked_budget = 26;
 }
+
+// Debugging aid, not configuration: replace the budget the probe has arrived
+// at (`target_bytes` of TransferConcurrencyResponse), once. Nothing holds
+// the budget there: the probe continues from the new value, and a congestion
+// cut or a limit moves it as they move any budget. Not persisted.
+message SetTransferConcurrencyTargetRequest {
+  // Mandatory; a request without it is refused. Must be inside the budget
+  // range: a value outside it is refused, not clamped.
+  optional int64 target_bytes = 1;
+}
+
+message SetTransferConcurrencyTargetResponse {
+  // The budget after the change, as TransferConcurrency reports it.
+  // Mandatory: the service always sends it. A service that runs no budget
+  // answers with an error instead.
+  optional TransferConcurrencyResponse status = 1;
+}

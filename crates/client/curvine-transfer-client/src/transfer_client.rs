@@ -25,11 +25,12 @@ use curvine_net::net::NodeAddr;
 use curvine_proto::{
     CancelTransferRequest, CancelTransferResponse, GetTransferStatusRequest,
     GetTransferStatusResponse, ListTransferTenantsRequest, ListTransferTenantsResponse,
-    ListTransfersRequest, ListTransfersResponse, RetryTransferRequest, SubmitTransferRequest,
-    SubmitTransferResponse, SyncTransferWorkerRequest, SyncTransferWorkerResponse,
-    TransferConcurrencyRequest, TransferConcurrencyResponse, TransferProgressProto,
-    TransferTaskReportRequest, TransferTaskReportResponse, WatchTransferRequest,
-    WatchTransferResponse,
+    ListTransfersRequest, ListTransfersResponse, RetryTransferRequest,
+    SetTransferConcurrencyTargetRequest, SetTransferConcurrencyTargetResponse,
+    SubmitTransferRequest, SubmitTransferResponse, SyncTransferWorkerRequest,
+    SyncTransferWorkerResponse, TransferConcurrencyRequest, TransferConcurrencyResponse,
+    TransferProgressProto, TransferTaskReportRequest, TransferTaskReportResponse,
+    WatchTransferRequest, WatchTransferResponse,
 };
 use curvine_rpc::client::ClusterConnector;
 use curvine_runtime::runtime::Runtime;
@@ -295,6 +296,20 @@ impl TransferClient {
     ) -> FsResult<TransferConcurrencyResponse> {
         self.connector
             .proto_rpc::<_, TransferConcurrencyResponse, FsError>(RpcCode::TransferConcurrency, req)
+            .await
+    }
+
+    /// Debugging aid, not configuration: set the budget the probe is at,
+    /// once. The answer carries the state of the budget after that.
+    pub async fn set_concurrency_target(
+        &self,
+        req: SetTransferConcurrencyTargetRequest,
+    ) -> FsResult<SetTransferConcurrencyTargetResponse> {
+        self.connector
+            .proto_rpc::<_, SetTransferConcurrencyTargetResponse, FsError>(
+                RpcCode::SetTransferConcurrencyTarget,
+                req,
+            )
             .await
     }
 }

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! What an operator does to a running controller: the budget range changed
-//! as a limit.
+//! as a limit, and the budget itself set by hand for debugging.
 
 use super::probe::Driver;
 use super::*;
@@ -22,6 +22,13 @@ fn range(min_mib: Option<i64>, max_mib: Option<i64>) -> LimitsUpdate {
     LimitsUpdate {
         min_bytes: min_mib.map(|mib| mib * MIB),
         max_bytes: max_mib.map(|mib| mib * MIB),
+        ..LimitsUpdate::default()
+    }
+}
+
+fn paused(paused: bool) -> LimitsUpdate {
+    LimitsUpdate {
+        paused: Some(paused),
         ..LimitsUpdate::default()
     }
 }
@@ -37,6 +44,11 @@ fn hungry(seq: u64) -> WorkerUsage {
 /// A link that carries a quarter of the budget per second, without a knee.
 fn open_link(target: i64) -> i64 {
     target / 4
+}
+
+/// A link with its knee at 400 MiB of budget.
+fn link(target: i64) -> i64 {
+    (target / 4).min(100 * MIB)
 }
 
 #[test]
@@ -145,6 +157,59 @@ fn the_probe_and_the_cuts_keep_to_a_range_changed_at_runtime() {
     assert_eq!(snapshot.target_bytes, 128 * MIB);
 }
 
+#[test]
+fn a_budget_set_by_hand_must_be_inside_the_range() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c1", t0);
+    assert_eq!(controller.sync(hungry(1), t0).quota_bytes, 64 * MIB);
+    controller.override_target(512 * MIB, t0).unwrap();
+
+    for target in [i64::MIN, -1, 0, 64 * MIB - 1, 4096 * MIB + 1, i64::MAX] {
+        let refused = controller.override_target(target, t0).unwrap_err();
+        assert_eq!(
+            refused,
+            Refused::Target {
+                target_bytes: target,
+                min_bytes: 64 * MIB,
+                max_bytes: 4096 * MIB
+            }
+        );
+        // The message names the range the value had to be in.
+        let message = refused.to_string();
+        assert!(
+            message.contains(&format!("{}..{} bytes", 64 * MIB, 4096 * MIB)),
+            "{message}"
+        );
+        assert_eq!(controller.snapshot(t0).target_bytes, 512 * MIB);
+    }
+
+    // The ends of the range are inside it, and the quota follows.
+    controller.override_target(4096 * MIB, t0).unwrap();
+    assert_eq!(controller.snapshot(t0).target_bytes, 4096 * MIB);
+    assert_eq!(controller.sync(hungry(2), t0).quota_bytes, 4096 * MIB);
+    controller.override_target(64 * MIB, t0).unwrap();
+    assert_eq!(controller.sync(hungry(3), t0).quota_bytes, 64 * MIB);
+}
+
+#[test]
+fn the_dispatch_gate_follows_a_budget_set_by_hand() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c1", t0);
+    controller.sync(usage(1, 1), t0);
+    let next = || dispatch(&controller, &[1], price(16), t0);
+    // Four tasks fill the 64 MiB the budget starts at.
+    for _ in 0..4 {
+        assert_eq!(next(), Dispatch::Worker(1));
+    }
+    assert_eq!(next(), Dispatch::Blocked(BlockReason::Budget));
+
+    controller.override_target(96 * MIB, t0).unwrap();
+    for _ in 0..2 {
+        assert_eq!(next(), Dispatch::Worker(1));
+    }
+    assert_eq!(next(), Dispatch::Blocked(BlockReason::Budget));
+}
+
 /// A cluster large enough to space out its quota recomputations answers a
 /// sync inside the spacing from the last recomputation. A budget the
 /// operator moved is not made to wait for the next one.
@@ -167,9 +232,145 @@ fn quotas_follow_an_operator_at_the_next_sync_in_a_large_cluster_too() {
     // Unchanged, the answer inside the spacing is the earlier one.
     assert_eq!(large_cluster(|_, _| ()), 64 * MIB);
     assert_eq!(
+        large_cluster(|controller, now| controller.override_target(256 * MIB, now).unwrap()),
+        256 * MIB
+    );
+    assert_eq!(
         large_cluster(|controller, now| controller
             .update_limits(range(Some(256), None), now)
             .unwrap()),
         256 * MIB
     );
+}
+
+#[test]
+fn the_probe_continues_from_a_budget_set_by_hand() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c1", t0);
+    controller.sync(usage(1, 1), t0);
+    // Still ramping, and gaining with every step.
+    let mut worker = Driver::new(t0);
+    let now = worker.run(&controller, 3, 0, link);
+    let ramping = controller.snapshot(now);
+    assert_eq!(ramping.phase, "startup");
+    assert!(ramping.target_bytes < 400 * MIB, "{ramping:?}");
+
+    // Far past the knee. The goodput there is several times what the ramp
+    // last measured: read as one more gain of the ramp, it would grow the
+    // budget again when the next window closes.
+    controller.override_target(2048 * MIB, now).unwrap();
+    for windows in 1..=5 {
+        let now = worker.run(&controller, 1, 0, link);
+        let held = controller.snapshot(now);
+        assert_eq!(held.target_bytes, 2048 * MIB, "after {windows} windows");
+        assert_eq!(held.phase, "steady", "after {windows} windows");
+    }
+
+    // Nothing pins it there. The probe's next cycle starts from it: the
+    // down test finds the smaller budget just as good and keeps it.
+    let now = worker.run(&controller, 8, 0, link);
+    assert_eq!(controller.snapshot(now).target_bytes, 1536 * MIB);
+}
+
+#[test]
+fn a_window_under_the_budget_before_the_jump_is_not_judged_against_the_new_one() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(
+        ControllerConf {
+            max_bandwidth: 50 * MIB as u64,
+            ..conf()
+        },
+        "c1",
+        t0,
+    );
+    controller.sync(usage(1, 1), t0);
+    controller.override_target(1024 * MIB, t0).unwrap();
+    // Nine seconds of a ten second window at twice the bandwidth cap.
+    let report = |seconds: u64| {
+        controller.sync(
+            WorkerUsage {
+                used_bytes: 1024 * MIB,
+                peak_bytes: 1024 * MIB,
+                used_streams: 256,
+                completed_bytes_total: seconds.min(9) as i64 * 100 * MIB,
+                ..usage(1, 1 + seconds)
+            },
+            t0 + Duration::from_secs(seconds),
+        )
+    };
+    for seconds in 1..=9 {
+        report(seconds);
+    }
+    // The operator brings the budget down. The window would close a second
+    // later with goodput measured under four times this budget, and the cap
+    // would scale the new budget down by it.
+    let t9 = t0 + Duration::from_secs(9);
+    controller.override_target(256 * MIB, t9).unwrap();
+    report(10);
+    let t10 = t0 + Duration::from_secs(10);
+    assert_eq!(controller.snapshot(t10).target_bytes, 256 * MIB);
+}
+
+#[test]
+fn a_pause_or_a_conflict_does_not_refuse_a_budget_set_by_hand() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c1", t0);
+    controller.sync(hungry(1), t0);
+    controller.update_limits(paused(true), t0).unwrap();
+    controller.override_target(256 * MIB, t0).unwrap();
+    // Quotas follow at once; dispatch stays held.
+    assert_eq!(controller.sync(hungry(2), t0).quota_bytes, 256 * MIB);
+    assert_eq!(
+        dispatch(&controller, &[1], price(16), t0),
+        Dispatch::Blocked(BlockReason::Paused)
+    );
+    assert!(controller.snapshot(t0).paused);
+    controller.update_limits(paused(false), t0).unwrap();
+
+    // The worker keeps coming back with another controller's id.
+    let mut now = t0;
+    for seq in 3..15 {
+        now += Duration::from_secs(1);
+        controller.sync(
+            WorkerUsage {
+                controller_id: "other".to_string(),
+                ..hungry(seq)
+            },
+            now,
+        );
+    }
+    assert!(controller.snapshot(now).conflict);
+    controller.override_target(512 * MIB, now).unwrap();
+    let snapshot = controller.snapshot(now);
+    assert!(snapshot.conflict);
+    assert_eq!(snapshot.target_bytes, 512 * MIB);
+    let grant = controller.sync(hungry(15), now);
+    assert!(grant.conflict);
+    assert_eq!(grant.quota_bytes, 512 * MIB);
+    assert_eq!(
+        dispatch(&controller, &[1], price(16), now),
+        Dispatch::Blocked(BlockReason::Conflict)
+    );
+}
+
+#[test]
+fn quotas_of_a_previous_controller_do_not_replace_a_budget_set_by_hand() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c2", t0);
+    let inherited = |id: u32| WorkerUsage {
+        controller_id: "c1".to_string(),
+        quota_bytes: 300 * MIB,
+        used_bytes: 300 * MIB,
+        ..usage(id, 77)
+    };
+    // The controller has restarted and resumes from what workers hold.
+    controller.sync(inherited(1), t0);
+    assert_eq!(controller.snapshot(t0).target_bytes, 300 * MIB);
+
+    controller.override_target(128 * MIB, t0).unwrap();
+    // A second worker reports in, still inside the time the resume counts
+    // such quotas.
+    let t1 = t0 + Duration::from_secs(1);
+    controller.sync(inherited(2), t1);
+    assert_eq!(controller.snapshot(t1).target_bytes, 128 * MIB);
 }

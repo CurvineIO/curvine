@@ -27,7 +27,8 @@ use curvine_model::{
 };
 use curvine_proto::{
     ListTransferTenantsRequest, ListTransferTenantsResponse, ListTransfersRequest,
-    ListTransfersResponse, SubmitTransferRequest, SyncTransferWorkerRequest,
+    ListTransfersResponse, SetTransferConcurrencyTargetRequest,
+    SetTransferConcurrencyTargetResponse, SubmitTransferRequest, SyncTransferWorkerRequest,
     SyncTransferWorkerResponse, TransferConcurrencyRequest, TransferConcurrencyResponse,
     TransferJobStatusProto, TransferProgressProto, TransferTaskReportRequest,
     TransferTaskStateProto, TransferTaskStatusProto, TransferTaskSummaryProto,
@@ -704,6 +705,41 @@ where
                 },
                 now,
             )
+            .map_err(refused)?;
+        Ok(concurrency_status_to_proto(controller.snapshot(now)))
+    }
+
+    /// Debugging aid, not configuration: set the budget the probe is at,
+    /// once, and answer with the state of the budget after that. See
+    /// [`ConcurrencyController::override_target`].
+    pub fn set_concurrency_target(
+        &self,
+        req: SetTransferConcurrencyTargetRequest,
+    ) -> FsResult<SetTransferConcurrencyTargetResponse> {
+        // `optional` on the wire and mandatory here. Checked before anything
+        // else, so a service that runs no budget refuses a malformed request
+        // for what it is.
+        let target_bytes = req.target_bytes.ok_or_else(|| {
+            FsError::invalid_argument("SetTransferConcurrencyTargetRequest is missing target_bytes")
+        })?;
+        Ok(SetTransferConcurrencyTargetResponse {
+            status: Some(self.override_concurrency_target(target_bytes)?),
+        })
+    }
+
+    /// [`Self::set_concurrency_target`] for a caller in this process.
+    pub fn override_concurrency_target(
+        &self,
+        target_bytes: i64,
+    ) -> FsResult<TransferConcurrencyResponse> {
+        let Some(controller) = &self.concurrency else {
+            return Err(FsError::invalid_argument(
+                "transfer.global_adaptive_concurrency is not enabled on this transfer service; there is no budget to set",
+            ));
+        };
+        let now = Instant::now();
+        controller
+            .override_target(target_bytes, now)
             .map_err(refused)?;
         Ok(concurrency_status_to_proto(controller.snapshot(now)))
     }

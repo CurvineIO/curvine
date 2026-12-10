@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The operator's side: limits changed at runtime and the snapshot behind
-//! the metrics, the REST endpoint and the CLI.
+//! The operator's side: limits changed at runtime, the budget set by hand
+//! for debugging, and the snapshot behind the metrics, the REST endpoint and
+//! the CLI.
 
 use super::types::{ControllerSnapshot, LimitsUpdate, Refused, UNLIMITED_STREAMS};
 use super::{ConcurrencyController, State};
@@ -66,6 +67,38 @@ impl ConcurrencyController {
         Ok(())
     }
 
+    /// Replace the budget the probe has arrived at, once. For debugging, not
+    /// configuration: nothing holds the budget there. The probe goes on from
+    /// `target` in steady state, with no goodput to compare against until it
+    /// has measured some at the new budget, and a congestion cut, the
+    /// bandwidth cap and the stream rate floor move it as they move any
+    /// budget. A pause or a conflict does not refuse it: quotas follow at
+    /// once, dispatch when the pause or the conflict ends.
+    ///
+    /// A budget outside the range is refused rather than clamped, so a
+    /// mistyped value does not pass for the one that was asked for.
+    pub fn override_target(&self, target: i64, now: Instant) -> Result<(), Refused> {
+        let mut state = self.state.lock();
+        let (min_bytes, max_bytes) = (state.conf.min_bytes, state.conf.max_bytes);
+        if target < min_bytes || target > max_bytes {
+            return Err(Refused::Target {
+                target_bytes: target,
+                min_bytes,
+                max_bytes,
+            });
+        }
+        let previous = state.target;
+        // The operator has said where the budget is. Workers that still
+        // report quotas of a previous controller no longer raise it.
+        state.inherit_until = None;
+        state.jump_to(target, now);
+        drop(state);
+        log::warn!(
+            "transfer concurrency: budget set by an operator for debugging, {previous} -> {target} bytes; the probe continues from there"
+        );
+        Ok(())
+    }
+
     pub fn snapshot(&self, now: Instant) -> ControllerSnapshot {
         let state = self.state.lock();
         let (_, horizon) = state.outstanding_and_horizon();
@@ -104,8 +137,8 @@ impl ConcurrencyController {
 }
 
 impl State {
-    /// The operator moved the budget by moving the range past it. As after
-    /// a congestion cut, the probe starts over from the
+    /// The operator moved the budget, by setting it or by moving the range
+    /// past it. As after a congestion cut, the probe starts over from the
     /// new budget and the window is measured afresh: goodput and peaks
     /// counted under the old budget would be judged against the new one.
     /// The next sync recomputes the quotas, however recently they were.

@@ -19,7 +19,10 @@ use curvine_error::FsError;
 use curvine_model::{
     FileStatus, StoragePolicy, StorageState, StorageType, TransferKind, TransferState, TtlAction,
 };
-use curvine_proto::{SubmitTransferRequest, SyncTransferWorkerRequest, TransferConcurrencyRequest};
+use curvine_proto::{
+    SetTransferConcurrencyTargetRequest, SubmitTransferRequest, SyncTransferWorkerRequest,
+    TransferConcurrencyRequest,
+};
 
 use super::service::{
     auto_repair_eligible, auto_repair_in_cooldown, cv_cache_target_needs_repair,
@@ -506,4 +509,53 @@ fn the_budget_range_is_changed_through_the_limits_request() {
         .unwrap_err();
     assert!(matches!(err, FsError::InvalidArgument(_)), "{err}");
     assert!(err.to_string().contains("is not enabled"), "{err}");
+}
+
+/// `target_bytes` is `optional` on the wire and mandatory to the service,
+/// and a service that runs no budget answers a request to set one with an
+/// error, never with a status that could pass for success.
+#[test]
+fn setting_the_budget_by_hand_is_checked_where_it_arrives() {
+    let (controller, with_budget) = service_with_budget();
+    let without_budget = service_without_budget();
+    let target = |bytes: i64| SetTransferConcurrencyTargetRequest {
+        target_bytes: Some(bytes),
+    };
+    let refused = |answer: curvine_error::FsResult<_>, message: &str| {
+        let err: FsError = answer.map(|_| ()).unwrap_err();
+        assert!(matches!(err, FsError::InvalidArgument(_)), "{err}");
+        assert!(err.to_string().contains(message), "{err}");
+    };
+
+    for service in [&with_budget, &without_budget] {
+        refused(
+            service.set_concurrency_target(SetTransferConcurrencyTargetRequest::default()),
+            "SetTransferConcurrencyTargetRequest is missing target_bytes",
+        );
+    }
+    refused(
+        without_budget.set_concurrency_target(target(128 * MIB)),
+        "is not enabled",
+    );
+    // ControllerConf::default() probes in 64 MiB..64 GiB.
+    refused(
+        with_budget.set_concurrency_target(target(MIB)),
+        "outside the budget range 67108864..68719476736 bytes",
+    );
+    assert_eq!(controller.snapshot(Instant::now()).target_bytes, 64 * MIB);
+
+    // Inside the range: the answer is the status after the change.
+    let status = with_budget
+        .set_concurrency_target(target(128 * MIB))
+        .unwrap()
+        .status
+        .expect("the answer carries the status");
+    assert_eq!(status.enabled, Some(true));
+    assert_eq!(status.target_bytes, Some(128 * MIB));
+    assert_eq!(
+        status,
+        with_budget
+            .concurrency_status(TransferConcurrencyRequest::default())
+            .unwrap()
+    );
 }
