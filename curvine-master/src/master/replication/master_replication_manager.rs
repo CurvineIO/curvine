@@ -705,6 +705,12 @@ impl MasterReplicationManager {
             }) else {
                 return Ok(());
             };
+            if move_request.is_none() && !replication_length_is_stable(block_state.len) {
+                // Worker-finalized bytes are not yet represented by a committed
+                // Master block length. Keep the repair demand queued until the
+                // namespace commit publishes a stable positive length.
+                return err_box!("block {} has no committed replication length", block_id);
+            }
             // Namespace before WorkerManager, as in foreground placement. Do not
             // reserve from a stale block length or location list after connecting.
             if !block_state
@@ -1415,6 +1421,10 @@ fn uncertain_reconciliation_backoff_ms(interval: Duration, retry_count: u32) -> 
     interval_ms.saturating_mul(1_u64 << shift)
 }
 
+fn replication_length_is_stable(block_len: i64) -> bool {
+    block_len > 0
+}
+
 fn target_duration(deadline: Instant) -> CommonResult<Duration> {
     let now = Instant::now();
     if now >= deadline {
@@ -1427,6 +1437,13 @@ fn target_duration(deadline: Instant) -> CommonResult<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replication_does_not_admit_uncommitted_worker_length() {
+        assert!(!replication_length_is_stable(0));
+        assert!(!replication_length_is_stable(-1));
+        assert!(replication_length_is_stable(1));
+    }
 
     #[tokio::test]
     async fn independent_admission_budgets_do_not_block_repair() {

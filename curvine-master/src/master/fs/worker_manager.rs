@@ -893,12 +893,8 @@ impl WorkerManager {
         }
     }
 
-    /// Session that witnessed this block, when the worker is a Live replica
-    /// whose inventory this drain observed and that owes no pending release.
+    /// Queue releasing the source replica after this Move's target commit.
     ///
-    /// The drained session and the epoch gate dispatch, not witness status: a
-    /// new leader must still be able to release a replica the previous leader
-    /// already verified.
     /// The caller holds the namespace lock and has just committed this target.
     pub(crate) fn queue_move_release(
         &mut self,
@@ -962,6 +958,12 @@ impl WorkerManager {
         .then_some(worker.worker_session_id.as_str())
     }
 
+    /// Session that witnessed this block, when the worker is a Live replica
+    /// whose inventory this drain observed and that owes no pending release.
+    ///
+    /// The drained session and the epoch gate dispatch, not witness status: a
+    /// new leader must still be able to release a replica the previous leader
+    /// already verified.
     pub(crate) fn drain_witness(&self, block_id: i64, worker_id: u32) -> Option<&str> {
         let worker = self.get_worker(worker_id)?;
         (worker.is_live()
