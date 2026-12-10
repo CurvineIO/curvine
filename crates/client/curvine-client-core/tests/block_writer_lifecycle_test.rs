@@ -5,15 +5,21 @@
 //! the pool only after an acknowledged terminal Complete/Cancel, and a local
 //! writer keeps its file and lease together in detached blocking tasks.
 
-use curvine_client_core::block::{BlockWriterLocal, BlockWriterRemote};
+use curvine_client_core::block::{
+    BatchBlockWriterLocal, BlockReader, BlockReaderRemote, BlockWriter, BlockWriterLocal,
+    BlockWriterRemote,
+};
 use curvine_client_core::file::FsContext;
 use curvine_config::ClusterConf;
 use curvine_error::FsResult;
-use curvine_fs_api::RpcCode;
+use curvine_fs_api::{Path, RpcCode};
 use curvine_io::DataSlice;
-use curvine_model::{ExtendedBlock, FileType, StorageType, WorkerAddress};
+use curvine_model::{ExtendedBlock, FileType, LocatedBlock, StorageType, WorkerAddress};
 use curvine_net::net::{ConnState, NetUtils};
-use curvine_proto::{BlockWriteRequest, BlockWriteResponse};
+use curvine_proto::{
+    BlockReadRequest, BlockReadResponse, BlockWriteRequest, BlockWriteResponse,
+    BlocksBatchWriteRequest, BlocksBatchWriteResponse,
+};
 use curvine_rpc::handler::{HandlerService, MessageHandler};
 use curvine_rpc::message::{Message, RequestStatus};
 use curvine_rpc::server::{RpcServer, ServerConf};
@@ -70,7 +76,11 @@ impl MessageHandler for WriteHandler {
     // A matched terminal request runs asynchronously so the fixture can
     // withhold or reject its reply; everything else stays synchronous.
     fn is_sync(&self, msg: &Message) -> bool {
-        self.reply != Some(msg.request_status()) || RpcCode::from(msg.code()) != RpcCode::WriteBlock
+        self.reply != Some(msg.request_status())
+            || !matches!(
+                RpcCode::from(msg.code()),
+                RpcCode::WriteBlock | RpcCode::ReadBlock
+            )
     }
 
     async fn async_handle(&self, msg: Message) -> Result<Message, Self::Error> {
@@ -84,26 +94,61 @@ impl MessageHandler for WriteHandler {
     }
 
     fn handle(&self, msg: &Message) -> Result<Message, Self::Error> {
-        if RpcCode::from(msg.code()) == RpcCode::WriteBlock {
+        let code = RpcCode::from(msg.code());
+        if matches!(
+            code,
+            RpcCode::WriteBlock | RpcCode::ReadBlock | RpcCode::WriteBlocksBatch
+        ) {
             let status = msg.request_status();
             self.observed
                 .lock()
                 .unwrap()
                 .push((self.connection, status));
             if status == RequestStatus::Open {
-                let request: BlockWriteRequest = msg.parse_header()?;
-                let header = if self.malformed_open.swap(false, Ordering::SeqCst) {
-                    vec![0x80]
-                } else {
-                    BlockWriteResponse {
-                        id: request.block.id,
-                        path: Some(self.path.clone()),
-                        off: request.off,
-                        block_size: request.block_size,
-                        storage_type: StorageType::Disk.into(),
-                        pipeline_status: None,
+                let header = match code {
+                    RpcCode::WriteBlock => {
+                        let request: BlockWriteRequest = msg.parse_header()?;
+                        if self.malformed_open.swap(false, Ordering::SeqCst) {
+                            vec![0x80]
+                        } else {
+                            BlockWriteResponse {
+                                id: request.block.id,
+                                path: Some(self.path.clone()),
+                                off: request.off,
+                                block_size: request.block_size,
+                                storage_type: StorageType::Disk.into(),
+                                pipeline_status: None,
+                            }
+                            .encode_to_vec()
+                        }
                     }
-                    .encode_to_vec()
+                    RpcCode::ReadBlock => {
+                        let request: BlockReadRequest = msg.parse_header()?;
+                        BlockReadResponse {
+                            id: request.id,
+                            len: request.len,
+                            path: (!self.path.is_empty()).then(|| self.path.clone()),
+                            storage_type: StorageType::Disk.into(),
+                        }
+                        .encode_to_vec()
+                    }
+                    RpcCode::WriteBlocksBatch => {
+                        let request: BlocksBatchWriteRequest = msg.parse_header()?;
+                        let responses = request
+                            .blocks
+                            .into_iter()
+                            .map(|b| BlockWriteResponse {
+                                id: b.id,
+                                path: Some(format!("{}-{}", self.path, b.id)),
+                                off: request.off,
+                                block_size: request.block_size,
+                                storage_type: StorageType::Disk.into(),
+                                pipeline_status: None,
+                            })
+                            .collect();
+                        BlocksBatchWriteResponse { responses }.encode_to_vec()
+                    }
+                    _ => unreachable!(),
                 };
                 return Ok(msg.success_with_data(
                     Some(bytes::BytesMut::from(header.as_slice())),
@@ -540,4 +585,279 @@ fn cancelled_remote_write_rejects_reuse_and_does_not_pool() {
         assert_eq!(env.requests(RequestStatus::Open), [0, 1]);
         next.cancel().await.unwrap();
     });
+}
+
+fn spawn_mock_worker(
+    worker_id: u32,
+    reject_status: Option<RequestStatus>,
+) -> (WorkerAddress, Observed) {
+    let observed = Observed::default();
+    let port = NetUtils::hold_available_port();
+    let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+    server_conf.io_threads = 2;
+    server_conf.worker_threads = 2;
+    let server = RpcServer::new(
+        server_conf,
+        WriteService {
+            reply: reject_status,
+            withheld: false,
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+            malformed_open: Arc::new(AtomicBool::new(false)),
+            path: String::new(),
+            next_connection: AtomicUsize::new(0),
+            observed: observed.clone(),
+        },
+    );
+    std::thread::spawn(move || server.block_on_start());
+    let addr = WorkerAddress {
+        worker_id,
+        hostname: format!("worker-{worker_id}"),
+        ip_addr: "127.0.0.1".into(),
+        rpc_port: u32::from(port),
+        web_port: 1,
+    };
+    (addr, observed)
+}
+
+fn remote_test_context() -> Arc<FsContext> {
+    let rt = Arc::new(Runtime::new("write-degrade", 2, 2));
+    let mut conf = ClusterConf::default();
+    conf.client.short_circuit = false;
+    conf.client.conn_timeout_ms = 500;
+    conf.client.data_timeout_ms = 500;
+    conf.client.conn_retry_max_duration_ms = 2000;
+    conf.client.conn_retry_min_sleep_ms = 10;
+    conf.client.conn_retry_max_sleep_ms = 50;
+    Arc::new(FsContext::with_rt(conf, rt).unwrap())
+}
+
+fn observed_connections(observed: &Observed, status: RequestStatus) -> Vec<usize> {
+    observed
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, s)| *s == status)
+        .map(|(conn, _)| *conn)
+        .collect()
+}
+
+#[test]
+fn three_replica_write_survives_one_failed_worker_and_commits_two() {
+    let (w1, obs1) = spawn_mock_worker(1, None);
+    let (w2, obs2) = spawn_mock_worker(2, None);
+    let (w3, obs3) = spawn_mock_worker(3, Some(RequestStatus::Running));
+    let ctx = remote_test_context();
+
+    ctx.clone_runtime().block_on(async {
+        let block = ExtendedBlock::new(100, 0, StorageType::Disk, FileType::File);
+        let locate = LocatedBlock::new(block, vec![w1.clone(), w2.clone(), w3.clone()]);
+        let mut writer = BlockWriter::new(ctx.clone(), locate, 0, 64).await.unwrap();
+
+        // First write hits w3 error -> w3 evicted, write succeeds on w1 & w2.
+        writer.write(DataSlice::from_str("hello")).await.unwrap();
+        assert!(ctx.is_failed_worker(&w3));
+        assert!(!ctx.is_failed_worker(&w1));
+        assert!(!ctx.is_failed_worker(&w2));
+
+        // Second write + flush + complete only go to surviving w1 & w2.
+        writer.write(DataSlice::from_str("world")).await.unwrap();
+        writer.flush().await.unwrap();
+        let commit = writer.complete().await.unwrap();
+
+        let committed_ids: Vec<u32> = commit.locations.iter().map(|l| l.worker_id).collect();
+        assert_eq!(committed_ids, vec![1, 2]);
+        assert_eq!(commit.block_len, 10);
+        assert_eq!(observed_connections(&obs3, RequestStatus::Running).len(), 1);
+        assert_eq!(
+            observed_connections(&obs3, RequestStatus::Complete).len(),
+            0
+        );
+
+        // Surviving w1 & w2 connections returned to pool; failed w3 did not.
+        let mut next1 = BlockWriterRemote::new(&ctx, TestEnv::block(0), w1, 0, 64)
+            .await
+            .unwrap();
+        let mut next2 = BlockWriterRemote::new(&ctx, TestEnv::block(0), w2, 0, 64)
+            .await
+            .unwrap();
+        let mut next3 = BlockWriterRemote::new(&ctx, TestEnv::block(0), w3, 0, 64)
+            .await
+            .unwrap();
+        assert_eq!(observed_connections(&obs1, RequestStatus::Open), [0, 0]);
+        assert_eq!(observed_connections(&obs2, RequestStatus::Open), [0, 0]);
+        assert_eq!(observed_connections(&obs3, RequestStatus::Open), [0, 1]);
+        next1.cancel().await.unwrap();
+        next2.cancel().await.unwrap();
+        next3.cancel().await.unwrap();
+    });
+}
+
+#[test]
+fn three_replica_complete_survives_one_failed_worker() {
+    let (w1, _obs1) = spawn_mock_worker(11, None);
+    let (w2, _obs2) = spawn_mock_worker(12, Some(RequestStatus::Complete));
+    let (w3, _obs3) = spawn_mock_worker(13, None);
+    let ctx = remote_test_context();
+
+    ctx.clone_runtime().block_on(async {
+        let block = ExtendedBlock::new(101, 0, StorageType::Disk, FileType::File);
+        let locate = LocatedBlock::new(block, vec![w1.clone(), w2.clone(), w3.clone()]);
+        let mut writer = BlockWriter::new(ctx.clone(), locate, 0, 64).await.unwrap();
+
+        writer.write(DataSlice::from_str("payload")).await.unwrap();
+        let commit = writer.complete().await.unwrap();
+
+        let committed_ids: Vec<u32> = commit.locations.iter().map(|l| l.worker_id).collect();
+        assert_eq!(committed_ids, vec![11, 13]);
+        assert_eq!(commit.block_len, 7);
+        assert!(ctx.is_failed_worker(&w2));
+    });
+}
+
+#[test]
+fn committed_reopen_does_not_degrade_when_one_replica_fails() {
+    let (w1, _obs1) = spawn_mock_worker(21, None);
+    let (w2, _obs2) = spawn_mock_worker(22, Some(RequestStatus::Running));
+    let ctx = remote_test_context();
+
+    ctx.clone_runtime().block_on(async {
+        // len = 64 signals a committed block reopen; dropping a replica would
+        // risk stale reads because Master only appends locations on commit.
+        let block = ExtendedBlock::new(102, 64, StorageType::Disk, FileType::File);
+        let locate = LocatedBlock::new(block, vec![w1, w2.clone()]);
+        let mut writer = BlockWriter::new(ctx.clone(), locate, 0, 64).await.unwrap();
+
+        let err = writer
+            .write(DataSlice::from_str("overwrite"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("failed to write block on"));
+        assert!(ctx.is_failed_worker(&w2));
+    });
+}
+
+#[test]
+fn cancelled_local_and_remote_reader_complete_retires_connection() {
+    let env = TestEnv::build(Some(RequestStatus::Complete), true, false);
+    std::fs::write(&env.path, vec![1u8; 64]).unwrap();
+
+    env.context.clone_runtime().block_on(async {
+        let mut local_reader = BlockReader::new(
+            env.context.clone(),
+            LocatedBlock::new(TestEnv::block(64), vec![env.worker.clone()]),
+            0,
+        )
+        .await
+        .unwrap();
+
+        let mut pending = Box::pin(local_reader.complete());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                tokio::select! {
+                    result = &mut pending => panic!("withheld Complete RPC completed: {result:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                }
+                if env
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .contains(&(0, RequestStatus::Complete))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Complete RPC must reach the server before cancellation");
+        drop(pending);
+
+        // Cancelled complete() must close the socket rather than pooling it,
+        // and the local reader session is no longer reusable for read().
+        assert!(local_reader.read().await.is_err());
+        drop(local_reader);
+
+        // Next reader must open a fresh TCP connection (connection 1).
+        let mut remote_reader =
+            BlockReaderRemote::new(&env.context, TestEnv::block(64), env.worker.clone(), 0, 64)
+                .await
+                .unwrap();
+        assert_eq!(env.requests(RequestStatus::Open), [0, 1]);
+
+        let mut pending_remote = Box::pin(remote_reader.complete());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                tokio::select! {
+                    result = &mut pending_remote => panic!("withheld Complete RPC completed: {result:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                }
+                if env
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .contains(&(1, RequestStatus::Complete))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("remote Complete RPC must reach the server before cancellation");
+        drop(pending_remote);
+
+        assert!(remote_reader.complete().await.is_err());
+        drop(remote_reader);
+
+        let probe =
+            BlockReaderRemote::new(&env.context, TestEnv::block(64), env.worker.clone(), 0, 64)
+                .await
+                .unwrap();
+        assert_eq!(env.requests(RequestStatus::Open), [0, 1, 2]);
+        drop(probe);
+    });
+}
+
+#[test]
+fn cancelled_batch_local_writer_slot_rejects_reuse() {
+    let env = TestEnv::new();
+    let rt = env.context.clone_runtime();
+    let blocks = vec![
+        ExtendedBlock::new(201, 0, StorageType::Disk, FileType::File),
+        ExtendedBlock::new(202, 0, StorageType::Disk, FileType::File),
+    ];
+
+    rt.block_on(async {
+        let mut batch =
+            BatchBlockWriterLocal::new(env.context.clone(), blocks, env.worker.clone(), 0)
+                .await
+                .unwrap();
+        let p1 = Path::from_str("/a").unwrap();
+        let p2 = Path::from_str("/b").unwrap();
+
+        let gate = BlockingGate::occupy(&rt).await;
+        {
+            let files = [(&p1, "hello"), (&p2, "world")];
+            let mut pending = Box::pin(batch.write(&files));
+            assert!(poll!(pending.as_mut()).is_pending());
+        }
+        drop(gate);
+
+        let err = batch
+            .write(&[(&p1, "more"), (&p2, "data")])
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("unavailable after a cancelled or failed operation"));
+
+        let err = batch.flush().await.unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("unavailable after a cancelled or failed operation"));
+
+        let _ = batch.cancel().await;
+    });
+
+    for id in [201, 202] {
+        let _ = std::fs::remove_file(format!("{}-{id}", env.path.display()));
+    }
 }

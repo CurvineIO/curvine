@@ -28,7 +28,7 @@ use curvine_model::{
 };
 use curvine_runtime::common::TimeSpent;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
-use futures::future::{join_all, try_join_all};
+use futures::future::join_all;
 use log::warn;
 use std::sync::Arc;
 
@@ -136,6 +136,66 @@ where
         }
     }
     Ok(inners)
+}
+
+/// Reconciles the per-replica `join_all` results against `inners`.
+///
+/// Failed adapters are reported via `on_failure` and dropped (closing their
+/// connections without returning them to the pool). When `allow_degrade` is
+/// true and at least one adapter succeeds, returns `Ok(())`; otherwise returns
+/// the first error.
+fn reconcile_replicas<T, OnFail>(
+    inners: &mut Vec<T>,
+    results: Vec<FsResult<()>>,
+    allow_degrade: bool,
+    op_name: &str,
+    mut on_failure: OnFail,
+) -> FsResult<()>
+where
+    T: OpenedAdapter,
+    OnFail: FnMut(&WorkerAddress, &FsError),
+{
+    if inners.is_empty() {
+        return err_box!("No available replica writer for {}", op_name);
+    }
+    if results.iter().all(Result::is_ok) {
+        return Ok(());
+    }
+
+    let mut first_err: Option<(WorkerAddress, FsError)> = None;
+    let mut survivors = Vec::with_capacity(inners.len());
+
+    for (adapter, res) in inners.drain(..).zip(results) {
+        match res {
+            Ok(()) => survivors.push(adapter),
+            Err(e) => {
+                let addr = adapter.worker_address().clone();
+                on_failure(&addr, &e);
+                if first_err.is_none() {
+                    first_err = Some((addr, e));
+                }
+                drop(adapter);
+            }
+        }
+    }
+    *inners = survivors;
+
+    match first_err {
+        None => Ok(()),
+        Some((addr, e)) if !allow_degrade || inners.is_empty() => {
+            Err(e.ctx(format!("failed to {} block on {}", op_name, addr)))
+        }
+        Some((addr, e)) => {
+            warn!(
+                "degrading block write pipeline on {}: {} failed ({}), {} surviving replica(s) remain",
+                op_name,
+                addr,
+                e,
+                inners.len()
+            );
+            Ok(())
+        }
+    }
 }
 
 enum WriterAdapter {
@@ -301,6 +361,10 @@ pub struct BlockWriter {
     inners: Vec<WriterAdapter>,
     locate: LocatedBlock,
     fs_context: Arc<FsContext>,
+    /// True only for freshly allocated multi-replica blocks (`len == 0 && pos == 0`
+    /// and `locs.len() >= 2`). Reopened committed blocks cannot drop replicas
+    /// without Master removing stale locations, otherwise readers could see stale data.
+    allow_degrade: bool,
 }
 
 impl BlockWriter {
@@ -314,52 +378,57 @@ impl BlockWriter {
             return err_box!("There is no available worker");
         }
 
-        let inners = open_all(
-            locate.locs.len(),
-            rollback_on_failure(&locate.block, pos),
-            |idx| {
-                WriterAdapter::new(
-                    fs_context.clone(),
-                    &locate,
-                    &locate.locs[idx],
-                    pos,
-                    block_size,
-                )
-            },
-        )
+        let is_fresh = rollback_on_failure(&locate.block, pos);
+        let allow_degrade = is_fresh && locate.locs.len() >= 2;
+        let inners = open_all(locate.locs.len(), is_fresh, |idx| {
+            let fs_context = fs_context.clone();
+            let locate = &locate;
+            async move {
+                let addr = &locate.locs[idx];
+                match WriterAdapter::new(fs_context.clone(), locate, addr, pos, block_size).await {
+                    Ok(adapter) => Ok(adapter),
+                    Err(e) => {
+                        fs_context.add_failed_worker(addr);
+                        Err(e)
+                    }
+                }
+            }
+        })
         .await?;
 
         let writer = Self {
             inners,
             locate,
             fs_context,
+            allow_degrade,
         };
         Ok(writer)
     }
 
     pub async fn write(&mut self, chunk: DataSlice) -> FsResult<()> {
+        if self.inners.is_empty() {
+            return err_box!("No available replica writer for write");
+        }
         let chunk = chunk.freeze();
-        let futures = self.inners.iter_mut().map(|writer| {
-            let chunk_clone = chunk.clone();
-            async move {
-                writer
-                    .write(chunk_clone)
-                    .await
-                    .map_err(|e| (writer.worker_address().clone(), e))
-            }
-        });
-
         let metrics = FsContext::get_metrics();
         let started = TimeSpent::new();
         let inflight = InflightGuard::new(&metrics.write_inflight);
-        let result = try_join_all(futures).await;
+        let results = join_all(
+            self.inners
+                .iter_mut()
+                .map(|writer| writer.write(chunk.clone())),
+        )
+        .await;
         drop(inflight);
         metrics.write_backend_us.observe(started.used_us() as f64);
-
-        if let Err((worker_addr, e)) = result {
-            return Err(e.ctx(format!("failed to write block on {}", worker_addr)));
-        }
-        Ok(())
+        let fs_context = &self.fs_context;
+        reconcile_replicas(
+            &mut self.inners,
+            results,
+            self.allow_degrade,
+            "write",
+            |addr, _| fs_context.add_failed_worker(addr),
+        )
     }
 
     pub(crate) async fn write_group(&mut self, chunks: Vec<DataSlice>, bytes: i64) -> FsResult<()> {
@@ -373,12 +442,13 @@ impl BlockWriter {
                 let _inflight = InflightGuard::new(&metrics.write_inflight);
                 let result = remote.write_group(chunks, bytes).await;
                 metrics.write_backend_us.observe(started.used_us() as f64);
-                return result.map_err(|e| {
-                    e.ctx(format!(
-                        "failed to write block on {}",
-                        remote.worker_address()
-                    ))
-                });
+                if let Err(e) = result {
+                    let addr = remote.worker_address().clone();
+                    self.fs_context.add_failed_worker(&addr);
+                    self.inners.clear();
+                    return Err(e.ctx(format!("failed to write block on {}", addr)));
+                }
+                return Ok(());
             }
         }
         for chunk in chunks {
@@ -392,30 +462,33 @@ impl BlockWriter {
     }
 
     pub async fn flush(&mut self) -> FsResult<()> {
-        let futures = self.inners.iter_mut().map(|writer| async move {
-            writer
-                .flush()
-                .await
-                .map_err(|e| (writer.worker_address().clone(), e))
-        });
-
-        if let Err((worker_addr, e)) = try_join_all(futures).await {
-            return Err(e.ctx(format!("failed to flush block on {}", worker_addr)));
+        if self.inners.is_empty() {
+            return err_box!("No available replica writer for flush");
         }
-        Ok(())
+        let results = join_all(self.inners.iter_mut().map(WriterAdapter::flush)).await;
+        let fs_context = &self.fs_context;
+        reconcile_replicas(
+            &mut self.inners,
+            results,
+            self.allow_degrade,
+            "flush",
+            |addr, _| fs_context.add_failed_worker(addr),
+        )
     }
 
     pub async fn complete(&mut self) -> FsResult<CommitBlock> {
-        let futures = self.inners.iter_mut().map(|writer| async move {
-            writer
-                .complete()
-                .await
-                .map_err(|e| (writer.worker_address().clone(), e))
-        });
-
-        if let Err((worker_addr, e)) = try_join_all(futures).await {
-            return Err(e.ctx(format!("failed to complete block on {}", worker_addr)));
+        if self.inners.is_empty() {
+            return err_box!("No available replica writer for complete");
         }
+        let results = join_all(self.inners.iter_mut().map(WriterAdapter::complete)).await;
+        let fs_context = &self.fs_context;
+        reconcile_replicas(
+            &mut self.inners,
+            results,
+            self.allow_degrade,
+            "complete",
+            |addr, _| fs_context.add_failed_worker(addr),
+        )?;
         Ok(self.to_commit_block())
     }
 
@@ -424,19 +497,19 @@ impl BlockWriter {
     }
 
     pub fn remaining(&self) -> i64 {
-        self.inners[0].remaining()
+        self.inners.first().map_or(0, WriterAdapter::remaining)
     }
 
     pub fn has_remaining(&self) -> bool {
-        self.inners[0].remaining() > 0
+        self.remaining() > 0
     }
 
     pub fn pos(&self) -> i64 {
-        self.inners[0].pos()
+        self.inners.first().map_or(0, WriterAdapter::pos)
     }
 
     pub fn len(&self) -> i64 {
-        self.inners[0].len()
+        self.inners.first().map_or(0, WriterAdapter::len)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -453,18 +526,19 @@ impl BlockWriter {
         if pos < 0 {
             return err_box!("Cannot seek to negative position: {}", pos);
         }
-
-        let futures = self.inners.iter_mut().map(|writer| async move {
-            writer
-                .seek(pos)
-                .await
-                .map_err(|e| (writer.worker_address().clone(), e))
-        });
-
-        if let Err((worker_addr, e)) = try_join_all(futures).await {
-            return Err(e.ctx(format!("failed to seek to worker {}", worker_addr)));
+        if self.inners.is_empty() {
+            return err_box!("No available replica writer for seek");
         }
-        Ok(())
+
+        let results = join_all(self.inners.iter_mut().map(|writer| writer.seek(pos))).await;
+        let fs_context = &self.fs_context;
+        reconcile_replicas(
+            &mut self.inners,
+            results,
+            self.allow_degrade,
+            "seek",
+            |addr, _| fs_context.add_failed_worker(addr),
+        )
     }
 
     pub fn to_commit_block(&self) -> CommitBlock {
@@ -490,12 +564,13 @@ impl BlockWriter {
 #[cfg(test)]
 mod tests {
     use super::{
-        cancel_opened, finish_all_cancellations, open_all, rollback_on_failure, InflightGuard,
-        OpenedAdapter,
+        cancel_opened, finish_all_cancellations, open_all, reconcile_replicas, rollback_on_failure,
+        InflightGuard, OpenedAdapter,
     };
     use curvine_error::{FsError, FsResult};
     use curvine_metrics::Metrics;
     use curvine_model::{ExtendedBlock, FileType, LocatedBlock, StorageType, WorkerAddress};
+    use futures::future::join_all;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -712,5 +787,164 @@ mod tests {
         );
         assert!(!rollback_on_failure(&committed, 0));
         assert!(!rollback_on_failure(&committed, 64));
+    }
+
+    struct MockReplica {
+        addr: WorkerAddress,
+        ops: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+        fail_on_op: Option<usize>,
+    }
+
+    impl MockReplica {
+        fn new(
+            worker_id: u32,
+            ops: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+            fail_on_op: Option<usize>,
+        ) -> Self {
+            Self {
+                addr: WorkerAddress {
+                    worker_id,
+                    hostname: format!("worker-{worker_id}"),
+                    ip_addr: "127.0.0.1".to_string(),
+                    rpc_port: 8997,
+                    web_port: 9001,
+                },
+                ops,
+                drops,
+                fail_on_op,
+            }
+        }
+
+        async fn run_op(&mut self) -> FsResult<()> {
+            let n = self.ops.fetch_add(1, Ordering::SeqCst);
+            if self.fail_on_op == Some(n) {
+                Err(FsError::common(format!(
+                    "injected error on worker {}",
+                    self.addr.worker_id
+                )))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Drop for MockReplica {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl OpenedAdapter for MockReplica {
+        fn worker_address(&self) -> &WorkerAddress {
+            &self.addr
+        }
+
+        async fn cancel(&mut self) -> FsResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_replicas_degrades_on_single_failure_and_keeps_survivors() {
+        let ops = [
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ];
+        let drops = [
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ];
+        let mut inners = vec![
+            MockReplica::new(1, ops[0].clone(), drops[0].clone(), None),
+            MockReplica::new(2, ops[1].clone(), drops[1].clone(), Some(0)),
+            MockReplica::new(3, ops[2].clone(), drops[2].clone(), None),
+        ];
+
+        let mut failed_ids = Vec::new();
+        let results = join_all(inners.iter_mut().map(MockReplica::run_op)).await;
+        reconcile_replicas(&mut inners, results, true, "write", |addr, _| {
+            failed_ids.push(addr.worker_id);
+        })
+        .expect("single replica failure with 3 replicas must degrade and succeed");
+
+        assert_eq!(failed_ids, vec![2]);
+        assert_eq!(
+            drops[1].load(Ordering::SeqCst),
+            1,
+            "failed adapter must be dropped"
+        );
+        assert_eq!(drops[0].load(Ordering::SeqCst), 0);
+        assert_eq!(drops[2].load(Ordering::SeqCst), 0);
+        let survivor_ids: Vec<u32> = inners.iter().map(|r| r.addr.worker_id).collect();
+        assert_eq!(survivor_ids, vec![1, 3]);
+
+        // Subsequent op only touches surviving replicas.
+        let results = join_all(inners.iter_mut().map(MockReplica::run_op)).await;
+        reconcile_replicas(&mut inners, results, true, "write", |_, _| {}).unwrap();
+        assert_eq!(ops[0].load(Ordering::SeqCst), 2);
+        assert_eq!(ops[1].load(Ordering::SeqCst), 1);
+        assert_eq!(ops[2].load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn reconcile_replicas_degrades_sequentially_and_fails_when_last_fails() {
+        let ops = [
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ];
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut inners = vec![
+            MockReplica::new(1, ops[0].clone(), drops.clone(), Some(0)),
+            MockReplica::new(2, ops[1].clone(), drops.clone(), Some(2)),
+            MockReplica::new(3, ops[2].clone(), drops.clone(), Some(1)),
+        ];
+
+        // Write 0: worker 1 fails -> 2 survivors (2, 3)
+        let results = join_all(inners.iter_mut().map(MockReplica::run_op)).await;
+        reconcile_replicas(&mut inners, results, true, "write", |_, _| {}).unwrap();
+        assert_eq!(inners.len(), 2);
+
+        // Write 1: worker 3 fails -> 1 survivor (2)
+        let results = join_all(inners.iter_mut().map(MockReplica::run_op)).await;
+        reconcile_replicas(&mut inners, results, true, "write", |_, _| {}).unwrap();
+        assert_eq!(inners.len(), 1);
+        assert_eq!(inners[0].addr.worker_id, 2);
+
+        // Write 2: last survivor (worker 2) fails -> must return Err and empty inners
+        let results = join_all(inners.iter_mut().map(MockReplica::run_op)).await;
+        let err = reconcile_replicas(&mut inners, results, true, "write", |_, _| {}).unwrap_err();
+        assert!(err.to_string().contains("failed to write block on"));
+        assert!(inners.is_empty());
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+
+        // Calling again with empty inners returns Err instead of panicking.
+        assert!(reconcile_replicas(&mut inners, Vec::new(), true, "complete", |_, _| {}).is_err());
+    }
+
+    #[tokio::test]
+    async fn reconcile_replicas_does_not_degrade_when_disallowed() {
+        let ops = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut inners = vec![
+            MockReplica::new(1, ops[0].clone(), drops.clone(), None),
+            MockReplica::new(2, ops[1].clone(), drops.clone(), Some(0)),
+        ];
+
+        let mut failed_ids = Vec::new();
+        let results = join_all(inners.iter_mut().map(MockReplica::run_op)).await;
+        let err = reconcile_replicas(&mut inners, results, false, "write", |addr, _| {
+            failed_ids.push(addr.worker_id);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("failed to write block on"));
+        assert_eq!(failed_ids, vec![2]);
+        // Survivor was still polled to completion (not cancelled mid-flight).
+        assert_eq!(ops[0].load(Ordering::SeqCst), 1);
+        assert_eq!(inners.len(), 1);
     }
 }
