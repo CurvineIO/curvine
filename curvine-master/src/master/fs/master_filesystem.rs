@@ -50,8 +50,12 @@ use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(test)]
+use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 /// How a delete treats the recycle bin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +140,12 @@ pub struct MasterFilesystem {
     follower_block_report_lock: Arc<RwLock<()>>,
     follower_read_contact_timeout_ms: u64,
     full_block_reconciles: Arc<Mutex<HashMap<u32, FullBlockReconcileState>>>,
+    /// Test-only: parks a block report between its inode check and its apply.
+    #[cfg(test)]
+    block_report_apply_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    /// Test-only: parks a lost-worker cleanup after its location delete.
+    #[cfg(test)]
+    lost_worker_cleanup_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     full_block_reconcile_executor: Arc<GroupExecutor>,
     /// Serialises drains of `/.Trash/.pending`. The blocking empty-trash call
     /// owns the staging directory across staging and draining, and the
@@ -193,6 +203,9 @@ pub struct BlockReportResult {
     /// Blocks reported as removed for failing checksum verification and
     /// queued for re-replication.
     pub corrupt_blocks: Vec<i64>,
+    /// Test-only observation: newly quarantined blocks processed by this report.
+    #[cfg(test)]
+    pub quarantined_blocks: Vec<i64>,
     /// This master never saw the batches before this one, so the worker must
     /// resend the whole full report round.
     pub restart_full_report: bool,
@@ -379,6 +392,10 @@ impl MasterFilesystem {
             follower_block_report_lock: Default::default(),
             follower_read_contact_timeout_ms,
             full_block_reconciles: Default::default(),
+            #[cfg(test)]
+            block_report_apply_gate: Default::default(),
+            #[cfg(test)]
+            lost_worker_cleanup_gate: Default::default(),
             full_block_reconcile_executor: Arc::new(GroupExecutor::new(
                 "master-full-block-reconcile",
                 FULL_BLOCK_RECONCILE_THREADS,
@@ -414,6 +431,10 @@ impl MasterFilesystem {
             follower_block_report_lock: Default::default(),
             follower_read_contact_timeout_ms,
             full_block_reconciles: Default::default(),
+            #[cfg(test)]
+            block_report_apply_gate: Default::default(),
+            #[cfg(test)]
+            lost_worker_cleanup_gate: Default::default(),
             full_block_reconcile_executor: Arc::new(GroupExecutor::new(
                 "master-full-block-reconcile",
                 FULL_BLOCK_RECONCILE_THREADS,
@@ -609,6 +630,7 @@ impl MasterFilesystem {
         self.check_mount_write(path)?;
         self.reject_bind_root_mutation(path)?;
         let inp = self.resolve_path(fs_dir, path)?;
+        self.reject_bind_source_mutation(inp.canonical_path())?;
 
         // Removing the root would orphan every trashed entry. Entries below it
         // stay permanently deletable so the recycle bin can be emptied.
@@ -852,6 +874,13 @@ impl MasterFilesystem {
         overwrite: bool,
     ) -> FsResult<RestoredTrashEntry> {
         let mut fs_dir = self.fs_dir.write();
+        // Resolve the effective destination (explicit `dst` or the trashed
+        // entry's origin) before moving anything. An overwrite restore into a
+        // subdirectory view's source root would replace the inode the view
+        // shares while its UFS path still names the old objects.
+        let effective_dst = fs_dir.restore_dst(path.as_ref(), dst)?;
+        let (canonical_dst, _) = self.canonical_for(&effective_dst)?;
+        self.reject_bind_source_mutation(&canonical_dst)?;
         let restored = fs_dir.restore_trash(path.as_ref(), dst, overwrite)?;
         drop(fs_dir);
 
@@ -1045,6 +1074,20 @@ impl MasterFilesystem {
 
         let src_canonical = src_inp.canonical_path();
         let dst_canonical = dst_inp.canonical_path();
+
+        if src_inp.is_root() {
+            return err_box!("Cannot rename root path");
+        }
+
+        // A same-path rename is a no-op even when the path is a view source
+        // root, so answer it before the source guard.
+        if src_canonical == dst_canonical {
+            return Ok(false);
+        }
+
+        self.reject_bind_source_mutation(src_canonical)?;
+        self.reject_bind_source_mutation(dst_canonical)?;
+
         let src_mid = self.mount_table.covering_mount_id(src_canonical)?;
         let dst_mid = self.mount_table.covering_mount_id(dst_canonical)?;
         if src_mid != dst_mid {
@@ -1053,14 +1096,6 @@ impl MasterFilesystem {
                 src_inp.path(),
                 dst_inp.path()
             )));
-        }
-
-        if src_inp.is_root() {
-            return err_box!("Cannot rename root path");
-        }
-
-        if src_canonical == dst_canonical {
-            return Ok(false);
         }
 
         // dst cannot be in the src directory, /a/b -> /a/b/c is not allowed (POSIX EINVAL).
@@ -1508,7 +1543,98 @@ impl MasterFilesystem {
         let fs_dir = self.fs_dir.read();
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         let statuses = fs_dir.list_status(&inp)?;
-        Ok(Self::hide_pending(inp.path(), statuses))
+        let statuses = Self::hide_pending(inp.path(), statuses);
+        let (statuses, _) =
+            self.merge_mount_roots(&fs_dir, &inp, statuses, false, &ListOptions::default());
+        Ok(statuses)
+    }
+
+    /// Adds the roots of the mounts that sit directly under `inp` to a listing of it.
+    ///
+    /// A mount root is not a child of its parent in the inode tree: a bind view is an alias of the
+    /// source inode, which already has a parent, and a directory cannot have two. The mount table
+    /// alone knows that the name exists there, so a literal listing of the parent would omit it
+    /// (`ls /staging`), although a lookup of the name resolves it (`ls /staging/<view>`). The
+    /// added entry carries the display path of the listing, so a listing through a view shows the
+    /// mounts below the source under the view's prefix.
+    ///
+    /// The status is the mount root's if the inode tree already holds it, and a synthetic directory
+    /// entry otherwise: a listing never reaches the UFS for an entry that the node has not
+    /// materialized.
+    fn merge_mount_roots(
+        &self,
+        fs_dir: &FsDir,
+        inp: &InodePath,
+        statuses: Vec<FileStatus>,
+        has_more: bool,
+        opts: &ListOptions,
+    ) -> (Vec<FileStatus>, bool) {
+        if !inp.is_full()
+            || inp
+                .get_last_inode()
+                .map(|inode| !inode.is_dir())
+                .unwrap_or(true)
+        {
+            return (statuses, has_more);
+        }
+        let display_dir = inp.path().trim_end_matches(PATH_SEPARATOR);
+        let canonical_dir = inp.canonical_path().trim_end_matches(PATH_SEPARATOR);
+        let present: HashSet<&str> = statuses.iter().map(|status| status.name.as_str()).collect();
+        let mut roots: Vec<FileStatus> = self
+            .mount_table
+            .get_mount_table()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|mount| {
+                let (parent, name) = mount.cv_path.rsplit_once(PATH_SEPARATOR)?;
+                if name.is_empty() || parent != canonical_dir || present.contains(name) {
+                    return None;
+                }
+                if let Some(start_after) = opts.start_after.as_deref() {
+                    if name <= start_after {
+                        return None;
+                    }
+                }
+                let mut status = self
+                    .mount_root_status(fs_dir, &mount.cv_path)
+                    .unwrap_or_else(|| {
+                        // Not materialized: a directory entry with no inode id, which the client
+                        // numbers itself, exactly as it does for any other entry without one.
+                        let mut status = FileStatus::with_name(0, name.to_string(), true);
+                        status.mode = 0o755;
+                        status
+                    });
+                status.name = name.to_string();
+                status.path = format!("{}{}{}", display_dir, PATH_SEPARATOR, name);
+                Some(status)
+            })
+            .collect();
+        if roots.is_empty() {
+            return (statuses, has_more);
+        }
+        roots.extend(statuses);
+        roots.sort_by(|left, right| left.name.cmp(&right.name));
+        let has_more = match opts.limit {
+            Some(limit) if roots.len() > limit => {
+                roots.truncate(limit);
+                true
+            }
+            _ => has_more,
+        };
+        (roots, has_more)
+    }
+
+    /// The status of a mount root when the inode tree already holds the path it resolves to.
+    /// A bind view resolves to its source, which a cache-mode mount may not have materialized yet.
+    /// Never reaches the UFS: a listing must not depend on a remote call.
+    fn mount_root_status(&self, fs_dir: &FsDir, cv_path: &str) -> Option<FileStatus> {
+        let path = curvine_fs_api::Path::from_str(cv_path).ok()?;
+        let (canonical, _) = self.mount_table.canonical_cv_path(&path).ok()?;
+        let inp = InodePath::resolve(fs_dir.root_ptr(), &canonical, &fs_dir.store).ok()?;
+        if !inp.is_full() {
+            return None;
+        }
+        fs_dir.file_status(&inp).ok()
     }
 
     /// Expands a glob pattern and returns the matched entries themselves
@@ -1567,6 +1693,7 @@ impl MasterFilesystem {
     }
 
     fn list_options_at(
+        &self,
         fs_dir: &FsDir,
         inp: &InodePath,
         opts: &ListOptions,
@@ -1591,6 +1718,7 @@ impl MasterFilesystem {
                 (Self::hide_pending(inp.path(), res.statuses), res.has_more)
             }
         };
+        let (statuses, has_more) = self.merge_mount_roots(fs_dir, inp, statuses, has_more, opts);
         Ok(ListResult { statuses, has_more })
     }
 
@@ -1603,7 +1731,7 @@ impl MasterFilesystem {
     pub fn list_options<T: AsRef<str>>(&self, path: T, opts: ListOptions) -> FsResult<ListResult> {
         let fs_dir = self.fs_dir.read();
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
-        Self::list_options_at(&fs_dir, &inp, &opts)
+        self.list_options_at(&fs_dir, &inp, &opts)
     }
 
     /// Resolves a client-supplied path. `/.Trash/.pending` and
@@ -1664,6 +1792,22 @@ impl MasterFilesystem {
             return err_box!(
                 "{} is a bind view root; unmount the view instead",
                 mnt.cv_path
+            );
+        }
+        Ok(())
+    }
+
+    /// Reject deleting/renaming a subdirectory view's source root or one of
+    /// its ancestors. Removing the root dangles every path through the view;
+    /// renaming it lets a later same-named directory silently re-target the
+    /// view while its UFS side still points at the old objects. Descendants of
+    /// the source root stay mutable.
+    fn reject_bind_source_mutation(&self, canonical_path: &str) -> FsResult<()> {
+        if let Some(view_path) = self.mount_table.bind_view_source_ancestor(canonical_path)? {
+            return err_box!(
+                "{} is, or contains, the source of bind view {}; unmount the view first",
+                canonical_path,
+                view_path
             );
         }
         Ok(())
@@ -3021,7 +3165,7 @@ impl MasterFilesystem {
         for item in list.blocks {
             match item.status {
                 // Quarantined goes through the inode check too: a quarantined
-                // replica of a deleted file is told to delete.
+                // replica of a deleted file is told to delete, not repaired.
                 BlockReportStatus::Finalized
                 | BlockReportStatus::Writing
                 | BlockReportStatus::Quarantined => {
@@ -3077,8 +3221,31 @@ impl MasterFilesystem {
             );
         }
 
+        #[cfg(test)]
+        {
+            // Bind first: an `if let` on the guard would hold it while parked.
+            let gate = self.block_report_apply_gate.lock().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+            }
+        }
+
         let mut batch: Vec<(bool, i64, BlockLocation)> = vec![];
         let mut corrupt_blocks = Vec::new();
+        let mut quarantined_blocks = Vec::new();
+        // Quarantined items re-check the inode under a read guard held across
+        // the marker set (lock order fs_dir -> worker_manager, as elsewhere).
+        // A delete runs fs_dir.write() then remove_blocks under wm; without
+        // the guard it can complete between the check above and the marker
+        // set, leaving a marker for a dead block and dropping the delete it
+        // queued. Held only when the report carries a Quarantined item.
+        // TODO: held across the whole batch once taken, up to block_report_limit
+        // (100k) items with one inode read per Quarantined item; process the
+        // Quarantined items in BLOCK_REPORT_WRITE_CHUNK chunks instead.
+        let has_quarantined = checked
+            .iter()
+            .any(|(item, _)| item.status == BlockReportStatus::Quarantined);
+        let fs_dir_guard = has_quarantined.then(|| self.fs_dir.read());
         let mut wm = self.worker_manager.write();
         for (item, exists) in checked {
             let loc = BlockLocation::new(list.worker_id, item.storage_type);
@@ -3095,6 +3262,8 @@ impl MasterFilesystem {
                         }
                     };
 
+                    // A live replica report supersedes any earlier quarantine.
+                    wm.release_quarantine(list.worker_id, item.id);
                     match state {
                         BlockInodeState::File => batch.push((true, item.id, loc)),
                         BlockInodeState::Missing | BlockInodeState::NotFile => {
@@ -3109,10 +3278,8 @@ impl MasterFilesystem {
                     }
                     batch.push((false, item.id, loc));
                     wm.deleted_block(list.worker_id, item.id);
+                    wm.release_quarantine(list.worker_id, item.id);
                 }
-                // Pinned on that worker after an uncertain write: unreadable,
-                // so never a location. The worker parks any delete until the
-                // extent is released.
                 BlockReportStatus::Quarantined => {
                     let state = match exists {
                         Some(v) => v,
@@ -3125,17 +3292,49 @@ impl MasterFilesystem {
                         }
                     };
                     batch.push((false, item.id, loc));
-                    if matches!(state, BlockInodeState::Missing | BlockInodeState::NotFile) {
-                        wm.remove_block(list.worker_id, item.id);
+                    let was_file = matches!(state, BlockInodeState::File);
+                    let recheck = match (state, fs_dir_guard.as_ref()) {
+                        (BlockInodeState::File, Some(fs_dir)) => {
+                            match fs_dir.block_inode_state(item.id) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    // Not reachable in-tree: only a RocksDB read/decode fault on the
+                                    // master fails this lookup; no report payload can (an unknown id
+                                    // is Ok(Missing)), and the classify loop already resolved this id.
+                                    warn!("block_report {item:?}: {e}");
+                                    continue;
+                                }
+                            }
+                        }
+                        (state, _) => state,
+                    };
+                    match recheck {
+                        // Not a location; repair once per marker.
+                        BlockInodeState::File => {
+                            if wm.quarantine_block(list.worker_id, item.id) {
+                                quarantined_blocks.push(item.id);
+                            }
+                        }
+                        // File gone: no marker, no repair; delete is parked by the worker.
+                        BlockInodeState::Missing | BlockInodeState::NotFile => {
+                            wm.release_quarantine(list.worker_id, item.id);
+                            wm.remove_block(list.worker_id, item.id);
+                            // The classify loop above already queued the delete unless
+                            // the inode died between its check and this re-check.
+                            if was_file {
+                                delete_blocks.push(item.id);
+                            }
+                        }
                     }
                 }
             }
         }
         drop(wm);
+        drop(fs_dir_guard);
 
         // Keep the block ids of a completing batch so a failure can be retried.
         let retry_blocks = full_reported_blocks.clone();
-        let corrupt_handler = if corrupt_blocks.is_empty() {
+        let corrupt_handler = if corrupt_blocks.is_empty() && quarantined_blocks.is_empty() {
             None
         } else {
             replication_handler.clone()
@@ -3170,29 +3369,44 @@ impl MasterFilesystem {
         applied?;
 
         if !corrupt_blocks.is_empty() {
-            self.recover_corrupt_blocks(list.worker_id, &corrupt_blocks, corrupt_handler);
+            self.recover_unusable_replicas(
+                list.worker_id,
+                &corrupt_blocks,
+                "removed as corrupt",
+                corrupt_handler.clone(),
+            );
+        }
+        if !quarantined_blocks.is_empty() {
+            self.recover_unusable_replicas(
+                list.worker_id,
+                &quarantined_blocks,
+                "quarantined",
+                corrupt_handler,
+            );
         }
 
         Ok(BlockReportResult {
             delete_blocks,
             corrupt_blocks,
+            #[cfg(test)]
+            quarantined_blocks,
             restart_full_report: false,
         })
     }
 
-    /// A worker dropped these replicas because their data failed checksum
-    /// verification. Recover like a lost replica: invalidate cache files that
-    /// became unreadable, then queue the rest for re-replication.
-    fn recover_corrupt_blocks(
+    /// Unusable replicas: invalidate unreadable cache files, re-replicate the rest.
+    fn recover_unusable_replicas(
         &self,
         worker_id: u32,
         block_ids: &[i64],
+        reason: &str,
         replication_handler: Option<MasterReplicationHandler>,
     ) {
         warn!(
-            "worker {} removed {} corrupt block replicas: {:?}",
+            "worker {} has {} block replicas {}: {:?}",
             worker_id,
             block_ids.len(),
+            reason,
             block_ids
         );
         let replication_block_ids = self.recover_removed_locations(worker_id, block_ids);
@@ -3207,8 +3421,8 @@ impl MasterFilesystem {
             replication_handler.report_under_replicated_blocks(worker_id, replication_block_ids)
         {
             error!(
-                "Errors on reporting under-replicated {} corrupt blocks from worker {}. err: {:?}",
-                count, worker_id, e
+                "Errors on reporting under-replicated {} {} blocks from worker {}. err: {:?}",
+                count, reason, worker_id, e
             );
         }
     }
@@ -4050,7 +4264,22 @@ impl MasterFilesystem {
     pub fn delete_locations(&self, worker_id: u32) -> FsResult<LostWorkerLocationCleanup> {
         let removed_block_ids = {
             let fs_dir = self.fs_dir.write();
-            fs_dir.delete_locations(worker_id)?
+            let removed = fs_dir.delete_locations(worker_id)?;
+            // Markers go with the lost worker; a rejoin re-reports them. Cleared
+            // under fs_dir: a rejoining worker's Quarantined report marks under
+            // fs_dir.read(), so it lands wholly before or after this cleanup and
+            // its marker cannot be erased. Lock order fs_dir -> worker_manager.
+            self.worker_manager
+                .write()
+                .clear_worker_quarantine(worker_id);
+            #[cfg(test)]
+            {
+                let gate = self.lost_worker_cleanup_gate.lock().take();
+                if let Some(gate) = gate {
+                    let _ = gate.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            removed
         };
         let replication_block_ids = self.recover_removed_locations(worker_id, &removed_block_ids);
 
@@ -6182,17 +6411,72 @@ mod tests {
         );
     }
 
-    /// A Quarantined report removes the worker as a location and does not
-    /// add it back; the committed replica elsewhere is untouched.
+    /// Quarantined report: location dropped, marker set, delete cleared, repair queued.
     #[test]
-    fn quarantined_report_drops_location() {
-        let fs = test_fs("quarantined-report-drops-location");
-        let block_id = replication_file(&fs, "/quarantined-report-drops-location.log");
+    fn quarantined_report_drops_location_marks_worker_and_queues_repair() {
+        use crate::master::replication::master_replication_manager::MasterReplicationManager;
+
+        let fs = test_fs("quarantined-report");
+        let block_id = replication_file(&fs, "/quarantined-report.log");
         fs.fs_dir
             .write()
             .add_block_location(block_id, BlockLocation::with_id(200))
             .unwrap();
+        // The master had already asked 200 to delete it.
+        fs.worker_manager.write().remove_block(200, block_id);
 
+        let mut conf = ClusterConf::format();
+        conf.master.block_replication_enabled = true;
+        let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+        let handler = Some(MasterReplicationHandler::new(manager.clone()));
+        let report = BlockReportList {
+            report_id: 0,
+            batch_index: None,
+            cluster_id: "curvine".into(),
+            worker_id: 200,
+            full_report: false,
+            total_len: 0,
+            blocks: vec![BlockReportInfo::with_quarantined(
+                block_id,
+                StorageType::SpdkDisk,
+                0,
+            )],
+        };
+
+        let result = fs.block_report(report, handler).unwrap();
+        assert_eq!(result.quarantined_blocks, vec![block_id]);
+        assert!(result.delete_blocks.is_empty(), "the file is live");
+        assert!(result.corrupt_blocks.is_empty());
+        assert!(
+            manager.has_pending_repair(block_id),
+            "repair must be queued"
+        );
+
+        let locations = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        assert_eq!(
+            locations.iter().map(|l| l.worker_id).collect::<Vec<_>>(),
+            vec![100],
+            "the quarantined worker is no longer a location"
+        );
+        let wm = fs.worker_manager.read();
+        assert_eq!(wm.quarantined_workers(block_id), vec![200]);
+        assert_eq!(wm.quarantined_blocks(), vec![(block_id, vec![200])]);
+        drop(wm);
+        let cmds = fs.worker_manager.write().block_map.handle_heartbeat(200);
+        let pending: Vec<i64> = cmds
+            .into_iter()
+            .flat_map(|cmd| match cmd {
+                WorkerCommand::DeleteBlock(cmd) => cmd.blocks,
+            })
+            .collect();
+        assert!(
+            pending.is_empty(),
+            "the delete must not be re-sent while quarantined: {pending:?}"
+        );
+
+        // Same report again: marker already set, nothing re-queued.
+        manager.clear_pending_repair_for_test(block_id);
         let result = fs
             .block_report(
                 BlockReportList {
@@ -6208,16 +6492,20 @@ mod tests {
                         0,
                     )],
                 },
-                None,
+                Some(MasterReplicationHandler::new(manager.clone())),
             )
             .unwrap();
-
-        assert!(result.delete_blocks.is_empty(), "the file is live");
-        let locations = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        assert!(
+            result.quarantined_blocks.is_empty(),
+            "an already-marked quarantine must not be reported as new"
+        );
+        assert!(
+            !manager.has_pending_repair(block_id),
+            "repair must not be re-queued for an existing marker"
+        );
         assert_eq!(
-            locations.iter().map(|l| l.worker_id).collect::<Vec<_>>(),
-            vec![100],
-            "the quarantined worker is no longer a location"
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![200]
         );
     }
 
@@ -6377,10 +6665,85 @@ mod tests {
         assert_eq!(fs.follower_block_report_state.deferred_len(), 0);
     }
 
-    /// Quarantined report for a block whose file is gone: the worker is told
-    /// to delete (it parks the command until the extent is released).
+    /// Deleted/live reports and worker loss clear the marker.
     #[test]
-    fn quarantined_report_for_deleted_inode_schedules_delete() {
+    fn quarantine_marker_is_released_by_later_reports_and_worker_loss() {
+        let fs = test_fs("quarantine-release");
+        let block_id = replication_file(&fs, "/quarantine-release.log");
+        let report = |worker_id, info: BlockReportInfo| BlockReportList {
+            report_id: 0,
+            batch_index: None,
+            cluster_id: "curvine".into(),
+            worker_id,
+            full_report: false,
+            total_len: 0,
+            blocks: vec![info],
+        };
+        let quarantined = || BlockReportInfo::with_quarantined(block_id, StorageType::SpdkDisk, 0);
+
+        fs.block_report(report(200, quarantined()), None).unwrap();
+        fs.block_report(report(300, quarantined()), None).unwrap();
+        let mut workers = fs.worker_manager.read().quarantined_workers(block_id);
+        workers.sort_unstable();
+        assert_eq!(workers, vec![200, 300]);
+
+        // 200 released and deleted its extent.
+        fs.block_report(
+            report(200, BlockReportInfo::with_deleted(block_id, 0)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![300]
+        );
+
+        // 300 is lost: its locations and markers go.
+        fs.delete_locations(300).unwrap();
+        assert!(fs
+            .worker_manager
+            .read()
+            .quarantined_workers(block_id)
+            .is_empty());
+        assert!(fs.worker_manager.read().quarantined_blocks().is_empty());
+
+        // Worker loss with another marker still present: only the lost
+        // worker's marker goes (a clear of the whole map would not pass).
+        fs.block_report(report(200, quarantined()), None).unwrap();
+        fs.block_report(report(300, quarantined()), None).unwrap();
+        fs.delete_locations(200).unwrap();
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![300],
+            "the surviving worker's marker is kept"
+        );
+        fs.delete_locations(300).unwrap();
+        assert!(fs.worker_manager.read().quarantined_blocks().is_empty());
+
+        // A live Finalized report also supersedes a marker.
+        fs.block_report(report(200, quarantined()), None).unwrap();
+        fs.block_report(
+            report(
+                200,
+                BlockReportInfo::new(block_id, BlockReportStatus::Finalized, StorageType::Disk, 0),
+            ),
+            None,
+        )
+        .unwrap();
+        assert!(fs
+            .worker_manager
+            .read()
+            .quarantined_workers(block_id)
+            .is_empty());
+        let locations = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        assert!(locations.iter().any(|l| l.worker_id == 200));
+    }
+
+    /// File gone: delete queued, no marker, no repair.
+    #[test]
+    fn quarantined_report_for_deleted_inode_schedules_delete_not_repair() {
+        use crate::master::replication::master_replication_manager::MasterReplicationManager;
+
         let fs = test_fs("quarantined-deleted-inode");
         let block_id = replication_file(&fs, "/quarantined-deleted-inode.log");
         fs.delete("/quarantined-deleted-inode.log", false).unwrap();
@@ -6389,6 +6752,10 @@ mod tests {
             BlockInodeState::Missing
         ));
 
+        let mut conf = ClusterConf::format();
+        conf.master.block_replication_enabled = true;
+        let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
         let result = fs
             .block_report(
                 BlockReportList {
@@ -6404,11 +6771,21 @@ mod tests {
                         0,
                     )],
                 },
-                None,
+                Some(MasterReplicationHandler::new(manager.clone())),
             )
             .unwrap();
 
+        assert!(result.quarantined_blocks.is_empty());
         assert_eq!(result.delete_blocks, vec![block_id]);
+        assert!(
+            !manager.has_pending_repair(block_id),
+            "no repair for a dead file"
+        );
+        assert!(fs
+            .worker_manager
+            .read()
+            .quarantined_workers(block_id)
+            .is_empty());
         let cmds = fs.worker_manager.write().block_map.handle_heartbeat(200);
         let pending: Vec<i64> = cmds
             .into_iter()
@@ -6417,6 +6794,230 @@ mod tests {
             })
             .collect();
         assert_eq!(pending, vec![block_id], "the worker must be told to delete");
+    }
+
+    /// A delete that lands between the report's inode check and its marker
+    /// set: the re-check under the fs_dir guard sees the dead inode, so no
+    /// marker is set and the delete the delete-path queued is re-issued.
+    #[test]
+    fn quarantined_report_racing_a_delete_queues_delete_and_sets_no_marker() {
+        let fs = Arc::new(test_fs("quarantined-delete-race"));
+        let path = "/quarantined-delete-race.log";
+        let block_id = replication_file(&fs, path);
+        // 200 is a location so the delete path queues its DeleteBlock.
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+
+        let (release, gate) = mpsc::channel();
+        *fs.block_report_apply_gate.lock() = Some(gate);
+        let fs_a = fs.clone();
+        let report = std::thread::spawn(move || {
+            fs_a.block_report(
+                BlockReportList {
+                    report_id: 0,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: false,
+                    total_len: 0,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                None,
+            )
+            .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs.block_report_apply_gate.lock().is_some() {
+            assert!(Instant::now() < deadline, "report never reached the gate");
+            std::thread::yield_now();
+        }
+
+        // The inode check saw a live file; now the file goes and remove_blocks runs.
+        fs.delete(path, false).unwrap();
+        assert!(fs
+            .worker_manager
+            .read()
+            .quarantined_workers(block_id)
+            .is_empty());
+
+        release.send(()).unwrap();
+        let result = report.join().unwrap();
+
+        assert!(
+            fs.worker_manager
+                .read()
+                .quarantined_workers(block_id)
+                .is_empty(),
+            "no marker for a dead block"
+        );
+        assert!(result.quarantined_blocks.is_empty(), "nothing to repair");
+        assert!(
+            result.delete_blocks.contains(&block_id),
+            "the response tells the worker to delete"
+        );
+        let cmds = fs.worker_manager.write().block_map.handle_heartbeat(200);
+        let pending: Vec<i64> = cmds
+            .into_iter()
+            .flat_map(|cmd| match cmd {
+                WorkerCommand::DeleteBlock(cmd) => cmd.blocks,
+            })
+            .collect();
+        assert_eq!(
+            pending,
+            vec![block_id],
+            "the queued delete survives the report"
+        );
+    }
+
+    /// A worker expires and rejoins (same id) while its lost-worker cleanup
+    /// runs: the rejoin's Quarantined report must not have its marker erased
+    /// by the cleanup's marker clear.
+    #[test]
+    fn lost_worker_cleanup_does_not_erase_a_rejoining_workers_marker() {
+        let fs = Arc::new(test_fs("lost-worker-rejoin-marker"));
+        let block_id = replication_file(&fs, "/lost-worker-rejoin-marker.log");
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(200))
+            .unwrap();
+        fs.worker_manager.write().quarantine_block(200, block_id);
+
+        // Cleanup parks after deleting 200's locations (and, with the fix,
+        // after clearing its markers), still inside fs_dir.write().
+        let (release, gate) = mpsc::channel();
+        *fs.lost_worker_cleanup_gate.lock() = Some(gate);
+        let fs_a = fs.clone();
+        let cleanup = std::thread::spawn(move || fs_a.delete_locations(200).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs.lost_worker_cleanup_gate.lock().is_some() {
+            assert!(Instant::now() < deadline, "cleanup never reached the gate");
+            std::thread::yield_now();
+        }
+
+        // The rejoined worker reports the block Quarantined; this blocks on
+        // fs_dir until the cleanup releases it.
+        let fs_b = fs.clone();
+        let report = std::thread::spawn(move || {
+            fs_b.block_report(
+                BlockReportList {
+                    report_id: 0,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: false,
+                    total_len: 0,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                None,
+            )
+            .unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        release.send(()).unwrap();
+        let cleanup = cleanup.join().unwrap();
+        report.join().unwrap();
+
+        assert_eq!(cleanup.removed_block_ids, vec![block_id]);
+        let locations = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        assert_eq!(
+            locations.iter().map(|l| l.worker_id).collect::<Vec<_>>(),
+            vec![100]
+        );
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![200],
+            "the rejoin's marker survives the lost-worker cleanup"
+        );
+    }
+
+    /// Quarantine of the sole replica while the file is open for write: the
+    /// cache copy is unreadable, but the write already detached UFS, so
+    /// invalidate_lost_cache_files must leave the file alone.
+    #[test]
+    fn quarantined_report_does_not_invalidate_cache_file_under_write() {
+        let fs = test_fs("quarantined-cache-under-write");
+        let path = "/quarantined-cache-under-write.log";
+        let block_id = replication_file(&fs, path);
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 0;
+        commit.locations = vec![BlockLocation::with_id(100)];
+        fs.complete_file(path, None, 0, vec![commit], "", false, None)
+            .unwrap();
+
+        // Finish as a loaded cache copy: ttl_action Delete + ufs_mtime -> Both.
+        fs.set_attr(
+            path,
+            SetAttrOptsBuilder::new()
+                .ttl_action(TtlAction::Delete)
+                .ufs_mtime(1_000)
+                .build(),
+        )
+        .unwrap();
+        assert!(fs.file_status(path).unwrap().storage_policy.both_exists());
+
+        // Reopen for write: UFS is detached first.
+        fs.open_file(
+            path,
+            CreateFileOptsBuilder::new().build(),
+            OpenFlags::new_append(),
+        )
+        .unwrap();
+        let status = fs.file_status(path).unwrap();
+        assert!(!status.storage_policy.both_exists(), "write detaches UFS");
+
+        // Quarantine the sole location: the cache copy is now unreadable, so
+        // only the write-detached state keeps invalidate_lost_cache_files away.
+        let result = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 0,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 100,
+                    full_report: false,
+                    total_len: 0,
+                    blocks: vec![BlockReportInfo::with_quarantined(
+                        block_id,
+                        StorageType::SpdkDisk,
+                        0,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(
+            result.quarantined_blocks,
+            vec![block_id],
+            "100 was a location"
+        );
+        let locations = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        assert!(locations.is_empty(), "the sole replica is dropped");
+        assert_eq!(
+            fs.worker_manager.read().quarantined_workers(block_id),
+            vec![100]
+        );
+        let after = fs.file_status(path).unwrap();
+        assert_eq!(after.id, status.id, "inode untouched");
+        assert_eq!(
+            after.storage_policy.state, status.storage_policy.state,
+            "a file under write is not invalidated when its last replica goes"
+        );
+        assert_eq!(
+            after.storage_policy.ttl_action,
+            status.storage_policy.ttl_action
+        );
     }
 
     /// A full-report snapshot taken before the quarantine lists the block as
@@ -9614,6 +10215,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mount_api_rejects_a_body_without_a_ufs_path() {
+        let fs = test_fs("mount-api-no-ufs");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+
+        let body: crate::master::mount_http::MountBody =
+            serde_json::from_str(r#"{"cv_path":"/staging/x"}"#).unwrap();
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("ufs_path is required"));
+    }
+
+    #[tokio::test]
     async fn mount_api_creates_read_only_bind_view() {
         let fs = test_fs("mount-api-bind");
         let mount_manager = crate::master::mount::MountManager::new(fs.clone());
@@ -9666,6 +10282,649 @@ mod tests {
         assert!(matches!(err.kind(), ErrorKind::ReadOnly));
     }
 
+    #[tokio::test]
+    async fn mount_api_creates_subdirectory_bind_view() {
+        let fs = test_fs("mount-api-bind-sub");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root =
+            std::env::temp_dir().join(format!("curvine-mount-bind-sub-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/data".to_string(),
+            ufs_path: format!("file://{}", root.display()),
+            write_type: Some("cache_mode".to_string()),
+            access_mode: Some("read_write".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+            bind_source: None,
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        let body = crate::master::mount_http::MountBody {
+            cv_path: "/view".to_string(),
+            ufs_path: String::new(),
+            write_type: None,
+            access_mode: Some("read_only".to_string()),
+            write_cache: None,
+            auto_cache: None,
+            ttl_ms: None,
+            bind_source: Some("/data/sub/".to_string()),
+        };
+        let response = crate::master::mount_http::mount_add(&mount_manager, body).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["bind_of"].as_u64(), Some(u64::from(source_id)));
+        assert_eq!(value["bind_sub_path"], "sub");
+        assert_eq!(value["source_cv_path"], "/data/sub");
+
+        let view = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/view")
+            .unwrap();
+        assert_eq!(view.bind_of, Some(source_id));
+        assert_eq!(view.bind_sub_path.as_deref(), Some("sub"));
+        assert_eq!(view.ufs_path, format!("file://{}/sub", root.display()));
+        let parsed = curvine_fs_api::Path::from_str("/view/x").unwrap();
+        let (canonical, _) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/sub/x");
+
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn bind_subdirectory_view_shares_the_source_inode_tree() {
+        let fs = test_fs("bind-subdir-view");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-sub-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let rw = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(None, "/data", &format!("file://{}", root.display()), &rw)
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        fs.mkdir("/data/ds", true).unwrap();
+        let created = fs.create("/data/ds/f", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+
+        let view = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/view")
+            .unwrap();
+        assert_eq!(view.bind_sub_path.as_deref(), Some("ds"));
+        assert_eq!(
+            view.ufs_path,
+            format!("file://{}/ds", root.display()),
+            "the view stores the resolved UFS subdirectory"
+        );
+
+        // The view owns no inode subtree: `/view/f` resolves into `/data/ds/f`
+        // and displays as the path the caller used.
+        let parsed = curvine_fs_api::Path::from_str("/view/f").unwrap();
+        let direct = fs.mount_table.resolve_view(&parsed).unwrap().unwrap();
+        assert_eq!(direct.view_path, "/view");
+        assert_eq!(direct.source_path, "/data/ds");
+        let (canonical, resolved) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/ds/f");
+        let resolved = resolved.unwrap();
+        assert_eq!(resolved.view_path, "/view");
+        assert_eq!(resolved.source_path, "/data/ds");
+
+        let via_view = fs.file_status("/view/f").unwrap();
+        assert_eq!(via_view.id, created.id, "view and source share the inode");
+        assert_eq!(via_view.path, "/view/f");
+
+        // A create through the view lands in the source subtree.
+        let through_view = fs.create("/view/g", true).unwrap();
+        assert_eq!(fs.file_status("/data/ds/g").unwrap().id, through_view.id);
+
+        // Root binding still maps the entire source tree.
+        mount_manager
+            .bind_mount("/root-view", source_id, "", &view_opts)
+            .unwrap();
+        let parsed = curvine_fs_api::Path::from_str("/root-view/ds/f").unwrap();
+        let (canonical, resolved) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/ds/f");
+        assert_eq!(resolved.unwrap().source_path, "/data");
+        assert_eq!(fs.file_status("/root-view/ds/f").unwrap().id, created.id);
+
+        // A subdirectory need not exist yet, but an existing non-directory is
+        // refused.
+        mount_manager
+            .bind_mount("/missing-view", source_id, "not/yet", &view_opts)
+            .unwrap();
+        // The sub path survives the persisted record and its UFS root must
+        // still agree with the source after restore.
+        let restored = crate::master::mount::MountManager::new(fs.clone());
+        restored.restore().unwrap();
+        let restored_view = restored
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/view")
+            .unwrap();
+        assert_eq!(restored_view.bind_sub_path.as_deref(), Some("ds"));
+        assert_eq!(
+            restored_view.ufs_path,
+            format!("file://{}/ds", root.display())
+        );
+
+        fs.create("/data/plain-file", true).unwrap();
+        let err = mount_manager
+            .bind_mount("/bad-view", source_id, "plain-file", &view_opts)
+            .unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
+
+        // A view may not contain its own source prefix.
+        let err = mount_manager
+            .bind_mount("/data/ds/self", source_id, "ds/self", &view_opts)
+            .unwrap_err();
+        assert!(err.to_string().contains("inside its source"), "{err}");
+
+        mount_manager.umount("/missing-view").unwrap();
+        mount_manager.umount("/root-view").unwrap();
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    /// The names of a listing, in the order of the page.
+    fn listed_names(statuses: &[FileStatus]) -> Vec<String> {
+        statuses.iter().map(|status| status.name.clone()).collect()
+    }
+
+    /// A bind view is a mount-table entry, not a child of its parent in the inode tree, so a
+    /// literal listing of the parent has to add it from the mount table. `/` lists the view once,
+    /// with the view's display path and the source's inode; the source's parent lists neither.
+    #[test]
+    fn a_bind_view_appears_in_the_listing_of_its_parent() {
+        let fs = test_fs("bind-view-listing");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-list-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        fs.mkdir("/data/ds", true).unwrap();
+        fs.create("/data/ds/f", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+
+        let listed = fs.list_status("/").unwrap();
+        let views: Vec<&FileStatus> = listed.iter().filter(|s| s.name == "view").collect();
+        assert_eq!(views.len(), 1, "{}", listed_names(&listed).join(","));
+        let view = views[0];
+        assert!(view.is_dir);
+        assert_eq!(view.path, "/view");
+        assert_eq!(
+            view.id,
+            fs.file_status("/data/ds").unwrap().id,
+            "the entry carries the source's inode"
+        );
+
+        // The source's parent does not gain a second name for the view.
+        let source_listing = fs.list_status("/data").unwrap();
+        assert!(
+            !listed_names(&source_listing)
+                .iter()
+                .any(|name| name == "view"),
+            "{}",
+            listed_names(&source_listing).join(",")
+        );
+        // The view lists its source's children.
+        assert_eq!(listed_names(&fs.list_status("/view").unwrap()), ["f"]);
+
+        // Paged listings add it the same way, and it is only listed once.
+        let page = fs.list_options("/", ListOptions::default()).unwrap();
+        assert_eq!(page.statuses.iter().filter(|s| s.name == "view").count(), 1);
+
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    /// A view whose source subdirectory nothing has materialized yet still has to be listed: the
+    /// entry comes from the mount table alone, as a directory the client numbers itself, and the
+    /// listing never asks the UFS.
+    #[test]
+    fn a_bind_view_over_an_unmaterialized_source_is_listed() {
+        let fs = test_fs("bind-view-listing-cold");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-cold-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/cold-view", source_id, "not/yet", &view_opts)
+            .unwrap();
+
+        let listed = fs.list_status("/").unwrap();
+        let view = listed
+            .iter()
+            .find(|status| status.name == "cold-view")
+            .unwrap_or_else(|| panic!("{}", listed_names(&listed).join(",")));
+        assert!(view.is_dir);
+        assert_eq!(view.path, "/cold-view");
+        assert_eq!(view.id, 0, "no inode tree entry exists yet");
+
+        mount_manager.umount("/cold-view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    /// A view is paged with the other entries: every name appears once, in order, and `has_more`
+    /// closes only after the last page.
+    #[test]
+    fn a_bind_view_is_paged_with_its_siblings() {
+        let fs = test_fs("bind-view-listing-pages");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-page-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        fs.mkdir("/data/ds", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+        fs.mkdir("/aaa", true).unwrap();
+        fs.mkdir("/zzz", true).unwrap();
+
+        let expected = listed_names(&fs.list_status("/").unwrap());
+        let mut paged = Vec::new();
+        let mut start_after = None;
+        loop {
+            let page = fs
+                .list_options(
+                    "/",
+                    ListOptions {
+                        limit: Some(2),
+                        start_after: start_after.clone(),
+                    },
+                )
+                .unwrap();
+            assert!(page.statuses.len() <= 2);
+            for status in &page.statuses {
+                paged.push(status.name.clone());
+            }
+            if !page.has_more {
+                break;
+            }
+            start_after = paged.last().cloned();
+        }
+        assert_eq!(paged, expected, "the pages add up to the full listing");
+        assert!(expected.iter().any(|name| name == "view"));
+
+        // `start_after` past the view skips it, as it skips every other entry.
+        let after_view = fs
+            .list_options(
+                "/",
+                ListOptions {
+                    limit: Some(1),
+                    start_after: Some("view".to_string()),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            after_view
+                .statuses
+                .first()
+                .map(|status| status.name.as_str()),
+            Some("zzz")
+        );
+
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn bind_subdirectory_view_guards_its_source_root() {
+        let fs = test_fs("bind-source-guard");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-src-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        fs.mkdir("/data/ds", true).unwrap();
+        fs.create("/data/ds/f", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+
+        // A same-path rename is a no-op even for a view source root (S1).
+        assert!(!fs
+            .rename("/data/ds", "/data/ds", RenameFlags::empty())
+            .unwrap());
+
+        let err = fs.delete("/data/ds", true).unwrap_err();
+        assert!(
+            err.to_string().contains("source of bind view /view"),
+            "{err}"
+        );
+        assert!(fs.exists("/data/ds").unwrap());
+        let err = fs
+            .rename("/data/ds", "/data/ds2", RenameFlags::empty())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("source of bind view /view"),
+            "{err}"
+        );
+        let err = fs
+            .rename("/data", "/data2", RenameFlags::empty())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("source of bind view /view"),
+            "{err}"
+        );
+
+        // Descendants of the source root stay mutable.
+        fs.mkdir("/data/ds/sub", true).unwrap();
+        fs.rename("/data/ds/sub", "/data/ds/sub2", RenameFlags::empty())
+            .unwrap();
+        assert!(fs.file_status("/data/ds/sub2").is_ok());
+        fs.delete("/data/ds/sub2", true).unwrap();
+
+        // Root views are unchanged: their source is the mount root, so a child
+        // delete/rename stays allowed (the mount root itself is still guarded
+        // by `is_mount_root`).
+        mount_manager
+            .bind_mount("/root-view", source_id, "", &view_opts)
+            .unwrap();
+        fs.mkdir("/data/other", true).unwrap();
+        fs.delete("/data/other", true).unwrap();
+
+        // Unmounting the subdirectory view releases the source root.
+        mount_manager.umount("/view").unwrap();
+        fs.delete("/data/ds", true).unwrap();
+        assert!(fs.file_status("/data/ds").is_err());
+
+        mount_manager.umount("/root-view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn trash_restore_cannot_replace_a_bind_source_root() {
+        let fs = test_fs_with_trash("bind-trash-source");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-trash-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mount_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &mount_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        fs.mkdir("/data/ds", true).unwrap();
+        fs.create("/data/ds/keep", true).unwrap();
+        let source_id_before = fs.file_status("/data/ds").unwrap().id;
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+
+        // A restore *inside* the source root is not the source root itself.
+        fs.mkdir("/elsewhere/child", true).unwrap();
+        fs.delete_with_mode("/elsewhere/child", true, DeleteMode::Default)
+            .unwrap();
+        let child_entry = fs
+            .list_trash()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.origin == "/elsewhere/child")
+            .unwrap();
+        let restored_child = fs
+            .restore_trash(&child_entry.path, Some("/data/ds/restored-child"), false)
+            .unwrap();
+        assert_eq!(restored_child.dst, "/data/ds/restored-child");
+
+        fs.mkdir("/elsewhere/replacement", true).unwrap();
+        fs.delete_with_mode("/elsewhere/replacement", true, DeleteMode::Default)
+            .unwrap();
+        let entry = fs
+            .list_trash()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.origin == "/elsewhere/replacement")
+            .unwrap();
+
+        let err = fs
+            .restore_trash(&entry.path, Some("/data/ds"), true)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("source of bind view /view"),
+            "{err}"
+        );
+        assert_eq!(fs.file_status("/data/ds").unwrap().id, source_id_before);
+        assert!(fs.exists("/data/ds/keep").unwrap());
+        assert!(fs
+            .list_trash()
+            .unwrap()
+            .iter()
+            .any(|trashed| trashed.path == entry.path));
+
+        // Once the view is gone, the same overwrite restore is allowed and
+        // replaces the old source root. Empty it first: rename-with-replace
+        // does not overwrite a non-empty directory.
+        mount_manager.umount("/view").unwrap();
+        fs.delete("/data/ds/keep", true).unwrap();
+        fs.delete("/data/ds/restored-child", true).unwrap();
+        let restored = fs
+            .restore_trash(&entry.path, Some("/data/ds"), true)
+            .unwrap();
+        assert_eq!(restored.dst, "/data/ds");
+        assert_ne!(fs.file_status("/data/ds").unwrap().id, source_id_before);
+        assert!(!fs.exists("/data/ds/keep").unwrap());
+
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn bind_view_ufs_consistency_is_enforced_on_add_replay_and_restore() {
+        let fs = test_fs("bind-ufs-consistency");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-ufs-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(None, "/data", &format!("file://{}", root.display()), &opts)
+            .unwrap();
+        let source = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap();
+
+        let view_opts = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .build();
+        let mut bad =
+            MountInfo::to_bind_info(&source, 90_001, "/bad-view", "ds", &view_opts).unwrap();
+        // `bind_sub_path = "ds"` promises root/ds, but this record says root.
+        bad.ufs_path = source.ufs_path.clone();
+
+        // add_bind_mount's own check, not the manager's pre-validation.
+        let err = fs.mount_table.add_bind_mount(bad.clone()).unwrap_err();
+        assert!(err.to_string().contains("implies"), "{err}");
+
+        // Journal replay path.
+        let err = mount_manager
+            .unprotected_add_bind_mount(bad.clone())
+            .unwrap_err();
+        assert!(err.to_string().contains("implies"), "{err}");
+
+        // Restore path: persist the bad row and start a fresh manager.
+        fs.fs_dir
+            .write()
+            .store_bind_mount(bad.clone(), false)
+            .unwrap();
+        let restored = crate::master::mount::MountManager::new(fs.clone());
+        let err = restored.restore().unwrap_err();
+        assert!(err.to_string().contains("implies"), "{err}");
+
+        // A correct row for the same id restores normally.
+        let mut good = bad;
+        good.ufs_path = curvine_model::join_mount_sub_path(&source.ufs_path, "ds");
+        fs.fs_dir
+            .write()
+            .store_bind_mount(good.clone(), false)
+            .unwrap();
+        let restored = crate::master::mount::MountManager::new(fs.clone());
+        restored.restore().unwrap();
+        let view = restored
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/bad-view")
+            .unwrap();
+        assert_eq!(view.bind_sub_path.as_deref(), Some("ds"));
+        assert_eq!(view.ufs_path, good.ufs_path);
+
+        restored.umount("/bad-view").unwrap();
+        restored.umount("/data").unwrap();
+    }
+
     #[test]
     fn bind_view_survives_restore_and_guards_source_unmount() {
         let fs = test_fs("bind-restore");
@@ -9691,11 +10950,11 @@ mod tests {
             .access_mode(curvine_model::AccessMode::ReadWrite)
             .build();
         mount_manager
-            .bind_mount("/view", source_id, &view_rw)
+            .bind_mount("/view", source_id, "", &view_rw)
             .unwrap();
 
         // An update must not reach the state creation forbids, from either
-        // side: the source cannot switch write type under an RW view, and the
+        // side: the source cannot switch write type under a view, and the
         // view cannot switch away from its source's.
         let source_fs = MountOptions::builder()
             .update(true)
@@ -9717,7 +10976,7 @@ mod tests {
             .add_property("s3.endpoint_url", "http://other.example.com")
             .build();
         assert!(mount_manager
-            .bind_mount("/view2", source_id, &with_prop)
+            .bind_mount("/view2", source_id, "", &with_prop)
             .is_err());
         let update_prop = MountOptions::builder()
             .update(true)
@@ -9843,13 +11102,13 @@ mod tests {
             .access_mode(curvine_model::AccessMode::ReadWrite)
             .build();
         mount_manager
-            .bind_mount("/view", source_id, &view_rw)
+            .bind_mount("/view", source_id, "", &view_rw)
             .unwrap();
         let view_ro = MountOptions::builder()
             .access_mode(curvine_model::AccessMode::ReadOnly)
             .build();
         mount_manager
-            .bind_mount("/ro", source_id, &view_ro)
+            .bind_mount("/ro", source_id, "", &view_ro)
             .unwrap();
 
         let created = fs.create("/view/f", true).unwrap();
@@ -9894,7 +11153,7 @@ mod tests {
             .write_type(curvine_model::WriteType::FsMode)
             .build();
         let err = mount_manager
-            .bind_mount("/view-fs", source_id, &fs_mode)
+            .bind_mount("/view-fs", source_id, "", &fs_mode)
             .unwrap_err();
         assert!(err.to_string().contains("write type must match"));
 
@@ -9902,6 +11161,62 @@ mod tests {
             .rename("/view/g", "/other/g", RenameFlags::empty())
             .unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::CrossDevice));
+    }
+
+    #[test]
+    fn bind_read_only_view_still_requires_the_source_write_type() {
+        let fs = test_fs("bind-ro-write-type");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-ro-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        // Read-only with the source's write type is the supported view.
+        let ro_same = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadOnly)
+            .build();
+        mount_manager
+            .bind_mount("/view-ro", source_id, "", &ro_same)
+            .unwrap();
+
+        // Read-only does not relax the shared-inode write policy: a view that
+        // declares a different write type is still refused.
+        let ro_fs = MountOptions::builder()
+            .write_type(curvine_model::WriteType::FsMode)
+            .access_mode(curvine_model::AccessMode::ReadOnly)
+            .build();
+        let err = mount_manager
+            .bind_mount("/view-ro-fs", source_id, "", &ro_fs)
+            .unwrap_err();
+        assert!(err.to_string().contains("write type must match"), "{err}");
+        assert!(mount_manager
+            .get_mount_table()
+            .unwrap()
+            .iter()
+            .all(|m| m.cv_path != "/view-ro-fs"));
+
+        mount_manager.umount("/view-ro").unwrap();
+        mount_manager.umount("/data").unwrap();
     }
 
     #[tokio::test]

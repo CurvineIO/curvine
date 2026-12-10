@@ -802,6 +802,7 @@ impl ProtoUtils {
             access_mode: Some(info.access_mode.into()),
             write_cache: Some(info.write_cache),
             bind_of: info.bind_of,
+            bind_sub_path: info.bind_sub_path,
         }
     }
 
@@ -823,6 +824,7 @@ impl ProtoUtils {
             access_mode: info.access_mode.map(AccessMode::from).unwrap_or_default(),
             write_cache: info.write_cache.unwrap_or(false),
             bind_of: info.bind_of,
+            bind_sub_path: info.bind_sub_path,
         }
     }
 
@@ -1250,6 +1252,25 @@ mod tests {
         assert!(!round_trip.auto_cache);
         assert_eq!(round_trip.access_mode, AccessMode::ReadWrite);
         assert!(round_trip.write_cache);
+    }
+
+    #[test]
+    fn test_mount_info_proto_carries_bind_sub_path() {
+        let info = MountInfo {
+            cv_path: "/view".to_string(),
+            ufs_path: "s3://bucket/root/ds".to_string(),
+            mount_id: 9,
+            bind_of: Some(7),
+            bind_sub_path: Some("ds".to_string()),
+            ..Default::default()
+        };
+
+        let pb = ProtoUtils::mount_info_to_pb(info);
+        assert_eq!(pb.bind_of, Some(7));
+        assert_eq!(pb.bind_sub_path.as_deref(), Some("ds"));
+        let round_trip = ProtoUtils::mount_info_from_pb(pb);
+        assert_eq!(round_trip.bind_of, Some(7));
+        assert_eq!(round_trip.bind_sub_path.as_deref(), Some("ds"));
     }
 
     #[test]

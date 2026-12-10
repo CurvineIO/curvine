@@ -150,7 +150,9 @@ While `state=planning`, `total_files` and `total_size` are the number of source
 entries and bytes discovered so far, not the final plan; `message` is
 `planning transfer: discovered N files, X bytes`. They are replaced by the final
 task totals when planning completes. A newly started plan may still report zero
-until the first progress interval (1024 files or one second).
+until its first progress update. A plan that walks a directory tree updates at
+most once a second while it discovers directories or files; a file-list or
+resync plan updates every 1024 files or one second.
 
 ## Errors
 

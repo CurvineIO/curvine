@@ -66,7 +66,7 @@ use crate::{UfsFileSystem, UnifiedFileSystem};
 use curvine_core_error::CommonResult;
 use curvine_error::FsResult;
 use curvine_fs_api::Path;
-use curvine_model::MountInfo;
+use curvine_model::{cv_sub_path, join_mount_sub_path, MountInfo};
 use curvine_runtime::common::{FastHashMap, LocalTime};
 use curvine_runtime::runtime::RpcRuntime;
 use curvine_runtime::sync::AtomicCounter;
@@ -138,8 +138,8 @@ impl InnerMap {
         self.cv_map
             .insert(value.info.cv_path.clone(), value.clone());
         self.mountid_map.insert(value.info.mount_id, value.clone());
-        // A bind view shares the source's ufs_path; it must not overwrite the
-        // source's UFS index.
+        // A bind view has no UFS index entry of its own (its `ufs_path` is the
+        // source root plus its sub path) and must not overwrite the source's.
         if value.info.bind_of.is_none() {
             self.ufs_map.insert(value.info.ufs_path.clone(), value);
         }
@@ -201,11 +201,7 @@ impl Drop for RefreshingGuard<'_> {
 }
 
 fn strip_cv_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    if path == prefix {
-        return Some("");
-    }
-    path.strip_prefix(prefix)
-        .and_then(|rest| rest.strip_prefix('/'))
+    cv_sub_path(prefix, path)
 }
 
 pub struct MountCache {
@@ -391,11 +387,11 @@ impl MountCache {
                 Some(rest) => rest,
                 None => return Ok(path.clone()),
             };
-            let canonical = if rest.is_empty() {
-                source.info.cv_path.clone()
-            } else {
-                format!("{}/{}", source.info.cv_path, rest)
-            };
+            let source_prefix = join_mount_sub_path(
+                &source.info.cv_path,
+                mount.info.bind_sub_path.as_deref().unwrap_or_default(),
+            );
+            let canonical = join_mount_sub_path(&source_prefix, rest);
             return Ok(Path::from_str(canonical)?);
         }
         Ok(path.clone())
@@ -431,6 +427,7 @@ mod tests {
             access_mode: AccessMode::ReadOnly,
             write_cache: false,
             bind_of: None,
+            bind_sub_path: None,
         }
     }
 
@@ -461,5 +458,40 @@ mod tests {
             .expect("mounted path should be cached");
 
         assert!(mount.ufs().is_err());
+    }
+
+    #[test]
+    fn canonical_cv_path_maps_a_subdirectory_view_into_its_source() {
+        let mut source = opendal_oss_mount();
+        source.cv_path = "/data".to_string();
+        source.ufs_path = "oss://example-bucket/root".to_string();
+        source.mount_id = 1;
+
+        let mut view = source.clone();
+        view.cv_path = "/view".to_string();
+        view.ufs_path = "oss://example-bucket/root/ds".to_string();
+        view.mount_id = 2;
+        view.bind_of = Some(source.mount_id);
+        view.bind_sub_path = Some("ds".to_string());
+
+        let cache = MountCache::new(0);
+        {
+            let mut mounts = cache.mounts.write().unwrap();
+            mounts.insert(source).unwrap();
+            mounts.insert(view).unwrap();
+        }
+
+        let canonical = |path: &str| {
+            cache
+                .canonical_cv_path(&Path::from_str(path).unwrap())
+                .unwrap()
+                .path()
+                .to_string()
+        };
+        assert_eq!(canonical("/view"), "/data/ds");
+        assert_eq!(canonical("/view/a/b"), "/data/ds/a/b");
+        // A source path and a lookalike sibling stay untouched.
+        assert_eq!(canonical("/data/ds/a"), "/data/ds/a");
+        assert_eq!(canonical("/viewer/a"), "/viewer/a");
     }
 }
