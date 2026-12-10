@@ -23,8 +23,8 @@
 use curvine_error::{FsError, FsResult};
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
-    TransferPlanningProgress, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
-    TransferTaskState, TransferTenantSummary,
+    TransferPlanningProgress, TransferStateUpdate, TransferTaskCounts, TransferTaskRecord,
+    TransferTaskReport, TransferTaskState, TransferTenantSummary,
 };
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -243,6 +243,10 @@ impl super::LoadBatchStore for AsyncPostgresWorker {
     }
     fn advance(&self, max_jobs: u64) -> FsResult<bool> {
         self.call(move |s| s.advance(max_jobs))
+    }
+    fn batch_status(&self, job_id: &str) -> FsResult<(TransferJobRecord, TransferTaskCounts)> {
+        let job_id = job_id.to_owned();
+        self.call(move |store| store.batch_status(&job_id))
     }
     fn claim_cancellations(&self, limit: usize) -> FsResult<Vec<(String, u32, String)>> {
         self.call(move |store| store.claim_cancellations(limit))

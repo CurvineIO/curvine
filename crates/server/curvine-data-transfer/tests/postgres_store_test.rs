@@ -1003,6 +1003,134 @@ fn batch_manifest(id: &str, names: &[&str]) -> (TransferJobRecord, Vec<(String, 
 }
 
 #[test]
+fn postgres_batch_status_pages_all_members_without_reading_the_manifest() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = Arc::new(PostgresTransferStore::open(&url).unwrap());
+    let service = TransferService::new(store.clone());
+    let missing = "batch-run-does-not-exist";
+    assert_eq!(
+        service
+            .get_transfer_status(missing, None, None)
+            .unwrap_err()
+            .to_string(),
+        service.get_transfer(missing).unwrap_err().to_string()
+    );
+    store.configure(true).unwrap();
+    let names: Vec<_> = (0..300).map(|i| format!("f{i:03}")).collect();
+    let (input, paths) = batch_manifest(
+        "paged",
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let targets: HashSet<_> = paths.iter().map(|(_, dst)| dst.clone()).collect();
+    let job = store.admit(input.clone(), paths, 128, false).unwrap();
+    assert_eq!(
+        store.batch_status(&job.job_id).unwrap().1,
+        Default::default()
+    );
+    for _ in 0..3 {
+        assert!(store.advance(1).unwrap());
+    }
+    let mut claimed = HashSet::new();
+    let mut keys = HashSet::new();
+    for _ in 0..3 {
+        let files = store.claim(60000, 2, 128).unwrap();
+        assert!(!files.is_empty());
+        let reports = files
+            .into_iter()
+            .map(|file| {
+                assert!(claimed.insert(file.job.target_path));
+                assert!(keys.insert(file.job.job_id.clone()));
+                (file.job.job_id, 4)
+            })
+            .collect::<Vec<_>>();
+        let accepted = store.complete_files(reports.clone()).unwrap();
+        assert_eq!(accepted.len(), reports.len());
+        assert_eq!(store.complete_files(reports).unwrap(), accepted);
+    }
+    assert_eq!(claimed, targets);
+    assert!(store.claim(60000, 2, 128).unwrap().is_empty());
+    let mut db = admin_client(&url).unwrap();
+    db.batch_execute("update transfer_load_runs set next_check=now()")
+        .unwrap();
+    store.advance(1).unwrap();
+
+    // Drain/read also works with new admissions disabled.
+    assert!(store.configure(false).unwrap());
+    let (meta, counts, empty, token) = service
+        .get_transfer_status(&job.job_id, None, None)
+        .unwrap();
+    assert!(meta.command_json.is_empty() && meta.spec_blob.is_empty());
+    assert_eq!(meta.state, TransferState::Completed);
+    assert_eq!(
+        (
+            meta.summary.loaded_files,
+            counts.completed,
+            counts.completed_size
+        ),
+        (300, 300, 1200)
+    );
+    assert!(empty.is_empty() && token.is_none());
+    let mut seen = HashSet::new();
+    let mut cursor = None;
+    for page in 1..=15 {
+        let (_, current, tasks, next) = service
+            .get_transfer_status(&job.job_id, Some(20), cursor)
+            .unwrap();
+        assert_eq!(current, counts);
+        assert_eq!(tasks.len(), 20);
+        for task in tasks {
+            assert!(seen.insert(task.target_path));
+        }
+        assert_eq!(next, (page < 15).then(|| (page * 20).to_string()));
+        cursor = next;
+    }
+    assert_eq!(seen, targets);
+
+    // The first page must not decode any later task. A bad worker ID on the
+    // final row detects an accidental full list_task_progress read.
+    db.execute("update transfer_load_files set worker_id=-1 where id=(select max(file_id) from transfer_load_members where job_id=$1)", &[&job.job_id]).unwrap();
+    assert_eq!(
+        service
+            .get_transfer_status(&job.job_id, Some(20), None)
+            .unwrap()
+            .2
+            .len(),
+        20
+    );
+    assert!(service
+        .get_transfer_status(&job.job_id, Some(20), Some("280".into()))
+        .is_err());
+
+    // Older writers embedded the manifest in record_json. Both display paths
+    // must remain bounded while the replay path still reads the exact command.
+    db.execute("update transfer_jobs set record_json=jsonb_set(record_json::jsonb,'{command_json}',to_jsonb($2::text))::text, spec_version=0, spec_blob='' where job_id=$1",
+        &[&job.job_id, &input.command_json]).unwrap();
+    assert!(store
+        .batch_status(&job.job_id)
+        .unwrap()
+        .0
+        .command_json
+        .is_empty());
+    let list = store
+        .list_transfers(curvine_model::TransferListFilter {
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].command_json.is_empty() && list[0].spec_blob.is_empty());
+    assert_eq!(
+        service.get_transfer(&job.job_id).unwrap().command_json,
+        input.command_json
+    );
+}
+
+#[test]
 fn postgres_batch_preparation_lease_fences_expiry_and_takeover() {
     let Some((url, _schema)) = test_store_url() else {
         return;

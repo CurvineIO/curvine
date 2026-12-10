@@ -186,6 +186,17 @@ pub(super) const FREEZE_CANCELED_TASKS: &str = "
 update transfer_load_members m set canceled_bytes=f.bytes, canceled_total=f.total_bytes
 from transfer_load_files f where m.job_id=$1 and f.id=m.file_id and f.state in (1,2)";
 
+// Match TASK_PAGE visibility and its canceled-job state mapping.
+pub(super) const TASK_COUNTS: &str = "
+select count(*) filter(where state=1), count(*) filter(where state=2),
+       count(*) filter(where state=3), count(*) filter(where state=4),
+       count(*) filter(where state=5),
+       coalesce(sum(greatest(bytes,0)) filter(where state=3),0)::bigint
+from (select case when m.canceled_bytes is not null or (j.state=$2 and f.state in (1,2))
+                  then 5 else f.state end as state, f.bytes
+      from transfer_load_members m join transfer_load_files f on f.id=m.file_id
+      where m.job_id=j.job_id and (m.canceled_bytes is not null or not f.skipped)) members";
+
 pub(super) const TASK_PAGE: &str = "
 select f.report_key, f.source, f.target, case when m.canceled_bytes is null then f.state else 5 end,
        f.dispatch_seq, coalesce(m.canceled_bytes,f.bytes), f.message, j.updated_at, j.state,

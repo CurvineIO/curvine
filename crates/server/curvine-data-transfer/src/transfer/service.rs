@@ -648,11 +648,26 @@ where
         page_size: Option<u32>,
         page_token: Option<String>,
     ) -> FsResult<TransferStatusPage> {
-        let job = self.get_transfer(job_id)?;
-        let progress = self.store.list_task_progress(&job.job_id, job.run_id)?;
-        let counts = summarize_transfer_tasks(&progress, now_ms()).counts;
-        let total = progress.len();
-        drop(progress);
+        let (job, counts) = if let Some(batches) = self
+            .store
+            .load_batches()
+            .filter(|_| job_id.starts_with(super::BATCH_RUN_PREFIX))
+        {
+            batches.batch_status(job_id)?
+        } else {
+            let job = self.get_transfer(job_id)?;
+            let progress = self.store.list_task_progress(&job.job_id, job.run_id)?;
+            (job, summarize_transfer_tasks(&progress, now_ms()).counts)
+        };
+        let total = usize::try_from(
+            counts.pending
+                + counts.running
+                + counts.completed
+                + counts.failed
+                + counts.canceled
+                + counts.stale,
+        )
+        .map_err(|_| FsError::common("task count exceeds addressable page range"))?;
         let (tasks, next_page_token) =
             self.page_tasks(&job, &counts, total, page_size, page_token)?;
         Ok((job, counts, tasks, next_page_token))

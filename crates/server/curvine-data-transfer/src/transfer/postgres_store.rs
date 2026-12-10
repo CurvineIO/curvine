@@ -825,6 +825,12 @@ fn count_rows(
         .map_err(|_| FsError::common("Transfer store returned a negative row count"))
 }
 
+// Batch replay needs the original command. Status and list only return public
+// fields; redact legacy inline manifests on the database side as well.
+const DISPLAY_METADATA: &str = "case when starts_with(job_id,'batch-run-')
+    then jsonb_set(record_json::jsonb,'{command_json}',to_jsonb(''::text))::text
+    else record_json end";
+
 fn job_metadata(row: &Row) -> FsResult<TransferJobRecord> {
     let value: &str = row.try_get(0).map_err(postgres_err)?;
     serde_json::from_str(value).map_err(json_err)
@@ -1178,7 +1184,10 @@ impl TransferStore for PostgresTransferStore {
             format!("where {}", clauses.join(" and "))
         };
         let sql = format!(
-            "select record_json, spec_version, spec_blob from transfer_jobs {where_sql}
+            "select {DISPLAY_METADATA},
+                case when starts_with(job_id,'batch-run-') then 0::bigint else spec_version end,
+                case when starts_with(job_id,'batch-run-') then ''::bytea else spec_blob end
+             from transfer_jobs {where_sql}
              order by updated_at desc, created_at desc, job_id desc
              limit ${} offset ${}",
             params.len() + 1,

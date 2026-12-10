@@ -17,7 +17,7 @@ mod sql;
 
 use super::*;
 use crate::transfer::{BatchFile, BatchProbe, LoadBatchStore, BATCH_FILE_PREFIX, BATCH_RUN_PREFIX};
-use curvine_model::{TransferCommand, TransferProgress};
+use curvine_model::{TransferCommand, TransferProgress, TransferTaskCounts};
 
 const CANCEL_CHUNK: i64 = 256;
 
@@ -317,6 +317,43 @@ impl LoadBatchStore for PostgresTransferStore {
             .execute(sql::DELETE_EMPTY_BATCHES, &[])
             .map_err(postgres_err)?;
         Ok(progressed)
+    }
+
+    fn batch_status(&self, job_id: &str) -> FsResult<(TransferJobRecord, TransferTaskCounts)> {
+        let conn = self.conn()?;
+        let sql = format!(
+            "select {DISPLAY_METADATA}, counts.* from transfer_jobs j
+             cross join lateral ({}) counts where j.job_id=$1",
+            sql::TASK_COUNTS
+        );
+        let row = match conn.query_opt(&sql, &[&job_id, &(TransferState::Canceled as i32)]) {
+            // An installation with batch disabled may never have created the
+            // batch tables. A lookup of an unknown ID still means job not found.
+            Err(err) if err.code() == Some(&SqlState::UNDEFINED_TABLE) => {
+                if conn
+                    .query_opt("select 1 from transfer_jobs where job_id=$1", &[&job_id])
+                    .map_err(postgres_err)?
+                    .is_some()
+                {
+                    return Err(postgres_err(err));
+                }
+                None
+            }
+            result => result.map_err(postgres_err)?,
+        }
+        .ok_or_else(|| FsError::job_not_found(job_id))?;
+        Ok((
+            job_metadata(&row)?,
+            TransferTaskCounts {
+                pending: read_u64(&row, 1)?,
+                running: read_u64(&row, 2)?,
+                completed: read_u64(&row, 3)?,
+                failed: read_u64(&row, 4)?,
+                canceled: read_u64(&row, 5)?,
+                completed_size: row.get(6),
+                stale: 0,
+            },
+        ))
     }
 
     fn claim_cancellations(&self, limit: usize) -> FsResult<Vec<(String, u32, String)>> {

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use curvine_error::FsResult;
-use curvine_model::{TransferJobRecord, TransferTaskReport};
+use curvine_model::{TransferJobRecord, TransferTaskCounts, TransferTaskReport};
 
 /// Stable identities on Worker RPCs are independent of requesting jobs. A shared
 /// file can outlive the manifest which first requested it.
@@ -116,6 +116,8 @@ pub trait LoadBatchStore: Send + Sync {
         cold: bool,
     ) -> FsResult<TransferJobRecord>;
     fn advance(&self, max_jobs: u64) -> FsResult<bool>;
+    /// Display metadata and counts for the same visible members as the task page.
+    fn batch_status(&self, job_id: &str) -> FsResult<(TransferJobRecord, TransferTaskCounts)>;
     /// Stable file job ID, Worker ID and Worker session for each cancellation RPC.
     fn claim_cancellations(&self, limit: usize) -> FsResult<Vec<(String, u32, String)>>;
     fn claim(&self, lease_ms: i64, max_attempts: usize, limit: usize) -> FsResult<Vec<BatchFile>>;
