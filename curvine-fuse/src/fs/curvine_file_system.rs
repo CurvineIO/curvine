@@ -20,8 +20,8 @@ use crate::fs::plock_wait_registry::{
 use crate::fs::state::{FileHandle, NodeState};
 use crate::fuse_metrics::{
     ReaddirTimer, INVAL_REASON_CREATE, INVAL_REASON_FLUSH, INVAL_REASON_FSYNC, INVAL_REASON_LINK,
-    INVAL_REASON_MKDIR, INVAL_REASON_RELEASE, INVAL_REASON_RENAME, INVAL_REASON_RESIZE,
-    INVAL_REASON_SYMLINK, INVAL_REASON_UNLINK,
+    INVAL_REASON_MKDIR, INVAL_REASON_RENAME, INVAL_REASON_RESIZE, INVAL_REASON_SYMLINK,
+    INVAL_REASON_UNLINK,
 };
 use crate::raw::fuse_abi::*;
 use crate::raw::FuseDirentList;
@@ -1213,23 +1213,6 @@ impl CurvineFileSystem {
             ..Default::default()
         }
     }
-
-    /// Build the kernel attr for `ino` from a master status.
-    ///
-    /// `status_to_attr` clamps nlink 0 to 1 because UFS-origin statuses leave
-    /// the field unset. A master-backed inode whose cached nlink is 0 is
-    /// unlinked-but-open (deferred delete or a rename victim), and POSIX fstat
-    /// on it must report 0 - including the SETATTR reply after ftruncate/fchmod
-    /// on the open fd, which is why the dcache count (not the reply status)
-    /// decides here.
-    fn attr_for_status(&self, ino: u64, status: &FileStatus) -> FuseResult<fuse_attr> {
-        let mut attr = FuseUtils::status_to_attr(&self.conf, status)?;
-        attr.ino = ino;
-        if self.state.master_backed_nlink(ino) == Some(0) {
-            attr.nlink = 0;
-        }
-        Ok(attr)
-    }
 }
 
 impl fs::FileSystem for CurvineFileSystem {
@@ -1534,10 +1517,8 @@ impl fs::FileSystem for CurvineFileSystem {
         self.check_traverse_permissions(op.header.nodeid, op.header)
             .await?;
 
-        let status = self.state.fs_stat_guarded(op.header.nodeid).await?;
-
-        let mut fuse_attr = self.attr_for_status(op.header.nodeid, &status)?;
-        self.state.update_writer_len(&mut fuse_attr).await;
+        let ino = op.header.nodeid;
+        let fuse_attr = self.state.getattr(ino).await?;
         let (_, _, attr_valid, attr_valid_nsec) = FuseUtils::kernel_cache_timeouts(&self.conf);
         let attr = fuse_attr_out {
             attr_valid,
@@ -1659,7 +1640,7 @@ impl fs::FileSystem for CurvineFileSystem {
             }
         }
 
-        let mut attr = self.attr_for_status(op.header.nodeid, &status)?;
+        let mut attr = self.state.attr_for_status(op.header.nodeid, &status)?;
         // Metadata-only setattr may race ahead of writer commit; never shrink below accepted bytes.
         self.state.update_writer_len(&mut attr).await;
         let (_, _, attr_valid, attr_valid_nsec) = FuseUtils::kernel_cache_timeouts(&self.conf);
@@ -1993,11 +1974,6 @@ impl fs::FileSystem for CurvineFileSystem {
         };
 
         let (handle, mut release_result) = self.state.release_handle(ino, op.arg.fh).await?;
-
-        if handle.has_writer() {
-            self.state
-                .invalid_cache(op.header.nodeid, None, INVAL_REASON_RELEASE);
-        }
 
         let log_path = path
             .as_ref()
@@ -4743,7 +4719,7 @@ mod tests {
 
                 let mut master_status = FileStatus::with_name(310, "gone".to_string(), false);
                 master_status.nlink = 1;
-                let attr = fs.attr_for_status(ino, &master_status).unwrap();
+                let attr = fs.state.attr_for_status(ino, &master_status).unwrap();
                 assert_eq!(attr.nlink, 0, "deferred unlink must report nlink 0");
 
                 // UFS-origin entries have no master inode; their nlink 0 still
@@ -4757,7 +4733,7 @@ mod tests {
                 };
                 let mut ufs_status = FileStatus::with_name(0, "ufs".to_string(), false);
                 ufs_status.nlink = 0;
-                let attr = fs.attr_for_status(ufs_ino, &ufs_status).unwrap();
+                let attr = fs.state.attr_for_status(ufs_ino, &ufs_status).unwrap();
                 assert_eq!(attr.nlink, 1, "UFS-origin rows keep the 0 -> 1 clamp");
 
                 // A buffered UFS open (and the read-only CREATE path) repoints
@@ -4766,7 +4742,7 @@ mod tests {
                 let mut opened = ufs_status.clone();
                 opened.id = ufs_ino as i64;
                 fs.state.keep_cache(ufs_ino, &opened);
-                let attr = fs.attr_for_status(ufs_ino, &opened).unwrap();
+                let attr = fs.state.attr_for_status(ufs_ino, &opened).unwrap();
                 assert_eq!(attr.nlink, 1, "UFS open must not report nlink 0");
             });
         }

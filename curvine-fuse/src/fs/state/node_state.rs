@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::fs::dcache::AttrVersion;
 use crate::fs::dcache::DirTree;
 use crate::fs::state::file_handle::FileHandle;
 use crate::fs::state::DirHandle;
@@ -19,8 +20,9 @@ use crate::fs::state::{DirTreeLock, DirTreeReadGuard, DirTreeWriteGuard};
 use crate::fs::{FuseReader, FuseWriter};
 use crate::fuse_metrics::{
     StateStageTimer, CACHE_RESULT_HIT, CACHE_RESULT_MISS, CACHE_RESULT_PUT, CACHE_STATUS,
-    INVAL_REASON_RMDIR, INVAL_REASON_UNLINK, STATE_KIND_DIR_HANDLES, STATE_KIND_FILE_HANDLES,
-    STATE_KIND_NODE_MAP, STATE_STAGE_DIR_HANDLES, STATE_STAGE_FILE_HANDLES, STATE_STAGE_NODE_MAP,
+    INVAL_REASON_RELEASE, INVAL_REASON_RMDIR, INVAL_REASON_UNLINK, STATE_KIND_DIR_HANDLES,
+    STATE_KIND_FILE_HANDLES, STATE_KIND_NODE_MAP, STATE_STAGE_DIR_HANDLES,
+    STATE_STAGE_FILE_HANDLES, STATE_STAGE_NODE_MAP,
 };
 use crate::raw::fuse_abi::{fuse_attr, fuse_forget_one};
 use crate::{
@@ -49,10 +51,11 @@ use std::sync::Arc;
 struct ProbeSnapshot {
     child: Option<u64>,
     nlink: Option<u32>,
+    version: Option<AttrVersion>,
 }
 
 enum StatProbe {
-    Hit(FileStatus),
+    Hit(FileStatus, Option<AttrVersion>),
     Miss { path: Path, snapshot: ProbeSnapshot },
 }
 
@@ -147,6 +150,21 @@ impl NodeState {
             let has_parent = name.is_some() || ino != FUSE_ROOT_ID;
             FuseMetrics::with(|m| m.record_invalidation(reason, has_parent));
         }
+    }
+
+    // Called while release_with_cleanup still owns the last writer entry.
+    // Even an already-invalid inode can have a zero-length stat in flight.
+    fn writer_closed(&self, ino: u64) {
+        if let Some(inode) = self.dir_write().get_inode_mut(ino, None) {
+            inode.writer_closed();
+        }
+        if self.enable_meta_cache && self.conf.metrics_enabled {
+            FuseMetrics::with(|m| m.record_invalidation(INVAL_REASON_RELEASE, ino != FUSE_ROOT_ID));
+        }
+    }
+
+    fn attr_version(&self, ino: u64) -> Option<AttrVersion> {
+        self.dir_read().get_inode(ino, None).map(|i| i.attr_version)
     }
 
     /// The dcache link count for a master-backed inode. `None` for entries
@@ -611,7 +629,9 @@ impl NodeState {
             .writers
             .release_with_cleanup(ino, move |last| async move {
                 if last {
-                    writer.complete(None).await
+                    let result = writer.complete(None).await;
+                    self.writer_closed(ino);
+                    result
                 } else {
                     writer.flush(None).await
                 }
@@ -765,9 +785,13 @@ impl NodeState {
                     .writers
                     .release_with_cleanup(handle.ino(), move |last| async move {
                         if last {
-                            cleanup_handle.complete(None).await
+                            let result = cleanup_handle.complete(None).await;
+                            self.writer_closed(ino);
+                            result
                         } else {
-                            cleanup_handle.flush(None).await
+                            let result = cleanup_handle.flush(None).await;
+                            self.invalid_cache(ino, None, INVAL_REASON_RELEASE);
+                            result
                         }
                     })
                     .await;
@@ -1245,6 +1269,84 @@ impl NodeState {
         Ok(attr)
     }
 
+    /// Build the kernel attr for `ino` from a master status.
+    ///
+    /// `status_to_attr` clamps nlink 0 to 1 because UFS-origin statuses leave
+    /// the field unset. A master-backed inode whose cached nlink is 0 is
+    /// unlinked-but-open (deferred delete or a rename victim), and POSIX fstat
+    /// on it must report 0 - including the SETATTR reply after ftruncate/fchmod
+    /// on the open fd, which is why the dcache count (not the reply status)
+    /// decides here.
+    pub(crate) fn attr_for_status(&self, ino: u64, status: &FileStatus) -> FuseResult<fuse_attr> {
+        let mut attr = FuseUtils::status_to_attr(&self.conf, status)?;
+        attr.ino = ino;
+        if self.master_backed_nlink(ino) == Some(0) {
+            attr.nlink = 0;
+        }
+        Ok(attr)
+    }
+
+    pub(crate) async fn getattr(&self, ino: u64) -> FuseResult<fuse_attr> {
+        self.getattr_from_snapshot(ino, self.getattr_status(ino).await?)
+            .await
+    }
+
+    async fn getattr_from_snapshot(
+        &self,
+        ino: u64,
+        first: (FileStatus, Option<AttrVersion>),
+    ) -> FuseResult<fuse_attr> {
+        let identity = first.1.map(|v| v.incarnation);
+        let mut snapshot = first;
+        let mut _path_guard = None;
+        for attempt in 0..3 {
+            let (status, version) = snapshot;
+            let mut attr = self.attr_for_status(ino, &status)?;
+            self.update_writer_len(&mut attr).await;
+            let current = self.attr_version(ino);
+            if current.is_none() || current.map(|v| v.incarnation) != identity {
+                return err_fuse!(libc::ESTALE, "inode {} replaced during getattr", ino);
+            }
+            if current == version {
+                return Ok(attr);
+            }
+            if attempt == 2 {
+                break;
+            }
+            if attempt == 1 {
+                // Repeated closes: use the same stripe as RELEASE for the final probe.
+                if let Some(path) = self.linked_getattr_path(ino)? {
+                    _path_guard = Some(self.lock_path(&path).await);
+                    if self.linked_getattr_path(ino)?.is_some_and(|p| p != path) {
+                        return err_fuse!(
+                            libc::ESTALE,
+                            "path changed during getattr for inode {}",
+                            ino
+                        );
+                    }
+                }
+            }
+            snapshot = self.getattr_status(ino).await?;
+        }
+        err_fuse!(libc::EAGAIN, "inode {} changed during getattr", ino)
+    }
+
+    fn linked_getattr_path(&self, ino: u64) -> FuseResult<Option<Path>> {
+        let dir = self.dir_read();
+        let inode = dir.get_inode_check(ino, None)?;
+        if inode.is_unlinked() {
+            return Ok(None);
+        }
+        if !inode.is_root() && dir.get_ino(inode.parent, Some(&inode.name)) != Some(ino) {
+            return err_fuse!(
+                libc::ESTALE,
+                "dentry changed during getattr for inode {}",
+                ino
+            );
+        }
+        dir.get_path(ino).map(Some)
+    }
+
     pub async fn update_writer_len(&self, attr: &mut fuse_attr) {
         let Some(writer) = self.find_writer(attr.ino).await else {
             return;
@@ -1293,7 +1395,10 @@ impl NodeState {
             // releases its lookup/open references. Its former path no longer exists.
             if name.is_none() {
                 if let Some(inode) = dir.get_inode(ino, None).filter(|i| i.is_unlinked()) {
-                    return Ok(StatProbe::Hit(inode.clone_status()));
+                    return Ok(StatProbe::Hit(
+                        inode.clone_status(),
+                        Some(inode.attr_version),
+                    ));
                 }
             }
 
@@ -1305,10 +1410,16 @@ impl NodeState {
                 None
             };
             let child = dir.get_ino(ino, name);
-            let nlink = dir.get_inode(ino, name).map(|inode| inode.nlink);
+            let inode = dir.get_inode(ino, name);
+            let nlink = inode.map(|i| i.nlink);
+            let version = inode.map(|i| i.attr_version);
             (
                 cached.ok_or_else(|| dir.get_path_common(ino, name)),
-                ProbeSnapshot { child, nlink },
+                ProbeSnapshot {
+                    child,
+                    nlink,
+                    version,
+                },
             )
         };
 
@@ -1320,7 +1431,7 @@ impl NodeState {
             });
         }
         match cached {
-            Ok(status) => Ok(StatProbe::Hit(status)),
+            Ok(status) => Ok(StatProbe::Hit(status, snapshot.version)),
             Err(path) => Ok(StatProbe::Miss {
                 path: path?,
                 snapshot,
@@ -1330,7 +1441,7 @@ impl NodeState {
 
     pub async fn fs_stat(&self, ino: u64, name: Option<&str>) -> FuseResult<FileStatus> {
         let (path, snapshot) = match self.probe_status(ino, name)? {
-            StatProbe::Hit(status) => return Ok(status),
+            StatProbe::Hit(status, _) => return Ok(status),
             StatProbe::Miss { path, snapshot } => (path, snapshot),
         };
         let mut status = self.fs.get_status(&path).await?;
@@ -1349,30 +1460,33 @@ impl NodeState {
     }
 
     pub async fn fs_stat_guarded(&self, ino: u64) -> FuseResult<FileStatus> {
+        Ok(self.getattr_status(ino).await?.0)
+    }
+
+    async fn getattr_status(&self, ino: u64) -> FuseResult<(FileStatus, Option<AttrVersion>)> {
         let (path, snapshot) = match self.probe_status(ino, None)? {
-            StatProbe::Hit(status) => return Ok(status),
+            StatProbe::Hit(status, version) => return Ok((status, version)),
             StatProbe::Miss { path, snapshot } => (path, snapshot),
         };
         if let Some(status) = self.unlinked_status(ino) {
-            return Ok(status);
+            return Ok((status, snapshot.version));
         }
-        let mut status = match self.fs.get_status(&path).await {
-            Ok(status) => status,
-            Err(e) => {
-                if let Some(status) = self.unlinked_status(ino) {
-                    return Ok(status);
-                }
-                return Err(e.into());
-            }
-        };
+        self.finish_guarded_stat(ino, snapshot, self.fs.get_status(&path).await)
+    }
+
+    fn finish_guarded_stat(
+        &self,
+        ino: u64,
+        snapshot: ProbeSnapshot,
+        result: FsResult<FileStatus>,
+    ) -> FuseResult<(FileStatus, Option<AttrVersion>)> {
         if let Some(status) = self.unlinked_status(ino) {
-            return Ok(status);
+            return Ok((status, snapshot.version));
         }
+        let mut status = result?;
         self.apply_time_floor(ino, None, &mut status);
-        // No-op for non-root inodes; the root refresh is required because
-        // fs_lookup serves `.`/`..` to the root inode without a cache gate.
         self.cache_resolved_status(ino, None, &status, snapshot);
-        Ok(status)
+        Ok((status, snapshot.version))
     }
 
     fn cache_resolved_status(
@@ -1398,7 +1512,10 @@ impl NodeState {
             let Some(inode) = dir.get_inode_mut(ino, name) else {
                 return;
             };
-            if inode.is_unlinked() || snapshot.nlink.is_some_and(|nlink| nlink != inode.nlink) {
+            if snapshot.version != Some(inode.attr_version)
+                || inode.is_unlinked()
+                || snapshot.nlink.is_some_and(|nlink| nlink != inode.nlink)
+            {
                 return;
             }
             inode.update_status(status.clone());
@@ -2074,6 +2191,7 @@ mod test {
             },
             ProbeSnapshot {
                 child: Some(FUSE_ROOT_ID),
+                version: state.attr_version(FUSE_ROOT_ID),
                 nlink: None,
             },
         );
@@ -2176,6 +2294,7 @@ mod test {
             },
             ProbeSnapshot {
                 child: Some(FUSE_ROOT_ID),
+                version: state.attr_version(FUSE_ROOT_ID),
                 nlink: None,
             },
         );
@@ -2288,6 +2407,7 @@ mod test {
             },
             ProbeSnapshot {
                 child: Some(ino),
+                version: state.attr_version(ino),
                 nlink: Some(2),
             },
         );
@@ -2341,6 +2461,7 @@ mod test {
             },
             ProbeSnapshot {
                 child: Some(ino),
+                version: state.attr_version(ino),
                 nlink: Some(2),
             },
         );
@@ -2363,6 +2484,7 @@ mod test {
             },
             ProbeSnapshot {
                 child: Some(ino),
+                version: state.attr_version(ino),
                 nlink: Some(1),
             },
         );
@@ -2390,6 +2512,7 @@ mod test {
         };
         let snapshot = ProbeSnapshot {
             child: Some(probed),
+            version: state.attr_version(probed),
             nlink: Some(1),
         };
 
@@ -3216,6 +3339,179 @@ mod test {
         state.clear().unwrap();
         assert!(state.get_path(ino).is_err(), "ancestor must be evicted");
         (ino, status)
+    }
+
+    // Pause at the production probe/resolve and resolve/reply boundaries. The
+    // ordering is explicit, so neither regression depends on Tokio timing.
+    async fn open_close_race_file(
+        rt: Arc<AsyncRuntime>,
+    ) -> (NodeState, u64, Arc<FileHandle>, FileStatus) {
+        use curvine_fs_api::Writer as _;
+
+        crate::FuseMetrics::ensure_init().unwrap();
+        let mut conf = ClusterConf::default();
+        conf.fuse.enable_meta_cache = Some(true);
+        let state = NodeState::new(UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap()).unwrap();
+        let path = Path::from_str(Utils::temp_file()).unwrap();
+        let local = curvine_fs_api::local::LocalWriter::new(&path, 65536).unwrap();
+        let status = local.status().clone();
+        let ino = state
+            .dir_write()
+            .lookup(FUSE_ROOT_ID, "f", status.clone(), true)
+            .unwrap()
+            .ino;
+        let writer = Arc::new(crate::fs::FuseWriter::new(
+            &state.conf,
+            rt,
+            curvine_client::unified::UnifiedWriter::Local(local),
+        ));
+        state
+            .insert_shared_writer_for_test(ino, writer.clone())
+            .await;
+        let handle = state
+            .insert_handle_with_writer(ino, None, Some(writer.clone()), status.clone())
+            .await;
+        writer
+            .write(0, bytes::Bytes::from(vec![42; 65536]), None)
+            .await
+            .unwrap();
+        writer.flush(None).await.unwrap();
+        assert_eq!(status.len, 0);
+        (state, ino, handle, status)
+    }
+
+    fn pending_probe(state: &NodeState, ino: u64) -> ProbeSnapshot {
+        match state.probe_status(ino, None).unwrap() {
+            super::StatProbe::Miss { snapshot, .. } => snapshot,
+            _ => panic!("expected a backend status query"),
+        }
+    }
+
+    // Supply the same reply a fresh backend GETATTR obtains after complete.
+    fn refresh_from_disk(state: &NodeState, ino: u64, mut status: FileStatus) {
+        let path = Path::from_str(&status.path).unwrap();
+        status.len = std::fs::metadata(path.path()).unwrap().len() as i64;
+        assert_eq!(status.len, 65536);
+        state
+            .finish_guarded_stat(ino, pending_probe(state, ino), Ok(status))
+            .unwrap();
+        std::fs::remove_file(path.path()).unwrap();
+    }
+
+    #[test]
+    fn getattr_close_race_rechecks_cached_zero_after_last_release() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, ino, handle, status) = open_close_race_file(rt.clone()).await;
+            let before = state.getattr_status(ino).await.unwrap();
+            assert_eq!(before.0.len, 0);
+            assert_eq!(
+                state.getattr(ino).await.unwrap().size,
+                65536,
+                "active writer overlay"
+            );
+
+            state
+                .release_handle(ino, handle.fh())
+                .await
+                .unwrap()
+                .1
+                .unwrap();
+            assert!(state.find_writer(ino).await.is_none());
+            refresh_from_disk(&state, ino, status);
+            assert_eq!(
+                state.getattr_from_snapshot(ino, before).await.unwrap().size,
+                65536
+            );
+        });
+    }
+
+    #[test]
+    fn getattr_close_race_rejects_delayed_zero_after_cache_refill() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, ino, handle, old_status) = open_close_race_file(rt.clone()).await;
+            state
+                .dir_write()
+                .get_inode_mut_check(ino, None)
+                .unwrap()
+                .invalid_cache();
+            let old_probe = pending_probe(&state, ino);
+            state
+                .release_handle(ino, handle.fh())
+                .await
+                .unwrap()
+                .1
+                .unwrap();
+            refresh_from_disk(&state, ino, old_status.clone());
+
+            // Q1 returns after Q2. Inspect the cache before Q1 can retry.
+            let delayed = state
+                .finish_guarded_stat(ino, old_probe, Ok(old_status))
+                .unwrap();
+            assert_eq!(delayed.0.len, 0);
+            assert_eq!(state.getattr_status(ino).await.unwrap().0.len, 65536);
+            assert_eq!(
+                state
+                    .getattr_from_snapshot(ino, delayed)
+                    .await
+                    .unwrap()
+                    .size,
+                65536
+            );
+            assert_eq!(state.getattr(ino).await.unwrap().size, 65536);
+        });
+    }
+
+    #[test]
+    fn getattr_rejects_recycled_nodeid_even_with_same_name_and_link_count() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut conf = ClusterConf::default();
+            conf.fuse.enable_meta_cache = Some(true);
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap()).unwrap();
+            let mut original = FileStatus::with_name(52, "same".to_string(), false);
+            original.nlink = 1;
+            original.len = 65536;
+            let ino = state
+                .dir_write()
+                .lookup(FUSE_ROOT_ID, "same", original.clone(), false)
+                .unwrap()
+                .ino;
+            let cached = state.getattr_status(ino).await.unwrap();
+            state
+                .dir_write()
+                .get_inode_mut_check(ino, None)
+                .unwrap()
+                .invalid_cache();
+            let delayed = pending_probe(&state, ino);
+            {
+                let mut tree = state.dir_write();
+                tree.unlink(FUSE_ROOT_ID, "same", false).unwrap();
+                let mut replacement = original.clone();
+                replacement.len = 0;
+                assert_eq!(
+                    tree.lookup(FUSE_ROOT_ID, "same", replacement, true)
+                        .unwrap()
+                        .ino,
+                    ino
+                );
+            }
+
+            state
+                .finish_guarded_stat(ino, delayed, Ok(original))
+                .unwrap();
+            assert_eq!(
+                state
+                    .getattr_from_snapshot(ino, cached)
+                    .await
+                    .unwrap_err()
+                    .errno,
+                libc::ESTALE
+            );
+            assert_eq!(state.getattr(ino).await.unwrap().size, 0);
+        });
     }
 
     #[test]

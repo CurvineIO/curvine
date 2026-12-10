@@ -64,6 +64,23 @@ impl Clone for LookupCount {
     }
 }
 
+/// Process-local identity and last-writer-close sequence for an attribute probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AttrVersion {
+    pub(crate) incarnation: u64,
+    closes: u64,
+}
+
+impl Default for AttrVersion {
+    fn default() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            incarnation: NEXT.fetch_add(1, Ordering::Relaxed),
+            closes: 0,
+        }
+    }
+}
+
 #[derive(Default, Deserialize, Serialize, Clone, Debug)]
 pub struct Inode {
     pub ino: u64,
@@ -74,6 +91,8 @@ pub struct Inode {
     pub locs: Option<Box<Vec<LocatedBlock>>>,
 
     pub lifecycle: Lifecycle,
+    #[serde(skip)]
+    pub(crate) attr_version: AttrVersion,
 
     n_lookup: LookupCount,
     pub ref_ctr: u64,
@@ -314,6 +333,11 @@ impl Inode {
 
         self.lifecycle = Lifecycle::Cached;
         self.last_access = LocalTime::mills();
+    }
+
+    pub(crate) fn writer_closed(&mut self) {
+        self.attr_version.closes = self.attr_version.closes.wrapping_add(1);
+        self.invalid_cache();
     }
 
     pub fn invalid_cache(&mut self) {
