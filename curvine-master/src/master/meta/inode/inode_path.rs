@@ -250,14 +250,10 @@ impl InodePath {
                         let Some(glob_pattern) = glob_pattern else {
                             return err_box!("invalid glob pattern: {}", child_name_str);
                         };
-                        if let Some(children) = d.get_child_ptr_by_glob_pattern(&glob_pattern) {
-                            for child_ptr in children.iter() {
-                                parent_map.insert(
-                                    child_ptr.as_ref().id(),
-                                    (curr_index + 1, curr_node.id()),
-                                );
-                                queue.push_back((curr_index + 1, child_ptr.clone()));
-                            }
+                        for child_ptr in d.get_child_ptr_by_glob_pattern(&glob_pattern).iter() {
+                            parent_map
+                                .insert(child_ptr.as_ref().id(), (curr_index + 1, curr_node.id()));
+                            queue.push_back((curr_index + 1, child_ptr.clone()));
                         }
                     } else if let Some(child) = d.get_child_ptr(&literal_name) {
                         parent_map.insert(child.id(), (curr_index + 1, curr_node.id()));

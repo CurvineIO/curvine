@@ -41,6 +41,11 @@ type RejectedWorkerKinds = HashMap<(u32, String), HashSet<TransferKind>>;
 #[derive(Clone)]
 pub struct ClusterMetadataCache {
     fs: CurvineFileSystem,
+    /// Client used by the refresh loop. Its RPC futures run on this client's
+    /// runtime, so the loop must own a client built on a runtime of its own;
+    /// sharing the scheduler's runtime kept the snapshot stale while dispatch
+    /// parked every worker.
+    refresh_fs: CurvineFileSystem,
     snapshot: Arc<RwLock<ClusterSnapshot>>,
     rejected_worker_sessions: Arc<RwLock<HashSet<(u32, String)>>>,
     rejected_worker_kinds: Arc<RwLock<RejectedWorkerKinds>>,
@@ -59,8 +64,21 @@ impl ClusterMetadataCache {
         max_staleness: Duration,
         allow_stale_snapshot: bool,
     ) -> Self {
+        let refresh_fs = fs.clone();
+        Self::with_refresh_fs(fs, refresh_fs, max_staleness, allow_stale_snapshot)
+    }
+
+    /// `refresh_fs` is used only by the refresh loop; pass a client built on a
+    /// dedicated runtime when the caller shares `fs` with the scheduler.
+    pub fn with_refresh_fs(
+        fs: CurvineFileSystem,
+        refresh_fs: CurvineFileSystem,
+        max_staleness: Duration,
+        allow_stale_snapshot: bool,
+    ) -> Self {
         Self {
             fs,
+            refresh_fs,
             snapshot: Arc::new(RwLock::new(ClusterSnapshot::default())),
             rejected_worker_sessions: Arc::new(RwLock::new(HashSet::new())),
             rejected_worker_kinds: Arc::new(RwLock::new(HashMap::new())),
@@ -170,8 +188,8 @@ impl ClusterMetadataCache {
     }
 
     async fn refresh_inner(&self) -> FsResult<()> {
-        let mounts = self.fs.get_mount_table().await?;
-        let fs_info = self.fs.get_filesystem_info().await?;
+        let mounts = self.refresh_fs.get_mount_table().await?;
+        let fs_info = self.refresh_fs.get_filesystem_info().await?;
         let mut workers = fs_info.live_workers;
         {
             let mut rejected = self.rejected_worker_sessions.write();
@@ -450,7 +468,7 @@ impl ClusterMetadataCache {
     }
 
     pub fn start_refresh_loop(self, interval: Duration, stop: Arc<AtomicBool>) {
-        let rt = self.fs.clone_runtime();
+        let rt = self.refresh_fs.clone_runtime();
         rt.spawn(async move {
             while !stop.load(Ordering::Relaxed) {
                 if let Err(err) = self.refresh().await {

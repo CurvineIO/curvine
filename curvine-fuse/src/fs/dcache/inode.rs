@@ -64,20 +64,37 @@ impl Clone for LookupCount {
     }
 }
 
-/// Process-local identity and last-writer-close sequence for an attribute probe.
+// Shared order for inode lifetimes, local invalidations, and listing stream creation.
+static NEXT_ATTR_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Process-local inode identity and attribute generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AttrVersion {
     pub(crate) incarnation: u64,
-    closes: u64,
+    generation: u64,
 }
 
 impl Default for AttrVersion {
     fn default() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let incarnation = NEXT_ATTR_GENERATION.fetch_add(1, Ordering::Relaxed);
         Self {
-            incarnation: NEXT.fetch_add(1, Ordering::Relaxed),
-            closes: 0,
+            incarnation,
+            generation: incarnation,
         }
+    }
+}
+
+impl AttrVersion {
+    pub(crate) fn listing_boundary() -> u64 {
+        NEXT_ATTR_GENERATION.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn predates(self, boundary: u64) -> bool {
+        self.generation < boundary
+    }
+
+    pub(crate) fn mark_changed(&mut self) {
+        self.generation = NEXT_ATTR_GENERATION.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -229,6 +246,7 @@ impl Inode {
     /// because the canonical `(parent, name)` may point at the entry that was
     /// just replaced.
     pub fn bump_status_ctime(&mut self, time: i64) {
+        self.attr_version.mark_changed();
         self.status.x_attr.insert(
             curvine_model::INTERNAL_CTIME_XATTR.to_string(),
             time.to_le_bytes().to_vec(),
@@ -252,6 +270,7 @@ impl Inode {
     /// only apply later (deferred unlink), and keep them monotonic across
     /// subsequent status refreshes.
     pub fn bump_dir_times(&mut self, time: i64) {
+        self.attr_version.mark_changed();
         self.status_time_floor = Some(self.status_time_floor.map_or(time, |f| f.max(time)));
         self.raise_status_time(time);
     }
@@ -336,11 +355,11 @@ impl Inode {
     }
 
     pub(crate) fn writer_closed(&mut self) {
-        self.attr_version.closes = self.attr_version.closes.wrapping_add(1);
         self.invalid_cache();
     }
 
     pub fn invalid_cache(&mut self) {
+        self.attr_version.mark_changed();
         if matches!(self.lifecycle, Lifecycle::Cached) {
             self.lifecycle = Lifecycle::Invalid;
         }
@@ -386,10 +405,12 @@ impl Inode {
     }
 
     pub fn sub_link(&mut self, v: u32) {
+        self.attr_version.mark_changed();
         self.status.nlink = self.status.nlink.saturating_sub(v);
     }
 
     pub fn add_link(&mut self, v: u32) {
+        self.attr_version.mark_changed();
         self.status.nlink = self.status.nlink.saturating_add(v);
     }
 

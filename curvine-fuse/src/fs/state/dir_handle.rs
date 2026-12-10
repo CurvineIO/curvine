@@ -23,13 +23,21 @@ use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::{Mutex, MutexGuard};
 
+use crate::fs::dcache::AttrVersion;
 use crate::FuseResult;
 
 // Keep a few response batches for seekdir-heavy workloads while placing a
 // strict per-handle bound on retained FileStatus values.
 const CACHE_BATCHES: usize = 4;
 
+pub(crate) struct ListingBatch {
+    pub entries: VecDeque<Arc<FileStatus>>,
+    pub fresh_from: usize,
+    pub boundary: u64,
+}
+
 struct InnerStream {
+    boundary: u64,
     stream: ListStream,
     stream_path: String,
     cache: VecDeque<Arc<FileStatus>>,
@@ -39,10 +47,11 @@ struct InnerStream {
 }
 
 impl InnerStream {
-    pub fn new(stream: ListStream, stream_path: String) -> Self {
+    pub fn new(stream: ListStream, stream_path: String, boundary: u64) -> Self {
         Self {
             stream,
             stream_path,
+            boundary,
             cache: VecDeque::new(),
             base_off: 0,
             next_off: 0,
@@ -74,11 +83,22 @@ pub struct DirHandle {
 
 impl DirHandle {
     pub fn new(ino: u64, fh: u64, path: &Path, limit: usize, stream: ListStream) -> Self {
+        Self::from_stream(ino, fh, path, limit, stream, 0)
+    }
+
+    pub(crate) fn from_stream(
+        ino: u64,
+        fh: u64,
+        path: &Path,
+        limit: usize,
+        stream: ListStream,
+        boundary: u64,
+    ) -> Self {
         let path = path.clone_uri();
         Self {
             ino,
             fh,
-            stream: Some(Mutex::new(InnerStream::new(stream, path.clone()))),
+            stream: Some(Mutex::new(InnerStream::new(stream, path.clone(), boundary))),
             path,
             limit,
         }
@@ -105,15 +125,33 @@ impl DirHandle {
         F: FnOnce() -> Fut,
         Fut: Future<Output = FuseResult<ListStream>>,
     {
+        Ok(self
+            .listing_batch(off, current_path, new_stream)
+            .await?
+            .entries)
+    }
+
+    pub(crate) async fn listing_batch<F, Fut>(
+        &self,
+        off: usize,
+        current_path: &Path,
+        new_stream: F,
+    ) -> FuseResult<ListingBatch>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = FuseResult<ListStream>>,
+    {
         let mut guard = self.guard().await?;
         let current_path = current_path.full_path();
 
         // Rename keeps an open directory fd valid, so a stream bound to an old
         // path must be rebuilt even when the requested cookie is still cached.
         if guard.stream_path != current_path || off < guard.base_off {
-            *guard = InnerStream::new(new_stream().await?, current_path.to_string());
+            let boundary = AttrVersion::listing_boundary();
+            *guard = InnerStream::new(new_stream().await?, current_path.to_string(), boundary);
         }
 
+        let fresh_from = guard.next_off;
         let target = off.saturating_add(self.limit);
         let cache_limit = self.cache_limit();
 
@@ -126,19 +164,31 @@ impl DirHandle {
         }
 
         let start = off.saturating_sub(guard.base_off);
-        Ok(guard
+        let entries = guard
             .cache
             .iter()
             .skip(start)
             .take(self.limit)
             .cloned()
-            .collect())
+            .collect();
+        Ok(ListingBatch {
+            entries,
+            fresh_from,
+            boundary: guard.boundary,
+        })
     }
 
     pub fn set_stream(&mut self, path: &Path, stream: ListStream) {
+        self.set_stream_at(path, stream, 0);
+    }
+
+    pub(crate) fn set_stream_at(&mut self, path: &Path, stream: ListStream, boundary: u64) {
         self.path = path.clone_uri();
-        self.stream
-            .replace(Mutex::new(InnerStream::new(stream, self.path.clone())));
+        self.stream.replace(Mutex::new(InnerStream::new(
+            stream,
+            self.path.clone(),
+            boundary,
+        )));
     }
 }
 

@@ -46,7 +46,7 @@ jobs:
   #   meta           fmt + dependency-boundary guards
   #   clippy         clippy (deny), own cache key
   #   build          link every binary, guardrail, POSIX smoke
-  #   test-unit      codec/error, runtime, master, oss-hdfs
+  #   test-unit      codec/error, runtime, openraft, raft, master, cancellation/lifecycle, oss-hdfs
   #   test-services  etcd, transfer, s3 gateway, cli, ufs, script tests
   #   cluster-tests  follower reads, journal rebuild, replication
   #
@@ -446,6 +446,13 @@ jobs:
       - name: Run curvine-openraft lab unit tests
         run: |
           cargo test -p curvine-openraft --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      # `clippy --all-targets` only compiles this crate's tests, so without
+      # this step they run only in the daily coverage workflow: two recovery
+      # tests stayed red on main from #2482 until #2857 with every PR green.
+      - name: Run curvine-raft unit tests
+        run: |
+          cargo test --locked -p curvine-raft --lib --jobs ${{ env.CARGO_BUILD_JOBS }}
 
       # `clippy --all-targets` only compiles these tests, so without this step
       # they run only in the daily coverage workflow.

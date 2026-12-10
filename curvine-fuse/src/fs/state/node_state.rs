@@ -155,10 +155,7 @@ impl NodeState {
     }
 
     pub fn invalid_cache(&self, ino: u64, name: Option<&str>, reason: &'static str) {
-        if !self.enable_meta_cache {
-            return;
-        }
-
+        // Stream snapshots also need to see local mutations with the dcache disabled.
         {
             let mut dir = self.dir_write();
             if let Some(inode) = dir.get_inode_mut(ino, name) {
@@ -166,7 +163,7 @@ impl NodeState {
             }
         }
 
-        if self.conf.metrics_enabled {
+        if self.enable_meta_cache && self.conf.metrics_enabled {
             // A named entry always has a parent directory; an inode-only target has
             // one unless it is the FUSE root (matches the old `path.parent()` check).
             let has_parent = name.is_some() || ino != FUSE_ROOT_ID;
@@ -1104,13 +1101,15 @@ impl NodeState {
     }
 
     pub async fn new_dir_handle(&self, ino: u64, path: &Path) -> FuseResult<Arc<DirHandle>> {
+        let boundary = AttrVersion::listing_boundary();
         let stream = self.list_stream(path).await?;
-        let handle = Arc::new(DirHandle::new(
+        let handle = Arc::new(DirHandle::from_stream(
             ino,
             self.next_fh(),
             path,
             self.conf.list_limit,
             stream,
+            boundary,
         ));
         let mut lock = self.dir_handles.write();
         Self::insert_dir_handle_locked(&mut lock, ino, handle.fh, handle.clone());
@@ -1448,7 +1447,7 @@ impl NodeState {
             .await
     }
 
-    async fn getattr_from_snapshot(
+    pub(crate) async fn getattr_from_snapshot(
         &self,
         ino: u64,
         first: (FileStatus, Option<AttrVersion>),
@@ -1804,9 +1803,84 @@ impl NodeState {
     }
 
     pub async fn fs_set_attr(&self, ino: u64, opts: SetAttrOpts) -> FuseResult<FileStatus> {
+        Ok(self.set_attr_with_version(ino, opts).await?.0)
+    }
+
+    pub(crate) async fn set_attr_with_version(
+        &self,
+        ino: u64,
+        opts: SetAttrOpts,
+    ) -> FuseResult<(FileStatus, AttrVersion)> {
+        let explicit_mtime = opts.mtime.is_some();
+        self.set_attr_once(
+            ino,
+            explicit_mtime,
+            |path| self.mutate_attrs(ino, path, opts),
+            |path| async move { Ok(self.fs.get_status(&path).await?) },
+        )
+        .await
+    }
+
+    async fn set_attr_once<M, R>(
+        &self,
+        ino: u64,
+        explicit_mtime: bool,
+        mutate: impl FnOnce(Path) -> M,
+        refresh: impl Fn(Path) -> R,
+    ) -> FuseResult<(FileStatus, AttrVersion)>
+    where
+        M: std::future::Future<Output = FuseResult<FileStatus>>,
+        R: std::future::Future<Output = FuseResult<FileStatus>>,
+    {
+        let (path, mut version) = {
+            let dir = self.dir_read();
+            (
+                dir.get_path(ino)?,
+                dir.get_inode_check(ino, None)?.attr_version,
+            )
+        };
+        let mut status = mutate(path.clone()).await?;
+        for attempt in 0..3 {
+            {
+                let mut dir = self.dir_write();
+                let same_path = dir.get_path(ino)? == path;
+                let inode = dir.get_inode_mut_check(ino, None)?;
+                if inode.attr_version.incarnation != version.incarnation
+                    || (status.id > 0 && inode.master_id.is_some_and(|id| id != status.id))
+                {
+                    return err_fuse!(libc::ESTALE, "inode {} replaced during setattr", ino);
+                }
+                if !same_path {
+                    inode.invalid_cache();
+                    return err_fuse!(libc::ESTALE, "path changed during setattr on {}", ino);
+                }
+                if attempt == 0 && explicit_mtime {
+                    inode.clear_time_floor();
+                }
+                if inode.attr_version == version {
+                    inode.attr_version.mark_changed();
+                    inode.update_status(status.clone());
+                    return Ok((status, inode.attr_version));
+                }
+                // The mutation succeeded. Cached metadata might predate it;
+                // only a new backend read can establish both the size and mode.
+                inode.invalid_cache();
+                version = inode.attr_version;
+            }
+            if attempt < 2 {
+                status = refresh(path.clone()).await?;
+            }
+        }
+        err_fuse!(libc::EAGAIN, "inode {} changed during setattr", ino)
+    }
+
+    async fn mutate_attrs(
+        &self,
+        ino: u64,
+        path: Path,
+        opts: SetAttrOpts,
+    ) -> FuseResult<FileStatus> {
         let mtime = opts.mtime;
-        let explicit_mtime = mtime.is_some();
-        let path = self.get_path_common(ino, None)?;
         let status = if let Some(mtime) = mtime {
             let fs = self.fs.clone();
             let writer_path = path.clone();
@@ -1842,13 +1916,6 @@ impl NodeState {
                 None => self.fs.get_status(&path).await?,
             }
         };
-        if explicit_mtime {
-            // A caller-set mtime (including a deliberately past one) wins over
-            // the deferred-namespace floor.
-            self.clear_time_floor(ino);
-        }
-        let _ = self.update_status(ino, None, &status);
-
         Ok(status)
     }
 
@@ -2134,8 +2201,9 @@ impl NodeState {
                     // DirHandle.path may be the original open-time path. The
                     // restored dcache is authoritative after a rename.
                     let path = self.restored_dir_handle_path(&handle)?;
+                    let boundary = AttrVersion::listing_boundary();
                     let stream = self.list_stream(&path).await?;
-                    handle.set_stream(&path, stream);
+                    handle.set_stream_at(&path, stream, boundary);
 
                     self.dir_handles
                         .write()
@@ -3800,6 +3868,52 @@ mod test {
             let inode = dir.get_inode_check(ino, None).unwrap();
             assert_eq!(inode.len, 65536);
             assert_eq!(inode.n_lookup(), refs + 1);
+        });
+    }
+
+    #[test]
+    fn chmod_across_release_refreshes_size_without_repeating_mutation() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, ino, handle, old) = open_close_race_file(rt.clone()).await;
+            let reads = std::cell::Cell::new(0);
+            let mutations = std::cell::Cell::new(0);
+            let (status, version) = state
+                .set_attr_once(
+                    ino,
+                    false,
+                    |_| async {
+                        mutations.set(mutations.get() + 1);
+                        let mut chmod_reply = old.clone();
+                        chmod_reply.mode = 0o640;
+                        state
+                            .release_handle(ino, handle.fh())
+                            .await
+                            .unwrap()
+                            .1
+                            .unwrap();
+                        refresh_from_disk(&state, ino, old.clone());
+                        assert_eq!(state.getattr(ino).await.unwrap().size, 65536);
+                        Ok(chmod_reply)
+                    },
+                    |_| async {
+                        reads.set(reads.get() + 1);
+                        let mut status = old.clone();
+                        status.len = 65536;
+                        status.mode = 0o640;
+                        Ok(status)
+                    },
+                )
+                .await
+                .unwrap();
+            let reply = state
+                .getattr_from_snapshot(ino, (status, Some(version)))
+                .await
+                .unwrap();
+            assert_eq!((mutations.get(), reads.get()), (1, 1));
+            for attr in [reply, state.getattr(ino).await.unwrap()] {
+                assert_eq!((attr.size, attr.mode & 0o777), (65536, 0o640));
+            }
         });
     }
 

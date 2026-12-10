@@ -55,7 +55,9 @@ fn ensure_serving(fs: &MasterFilesystem) -> Option<Response> {
 pub struct MountBody {
     /// The Curvine path the mount appears at (`/staging/<name>` from the board).
     pub cv_path: String,
-    /// The UFS directory behind it, with its scheme.
+    /// The UFS directory behind it, with its scheme. A bind view sends it
+    /// empty, or omits it.
+    #[serde(default)]
     pub ufs_path: String,
     /// `cache_mode` (default) or `fs_mode`.
     pub write_type: Option<String>,
@@ -171,6 +173,12 @@ pub async fn mount_add(mount_manager: &MountManager, body: MountBody) -> Respons
         };
     }
 
+    if body.ufs_path.trim().is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "ufs_path is required unless bind_source is set",
+        );
+    }
     let ufs_path = match UfsPath::from_str(body.ufs_path.trim()) {
         Ok(path) if !path.is_cv() => path.encode_uri(),
         Ok(_) => {
@@ -689,6 +697,15 @@ async fn ufs_children(mount: &MountInfo, cv_path: &str) -> Result<(Vec<FileStatu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bind_view_body_may_omit_ufs_path() {
+        let body: MountBody =
+            serde_json::from_str(r#"{"cv_path":"/staging/x","bind_source":"/data/s3/ds"}"#)
+                .expect("a bind view names no UFS path");
+        assert_eq!("", body.ufs_path);
+        assert_eq!(Some("/data/s3/ds".to_string()), body.bind_source);
+    }
 
     #[test]
     fn covering_mount_prefers_the_longest_ufs_prefix() {

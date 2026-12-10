@@ -63,6 +63,8 @@ struct ReaddirEntry {
     is_child: bool,
     version: Option<AttrVersion>,
     cached: Option<Box<FileStatus>>,
+    vanished: bool,
+    listed_attr: bool,
 }
 
 pub struct CurvineFileSystem {
@@ -514,121 +516,195 @@ impl CurvineFileSystem {
         let handle = self.state.find_dir_handle(header.nodeid, arg.fh)?;
         let path = self.state.get_path(header.nodeid)?;
 
-        let mut res = FuseDirentList::new(arg);
         let mut index = arg.offset;
-        let mut batch = handle
-            .get_batch(arg.offset as usize, &path, || self.state.list_stream(&path))
-            .await?;
+        loop {
+            let mut res = FuseDirentList::new(arg);
+            let page_start = index;
+            let batch = handle
+                .listing_batch(index as usize, &path, || self.state.list_stream(&path))
+                .await?;
+            let mut statuses = batch.entries;
 
-        // Only entries that fit in the reply may touch the dcache: READDIRPLUS
-        // bumps n_lookup, and an entry the kernel never receives never gets a
-        // FORGET, which would pin its inode forever.
-        let mut budget = res.remaining();
-        // Size the staging buffer by what can fit, not by the batch (`list_limit`):
-        // the smallest dirent header bounds the number of entries the reply can hold.
-        let max_fit = budget / std::mem::size_of::<fuse_dirent>();
-        let mut pending = Vec::with_capacity(batch.len().min(max_fit));
-        while let Some(status) = batch.pop_front() {
-            let len = FuseDirentList::dirent_len(plus, &status.name);
-            if len > budget {
-                break;
+            // Only entries that fit in the reply may touch the dcache: READDIRPLUS
+            // bumps n_lookup, and an entry the kernel never receives never gets a
+            // FORGET, which would pin its inode forever.
+            let mut budget = res.remaining();
+            // Size the staging buffer by what can fit, not by the batch (`list_limit`):
+            // the smallest dirent header bounds the number of entries the reply can hold.
+            let max_fit = budget / std::mem::size_of::<fuse_dirent>();
+            let mut pending = Vec::with_capacity(statuses.len().min(max_fit));
+            while let Some(status) = statuses.pop_front() {
+                let len = FuseDirentList::dirent_len(plus, &status.name);
+                if len > budget {
+                    break;
+                }
+                budget -= len;
+                let is_child = status.name != FUSE_CURRENT_DIR && status.name != FUSE_PARENT_DIR;
+                let attr = if is_child {
+                    fuse_attr::default()
+                } else {
+                    FuseUtils::status_to_attr(&self.conf, &status)?
+                };
+                pending.push(ReaddirEntry {
+                    status,
+                    attr,
+                    is_child,
+                    version: None,
+                    cached: None,
+                    vanished: false,
+                    listed_attr: false,
+                });
             }
-            budget -= len;
-            let attr = FuseUtils::status_to_attr(&self.conf, &status)?;
-            let is_child = status.name != FUSE_CURRENT_DIR && status.name != FUSE_PARENT_DIR;
-            pending.push(ReaddirEntry {
-                status,
-                attr,
-                is_child,
-                version: None,
-                cached: None,
-            });
-        }
 
-        let mut refreshes = Vec::new();
-        let cache_enabled = self.conf.effective_meta_cache_enabled();
-        let ttl = self.conf.effective_meta_cache_ttl().as_millis() as u64;
-        {
-            let mut dir = self.state.dir_write();
-            for (index, entry) in pending.iter_mut().enumerate().filter(|(_, e)| e.is_child) {
-                let (inode, inserted) = dir.lookup_listed(
-                    header.nodeid,
-                    &entry.status.name,
-                    entry.status.as_ref().clone(),
-                )?;
-                entry.attr.ino = inode.ino;
-                if plus {
-                    entry.version = Some(inode.attr_version);
+            let mut refreshes = Vec::new();
+            let cache_enabled = self.conf.effective_meta_cache_enabled();
+            let ttl = self.conf.effective_meta_cache_ttl().as_millis() as u64;
+            {
+                let mut dir = self.state.dir_write();
+                // Check the whole page before materializing any dentries. A missing
+                // parent is an error; a tombstoned child can be omitted from PLUS.
+                let parent = dir.get_dir_check(header.nodeid)?;
+                for entry in pending.iter_mut().filter(|e| e.is_child) {
+                    if plus && parent.is_deleted_child(&entry.status.name) {
+                        entry.vanished = true;
+                        continue;
+                    }
+                    match dir.preview_lookup_status(
+                        header.nodeid,
+                        &entry.status.name,
+                        &entry.status,
+                    ) {
+                        Ok(display) => {
+                            entry.attr = FuseUtils::status_to_attr(&self.conf, &display)?
+                        }
+                        Err(e) if plus && e.is_enoent() => entry.vanished = true,
+                        Err(e) => return Err(e),
+                    }
                 }
-                if inserted {
-                    self.state.record_status_put();
-                } else if inode.is_dirty() || (plus && cache_enabled && inode.cache_valid(ttl)) {
-                    entry.cached = Some(Box::new(inode.status.clone()));
-                } else if plus {
-                    refreshes.push((index, inode.ino));
+                for (index, entry) in pending
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, e)| e.is_child && !e.vanished)
+                {
+                    let previous = dir.get_ino(header.nodeid, Some(&entry.status.name));
+                    let (inode, inserted) = dir.lookup_listed(
+                        header.nodeid,
+                        &entry.status.name,
+                        entry.status.as_ref().clone(),
+                    )?;
+                    entry.attr.ino = inode.ino;
+                    let from_stream = page_start as usize + index >= batch.fresh_from;
+                    if inserted && !from_stream {
+                        // A replay that rematerializes an evicted inode cannot prove
+                        // its size. Do not let GETATTR reuse the just-inserted value.
+                        inode.invalid_cache();
+                        if plus {
+                            refreshes.push((index, inode.ino));
+                        }
+                    } else if inserted {
+                        self.state.record_status_put();
+                    } else if inode.is_dirty() || (plus && cache_enabled && inode.cache_valid(ttl))
+                    {
+                        entry.cached = Some(Box::new(inode.status.clone()));
+                    } else if plus {
+                        let fresh = from_stream
+                            && previous == Some(inode.ino)
+                            && entry.status.id > 0
+                            && inode.master_id == Some(entry.status.id)
+                            && inode.status_time_floor.is_none()
+                            && inode.attr_version.predates(batch.boundary);
+                        entry.listed_attr = fresh;
+                        if !fresh {
+                            refreshes.push((index, inode.ino));
+                        }
+                    }
+                    if plus {
+                        entry.version = Some(inode.attr_version);
+                    }
                 }
             }
-        }
 
-        // Refresh outside the directory lock. Index results by listing order so
-        // backend completion order cannot change directory cookies.
-        if !refreshes.is_empty() {
-            let mut requests = stream::iter(refreshes)
-                .map(|(index, ino)| {
-                    let attr = getattr(ino);
-                    async move { (index, attr.await) }
-                })
-                .buffer_unordered(READDIRPLUS_REFRESH_CONCURRENCY);
-            while let Some((index, attr)) = requests.next().await {
-                pending[index].attr = attr?;
-            }
-        }
-        for entry in &pending {
-            let attr = if let Some(st) = &entry.cached {
-                FuseUtils::status_to_attr(&self.conf, st)?
-            } else {
-                entry.attr.clone()
-            };
-            let out = FuseUtils::create_entry_out(&self.conf, attr);
-            // dirent `off` is the resume cookie = position of the NEXT entry.
-            // See `readdir_next_cookie` (the infinite-loop guard).
-            let next_off = Self::readdir_next_cookie(index);
-            let added = res.add_dirent(plus, next_off, &entry.status, out);
-            // Entries are pre-sized with `dirent_len`, which shares the alignment
-            // computation with `add_dirent` (covered by a unit test), so a rejection
-            // is a bug. Keep the cookie from advancing even then: the kernel then
-            // re-requests this position instead of silently losing the name.
-            debug_assert!(added, "readdir entry was pre-sized to fit");
-            if !added {
-                break;
-            }
-            index += 1;
-        }
-        if plus {
-            let dir = self.state.dir_read();
-            // Validate the complete encoded batch before taking any kernel refs.
-            // A later failed entry cannot leak refs for earlier entries.
-            let mut refs = Vec::new();
-            for entry in pending.iter().take((index - arg.offset) as usize) {
-                if let Some(version) = entry.version {
-                    let Some(inode) = dir
-                        .get_inode(header.nodeid, Some(&entry.status.name))
-                        .filter(|i| i.attr_version == version && !i.is_deleted())
-                    else {
-                        return err_fuse!(
-                            libc::EAGAIN,
-                            "directory entry changed during readdirplus"
-                        );
-                    };
-                    refs.push(inode);
+            // Refresh outside the directory lock. Index results by listing order so
+            // backend completion order cannot change directory cookies.
+            if !refreshes.is_empty() {
+                let mut requests = stream::iter(refreshes)
+                    .map(|(index, ino)| {
+                        let attr = getattr(ino);
+                        async move { (index, attr.await) }
+                    })
+                    .buffer_unordered(READDIRPLUS_REFRESH_CONCURRENCY);
+                while let Some((index, attr)) = requests.next().await {
+                    match attr {
+                        Ok(attr) => pending[index].attr = attr,
+                        Err(e) if e.is_enoent() => pending[index].vanished = true,
+                        Err(e) => return Err(e),
+                    }
                 }
             }
-            for inode in refs {
-                inode.add_lookup(1);
+            let mut emitted = 0;
+            for entry in &mut pending {
+                if entry.vanished {
+                    index += 1;
+                    continue;
+                }
+                if entry.listed_attr {
+                    self.state.update_writer_len(&mut entry.attr).await;
+                }
+                let attr = if let Some(st) = &entry.cached {
+                    FuseUtils::status_to_attr(&self.conf, st)?
+                } else {
+                    entry.attr.clone()
+                };
+                let out = FuseUtils::create_entry_out(&self.conf, attr);
+                // dirent `off` is the resume cookie = position of the NEXT entry.
+                // See `readdir_next_cookie` (the infinite-loop guard).
+                let next_off = Self::readdir_next_cookie(index);
+                let added = res.add_dirent(plus, next_off, &entry.status, out);
+                // Entries are pre-sized with `dirent_len`, which shares the alignment
+                // computation with `add_dirent` (covered by a unit test), so a rejection
+                // is a bug. Keep the cookie from advancing even then: the kernel then
+                // re-requests this position instead of silently losing the name.
+                debug_assert!(added, "readdir entry was pre-sized to fit");
+                if !added {
+                    break;
+                }
+                index += 1;
+                emitted += 1;
             }
+            if plus {
+                let dir = self.state.dir_read();
+                // Validate the complete encoded batch before taking any kernel refs.
+                // A later failed entry cannot leak refs for earlier entries.
+                let mut refs = Vec::new();
+                for entry in pending
+                    .iter()
+                    .take((index - page_start) as usize)
+                    .filter(|e| !e.vanished)
+                {
+                    if let Some(version) = entry.version {
+                        let Some(inode) = dir
+                            .get_inode(header.nodeid, Some(&entry.status.name))
+                            .filter(|i| i.attr_version == version && !i.is_deleted())
+                        else {
+                            return err_fuse!(
+                                libc::EAGAIN,
+                                "directory entry changed during readdirplus"
+                            );
+                        };
+                        refs.push(inode);
+                    }
+                }
+                for inode in refs {
+                    inode.add_lookup(1);
+                }
+            }
+            if emitted > 0 || index == page_start {
+                return Ok((res, emitted));
+            }
+            // Every entry vanished. An empty reply means EOF to the kernel, so
+            // continue here using the consumed positions as the resume cookie.
+            tokio::task::yield_now().await;
         }
-        let entries = index.saturating_sub(arg.offset);
-        Ok((res, entries))
     }
 
     /// Whether access(2) must enforce mode bits for the caller. Linux lets root bypass R_OK/W_OK
@@ -1675,7 +1751,10 @@ impl fs::FileSystem for CurvineFileSystem {
             }
         }
 
-        let mut status = self.state.fs_set_attr(op.header.nodeid, opts).await?;
+        let (mut status, version) = self
+            .state
+            .set_attr_with_version(op.header.nodeid, opts)
+            .await?;
         if (op.arg.valid & FATTR_SIZE) != 0 {
             let expect_len = op.arg.size as i64;
             let writer_len = self.state.get_writer_len(op.header.nodeid).await;
@@ -1690,9 +1769,15 @@ impl fs::FileSystem for CurvineFileSystem {
             }
         }
 
-        let mut attr = self.state.attr_for_status(op.header.nodeid, &status)?;
-        // Metadata-only setattr may race ahead of writer commit; never shrink below accepted bytes.
-        self.state.update_writer_len(&mut attr).await;
+        let attr = if (op.arg.valid & FATTR_SIZE) == 0 {
+            self.state
+                .getattr_from_snapshot(op.header.nodeid, (status, Some(version)))
+                .await?
+        } else {
+            let mut attr = self.state.attr_for_status(op.header.nodeid, &status)?;
+            self.state.update_writer_len(&mut attr).await;
+            attr
+        };
         let (_, _, attr_valid, attr_valid_nsec) = FuseUtils::kernel_cache_timeouts(&self.conf);
         let attr = fuse_attr_out {
             attr_valid,
@@ -4086,6 +4171,183 @@ mod tests {
     }
 
     #[test]
+    fn fresh_listing_reuses_known_children_and_checks_replays_and_alias_closes() {
+        use super::AttrVersion;
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::{fuse_attr, fuse_read_in};
+        use crate::FUSE_ROOT_ID as ROOT;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::{cell::RefCell, sync::Arc};
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            for enabled in [true, false] {
+                let mut conf = ClusterConf::default();
+                conf.fuse.enable_meta_cache = Some(enabled);
+                let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+                let path = fs.state.get_path(ROOT).unwrap();
+                let children: Vec<_> = ["a", "b", "alias", "d"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| FileStatus::with_name(100 + i as i64, name.to_string(), false))
+                    .collect();
+                {
+                    let mut tree = fs.state.dir_write();
+                    for status in &children {
+                        let name = if status.id == 102 {
+                            "source"
+                        } else {
+                            &status.name
+                        };
+                        tree.lookup(ROOT, name, status.clone(), false).unwrap();
+                        if status.id == 102 {
+                            tree.link(102, ROOT, "alias", status.clone()).unwrap();
+                        }
+                        tree.get_inode_mut_check(status.id as u64, None)
+                            .unwrap()
+                            .last_access = 0;
+                    }
+                }
+                let handle = Arc::new(DirHandle::from_stream(
+                    ROOT,
+                    9,
+                    &path,
+                    2,
+                    ListStream::from_vec(children),
+                    AttrVersion::listing_boundary(),
+                ));
+                fs.state.insert_dir_handle(handle);
+                let mut header = hdr(0, 0, 0);
+                header.nodeid = ROOT;
+                let mut arg = fuse_read_in {
+                    fh: 9,
+                    size: 4096,
+                    ..Default::default()
+                };
+                let calls = RefCell::new(Vec::new());
+                let refresh = |ino| {
+                    calls.borrow_mut().push(ino);
+                    std::future::ready(Ok(fuse_attr {
+                        ino,
+                        size: 65536,
+                        ..Default::default()
+                    }))
+                };
+                let (_, count) = fs
+                    .read_dir_with_getattr(&header, &arg, true, refresh)
+                    .await
+                    .unwrap();
+                assert_eq!(count, 2);
+                assert!(calls.borrow().is_empty());
+                // The stream predates a close through the original hard-link name.
+                fs.state
+                    .dir_write()
+                    .get_inode_mut_check(ROOT, Some("source"))
+                    .unwrap()
+                    .writer_closed();
+                arg.offset = 1;
+                fs.read_dir_with_getattr(&header, &arg, true, refresh)
+                    .await
+                    .unwrap();
+                assert_eq!(*calls.borrow(), vec![101, 102]); // replayed b and conflicted alias
+                calls.borrow_mut().clear();
+                arg.offset = 3;
+                fs.read_dir_with_getattr(&header, &arg, true, refresh)
+                    .await
+                    .unwrap();
+                assert!(calls.borrow().is_empty()); // unrelated fresh d
+            }
+        });
+    }
+
+    #[test]
+    fn readdirplus_passes_vanished_batches_and_resumes_at_stream_cookie() {
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::{fuse_attr, fuse_dirent, fuse_direntplus, fuse_read_in};
+        use crate::FUSE_ROOT_ID as ROOT;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::{mem::offset_of, sync::Arc};
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut conf = ClusterConf::default();
+            conf.fuse.enable_meta_cache = Some(false);
+            let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+            let path = fs.state.get_path(ROOT).unwrap();
+            let children: Vec<_> = (100..107)
+                .map(|id| FileStatus::with_name(id, id.to_string(), false))
+                .collect();
+            for st in &children {
+                fs.state
+                    .dir_write()
+                    .lookup(ROOT, &st.name, st.clone(), false)
+                    .unwrap();
+            }
+            fs.state.dir_write().unlink(ROOT, "100", true).unwrap();
+            let handle = Arc::new(DirHandle::new(
+                ROOT,
+                9,
+                &path,
+                2,
+                ListStream::from_vec(children),
+            ));
+            for off in [0, 2, 4, 6] {
+                handle
+                    .get_batch(off, &path, || async { panic!("unexpected rewind") })
+                    .await
+                    .unwrap();
+            }
+            fs.state.insert_dir_handle(handle);
+            let refresh = |ino| async move {
+                assert_ne!(ino, 100, "the local tombstone needs no backend request");
+                if ino == 104 {
+                    Ok(fuse_attr {
+                        ino,
+                        ..Default::default()
+                    })
+                } else {
+                    crate::err_fuse!(libc::ENOENT, "vanished child")
+                }
+            };
+            let mut header = hdr(0, 0, 0);
+            header.nodeid = ROOT;
+            let mut arg = fuse_read_in {
+                fh: 9,
+                size: 4096,
+                ..Default::default()
+            };
+            let (reply, count) = fs
+                .read_dir_with_getattr(&header, &arg, true, refresh)
+                .await
+                .unwrap();
+            assert_eq!(count, 1);
+            let bytes = reply.take();
+            let off = offset_of!(fuse_direntplus, dirent) + offset_of!(fuse_dirent, off);
+            arg.offset = u64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap());
+            assert_eq!(arg.offset, 5);
+            let (reply, count) = fs
+                .read_dir_with_getattr(&header, &arg, true, refresh)
+                .await
+                .unwrap();
+            assert!(reply.take().is_empty());
+            assert_eq!(count, 0);
+            for ino in 100..107 {
+                assert_eq!(
+                    fs.state
+                        .dir_read()
+                        .get_inode_check(ino, None)
+                        .unwrap()
+                        .n_lookup(),
+                    u64::from(ino == 104)
+                );
+            }
+        });
+    }
+
+    #[test]
     fn retained_listing_cannot_restore_pre_close_size() {
         use crate::fs::state::DirHandle;
         use crate::raw::fuse_abi::{fuse_attr, fuse_direntplus, fuse_entry_out, fuse_read_in};
@@ -4123,6 +4385,47 @@ mod tests {
                 .write(0, bytes::Bytes::from(vec![42; 65536]), None)
                 .await
                 .unwrap();
+            // Wait for the queued write to be applied while retaining its open handle.
+            writer.flush(None).await.unwrap();
+            assert_eq!(writer.len(), 65536);
+            // A fresh listing still needs the local active writer's accepted length.
+            let mut listed = status.clone();
+            listed.id = 777;
+            {
+                let mut tree = fs.state.dir_write();
+                let inode = tree.get_inode_mut_check(ino, None).unwrap();
+                inode.master_id = Some(listed.id);
+                inode.last_access = 0;
+            }
+            let live = Arc::new(DirHandle::from_stream(
+                root,
+                8,
+                &path,
+                16,
+                ListStream::from_vec(vec![listed]),
+                super::AttrVersion::listing_boundary(),
+            ));
+            fs.state.insert_dir_handle(live);
+            let mut header = hdr(0, 0, 0);
+            header.nodeid = root;
+            let arg = fuse_read_in {
+                fh: 8,
+                size: 4096,
+                ..Default::default()
+            };
+            let (reply, _) = fs
+                .read_dir_with_getattr(&header, &arg, true, |_| async {
+                    panic!("stable listing must not issue GETATTR")
+                })
+                .await
+                .unwrap();
+            let off = offset_of!(fuse_direntplus, entry_out)
+                + offset_of!(fuse_entry_out, attr)
+                + offset_of!(fuse_attr, size);
+            assert_eq!(
+                u64::from_ne_bytes(reply.take()[off..off + 8].try_into().unwrap()),
+                65536
+            );
             fs.state
                 .release_handle(ino, writer_handle.fh())
                 .await
@@ -4163,10 +4466,71 @@ mod tests {
                     .get_inode_check(ino, None)
                     .unwrap()
                     .n_lookup(),
-                2
+                3
             );
             std::fs::remove_file(&status.path).unwrap();
         });
+    }
+
+    #[test]
+    fn readdirplus_preflight_failure_leaves_earlier_entries_unreferenced() {
+        use super::CurvineFileSystem;
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::fuse_read_in;
+        use crate::raw::FuseDirentList;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        // A malformed backend id in a later entry must abort before materializing a.
+        let children = vec![
+            FileStatus::with_name(100, "a".into(), false),
+            FileStatus::with_name(-123, "b".into(), false),
+        ];
+        let path = fs.state.get_path(FUSE_ROOT_ID).unwrap();
+        let fh = 9;
+        fs.state.insert_dir_handle(Arc::new(DirHandle::new(
+            FUSE_ROOT_ID,
+            fh,
+            &path,
+            16,
+            ListStream::from_vec(children),
+        )));
+
+        let size: usize = ["a", "b"]
+            .iter()
+            .map(|name| FuseDirentList::dirent_len(true, name))
+            .sum();
+        let arg = fuse_read_in {
+            fh,
+            offset: 0,
+            size: size as u32,
+            ..Default::default()
+        };
+        let mut header = hdr(0, 0, 0);
+        header.nodeid = FUSE_ROOT_ID;
+
+        let err = rt
+            .block_on(fs.read_dir_common_inner(&header, &arg, true))
+            .expect_err("a stale later entry must fail the whole batch");
+        assert_eq!(err.errno(), libc::EIO);
+
+        // Nothing was committed for the valid earlier entry: no dentry, inode or
+        // lookup ref the kernel could never FORGET.
+        assert!(
+            fs.state
+                .dir_read()
+                .get_inode(FUSE_ROOT_ID, Some("a"))
+                .is_none(),
+            "the earlier entry must not gain a dentry when a later one fails"
+        );
     }
 
     mod readdir_termination {
