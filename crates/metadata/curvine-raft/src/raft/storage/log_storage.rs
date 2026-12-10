@@ -83,6 +83,18 @@ pub trait LogStorage: Storage + Clone + Send + Sync + 'static {
         }
     }
 
+    /// Install `data` as the registered snapshot, keeping the raft metadata
+    /// (index, term, conf state) of an existing registration. Used when a member
+    /// takes ownership of a checkpoint another member created: the registered
+    /// snapshot must point at a local copy, never at a peer's directory.
+    ///
+    /// Returns the previously registered payload so the caller can reclaim its
+    /// files (when it owned them), or `None` when `data` is older than the
+    /// snapshot already registered and nothing changed.
+    fn replace_snapshot_data(&self, _data: SnapshotData) -> RaftResult<Option<SnapshotData>> {
+        err_box!("log storage cannot replace the registered snapshot payload")
+    }
+
     /// The state machine used to apply snapshots to nodes.
     /// When the node needs to restore state from the snapshot, it calls this method.
     fn apply_snapshot(&self, snapshot: Snapshot) -> RaftResult<()>;

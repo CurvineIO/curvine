@@ -353,6 +353,57 @@ impl RocksStorageCore {
         Ok(snapshot)
     }
 
+    /// Install `data` as the registered snapshot. A newer payload re-anchors
+    /// the raft metadata exactly like [`Self::create_snapshot`] does, because
+    /// compaction advances with each registration: keeping the first
+    /// registration's index would eventually leave the snapshot behind
+    /// `first_index` and make it uninstallable. When nothing is registered yet,
+    /// the snapshot is created exactly like a reported one.
+    ///
+    /// Returns the previous payload (empty when there was none), or `None` when
+    /// `data` is older than the registered snapshot.
+    pub fn replace_snapshot_data(
+        &mut self,
+        data: SnapshotData,
+    ) -> RaftResult<Option<SnapshotData>> {
+        let kv = self.db.get_cf(Self::CF_META, Self::SNAP_KEY)?;
+        let Some(v) = kv else {
+            self.create_snapshot(data)?;
+            return Ok(Some(SnapshotData::default()));
+        };
+
+        let mut snapshot = Snapshot::decode(&v[..])?;
+        let registered_index = snapshot.get_metadata().index;
+        let new_index = data.fsm_state.applied.index;
+        if new_index < registered_index {
+            return Ok(None);
+        }
+
+        let previous = SnapshotData::decode(snapshot.data.as_ref()).ok();
+        if new_index > registered_index {
+            if new_index > self.raft_state.hard_state.commit {
+                return err_box!(
+                    "snapshot temporarily unavailable: request_index {}, hard_state {:?}",
+                    new_index,
+                    self.raft_state.hard_state
+                );
+            }
+
+            let term = self.get_check(new_index)?.term;
+            let meta = snapshot.mut_metadata();
+            meta.index = new_index;
+            meta.term = term;
+            meta.set_conf_state(self.raft_state.conf_state.clone());
+        }
+
+        snapshot.data = data.encode_to_vec();
+        let mut batch = StoreWriteBatch::new(&self.db);
+        batch.append_index_range(self.first_index(), self.last_index())?;
+        batch.append_snapshot(&snapshot)?;
+        batch.commit()?;
+        Ok(Some(previous.unwrap_or_default()))
+    }
+
     // Get the latest snapshot.
     pub fn last_snapshot(&self) -> RaftResult<Snapshot> {
         let kv = self.db.get_cf(Self::CF_META, Self::SNAP_KEY)?;

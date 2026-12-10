@@ -25,7 +25,7 @@ set -euo pipefail
 
 DEFAULT_UNIT_DIR=/etc/systemd/system
 TEMPLATE_DIR=${CURVINE_HOME}/systemd
-UNITS=(curvine-master.service curvine-worker.service curvine-fuse@.service)
+UNITS=(curvine-master.service curvine-worker.service curvine-s3-gateway.service curvine-fuse@.service)
 
 usage() {
   cat <<EOF
@@ -109,6 +109,7 @@ Units installed for CURVINE_HOME=${CURVINE_HOME}, running as ${SERVICE_USER}:${S
 Enable and start the services this host runs, for example:
   systemctl enable --now curvine-master.service
   systemctl enable --now curvine-worker.service
+  systemctl enable --now curvine-s3-gateway.service
   systemctl enable --now "\$(systemd-escape --path --template=curvine-fuse@.service /curvine-fuse)"
 EOF
 }
@@ -116,7 +117,7 @@ EOF
 uninstall_units() {
   local unit
   if manage_systemd; then
-    local units=(curvine-master.service curvine-worker.service) instance
+    local units=(curvine-master.service curvine-worker.service curvine-s3-gateway.service) instance
     # Loaded curvine-fuse@ instances, running or not.
     while read -r instance _; do
       [[ -n "${instance}" ]] && units+=("${instance}")

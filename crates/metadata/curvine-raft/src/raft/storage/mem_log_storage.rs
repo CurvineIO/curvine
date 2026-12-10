@@ -91,6 +91,43 @@ impl LogStorage for MemLogStorage {
         Ok(())
     }
 
+    fn replace_snapshot_data(&self, data: SnapshotData) -> RaftResult<Option<SnapshotData>> {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        let registered_index = snapshot.get_metadata().index;
+        if data.fsm_state.applied.index < registered_index {
+            return Ok(None);
+        }
+
+        if data.fsm_state.applied.index > registered_index {
+            // Match the Rocks backend: never register a payload the log has
+            // not committed.
+            let new_index = data.fsm_state.applied.index;
+            let commit = {
+                let store = self.core.wl();
+                store.hard_state().commit
+            };
+            if new_index > commit {
+                return err_box!(
+                    "snapshot temporarily unavailable: request_index {}, commit {}",
+                    new_index,
+                    commit
+                );
+            }
+
+            // Re-anchor the metadata: compaction follows the registered index,
+            // so keeping the first registration's index would strand it.
+            let previous = SnapshotData::decode(snapshot.data.as_ref()).ok();
+            let mut created = self.core.snapshot(data.fsm_state.applied.index, 0)?;
+            created.set_data(data.encode_to_vec());
+            *snapshot = created;
+            return Ok(Some(previous.unwrap_or_default()));
+        }
+
+        let previous = SnapshotData::decode(snapshot.data.as_ref()).ok();
+        snapshot.data = data.encode_to_vec();
+        Ok(Some(previous.unwrap_or_default()))
+    }
+
     fn apply_snapshot(&self, snapshot: Snapshot) -> RaftResult<()> {
         let mut store = self.core.wl();
         store.apply_snapshot(snapshot)?;

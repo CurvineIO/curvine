@@ -120,6 +120,10 @@ impl LogStorage for RocksLogStorage {
         Ok(())
     }
 
+    fn replace_snapshot_data(&self, data: SnapshotData) -> RaftResult<Option<SnapshotData>> {
+        self.write().replace_snapshot_data(data)
+    }
+
     fn apply_snapshot(&self, snapshot: Snapshot) -> RaftResult<()> {
         let mut store = self.write();
         store.apply_snapshot(snapshot)?;
