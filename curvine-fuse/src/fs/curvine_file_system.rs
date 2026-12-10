@@ -44,6 +44,7 @@ use curvine_runtime::common::{ByteUnit, TimeSpent};
 use curvine_runtime::runtime::Runtime;
 use curvine_sys as sys;
 use curvine_sys::FFIUtils;
+use futures::{stream, StreamExt};
 use log::{debug, info, warn};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -53,13 +54,15 @@ const FUSE_TIME_GRANULARITY_NS: u32 = 1_000_000;
 /// Fragment size used by FUSE statfs block counters.
 const STATFS_FRAGMENT_SIZE: u32 = 4 * ByteUnit::KB as u32;
 
+// Bound backend status requests per directory reply.
+const READDIRPLUS_REFRESH_CONCURRENCY: usize = 4;
+
 struct ReaddirEntry {
     status: Arc<FileStatus>,
     attr: fuse_attr,
     is_child: bool,
     version: Option<AttrVersion>,
     cached: Option<Box<FileStatus>>,
-    refresh: bool,
 }
 
 pub struct CurvineFileSystem {
@@ -494,6 +497,20 @@ impl CurvineFileSystem {
         arg: &fuse_read_in,
         plus: bool,
     ) -> FuseResult<(FuseDirentList, u64)> {
+        self.read_dir_with_getattr(header, arg, plus, |ino| self.state.getattr(ino))
+            .await
+    }
+
+    async fn read_dir_with_getattr<Fut>(
+        &self,
+        header: &fuse_in_header,
+        arg: &fuse_read_in,
+        plus: bool,
+        getattr: impl Fn(u64) -> Fut,
+    ) -> FuseResult<(FuseDirentList, u64)>
+    where
+        Fut: std::future::Future<Output = FuseResult<fuse_attr>>,
+    {
         let handle = self.state.find_dir_handle(header.nodeid, arg.fh)?;
         let path = self.state.get_path(header.nodeid)?;
 
@@ -525,13 +542,15 @@ impl CurvineFileSystem {
                 is_child,
                 version: None,
                 cached: None,
-                refresh: false,
             });
         }
 
+        let mut refreshes = Vec::new();
+        let cache_enabled = self.conf.effective_meta_cache_enabled();
+        let ttl = self.conf.effective_meta_cache_ttl().as_millis() as u64;
         {
             let mut dir = self.state.dir_write();
-            for entry in pending.iter_mut().filter(|e| e.is_child) {
+            for (index, entry) in pending.iter_mut().enumerate().filter(|(_, e)| e.is_child) {
                 let (inode, inserted) = dir.lookup_listed(
                     header.nodeid,
                     &entry.status.name,
@@ -543,20 +562,29 @@ impl CurvineFileSystem {
                 }
                 if inserted {
                     self.state.record_status_put();
-                } else if inode.is_dirty() || plus {
-                    if inode.cache_valid(self.conf.effective_meta_cache_ttl().as_millis() as u64) {
-                        entry.cached = Some(Box::new(inode.status.clone()));
-                    } else {
-                        entry.refresh = true;
-                    }
+                } else if inode.is_dirty() || (plus && cache_enabled && inode.cache_valid(ttl)) {
+                    entry.cached = Some(Box::new(inode.status.clone()));
+                } else if plus {
+                    refreshes.push((index, inode.ino));
                 }
             }
         }
 
+        // Refresh outside the directory lock. Index results by listing order so
+        // backend completion order cannot change directory cookies.
+        if !refreshes.is_empty() {
+            let mut requests = stream::iter(refreshes)
+                .map(|(index, ino)| {
+                    let attr = getattr(ino);
+                    async move { (index, attr.await) }
+                })
+                .buffer_unordered(READDIRPLUS_REFRESH_CONCURRENCY);
+            while let Some((index, attr)) = requests.next().await {
+                pending[index].attr = attr?;
+            }
+        }
         for entry in &pending {
-            let attr = if entry.refresh {
-                self.state.getattr(entry.attr.ino).await?
-            } else if let Some(st) = &entry.cached {
+            let attr = if let Some(st) = &entry.cached {
                 FuseUtils::status_to_attr(&self.conf, st)?
             } else {
                 entry.attr.clone()
@@ -3926,6 +3954,135 @@ mod tests {
             dir.get_inode(FUSE_ROOT_ID, Some("c")).is_none(),
             "an entry the kernel never received must not take a lookup ref"
         );
+    }
+
+    #[test]
+    fn readdirplus_refreshes_clean_entries_with_bounded_concurrency() {
+        use super::READDIRPLUS_REFRESH_CONCURRENCY as LIMIT;
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::{
+            fuse_attr, fuse_dirent, fuse_direntplus, fuse_entry_out, fuse_read_in,
+        };
+        use crate::raw::FuseDirentList;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::{cell::Cell, mem::offset_of, sync::Arc};
+        use tokio::sync::Semaphore;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            for cache_enabled in [false, true] {
+                let mut conf = ClusterConf::default();
+                conf.fuse.enable_meta_cache = Some(cache_enabled);
+                conf.fuse.meta_cache_timeout =
+                    Some(curvine_runtime::common::DurationUnit::new(60_000));
+                let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+                let children: Vec<_> = (0..LIMIT + 2)
+                    .map(|i| FileStatus::with_name(100 + i as i64, format!("f{i}"), false))
+                    .collect();
+                let dirty = children.last().unwrap().id as u64;
+                let path = fs.state.get_path(FUSE_ROOT_ID).unwrap();
+                fs.state.insert_dir_handle(Arc::new(DirHandle::new(
+                    FUSE_ROOT_ID,
+                    7,
+                    &path,
+                    children.len(),
+                    ListStream::from_vec(children),
+                )));
+                let mut header = hdr(0, 0, 0);
+                header.nodeid = FUSE_ROOT_ID;
+                let arg = fuse_read_in {
+                    fh: 7,
+                    size: 4096,
+                    ..Default::default()
+                };
+                // Populate the dcache without taking kernel lookup references.
+                fs.read_dir_common_inner(&header, &arg, false)
+                    .await
+                    .unwrap();
+                {
+                    let mut dir = fs.state.dir_write();
+                    if cache_enabled {
+                        for ino in 100..dirty {
+                            dir.get_inode_mut_check(ino, None).unwrap().last_access = 0;
+                        }
+                    }
+                    let inode = dir.get_inode_mut_check(dirty, None).unwrap();
+                    inode.mark_dirty().unwrap();
+                    inode.update_dirty_len(42).unwrap();
+                }
+
+                let lookup_count = |ino| {
+                    fs.state
+                        .dir_read()
+                        .get_inode_check(ino, None)
+                        .unwrap()
+                        .n_lookup()
+                };
+                let failed = fs
+                    .read_dir_with_getattr(&header, &arg, true, |ino| async move {
+                        if ino == 101 {
+                            return crate::err_fuse!(libc::EIO, "injected status failure");
+                        }
+                        Ok(fuse_attr {
+                            ino,
+                            ..Default::default()
+                        })
+                    })
+                    .await;
+                assert_eq!(failed.err().unwrap().errno(), libc::EIO);
+                for ino in 100..=dirty {
+                    assert_eq!(lookup_count(ino), 0);
+                }
+
+                let first = Semaphore::new(0);
+                let others = Semaphore::new(0);
+                let started = Cell::new(0);
+                let page = fs.read_dir_with_getattr(&header, &arg, true, |ino| {
+                    assert_ne!(ino, dirty);
+                    started.set(started.get() + 1);
+                    let gate = if ino == 100 { &first } else { &others };
+                    async move {
+                        gate.acquire().await.unwrap().forget();
+                        Ok(fuse_attr {
+                            ino,
+                            size: ino * 2,
+                            ..Default::default()
+                        })
+                    }
+                });
+                tokio::pin!(page);
+                assert!(futures::poll!(&mut page).is_pending());
+                assert_eq!(started.get(), LIMIT);
+                others.add_permits(LIMIT);
+                assert!(futures::poll!(&mut page).is_pending());
+                assert_eq!(started.get(), LIMIT + 1);
+                first.add_permits(1);
+                let (reply, count) = page.await.unwrap();
+                assert_eq!(count as usize, LIMIT + 2);
+                let bytes = reply.take();
+                let stride = FuseDirentList::dirent_len(true, "f0");
+                assert_eq!(bytes.len(), stride * count as usize);
+                for (i, entry) in bytes.chunks_exact(stride).enumerate() {
+                    let ino = 100 + i as u64;
+                    let field = |off| u64::from_ne_bytes(entry[off..off + 8].try_into().unwrap());
+                    let attr =
+                        offset_of!(fuse_direntplus, entry_out) + offset_of!(fuse_entry_out, attr);
+                    assert_eq!(field(attr + offset_of!(fuse_attr, ino)), ino);
+                    assert_eq!(
+                        field(attr + offset_of!(fuse_attr, size)),
+                        if ino == dirty { 42 } else { ino * 2 }
+                    );
+                    assert_eq!(
+                        field(offset_of!(fuse_direntplus, dirent) + offset_of!(fuse_dirent, off)),
+                        i as u64 + 1
+                    );
+                    assert_eq!(lookup_count(ino), 1);
+                }
+            }
+        });
     }
 
     #[test]
