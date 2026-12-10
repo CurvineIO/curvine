@@ -414,9 +414,56 @@ fn classify_fd_watcher_poll(
         })
 }
 
-impl<T: FileSystem> FuseSession<T> {
-    pub const STATE_PATH: &'static str = "CURVINE_FUSE_STATE_PATH";
+/// Reload env var carrying the state file path to the hot-reload successor.
+pub const STATE_PATH: &str = "CURVINE_FUSE_STATE_PATH";
 
+/// Reload env var carrying the outgoing process's client name. The successor
+/// adopts it so file locks and writer sessions registered with the master
+/// under that name keep matching after the reload (#2693). Sibling of
+/// [`STATE_PATH`]: only set for a reload child, and only honored when
+/// `STATE_PATH` is also present.
+pub const STATE_CLIENT_NAME: &str = "CURVINE_FUSE_STATE_CLIENT_NAME";
+
+/// The client name a reload successor should adopt, read from the reload env
+/// handoff. `None` unless this process is a reload child (STATE_PATH set)
+/// whose predecessor published its client name.
+pub fn reload_client_name() -> Option<String> {
+    reload_client_name_from(
+        std::env::var(STATE_PATH).ok(),
+        std::env::var(STATE_CLIENT_NAME).ok(),
+    )
+}
+
+fn reload_client_name_from(
+    state_path: Option<String>,
+    client_name: Option<String>,
+) -> Option<String> {
+    // Only a genuine reload child adopts the forwarded name: STATE_PATH
+    // without STATE_CLIENT_NAME is a pre-#2693 successor (or a manual restore),
+    // and STATE_CLIENT_NAME without STATE_PATH must not leak a stale identity
+    // into a fresh mount.
+    state_path?;
+    let name = client_name?.trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The reload handoff env built by the persist path and passed to the
+/// successor: the state file path plus this mount's own client name, so the
+/// successor adopts the same master-side identity and keeps owning the locks
+/// and writers registered under it (#2693). `client_name` comes from
+/// [`FileSystem::client_name`], i.e. the mount's current name — the one a
+/// previous reload adopted — so chained reloads forward generation N
+/// correctly.
+fn reload_env(state_path: String, client_name: Option<String>) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    env.insert(STATE_PATH.to_owned(), state_path);
+    if let Some(client_name) = client_name {
+        env.insert(STATE_CLIENT_NAME.to_owned(), client_name);
+    }
+    env
+}
+
+impl<T: FileSystem> FuseSession<T> {
     pub async fn new(rt: Arc<Runtime>, fs: T, conf: FuseConf) -> FuseResult<Self> {
         let enabled = conf.metrics_enabled;
         let result = Self::new_inner(rt, fs, conf).await;
@@ -757,7 +804,8 @@ impl<T: FileSystem> FuseSession<T> {
             }
 
             for sender in channel.senders {
-                workers.spawn(async move { sender.start().await });
+                let shutdown_rx = shutdown_rx.clone();
+                workers.spawn(async move { sender.start(shutdown_rx).await });
             }
         }
 
@@ -765,7 +813,7 @@ impl<T: FileSystem> FuseSession<T> {
     }
 
     async fn setup_mnts(conf: &FuseConf, fs: &T) -> FuseResult<Vec<FuseMnt>> {
-        if let Ok(state_file) = std::env::var(Self::STATE_PATH) {
+        if let Ok(state_file) = std::env::var(STATE_PATH) {
             Self::restore(&state_file, conf, fs).await
         } else {
             let mut mnts = vec![];
@@ -792,7 +840,16 @@ impl<T: FileSystem> FuseSession<T> {
     }
 
     async fn persist_inner(&self, mnts: Vec<FuseMnt>, enabled: bool) -> CommonResult<()> {
-        let mut writer = StateWriter::create_private(self.state_file())?;
+        let file = self.state_file();
+        persist_state_file(&file, |writer| self.persist_to(writer, mnts, enabled)).await
+    }
+
+    async fn persist_to(
+        &self,
+        mut writer: StateWriter,
+        mnts: Vec<FuseMnt>,
+        enabled: bool,
+    ) -> CommonResult<()> {
         let ts = TimeSpent::new();
         info!("persist: task started, path={}", writer.path());
 
@@ -845,8 +902,13 @@ impl<T: FileSystem> FuseSession<T> {
         );
 
         // Set environment variable to pass state file path and start child process
-        let mut env = HashMap::new();
-        env.insert(Self::STATE_PATH.to_owned(), writer.path().to_owned());
+        let env = reload_env(writer.path().to_owned(), self.fs.client_name());
+        if let Some(client_name) = env.get(STATE_CLIENT_NAME) {
+            info!(
+                "persist: forwarding reload client name {} to the successor",
+                client_name
+            );
+        }
         CommonUtils::reload_param(env)?;
 
         Ok(())
@@ -855,6 +917,12 @@ impl<T: FileSystem> FuseSession<T> {
     async fn restore(file: &str, conf: &FuseConf, fs: &T) -> FuseResult<Vec<FuseMnt>> {
         let enabled = conf.metrics_enabled;
         let result = Self::restore_inner(file, conf, fs, enabled).await;
+        if result.is_ok() {
+            // The successor reads the file once; a successful restore makes it
+            // disposable (issue #2716). A failed restore keeps it: it is the
+            // only record of what the old process persisted.
+            discard_state_file(file, "restored");
+        }
         if enabled {
             let status = if result.is_ok() {
                 STATE_STATUS_SUCCESS
@@ -927,6 +995,129 @@ impl<T: FileSystem> FuseSession<T> {
             ts.used_ms()
         );
         Ok(mnts)
+    }
+}
+
+/// Writes a reload state file and removes it again if the write fails.
+///
+/// Only a file created here may be removed here: a creation error (including
+/// the exclusive create refusing a name that already exists) propagates as-is
+/// and the cleanup never runs, so a preexisting file that this persist does not
+/// own survives.
+async fn persist_state_file<F, Fut>(file: &str, write: F) -> CommonResult<()>
+where
+    F: FnOnce(StateWriter) -> Fut,
+    Fut: std::future::Future<Output = CommonResult<()>>,
+{
+    let writer = StateWriter::create_private(file)?;
+    let result = write(writer).await;
+    if result.is_err() {
+        // The successor never started, so the file it would have consumed is
+        // dead weight in a shared (often tmpfs) state_dir: remove it.
+        discard_state_file(file, "failed persist");
+    }
+    result
+}
+
+/// Removes a leftover state file, tolerating an absent one.
+fn discard_state_file(file: &str, context: &str) {
+    match std::fs::remove_file(file) {
+        Ok(()) => info!("discarded state file ({}) {}", context, file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!("could not discard state file ({}) {}: {}", context, file, e),
+    }
+}
+
+#[cfg(test)]
+mod discard_state_file_tests {
+    use super::{discard_state_file, persist_state_file};
+    use std::cell::Cell;
+    use std::path::Path;
+
+    fn unique_temp_path() -> String {
+        let dir = std::env::temp_dir();
+        let name = format!(
+            "curvine_fuse_discard_test_{}_{:016x}",
+            std::process::id(),
+            curvine_runtime::common::Utils::rand_id()
+        );
+        dir.join(name).to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn removes_an_existing_state_file() {
+        let path = unique_temp_path();
+        std::fs::write(&path, b"state").unwrap();
+
+        discard_state_file(&path, "test");
+
+        assert!(!Path::new(&path).exists());
+    }
+
+    #[test]
+    fn a_missing_file_is_not_an_error() {
+        let path = unique_temp_path();
+        discard_state_file(&path, "test"); // must not panic
+        assert!(!Path::new(&path).exists());
+    }
+
+    // A persist that fails after creating the file owns that file: remove it.
+    #[tokio::test]
+    async fn a_post_creation_persist_failure_removes_the_new_file() {
+        let path = unique_temp_path();
+
+        let result = persist_state_file(&path, |mut writer| async move {
+            writer.write_all(b"partial")?;
+            Err(std::io::Error::other("persist body failed").into())
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert!(
+            !Path::new(&path).exists(),
+            "a failed persist must remove the file it created"
+        );
+    }
+
+    // The successor consumes the file, so a successful persist keeps it until
+    // the successor's restore finishes with it.
+    #[tokio::test]
+    async fn a_successful_persist_keeps_the_state_file() {
+        let path = unique_temp_path();
+
+        persist_state_file(&path, |mut writer| async move {
+            writer.write_all(b"state")?;
+            Ok(())
+        })
+        .await
+        .expect("persist must succeed");
+
+        assert!(Path::new(&path).exists());
+        discard_state_file(&path, "test cleanup");
+    }
+
+    // Creation failed, so this persist created nothing: an existing file with
+    // that name belongs to someone else and must survive.
+    #[tokio::test]
+    async fn a_creation_failure_preserves_a_preexisting_file() {
+        let path = unique_temp_path();
+        std::fs::write(&path, b"preexisting").unwrap();
+        let body_ran = Cell::new(false);
+
+        let result = persist_state_file(&path, |_writer| {
+            body_ran.set(true);
+            async move { Ok(()) }
+        })
+        .await;
+
+        assert!(result.is_err(), "exclusive creation must refuse the name");
+        assert!(!body_ran.get(), "the write body must not run");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"preexisting",
+            "a file this persist did not create must not be removed"
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 }
 
@@ -1558,5 +1749,78 @@ mod teardown_orchestration_tests {
         guard.stop().await;
 
         assert!(guard.watcher.is_none(), "stop() must take the handle");
+    }
+}
+
+#[cfg(test)]
+mod reload_env_tests {
+    use super::{reload_env, STATE_CLIENT_NAME, STATE_PATH};
+
+    const STATE_FILE: &str = "/tmp/curvine_fuse_state_42.data";
+
+    /// Pin the wire names: the successor reads them literally, and a silent
+    /// rename here would cut the handoff with every other test green (#2693).
+    #[test]
+    fn reload_env_keys_match_the_handoff_contract() {
+        assert_eq!(STATE_PATH, "CURVINE_FUSE_STATE_PATH");
+        assert_eq!(STATE_CLIENT_NAME, "CURVINE_FUSE_STATE_CLIENT_NAME");
+    }
+
+    #[test]
+    fn reload_env_publishes_the_mounts_own_client_name() {
+        // persist passes FileSystem::client_name(): the mount's current name,
+        // which is the one a previous reload adopted, not the inherited env
+        // value read at startup.
+        let env = reload_env(STATE_FILE.to_owned(), Some("client-1".to_string()));
+        assert_eq!(env.get(STATE_PATH).map(String::as_str), Some(STATE_FILE));
+        assert_eq!(
+            env.get(STATE_CLIENT_NAME).map(String::as_str),
+            Some("client-1")
+        );
+    }
+
+    #[test]
+    fn reload_env_omits_the_client_name_when_the_file_system_has_none() {
+        // A test/local file system reports no client name: the successor must
+        // generate a fresh UUID instead of adopting a blank one.
+        let env = reload_env(STATE_FILE.to_owned(), None);
+        assert_eq!(env.get(STATE_PATH).map(String::as_str), Some(STATE_FILE));
+        assert!(!env.contains_key(STATE_CLIENT_NAME));
+    }
+}
+
+#[cfg(test)]
+mod reload_client_name_tests {
+    use super::reload_client_name_from;
+
+    fn state_path() -> Option<String> {
+        Some("/tmp/curvine_fuse_state_42.data".to_string())
+    }
+
+    #[test]
+    fn a_reload_child_adopts_the_forwarded_client_name() {
+        let name = reload_client_name_from(state_path(), Some("  client-1  ".to_string()));
+        assert_eq!(name.as_deref(), Some("client-1"));
+    }
+
+    #[test]
+    fn a_fresh_mount_ignores_a_client_name_var_without_state_path() {
+        // STATE_CLIENT_NAME alone must not leak a stale identity into a fresh
+        // mount: only a genuine reload child (STATE_PATH set) adopts it.
+        assert_eq!(
+            reload_client_name_from(None, Some("client-1".to_string())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_reload_child_without_a_usable_name_gets_none() {
+        // A pre-#2693 predecessor publishes no name: the successor falls back to
+        // a generated UUID instead of adopting a blank one.
+        assert_eq!(reload_client_name_from(state_path(), None), None);
+        assert_eq!(
+            reload_client_name_from(state_path(), Some("   ".to_string())),
+            None
+        );
     }
 }

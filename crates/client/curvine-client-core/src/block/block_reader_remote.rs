@@ -16,7 +16,7 @@ use crate::block::BlockClient;
 use crate::file::FsContext;
 use curvine_config::ClientConf;
 use curvine_core_error::err_box;
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_io::DataSlice;
 use curvine_model::{ExtendedBlock, WorkerAddress};
 use curvine_proto::DataHeaderProto;
@@ -24,7 +24,7 @@ use curvine_runtime::common::Utils;
 use std::collections::VecDeque;
 
 pub struct BlockReaderRemote {
-    client: BlockClient,
+    client: Option<BlockClient>,
     block: ExtendedBlock,
     worker_address: WorkerAddress,
     pos: i64,
@@ -94,7 +94,7 @@ impl BlockReaderRemote {
         seq_id: i32,
     ) -> Self {
         Self {
-            client,
+            client: Some(client),
             block,
             worker_address,
             pos: off,
@@ -114,6 +114,18 @@ impl BlockReaderRemote {
     fn next_seq_id(&mut self) -> i32 {
         self.seq_id += 1;
         self.seq_id
+    }
+
+    fn client_ref(&self) -> FsResult<&BlockClient> {
+        self.client
+            .as_ref()
+            .ok_or_else(|| FsError::common("Remote reader is closed"))
+    }
+
+    fn take_client(&mut self) -> FsResult<BlockClient> {
+        self.client
+            .take()
+            .ok_or_else(|| FsError::common("Remote reader is closed"))
     }
 
     pub fn pos(&self) -> i64 {
@@ -169,12 +181,14 @@ impl BlockReaderRemote {
             let header = self.header.take();
             self.in_flight.push_back(seq_id);
             self.requested += self.chunk_size;
-            self.client.send_read(self.req_id, seq_id, header).await?;
+            self.client_ref()?
+                .send_read(self.req_id, seq_id, header)
+                .await?;
         }
         let Some(&seq_id) = self.in_flight.front() else {
             return err_box!("No read request in flight at pos {}", self.pos);
         };
-        let chunk = self.client.receive_read(self.req_id, seq_id).await?;
+        let chunk = self.client_ref()?.receive_read(self.req_id, seq_id).await?;
         self.in_flight.pop_front();
 
         self.pos += chunk.len() as i64;
@@ -183,7 +197,7 @@ impl BlockReaderRemote {
 
     async fn drain_stale(&mut self) -> FsResult<()> {
         while let Some(&seq_id) = self.stale.front() {
-            let chunk = self.client.receive_read(self.req_id, seq_id).await?;
+            let chunk = self.client_ref()?.receive_read(self.req_id, seq_id).await?;
             self.stale.pop_front();
             FsContext::get_metrics()
                 .read_discarded_bytes
@@ -197,9 +211,12 @@ impl BlockReaderRemote {
         self.stale.extend(self.in_flight.drain(..));
         self.drain_stale().await?;
         let next_seq_id = self.next_seq_id();
-        self.client
+        let client = self.take_client()?;
+        client
             .read_commit(&self.block, self.req_id, next_seq_id)
-            .await
+            .await?;
+        client.release();
+        Ok(())
     }
 
     pub fn block_id(&self) -> i64 {
@@ -208,15 +225,5 @@ impl BlockReaderRemote {
 
     pub fn worker_address(&self) -> &WorkerAddress {
         &self.worker_address
-    }
-}
-
-impl Drop for BlockReaderRemote {
-    fn drop(&mut self) {
-        // Responses still on the wire would be read by the connection's next
-        // user, so the connection must not go back to the pool.
-        if !self.in_flight.is_empty() || !self.stale.is_empty() {
-            self.client.clear_pool();
-        }
     }
 }

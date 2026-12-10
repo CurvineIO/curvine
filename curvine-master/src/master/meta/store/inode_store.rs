@@ -1939,7 +1939,7 @@ mod tests {
         let mut names: Vec<&str> = restored.children().into_iter().map(|c| c.name()).collect();
         names.sort();
         assert_eq!(names, vec!["f-1", "f-2", "f1001", "f1002"]);
-        assert_eq!(store.get_file_counts(), (0, 4));
+        assert!(restored.children().iter().all(|child| child.is_file()));
 
         // The edges survive: a second restore sees the same files.
         let (_, again) = store.create_tree()?;

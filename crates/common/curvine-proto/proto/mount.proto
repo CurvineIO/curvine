@@ -25,6 +25,10 @@ message MountInfoProto {
     optional bool write_cache = 15 [default = false];
     // Source mount id for a bind view; absent for a normal mount.
     optional uint32 bind_of = 16;
+    // For a bind view of a directory below the source mount root, the path of
+    // that directory relative to the source mount (no leading slash). Absent
+    // for a normal mount and for a view of the source root.
+    optional string bind_sub_path = 17;
 }
 
 message MountOptionsProto {
@@ -76,6 +80,9 @@ message BindMountRequest {
     required string cv_path = 1;
     required uint32 source_mount_id = 2;
     required MountOptionsProto mount_options = 3;
+    // Directory below the source mount root to expose; absent or empty means
+    // the source root (the pre-sub-path behavior).
+    optional string bind_sub_path = 4;
 }
 
 message BindMountResponse {}

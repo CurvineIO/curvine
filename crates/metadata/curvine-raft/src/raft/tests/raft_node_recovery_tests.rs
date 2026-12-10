@@ -13,9 +13,12 @@
 // limitations under the License.
 
 use super::*;
-use crate::raft::storage::{ApplyMsg, HashAppStorage, MemLogStorage, RocksLogStorage};
+use crate::raft::storage::{
+    ApplyMsg, HashAppStorage, MemLogStorage, RocksAppStorage, RocksLogStorage,
+};
 use curvine_config::RaftPeer;
 use curvine_net::net::{InetAddr, NetUtils};
+use curvine_runtime::common::{FileUtils, Utils};
 use curvine_runtime::sync::StateCtl;
 use mini_moka::sync::CacheBuilder;
 use raft::eraftpb::{
@@ -804,10 +807,11 @@ fn zero_snapshot_entries_disables_follower_snapshots() {
     );
 }
 
-// Drive the real startup path: the counter must come from the restored state
-// through `new_candidate`, not from test scaffolding.
+// Drive the real startup path without a snapshot: the store is rebuilt from
+// the journal and the counter anchors at the rebuilt state, not from test
+// scaffolding.
 #[test]
-fn a_restarting_candidate_anchors_the_snapshot_marker_at_the_restored_state() {
+fn a_restarting_candidate_without_a_snapshot_rebuilds_the_store_and_anchors_the_marker() {
     let mut conf = JournalConf::with_test();
     conf.rpc_retry_max_duration_ms = 0;
     conf.conn_retry_max_duration_ms = 0;
@@ -832,8 +836,10 @@ fn a_restarting_candidate_anchors_the_snapshot_marker_at_the_restored_state() {
     assert_eq!(node_id, 1);
     let journal_dir = conf.journal_dir.clone();
 
-    // A restarted node restores op_id 100 from its journal before it applies
-    // anything new, and no raft snapshot exists yet.
+    // No raft snapshot exists, so the local DB is an untrusted derived cache:
+    // startup discards it (dropping the seeded op_id 100) and replays the
+    // journal, which here carries no metadata ops. The snapshot marker must
+    // anchor at the rebuilt state, not at the discarded seed.
     let log_store = RocksLogStorage::from_conf(&conf, true);
     log_store
         .set_conf_state(&raft::eraftpb::ConfState {
@@ -880,21 +886,27 @@ fn a_restarting_candidate_anchors_the_snapshot_marker_at_the_restored_state() {
         ))
         .unwrap();
 
-    assert_eq!(node.storage.get_fsm_state().op_id(), 100);
     assert_eq!(
-        node.last_snapshot_op_id, 100,
-        "the constructor must count the restored entries as already snapshotted"
+        node.storage.get_fsm_state().op_id(),
+        0,
+        "without a snapshot the seeded store must be discarded and the journal replayed"
+    );
+    assert_eq!(
+        node.last_snapshot_op_id,
+        node.storage.get_fsm_state().op_id(),
+        "the constructor must anchor the marker at the rebuilt state"
     );
 
-    // The restored state is the anchor, not a batch of unsnapshotted entries.
-    // `finish_ready` calls this for a Ready without a role change, so it covers
-    // the first Ready after startup.
+    // The rebuilt state is the anchor, and its replayed entries are not in any
+    // snapshot yet; with no metadata ops in the journal there is no diff, so
+    // the first Ready after startup must not schedule a snapshot job.
+    // `finish_ready` calls this for a Ready without a role change.
     node.snapshot_interval_ms = 0;
     node.snapshot_min_interval_ms = 0;
     node.snapshot_entries = 10;
     let anchored_ms = node.last_snapshot_ms;
     node.apply_create_snapshot().unwrap();
-    assert_eq!(node.last_snapshot_op_id, 100);
+    assert_eq!(node.last_snapshot_op_id, 0);
     assert_eq!(node.last_snapshot_ms, anchored_ms);
     assert!(
         node.storage.can_generate_snapshot(),
@@ -905,10 +917,11 @@ fn a_restarting_candidate_anchors_the_snapshot_marker_at_the_restored_state() {
     let _ = std::fs::remove_dir_all(&journal_dir);
 }
 
-// Stepping down reinstalls the local snapshot; the counters must move with it
-// instead of counting the reinstalled state as new work.
+// Stepping down rebuilds from the log store (no snapshot exists here); the
+// counters must move with it instead of counting the replayed state as new
+// work.
 #[test]
-fn leader_step_down_reinstalls_the_local_snapshot_and_reanchors_the_markers() {
+fn leader_step_down_rebuilds_from_the_log_store_and_reanchors_the_markers() {
     let rt = Arc::new(Runtime::new("test-step-down-anchor", 2, 2));
     let (mut node, conf) = test_rocks_node(rt.clone(), 1);
     let journal_dir = conf.journal_dir.clone();
@@ -946,8 +959,14 @@ fn leader_step_down_reinstalls_the_local_snapshot_and_reanchors_the_markers() {
     );
 
     assert_eq!(
-        node.last_snapshot_op_id, 100,
-        "the local snapshot reinstall must re-anchor the entry counter"
+        node.last_snapshot_op_id,
+        node.storage.get_fsm_state().op_id(),
+        "the rebuild must re-anchor the entry counter at the rebuilt state"
+    );
+    assert_eq!(
+        node.storage.get_fsm_state().op_id(),
+        0,
+        "without a snapshot the seeded store must be discarded on step-down"
     );
     assert!(node.last_snapshot_ms > 0);
 
@@ -1320,6 +1339,183 @@ fn min_commit_with_unreported_voters_trims_nothing() {
     }
 
     assert_eq!(node.min_commit(), Some(0));
+}
+
+/// The leader must not persist a restart dependency on another member's
+/// checkpoint: it takes a private copy first and registers that. The owner's
+/// directory may disappear (checkpoint retention, lost host) without keeping
+/// this member from starting.
+#[test]
+fn reported_peer_snapshot_is_registered_from_a_local_copy() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let app_dir = Utils::test_sub_dir(format!("rocks-app-adopt-{}", Utils::rand_id()));
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(&app_dir);
+    let node = test_rocks_node_with_app(rt.clone(), 1, &mut conf, app, RoleMonitor::new());
+
+    let entries: Vec<Entry> = (1..=10)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            ..Default::default()
+        })
+        .collect();
+    node.storage.append(&entries).unwrap();
+    node.storage.set_hard_state_commit(10).unwrap();
+
+    // A follower's checkpoint, readable on this host so the adoption path
+    // copies it instead of downloading it.
+    let source = Utils::test_sub_dir(format!("peer-snapshot-{}", Utils::rand_id()));
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        std::path::Path::new(&source).join("data.sst"),
+        b"checkpoint bytes",
+    )
+    .unwrap();
+    let applied = AppliedIndex {
+        term: 1,
+        index: 10,
+        op_id: 0,
+        rpc_id: 0,
+    };
+    let reported = RaftUtils::create_file_snapshot(
+        &source,
+        2,
+        FsmState {
+            applied: applied.clone(),
+            ufs_applied: applied,
+        },
+    )
+    .unwrap();
+
+    assert!(node.storage.register_snapshot(reported, None).unwrap());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let first_dir = loop {
+        let registered = node
+            .storage
+            .log_store
+            .latest_snapshot()
+            .unwrap()
+            .map(|snapshot| SnapshotData::decode(snapshot.data.as_ref()).unwrap());
+        if let Some(data) = registered {
+            if data.node_id == node.id() && data.data_dir() != source {
+                let files = data.files_data.as_ref().unwrap();
+                for file in &files.files {
+                    let path = std::path::Path::new(&files.dir).join(&file.path);
+                    assert_eq!(
+                        std::fs::metadata(&path).unwrap().len(),
+                        file.len,
+                        "the registered copy must hold every manifest file"
+                    );
+                }
+
+                // The owner purging its checkpoint must not matter any more.
+                std::fs::remove_dir_all(&source).unwrap();
+                assert!(std::path::Path::new(&files.dir).join("data.sst").exists());
+                break files.dir.clone();
+            }
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "the leader never adopted the reported snapshot"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // A newer report must re-anchor the registration at its own index (the
+    // compaction ceiling follows it) and reclaim the copy it supersedes.
+    let newer: Vec<Entry> = (11..=20)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            ..Default::default()
+        })
+        .collect();
+    node.storage.append(&newer).unwrap();
+    node.storage.set_hard_state_commit(20).unwrap();
+
+    let source2 = Utils::test_sub_dir(format!("peer-snapshot-2-{}", Utils::rand_id()));
+    std::fs::create_dir_all(&source2).unwrap();
+    std::fs::write(
+        std::path::Path::new(&source2).join("data.sst"),
+        b"second checkpoint",
+    )
+    .unwrap();
+    let applied20 = AppliedIndex {
+        term: 1,
+        index: 20,
+        op_id: 0,
+        rpc_id: 0,
+    };
+    let reported2 = RaftUtils::create_file_snapshot(
+        &source2,
+        2,
+        FsmState {
+            applied: applied20.clone(),
+            ufs_applied: applied20,
+        },
+    )
+    .unwrap();
+    assert!(node.storage.register_snapshot(reported2, None).unwrap());
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(snapshot) = node.storage.log_store.latest_snapshot().unwrap() {
+            if snapshot.get_metadata().index == 20 {
+                let data = SnapshotData::decode(snapshot.data.as_ref()).unwrap();
+                assert_eq!(data.node_id, node.id());
+                break;
+            }
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "a newer report must advance the registered snapshot index"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // The registration is published before the superseded directory is
+    // reclaimed, so poll for the cleanup instead of racing it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::path::Path::new(&first_dir).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the superseded local copy must be reclaimed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Re-reporting an index this member already owns copies is not worth a
+    // transfer and must be answered as not accepted.
+    let source3 = Utils::test_sub_dir(format!("peer-snapshot-3-{}", Utils::rand_id()));
+    std::fs::create_dir_all(&source3).unwrap();
+    std::fs::write(std::path::Path::new(&source3).join("data.sst"), b"stale").unwrap();
+    let stale = RaftUtils::create_file_snapshot(
+        &source3,
+        3,
+        FsmState {
+            applied: AppliedIndex {
+                term: 1,
+                index: 20,
+                ..Default::default()
+            },
+            ufs_applied: AppliedIndex {
+                term: 1,
+                index: 20,
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    assert!(!node.storage.register_snapshot(stale, None).unwrap());
+
+    let _ = FileUtils::delete_path(&app_dir, true);
+    let _ = FileUtils::delete_path(&source2, true);
+    let _ = FileUtils::delete_path(&source3, true);
 }
 
 #[test]
