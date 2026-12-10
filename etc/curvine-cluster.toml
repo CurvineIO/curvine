@@ -212,6 +212,8 @@ journal_dir = "testing/journal"
 # state machine always uses RocksDB. Backend changes do not migrate an existing
 # journal; use a fresh journal only when bootstrapping a matching metadata state.
 # A journal created by the other backend is rejected at startup.
+# With raft-engine, format_master=true deletes the entire journal_dir, including
+# any unrelated files stored there.
 # journal.rocksdb settings do not apply to raft-engine. It rebuilds its in-memory
 # log index at startup, so retained entries increase restart time and memory use.
 # Synchronous I/O failures in raft-engine may panic instead of returning an error.

@@ -266,7 +266,7 @@ fn reject_raft_engine_journal(dir: Option<&str>, backend: Option<LogBackend>) ->
     });
     if backend == Some(LogBackend::RaftEngine) || engine_detected {
         return err_box!(
-            "meta-upgrade does not support raft-engine journals; no upgrade output was created"
+            "meta-upgrade does not support raft-engine journals (configured or detected); no upgrade output was created"
         );
     }
     Ok(())
@@ -341,6 +341,7 @@ mod tests {
         };
         let error = command.execute(None).unwrap_err();
         assert!(error.to_string().contains("does not support raft-engine"));
+        assert!(error.to_string().contains("configured or detected"));
         assert!(!output.exists());
         std::fs::remove_file(root.join("LOCK")).unwrap();
         std::fs::create_dir_all(root.join("data")).unwrap();
