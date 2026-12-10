@@ -286,18 +286,26 @@ stop_all() {
             local pid=$(cat "$LOG_DIR/${service}.pid")
             if kill -0 "$pid" > /dev/null 2>&1; then
                 print_warn "$service is still running (PID: $pid)"
-                Still_running=true
+                still_running=true
             fi
         fi
     done
     
     if [ "$still_running" = true ] && [ "$1" = "force" ]; then
-        print_warn "Force killing remaining processes..."
-        pkill -9 -f "curvine"
+        print_warn "Force killing services that ignored the graceful stop..."
+        # Signal only the PIDs these services recorded. Matching on the command
+        # line instead (`pkill -f curvine`) also kills an editor open in a
+        # curvine checkout, a `tail` on a log, or another deployment on the
+        # same host.
         for service in "${services[@]}"; do
-            if [ -f "$LOG_DIR/${service}.pid" ]; then
-                rm -f "$LOG_DIR/${service}.pid"
+            local pid_file="$LOG_DIR/${service}.pid"
+            [ -f "$pid_file" ] || continue
+            local pid=$(cat "$pid_file")
+            if kill -0 "$pid" > /dev/null 2>&1; then
+                kill -9 "$pid" > /dev/null 2>&1
+                print_warn "killed $service (PID: $pid)"
             fi
+            rm -f "$pid_file"
         done
     fi
     

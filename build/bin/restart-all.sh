@@ -17,10 +17,19 @@
 
 # Get the absolute path to the directory where the script is located
 BIN_DIR="$(cd "`dirname "$0"`"; pwd)"
+CURVINE_HOME="$(cd "${BIN_DIR}/.."; pwd)"
+
+# Same environment as the launchers this script calls: CURVINE_CONF_DIR,
+# CURVINE_CONF_FILE and CURVINE_LOG_DIR may be set in conf/curvine-env.sh, and
+# without it this script would read a different config and pid directory than
+# the services it restarts.
+if [ -f "${CURVINE_HOME}/conf/curvine-env.sh" ]; then
+    . "${CURVINE_HOME}/conf/curvine-env.sh"
+fi
 
 # Where launch-process.sh writes the pid files. Needed to notice a standalone
 # transfer left over from before the config moved to embedded mode.
-LOG_DIR="${CURVINE_LOG_DIR:-${CURVINE_HOME:-${BIN_DIR}/..}/logs}"
+LOG_DIR="${CURVINE_LOG_DIR:-${CURVINE_HOME}/logs}"
 
 # Close all services and restart.
 
