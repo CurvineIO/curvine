@@ -216,10 +216,24 @@ transfer_standalone() {
     return 0
 }
 
+# The gateway is optional and not part of the bare master+worker cluster that CI
+# starts, so it joins the lifecycle only when the operator asks for it.
+s3_gateway_enabled() {
+    case "$(printf '%s' "${CURVINE_ENABLE_S3_GATEWAY:-0}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|on) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 active_services() {
     local services=("${SERVICES[@]}")
     if transfer_standalone || [ -f "$LOG_DIR/transfer.pid" ]; then
         services+=("transfer")
+    fi
+    # A gateway that is already running is always managed, even with the flag
+    # off, so stop/status never lose track of it.
+    if s3_gateway_enabled || [ -f "$LOG_DIR/s3-gateway.pid" ]; then
+        services+=("s3-gateway")
     fi
     echo "${services[@]}"
 }
@@ -261,6 +275,13 @@ start_all() {
         print_info "Starting transfer..."
         "$BIN_DIR/curvine-transfer.sh" start
         wait_service_ready "transfer" "$transfer_port" 60 || return 1
+    fi
+
+    if s3_gateway_enabled; then
+        local s3_gateway_port=$(read_str "s3_gateway" "web_port" 9005)
+        print_info "Starting s3-gateway..."
+        "$BIN_DIR/curvine-s3-gateway.sh" start || return 1
+        wait_service_ready "s3-gateway" "$s3_gateway_port" 60 || return 1
     fi
     
     print_info "All services started. Use 'status' to check cluster status."

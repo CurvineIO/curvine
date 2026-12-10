@@ -117,7 +117,7 @@ export CURVINE_LOG_DIR=$SANDBOX/logs
 EOF
   printf '%b\n' '[master]\nrpc_port = 18895\n[worker]\nrpc_port = 18897' > "$SANDBOX/conf/curvine-cluster.toml"
   local svc
-  for svc in master worker transfer; do
+  for svc in master worker transfer s3-gateway; do
     # A service that ignores the graceful stop: the stub returns without
     # touching the process or its pid file.
     printf '#!/usr/bin/env bash\necho "curvine-%s.sh $*" >> "%s/calls.log"\n' "$svc" "$SANDBOX" \
@@ -131,7 +131,7 @@ EOF
 }
 
 run_stop() {
-  env -u CURVINE_CONF_FILE -u CURVINE_CONF_DIR -u CURVINE_LOG_DIR \
+  env -u CURVINE_CONF_FILE -u CURVINE_CONF_DIR -u CURVINE_LOG_DIR -u CURVINE_ENABLE_S3_GATEWAY \
     bash "$SANDBOX/bin/local-cluster.sh" stop "$@" > "$SANDBOX/run.log" 2>&1 ||
     fail "local-cluster.sh stop $* exited non-zero, log: $(tail -5 "$SANDBOX/run.log")"
 }
@@ -158,6 +158,9 @@ gone "$WORKER_PID" || fail "stop force left the worker running"
 [ -f "$SANDBOX/logs/master.pid" ] && fail "stop force left master.pid behind"
 [ -f "$SANDBOX/logs/worker.pid" ] && fail "stop force left worker.pid behind"
 alive "$UNRELATED_PID" || fail "stop force killed an unrelated process whose command line mentions curvine"
+
+grep -qF 'curvine-s3-gateway.sh' "$SANDBOX/calls.log" &&
+  fail "the gateway was managed with CURVINE_ENABLE_S3_GATEWAY off and no pid file"
 
 # --- scenario 3: pid files that do not hold a usable PID --------------------
 # `kill -9 0` signals the caller's process group and `kill -9 -1` every process
@@ -190,5 +193,26 @@ if command -v ps > /dev/null 2>&1; then
 else
   echo "SKIP scenario 4: ps is not installed, so the identity check is skipped too"
 fi
+
+# --- scenario 5: flag off, but a gateway from an earlier deployment runs ----
+# Its pid file is enough for stop to manage it, and force to kill it.
+
+setup_sandbox leftover-gateway
+GATEWAY_PID="$(spawn_service_probe curvine-s3-gateway)"
+echo "$GATEWAY_PID" > "$SANDBOX/logs/s3-gateway.pid"
+run_stop force
+grep -qF 'curvine-s3-gateway.sh stop' "$SANDBOX/calls.log" || fail "a running gateway was not stopped"
+gone "$GATEWAY_PID" || fail "stop force left the gateway running"
+[ -f "$SANDBOX/logs/s3-gateway.pid" ] && fail "stop force left s3-gateway.pid behind"
+
+# --- scenario 6: CURVINE_ENABLE_S3_GATEWAY=1 in conf/curvine-env.sh ---------
+# The gateway stops first, before the worker and master it talks to.
+
+setup_sandbox enabled-gateway
+echo 'export CURVINE_ENABLE_S3_GATEWAY=${CURVINE_ENABLE_S3_GATEWAY:-1}' >> "$SANDBOX/conf/curvine-env.sh"
+run_stop
+stops="$(tr '\n' ' ' < "$SANDBOX/calls.log")"
+[ "$stops" = "curvine-s3-gateway.sh stop curvine-worker.sh stop curvine-master.sh stop " ] ||
+  fail "unexpected stop order with the gateway enabled: $stops"
 
 echo "PASS: local-cluster.sh stop force kills only the services in its pid files"
