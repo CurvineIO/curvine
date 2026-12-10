@@ -26,6 +26,7 @@ WRITE = 2
 # cannot be requested explicitly, so it is not listed.
 SCOPES = (
     "actions",
+    "artifact-metadata",
     "attestations",
     "checks",
     "contents",
@@ -167,7 +168,8 @@ def check(root):
                         )
             walk(callee_path, callee, caller_grant, chain)
 
-    for path in sorted((root / ".github" / "workflows").glob("*.yml")):
+    workflows = root / ".github" / "workflows"
+    for path in sorted({*workflows.glob("*.yml"), *workflows.glob("*.yaml")}):
         walk(path, load(path), None, ())
     return len(calls), list(dict.fromkeys(errors))
 
