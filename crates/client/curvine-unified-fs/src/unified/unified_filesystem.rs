@@ -358,10 +358,27 @@ impl UnifiedFileSystem {
         &self,
         cv_path: &Path,
         source_mount_id: u32,
+        bind_sub_path: &str,
         opts: MountOptions,
     ) -> FsResult<()> {
         let fut = async {
-            self.cv.bind_mount(cv_path, source_mount_id, opts).await?;
+            let result = self
+                .cv
+                .bind_mount(cv_path, source_mount_id, bind_sub_path, opts)
+                .await;
+            if let Err(err) = result {
+                // The bind may have created a view before the client-side
+                // verification failed and removed it again. Refresh so the
+                // cache cannot keep serving that transient view; the refresh
+                // must not mask the original bind error.
+                if let Err(refresh_err) = self.mount_cache.check_update(self, true).await {
+                    warn!(
+                        "failed to refresh mount cache after bind error: {}",
+                        refresh_err
+                    );
+                }
+                return Err(err);
+            }
             self.mount_cache.check_update(self, true).await?;
             Ok(())
         };

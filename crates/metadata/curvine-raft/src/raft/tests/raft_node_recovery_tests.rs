@@ -804,10 +804,11 @@ fn zero_snapshot_entries_disables_follower_snapshots() {
     );
 }
 
-// Drive the real startup path: the counter must come from the restored state
-// through `new_candidate`, not from test scaffolding.
+// Drive the real startup path without a snapshot: the store is rebuilt from
+// the journal and the counter anchors at the rebuilt state, not from test
+// scaffolding.
 #[test]
-fn a_restarting_candidate_anchors_the_snapshot_marker_at_the_restored_state() {
+fn a_restarting_candidate_without_a_snapshot_rebuilds_the_store_and_anchors_the_marker() {
     let mut conf = JournalConf::with_test();
     conf.rpc_retry_max_duration_ms = 0;
     conf.conn_retry_max_duration_ms = 0;
@@ -832,8 +833,10 @@ fn a_restarting_candidate_anchors_the_snapshot_marker_at_the_restored_state() {
     assert_eq!(node_id, 1);
     let journal_dir = conf.journal_dir.clone();
 
-    // A restarted node restores op_id 100 from its journal before it applies
-    // anything new, and no raft snapshot exists yet.
+    // No raft snapshot exists, so the local DB is an untrusted derived cache:
+    // startup discards it (dropping the seeded op_id 100) and replays the
+    // journal, which here carries no metadata ops. The snapshot marker must
+    // anchor at the rebuilt state, not at the discarded seed.
     let log_store = RocksLogStorage::from_conf(&conf, true);
     log_store
         .set_conf_state(&raft::eraftpb::ConfState {
@@ -880,21 +883,27 @@ fn a_restarting_candidate_anchors_the_snapshot_marker_at_the_restored_state() {
         ))
         .unwrap();
 
-    assert_eq!(node.storage.get_fsm_state().op_id(), 100);
     assert_eq!(
-        node.last_snapshot_op_id, 100,
-        "the constructor must count the restored entries as already snapshotted"
+        node.storage.get_fsm_state().op_id(),
+        0,
+        "without a snapshot the seeded store must be discarded and the journal replayed"
+    );
+    assert_eq!(
+        node.last_snapshot_op_id,
+        node.storage.get_fsm_state().op_id(),
+        "the constructor must anchor the marker at the rebuilt state"
     );
 
-    // The restored state is the anchor, not a batch of unsnapshotted entries.
-    // `finish_ready` calls this for a Ready without a role change, so it covers
-    // the first Ready after startup.
+    // The rebuilt state is the anchor, and its replayed entries are not in any
+    // snapshot yet; with no metadata ops in the journal there is no diff, so
+    // the first Ready after startup must not schedule a snapshot job.
+    // `finish_ready` calls this for a Ready without a role change.
     node.snapshot_interval_ms = 0;
     node.snapshot_min_interval_ms = 0;
     node.snapshot_entries = 10;
     let anchored_ms = node.last_snapshot_ms;
     node.apply_create_snapshot().unwrap();
-    assert_eq!(node.last_snapshot_op_id, 100);
+    assert_eq!(node.last_snapshot_op_id, 0);
     assert_eq!(node.last_snapshot_ms, anchored_ms);
     assert!(
         node.storage.can_generate_snapshot(),
@@ -905,10 +914,11 @@ fn a_restarting_candidate_anchors_the_snapshot_marker_at_the_restored_state() {
     let _ = std::fs::remove_dir_all(&journal_dir);
 }
 
-// Stepping down reinstalls the local snapshot; the counters must move with it
-// instead of counting the reinstalled state as new work.
+// Stepping down rebuilds from the log store (no snapshot exists here); the
+// counters must move with it instead of counting the replayed state as new
+// work.
 #[test]
-fn leader_step_down_reinstalls_the_local_snapshot_and_reanchors_the_markers() {
+fn leader_step_down_rebuilds_from_the_log_store_and_reanchors_the_markers() {
     let rt = Arc::new(Runtime::new("test-step-down-anchor", 2, 2));
     let (mut node, conf) = test_rocks_node(rt.clone(), 1);
     let journal_dir = conf.journal_dir.clone();
@@ -946,8 +956,14 @@ fn leader_step_down_reinstalls_the_local_snapshot_and_reanchors_the_markers() {
     );
 
     assert_eq!(
-        node.last_snapshot_op_id, 100,
-        "the local snapshot reinstall must re-anchor the entry counter"
+        node.last_snapshot_op_id,
+        node.storage.get_fsm_state().op_id(),
+        "the rebuild must re-anchor the entry counter at the rebuilt state"
+    );
+    assert_eq!(
+        node.storage.get_fsm_state().op_id(),
+        0,
+        "without a snapshot the seeded store must be discarded on step-down"
     );
     assert!(node.last_snapshot_ms > 0);
 

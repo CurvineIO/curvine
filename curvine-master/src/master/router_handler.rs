@@ -696,9 +696,15 @@ fn masked_mount_info(mut info: MountInfo) -> MountInfo {
 fn mount_api_json(info: MountInfo) -> Value {
     let mut info = masked_mount_info(info);
     let bind_of = info.bind_of.take();
+    let bind_sub_path = info.bind_sub_path.take();
     let mut value = serde_json::to_value(&info).unwrap_or(Value::Null);
-    if let (Value::Object(map), Some(bind_of)) = (&mut value, bind_of) {
-        map.insert("bind_of".to_string(), json!(bind_of));
+    if let Value::Object(map) = &mut value {
+        if let Some(bind_of) = bind_of {
+            map.insert("bind_of".to_string(), json!(bind_of));
+        }
+        if let Some(bind_sub_path) = bind_sub_path {
+            map.insert("bind_sub_path".to_string(), json!(bind_sub_path));
+        }
     }
     value
 }
