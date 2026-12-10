@@ -630,12 +630,14 @@ impl PostgresTransferStore {
             job.summary.loaded_files = read_u64(&r, 1)?;
             job.summary.skipped_files = read_u64(&r, 2)?;
             job.summary.loaded_size = r.get(3);
-            job.summary.total_size = r.get(8);
+            // Pending files can still have unknown sizes after the last page is attached.
+            job.summary.total_size = 0;
             job.summary.skipped_size = r.get(4);
             let failed = read_u64(&r, 5)?;
             let pending = read_u64(&r, 6)?;
             let has_pages: bool = r.get(7);
             if !job.cancel_requested && !has_pages && pending == 0 {
+                job.summary.total_size = r.get(8);
                 job.state = if failed == 0 {
                     TransferState::Completed
                 } else if job.summary.loaded_files + job.summary.skipped_files > 0 {

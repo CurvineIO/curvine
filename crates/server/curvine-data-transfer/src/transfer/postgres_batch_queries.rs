@@ -147,9 +147,10 @@ order by j.cancel_requested desc, r.next_check, j.job_id limit 1 for update of j
 
 pub(super) const RUN_TOTALS: &str = "
 select count(*) filter(where not f.skipped), count(*) filter(where f.state=3 and not f.skipped),
-count(*) filter(where f.skipped), coalesce(sum(f.bytes) filter(where not f.skipped),0)::bigint,
+count(*) filter(where f.skipped), coalesce(sum(f.bytes) filter(where f.state=3 and not f.skipped),0)::bigint,
 coalesce(sum(f.bytes) filter(where f.skipped),0)::bigint, count(*) filter(where f.state=4),
-count(*) filter(where f.state in (1,2)), exists(select 1 from transfer_load_pages where job_id=$1), coalesce(sum(f.total_bytes) filter(where not f.skipped),0)::bigint
+count(*) filter(where f.state in (1,2)), exists(select 1 from transfer_load_pages where job_id=$1), case when count(*) filter(where f.state in (4,5) and not f.skipped and f.total_bytes=0)>0
+     then 0 else coalesce(sum(f.total_bytes) filter(where not f.skipped),0)::bigint end
 from (select case when m.canceled_bytes is null then f.state else 5 end as state,
              (m.canceled_bytes is null and f.skipped) as skipped, coalesce(m.canceled_bytes,f.bytes) as bytes,
              coalesce(m.canceled_total,f.total_bytes) as total_bytes

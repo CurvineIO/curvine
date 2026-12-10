@@ -934,6 +934,11 @@ fn postgres_batch_load_retries_backpressure_and_freezes_a_canceled_run() {
 
     let manifest = submit("prewarm-second");
     pg.advance(2).unwrap();
+    db.execute(
+        "update transfer_load_files set bytes=12 where id=$1",
+        &[&retry.id],
+    )
+    .unwrap();
     pg.request_cancel(&cold.job_id, 1, 1000).unwrap();
     pg.advance(2).unwrap();
     assert_eq!(
@@ -960,7 +965,16 @@ fn postgres_batch_load_retries_backpressure_and_freezes_a_canceled_run() {
     );
     let canceled = pg.list_transfer_tasks(&cold.job_id, 1).unwrap();
     assert_eq!(canceled[0].state, TransferTaskState::Canceled);
-    assert_eq!(canceled[0].progress.loaded_size, 0);
+    assert_eq!(canceled[0].progress.loaded_size, 12);
+    let (canceled_job, counts) = pg.batch_status(&cold.job_id).unwrap();
+    assert_eq!((counts.canceled, counts.completed_size), (1, 0));
+    assert_eq!(
+        (
+            canceled_job.summary.loaded_size,
+            canceled_job.summary.total_size
+        ),
+        (0, 0)
+    );
 
     // A later cache miss represents fresh demand, even for an identical path.
     let later = submit("after-eviction");
@@ -1128,6 +1142,121 @@ fn postgres_batch_status_pages_all_members_without_reading_the_manifest() {
         service.get_transfer(&job.job_id).unwrap().command_json,
         input.command_json
     );
+}
+
+#[test]
+fn postgres_batch_progress_counts_completed_bytes_and_only_known_totals() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store.configure(true).unwrap();
+    let mut db = admin_client(&url).unwrap();
+    let mib = 1024 * 1024;
+    for size_known in [true, false] {
+        let (input, paths) = batch_manifest(
+            &format!("partial-{size_known}"),
+            &["a", "b", "c", "empty", "skip"],
+        );
+        let job = store.admit(input, paths, 5, false).unwrap();
+        store.advance(1).unwrap();
+        let mut files = store.claim(60000, 1, 5).unwrap();
+        files.sort_by(|a, b| a.job.target_path.cmp(&b.job.target_path));
+        let [a, b, c, empty, skip] = files.as_slice() else {
+            panic!("expected five files")
+        };
+        store
+            .complete_files(vec![(a.job.job_id.clone(), 4 * mib)])
+            .unwrap();
+        db.execute(
+            "update transfer_load_runs set next_check=now() where job_id=$1",
+            &[&job.job_id],
+        )
+        .unwrap();
+        store.advance(1).unwrap();
+        let (running, counts) = store.batch_status(&job.job_id).unwrap();
+        assert_eq!(
+            (running.summary.loaded_size, running.summary.total_size),
+            (4 * mib, 0)
+        );
+        assert_eq!((counts.completed, counts.running), (1, 4));
+        if size_known {
+            assert!(store
+                .start_file(b.id, b.attempt, 10 * mib, 1, "live".into(), 60000)
+                .unwrap());
+            assert!(store
+                .report(TransferTaskReport {
+                    job_id: b.job.job_id.clone(),
+                    run_id: 1,
+                    task_id: format!("{}_task_0", b.job.job_id),
+                    attempt_id: b.attempt,
+                    worker_id: 1,
+                    worker_session_id: "live".into(),
+                    state: TransferTaskState::Running,
+                    progress: TransferProgress {
+                        loaded_size: 8 * mib,
+                        ..Default::default()
+                    },
+                    now_ms: 1,
+                    stale_deadline_at: 60001,
+                    result_inline: None,
+                    result_ref: None,
+                    result_size: None,
+                })
+                .unwrap());
+        }
+        store
+            .defer(b.id, b.attempt, "source error".into(), false)
+            .unwrap();
+        store
+            .complete_files(vec![
+                (c.job.job_id.clone(), 6 * mib),
+                (empty.job.job_id.clone(), 0),
+            ])
+            .unwrap();
+        store.skipped(skip.id, skip.attempt, 2 * mib).unwrap();
+        db.execute(
+            "update transfer_load_files set due=now() where id=$1",
+            &[&b.id],
+        )
+        .unwrap();
+        db.execute("update transfer_load_batches set ready_at=now() where id=(select batch_id from transfer_load_files where id=$1)", &[&b.id])
+            .unwrap();
+        assert!(store.claim(60000, 1, 5).unwrap().is_empty());
+        db.execute(
+            "update transfer_load_runs set next_check=now() where job_id=$1",
+            &[&job.job_id],
+        )
+        .unwrap();
+        store.advance(1).unwrap();
+        let (done, counts) = store.batch_status(&job.job_id).unwrap();
+        assert_eq!(done.state, TransferState::PartialSuccess);
+        assert_eq!(
+            (done.summary.loaded_files, done.summary.loaded_size),
+            (3, 10 * mib)
+        );
+        assert_eq!(
+            (done.summary.skipped_files, done.summary.skipped_size),
+            (1, 2 * mib)
+        );
+        assert_eq!(
+            done.summary.total_size,
+            if size_known { 20 * mib } else { 0 }
+        );
+        let tasks = store.list_task_page(&job.job_id, 1, 0, 5).unwrap();
+        assert_eq!(
+            counts,
+            curvine_model::summarize_transfer_tasks(&tasks, 0).counts
+        );
+        let failed = tasks
+            .iter()
+            .find(|t| t.state == TransferTaskState::Failed)
+            .unwrap();
+        assert_eq!(
+            failed.progress.loaded_size,
+            if size_known { 8 * mib } else { 0 }
+        );
+    }
 }
 
 #[test]
