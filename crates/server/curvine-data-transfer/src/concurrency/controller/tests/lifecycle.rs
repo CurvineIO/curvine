@@ -105,19 +105,20 @@ fn a_restart_returns_to_the_configured_limits() {
             t0,
         )
         .unwrap();
+    controller.override_target(512 * MIB, t0).unwrap();
     let before = controller.snapshot(t0);
     assert!(before.paused);
     assert_eq!(before.max_connections, 7);
     assert_eq!(
         (before.min_bytes, before.target_bytes, before.max_bytes),
-        (128 * MIB, 128 * MIB, 1024 * MIB)
+        (128 * MIB, 512 * MIB, 1024 * MIB)
     );
 
     controller.restart(t0);
     let after = controller.snapshot(t0);
     assert!(!after.paused);
     assert_eq!(after.max_connections, 0);
-    // The range is not carried over.
+    // Neither the range nor a budget set by hand is carried over.
     assert_eq!(
         (after.min_bytes, after.target_bytes, after.max_bytes),
         (64 * MIB, 64 * MIB, 4096 * MIB)

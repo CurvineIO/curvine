@@ -17,7 +17,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use curvine_error::FsError;
 use curvine_model::{
@@ -74,6 +74,10 @@ pub(crate) fn router(service: TransferService<TransferStoreBackend>) -> Router {
         .route(
             "/api/transfer/concurrency",
             get(get_concurrency).put(put_concurrency),
+        )
+        .route(
+            "/api/transfer/concurrency/target",
+            put(put_concurrency_target),
         )
         .with_state(RestState::new(service))
 }
@@ -694,6 +698,29 @@ async fn put_concurrency(
             paused: update.paused,
             min_inflight_bytes: update.min_inflight_bytes,
         })
+        .map(Json)
+        .map_err(ApiError::from_fs)
+}
+
+/// Body of `PUT /api/transfer/concurrency/target`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConcurrencyTargetBody {
+    target_bytes: i64,
+}
+
+/// Debugging aid, not configuration: set the budget the probe is at, once.
+/// Answers like `GET /api/transfer/concurrency`, with the budget as it is
+/// after the change.
+async fn put_concurrency_target(
+    State(state): State<RestState>,
+    body: Bytes,
+) -> ApiResult<Json<TransferConcurrencyResponse>> {
+    let target = serde_json::from_slice::<ConcurrencyTargetBody>(&body)
+        .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))?;
+    state
+        .service
+        .override_concurrency_target(target.target_bytes)
         .map(Json)
         .map_err(ApiError::from_fs)
 }
@@ -1805,6 +1832,8 @@ mod tests {
                 r#"{"max_inflight_bytes": 1048576, "max_connections": 9}"#,
                 "0 < min <= max",
             ),
+            // The budget itself is not a limit; it has a route of its own.
+            (r#"{"target_bytes": 268435456}"#, "unknown field"),
         ];
         for (body, message) in cases {
             let err = put(body).await.unwrap_err();
@@ -1821,5 +1850,54 @@ mod tests {
             (128 * MIB, 128 * MIB, 1024 * MIB)
         );
         assert_eq!(snapshot.max_connections, 0);
+    }
+
+    #[tokio::test]
+    async fn put_concurrency_target_sets_the_budget_and_answers_with_the_status() {
+        let (controller, state) = budget_state();
+        let put = |body: &'static str| {
+            put_concurrency_target(State(state.clone()), Bytes::from_static(body.as_bytes()))
+        };
+
+        let Json(status) = put(r#"{"target_bytes": 268435456}"#).await.unwrap();
+        assert_eq!(status.enabled, Some(true));
+        assert_eq!(status.target_bytes, Some(256 * MIB));
+        let Json(read) = get_concurrency(State(state.clone())).await.unwrap();
+        assert_eq!(read, status);
+
+        let cases = [
+            ("{}", "missing field `target_bytes`"),
+            (
+                r#"{"target_bytes": 536870912, "pin": true}"#,
+                "unknown field",
+            ),
+            (r#"{"target_bytes": "512MB"}"#, "invalid JSON body"),
+            // ControllerConf::default() probes in 64 MiB..64 GiB.
+            (
+                r#"{"target_bytes": 1048576}"#,
+                "outside the budget range 67108864..68719476736 bytes",
+            ),
+        ];
+        for (body, message) in cases {
+            let err = put(body).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(err.message.contains(message), "{body}: {}", err.message);
+        }
+        assert_eq!(
+            controller.snapshot(std::time::Instant::now()).target_bytes,
+            256 * MIB
+        );
+
+        // A service that runs no budget has none to set.
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let without_budget = RestState::new(TransferService::new(store));
+        let err = put_concurrency_target(
+            State(without_budget),
+            Bytes::from_static(br#"{"target_bytes": 268435456}"#),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("is not enabled"), "{}", err.message);
     }
 }

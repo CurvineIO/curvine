@@ -22,7 +22,7 @@
 use curvine_client::unified::{UfsFileSystem, UnifiedFileSystem};
 use curvine_fs_api::{FileSystem, Path, Writer};
 use curvine_model::{MountOptionsBuilder, TransferCommand, TransferKind, TransferState, WriteType};
-use curvine_proto::TransferConcurrencyRequest;
+use curvine_proto::{SetTransferConcurrencyTargetRequest, TransferConcurrencyRequest};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_tests::Testing;
 use curvine_transfer_client::TransferClient;
@@ -241,6 +241,30 @@ fn loads_run_under_the_cluster_wide_budget() {
         assert!(
             impossible.to_string().contains("0 < min <= max"),
             "{impossible}"
+        );
+
+        // The budget itself is set through a request of its own, which
+        // answers with the status.
+        let set_target = |target_bytes| {
+            transfer.set_concurrency_target(SetTransferConcurrencyTargetRequest { target_bytes })
+        };
+        let status = set_target(Some(4 * megabyte))
+            .await
+            .unwrap()
+            .status
+            .unwrap();
+        assert_eq!(status.enabled, Some(true));
+        assert_eq!(status.target_bytes, Some(4 * megabyte));
+        assert_eq!(status.workers, Some(3));
+        let outside = set_target(Some(16 * megabyte)).await.unwrap_err();
+        assert!(
+            outside.to_string().contains("outside the budget range"),
+            "{outside}"
+        );
+        let missing = set_target(None).await.unwrap_err();
+        assert!(
+            missing.to_string().contains("missing target_bytes"),
+            "{missing}"
         );
     });
 }

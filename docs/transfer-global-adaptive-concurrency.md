@@ -62,7 +62,7 @@ A rolling restart briefly shows two services; the conflict only takes effect whe
 
 Embedded transfer is a single service by construction: only the serving master schedules.
 
-The budget is not persisted. After a restart or a master failover the new controller resumes from the quotas workers still hold instead of ramping from the minimum. Limits changed at runtime (the budget range among them) and a pause are not carried over: a restarted service, and a master that starts serving, begin from the configuration file.
+The budget is not persisted. After a restart or a master failover the new controller resumes from the quotas workers still hold instead of ramping from the minimum. Limits changed at runtime (the budget range among them), a pause and a budget set by hand are not carried over: a restarted service, and a master that starts serving, begin from the configuration file.
 
 ## Cluster size
 
@@ -127,6 +127,20 @@ Metrics on the transfer service:
 On each worker: `worker_transfer_quota_bytes`, `worker_transfer_quota_streams` (-1 = no limit), `worker_transfer_quota_sync_failures_total`, next to the existing `worker_load_inflight_*`.
 
 A budget that never moves while `app_limited` windows accumulate is not stuck: something other than the budget is limiting the cluster (few pending tasks, a full worker queue, slow disks), and such windows say nothing about the right budget.
+
+### Debugging
+
+`cv transfer concurrency set-target <BYTES>` sets the budget itself, once, to see what the cluster does at a budget without waiting for the probe to arrive there:
+
+```bash
+cv transfer concurrency set-target 512MB
+```
+
+This is not configuration. Nothing holds the budget at that value and nothing persists it: the probe goes on from it as from a budget it has settled at, so its next down and up test moves it again (after about ten probe windows the budget limited, sooner when goodput drops), and so does a congestion cut, `max_bandwidth` or `min_stream_rate` at any time. To keep the budget at a value, set both ends of `--inflight-bytes-range` to it instead.
+
+The value must be inside the budget range; one outside it is refused, not clamped. Workers receive their new quotas at their next sync and the dispatch gate follows at once. Running tasks are not preempted, so a lower budget takes effect as they finish. While dispatch is paused or blocked by a conflict the budget is set all the same, and dispatch uses it once it resumes. The command fails when the feature is not enabled. The answer is the status `cv transfer concurrency` prints.
+
+On the web port of a standalone transfer service this is `PUT /api/transfer/concurrency/target` with the body `{"target_bytes": 536870912}`.
 
 ## What it does not control
 

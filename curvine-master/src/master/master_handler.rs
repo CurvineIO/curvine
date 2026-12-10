@@ -296,6 +296,7 @@ impl MasterHandler {
                 | RpcCode::RetryTransfer
                 | RpcCode::SyncTransferWorker
                 | RpcCode::TransferConcurrency
+                | RpcCode::SetTransferConcurrencyTarget
         )
     }
 
