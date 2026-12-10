@@ -18,7 +18,7 @@ use clap::Parser;
 use curvine_cli::cmds::FsCommand;
 use curvine_client::unified::UnifiedFileSystem;
 use curvine_core_error::CommonResult;
-use curvine_fs_api::{FileSystem, Path};
+use curvine_fs_api::Path;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_tests::Testing;
 use std::sync::Arc;
