@@ -218,6 +218,24 @@ async fn run_batch_loops(
     }
 }
 
+// The claim already limits the number of files. Poll each on its own task so a
+// blocking store call cannot pause another file's preparation lease timer.
+async fn run_claimed_files(
+    files: impl Iterator<Item = impl std::future::Future<Output = FsResult<()>> + Send + 'static>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    for file in files {
+        tasks.spawn(file);
+    }
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!("batch Load file dispatch failed: {}", err),
+            Err(err) => error!("batch Load file task failed: {}", err),
+        }
+    }
+}
+
 impl<S> TransferScheduler<S>
 where
     S: TransferStore,
@@ -365,37 +383,40 @@ where
                 self.conf.worker_dispatch_concurrency(),
             )
         })?;
-        let busy = !files.is_empty();
-        stream::iter(files)
-            .for_each_concurrent(self.conf.worker_dispatch_concurrency(), |mut file| {
-                let workers = &workers;
-                async move {
-                    if let Some(probe) = file.probe.take() {
-                        if let Err(err) = self.probe_batch_file(batches, &file, probe).await {
-                            warn!("batch Load probe for file {} failed: {}", file.id, err);
-                        }
-                        return;
+        if files.is_empty() {
+            return Ok(false);
+        }
+        let scheduler = Arc::new(self.clone());
+        let workers = Arc::new(workers);
+        run_claimed_files(files.into_iter().map(|mut file| {
+            let scheduler = scheduler.clone();
+            let workers = workers.clone();
+            async move {
+                let batches = scheduler.batch_store()?;
+                if let Some(probe) = file.probe.take() {
+                    if let Err(err) = scheduler.probe_batch_file(batches, &file, probe).await {
+                        warn!("batch Load probe for file {} failed: {}", file.id, err);
                     }
-                    let worker = self.choose_worker(workers);
+                } else {
+                    let worker = scheduler.choose_worker(&workers);
                     let id = file.id;
                     let attempt = file.attempt;
-                    match self.dispatch_batch_file(batches, file, worker).await {
-                        Ok(()) => {}
-                        Err(err) => {
-                            if let Err(store_err) = self
-                                .store_call(|| batches.defer(id, attempt, err.to_string(), false))
-                            {
-                                warn!(
-                                    "could not record failure for batch file {}: {}",
-                                    id, store_err
-                                );
-                            }
+                    if let Err(err) = scheduler.dispatch_batch_file(batches, file, worker).await {
+                        if let Err(store_err) = scheduler
+                            .store_call(|| batches.defer(id, attempt, err.to_string(), false))
+                        {
+                            warn!(
+                                "could not record failure for batch file {}: {}",
+                                id, store_err
+                            );
                         }
                     }
                 }
-            })
-            .await;
-        Ok(busy)
+                Ok(())
+            }
+        }))
+        .await;
+        Ok(true)
     }
 
     async fn probe_batch_file(
@@ -2911,6 +2932,85 @@ mod tests {
                 }
                 tokio::time::timeout(deadline, run).await.unwrap().unwrap();
             }
+        });
+    }
+
+    #[test]
+    fn blocked_file_allows_sibling_to_renew_preparation_lease() {
+        use futures::FutureExt;
+        use tokio::sync::oneshot;
+
+        let scheduler = test_scheduler(Arc::new(MemoryTransferStore::new()));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let lease = Duration::from_millis(300);
+            let deadline = Duration::from_secs(5);
+            let (preparing, started) = oneshot::channel();
+            let (blocked, entered) = oneshot::channel();
+            let (release, gate) = crossbeam::channel::bounded(1);
+            let (renewed, mut renewals) = tokio::sync::mpsc::unbounded_channel();
+            let (finish, finished) = oneshot::channel();
+
+            let sibling = scheduler.clone();
+            let file_b = async move {
+                let prepare = async {
+                    preparing.send(()).unwrap();
+                    finished.await.unwrap();
+                    Ok(Some(()))
+                };
+                prepare_with_lease(prepare, lease, || {
+                    sibling.store_call(|| {
+                        renewed.send(tokio::time::Instant::now()).unwrap();
+                        Ok(true)
+                    })
+                })
+                .await?;
+                Ok(())
+            };
+            let blocking = scheduler.clone();
+            let file_a = async move {
+                started.await.unwrap();
+                blocking.store_call(|| {
+                    blocked.send(tokio::time::Instant::now()).unwrap();
+                    gate.recv_timeout(deadline)
+                        .expect("file A was never released");
+                    Ok(())
+                })
+            };
+            let files = [file_b.left_future(), file_a.right_future()];
+            let dispatch = tokio::spawn(run_claimed_files(files.into_iter()));
+            let blocked_at = tokio::time::timeout(deadline, entered)
+                .await
+                .unwrap()
+                .unwrap();
+            // Keep A blocked beyond the initial lease. Observe renewals on both
+            // sides of that deadline before allowing A's store call to return.
+            tokio::time::timeout(deadline, async {
+                let mut renewed_before_expiry = false;
+                while let Some(at) = renewals.recv().await {
+                    if at < blocked_at {
+                        continue;
+                    }
+                    if at >= blocked_at + lease {
+                        assert!(renewed_before_expiry, "file B missed its first renewal");
+                        return;
+                    }
+                    renewed_before_expiry = true;
+                }
+                panic!("file B stopped renewing while file A was blocked");
+            })
+            .await
+            .expect("file A stalled file B's lease renewal");
+            release.send(()).unwrap();
+            finish.send(()).unwrap();
+            tokio::time::timeout(deadline, dispatch)
+                .await
+                .unwrap()
+                .unwrap();
         });
     }
 
