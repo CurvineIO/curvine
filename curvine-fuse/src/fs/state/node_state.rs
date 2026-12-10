@@ -59,6 +59,19 @@ enum StatProbe {
     Miss { path: Path, snapshot: ProbeSnapshot },
 }
 
+#[derive(Clone, Copy)]
+enum LookupKind {
+    Name,
+    AfterCreate,
+    HardLink { ino: u64, incarnation: u64 },
+}
+
+struct LookupStart {
+    parent_version: u64,
+    kind: LookupKind,
+    probe: LookupProbe,
+}
+
 enum LookupProbe {
     Hit(FileStatus, AttrVersion),
     Miss {
@@ -383,8 +396,8 @@ impl NodeState {
     }
 
     pub async fn lookup_common(&self, parent: u64, name: &str) -> FuseResult<fuse_attr> {
-        let status = self.fs_stat(parent, Some(name)).await?;
-        self.lookup_status(parent, name, &status)
+        self.lookup_named(parent, name, LookupKind::AfterCreate)
+            .await
     }
 
     pub async fn lookup_link(
@@ -393,11 +406,20 @@ impl NodeState {
         name: &str,
         link_id: u64,
     ) -> FuseResult<fuse_attr> {
-        let status = self.fs_stat(parent, Some(name)).await?;
-
-        let mut dir = self.dir_write();
-        let inode = dir.link(link_id, parent, name, status)?;
-        inode.to_attr(&self.conf)
+        let incarnation = self
+            .dir_read()
+            .get_inode_check(link_id, None)?
+            .attr_version
+            .incarnation;
+        self.lookup_named(
+            parent,
+            name,
+            LookupKind::HardLink {
+                ino: link_id,
+                incarnation,
+            },
+        )
+        .await
     }
 
     pub fn get_ino(&self, parent: u64, name: Option<&str>) -> Option<u64> {
@@ -1176,19 +1198,26 @@ impl NodeState {
         parent: u64,
         name: &str,
         alias_id: Option<u64>,
-    ) -> FuseResult<(u64, LookupProbe)> {
+        kind: LookupKind,
+    ) -> FuseResult<LookupStart> {
         let dir = self.dir_read();
         dir.check_deleted_child(parent, Some(name))?;
         let incarnation = dir.get_inode_check(parent, None)?.attr_version.incarnation;
         let child = dir.get_inode(parent, Some(name));
-        if self.enable_meta_cache {
+        // After a namespace mutation, read the backend result even if a directory
+        // scan predating the mutation still has the new name cached as absent.
+        if self.enable_meta_cache && matches!(kind, LookupKind::Name) {
             if let Some(hit) = child
                 .filter(|i| !self.conf.entry_ttl.is_zero() && i.cache_valid(self.meta_cache_ttl))
             {
                 let result = LookupProbe::Hit(hit.status.clone(), hit.attr_version);
                 drop(dir);
                 self.record_status_cache(CACHE_RESULT_HIT);
-                return Ok((incarnation, result));
+                return Ok(LookupStart {
+                    parent_version: incarnation,
+                    kind,
+                    probe: result,
+                });
             }
             self.record_status_cache(CACHE_RESULT_MISS);
             if child.is_none() && dir.dir_scan_valid(parent, self.meta_cache_ttl) {
@@ -1196,12 +1225,25 @@ impl NodeState {
             }
         }
 
+        let alias_id = match kind {
+            LookupKind::HardLink { ino, incarnation } => {
+                if dir.get_inode_check(ino, None)?.attr_version.incarnation != incarnation {
+                    return err_fuse!(libc::ESTALE, "link source {} was replaced", ino);
+                }
+                Some(ino)
+            }
+            _ => alias_id,
+        };
         let probe = LookupProbe::Miss {
             path: dir.get_path_name(parent, name)?,
             child: child.map(|i| i.attr_version),
             alias: alias_id.and_then(|id| dir.get_inode(id, None).map(|i| (id, i.attr_version))),
         };
-        Ok((incarnation, probe))
+        Ok(LookupStart {
+            parent_version: incarnation,
+            kind,
+            probe,
+        })
     }
 
     fn resolve_dot<'a>(&self, ino: u64, name: &'a str) -> FuseResult<DotTarget<'a>> {
@@ -1252,10 +1294,18 @@ impl NodeState {
             return Ok(attr);
         }
 
-        let name = cow_name.as_ref();
+        self.lookup_named(ino, cow_name.as_ref(), LookupKind::Name)
+            .await
+    }
 
-        let (parent_version, probe) = self.probe_lookup(ino, name, None)?;
-        self.lookup_from_probe(ino, name, parent_version, probe, |path| async move {
+    async fn lookup_named(
+        &self,
+        parent: u64,
+        name: &str,
+        kind: LookupKind,
+    ) -> FuseResult<fuse_attr> {
+        let first = self.probe_lookup(parent, name, None, kind)?;
+        self.lookup_from_probe(parent, name, first, |path| async move {
             self.fs.get_status(&path).await
         })
         .await
@@ -1265,21 +1315,25 @@ impl NodeState {
         &self,
         parent: u64,
         name: &str,
-        parent_version: u64,
-        first: LookupProbe,
+        start: LookupStart,
         mut fetch: impl FnMut(Path) -> Fut,
     ) -> FuseResult<fuse_attr> {
         let mut alias_id = None;
-        let mut first = Some(first);
+        let LookupStart {
+            parent_version,
+            kind,
+            probe,
+        } = start;
+        let mut first = Some(probe);
         for _ in 0..3 {
             let probe = if let Some(first) = first.take() {
                 first
             } else {
-                let (current, next) = self.probe_lookup(parent, name, alias_id)?;
-                if current != parent_version {
+                let next = self.probe_lookup(parent, name, alias_id, kind)?;
+                if next.parent_version != parent_version {
                     return err_fuse!(libc::ESTALE, "lookup parent {} was replaced", parent);
                 }
-                next
+                next.probe
             };
             let (status, version) = match probe {
                 LookupProbe::Hit(status, version) => {
@@ -1290,7 +1344,7 @@ impl NodeState {
                 }
                 LookupProbe::Miss { path, child, alias } => {
                     let result = fetch(path.clone()).await;
-                    let dir = self.dir_write();
+                    let mut dir = self.dir_write();
                     if dir.get_inode_check(parent, None)?.attr_version.incarnation != parent_version
                     {
                         return err_fuse!(libc::ESTALE, "lookup parent {} was replaced", parent);
@@ -1300,6 +1354,26 @@ impl NodeState {
                         || dir.get_path_name(parent, name)? != path
                     {
                         continue;
+                    }
+                    if let LookupKind::HardLink { ino, incarnation } = kind {
+                        let source = dir.get_inode_check(ino, None)?;
+                        if source.attr_version.incarnation != incarnation
+                            || dir.get_ino(parent, Some(name)).is_some_and(|id| id != ino)
+                        {
+                            return err_fuse!(
+                                libc::ESTALE,
+                                "hard link {} changed during lookup",
+                                name
+                            );
+                        }
+                        if alias != Some((ino, source.attr_version)) {
+                            continue;
+                        }
+                        let attr = dir.link(ino, parent, name, result?)?.to_attr(&self.conf);
+                        if attr.is_err() {
+                            dir.forget(ino, 1)?;
+                        }
+                        return attr;
                     }
                     let status = result?;
                     // An uncached name may resolve to an already-known hard link.
@@ -1659,6 +1733,52 @@ impl NodeState {
             self.set_master_id(handle.ino(), backend_status.id);
         }
         Ok(handle)
+    }
+
+    /// The reader and its attributes must describe the same local write-close
+    /// generation. Only a successfully validated reader gets a file handle.
+    pub(crate) async fn open_buffered_reader<
+        Fut: std::future::Future<Output = FuseResult<FuseReader>>,
+    >(
+        &self,
+        ino: u64,
+        mut open: impl FnMut(Path) -> Fut,
+    ) -> FuseResult<(Arc<FileHandle>, bool)> {
+        let (mut version, mut path) = {
+            let dir = self.dir_read();
+            (
+                dir.get_inode_check(ino, None)?.attr_version,
+                dir.get_path(ino)?,
+            )
+        };
+        for attempt in 0..3 {
+            let opened = open(path.clone()).await;
+            let (reader, status, keep_cache) = {
+                let mut dir = self.dir_write();
+                let current_path = dir.get_path(ino)?;
+                let inode = dir.get_inode_mut_check(ino, None)?;
+                if inode.attr_version.incarnation != version.incarnation || inode.is_unlinked() {
+                    return err_fuse!(libc::ESTALE, "inode {} was replaced during open", ino);
+                }
+                if inode.attr_version != version || current_path != path {
+                    version = inode.attr_version;
+                    path = current_path;
+                    continue;
+                }
+                let reader = opened?;
+                let mut status = reader.status().clone();
+                status.id = ino as i64;
+                // After a conflict the kernel can still have the previous generation's pages.
+                let keep = attempt == 0 && inode.mtime == status.mtime && inode.len == status.len;
+                inode.update_status(status.clone());
+                (reader, status, keep)
+            };
+            let handle = self
+                .insert_handle_with_writer(ino, Some(Arc::new(reader)), None, status)
+                .await;
+            return Ok((handle, keep_cache));
+        }
+        err_fuse!(libc::EAGAIN, "inode {} changed during open", ino)
     }
 
     pub async fn fs_open(
@@ -2304,9 +2424,9 @@ mod test {
         assert!(
             matches!(
                 state
-                    .probe_lookup(FUSE_ROOT_ID, "name_ttl", None)
+                    .probe_lookup(FUSE_ROOT_ID, "name_ttl", None, super::LookupKind::Name)
                     .unwrap()
-                    .1,
+                    .probe,
                 super::LookupProbe::Miss { .. }
             ),
             "entry_timeout = 0 must not serve names from the userspace cache"
@@ -3436,8 +3556,6 @@ mod test {
     async fn open_close_race_file(
         rt: Arc<AsyncRuntime>,
     ) -> (NodeState, u64, Arc<FileHandle>, FileStatus) {
-        use curvine_fs_api::Writer as _;
-
         crate::FuseMetrics::ensure_init().unwrap();
         let mut conf = ClusterConf::default();
         conf.fuse.enable_meta_cache = Some(true);
@@ -3445,25 +3563,7 @@ mod test {
         // turn a deliberate cache hit into a backend miss via TTL expiry.
         conf.fuse.meta_cache_timeout = Some(DurationUnit::new(3_600_000));
         let state = NodeState::new(UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap()).unwrap();
-        let path = Path::from_str(Utils::temp_file()).unwrap();
-        let local = curvine_fs_api::local::LocalWriter::new(&path, 65536).unwrap();
-        let status = local.status().clone();
-        let ino = state
-            .dir_write()
-            .lookup(FUSE_ROOT_ID, "f", status.clone(), true)
-            .unwrap()
-            .ino;
-        let writer = Arc::new(crate::fs::FuseWriter::new(
-            &state.conf,
-            rt,
-            curvine_client::unified::UnifiedWriter::Local(local),
-        ));
-        state
-            .insert_shared_writer_for_test(ino, writer.clone())
-            .await;
-        let handle = state
-            .insert_handle_with_writer(ino, None, Some(writer.clone()), status.clone())
-            .await;
+        let (ino, handle, status, writer) = state.race_writer(rt).await;
         writer
             .write(0, bytes::Bytes::from(vec![42; 65536]), None)
             .await
@@ -3471,6 +3571,136 @@ mod test {
         writer.flush(None).await.unwrap();
         assert_eq!(status.len, 0);
         (state, ino, handle, status)
+    }
+
+    impl NodeState {
+        pub(crate) async fn race_writer(
+            &self,
+            rt: Arc<AsyncRuntime>,
+        ) -> (u64, Arc<FileHandle>, FileStatus, Arc<crate::fs::FuseWriter>) {
+            use curvine_fs_api::Writer as _;
+            let path = Path::from_str(Utils::temp_file()).unwrap();
+            let local = curvine_fs_api::local::LocalWriter::new(&path, 65536).unwrap();
+            let status = local.status().clone();
+            let ino = self
+                .dir_write()
+                .lookup(FUSE_ROOT_ID, "f", status.clone(), true)
+                .unwrap()
+                .ino;
+            let writer = Arc::new(crate::fs::FuseWriter::new(
+                &self.conf,
+                rt,
+                curvine_client::unified::UnifiedWriter::Local(local),
+            ));
+            self.insert_shared_writer_for_test(ino, writer.clone())
+                .await;
+            let handle = self
+                .insert_handle_with_writer(ino, None, Some(writer.clone()), status.clone())
+                .await;
+            (ino, handle, status, writer)
+        }
+    }
+
+    #[test]
+    fn buffered_open_retries_reader_sampled_before_release() {
+        use crate::raw::fuse_abi::{fuse_in_header, fuse_read_in};
+        use crate::session::{FuseResponse, FuseTask};
+        use curvine_client::unified::UnifiedReader;
+        use curvine_fs_api::local::LocalReader;
+        use curvine_runtime::sync::channel::AsyncChannel;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            let (ino, writing, status, writer) = state.race_writer(rt.clone()).await;
+            let path = Path::from_str(&status.path).unwrap();
+            let make_reader = || {
+                crate::fs::FuseReader::new(
+                    &state.conf,
+                    rt.clone(),
+                    UnifiedReader::Local(LocalReader::new(&path, 65536).unwrap()),
+                )
+            };
+            let calls = std::cell::Cell::new(0);
+            let (handle, keep_cache) = state
+                .open_buffered_reader(ino, |_| async {
+                    let reader = make_reader();
+                    if calls.get() == 0 {
+                        assert_eq!(reader.len(), 0);
+                        writer
+                            .write(0, bytes::Bytes::from(vec![42; 65536]), None)
+                            .await
+                            .unwrap();
+                        state
+                            .release_handle(ino, writing.fh())
+                            .await
+                            .unwrap()
+                            .1
+                            .unwrap();
+                    } else {
+                        assert_eq!(
+                            state.file_handles_len(),
+                            0,
+                            "discarded reader leaked a handle"
+                        );
+                    }
+                    calls.set(calls.get() + 1);
+                    Ok(reader)
+                })
+                .await
+                .unwrap();
+            assert_eq!(calls.get(), 2);
+            assert!(!keep_cache);
+            assert_eq!(state.file_handles_len(), 1);
+            assert_eq!(state.getattr(ino).await.unwrap().size, 65536);
+            let (tx, mut rx) = AsyncChannel::new(1).split();
+            let header = fuse_in_header {
+                nodeid: ino,
+                ..Default::default()
+            };
+            let arg = fuse_read_in {
+                size: 65536,
+                fh: handle.fh(),
+                ..Default::default()
+            };
+            handle
+                .read(
+                    &state,
+                    crate::fs::operator::Read {
+                        header: &header,
+                        arg: &arg,
+                    },
+                    FuseResponse::new_reply(1, tx, false, None),
+                )
+                .await
+                .unwrap();
+            let Some(FuseTask::Reply(data)) = rx.recv().await else {
+                panic!("missing read reply")
+            };
+            let (_, chunks) = data.as_iovec().unwrap();
+            let content: Vec<u8> = chunks[1..].iter().flat_map(|c| c.iter().copied()).collect();
+            assert_eq!(content, vec![42; 65536]);
+            state
+                .release_handle(ino, handle.fh())
+                .await
+                .unwrap()
+                .1
+                .unwrap();
+            // Repeated conflicts return no handle, even if every reader opened successfully.
+            let error = state
+                .open_buffered_reader(ino, |_| async {
+                    let reader = make_reader();
+                    state.writer_closed(ino);
+                    Ok(reader)
+                })
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.errno, libc::EAGAIN);
+            assert_eq!(state.file_handles_len(), 0);
+            std::fs::remove_file(path.path()).unwrap();
+        });
     }
 
     fn pending_probe(state: &NodeState, ino: u64) -> ProbeSnapshot {
@@ -3501,7 +3731,9 @@ mod test {
                 .get_inode_mut_check(ino, None)
                 .unwrap()
                 .invalid_cache();
-            let (parent, probe) = state.probe_lookup(FUSE_ROOT_ID, "f", None).unwrap();
+            let probe = state
+                .probe_lookup(FUSE_ROOT_ID, "f", None, super::LookupKind::Name)
+                .unwrap();
             let refs = state
                 .dir_read()
                 .get_inode_check(ino, None)
@@ -3509,7 +3741,7 @@ mod test {
                 .n_lookup();
             let calls = std::cell::Cell::new(0);
             let reply = state
-                .lookup_from_probe(FUSE_ROOT_ID, "f", parent, probe, |_| async {
+                .lookup_from_probe(FUSE_ROOT_ID, "f", probe, |_| async {
                     // The backend already sampled the old size. Complete RELEASE and
                     // populate the fresh cache before delivering that delayed result.
                     calls.set(calls.get() + 1);
@@ -3545,8 +3777,10 @@ mod test {
                 .get_inode_check(ino, None)
                 .unwrap()
                 .n_lookup();
-            let (parent, probe) = state.probe_lookup(FUSE_ROOT_ID, "f", None).unwrap();
-            assert!(matches!(&probe, super::LookupProbe::Hit(st, _) if st.len == 0));
+            let probe = state
+                .probe_lookup(FUSE_ROOT_ID, "f", None, super::LookupKind::Name)
+                .unwrap();
+            assert!(matches!(&probe.probe, super::LookupProbe::Hit(st, _) if st.len == 0));
             state
                 .release_handle(ino, handle.fh())
                 .await
@@ -3555,7 +3789,7 @@ mod test {
                 .unwrap();
             refresh_from_disk(&state, ino, old);
             let reply = state
-                .lookup_from_probe(FUSE_ROOT_ID, "f", parent, probe, |_| async {
+                .lookup_from_probe(FUSE_ROOT_ID, "f", probe, |_| async {
                     panic!("the retry should use the fresh cached size")
                 })
                 .await
@@ -3634,6 +3868,76 @@ mod test {
         });
     }
 
+    // The master has already created the name. Only the attribute query can be
+    // retried. A concurrent lookup may have installed the new dentry already.
+    #[test]
+    fn post_create_and_link_reject_a_status_sampled_before_close() {
+        use super::LookupKind;
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            for hard_link in [false, true] {
+                let (state, ino, handle, mut old) = open_close_race_file(rt.clone()).await;
+                let name = "new";
+                old.id = ino as i64;
+                let mut fresh = old.clone();
+                fresh.len = 65536;
+                fresh.nlink = if hard_link { 2 } else { 1 };
+                let kind = if hard_link {
+                    LookupKind::HardLink {
+                        ino,
+                        incarnation: state.attr_version(ino).unwrap().incarnation,
+                    }
+                } else {
+                    LookupKind::AfterCreate
+                };
+                state.dir_write().mark_scan_complete(FUSE_ROOT_ID).unwrap();
+                let negative = state.probe_lookup(FUSE_ROOT_ID, name, None, LookupKind::Name);
+                assert!(matches!(negative, Err(e) if e.errno == libc::ENOENT));
+                let first = state.probe_lookup(FUSE_ROOT_ID, name, None, kind).unwrap();
+                let calls = std::cell::Cell::new(0);
+                let attr = state
+                    .lookup_from_probe(FUSE_ROOT_ID, name, first, |_| async {
+                        calls.set(calls.get() + 1);
+                        if calls.get() == 1 {
+                            state
+                                .release_handle(ino, handle.fh())
+                                .await
+                                .unwrap()
+                                .1
+                                .unwrap();
+                            refresh_from_disk(&state, ino, old.clone());
+                            if !hard_link {
+                                // This inode now occupies the name while the old query is in flight.
+                                state
+                                    .dir_write()
+                                    .rename(FUSE_ROOT_ID, "f", FUSE_ROOT_ID, name)
+                                    .unwrap();
+                            }
+                            Ok(old.clone())
+                        } else {
+                            assert_eq!(calls.get(), 2);
+                            assert_eq!(state.getattr(ino).await.unwrap().size, 65536);
+                            Ok(fresh.clone())
+                        }
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(calls.get(), 2);
+                assert_eq!(attr.ino, ino);
+                assert_eq!(attr.size, 65536);
+                assert_eq!(attr.nlink, fresh.nlink);
+                assert_eq!(state.getattr(ino).await.unwrap().size, 65536);
+                let dir = state.dir_read();
+                let inode = dir.get_inode_check(FUSE_ROOT_ID, Some(name)).unwrap();
+                assert_eq!(inode.n_lookup(), 2, "only the successful reply takes a ref");
+                if hard_link {
+                    assert_eq!(inode.ref_ctr, 2);
+                    assert_eq!(dir.get_path(ino).unwrap().path(), "/f");
+                }
+            }
+        });
+    }
+
     #[test]
     fn lookup_of_new_hard_link_revalidates_target_before_taking_a_ref() {
         let rt = Arc::new(AsyncRuntime::single());
@@ -3651,9 +3955,11 @@ mod test {
             let mut old = fresh.clone();
             old.len = 0;
 
-            let (parent, probe) = state.probe_lookup(FUSE_ROOT_ID, "alias", None).unwrap();
+            let probe = state
+                .probe_lookup(FUSE_ROOT_ID, "alias", None, super::LookupKind::Name)
+                .unwrap();
             let error = state
-                .lookup_from_probe(FUSE_ROOT_ID, "alias", parent, probe, |_| async {
+                .lookup_from_probe(FUSE_ROOT_ID, "alias", probe, |_| async {
                     state.writer_closed(ino);
                     Ok(old.clone())
                 })
@@ -3668,10 +3974,12 @@ mod test {
                 assert_eq!(inode.len, 65536);
             }
 
-            let (parent, probe) = state.probe_lookup(FUSE_ROOT_ID, "alias", None).unwrap();
+            let probe = state
+                .probe_lookup(FUSE_ROOT_ID, "alias", None, super::LookupKind::Name)
+                .unwrap();
             let mut replies = [old, fresh].into_iter();
             let attr = state
-                .lookup_from_probe(FUSE_ROOT_ID, "alias", parent, probe, |_| {
+                .lookup_from_probe(FUSE_ROOT_ID, "alias", probe, |_| {
                     std::future::ready(Ok(replies.next().unwrap()))
                 })
                 .await
@@ -3706,7 +4014,9 @@ mod test {
                 .unwrap()
                 .ino;
             let cached = state.getattr_status(ino).await.unwrap();
-            let (parent, lookup) = state.probe_lookup(FUSE_ROOT_ID, "same", None).unwrap();
+            let lookup = state
+                .probe_lookup(FUSE_ROOT_ID, "same", None, super::LookupKind::Name)
+                .unwrap();
             state
                 .dir_write()
                 .get_inode_mut_check(ino, None)
@@ -3739,7 +4049,7 @@ mod test {
             );
             assert_eq!(state.getattr(ino).await.unwrap().size, 0);
             let attr = state
-                .lookup_from_probe(FUSE_ROOT_ID, "same", parent, lookup, |_| async {
+                .lookup_from_probe(FUSE_ROOT_ID, "same", lookup, |_| async {
                     panic!("replacement is already cached")
                 })
                 .await

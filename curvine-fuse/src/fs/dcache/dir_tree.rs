@@ -208,6 +208,29 @@ impl DirTree {
         status: FileStatus,
         bump_kref: bool,
     ) -> FuseResult<&mut Inode> {
+        self.lookup_inner(parent, name, status, bump_kref, true)
+            .map(|(inode, _)| inode)
+    }
+
+    /// Listing batches can be replayed after a writer closes. Materialize a
+    /// missing dentry, but leave existing inode attributes and validity alone.
+    pub(crate) fn lookup_listed(
+        &mut self,
+        parent: u64,
+        name: &str,
+        status: FileStatus,
+    ) -> FuseResult<(&mut Inode, bool)> {
+        self.lookup_inner(parent, name, status, false, false)
+    }
+
+    fn lookup_inner(
+        &mut self,
+        parent: u64,
+        name: &str,
+        status: FileStatus,
+        bump_kref: bool,
+        refresh_existing: bool,
+    ) -> FuseResult<(&mut Inode, bool)> {
         Self::validate_backend_id(status.id)?;
         // Resolve the parent directory before any mutation. `lookup` bumps `n_lookup` for the
         // child, and callers that batch lookups (READDIRPLUS) bail out on the first error: a
@@ -216,6 +239,7 @@ impl DirTree {
         // this function infallible, so a failed lookup does not mutate the tree at all.
         self.get_dir_mut_check(parent)?;
 
+        let mut inserted = false;
         let ino = match self.get_inode_mut(parent, Some(name)) {
             Some(inode) => {
                 // Path A: same (parent, name) dentry already cached.
@@ -230,7 +254,9 @@ impl DirTree {
                 if bump_kref {
                     inode.add_lookup(1);
                 }
-                inode.update_status(status);
+                if refresh_existing {
+                    inode.update_status(status);
+                }
                 inode.ino
             }
 
@@ -257,7 +283,9 @@ impl DirTree {
                             inode.add_lookup(1);
                         }
                         inode.add_ref(1);
-                        inode.update_status(status);
+                        if refresh_existing {
+                            inode.update_status(status);
+                        }
                         inode.parent = parent;
                         inode.name = name.to_owned();
                         ino
@@ -271,6 +299,7 @@ impl DirTree {
                         let n_lookup = if bump_kref { 1 } else { 0 };
                         let inode = Inode::with_status(ino, parent, name, status, n_lookup);
                         self.inodes.insert(ino, inode);
+                        inserted = true;
                         ino
                     }
                 }
@@ -281,7 +310,7 @@ impl DirTree {
         let dir = self.get_dir_mut_check(parent)?;
         dir.add_child(name.to_owned(), ino);
 
-        self.get_inode_mut_check(ino, None)
+        Ok((self.get_inode_mut_check(ino, None)?, inserted))
     }
 
     /// Point `ino`'s canonical `(parent, name)` at another surviving dentry.
@@ -572,14 +601,18 @@ impl DirTree {
         new_name: &str,
         status: FileStatus,
     ) -> FuseResult<&Inode> {
-        let new_dir = self.get_dir_mut_check(new_id)?;
-        new_dir.add_child(new_name.to_string(), old_id);
-
+        // Another LOOKUP may already have materialized this alias after the
+        // backend LINK. It owns its own kernel ref, but shares the dentry ref.
+        let already_linked = self.get_ino(new_id, Some(new_name)) == Some(old_id);
+        self.get_inode_check(old_id, None)?;
+        self.get_dir_mut_check(new_id)?
+            .add_child(new_name.to_string(), old_id);
         let inode = self.get_inode_mut_check(old_id, None)?;
-        inode.add_ref(1);
+        if !already_linked {
+            inode.add_ref(1);
+            inode.add_link(1);
+        }
         inode.add_lookup(1);
-        inode.add_link(1);
-
         inode.update_status(status);
         // Hardlinks share one inode across multiple (parent, name) dentries.
         // Keep the original primary parent/name so get_path / clear_mark_delete
@@ -1422,7 +1455,10 @@ mod test {
         let before = t.get_path(f).unwrap().full_path().to_string();
         let mut link_status = file_st("newfile", f as i64);
         link_status.nlink = 2;
-        t.link(f, 501, "newfile", link_status).unwrap();
+        t.link(f, 501, "newfile", link_status.clone()).unwrap();
+        // A second publication finds the same dentry and takes only a kernel ref.
+        let inode = t.link(f, 501, "newfile", link_status).unwrap();
+        assert_eq!((inode.nlink, inode.ref_ctr, inode.n_lookup()), (2, 2, 3));
         let after = t.get_path(f).unwrap().full_path().to_string();
         assert_eq!(after, before);
         assert!(after.contains("olddir"));
