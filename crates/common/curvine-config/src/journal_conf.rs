@@ -47,6 +47,11 @@ pub struct JournalConf {
     // The queue size is high in concurrency, which has a great impact on metadata performance. It can be set to 0 and use an unbounded queue.
     pub writer_channel_size: usize,
     pub writer_flush_batch_size: u64,
+    // Longest a queued journal record waits before it is proposed to raft.
+    // `writer_commit_timeout_ms` is sized as a small multiple of this window
+    // plus one raft round trip, so raising this window without raising the
+    // commit budget turns healthy commits into false `NotLeaderMaster`
+    // answers.
     pub writer_flush_batch_ms: u64,
 
     // Byte ceiling for one Propose frame. The op-count limit
