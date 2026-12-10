@@ -1036,7 +1036,7 @@ fn postgres_task_summary_requeues_and_cancels_in_bulk() {
         "a failed task without partial data is not requeued"
     );
 
-    store
+    let stale_workers = store
         .cancel_recoverable_tasks(
             &job.job_id,
             job.run_id,
@@ -1052,6 +1052,11 @@ fn postgres_task_summary_requeues_and_cancels_in_bulk() {
             .unwrap()
             .is_empty(),
         "a stale owner must not cancel tasks"
+    );
+    assert_eq!(
+        stale_workers,
+        vec![(13, "s13".to_string())],
+        "a stale owner still has to stop the attempts its workers run"
     );
 
     let workers = store

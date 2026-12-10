@@ -738,6 +738,32 @@ fn select_job_by_id_for_update(
     )
 }
 
+/// Lock the job row and tell whether this lease may still write the job.
+///
+/// Every transaction that locks several task rows of a job takes this lock
+/// first, so that a bulk statement and a batched report, which locks the job
+/// row and then the task rows, cannot deadlock on the task rows.
+fn lock_writable_job(
+    tx: &mut Transaction<'_>,
+    job_id: &str,
+    run_id: i64,
+    owner: &str,
+    lease_epoch: i64,
+    now_ms: i64,
+) -> FsResult<bool> {
+    Ok(tx
+        .query_opt(
+            "select 1 from transfer_jobs
+             where job_id = $1 and run_id = $2 and owner = $3
+               and lease_epoch = $4 and lease_expire_at > $5
+               and state not in (6, 7, 8, 9)
+             for update",
+            &[&job_id, &run_id, &owner, &lease_epoch, &now_ms],
+        )
+        .map_err(postgres_err)?
+        .is_some())
+}
+
 fn select_job_by_request(
     conn: &mut impl GenericClient,
     submitter: &str,
@@ -2043,58 +2069,50 @@ impl TransferStore for PostgresTransferStore {
         let lease_epoch = db_u64(lease_epoch)?;
         let max_retries = i64::try_from(max_retries).unwrap_or(i64::MAX);
         let limit = db_limit(BULK_TASK_PAGE)?;
-        let updated = self
-            .conn()?
-            .execute(
-                "update transfer_tasks t
-                    set state = 1,
-                        result_json = '',
-                        updated_at = $5,
-                        record_json = jsonb_set(
-                            jsonb_set(
+        self.transaction(|tx| {
+            // Locking the job row keeps this statement, which locks a chunk of
+            // task rows, ordered with batched reports and attempt starts.
+            if !lock_writable_job(tx, job_id, run_id, owner, lease_epoch, now_ms)? {
+                return Ok(0);
+            }
+            let updated = tx
+                .execute(
+                    "update transfer_tasks t
+                        set state = 1,
+                            result_json = '',
+                            updated_at = $4,
+                            record_json = jsonb_set(
                                 jsonb_set(
                                     jsonb_set(
-                                        jsonb_set(t.record_json::jsonb,
-                                            '{state}', to_jsonb('Pending'::text)),
-                                        '{retry_count}',
-                                        to_jsonb(coalesce(
-                                            (t.record_json::jsonb->>'retry_count')::bigint, 0)
-                                            + 1)),
-                                    '{updated_at}', to_jsonb($5::bigint)),
-                                '{progress,update_time}', to_jsonb($5::bigint)),
-                            '{progress,message}',
-                            to_jsonb('retrying failed task after receiving '
-                                || coalesce(t.record_json::jsonb->'progress'->>'loaded_size', '0')
-                                || ' bytes'))
-                  from (
-                      select task_id from transfer_tasks
-                       where job_id = $1 and run_id = $2 and state = 4
-                         and coalesce((record_json::jsonb->>'retry_count')::bigint, 0) < $4
-                         and coalesce((record_json::jsonb->'progress'->>'loaded_size')::bigint, 0) > 0
-                       limit $6
-                  ) s
-                 where t.job_id = $1 and t.run_id = $2 and t.task_id = s.task_id
-                   and t.state = 4
-                   and coalesce((t.record_json::jsonb->>'retry_count')::bigint, 0) < $4
-                   and coalesce((t.record_json::jsonb->'progress'->>'loaded_size')::bigint, 0) > 0
-                   and exists (
-                       select 1 from transfer_jobs j
-                        where j.job_id = $1 and j.run_id = $2 and j.owner = $3
-                          and j.lease_epoch = $7 and j.lease_expire_at > $5
-                          and j.state not in (6, 7, 8, 9)
-                   )",
-                &[
-                    &job_id,
-                    &run_id,
-                    &owner,
-                    &max_retries,
-                    &now_ms,
-                    &limit,
-                    &lease_epoch,
-                ],
-            )
-            .map_err(postgres_err)?;
-        Ok(usize::try_from(updated).unwrap_or(usize::MAX))
+                                        jsonb_set(
+                                            jsonb_set(t.record_json::jsonb,
+                                                '{state}', to_jsonb('Pending'::text)),
+                                            '{retry_count}',
+                                            to_jsonb(coalesce(
+                                                (t.record_json::jsonb->>'retry_count')::bigint, 0)
+                                                + 1)),
+                                        '{updated_at}', to_jsonb($4::bigint)),
+                                    '{progress,update_time}', to_jsonb($4::bigint)),
+                                '{progress,message}',
+                                to_jsonb('retrying failed task after receiving '
+                                    || coalesce(t.record_json::jsonb->'progress'->>'loaded_size', '0')
+                                    || ' bytes'))
+                      from (
+                          select task_id from transfer_tasks
+                           where job_id = $1 and run_id = $2 and state = 4
+                             and coalesce((record_json::jsonb->>'retry_count')::bigint, 0) < $3
+                             and coalesce((record_json::jsonb->'progress'->>'loaded_size')::bigint, 0) > 0
+                           limit $5
+                      ) s
+                     where t.job_id = $1 and t.run_id = $2 and t.task_id = s.task_id
+                       and t.state = 4
+                       and coalesce((t.record_json::jsonb->>'retry_count')::bigint, 0) < $3
+                       and coalesce((t.record_json::jsonb->'progress'->>'loaded_size')::bigint, 0) > 0",
+                    &[&job_id, &run_id, &max_retries, &now_ms, &limit],
+                )
+                .map_err(postgres_err)?;
+            Ok(usize::try_from(updated).unwrap_or(usize::MAX))
+        })
     }
 
     fn cancel_recoverable_tasks(
@@ -2109,62 +2127,55 @@ impl TransferStore for PostgresTransferStore {
         let run_id = db_u64(run_id)?;
         let lease_epoch = db_u64(lease_epoch)?;
         let limit = db_limit(BULK_TASK_PAGE)?;
-        let conn = self.conn()?;
-        conn.execute(
-            "update transfer_tasks t
-                set state = 5,
-                    updated_at = $4,
-                    record_json = jsonb_set(
-                        jsonb_set(
-                            jsonb_set(
-                                jsonb_set(t.record_json::jsonb,
-                                    '{state}', to_jsonb('Canceled'::text)),
-                                '{updated_at}', to_jsonb($4::bigint)),
-                            '{progress,update_time}', to_jsonb($4::bigint)),
-                        '{progress,message}', to_jsonb($3::text))
-              from (
-                  select task_id from transfer_tasks
-                   where job_id = $1 and run_id = $2
-                     and (state in (1, 6) or (state = 2 and stale_deadline_at <= $4))
-                   limit $5
-              ) s
-             where t.job_id = $1 and t.run_id = $2 and t.task_id = s.task_id
-               and (t.state in (1, 6)
-                    or (t.state = 2 and t.stale_deadline_at <= $4))
-               and exists (
-                   select 1 from transfer_jobs j
-                    where j.job_id = $1 and j.run_id = $2 and j.owner = $6
-                      and j.lease_epoch = $7 and j.lease_expire_at > $4
-                      and j.state not in (6, 7, 8, 9)
-               )",
-            &[
-                &job_id,
-                &run_id,
-                &message,
-                &now_ms,
-                &limit,
-                &owner,
-                &lease_epoch,
-            ],
-        )
-        .map_err(postgres_err)?;
-        let rows = conn
-            .query(
-                "select distinct worker_id, worker_session_id from transfer_tasks
-                  where job_id = $1 and run_id = $2 and state = 2
-                    and stale_deadline_at > $3 and worker_id <> 0",
-                &[&job_id, &run_id, &now_ms],
-            )
-            .map_err(postgres_err)?;
-        let mut workers = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let worker_id: i64 = row.get(0);
-            let worker_id = u32::try_from(worker_id)
-                .map_err(|_| FsError::common("transfer worker id is out of range"))?;
-            let session: String = row.get(1);
-            workers.push((worker_id, session));
-        }
-        Ok(workers)
+        self.transaction(|tx| {
+            // Locking the job row keeps this statement, which locks a chunk of
+            // task rows, ordered with batched reports and attempt starts.
+            // The worker list below is not gated by the lease: a stale owner
+            // still has to stop the attempts its workers are running.
+            if lock_writable_job(tx, job_id, run_id, owner, lease_epoch, now_ms)? {
+                tx.execute(
+                    "update transfer_tasks t
+                        set state = 5,
+                            updated_at = $4,
+                            record_json = jsonb_set(
+                                jsonb_set(
+                                    jsonb_set(
+                                        jsonb_set(t.record_json::jsonb,
+                                            '{state}', to_jsonb('Canceled'::text)),
+                                        '{updated_at}', to_jsonb($4::bigint)),
+                                    '{progress,update_time}', to_jsonb($4::bigint)),
+                                '{progress,message}', to_jsonb($3::text))
+                      from (
+                          select task_id from transfer_tasks
+                           where job_id = $1 and run_id = $2
+                             and (state in (1, 6) or (state = 2 and stale_deadline_at <= $4))
+                           limit $5
+                      ) s
+                     where t.job_id = $1 and t.run_id = $2 and t.task_id = s.task_id
+                       and (t.state in (1, 6)
+                            or (t.state = 2 and t.stale_deadline_at <= $4))",
+                    &[&job_id, &run_id, &message, &now_ms, &limit],
+                )
+                .map_err(postgres_err)?;
+            }
+            let rows = tx
+                .query(
+                    "select distinct worker_id, worker_session_id from transfer_tasks
+                      where job_id = $1 and run_id = $2 and state = 2
+                        and stale_deadline_at > $3 and worker_id <> 0",
+                    &[&job_id, &run_id, &now_ms],
+                )
+                .map_err(postgres_err)?;
+            let mut workers = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let worker_id: i64 = row.get(0);
+                let worker_id = u32::try_from(worker_id)
+                    .map_err(|_| FsError::common("transfer worker id is out of range"))?;
+                let session: String = row.get(1);
+                workers.push((worker_id, session));
+            }
+            Ok(workers)
+        })
     }
 
     fn start_task_attempt(&self, start: TaskAttemptStart) -> FsResult<bool> {

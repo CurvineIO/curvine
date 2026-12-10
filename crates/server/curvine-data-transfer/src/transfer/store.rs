@@ -371,9 +371,11 @@ pub trait TransferStore: Send + Sync + 'static {
     /// sessions that still hold a live attempt, so the caller can stop them.
     ///
     /// The default walks the task table in pages. A store with a bulk update
-    /// overrides it so the cancel path is one statement per chunk. Either way
-    /// one call may leave recoverable rows behind: the scheduler keeps calling
-    /// until `has_recoverable_tasks` is false.
+    /// overrides it so the cancel path is one transaction per chunk; it takes
+    /// the job row lock first, like every other writer of several task rows,
+    /// so that it cannot deadlock with a batched report. Either way one call
+    /// may leave recoverable rows behind: the scheduler keeps calling until
+    /// `has_recoverable_tasks` is false.
     fn cancel_recoverable_tasks(
         &self,
         job_id: &str,
