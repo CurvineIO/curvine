@@ -29,8 +29,18 @@ async fn mv(fs: &UnifiedFileSystem, src: &str, dst: &str) -> CommonResult<()> {
         .await
 }
 
+// The debug-build future of this scenario is larger than the default 2 MiB test stack.
 #[test]
 fn mv_moves_into_an_existing_directory() -> CommonResult<()> {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(mv_scenarios)
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+fn mv_scenarios() -> CommonResult<()> {
     let testing = Testing::builder().workers(1).build()?;
     let _cluster = testing.start_cluster()?;
     let rt = Arc::new(Runtime::new("cli-mv-test", 2, 2));
@@ -69,6 +79,23 @@ fn mv_moves_into_an_existing_directory() -> CommonResult<()> {
         let msg = mv(&fs, "/cli-mv/same.log", "/cli-mv/same.log").await;
         assert!(msg.unwrap_err().to_string().contains("same path"));
         assert_eq!(cv.read_string(&p("/cli-mv/same.log")?).await?, "same");
+
+        // A trailing slash on a file source is an error, as with mv(1); the file stays put.
+        cv.write_string(&p("/cli-mv/a/g.log")?, "g").await?;
+        cv.mkdir(&p("/cli-mv/dir2")?, true).await?;
+        let msg = mv(&fs, "/cli-mv/a/g.log/", "/cli-mv/dir2").await;
+        assert!(msg.unwrap_err().to_string().contains("Not a directory"));
+        assert_eq!(cv.read_string(&p("/cli-mv/a/g.log")?).await?, "g");
+        assert!(!cv.exists(&p("/cli-mv/dir2/g.log")?).await?);
+
+        // A directory source with a trailing slash still moves into the directory.
+        cv.write_string(&p("/cli-mv/sub/s")?, "s").await?;
+        mv(&fs, "/cli-mv/sub/", "/cli-mv/dir2").await?;
+        assert_eq!(cv.read_string(&p("/cli-mv/dir2/sub/s")?).await?, "s");
+
+        // A trailing slash on the destination is unchanged.
+        mv(&fs, "/cli-mv/a/g.log", "/cli-mv/dir2/").await?;
+        assert_eq!(cv.read_string(&p("/cli-mv/dir2/g.log")?).await?, "g");
         Ok(())
     })
 }

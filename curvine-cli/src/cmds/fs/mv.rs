@@ -21,18 +21,22 @@ impl MvCommand {
     pub async fn execute(&self, client: UnifiedFileSystem) -> CommonResult<()> {
         match self {
             MvCommand::Mv {
-                source,
+                source: src_arg,
                 destination,
             } => {
-                let source = CurvineURI::new(source)?;
+                let source = CurvineURI::new(src_arg)?;
                 let destination = CurvineURI::new(destination)?;
 
                 if !source.is_cv() || !destination.is_cv() {
                     return Err("Source and destination must both be curvine URIs".into());
                 }
-                if let Err(e) = client.get_status(&source).await {
-                    return Err(format!("Cannot access source '{}': {}", source, e).into());
-                }
+                let src_status = match client.get_status(&source).await {
+                    Ok(status) => status,
+                    Err(e) => {
+                        return Err(format!("Cannot access source '{}': {}", source, e).into())
+                    }
+                };
+                source_slash_check(src_arg, &source, src_status.is_dir)?;
                 let lookup = client.get_status(&destination).await.map(|s| s.is_dir);
                 let is_dir = dest_is_dir(&destination, lookup)?;
                 let target = resolve_target(&source, &destination, is_dir)?;
@@ -65,6 +69,15 @@ fn resolve_target(src: &CurvineURI, dst: &CurvineURI, is_dir: bool) -> CommonRes
     }
     // `CurvineURI` collapses the `//` this makes when `dst` is a root.
     CurvineURI::new(format!("{}/{}", dst.full_path(), src.name()))
+}
+
+/// A trailing slash on the source asserts a directory, as in mv(1); the path
+/// normalisation would otherwise drop it. A bare root has no slash to check.
+fn source_slash_check(raw: &str, src: &CurvineURI, is_dir: bool) -> CommonResult<()> {
+    if raw.ends_with('/') && !src.is_root() && !is_dir {
+        return Err(format!("Cannot move '{}': Not a directory", raw).into());
+    }
+    Ok(())
 }
 
 /// A plain rename that reports `false` moved nothing, so it must not look like success.
@@ -166,5 +179,22 @@ mod tests {
         assert!(err.contains("same path"), "{err}");
         let err = rename_outcome(false, &a, &b).unwrap_err().to_string();
         assert!(err.contains("was not moved"), "{err}");
+    }
+
+    #[test]
+    fn source_slash_check_cases() {
+        let check = |raw: &str, is_dir: bool| {
+            let src = CurvineURI::new(raw).unwrap();
+            source_slash_check(raw, &src, is_dir)
+        };
+        for raw in ["/a/f/", "cv://ns/a/f/", "/a/f//"] {
+            let err = check(raw, false).unwrap_err().to_string();
+            assert!(err.contains("Not a directory"), "{raw}: {err}");
+            assert!(check(raw, true).is_ok(), "{raw} as a directory");
+        }
+        assert!(check("/a/f", false).is_ok());
+        for raw in ["/", "cv:///", "cv://ns/"] {
+            assert!(check(raw, true).is_ok(), "{raw}");
+        }
     }
 }
