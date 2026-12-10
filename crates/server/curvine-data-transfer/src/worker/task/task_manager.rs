@@ -1568,7 +1568,7 @@ mod tests {
     };
     use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
 
     #[test]
@@ -1732,6 +1732,8 @@ mod tests {
     /// A resync-kind plugin whose tasks all copy data, or all do not.
     struct ResyncTestPlugin {
         copies_data: bool,
+        /// The context of the task an executor was last built for.
+        built_for: Arc<Mutex<Option<Arc<TaskContext>>>>,
     }
 
     impl JobPlugin for ResyncTestPlugin {
@@ -1753,9 +1755,10 @@ mod tests {
 
         fn create_executor(
             &self,
-            _task: Arc<TaskContext>,
+            task: Arc<TaskContext>,
             _reporter: ProgressReporter,
         ) -> FsResult<Box<dyn JobExecutor>> {
+            *self.built_for.lock().unwrap() = Some(task);
             ok_factory()
         }
     }
@@ -1770,7 +1773,13 @@ mod tests {
         let conf = ClusterConf::default();
         let mut manager = TaskManager::with_rt(rt, &conf, "session").unwrap();
         let mut registry = JobRegistry::new();
-        registry.register(ResyncTestPlugin { copies_data }).unwrap();
+        let built_for = Arc::new(Mutex::new(None));
+        registry
+            .register(ResyncTestPlugin {
+                copies_data,
+                built_for: built_for.clone(),
+            })
+            .unwrap();
         manager.registry = Arc::new(registry);
         let admission = Arc::new(ManagedAdmission::new(i64::MAX, false));
         manager.inflight_gate = Some(admission.bytes.clone());
@@ -1784,7 +1793,9 @@ mod tests {
         manager
             .submit_task_with_kind(TransferKind::Resync, submitted)
             .unwrap();
-        let context = manager.tasks.map().get("task").unwrap().value().clone();
+        // Not looked up in the task map: a task that copies nothing may
+        // have run to its end and left the map by now.
+        let context = built_for.lock().unwrap().clone().unwrap();
         (manager, admission, context)
     }
 
