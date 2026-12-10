@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::{BlockChecksum, ChecksumBuilder};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use curvine_core_error::{err_box, try_err};
 use curvine_io::DataSlice;
 use curvine_io::{BlockIO, IOError, IOResult, LocalFile};
@@ -233,7 +233,7 @@ impl BlockWriteContext {
 
 struct VerifiedReadCache {
     start: u64,
-    data: BytesMut,
+    data: Bytes,
 }
 
 /// Block-relative read session produced by layout.
@@ -350,6 +350,11 @@ impl BlockReadContext {
         self.block_pos
     }
 
+    #[cfg(test)]
+    fn device_pos(&self) -> i64 {
+        self.device.pos()
+    }
+
     pub fn seek_to(&mut self, block_off: i64) -> IOResult<()> {
         if block_off < 0 || block_off > self.block_size {
             return err_box!(
@@ -447,21 +452,31 @@ impl BlockReadContext {
     /// Read `len` physical bytes at `block_pos`, verified chunk by chunk.
     ///
     /// The read is widened to the enclosing chunk boundaries, every chunk is
-    /// checked, and only then is the requested range sliced out, so mutated
-    /// bytes are never returned. The device is left at `block_pos + len`.
+    /// checked, and only then is the requested range sliced out. Bytes mutated
+    /// after a chunk was verified are not re-read while that chunk stays
+    /// cached, so the guarantee is scoped to the lifetime of verified chunks in
+    /// this session. The device is left at `block_pos + len` on every path,
+    /// including cache hits.
     fn read_verified(&mut self, len: i64) -> IOResult<DataSlice> {
         let Some(checksum) = self.checksum.as_ref() else {
             return err_box!("block {} has no checksum attached", self.device.path());
         };
         let start = self.block_pos as u64;
         let end = start + len as u64;
-        if let Some(cache) = self.verified_cache.as_ref() {
+        if let Some(hit) = self.verified_cache.as_ref().and_then(|cache| {
             let cache_end = cache.start + cache.data.len() as u64;
-            if start >= cache.start && end <= cache_end {
-                let lo = (start - cache.start) as usize;
-                let hi = (end - cache.start) as usize;
-                return Ok(DataSlice::buffer(BytesMut::from(&cache.data[lo..hi])));
-            }
+            (start >= cache.start && end <= cache_end).then(|| {
+                cache
+                    .data
+                    .slice((start - cache.start) as usize..(end - cache.start) as usize)
+            })
+        }) {
+            // The cached bytes satisfied the read, but the cursor must still
+            // describe the next logical byte: read_ahead and the seek-free
+            // path rely on `device.pos() == device_base + block_pos`.
+            self.device
+                .seek(absolute_offset(self.device_base, end as i64)?)?;
+            return Ok(DataSlice::Bytes(hit));
         }
         let chunks = checksum.chunks_for_range(start, len as u64);
         let (Some(first), Some(last)) = (
@@ -514,13 +529,13 @@ impl BlockReadContext {
         }
 
         let head = (start - first.start) as usize;
-        let mut wanted = BytesMut::from(&buf[head..]);
-        wanted.truncate(len as usize);
+        let cached = buf.freeze();
+        let wanted = cached.slice(head..head + len as usize);
         self.verified_cache = Some(VerifiedReadCache {
             start: first.start,
-            data: buf,
+            data: cached,
         });
-        Ok(DataSlice::Buffer(wanted))
+        Ok(DataSlice::Bytes(wanted))
     }
 
     pub fn supports_send_file(&self) -> bool {
@@ -813,6 +828,22 @@ mod tests {
     }
 
     #[test]
+    fn verified_cache_hit_keeps_device_position_in_sync() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let data = b"0123456789abcdef";
+        let (path, mut ctx) = verified_reader(data, data.len() as i64, 0)?;
+
+        // The first read misses and fills the cache; the second is a hit.
+        assert_eq!(slice_bytes(&ctx.read_region(false, 1)?), b"0");
+        assert_eq!(ctx.device_pos(), ctx.block_pos());
+        assert_eq!(slice_bytes(&ctx.read_region(false, 3)?), b"123");
+        assert_eq!(ctx.device_pos(), ctx.block_pos());
+
+        let _ = remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
     fn verified_read_rejects_flipped_byte() -> Result<(), Box<dyn std::error::Error>> {
         let data = b"0123456789abcdef";
         let (path, mut ctx) = verified_reader(data, data.len() as i64, 0)?;
@@ -880,6 +911,7 @@ mod tests {
         let device = shared_read_device(&path)?;
         let mut ctx = BlockReadContext::new(device, 4, 10, 5)?.with_checksum(checksum)?;
         assert_eq!(slice_bytes(&ctx.read_region(false, 5)?), b"56789");
+        assert_eq!(ctx.device_pos(), 4 + ctx.block_pos());
 
         let _ = remove_file(&path);
         Ok(())
