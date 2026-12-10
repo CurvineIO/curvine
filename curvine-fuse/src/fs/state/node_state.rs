@@ -59,6 +59,15 @@ enum StatProbe {
     Miss { path: Path, snapshot: ProbeSnapshot },
 }
 
+enum LookupProbe {
+    Hit(FileStatus, AttrVersion),
+    Miss {
+        path: Path,
+        child: Option<AttrVersion>,
+        alias: Option<(u64, AttrVersion)>,
+    },
+}
+
 struct DotTarget<'a> {
     ino: u64,
     name: Cow<'a, str>,
@@ -296,18 +305,26 @@ impl NodeState {
     ) -> FuseResult<fuse_attr> {
         let record = is_real_lookup && metrics_enabled;
 
-        let caller_status = status.clone();
-        let mut dir = self.dir_write();
+        let (status, _) =
+            self.materialize_lookup(self.dir_write(), parent, name, status.clone(), true, record)?;
+        FuseUtils::status_to_attr(&self.conf, &status)
+    }
+
+    fn materialize_lookup(
+        &self,
+        mut dir: DirTreeWriteGuard<'_>,
+        parent: u64,
+        name: &str,
+        status: FileStatus,
+        take_ref: bool,
+        record: bool,
+    ) -> FuseResult<(FileStatus, AttrVersion)> {
         let cache_hit = record && dir.get_inode(parent, Some(name)).is_some();
         let before = dir.inode_lens();
-        let status = dir
-            .lookup(parent, name, caller_status, true)?
-            .status
-            .clone();
+        let inode = dir.lookup(parent, name, status, take_ref)?;
+        let result = (inode.status.clone(), inode.attr_version);
         let after = dir.inode_lens();
         drop(dir);
-
-        let attr = FuseUtils::status_to_attr(&self.conf, &status)?;
 
         for _ in 0..after.saturating_sub(before) {
             FuseMetrics::with(|m| {
@@ -323,7 +340,7 @@ impl NodeState {
             };
             FuseMetrics::with(|m| m.record_node_cache_lookup(result));
         }
-        Ok(attr)
+        Ok(result)
     }
 
     /// Max inodes removed per dcache write-lock hold during `clear`.
@@ -1154,42 +1171,37 @@ impl NodeState {
         }
     }
 
-    fn get_cached_status(
+    fn probe_lookup(
         &self,
-        ino: u64,
-        name: Option<&str>,
-        add_lookup: bool,
-    ) -> FuseResult<Option<FileStatus>> {
-        if !self.enable_meta_cache {
-            self.dir_read().check_deleted_child(ino, name)?;
-            return Ok(None);
+        parent: u64,
+        name: &str,
+        alias_id: Option<u64>,
+    ) -> FuseResult<(u64, LookupProbe)> {
+        let dir = self.dir_read();
+        dir.check_deleted_child(parent, Some(name))?;
+        let incarnation = dir.get_inode_check(parent, None)?.attr_version.incarnation;
+        let child = dir.get_inode(parent, Some(name));
+        if self.enable_meta_cache {
+            if let Some(hit) = child
+                .filter(|i| !self.conf.entry_ttl.is_zero() && i.cache_valid(self.meta_cache_ttl))
+            {
+                let result = LookupProbe::Hit(hit.status.clone(), hit.attr_version);
+                drop(dir);
+                self.record_status_cache(CACHE_RESULT_HIT);
+                return Ok((incarnation, result));
+            }
+            self.record_status_cache(CACHE_RESULT_MISS);
+            if child.is_none() && dir.dir_scan_valid(parent, self.meta_cache_ttl) {
+                return err_fuse!(libc::ENOENT, "inode {} {} not found", parent, name);
+            }
         }
 
-        let status = {
-            let dir = self.dir_read();
-            dir.check_deleted_child(ino, name)?;
-
-            let inode = if add_lookup {
-                if self.conf.entry_ttl.is_zero() {
-                    None
-                } else {
-                    dir.lookup_valid_inode(ino, name, self.meta_cache_ttl)
-                }
-            } else {
-                dir.get_valid_inode(ino, name, self.meta_cache_ttl)
-            };
-            inode.map(|inode| inode.status.clone())
+        let probe = LookupProbe::Miss {
+            path: dir.get_path_name(parent, name)?,
+            child: child.map(|i| i.attr_version),
+            alias: alias_id.and_then(|id| dir.get_inode(id, None).map(|i| (id, i.attr_version))),
         };
-
-        // Hit/miss recorded the moment the cache read resolves (before any backend
-        // fetch), so a backend error/ENOENT after a miss stays in the denominator.
-        self.record_status_cache(if status.is_some() {
-            CACHE_RESULT_HIT
-        } else {
-            CACHE_RESULT_MISS
-        });
-
-        Ok(status)
+        Ok((incarnation, probe))
     }
 
     fn resolve_dot<'a>(&self, ino: u64, name: &'a str) -> FuseResult<DotTarget<'a>> {
@@ -1242,31 +1254,102 @@ impl NodeState {
 
         let name = cow_name.as_ref();
 
-        if let Some(status) = self.get_cached_status(ino, Some(name), true)? {
-            if self.conf.metrics_enabled {
-                FuseMetrics::with(|m| m.record_node_cache_lookup(CACHE_RESULT_HIT));
-            }
-            return FuseUtils::status_to_attr(&self.conf, &status);
-        }
+        let (parent_version, probe) = self.probe_lookup(ino, name, None)?;
+        self.lookup_from_probe(ino, name, parent_version, probe, |path| async move {
+            self.fs.get_status(&path).await
+        })
+        .await
+    }
 
-        let path = {
+    async fn lookup_from_probe<Fut: std::future::Future<Output = FsResult<FileStatus>>>(
+        &self,
+        parent: u64,
+        name: &str,
+        parent_version: u64,
+        first: LookupProbe,
+        mut fetch: impl FnMut(Path) -> Fut,
+    ) -> FuseResult<fuse_attr> {
+        let mut alias_id = None;
+        let mut first = Some(first);
+        for _ in 0..3 {
+            let probe = if let Some(first) = first.take() {
+                first
+            } else {
+                let (current, next) = self.probe_lookup(parent, name, alias_id)?;
+                if current != parent_version {
+                    return err_fuse!(libc::ESTALE, "lookup parent {} was replaced", parent);
+                }
+                next
+            };
+            let (status, version) = match probe {
+                LookupProbe::Hit(status, version) => {
+                    if self.conf.metrics_enabled {
+                        FuseMetrics::with(|m| m.record_node_cache_lookup(CACHE_RESULT_HIT));
+                    }
+                    (status, version)
+                }
+                LookupProbe::Miss { path, child, alias } => {
+                    let result = fetch(path.clone()).await;
+                    let dir = self.dir_write();
+                    if dir.get_inode_check(parent, None)?.attr_version.incarnation != parent_version
+                    {
+                        return err_fuse!(libc::ESTALE, "lookup parent {} was replaced", parent);
+                    }
+                    dir.check_deleted_child(parent, Some(name))?;
+                    if dir.get_inode(parent, Some(name)).map(|i| i.attr_version) != child
+                        || dir.get_path_name(parent, name)? != path
+                    {
+                        continue;
+                    }
+                    let status = result?;
+                    // An uncached name may resolve to an already-known hard link.
+                    // Re-fetch with that inode's version before updating it.
+                    if child.is_none() && status.id > FUSE_ROOT_ID as i64 {
+                        let id = status.id as u64;
+                        if let Some(existing) = dir.get_inode(id, None) {
+                            if alias != Some((id, existing.attr_version)) {
+                                alias_id = Some(id);
+                                continue;
+                            }
+                        } else if alias.is_some_and(|(old, _)| old == id) {
+                            continue;
+                        }
+                    }
+                    let found = self.materialize_lookup(
+                        dir,
+                        parent,
+                        name,
+                        status,
+                        false,
+                        self.conf.metrics_enabled,
+                    )?;
+                    self.record_status_put();
+                    found
+                }
+            };
+
+            let mut attr = FuseUtils::status_to_attr(&self.conf, &status)?;
+            self.update_writer_len(&mut attr).await;
             let dir = self.dir_read();
-
-            if self.enable_meta_cache && dir.dir_scan_valid(ino, self.meta_cache_ttl) {
-                return err_fuse!(libc::ENOENT, "inode {} {} not found", ino, name);
+            dir.check_deleted_child(parent, Some(name))?;
+            if dir.get_inode_check(parent, None)?.attr_version.incarnation != parent_version {
+                return err_fuse!(libc::ESTALE, "lookup parent {} was replaced", parent);
             }
-
-            dir.get_path_name(ino, name)?
-        };
-
-        let status = self.fs.get_status(&path).await?;
-        // Real FUSE Lookup path: record `node_cache_total{operation=lookup}` via the
-        // existing `do_lookup_recorded` hit/miss machinery (is_real_lookup=true).
-        let attr = self.do_lookup_recorded(ino, name, &status, true, self.conf.metrics_enabled)?;
-        if self.enable_meta_cache {
-            self.record_status_cache(CACHE_RESULT_PUT);
+            if let Some(inode) = dir
+                .get_inode(parent, Some(name))
+                .filter(|i| i.attr_version == version)
+            {
+                // The kernel only sends FORGET for a delivered positive entry.
+                inode.add_lookup(1);
+                return Ok(attr);
+            }
         }
-        Ok(attr)
+        err_fuse!(
+            libc::EAGAIN,
+            "entry {}/{} changed during lookup",
+            parent,
+            name
+        )
     }
 
     /// Build the kernel attr for `ino` from a master status.
@@ -2219,17 +2302,20 @@ mod test {
         }
 
         assert!(
-            state
-                .get_cached_status(FUSE_ROOT_ID, Some("name_ttl"), true)
-                .unwrap()
-                .is_none(),
+            matches!(
+                state
+                    .probe_lookup(FUSE_ROOT_ID, "name_ttl", None)
+                    .unwrap()
+                    .1,
+                super::LookupProbe::Miss { .. }
+            ),
             "entry_timeout = 0 must not serve names from the userspace cache"
         );
         assert!(
-            state
-                .get_cached_status(FUSE_ROOT_ID, Some("name_ttl"), false)
-                .unwrap()
-                .is_some(),
+            matches!(
+                state.probe_status(FUSE_ROOT_ID, Some("name_ttl")).unwrap(),
+                super::StatProbe::Hit(..)
+            ),
             "the attr copy stays cached for getattr"
         );
     }
@@ -2259,8 +2345,12 @@ mod test {
             for _ in 0..threads {
                 s.spawn(|| {
                     for _ in 0..per_thread {
-                        let hit = state.get_cached_status(FUSE_ROOT_ID, Some("f"), true);
-                        assert!(hit.unwrap().is_some());
+                        assert_eq!(
+                            futures::executor::block_on(state.fs_lookup(FUSE_ROOT_ID, "f"))
+                                .unwrap()
+                                .ino,
+                            ino
+                        );
                     }
                 });
             }
@@ -2300,8 +2390,8 @@ mod test {
         );
         assert_eq!(
             state
-                .get_cached_status(FUSE_ROOT_ID, None, false)
-                .unwrap()
+                .dir_read()
+                .get_valid_inode(FUSE_ROOT_ID, None, state.meta_cache_ttl)
                 .unwrap()
                 .nlink,
             3
@@ -2309,8 +2399,8 @@ mod test {
 
         state.invalid_cache(FUSE_ROOT_ID, None, crate::fuse_metrics::INVAL_REASON_RMDIR);
         assert!(state
-            .get_cached_status(FUSE_ROOT_ID, None, false)
-            .unwrap()
+            .dir_read()
+            .get_valid_inode(FUSE_ROOT_ID, None, state.meta_cache_ttl)
             .is_none());
     }
 
@@ -3351,6 +3441,9 @@ mod test {
         crate::FuseMetrics::ensure_init().unwrap();
         let mut conf = ClusterConf::default();
         conf.fuse.enable_meta_cache = Some(true);
+        // These tests control invalidation explicitly; a slow runner must not
+        // turn a deliberate cache hit into a backend miss via TTL expiry.
+        conf.fuse.meta_cache_timeout = Some(DurationUnit::new(3_600_000));
         let state = NodeState::new(UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap()).unwrap();
         let path = Path::from_str(Utils::temp_file()).unwrap();
         let local = curvine_fs_api::local::LocalWriter::new(&path, 65536).unwrap();
@@ -3396,6 +3489,84 @@ mod test {
             .finish_guarded_stat(ino, pending_probe(state, ino), Ok(status))
             .unwrap();
         std::fs::remove_file(path.path()).unwrap();
+    }
+
+    #[test]
+    fn lookup_retries_delayed_fill_without_overwriting_size_or_taking_an_extra_ref() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, ino, handle, old) = open_close_race_file(rt.clone()).await;
+            state
+                .dir_write()
+                .get_inode_mut_check(ino, None)
+                .unwrap()
+                .invalid_cache();
+            let (parent, probe) = state.probe_lookup(FUSE_ROOT_ID, "f", None).unwrap();
+            let refs = state
+                .dir_read()
+                .get_inode_check(ino, None)
+                .unwrap()
+                .n_lookup();
+            let calls = std::cell::Cell::new(0);
+            let reply = state
+                .lookup_from_probe(FUSE_ROOT_ID, "f", parent, probe, |_| async {
+                    // The backend already sampled the old size. Complete RELEASE and
+                    // populate the fresh cache before delivering that delayed result.
+                    calls.set(calls.get() + 1);
+                    assert_eq!(calls.get(), 1);
+                    state
+                        .release_handle(ino, handle.fh())
+                        .await
+                        .unwrap()
+                        .1
+                        .unwrap();
+                    refresh_from_disk(&state, ino, old.clone());
+                    Ok(old.clone())
+                })
+                .await
+                .unwrap();
+            assert_eq!(calls.get(), 1);
+            assert_eq!(reply.size, 65536);
+            assert_eq!(state.getattr(ino).await.unwrap().size, 65536);
+            let dir = state.dir_read();
+            let inode = dir.get_inode_check(ino, None).unwrap();
+            assert_eq!(inode.len, 65536);
+            assert_eq!(inode.n_lookup(), refs + 1);
+        });
+    }
+
+    #[test]
+    fn lookup_rechecks_cache_hit_after_last_release_and_takes_one_ref() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, ino, handle, old) = open_close_race_file(rt.clone()).await;
+            let refs = state
+                .dir_read()
+                .get_inode_check(ino, None)
+                .unwrap()
+                .n_lookup();
+            let (parent, probe) = state.probe_lookup(FUSE_ROOT_ID, "f", None).unwrap();
+            assert!(matches!(&probe, super::LookupProbe::Hit(st, _) if st.len == 0));
+            state
+                .release_handle(ino, handle.fh())
+                .await
+                .unwrap()
+                .1
+                .unwrap();
+            refresh_from_disk(&state, ino, old);
+            let reply = state
+                .lookup_from_probe(FUSE_ROOT_ID, "f", parent, probe, |_| async {
+                    panic!("the retry should use the fresh cached size")
+                })
+                .await
+                .unwrap();
+            assert_eq!(reply.size, 65536);
+            assert_eq!(state.getattr(ino).await.unwrap().size, 65536);
+            let dir = state.dir_read();
+            let inode = dir.get_inode_check(ino, None).unwrap();
+            assert_eq!(inode.len, 65536);
+            assert_eq!(inode.n_lookup(), refs + 1);
+        });
     }
 
     #[test]
@@ -3464,6 +3635,61 @@ mod test {
     }
 
     #[test]
+    fn lookup_of_new_hard_link_revalidates_target_before_taking_a_ref() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let conf = ClusterConf::default();
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap()).unwrap();
+            let mut fresh = FileStatus::with_name(52, "f".to_string(), false);
+            fresh.len = 65536;
+            let ino = state
+                .dir_write()
+                .lookup(FUSE_ROOT_ID, "f", fresh.clone(), true)
+                .unwrap()
+                .ino;
+            let mut old = fresh.clone();
+            old.len = 0;
+
+            let (parent, probe) = state.probe_lookup(FUSE_ROOT_ID, "alias", None).unwrap();
+            let error = state
+                .lookup_from_probe(FUSE_ROOT_ID, "alias", parent, probe, |_| async {
+                    state.writer_closed(ino);
+                    Ok(old.clone())
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.errno, libc::EAGAIN);
+            {
+                let dir = state.dir_read();
+                assert!(dir.get_inode(FUSE_ROOT_ID, Some("alias")).is_none());
+                let inode = dir.get_inode_check(ino, None).unwrap();
+                assert_eq!(inode.n_lookup(), 1);
+                assert_eq!(inode.len, 65536);
+            }
+
+            let (parent, probe) = state.probe_lookup(FUSE_ROOT_ID, "alias", None).unwrap();
+            let mut replies = [old, fresh].into_iter();
+            let attr = state
+                .lookup_from_probe(FUSE_ROOT_ID, "alias", parent, probe, |_| {
+                    std::future::ready(Ok(replies.next().unwrap()))
+                })
+                .await
+                .unwrap();
+            assert_eq!(attr.ino, ino);
+            assert_eq!(attr.size, 65536);
+            assert_eq!(
+                state
+                    .dir_read()
+                    .get_inode_check(ino, None)
+                    .unwrap()
+                    .n_lookup(),
+                2
+            );
+        });
+    }
+
+    #[test]
     fn getattr_rejects_recycled_nodeid_even_with_same_name_and_link_count() {
         let rt = Arc::new(AsyncRuntime::single());
         rt.block_on(async {
@@ -3480,6 +3706,7 @@ mod test {
                 .unwrap()
                 .ino;
             let cached = state.getattr_status(ino).await.unwrap();
+            let (parent, lookup) = state.probe_lookup(FUSE_ROOT_ID, "same", None).unwrap();
             state
                 .dir_write()
                 .get_inode_mut_check(ino, None)
@@ -3511,6 +3738,21 @@ mod test {
                 libc::ESTALE
             );
             assert_eq!(state.getattr(ino).await.unwrap().size, 0);
+            let attr = state
+                .lookup_from_probe(FUSE_ROOT_ID, "same", parent, lookup, |_| async {
+                    panic!("replacement is already cached")
+                })
+                .await
+                .unwrap();
+            assert_eq!(attr.size, 0);
+            assert_eq!(
+                state
+                    .dir_read()
+                    .get_inode_check(ino, None)
+                    .unwrap()
+                    .n_lookup(),
+                2
+            );
         });
     }
 

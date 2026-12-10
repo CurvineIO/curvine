@@ -1307,10 +1307,7 @@ impl fs::FileSystem for CurvineFileSystem {
 
         let res = self.state.fs_lookup(op.header.nodeid, name).await;
         let entry = match res {
-            Ok(mut attr) => {
-                self.state.update_writer_len(&mut attr).await;
-                FuseUtils::create_entry_out(&self.conf, attr)
-            }
+            Ok(attr) => FuseUtils::create_entry_out(&self.conf, attr),
 
             Err(e) if e.errno == libc::ENOENT && !self.conf.negative_ttl.is_zero() => {
                 self.record_negative_entry();
