@@ -1826,12 +1826,39 @@ mod tests {
             batch.commit()?;
         }
 
-        let (_, _restored) = store.create_tree()?;
-        // get_file_counts() returns (dir_count, file_count)
-        let (dir_count, file_count) = store.get_file_counts();
+        let (_, restored) = store.create_tree()?;
 
-        assert_eq!(file_count, (num_dirs * files_per_dir) as i64);
-        assert_eq!(dir_count, num_dirs as i64);
+        // create_tree ends by publishing the restored totals through
+        // FileSystemStats, which is what the overview endpoint reports
+        // (router_handler.rs). The counters are instance-local since #2888
+        // (`6c6209c6`), so this reads only this store's numbers.
+        assert_eq!(
+            store.get_file_counts(),
+            (num_dirs as i64, (num_dirs * files_per_dir) as i64)
+        );
+
+        // The same totals counted from the tree. This also fails when a restore
+        // drops one directory edge and duplicates another, which a count alone
+        // cannot see.
+        let mut names: Vec<String> = restored
+            .children()
+            .into_iter()
+            .map(|c| c.name().to_string())
+            .collect();
+        names.sort();
+        let mut expected_dirs: Vec<String> = (0..num_dirs).map(|i| format!("d{}", i)).collect();
+        expected_dirs.sort();
+        assert_eq!(names, expected_dirs);
+
+        for dir in restored.children() {
+            assert!(dir.is_dir(), "{} should be a directory", dir.name());
+            assert_eq!(dir.children().len(), files_per_dir as usize);
+            assert!(
+                dir.children().iter().all(|child| child.is_file()),
+                "{} should hold files only",
+                dir.name()
+            );
+        }
 
         Ok(())
     }
@@ -1912,7 +1939,9 @@ mod tests {
             .map(|c| (c.name(), c.id()))
             .collect();
         assert_eq!(children, vec![("a", 6001), ("b", 6001), ("p", 6002)]);
+        // create_tree publishes the restored totals; instance-local since #2888.
         assert_eq!(store.get_file_counts(), (0, 3));
+        assert!(restored.children().iter().all(|child| child.is_file()));
         assert_eq!(store.get_ttl_bucket_list().total_inodes(), 1);
 
         Ok(())
@@ -1955,7 +1984,19 @@ mod tests {
             assert_eq!(files, vec!["f0", "f1", "f2"], "under {}", dir.name());
             assert!(dir.get_child("f1").is_some());
         }
+        // create_tree publishes the restored totals; instance-local since #2888.
         assert_eq!(store.get_file_counts(), (300, 900));
+
+        // And the same counts taken from the tree itself.
+        assert_eq!(restored.children().len(), 300);
+        assert_eq!(
+            restored
+                .children()
+                .iter()
+                .map(|dir| dir.children().len())
+                .sum::<usize>(),
+            900
+        );
         // Every file carries a TTL; directories do not.
         assert_eq!(store.get_ttl_bucket_list().total_inodes(), 900);
 
