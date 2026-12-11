@@ -752,7 +752,14 @@ impl WorkerManager {
             .filter(move |worker| worker.address.hostname == host)
     }
 
-    // Offline hosts fall back to lost entries, then to "-,<host>,<status>" in the same shape.
+    // Entries for every worker of the host, registered first then lost, then
+    // the placeholder "-,<host>,<status>" when the host has neither. Both
+    // forms carry three comma-separated fields; normal entries put "host:port"
+    // in field 2, while the placeholder puts the bare hostname there because
+    // the port is omitted. Lost entries are chained rather than used as a
+    // fallback because add/remove mark hosts through `host_workers_mut`, which
+    // covers both maps: a lost entry whose status just changed must appear in
+    // the response.
     fn host_dcm_entries(&self, host: &str, status: WorkerStatus) -> Vec<String> {
         let on_host = |worker: &&WorkerInfo| worker.address.hostname == host;
         let mut res: Vec<String> = self
@@ -761,16 +768,14 @@ impl WorkerManager {
             .values()
             .filter(on_host)
             .map(|worker| worker.simple_string())
+            .chain(
+                self.worker_map
+                    .lost_workers
+                    .values()
+                    .filter(on_host)
+                    .map(|worker| worker.simple_string()),
+            )
             .collect();
-        if res.is_empty() {
-            res = self
-                .worker_map
-                .lost_workers
-                .values()
-                .filter(on_host)
-                .map(|worker| worker.simple_string())
-                .collect();
-        }
         if res.is_empty() {
             res.push(format!("-,{},{:?}", host, status));
         }
@@ -1910,6 +1915,31 @@ mod tests {
         manager
             .choose_worker(ChooseContext::with_num(1, 128 << 20, vec![]))
             .unwrap();
+    }
+
+    #[test]
+    fn dcm_entries_include_lost_and_registered_workers_of_one_host() {
+        let mut manager = robin_manager();
+        send_heartbeat(&mut manager, HeartbeatStatus::Running, host_addr(1, "a"));
+        // A different port keeps the second worker from evicting the first as a
+        // stale endpoint of the same host.
+        let mut second = host_addr(2, "a");
+        second.rpc_port = 8998;
+        send_heartbeat(&mut manager, HeartbeatStatus::Running, second);
+        manager.remove_expired_worker(2).unwrap();
+
+        let mut added = manager.add_dcm(vec!["a".to_string()]);
+        added.sort();
+        assert_eq!(
+            added,
+            vec!["1,a:8997,Decommission", "2,a:8998,Decommission"]
+        );
+        assert_eq!(manager.get_dcm(), added);
+
+        let mut removed = manager.remove_dcm(vec!["a".to_string()]);
+        removed.sort();
+        assert_eq!(removed, vec!["1,a:8997,Live", "2,a:8998,Live"]);
+        assert!(manager.get_dcm().is_empty());
     }
 
     #[test]
