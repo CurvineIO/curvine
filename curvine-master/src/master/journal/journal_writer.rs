@@ -15,7 +15,7 @@
 #![allow(clippy::result_large_err)]
 
 use crate::master::journal::*;
-use crate::master::meta::inode::{InodeDir, InodeFile, InodePath};
+use crate::master::meta::inode::{InodeFile, InodePath};
 use crate::master::meta::FsDir;
 use crate::master::{Master, MasterMetrics};
 use curvine_config::JournalConf;
@@ -238,12 +238,14 @@ impl JournalWriter {
         LocalTime::mills().saturating_sub(self.last_snapshot_ms.get())
     }
 
-    pub fn log_mkdir(&self, fs_dir: &FsDir, path: impl AsRef<str>, dir: &InodeDir) -> FsResult<()> {
+    pub fn log_mkdir(&self, fs_dir: &FsDir, inp: &InodePath) -> FsResult<()> {
         let entry = MkdirEntry {
             op_id: fs_dir.next_op_id(),
             rpc_id: 0,
-            path: path.as_ref().to_string(),
-            dir: dir.clone(),
+            // Recursive mkdir may have only resolved an intermediate directory.
+            // Journal that directory after attachment, including its parent ID.
+            path: inp.get_valid_parent_path(),
+            dir: inp.clone_last_dir()?,
         };
         self.send(fs_dir, JournalEntry::Mkdir(entry))
     }
@@ -604,6 +606,47 @@ mod tests {
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .collect()
+    }
+
+    #[test]
+    fn mkdir_journal_records_attached_parent_for_each_created_directory() -> FsResult<()> {
+        let mut conf = test_conf("mkdir_journal_parent");
+        conf.journal.snapshot_entries = 0;
+        conf.journal.writer_channel_size = 16;
+        let writer = Arc::new(build_writer(&conf)?);
+        let mut fs_dir = build_fs_dir(&conf, writer.clone())?;
+
+        for (path, recursive, expected_paths) in [
+            ("/cache", false, vec!["/cache"]),
+            ("/cache/p", false, vec!["/cache/p"]),
+            (
+                "/cache/p/a/b/c",
+                true,
+                vec!["/cache/p/a", "/cache/p/a/b", "/cache/p/a/b/c"],
+            ),
+        ] {
+            let inp = InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store)?;
+            fs_dir.mkdir(inp, curvine_model::MkdirOpts::with_create(recursive))?;
+            let batch = JournalBatch {
+                seq_id: 1,
+                batch: writer.take_entries(),
+            };
+            let decoded = JournalBatch::decode(&batch.encode()?)?;
+            assert_eq!(decoded.batch.len(), expected_paths.len());
+            for (entry, expected_path) in decoded.batch.iter().zip(expected_paths) {
+                let JournalEntry::Mkdir(entry) = entry else {
+                    panic!("expected mkdir, got {entry:?}");
+                };
+                assert_eq!(entry.path, expected_path);
+                let inp = InodePath::resolve(fs_dir.root_ptr(), expected_path, &fs_dir.store)?;
+                let child = inp.get_last_inode().unwrap();
+                let parent = inp.get_inode(-2).unwrap();
+                assert_eq!(entry.dir.id, child.id());
+                assert_eq!(entry.dir.parent_id, parent.id(), "{expected_path}");
+                assert_eq!(entry.dir.parent_id, child.as_dir_ref()?.parent_id);
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -623,3 +623,10 @@ jobs:
       - name: Cluster-wide transfer concurrency end-to-end test
         run: |
           cargo test -p curvine-tests --features fault-injection --test transfer_concurrency_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
+
+      # The only end-to-end proof of `cv fs mv` into a directory. It reuses the
+      # replication step's feature set so only one small test binary is linked;
+      # the fault hooks stay dormant because this test arms none.
+      - name: CLI mv into-directory tests
+        run: |
+          cargo test -p curvine-tests --features fault-injection --test cli_mv_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
