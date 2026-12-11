@@ -1395,7 +1395,7 @@ fn snapshot_payload_restores_the_ufs_backlog_on_the_receiver() {
             }],
         }),
         fsm_state: FsmState {
-            applied: applied.clone(),
+            applied,
             ufs_applied: AppliedIndex {
                 term: 1,
                 index: 4,
@@ -1791,7 +1791,7 @@ fn reported_peer_snapshot_is_registered_from_a_local_copy() {
         &source,
         2,
         FsmState {
-            applied: applied.clone(),
+            applied,
             ufs_applied: applied,
         },
     )
@@ -1862,7 +1862,7 @@ fn reported_peer_snapshot_is_registered_from_a_local_copy() {
         &source2,
         2,
         FsmState {
-            applied: applied20.clone(),
+            applied: applied20,
             ufs_applied: applied20,
         },
     )
