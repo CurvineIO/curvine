@@ -26,3 +26,6 @@ pub use self::backend_handle::BackendHandle;
 
 mod dir_tree_lock;
 pub use self::dir_tree_lock::{DirTreeLock, DirTreeReadGuard, DirTreeWriteGuard};
+
+#[cfg(test)]
+mod reader_release_tests;
