@@ -33,7 +33,7 @@ Congestion does not wait for a probe window. Every two sync intervals the contro
 
 Retries are counted by the OpenDAL-based UFS adapters (S3, OSS and the like), and only on mounts that cross the shared egress. Adapters that are not built on OpenDAL (HDFS, OSS-HDFS, COSN) do not report them, so on those the budget follows goodput alone.
 
-All of these are **best effort**. Quotas move between workers without a handshake and running tasks are never preempted, so the cluster can exceed a limit for about one sync interval, or, when a limit drops or the shares change, for as long as the tasks that were already running.
+All of these are **best effort**. Quotas move between workers without a handshake and running tasks are never preempted, so the cluster can exceed a limit for about one sync interval, or, when a limit drops or the shares change, for as long as the tasks that were already running. How far it is over is reported: `in flight over quota` of `cv transfer concurrency` and `transfer_concurrency_bytes{kind="overshoot"}` are what workers have in flight above their quotas.
 
 ## Configuration
 
@@ -121,7 +121,7 @@ Metrics on the transfer service:
 
 | Metric | Meaning |
 |---|---|
-| `transfer_concurrency_bytes{kind}` | `target` (the budget), `granted`, `used` (in flight), `queued` (on workers), `horizon` (dispatch allowance) |
+| `transfer_concurrency_bytes{kind}` | `target` (the budget), `granted`, `used` (in flight), `overshoot` (in flight above the quotas the workers apply, summed over the workers from their latest reports: tasks that were running when a quota was lowered), `queued` (on workers), `horizon` (dispatch allowance) |
 | `transfer_concurrency_streams{kind}` | `used` requests in flight; `cap` in force, -1 when unlimited |
 | `transfer_concurrency_goodput_bytes_per_sec` | goodput of the last probe window |
 | `transfer_concurrency_workers` | workers in the ledger |

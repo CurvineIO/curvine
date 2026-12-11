@@ -99,6 +99,13 @@ impl ConcurrencyController {
         Ok(())
     }
 
+    /// `overshoot_bytes` is how far the cluster is over its budget because
+    /// running tasks are never preempted: for each worker, what its latest
+    /// report had in flight (the peak since the report before) above the
+    /// quota it was applying, summed. A worker under its quota does not
+    /// offset one over it: what it leaves unused may run elsewhere. The
+    /// reports are up to a sync interval apart, so this is an upper estimate
+    /// of what was over at one instant.
     pub fn snapshot(&self, now: Instant) -> ControllerSnapshot {
         let state = self.state.lock();
         let (_, horizon) = state.outstanding_and_horizon();
@@ -132,6 +139,14 @@ impl ConcurrencyController {
             congestion_cuts: state.congestion_cuts,
             congestion_errors: state.congestion_errors,
             dispatch_blocked_budget: state.dispatch_blocked_budget,
+            overshoot_bytes: state
+                .workers
+                .values()
+                .map(|w| {
+                    let in_flight = w.usage.peak_bytes.max(w.usage.used_bytes);
+                    in_flight.saturating_sub(w.usage.quota_bytes).max(0)
+                })
+                .fold(0i64, i64::saturating_add),
         }
     }
 }

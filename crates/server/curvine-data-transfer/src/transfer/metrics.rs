@@ -275,7 +275,7 @@ impl TransferMetrics {
             .map_err(|err| FsError::common(err.to_string()))?,
             concurrency_bytes: m::new_gauge_vec(
                 "transfer_concurrency_bytes",
-                "Cluster-wide in-flight byte budget: target, granted to workers, in flight (used), queued on workers, and the dispatch horizon",
+                "Cluster-wide in-flight byte budget: target, granted to workers, in flight (used), in flight above the workers' quotas (overshoot), queued on workers, and the dispatch horizon",
                 &["kind"],
             )
             .map_err(|err| FsError::common(err.to_string()))?,
@@ -362,6 +362,7 @@ impl TransferMetrics {
             ("target", snapshot.target_bytes),
             ("granted", snapshot.granted_bytes),
             ("used", snapshot.used_bytes),
+            ("overshoot", snapshot.overshoot_bytes),
             ("queued", snapshot.queued_bytes),
             ("horizon", snapshot.horizon_bytes),
         ] {

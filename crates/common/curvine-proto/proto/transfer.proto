@@ -356,6 +356,11 @@ message TransferConcurrencyResponse {
   optional uint64 congestion_cuts = 24;
   optional uint64 congestion_errors = 25;
   optional uint64 dispatch_blocked_budget = 26;
+  // Bytes in flight above the quotas the workers apply, summed over the
+  // workers: tasks that were running when their worker's quota was lowered.
+  // From each worker's latest report, so an upper estimate of one instant.
+  // Not set by a service that predates the field.
+  optional int64 overshoot_bytes = 27;
 }
 
 // Debugging aid, not configuration: replace the budget the probe has arrived

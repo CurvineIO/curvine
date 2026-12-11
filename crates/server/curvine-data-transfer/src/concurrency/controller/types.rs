@@ -229,4 +229,7 @@ pub struct ControllerSnapshot {
     pub congestion_cuts: u64,
     pub congestion_errors: u64,
     pub dispatch_blocked_budget: u64,
+    /// In flight above the quotas the workers apply, summed over the workers;
+    /// see [`super::ConcurrencyController::snapshot`].
+    pub overshoot_bytes: i64,
 }

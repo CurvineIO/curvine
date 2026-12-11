@@ -571,6 +571,14 @@ fn concurrency_table(enabled: bool, status: &TransferConcurrencyResponse) -> Str
             ),
         ),
         ("in flight", bytes(status.used_bytes)),
+        (
+            "in flight over quota",
+            match status.overshoot_bytes {
+                Some(value) => bytes_to_string(value),
+                // A service that predates the field.
+                None => "-".to_string(),
+            },
+        ),
         ("queued on workers", bytes(status.queued_bytes)),
         ("goodput", rate(status.goodput_bytes_per_sec)),
         ("max_bandwidth", rate(status.max_bandwidth)),
@@ -1153,6 +1161,31 @@ mod tests {
         let json = render_concurrency(OutputFormat::Json, &answer(Some(false))).unwrap();
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(json["enabled"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn the_overshoot_of_a_service_that_does_not_report_it_is_unknown_not_zero() {
+        let value = |overshoot_bytes| {
+            let table = concurrency_table(
+                true,
+                &TransferConcurrencyResponse {
+                    enabled: Some(true),
+                    overshoot_bytes,
+                    ..Default::default()
+                },
+            );
+            let row = table
+                .lines()
+                .find(|line| line.contains("in flight over quota"))
+                .unwrap_or_else(|| panic!("no overshoot row in\n{table}"));
+            row.replace("in flight over quota", "")
+                .replace('|', "")
+                .trim()
+                .to_string()
+        };
+        assert_eq!(value(Some(48 << 20)), "48.0MB");
+        assert_eq!(value(Some(0)), "0.0B");
+        assert_eq!(value(None), "-");
     }
 
     fn concurrency(args: &[&str]) -> Result<TransferConcurrencyCommand, clap::Error> {
