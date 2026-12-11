@@ -15,6 +15,7 @@
 use serde::{Deserialize, Serialize};
 
 mod inode;
+pub(crate) use self::inode::AttrVersion;
 pub use self::inode::Inode;
 
 mod dir_entry;
