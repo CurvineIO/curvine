@@ -246,3 +246,24 @@ fn bounds_batches_by_path_bytes_as_well_as_inodes() {
     let outcome = purger(&fs).purge_entry(&entry).unwrap().unwrap();
     assert_eq!(outcome.batches, 1);
 }
+
+#[test]
+fn a_failed_resolve_fails_the_purge_instead_of_counting_it_missing() {
+    let _serial = TEST_LOCK.lock().unwrap();
+    let fs = trash_fs("resolve-fail", 8, 0);
+    let entry = trash_tree(&fs, "/victim", 1, 3);
+
+    // Any resolver error - a store I/O failure in production, a path that
+    // cannot be resolved here - must surface as a purge failure. Treating it
+    // as Missing would report the entry purged and never retry it.
+    purger(&fs)
+        .purge_entry("victim")
+        .expect_err("a resolver error must fail the purge, not read as Missing");
+    assert!(fs.exists(&entry).unwrap());
+    assert_eq!(fs.list_trash().unwrap().len(), 1);
+
+    // The entry stays available for a later retry.
+    let outcome = purger(&fs).purge_entry(&entry).unwrap().unwrap();
+    assert_eq!(outcome.inodes, 3);
+    assert!(!fs.exists(&entry).unwrap());
+}

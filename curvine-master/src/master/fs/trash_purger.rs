@@ -307,10 +307,15 @@ impl TrashPurger {
         after: Option<&str>,
         limit: usize,
     ) -> FsResult<ChildPage> {
-        let inp = match InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store) {
-            Ok(inp) => inp,
-            Err(_) => return Ok(ChildPage::Missing),
-        };
+        // A store failure must fail the purge so it retries later; reporting
+        // Missing would count the entry as purged while it still exists.
+        let inp = InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store)?;
+        // A genuine miss resolves to the deepest existing ancestor, so only a
+        // fully resolved path may be listed: listing the truncated one would
+        // emit the siblings of the vanished target.
+        if !inp.is_full() {
+            return Ok(ChildPage::Missing);
+        }
         let Some(inode) = inp.get_last_inode() else {
             return Ok(ChildPage::Missing);
         };
