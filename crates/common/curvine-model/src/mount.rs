@@ -601,6 +601,13 @@ pub fn is_sensitive_config_key(key: &str) -> bool {
         return false;
     }
 
+    // Static data endpoint headers and query parameters are whatever authenticates the read
+    // (`authorization`, `cookie`, a `token` or `Signature` parameter). Their names are free-form,
+    // so no pattern can tell a credential from a label: the two namespaces are masked wholesale.
+    if key.starts_with("ufs.data_endpoint.header.") || key.starts_with("ufs.data_endpoint.query.") {
+        return true;
+    }
+
     key.contains("credential")
         || key.contains("secret")
         || key.contains("token")
@@ -962,6 +969,12 @@ mod tests {
             "gcs.service_account",
             "azure.account_key",
             "fs.adapter.api_key",
+            "ufs.data_endpoint.cloudfront.private_key",
+            "ufs.data_endpoint.header.authorization",
+            "ufs.data_endpoint.header.Cookie",
+            "ufs.data_endpoint.header.x-cache-tag",
+            "ufs.data_endpoint.query.Signature",
+            "ufs.data_endpoint.query.key",
         ] {
             assert!(is_sensitive_config_key(key), "{key} must be masked");
         }
@@ -977,6 +990,13 @@ mod tests {
             "s3.credentials.disable_config_load",
             "s3.credentials.disable_ec2_metadata",
             "s3.endpoint_url",
+            // The rest of the data endpoint group describes where reads go, not how they
+            // authenticate.
+            "ufs.data_endpoint",
+            "ufs.data_endpoint.mode",
+            "ufs.data_endpoint.sign",
+            "ufs.data_endpoint.cloudfront.key_pair_id",
+            "ufs.data_endpoint.cloudfront.expire_seconds",
         ] {
             assert!(!is_sensitive_config_key(key), "{key} must not be masked");
         }
