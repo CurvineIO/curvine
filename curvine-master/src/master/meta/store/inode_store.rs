@@ -1826,12 +1826,19 @@ mod tests {
             batch.commit()?;
         }
 
-        let (_, _restored) = store.create_tree()?;
-        // get_file_counts() returns (dir_count, file_count)
-        let (dir_count, file_count) = store.get_file_counts();
-
-        assert_eq!(file_count, (num_dirs * files_per_dir) as i64);
-        assert_eq!(dir_count, num_dirs as i64);
+        let (_, restored) = store.create_tree()?;
+        // get_file_counts() reads the process-global MasterMetrics gauges, which
+        // any other test in this binary overwrites, so count the restored tree.
+        assert_eq!(restored.children().len(), num_dirs as usize);
+        for dir in restored.children() {
+            assert!(dir.is_dir(), "{} should be a directory", dir.name());
+            assert_eq!(dir.children().len(), files_per_dir as usize);
+            assert!(
+                dir.children().iter().all(|child| child.is_file()),
+                "{} should hold files only",
+                dir.name()
+            );
+        }
 
         Ok(())
     }
@@ -1912,7 +1919,9 @@ mod tests {
             .map(|c| (c.name(), c.id()))
             .collect();
         assert_eq!(children, vec![("a", 6001), ("b", 6001), ("p", 6002)]);
-        assert_eq!(store.get_file_counts(), (0, 3));
+        // The three edges are files. The old count came from the shared gauges,
+        // which another test in this binary can overwrite mid-run.
+        assert!(restored.children().iter().all(|child| child.is_file()));
         assert_eq!(store.get_ttl_bucket_list().total_inodes(), 1);
 
         Ok(())
@@ -1955,7 +1964,17 @@ mod tests {
             assert_eq!(files, vec!["f0", "f1", "f2"], "under {}", dir.name());
             assert!(dir.get_child("f1").is_some());
         }
-        assert_eq!(store.get_file_counts(), (300, 900));
+        // 300 dirs x 3 files, counted from the restored tree because
+        // get_file_counts() reads gauges every test in this binary shares.
+        assert_eq!(restored.children().len(), 300);
+        assert_eq!(
+            restored
+                .children()
+                .iter()
+                .map(|dir| dir.children().len())
+                .sum::<usize>(),
+            900
+        );
         // Every file carries a TTL; directories do not.
         assert_eq!(store.get_ttl_bucket_list().total_inodes(), 900);
 
@@ -2059,17 +2078,24 @@ mod tests {
         );
 
         let start = std::time::Instant::now();
-        let (last_inode_id, _root) = store.create_tree()?;
+        let (last_inode_id, restored) = store.create_tree()?;
         let elapsed_ms = start.elapsed().as_millis();
 
-        let (dir_count, file_count) = store.get_file_counts();
+        // Counted from the restored tree: get_file_counts() reads process-global
+        // gauges that parallel tests in this binary also write.
+        let dir_count = restored.children().len();
+        let file_count: usize = restored
+            .children()
+            .iter()
+            .map(|dir| dir.children().len())
+            .sum();
         println!(
             "bench: create_tree total={} ms, last_inode_id={}, dir_count={}, file_count={}",
             elapsed_ms, last_inode_id, dir_count, file_count
         );
 
-        assert_eq!(file_count, (num_dirs * files_per_dir) as i64);
-        assert_eq!(dir_count, num_dirs as i64);
+        assert_eq!(file_count, (num_dirs * files_per_dir) as usize);
+        assert_eq!(dir_count, num_dirs as usize);
 
         // Assert total < 10 seconds for ~100K inodes.
         assert!(
