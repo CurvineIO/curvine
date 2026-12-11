@@ -183,7 +183,10 @@ last replica is gone has no source and is not repaired.
 The cost is worker-to-worker traffic after a worker loss. A worker that stays
 away longer than `worker_lost_interval` has its blocks copied elsewhere, so
 keep planned restarts shorter than that or raise the interval for the
-maintenance window. With `false` a lost replica is never replenished.
+maintenance window. Whether the surplus replicas are removed when that worker
+comes back with its blocks has not been verified; assume they keep occupying
+cache space until the files are freed or expire. With `false` a lost replica
+is never replenished.
 
 ## Transfer jobs (`[transfer]`)
 
