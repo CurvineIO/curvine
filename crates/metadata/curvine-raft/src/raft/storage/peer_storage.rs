@@ -16,7 +16,10 @@ use crate::conf::JournalConf;
 use crate::proto::raft::{FsmState, SnapshotData};
 use crate::raft::snapshot::{SnapshotFetcher, SnapshotState};
 use crate::raft::storage::{AppStorage, ApplyMsg, LogStorage};
-use crate::raft::{LibRaftResult, RaftClient, RaftError, RaftResult};
+use crate::raft::{
+    LibRaftResult, RaftClient, RaftError, RaftResult, RaftUtils, OWED_ENTRIES_FILE,
+    OWED_ENTRIES_PAGE,
+};
 use curvine_core_error::err_box;
 use curvine_runtime::common::{FileUtils, TimeSpent};
 use curvine_runtime::runtime::{GroupExecutor, JobCtl, JobState, RpcRuntime, Runtime};
@@ -341,6 +344,13 @@ where
                     Err(e)
                 };
             }
+            // The snapshot's checkpoint is at `applied`, but the UFS replayer
+            // still owes `(ufs_applied, applied]`. A remote receiver never had
+            // those entries, so the snapshot carries them; restore them below
+            // `first_index` before the application state is installed. The
+            // snapshot is registered by now and a failed job stops the node,
+            // so a range that cannot be restored is reported, not returned.
+            ps.restore_owed_entries(&data)?;
             crate::fault_point! {
                 sync,
                 name: "raft.snapshot.install.after_log_apply",
@@ -372,6 +382,176 @@ where
         };
 
         self.spawn_job(job, job_ctl)
+    }
+
+    /// Whether the local log already holds the contiguous `(from, to]` range a
+    /// snapshot owes. Pages the probe so an empty log does not allocate the
+    /// whole backlog just to discover it is missing.
+    fn local_owed_range_is_readable(&self, from: u64, to: u64) -> RaftResult<bool> {
+        let mut low = from + 1;
+        while low <= to {
+            let high = (low + OWED_ENTRIES_PAGE as u64).min(to + 1);
+            let entries = self.scan_entries(low, high)?;
+            let contiguous = entries.len() as u64 == high - low
+                && entries
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, entry)| entry.index == low + offset as u64);
+            if !contiguous {
+                return Ok(false);
+            }
+            low = high;
+        }
+        Ok(true)
+    }
+
+    /// Write `entries` below `first_index` unless the log store already holds
+    /// exactly them. An entry is identified by (index, term), so a member
+    /// reinstalling its own snapshot (every restart and every step-down) only
+    /// reads the range instead of rewriting the whole UFS backlog.
+    ///
+    /// The check cannot be an index probe: a member is sent a snapshot because
+    /// its log stops matching the leader's below the leader's first index,
+    /// which is at most `applied + 1`. Such a member never holds the committed
+    /// entry at `applied`; whatever it has up to there is a stale tail the
+    /// payload has to replace.
+    fn put_covered_entries_unless_held(&self, entries: &[Entry]) -> RaftResult<()> {
+        let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+            return Ok(());
+        };
+        let same = match self.scan_entries(first.index, last.index + 1) {
+            Ok(held) => {
+                held.len() == entries.len()
+                    && held
+                        .iter()
+                        .zip(entries)
+                        .all(|(held, owed)| held.index == owed.index && held.term == owed.term)
+            }
+            // A range that cannot be read is not held: write the page, as an
+            // install without this check would.
+            Err(_) => false,
+        };
+        if same {
+            return Ok(());
+        }
+        self.log_store.put_covered_entries(entries)
+    }
+
+    /// Copy `(owed_from, owed_to]` from the snapshot payload in `dir` into the
+    /// log store. Returns why the payload could not supply the whole range, if
+    /// it could not; the pages read before that point stay restored, so UFS
+    /// replay still gets the prefix. `Err` is a log store failure.
+    fn restore_owed_payload(
+        &self,
+        dir: &str,
+        owed_from: u64,
+        owed_to: u64,
+    ) -> RaftResult<Option<String>> {
+        let mut restored = owed_from;
+        let mut store_error = None;
+        let read = RaftUtils::read_owed_entries(dir, |entries| {
+            let mut next = restored + 1;
+            for entry in entries {
+                if entry.index != next || entry.index > owed_to {
+                    return err_box!(
+                        "index {} where {} was expected in a range ending at {}",
+                        entry.index,
+                        next,
+                        owed_to
+                    );
+                }
+                next += 1;
+            }
+            if let Err(e) = self.put_covered_entries_unless_held(entries) {
+                store_error = Some(e);
+                return err_box!("the log store failed");
+            }
+            restored = next - 1;
+            Ok(())
+        });
+        if let Some(e) = store_error {
+            return Err(e);
+        }
+
+        Ok(match read {
+            Err(e) => Some(format!(
+                "its {} is unusable after index {}: {}",
+                OWED_ENTRIES_FILE, restored, e
+            )),
+            Ok(_) if restored != owed_to => Some(format!(
+                "its {} ends at index {}",
+                OWED_ENTRIES_FILE, restored
+            )),
+            Ok(_) => None,
+        })
+    }
+
+    /// Restore the journal entries a snapshot covers but that are still owed to
+    /// the UFS replayer. They live in the snapshot payload rather than the log
+    /// store because a member that downloads a snapshot never had them, and
+    /// without them `UfsLoader` reports a gap and compaction stays pinned at
+    /// `ufs_applied` forever.
+    ///
+    /// Returns whether this member holds the whole range afterwards. A range
+    /// that cannot be restored (a snapshot from a version without the payload,
+    /// a damaged payload) does not fail the install: every install path takes
+    /// the member down when it fails (startup does not finish, a step-down or
+    /// a runtime install stops the node with the snapshot already registered),
+    /// and it stays down on every restart. The hole itself only matters if
+    /// this member leads before the range is replayed elsewhere, and the UFS
+    /// replayer reports exactly that gap. Only a log store failure is an error.
+    pub fn restore_owed_entries(&self, data: &SnapshotData) -> RaftResult<bool> {
+        let owed_from = data.fsm_state.ufs_applied.index;
+        let owed_to = data.fsm_state.applied.index;
+        if owed_from >= owed_to {
+            return Ok(true);
+        }
+
+        // In-memory application stores (test doubles) have no UFS replayer and
+        // carry their state in `bytes_data`; only file snapshots can owe this
+        // range.
+        if data.files_data.is_none() {
+            return Ok(true);
+        }
+
+        let dir = data.data_dir();
+        let unusable = if RaftUtils::owed_entries_path(&dir).is_file() {
+            match self.restore_owed_payload(&dir, owed_from, owed_to)? {
+                None => {
+                    info!(
+                        "snapshot {} owes journal entries ({}, {}]; the log store holds them \
+                         after restoring its {}",
+                        data.snapshot_id, owed_from, owed_to, OWED_ENTRIES_FILE
+                    );
+                    return Ok(true);
+                }
+                Some(reason) => reason,
+            }
+        } else {
+            format!("it carries no {}", OWED_ENTRIES_FILE)
+        };
+
+        // A snapshot produced before this payload existed, or one whose payload
+        // is damaged, is still complete when the log store kept the range
+        // itself: `apply_snapshot` leaves covered entries on disk, so a member
+        // reinstalling its own snapshot has them. Probe in pages;
+        // `scan_entries` materializes the whole range otherwise.
+        if self.local_owed_range_is_readable(owed_from, owed_to)? {
+            info!(
+                "snapshot {} owes journal entries ({}, {}] and {}; the local log holds the range",
+                data.snapshot_id, owed_from, owed_to, unusable
+            );
+            return Ok(true);
+        }
+
+        error!(
+            "snapshot {} owes journal entries ({}, {}] to UFS replay, but {} and the local log \
+             does not hold the range; installing it anyway. If this member leads before another \
+             leader has replayed that range, UFS replay reports the missing entry and stalls \
+             there until leadership moves to a member that holds it",
+            data.snapshot_id, owed_from, owed_to, unusable
+        );
+        Ok(false)
     }
 
     pub fn gen_create_snapshot_job(&self) -> RaftResult<()> {

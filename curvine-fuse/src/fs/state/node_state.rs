@@ -766,37 +766,44 @@ impl NodeState {
         let last_ref = Arc::new(AtomicBool::new(false));
         let last_flag = last_ref.clone();
 
-        let close_result: FuseResult<()> = match handle.as_ref() {
-            FileHandle::Backend(_) if handle.has_writer() => {
-                let cleanup_handle = handle.clone();
-                let (_, cleanup_result) = self
-                    .writers
-                    .release_with_cleanup(handle.ino(), move |last| async move {
-                        last_flag.store(last, Ordering::Relaxed);
-                        if last {
-                            cleanup_handle.complete(None).await
-                        } else {
-                            cleanup_handle.flush(None).await
-                        }
-                    })
-                    .await;
-                cleanup_result
-            }
-
-            _ => Ok(()),
+        let FileHandle::Backend(backend) = handle.as_ref();
+        let reader_result = backend.complete_reader().await;
+        // A failed reader close must not strand a shared writer reference.
+        let writer_result = if handle.has_writer() {
+            let cleanup_handle = handle.clone();
+            let (_, cleanup_result) = self
+                .writers
+                .release_with_cleanup(handle.ino(), move |last| async move {
+                    last_flag.store(last, Ordering::Relaxed);
+                    if last {
+                        cleanup_handle.complete(None).await
+                    } else {
+                        cleanup_handle.flush(None).await
+                    }
+                })
+                .await;
+            cleanup_result
+        } else {
+            Ok(())
         };
 
         // The open deferred its object work to the writer, so a failure now is
         // the only report there is: RELEASE errors do not reach close(2).
-        if let Err(e) = &close_result {
-            warn!(
-                "failed to complete the writer for ino={} at release: {}",
-                ino, e
-            );
+        if handle.has_writer() {
+            if let Err(e) = &writer_result {
+                warn!(
+                    "failed to complete the writer for ino={} at release: {}",
+                    ino, e
+                );
+            }
         }
 
         // The writer's counters are read after the close ran, so they include
         // everything this open sent.
+        //
+        // Only an object-store writer publishes its length: a native mount
+        // keeps the master's status authoritative, and the mtime recorded here
+        // comes from the client clock rather than the master.
         //
         // A length is only authoritative when this open wrote bytes: a writer
         // opened on existing content (no O_TRUNC) starts at 0 and replaces the
@@ -804,13 +811,16 @@ impl NodeState {
         // length. Publishing 0 there would hide an intact file for the whole
         // metadata TTL; leaving the inode invalid makes the next stat read the
         // backend instead.
-        let written = match (&close_result, last_ref.load(Ordering::Relaxed)) {
-            (Ok(()), true) => handle.writer_progress().filter(|p| p.wrote).and_then(|p| {
-                self.commit_written_len(ino, p.len, p.mtime)
-                    .then_some((p.len, p.mtime))
-            }),
+        let written = match (&writer_result, last_ref.load(Ordering::Relaxed)) {
+            (Ok(()), true) if handle.writer_is_ufs() => {
+                handle.writer_progress().filter(|p| p.wrote).and_then(|p| {
+                    self.commit_written_len(ino, p.len, p.mtime)
+                        .then_some((p.len, p.mtime))
+                })
+            }
             _ => None,
         };
+        let close_result = reader_result.and(writer_result);
 
         // RELEASE is not retried; remove the handle regardless of close result.
         let _ = self.remove_handle(ino, fh);
@@ -3306,6 +3316,67 @@ mod test {
             assert!(state.find_handle(1, handle.fh()).is_err());
             assert!(!state.has_open_handles(1));
             assert!(state.find_writer(1).await.is_none());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reader_completion_failure_still_releases_shared_writer_reference() {
+        use crate::fs::FuseReader;
+        use curvine_client::unified::UnifiedReader;
+        use curvine_fs_api::local::LocalReader;
+
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        // Closing this reader's runtime cancels its worker, so Complete cannot
+        // be delivered. The writable handle sharing the inode must survive.
+        let reader = {
+            let rt = Arc::new(AsyncRuntime::single());
+            let local = LocalReader::new(&Path::from_str("/dev/null").unwrap(), 1).unwrap();
+            Arc::new(FuseReader::new(&conf.fuse, rt, UnifiedReader::Local(local)))
+        };
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap()).unwrap();
+            let path =
+                std::env::temp_dir().join(format!("fuse-shared-release-{}", Utils::rand_id()));
+            let local =
+                LocalWriter::new(&Path::from_str(path.to_str().unwrap()).unwrap(), 1).unwrap();
+            let status = local.status().clone();
+            let writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                rt.clone(),
+                UnifiedWriter::Local(local),
+            ));
+            state.insert_shared_writer_for_test(1, writer.clone()).await;
+            let rdwr = state
+                .insert_handle_with_writer(1, Some(reader), Some(writer.clone()), status.clone())
+                .await;
+            let shared = state
+                .writers
+                .get_or_create(1, async { Ok::<_, FuseError>(writer.clone()) })
+                .await
+                .unwrap();
+            let other = state
+                .insert_handle_with_writer(1, None, Some(shared), status)
+                .await;
+            assert!(state.release_handle(1, rdwr.fh()).await.unwrap().1.is_err());
+            assert!(state.find_handle(1, rdwr.fh()).is_err());
+            assert!(state.find_writer(1).await.is_some());
+            writer
+                .write(0, Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+            state
+                .release_handle(1, other.fh())
+                .await
+                .unwrap()
+                .1
+                .unwrap();
+            assert!(state.find_writer(1).await.is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), b"x");
+            std::fs::remove_file(path).unwrap();
         });
     }
 

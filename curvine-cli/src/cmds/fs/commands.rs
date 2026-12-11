@@ -234,7 +234,13 @@ pub enum FsSubCommand {
         path: String,
     },
 
-    /// Move file or directory
+    /// Move a file or directory, or move it into an existing directory
+    ///
+    /// If <dst_path> is an existing directory, <src_path> is moved inside it as
+    /// <dst_path>/<name of src_path>. If that entry already exists the move is
+    /// refused and nothing is replaced (unlike mv(1), like `hadoop fs -mv`).
+    /// Otherwise (a missing destination or an existing file) this is a plain
+    /// rename of <src_path> to <dst_path>.
     Mv {
         #[clap(help = "Source path to move")]
         src_path: String,
@@ -493,7 +499,23 @@ impl FsCommand {
 mod tests {
     use super::{FsCommand, FsSubCommand, OutputFormat};
     use clap::error::ErrorKind;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn mv_help_states_into_directory_semantics() {
+        let mut cmd = FsCommand::command();
+        let mv = cmd.find_subcommand_mut("mv").unwrap();
+
+        let long = mv.render_long_help().to_string();
+        assert!(long.contains("<dst_path>/<name"), "{long}");
+        assert!(long.contains("refused"), "{long}");
+        assert!(long.contains("mv(1)"), "{long}");
+        assert!(long.contains("rename"), "{long}");
+
+        let short = mv.render_help().to_string();
+        assert!(short.contains("Move a file or directory"), "{short}");
+        assert!(!short.contains("hadoop"), "{short}");
+    }
 
     fn parse_chmod(args: &[&str]) -> (String, String, bool) {
         let mut argv = vec!["fs", "chmod"];

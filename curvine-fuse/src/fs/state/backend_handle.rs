@@ -206,6 +206,15 @@ impl BackendHandle {
         }
     }
 
+    /// Finish this handle's reader on final RELEASE, independently of writer references.
+    pub(super) async fn complete_reader(&self) -> FuseResult<()> {
+        if let Some(state) = &self.reader {
+            let reader = state.lock().await.reader.clone();
+            reader.complete(None).await?;
+        }
+        Ok(())
+    }
+
     pub async fn flush(&self, reply: Option<FuseResponse>) -> FuseResult<()> {
         if let Some(writer) = &self.writer {
             writer.flush(reply).await?;
