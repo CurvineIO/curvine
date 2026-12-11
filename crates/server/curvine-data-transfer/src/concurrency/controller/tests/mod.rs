@@ -20,6 +20,8 @@ mod cluster;
 mod congestion;
 mod dispatch;
 mod lifecycle;
+mod lowend;
+mod measure;
 mod operator;
 mod probe;
 mod scale;
