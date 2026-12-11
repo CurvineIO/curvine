@@ -231,15 +231,26 @@ impl MountClient {
 }
 
 fn setup_pair(strict: bool) -> (Arc<Runtime>, MountClient, MountClient) {
+    setup_pair_with(strict, |_| {})
+}
+
+/// Like `setup_pair`, but `configure` adjusts the shared client config first, so a
+/// test can pin its own cache windows instead of racing the defaults.
+fn setup_pair_with(
+    strict: bool,
+    configure: impl FnOnce(&mut ClusterConf),
+) -> (Arc<Runtime>, MountClient, MountClient) {
     // Keep the cluster handle and initial ClusterConf alive for the whole test binary:
     // cloning Testing and dropping per-test clones unlinks active_cluster_conf_path.
     static CLUSTER: OnceLock<(Testing, ClusterConf)> = OnceLock::new();
-    let (_, conf) = CLUSTER.get_or_init(|| {
+    let (_, base) = CLUSTER.get_or_init(|| {
         let testing = Testing::builder().workers(1).build().unwrap();
         testing.start_cluster().unwrap();
         let conf = testing.get_active_cluster_conf().unwrap();
         (testing, conf)
     });
+    let mut conf = base.clone();
+    configure(&mut conf);
     let rt = Arc::new(conf.client_rpc_conf().create_runtime());
     let m1 = MountClient::new(conf.clone(), rt.clone(), strict);
     let m2 = MountClient::new(conf.clone(), rt.clone(), strict);
@@ -248,7 +259,25 @@ fn setup_pair(strict: bool) -> (Arc<Runtime>, MountClient, MountClient) {
 
 #[test]
 fn default_cache_config_exposes_bounded_staleness() {
-    let (rt, m1, m2) = setup_pair(false);
+    // The defaults are what this test documents, so assert them from the config
+    // itself. The runtime half below then pins an explicit window: against the 1s
+    // default, any stall between the cache-filling lookup and the positive
+    // assertion would expire the entry and fail a correct implementation.
+    let defaults = ClusterConf::default();
+    assert_eq!(defaults.fuse.entry_timeout.as_millis(), 1000);
+    assert_eq!(defaults.fuse.negative_timeout.as_millis(), 0);
+    assert_eq!(defaults.fuse.attr_timeout.as_millis(), 1000);
+    assert_eq!(
+        defaults.fuse.effective_meta_cache_ttl(),
+        Duration::from_millis(1000)
+    );
+
+    let window = Duration::from_secs(2);
+    let window_ms = DurationUnit::duration_to_ms(window);
+    let (rt, m1, m2) = setup_pair_with(false, |conf| {
+        conf.fuse.attr_timeout = DurationUnit::new(window_ms);
+        conf.fuse.meta_cache_timeout = Some(DurationUnit::new(window_ms));
+    });
 
     rt.block_on(async {
         let root = m1
@@ -268,7 +297,7 @@ fn default_cache_config_exposes_bounded_staleness() {
             .unwrap()
             .nodeid;
         let m2_a = m2.lookup(m2_root, "A").await.unwrap().nodeid;
-        // Mount 2 caches A/f positively with default entry_timeout/meta_cache (1s).
+        // Mount 2 caches A/f positively inside the pinned metadata cache window.
         m2.lookup(m2_a, "f").await.unwrap();
 
         // Mount 1 renames A/f -> B/f.
@@ -277,11 +306,11 @@ fn default_cache_config_exposes_bounded_staleness() {
         // Within the cache window, Mount 2 still sees A/f from its local metadata cache.
         assert!(
             m2.lookup(m2_a, "f").await.is_ok(),
-            "default 1s metadata cache keeps A/f cached immediately after remote rename"
+            "cached metadata window keeps A/f cached immediately after remote rename"
         );
 
         // Once the cache TTL expires, Mount 2 falls through to master and observes ENOENT.
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        tokio::time::sleep(window + Duration::from_millis(200)).await;
         let err = m2.lookup(m2_a, "f").await.unwrap_err();
         assert!(err.is_enoent(), "expected ENOENT, got {err}");
     });
