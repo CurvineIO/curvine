@@ -19,7 +19,7 @@ use crate::master::fs::MasterFilesystem;
 use crate::master::journal::ufs_loader::export_transfer_client;
 use crate::master::journal::*;
 use crate::master::meta::inode::InodeView::File;
-use crate::master::meta::inode::{InodePath, InodeView};
+use crate::master::meta::inode::{InodePath, InodeView, EMPTY_PARENT_ID};
 use crate::master::meta::InodeId;
 use crate::master::{Master, MasterMetrics, MountManager, SyncFsDir};
 use curvine_config::{ClusterConf, JournalConf};
@@ -866,23 +866,54 @@ impl JournalLoader {
     }
 
     fn mkdir(&self, entry: MkdirEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), entry.path, &fs_dir.store)?;
-        let name = inp.name().to_string();
-        let _ = fs_dir.add_last_inode(inp, InodeView::new_dir(name, entry.dir))?;
-        Ok(())
+        self.replay_create(entry.op_id, &entry.path, entry.dir.parent_id, |name| {
+            InodeView::new_dir(name, entry.dir)
+        })
     }
 
     fn create_file(&self, entry: CreateFileEntry) -> CommonResult<()> {
-        let mut fs_dir = self.fs_dir.write();
-        let inp = InodePath::resolve(fs_dir.root_ptr(), &entry.path, &fs_dir.store)?;
+        self.replay_create(entry.op_id, &entry.path, entry.file.parent_id, |name| {
+            InodeView::new_file(name, entry.file)
+        })
+    }
 
-        if inp.is_full() {
-            warn!("create_file: file already exists: {:?}", entry);
-            return Ok(());
+    fn replay_create(
+        &self,
+        op_id: u64,
+        path: &str,
+        expected_parent: i64,
+        make_child: impl FnOnce(String) -> InodeView,
+    ) -> CommonResult<()> {
+        let mut fs_dir = self.fs_dir.write();
+        let inp = InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store)?;
+        // add_child assigns the resolved parent's ID and apply_add persists the
+        // edge. Check the journal identity before either can change the tree.
+        let parent = inp.get_inode(-2);
+        let valid_parent = match &parent {
+            Some(parent) => {
+                parent.is_dir()
+                    && (expected_parent == EMPTY_PARENT_ID || parent.id() == expected_parent)
+            }
+            None => inp.is_root() && expected_parent == EMPTY_PARENT_ID,
+        };
+        if !valid_parent {
+            return err_box!(
+                "Cannot replay create op_id={} path={}: expected_parent={} resolved_parent={:?} resolved_depth={}/{} first_missing={:?}",
+                op_id, path, expected_parent, parent.as_ref().map(|p| p.id()),
+                inp.existing_len(), inp.len(), inp.get_components().get(inp.existing_len())
+            );
         }
-        let name = inp.name().to_string();
-        let _ = fs_dir.add_last_inode(inp, InodeView::new_file(name, entry.file))?;
+        let child = make_child(inp.name().to_string());
+        if let Some(existing) = inp.get_last_inode() {
+            if existing.id() == child.id() && existing.is_dir() == child.is_dir() {
+                return Ok(());
+            }
+            return err_box!(
+                "Conflicting replay create op_id={} path={}: recorded inode={} dir={}, existing inode={} dir={}",
+                op_id, path, child.id(), child.is_dir(), existing.id(), existing.is_dir()
+            );
+        }
+        fs_dir.add_last_inode(inp, child)?;
         Ok(())
     }
 
@@ -1358,6 +1389,178 @@ mod tests {
             data: b"corrupt".to_vec(),
             ..Default::default()
         }
+    }
+
+    fn replay_mkdir(path: &str, id: i64) -> JournalEntry {
+        replay_mkdir_with_parent(path, id, EMPTY_PARENT_ID)
+    }
+
+    fn replay_mkdir_with_parent(path: &str, id: i64, parent_id: i64) -> JournalEntry {
+        let mut dir = InodeDir::new(id, 10);
+        dir.parent_id = parent_id;
+        JournalEntry::Mkdir(MkdirEntry {
+            op_id: 41,
+            rpc_id: 0,
+            path: path.to_owned(),
+            dir,
+        })
+    }
+
+    fn replay_file(path: &str, id: i64, parent_id: i64) -> JournalEntry {
+        let mut file = crate::master::meta::inode::InodeFile::new(id, 20);
+        file.parent_id = parent_id;
+        JournalEntry::CreateFile(CreateFileEntry {
+            op_id: 42,
+            rpc_id: 0,
+            path: path.to_owned(),
+            file,
+        })
+    }
+
+    #[test]
+    fn replay_create_missing_ancestors_leaves_no_namespace_mutation() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("missing-create-parent", false);
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let parent_id = 9001;
+        loader.apply_entry(replay_mkdir("/cache", parent_id))?;
+
+        for entry in [
+            replay_file("/cache/main/files/0", 9002, 9009),
+            replay_file("/cache/0/missing/0", 9003, EMPTY_PARENT_ID),
+            replay_mkdir("/cache/d/missing/d", 9004),
+        ] {
+            let op_id = entry.op_id();
+            let err = loader.apply_entry(entry).unwrap_err().to_string();
+            assert!(err.contains(&format!("op_id={op_id}")), "{err}");
+        }
+        let dir = loader.fs_dir.read();
+        let parent = InodePath::resolve(dir.root_ptr(), "/cache", &dir.store)?
+            .get_last_inode()
+            .unwrap();
+        assert_eq!(parent.child_len(), 0);
+        assert_eq!(parent.mtime(), 10);
+        let mut checkpoint = conf.db_conf();
+        checkpoint.data_dir = dir.store.create_checkpoint(1, parent_id)?;
+        drop(parent);
+        drop(dir);
+        drop(loader);
+        js.shutdown();
+
+        let store = crate::master::meta::store::RocksInodeStore::new(checkpoint, false)?;
+        let parent = store.get_inode(parent_id)?.unwrap();
+        assert_eq!(parent.mtime(), 10);
+        assert_eq!(parent.nlink()?, InodeDir::new(parent_id, 10).nlink);
+        assert!(store.get_child_ids(parent_id, None)?.next().is_none());
+        for id in 9002..=9004 {
+            assert!(store.get_inode(id)?.is_none());
+        }
+        drop(store);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replay_create_distinguishes_duplicate_and_recreated_parent() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("recreated-parent", false);
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        loader.apply_entry(replay_mkdir("/cache", 9001))?;
+        loader.apply_entry(replay_mkdir("/cache/p", 9002))?;
+        loader.apply_entry(JournalEntry::Delete(DeleteEntry {
+            op_id: 42,
+            rpc_id: 0,
+            path: "/cache/p".into(),
+            mtime: 20,
+        }))?;
+        loader.apply_entry(replay_mkdir("/cache/p", 9003))?;
+        assert!(loader
+            .apply_entry(replay_file("/cache/p/f", 9004, 9002))
+            .is_err());
+        assert!(loader.fs_dir.read().store.get_inode(9004, None)?.is_none());
+        let valid = replay_file("/cache/p/f", 9005, 9003);
+        loader.apply_entry(valid.clone())?;
+        loader.apply_entry(valid)?;
+        loader.apply_entry(replay_mkdir("/cache/p", 9003))?;
+        assert!(loader
+            .apply_entry(replay_file("/cache/p/f", 9005, 9002))
+            .is_err());
+        assert!(loader
+            .apply_entry(replay_file("/cache/p/f", 9006, 9003))
+            .is_err());
+        assert!(loader
+            .apply_entry(replay_mkdir("/cache/p/f", 9005))
+            .is_err());
+        assert!(loader
+            .apply_entry(replay_file("/cache/p/f/child", 9006, 9005))
+            .is_err());
+        assert!(loader.fs_dir.read().store.get_inode(9006, None)?.is_none());
+        drop(loader);
+        js.shutdown();
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn replay_mkdir_recreated_parent_preserves_durable_namespace() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("recreated-mkdir-parent", false);
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        loader.apply_entry(replay_mkdir("/cache", 9001))?;
+        loader.apply_entry(replay_mkdir_with_parent("/cache/p", 9002, 9001))?;
+        loader.apply_entry(JournalEntry::Delete(DeleteEntry {
+            op_id: 42,
+            rpc_id: 0,
+            path: "/cache/p".into(),
+            mtime: 20,
+        }))?;
+        loader.apply_entry(replay_mkdir_with_parent("/cache/p", 9003, 9001))?;
+        let stale = replay_mkdir_with_parent("/cache/p/q", 9004, 9002);
+        assert!(loader.apply_entry(stale).is_err());
+
+        let dir = loader.fs_dir.read();
+        let parent =
+            InodePath::resolve(dir.root_ptr(), "/cache/p", &dir.store)?.clone_last_dir()?;
+        assert_eq!(parent.children_len(), 0);
+        assert_eq!(parent.mtime, 10);
+        assert_eq!(parent.nlink, 2);
+        let mut checkpoint = conf.db_conf();
+        checkpoint.data_dir = dir.store.create_checkpoint(1, 9003)?;
+        drop(dir);
+        let store = crate::master::meta::store::RocksInodeStore::new(checkpoint, false)?;
+        let persisted = store.get_inode(9003)?.unwrap();
+        assert_eq!(persisted.mtime(), parent.mtime);
+        assert_eq!(persisted.nlink()?, parent.nlink);
+        assert!(store.get_child_ids(9003, None)?.next().is_none());
+        assert!(store.get_inode(9004)?.is_none());
+        drop(persisted);
+        drop(store);
+
+        let valid = replay_mkdir_with_parent("/cache/p/q", 9005, 9003);
+        loader.apply_entry(valid.clone())?;
+        loader.apply_entry(valid)?;
+        // Parent validation also precedes the duplicate fast path.
+        assert!(loader
+            .apply_entry(replay_mkdir_with_parent("/cache/p/q", 9005, 9002))
+            .is_err());
+        loader.apply_entry(replay_mkdir("/cache/p/legacy", 9006))?;
+        let dir = loader.fs_dir.read();
+        let parent =
+            InodePath::resolve(dir.root_ptr(), "/cache/p", &dir.store)?.clone_last_dir()?;
+        assert_eq!(parent.children_len(), 2);
+        assert_eq!(parent.nlink, 4);
+        assert_eq!(
+            InodePath::resolve(dir.root_ptr(), "/cache/p/q", &dir.store)?
+                .get_last_inode()
+                .unwrap()
+                .id(),
+            9005
+        );
+        drop(dir);
+        drop(loader);
+        js.shutdown();
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
