@@ -79,6 +79,15 @@ pub struct Inode {
     pub ref_ctr: u64,
     pub last_access: u64,
 
+    /// Bumped every time the cached status is replaced by a fresher one.
+    ///
+    /// A status resolved from the backend is only applied when no fresher update
+    /// landed while the query was in flight. Without it a stat that started
+    /// before a writer committed its final length would overwrite that length
+    /// with the pre-close snapshot (#2881).
+    #[serde(default)]
+    pub status_seq: u64,
+
     pub dir: Option<Box<DirEntry>>,
 
     pub mark_delete: bool,
@@ -259,6 +268,24 @@ impl Inode {
         self.status_time_floor = None;
     }
 
+    /// Record the length and mtime a writer committed at close.
+    ///
+    /// The writer knows exactly how many bytes it made durable, so the inode can
+    /// answer `stat` from the dcache instead of re-reading the backend. On a
+    /// cache-mode mount that read is a UFS HEAD round trip, and until it happens
+    /// the kernel keeps serving the create-time size of 0 for the whole attr
+    /// timeout.
+    pub fn commit_written_len(&mut self, len: i64, mtime: i64) {
+        self.status.len = len;
+        self.status.is_complete = true;
+        if mtime > self.status.mtime {
+            self.status.mtime = mtime;
+        }
+        self.lifecycle = Lifecycle::Cached;
+        self.last_access = LocalTime::mills();
+        self.status_seq = self.status_seq.saturating_add(1);
+    }
+
     pub fn update_dirty_len(&mut self, len: i64) -> FuseResult<()> {
         if self.is_dirty() && !self.is_dir {
             self.len = len;
@@ -314,11 +341,15 @@ impl Inode {
 
         self.lifecycle = Lifecycle::Cached;
         self.last_access = LocalTime::mills();
+        self.status_seq = self.status_seq.saturating_add(1);
     }
 
     pub fn invalid_cache(&mut self) {
         if matches!(self.lifecycle, Lifecycle::Cached) {
             self.lifecycle = Lifecycle::Invalid;
+            // A resolve that started before this invalidation must not
+            // re-publish the pre-invalidation status as a fresh one.
+            self.status_seq = self.status_seq.saturating_add(1);
         }
     }
 
@@ -512,6 +543,56 @@ mod tests {
         let restored: Inode = serde_json::from_value(json).unwrap();
         assert_eq!(restored.n_lookup(), 5);
         assert_eq!(restored.clone().n_lookup(), 5);
+    }
+
+    /// The writer has seen every byte, so its length must win over whatever the
+    /// backend last reported (on a cache-mode mount that is still the 0 the
+    /// CREATE reply carried, and the kernel caches it for `attr_timeout`).
+    #[test]
+    fn commit_written_len_updates_status_and_caches_it() {
+        let mut inode = Inode::with_status(
+            7,
+            1,
+            "f",
+            FileStatus {
+                len: 0,
+                mtime: 100,
+                is_complete: false,
+                ..Default::default()
+            },
+            0,
+        );
+        inode.invalid_cache();
+
+        inode.commit_written_len(50_000, 200);
+
+        assert_eq!(inode.status.len, 50_000);
+        assert_eq!(inode.status.mtime, 200);
+        assert!(inode.status.is_complete);
+        assert!(
+            inode.cache_valid(0),
+            "the committed status must be servable"
+        );
+    }
+
+    /// An older mtime from a racy second writer must not roll the timestamp back.
+    #[test]
+    fn commit_written_len_keeps_a_newer_mtime() {
+        let mut inode = Inode::with_status(
+            7,
+            1,
+            "f",
+            FileStatus {
+                mtime: 500,
+                ..Default::default()
+            },
+            0,
+        );
+
+        inode.commit_written_len(10, 400);
+
+        assert_eq!(inode.status.mtime, 500);
+        assert_eq!(inode.status.len, 10);
     }
 
     fn status_with_nlink(nlink: u32) -> FileStatus {

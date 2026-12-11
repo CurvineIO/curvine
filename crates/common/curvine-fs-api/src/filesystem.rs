@@ -18,6 +18,7 @@ use crate::state::{DeleteResult, FileStatus, ListOptions, SetAttrOpts};
 use crate::utils::ProtoUtils;
 use crate::FsResult;
 use curvine_core_error::err_box;
+use curvine_model::OpenFlags;
 use prost::bytes::BytesMut;
 use std::future::Future;
 
@@ -43,6 +44,26 @@ pub trait FileSystem<Writer, Reader> {
     /// one metadata round trip. Callers must not pre-check with `exists()`
     /// before calling this method -- the check is owned by the implementation.
     fn create(&self, path: &Path, overwrite: bool) -> impl Future<Output = FsResult<Writer>>;
+
+    /// Open a path for writing the way `open(2)` does.
+    ///
+    /// [`Self::create`] answers "create a new object, or overwrite it", so it
+    /// rejects an existing path when `overwrite` is false. A POSIX open is
+    /// narrower: an existing path is only an error when `O_EXCL` was passed,
+    /// and `O_CREAT` on an existing path must leave the object's content
+    /// untouched.
+    ///
+    /// The default delegates to [`Self::create`], which is all a backend that
+    /// cannot express the difference can do: such backends keep rejecting a
+    /// plain `open(O_WRONLY)` on an existing path. Object stores override it so
+    /// that open costs no metadata round trip at all.
+    fn open_for_write(
+        &self,
+        path: &Path,
+        flags: OpenFlags,
+    ) -> impl Future<Output = FsResult<Writer>> {
+        async move { self.create(path, flags.overwrite()).await }
+    }
 
     fn append(&self, path: &Path) -> impl Future<Output = FsResult<Writer>>;
 

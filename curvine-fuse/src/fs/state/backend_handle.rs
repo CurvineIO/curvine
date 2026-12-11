@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::fs::fuse_writer::WriterProgress;
 use crate::fs::operator::{Read, Write};
 use crate::fs::state::NodeState;
 use crate::fs::{FuseReader, FuseWriter};
@@ -220,6 +221,20 @@ impl BackendHandle {
         }
 
         Ok(())
+    }
+
+    /// True when this handle writes through an object-store backend.
+    pub fn writer_is_ufs(&self) -> bool {
+        self.writer.as_ref().is_some_and(|w| w.is_ufs())
+    }
+
+    /// Bytes, mtime and whether anything was written, if this handle writes.
+    pub fn writer_progress(&self) -> Option<WriterProgress> {
+        self.writer.as_ref().map(|w| WriterProgress {
+            len: w.len(),
+            mtime: w.mtime(),
+            wrote: w.write_ver() > 0,
+        })
     }
 
     /// A clone of the current lock-guarded file status.
