@@ -149,7 +149,7 @@ The [Quick Start guide](https://curvineio.github.io/docs/Deploy/quick-start/) co
 
 ## 🏗️ Architecture
 
-![curvine-architecture](images/curvine-architecture.png)
+![Curvine architecture: access layer, protocol layer, cluster core, and storage layer](images/curvine-architecture.png)
 
 Curvine has four layers, color-coded in the diagram above:
 
