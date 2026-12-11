@@ -3522,6 +3522,70 @@ mod test {
         });
     }
 
+    /// A native mount keeps the master's status authoritative: RELEASE must not
+    /// publish the client-side length and mtime for a local writer.
+    #[test]
+    fn release_does_not_publish_a_native_writer_length() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut dir = state.dir_write();
+                dir.lookup(
+                    FUSE_ROOT_ID,
+                    "native.bin",
+                    FileStatus::with_name(302, "native.bin".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino
+            };
+
+            let full_path = Path::from_str("/dev/null").unwrap();
+            let local_writer = LocalWriter::new(&full_path, 1).unwrap();
+            let status = local_writer.status().clone();
+            let fuse_writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(local_writer),
+            ));
+            state
+                .writers
+                .insert::<FuseError>(ino, fuse_writer.clone())
+                .await
+                .unwrap();
+            let handle = state
+                .insert_handle_with_writer(ino, None, Some(fuse_writer.clone()), status)
+                .await;
+            fuse_writer
+                .write(0, Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+
+            let (_, result, written) = state.release_handle(ino, handle.fh()).await.unwrap();
+            assert!(result.is_ok(), "writer complete must succeed: {:?}", result);
+            assert!(
+                written.is_none(),
+                "a native mount must not publish the client-side length"
+            );
+            assert_eq!(
+                state
+                    .dir_read()
+                    .get_inode(ino, None)
+                    .expect("the inode stays cached")
+                    .status
+                    .len,
+                0,
+                "the dcache length must stay master-owned"
+            );
+        });
+    }
+
     /// An O_RDWR open whose reader fails after the writer reference was taken
     /// must give that reference back; otherwise the writer never completes.
     #[test]
