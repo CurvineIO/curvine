@@ -264,14 +264,16 @@ impl UnifiedFileSystem {
         path.path() == mount.cv_path
     }
 
-    /// The master's status of a cache-mode mount root, as this client reports it.
+    /// The master's status of a mount root, as this client reports it.
     ///
     /// The mode, owner and times are those of the inode the mount point resolves to; the inode id
     /// is withheld. Two bind views of one directory resolve to the same inode, and the FUSE
     /// dcache takes a second name for a known id as another link to one node and re-points the
     /// node's path at it: a request sent through a read-only view would then travel the
     /// writable view's path and pass its access check. Without an id each mount point keeps a
-    /// node of its own, as every entry inside a cache-mode mount does.
+    /// node of its own. This holds for both mount types: an fs_mode view root is as much an
+    /// alias as a cache-mode one, and a listing reports it without an id too (the master strips
+    /// the id of every mount root it adds to a listing).
     fn mount_root_status(mut status: FileStatus) -> FileStatus {
         status.id = UFS_INODE_ID;
         status
@@ -1201,10 +1203,23 @@ impl UnifiedFileSystem {
         opts: SetAttrOpts,
     ) -> FsResult<Option<FileStatus>> {
         let fut = async {
+            // An fs_mode mount root reaches the master through the `None` arm below, because
+            // `get_mount_checked` only tracks cache-mode mounts. It is a mount point all the
+            // same, so its status is reported the same way: without the shared inode id.
+            let fs_mode_root =
+                self.get_mount(path, RpcCode::SetAttr)
+                    .await?
+                    .is_some_and(|(_, mount)| {
+                        mount.info.is_fs_mode() && Self::is_mount_root(path, &mount.info)
+                    });
             match self.get_mount_checked(path, RpcCode::SetAttr).await? {
                 None => {
                     let status = self.cv.set_attr(path, opts).await?;
-                    Ok(Some(status))
+                    Ok(Some(if fs_mode_root {
+                        Self::mount_root_status(status)
+                    } else {
+                        status
+                    }))
                 }
 
                 // The root of a mount is a directory the mount itself describes, so its mode
@@ -1676,7 +1691,17 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
             match self.get_mount(path, RpcCode::FileStatus).await? {
                 None => self.cv.get_status(path).await,
 
-                Some((_, mnt)) if mnt.info.is_fs_mode() => self.cv.get_status(path).await,
+                Some((_, mnt)) if mnt.info.is_fs_mode() => match self.cv.get_status(path).await {
+                    // An fs_mode mount root is an alias too: the master status carries the
+                    // shared inode id, and reporting it would let the FUSE dcache merge the
+                    // root and its bind views into one node. The children keep the master id
+                    // (a hard link must stay one node); see issue #2904 for routing inside a
+                    // view.
+                    Ok(status) if Self::is_mount_root(path, &mnt.info) => {
+                        Ok(Self::mount_root_status(status))
+                    }
+                    other => other,
+                },
 
                 Some((ufs_path, mnt)) => match self.cv.get_status(path).await {
                     // A mount point is a directory the mount describes, not cached data: the

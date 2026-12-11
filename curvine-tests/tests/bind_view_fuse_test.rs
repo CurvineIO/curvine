@@ -17,17 +17,20 @@
 // default query depth without this.
 #![recursion_limit = "256"]
 
-//! Two bind views of one cache-mode directory, seen through the FUSE request handlers. The
-//! mount points share the directory's mode and owner, and each keeps a node and a path of its
-//! own: the dcache routes a request by the path of the node it names, and the access mode of a
-//! view is checked against that path.
+//! Two bind views of one directory, seen through the FUSE request handlers: by lookup and by
+//! listing the parent first. The mount points share the directory's mode and owner, and each
+//! keeps a node and a path of its own: the dcache routes a request by the path of the node it
+//! names, and the access mode of a view is checked against that path.
 
+use curvine_client::unified::UnifiedFileSystem;
 use curvine_fs_api::{FileSystem, Path};
-use curvine_fuse::fs::operator::{Lookup, MkDir, SetAttr};
+use curvine_fuse::fs::operator::{Lookup, MkDir, OpenDir, ReadDirPlus, SetAttr};
 use curvine_fuse::fs::{CurvineFileSystem as FuseFs, FileSystem as FuseOps};
-use curvine_fuse::raw::fuse_abi::{fuse_entry_out, fuse_in_header, fuse_mkdir_in, fuse_setattr_in};
+use curvine_fuse::raw::fuse_abi::{
+    fuse_entry_out, fuse_in_header, fuse_mkdir_in, fuse_open_in, fuse_read_in, fuse_setattr_in,
+};
 use curvine_fuse::{FuseError, FATTR_MODE, FUSE_ROOT_ID};
-use curvine_model::{AccessMode, MountOptionsBuilder, SetAttrOptsBuilder, WriteType};
+use curvine_model::{AccessMode, MountOptionsBuilder, SetAttrOptsBuilder, WriteType, UFS_INODE_ID};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_tests::Testing;
 use std::ffi::OsStr;
@@ -187,5 +190,187 @@ fn views_of_one_directory_keep_their_own_fuse_nodes() {
             assert!(std::path::Path::new(&format!("{ufs_dir}/{created}")).is_dir());
             assert_eq!(chmod(&fuse, rw.nodeid, 0o750).await.unwrap(), 0o750);
         }
+    });
+}
+
+/// A READDIRPLUS of the parent fills the dcache from the listing statuses, before any lookup.
+async fn readdirplus(fuse: &FuseFs, ino: u64) -> Result<(), FuseError> {
+    let header = header(ino);
+    let open = fuse_open_in::default();
+    let handle = fuse
+        .open_dir(OpenDir {
+            header: &header,
+            arg: &open,
+        })
+        .await?;
+    let arg = fuse_read_in {
+        fh: handle.fh,
+        offset: 0,
+        size: 64 * 1024,
+        ..Default::default()
+    };
+    fuse.read_dir_plus(ReadDirPlus {
+        header: &header,
+        arg: &arg,
+    })
+    .await
+    .map(|_| ())
+}
+
+/// Mount a source at `/{name}` and bind a read-only and a read-write view of its `ds`
+/// subdirectory. Returns the view names and the local UFS directory behind them.
+async fn two_views(
+    fs: &UnifiedFileSystem,
+    ufs_base: &str,
+    name: &str,
+    write_type: WriteType,
+) -> (String, String, Path, Path, String) {
+    let ufs_root = format!("{ufs_base}/{name}");
+    std::fs::create_dir_all(&ufs_root).unwrap();
+
+    let source = Path::from_str(format!("/{name}")).unwrap();
+    let source_opts = MountOptionsBuilder::new()
+        .write_type(write_type)
+        .access_mode(AccessMode::ReadWrite)
+        .build();
+    fs.mount(
+        &Path::from_str(format!("file://{ufs_root}")).unwrap(),
+        &source,
+        source_opts,
+    )
+    .await
+    .unwrap();
+    let source_mount = fs
+        .fs_client()
+        .get_mount_info(&source)
+        .await
+        .unwrap()
+        .unwrap();
+    // The mounted subdirectory: an entry of the UFS for a cache-mode source, of the namespace
+    // for an fs_mode one.
+    fs.mkdir(&Path::from_str(format!("/{name}/ds")).unwrap(), true)
+        .await
+        .unwrap();
+
+    let ro_name = format!("{name}-ro");
+    let rw_name = format!("{name}-rw");
+    let ro = Path::from_str(format!("/{ro_name}")).unwrap();
+    let rw = Path::from_str(format!("/{rw_name}")).unwrap();
+    for (view, mode) in [(&ro, AccessMode::ReadOnly), (&rw, AccessMode::ReadWrite)] {
+        fs.bind_mount(
+            view,
+            source_mount.mount_id,
+            "ds",
+            MountOptionsBuilder::new().access_mode(mode).build(),
+        )
+        .await
+        .unwrap();
+    }
+    if matches!(write_type, WriteType::CacheMode) {
+        // Nothing has recorded the source directory in the namespace yet. A chmod of the
+        // writable view does, and from here both views resolve to one inode there.
+        fs.set_attr(
+            &rw,
+            SetAttrOptsBuilder::new()
+                .mode(0o750)
+                .owner("120964")
+                .build(),
+        )
+        .await
+        .unwrap();
+    }
+    (ro_name, rw_name, ro, rw, format!("{ufs_root}/ds"))
+}
+
+/// `ls` of the parent of two cache-mode bind views must not merge them into one dcache node:
+/// the listing gives each mount point its own entry, and a write through the read-only view is
+/// still refused after the writable view was listed last.
+#[test]
+fn listing_the_parent_does_not_merge_two_cache_mode_views() {
+    let testing = Testing::builder().workers(1).build().unwrap();
+    let _cluster = testing.start_cluster().unwrap();
+    let rt = Arc::new(AsyncRuntime::single());
+    let fs = testing.get_unified_fs_with_rt(rt.clone()).unwrap();
+    let ufs_base = testing.ufs_path.clone();
+
+    let fuse_rt = rt.clone();
+    rt.block_on(async move {
+        let (ro_name, rw_name, ro_path, rw_path, ufs_dir) =
+            two_views(&fs, &ufs_base, "bind-listing", WriteType::CacheMode).await;
+
+        let conf = testing.get_active_cluster_conf().unwrap();
+        let fuse = FuseFs::new(conf, fuse_rt).unwrap();
+        readdirplus(&fuse, FUSE_ROOT_ID).await.unwrap();
+
+        // The lookups a path walk issues after the listing resolve the listed entries.
+        let ro = lookup(&fuse, &ro_name).await;
+        let rw = lookup(&fuse, &rw_name).await;
+        assert_ne!(
+            ro.nodeid, rw.nodeid,
+            "a listing must not merge the two views"
+        );
+        assert_eq!(path_of(&fuse, ro.nodeid), ro_path.path());
+        assert_eq!(path_of(&fuse, rw.nodeid), rw_path.path());
+
+        // The writable view was looked up last; a write through the read-only entry is still
+        // checked against the read-only path.
+        let err = mkdir(&fuse, ro.nodeid, "made-ro").await.unwrap_err();
+        assert!(is_read_only(&err), "{err}");
+        assert!(!std::path::Path::new(&format!("{ufs_dir}/made-ro")).exists());
+        let err = chmod(&fuse, ro.nodeid, 0o700).await.unwrap_err();
+        assert!(is_read_only(&err), "{err}");
+
+        mkdir(&fuse, rw.nodeid, "made-rw").await.unwrap();
+        assert!(std::path::Path::new(&format!("{ufs_dir}/made-rw")).is_dir());
+    });
+}
+
+/// The same for an fs_mode source, whose mount roots are master inodes: `ls` of the parent, the
+/// lookups after it, and the unified `setattr` report each view root without the shared inode
+/// id, so the dcache keeps them apart and a write through the read-only view is refused.
+#[test]
+fn listing_the_parent_does_not_merge_two_fs_mode_views() {
+    let testing = Testing::builder().workers(1).build().unwrap();
+    let _cluster = testing.start_cluster().unwrap();
+    let rt = Arc::new(AsyncRuntime::single());
+    let fs = testing.get_unified_fs_with_rt(rt.clone()).unwrap();
+    let ufs_base = testing.ufs_path.clone();
+
+    let fuse_rt = rt.clone();
+    rt.block_on(async move {
+        let (ro_name, rw_name, ro_path, rw_path, _ufs_dir) =
+            two_views(&fs, &ufs_base, "bind-listing-fs", WriteType::FsMode).await;
+
+        // The unified status of a view root carries the shared mode and owner but not the id.
+        let status = fs
+            .fuse_set_attr(&rw_path, SetAttrOptsBuilder::new().mode(0o750).build())
+            .await
+            .unwrap()
+            .expect("an fs_mode mount root takes setattr");
+        assert_eq!(status.id, UFS_INODE_ID);
+        assert_eq!(status.mode & 0o7777, 0o750);
+
+        let conf = testing.get_active_cluster_conf().unwrap();
+        let fuse = FuseFs::new(conf, fuse_rt).unwrap();
+        readdirplus(&fuse, FUSE_ROOT_ID).await.unwrap();
+
+        let ro = lookup(&fuse, &ro_name).await;
+        let rw = lookup(&fuse, &rw_name).await;
+        assert_ne!(
+            ro.nodeid, rw.nodeid,
+            "a listing must not merge the two views"
+        );
+        assert_eq!(path_of(&fuse, ro.nodeid), ro_path.path());
+        assert_eq!(path_of(&fuse, rw.nodeid), rw_path.path());
+
+        let err = mkdir(&fuse, ro.nodeid, "made-ro").await.unwrap_err();
+        assert!(is_read_only(&err), "{err}");
+        let err = chmod(&fuse, ro.nodeid, 0o700).await.unwrap_err();
+        assert!(is_read_only(&err), "{err}");
+
+        // The writable view writes to the fs_mode namespace.
+        mkdir(&fuse, rw.nodeid, "made-rw").await.unwrap();
+        let created = Path::from_str(format!("/{rw_name}/made-rw")).unwrap();
+        assert!(fs.get_status(&created).await.unwrap().is_dir);
     });
 }
