@@ -14,10 +14,10 @@
 
 use crate::master::fs::MasterFilesystem;
 use crate::master::replication::master_replication_manager::MasterReplicationManager;
-use crate::master::Master;
+use crate::master::{Master, MasterShutdown};
 #[cfg(feature = "fault-injection")]
 use crate::worker::block::BlockStore;
-use crate::worker::Worker;
+use crate::worker::{Worker, WorkerShutdown};
 use curvine_client_core::file::CurvineFileSystem;
 use curvine_config::ClusterConf;
 use curvine_core_error::{err_box, CommonResult};
@@ -31,17 +31,33 @@ use curvine_rpc::handler::HandlerService;
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use dashmap::DashMap;
-use log::info;
+use log::{info, warn};
 use std::collections::HashSet;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 pub struct MasterEntry(
     MasterFilesystem,
     Arc<MasterReplicationManager>,
     Option<Arc<EmbeddedTransfer>>,
 );
+
+/// A started master or worker: how to stop it and how to know it stopped.
+struct RunningServer<S> {
+    label: String,
+    shutdown: S,
+    done: Receiver<()>,
+    thread: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct RunningServers {
+    masters: Vec<RunningServer<MasterShutdown>>,
+    workers: Vec<RunningServer<WorkerShutdown>>,
+    stopped: bool,
+}
 
 // A cluster of unit tests.
 pub struct MiniCluster {
@@ -55,6 +71,9 @@ pub struct MiniCluster {
     #[cfg(feature = "fault-injection")]
     pub worker_stores: DashMap<u32, BlockStore>,
     pub client_rt: Arc<Runtime>,
+    // Every started server, so `stop` can shut them down and `Drop` can leave a
+    // finished test with no cluster of its own still running.
+    servers: Mutex<RunningServers>,
 }
 
 static RESERVED_TEST_PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
@@ -85,6 +104,7 @@ impl MiniCluster {
             #[cfg(feature = "fault-injection")]
             worker_stores: Default::default(),
             client_rt,
+            servers: Mutex::new(RunningServers::default()),
         }
     }
 
@@ -120,6 +140,8 @@ impl MiniCluster {
     pub fn start_master(&self) {
         for (index, conf) in self.master_conf.iter().enumerate() {
             let master = Master::with_conf(conf.clone()).unwrap();
+            // Take the stop handle before `block_on_start` consumes the master.
+            let shutdown = master.shutdown_handle();
             self.master_entries.insert(
                 index,
                 MasterEntry(
@@ -131,11 +153,19 @@ impl MiniCluster {
                     master.embedded_transfer(),
                 ),
             );
-            thread::spawn(move || {
+            let (done_tx, done) = mpsc::channel();
+            let thread = thread::spawn(move || {
                 if let Err(e) = master.block_on_start() {
                     log::error!("mini cluster master failed to start: {}", e);
                     std::process::abort();
                 }
+                let _ = done_tx.send(());
+            });
+            self.servers.lock().unwrap().masters.push(RunningServer {
+                label: format!("master[{index}]"),
+                shutdown,
+                done,
+                thread,
             });
         }
     }
@@ -143,17 +173,108 @@ impl MiniCluster {
     pub fn start_worker(&self) {
         for conf in &self.worker_conf {
             let worker = Worker::with_conf(conf.clone()).unwrap();
+            let shutdown = worker.shutdown_handle();
             #[cfg(feature = "fault-injection")]
             self.worker_stores.insert(
                 worker.worker_id,
                 worker.service().get_message_handler(None).store,
             );
-            thread::spawn(move || {
+            let worker_id = worker.worker_id;
+            let (done_tx, done) = mpsc::channel();
+            let thread = thread::spawn(move || {
                 if let Err(e) = worker.block_on_start() {
                     log::error!("mini cluster worker failed to start: {}", e);
                     std::process::abort();
                 }
+                let _ = done_tx.send(());
             });
+            self.servers.lock().unwrap().workers.push(RunningServer {
+                label: format!("worker[{worker_id}]"),
+                shutdown,
+                done,
+                thread,
+            });
+        }
+    }
+
+    /// Stops every server this cluster started and waits for its start thread.
+    ///
+    /// Workers stop first so they still unregister from a live master. The
+    /// handles this cluster retained are dropped before the wait: they keep the
+    /// filesystem and block-store graphs alive, and the servers cannot release
+    /// their runtimes while those are held elsewhere. Idempotent.
+    ///
+    /// A server leaves the cluster only once its thread is joined, so a panic
+    /// part-way through leaves the remainder for the next call — `Drop` makes
+    /// one — instead of dropping handles whose threads still run.
+    pub fn stop(&self) {
+        if self
+            .servers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped
+        {
+            return;
+        }
+
+        self.master_entries.clear();
+        #[cfg(feature = "fault-injection")]
+        self.worker_stores.clear();
+
+        // Workers before masters: a worker's rpc shutdown hook unregisters it
+        // from the master, and doing that against a stopped master turns a fast
+        // goodbye into minutes of retries. Every server gets its own budget, so
+        // one that spends all of it unregistering cannot leave the servers
+        // behind it — masters included — with no time at all.
+        while let Some(worker) = Self::take_next(&self.servers, |servers| &mut servers.workers) {
+            worker.shutdown.shutdown();
+            Self::await_stop(worker);
+        }
+        while let Some(master) = Self::take_next(&self.servers, |servers| &mut servers.masters) {
+            master.shutdown.shutdown();
+            Self::await_stop(master);
+        }
+
+        self.servers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped = true;
+    }
+
+    /// Takes the oldest server of one kind out of the cluster, if any is left.
+    ///
+    /// The lock is released before the server is stopped, and taken again per
+    /// server, so a panic while stopping one cannot poison the way to the rest.
+    fn take_next<S>(
+        servers: &Mutex<RunningServers>,
+        pick: impl FnOnce(&mut RunningServers) -> &mut Vec<RunningServer<S>>,
+    ) -> Option<RunningServer<S>> {
+        let mut guard = servers.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = pick(&mut guard);
+        if queue.is_empty() {
+            None
+        } else {
+            Some(queue.remove(0))
+        }
+    }
+
+    /// Longest a `stop` waits for one server to return.
+    const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn await_stop<S>(server: RunningServer<S>) {
+        let started = Instant::now();
+        let expected = server.done.recv_timeout(Self::STOP_TIMEOUT);
+        match expected {
+            // The thread reported it returned, or dropped the sender by
+            // unwinding: either way it is not running any more.
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                let _ = server.thread.join();
+            }
+            Err(RecvTimeoutError::Timeout) => warn!(
+                "mini cluster {} did not stop within {:?}",
+                server.label,
+                started.elapsed()
+            ),
         }
     }
 
@@ -414,5 +535,16 @@ impl MiniCluster {
 impl Default for MiniCluster {
     fn default() -> Self {
         Self::with_num(&ClusterConf::default(), 1, 1)
+    }
+}
+
+/// A finished test's cluster is shut down instead of outliving it.
+///
+/// Without this every test in a binary left a full set of masters and workers
+/// running, so file descriptors and threads grew with the number of tests and
+/// the last one failed with "Too many open files" (#2689).
+impl Drop for MiniCluster {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

@@ -25,6 +25,7 @@ use curvine_fs_api::RpcCode;
 use curvine_model::{BlockReportInfo, BlockReportStatus, ExtendedBlock, FileType};
 use curvine_proto::{ReportBlockReplicationRequest, ReportBlockReplicationResponse};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+use curvine_runtime::sync::StopSignal;
 use dashmap::DashMap;
 use log::{error, info, warn};
 use once_cell::sync::OnceCell;
@@ -93,6 +94,9 @@ pub struct WorkerReplicationManager {
     report_blocks: Arc<DashMap<i64, BlockReportInfo>>,
     replicate_chunk_size: usize,
     bandwidth: Arc<ReplicationBandwidth>,
+    /// Ends both background loops, which otherwise hold `Arc<Self>` and the
+    /// worker runtime forever.
+    stop: StopSignal,
 }
 
 impl WorkerReplicationManager {
@@ -127,6 +131,7 @@ impl WorkerReplicationManager {
                     .min(i32::MAX as usize),
             ),
             bandwidth,
+            stop: StopSignal::new(),
         };
         let handler = Arc::new(handler);
         Self::handle(&handler, async_runtime.clone(), recv);
@@ -141,15 +146,27 @@ impl WorkerReplicationManager {
         mut recv: Receiver<ReplicationJob>,
     ) {
         let target = me.target.clone();
+        let stop = me.stop.clone();
         async_runtime.spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::select! {
+                    _ = stop.wait() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
                 target.reap();
             }
         });
         let manager = me.clone();
+        let stop = me.stop.clone();
         async_runtime.spawn(async move {
-            while let Some(mut job) = recv.recv().await {
+            loop {
+                let mut job = tokio::select! {
+                    _ = stop.wait() => break,
+                    next = recv.recv() => match next {
+                        Some(job) => job,
+                        None => break,
+                    },
+                };
                 let result = if let Some(ms) = job.job_timeout_ms {
                     match tokio::time::timeout(
                         std::time::Duration::from_millis(ms),
@@ -190,6 +207,11 @@ impl WorkerReplicationManager {
                 }
             }
         });
+    }
+
+    /// Ends both background loops, releasing the `Arc<Self>` they hold.
+    pub fn shutdown(&self) {
+        self.stop.stop();
     }
 
     async fn report_job(
@@ -354,6 +376,7 @@ mod tests {
     use curvine_model::{BlockReportStatus, ExtendedBlock, StorageType, WorkerAddress};
     use curvine_proto::StorageTypeProto;
     use curvine_runtime::runtime::Runtime;
+    use curvine_runtime::sync::StopSignal;
     use dashmap::DashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -437,6 +460,7 @@ mod tests {
             report_blocks: report_blocks.clone(),
             replicate_chunk_size: 1,
             bandwidth: Arc::new(ReplicationBandwidth::new(0)),
+            stop: StopSignal::new(),
         };
 
         manager.queue_finalized_replica_report(1);

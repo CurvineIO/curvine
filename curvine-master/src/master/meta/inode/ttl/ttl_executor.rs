@@ -69,6 +69,11 @@ impl InodeTtlExecutor {
         self.filesystem.master_monitor.is_serving()
     }
 
+    /// True once the master has exited, which ends the cleanup loop.
+    pub fn is_stop(&self) -> bool {
+        self.filesystem.master_monitor.is_stop()
+    }
+
     fn is_empty_dir(&self, path: &str) -> FsResult<bool> {
         let fs_dir = self.filesystem.fs_dir();
         let fs_dir_guard = fs_dir.read();

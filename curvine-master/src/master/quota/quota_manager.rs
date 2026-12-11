@@ -24,6 +24,7 @@ use crate::master::Master;
 use curvine_error::FsError;
 use curvine_model::FilesystemInfo;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
+use curvine_runtime::sync::StopSignal;
 use parking_lot::RwLock;
 use std::collections::HashSet;
 use tokio::sync::mpsc;
@@ -35,6 +36,8 @@ pub struct QuotaManager {
     evictor: Arc<dyn Evictor>,
     ttl_executor: RwLock<Option<InodeTtlExecutor>>,
     tx: Sender<Option<FilesystemInfo>>,
+    /// Ends the eviction consumer, which would otherwise hold `Arc<Self>`.
+    stop: StopSignal,
 }
 
 impl QuotaManager {
@@ -56,19 +59,33 @@ impl QuotaManager {
             fs: fs.clone(),
             ttl_executor: RwLock::new(None),
             tx,
+            stop: StopSignal::new(),
         });
 
         let mgr = manager.clone();
 
         if !testing {
+            let stop = manager.stop.clone();
             rt.spawn(async move {
-                while let Some(cluster_info) = rx.recv().await {
+                loop {
+                    let cluster_info = tokio::select! {
+                        _ = stop.wait() => break,
+                        next = rx.recv() => match next {
+                            Some(info) => info,
+                            None => break,
+                        },
+                    };
                     mgr.handle_trigger(cluster_info);
                 }
             });
         }
 
         manager
+    }
+
+    /// Ends the eviction consumer, releasing the `Arc<Self>` it holds.
+    pub fn shutdown(&self) {
+        self.stop.stop();
     }
 
     /// Set the TTL executor after initialization (called once MountManager and UfsFactory are ready)

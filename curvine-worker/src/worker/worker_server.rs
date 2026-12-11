@@ -38,6 +38,7 @@ use log::info;
 use once_cell::sync::OnceCell;
 use std::sync::Arc;
 use std::thread;
+use tokio::sync::Notify;
 
 static CLUSTER_CONF: OnceCell<ClusterConf> = OnceCell::new();
 
@@ -175,6 +176,31 @@ pub struct Worker {
     rpc_server: Option<RpcServer<WorkerService>>,
     web_server: Option<WebServer<WorkerService>>,
     block_actor: BlockActor,
+    shutdown: WorkerShutdown,
+}
+
+/// Stops a started worker from outside its start thread.
+///
+/// `start` consumes the `Worker`, so a host that only keeps the started thread
+/// takes this handle first.
+#[derive(Clone)]
+pub struct WorkerShutdown {
+    rpc: Arc<Notify>,
+    web: Arc<Notify>,
+    replication_manager: Arc<WorkerReplicationManager>,
+}
+
+impl WorkerShutdown {
+    /// Stops the worker's listeners and background loops.
+    ///
+    /// The rpc stop also runs the worker's shutdown hooks (unregistering it
+    /// from the master and stopping the peer fanout) and flips the server state
+    /// the heartbeat and checksum loops read, so they exit on their own.
+    pub fn shutdown(&self) {
+        self.replication_manager.shutdown();
+        self.rpc.notify_one();
+        self.web.notify_one();
+    }
 }
 
 impl Worker {
@@ -304,6 +330,12 @@ impl Worker {
             }
         });
 
+        let shutdown = WorkerShutdown {
+            rpc: rpc_server.stop_handle(),
+            web: web_server.stop_handle(),
+            replication_manager: service.replication_manager.clone(),
+        };
+
         let worker = Self {
             start_ms,
             worker_id,
@@ -311,9 +343,15 @@ impl Worker {
             rpc_server: Some(rpc_server),
             web_server: Some(web_server),
             block_actor,
+            shutdown,
         };
 
         Ok(worker)
+    }
+
+    /// Handle that shuts this worker down after `start` has consumed it.
+    pub fn shutdown_handle(&self) -> WorkerShutdown {
+        self.shutdown.clone()
     }
 
     pub async fn start(&mut self) -> CommonResult<ServerStateListener> {
