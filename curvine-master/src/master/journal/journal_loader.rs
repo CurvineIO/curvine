@@ -2697,7 +2697,7 @@ mod tests {
             &dir,
             1,
             FsmState {
-                applied: applied.clone(),
+                applied,
                 ufs_applied: AppliedIndex {
                     term: 1,
                     index: 1,
@@ -2748,7 +2748,7 @@ mod tests {
             &clean_dir,
             1,
             FsmState {
-                applied: applied.clone(),
+                applied,
                 ufs_applied: applied,
             },
         )?;
