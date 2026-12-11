@@ -448,21 +448,52 @@ impl InodeStore {
         Ok(del_res)
     }
 
+    /// Refresh TTL bucket entries for a batch of persisted inodes. Single-inode
+    /// updates stay allocation-free; multi-inode batches acquire the TTL index
+    /// lock once.
+    fn refresh_ttl_inodes(&self, inodes: &[InodeView]) {
+        if inodes.is_empty() {
+            return;
+        }
+        if inodes.len() == 1 {
+            self.ttl_bucket_list.add(&inodes[0]);
+            return;
+        }
+        let mut updates = Vec::with_capacity(inodes.len());
+        for inode in inodes {
+            if inode.is_file_entry() {
+                self.ttl_bucket_list.add(inode);
+                continue;
+            }
+            match inode.expiration_ms() {
+                Ok(expiration_ms) => updates.push((inode.id(), expiration_ms)),
+                Err(_) => self.ttl_bucket_list.add(inode),
+            }
+        }
+        self.ttl_bucket_list.add_expirations(updates);
+    }
+
     pub fn apply_free(&self, inodes: Vec<InodeView>) -> CommonResult<()> {
         let mut batch = self.store.new_batch();
-        for inode in inodes {
-            batch.write_inode(&inode)?;
+        for inode in &inodes {
+            batch.write_inode(inode)?;
         }
         batch.commit()?;
+        // A released `Free` file no longer owes TTL work, and a deferred free
+        // may now be worth retrying: let the index re-read the expiration.
+        self.refresh_ttl_inodes(&inodes);
         Ok(())
     }
 
     pub fn apply_cache_invalidations(&self, inodes: Vec<InodeView>) -> CommonResult<()> {
         let mut batch = self.store.new_batch();
-        for inode in inodes {
-            batch.write_inode(&inode)?;
+        for inode in &inodes {
+            batch.write_inode(inode)?;
         }
         batch.commit()?;
+        // A failed or re-opened invalidation changes what the TTL scan may
+        // retry, so the index must not keep the pre-write entry.
+        self.refresh_ttl_inodes(&inodes);
         Ok(())
     }
 
@@ -497,6 +528,12 @@ impl InodeStore {
         batch.write_inode(dst_parent)?;
 
         batch.commit()?;
+
+        // Moving a name into or out of trash changes whether the inode owes
+        // TTL cleanup at all, so the live index has to follow the move.
+        if src_inode.is_trash_entry() != dst_inode.is_trash_entry() {
+            self.ttl_bucket_list.add(dst_inode);
+        }
 
         Ok(())
     }
@@ -609,10 +646,12 @@ impl InodeStore {
         let mut batch = self.store.new_batch();
         for inode in &inodes {
             batch.write_inode(inode)?;
-            self.ttl_bucket_list.add(inode);
         }
         batch.commit()?;
 
+        // The whole batch was written; refresh once instead of taking the TTL
+        // index lock per inode.
+        self.refresh_ttl_inodes(&inodes);
         Ok(())
     }
 
