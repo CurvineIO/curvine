@@ -47,6 +47,11 @@ pub struct JournalConf {
     // The queue size is high in concurrency, which has a great impact on metadata performance. It can be set to 0 and use an unbounded queue.
     pub writer_channel_size: usize,
     pub writer_flush_batch_size: u64,
+    // Longest a queued journal record waits before it is proposed to raft.
+    // `writer_commit_timeout_ms` is sized as a small multiple of this window
+    // plus one raft round trip, so raising this window without raising the
+    // commit budget turns healthy commits into false `NotLeaderMaster`
+    // answers.
     pub writer_flush_batch_ms: u64,
 
     // Byte ceiling for one Propose frame. The op-count limit
@@ -61,6 +66,20 @@ pub struct JournalConf {
     // the sender. Pure sender-side, no format or replay change; `false` turns
     // it off for A/B comparison or rollback without a rebuild.
     pub coalesce_add_block: bool,
+
+    // How long a metadata-mutating RPC waits for its journal entries to be
+    // committed by a raft majority before the master answers. A success ACK
+    // then implies the write is durable across failover (#1814); a leader
+    // that cannot reach a quorum answers NotLeader instead of acknowledging
+    // a write the next majority would lose.
+    //
+    // The budget only ever bounds the failure path: a healthy commit costs one
+    // flush window (`writer_flush_batch_ms`) plus one raft round trip, so a
+    // small multiple of those leaves ample headroom. It also bounds how long
+    // the RPC worker stays parked, and those workers are shared with reads and
+    // worker heartbeats, so keep it far below a client retry budget. 0 disables
+    // the wait and restores the fire-and-forget behaviour.
+    pub writer_commit_timeout_ms: u64,
 
     // Follower time trigger for creating a snapshot. Entry count can also
     // request one, but `snapshot_min_interval` still allows only one snapshot
@@ -397,6 +416,7 @@ impl Default for JournalConf {
             writer_flush_batch_ms: 10,
             writer_flush_batch_bytes: 4 * 1024 * 1024,
             coalesce_add_block: true,
+            writer_commit_timeout_ms: 100,
             snapshot_interval: "6h".to_string(),
             snapshot_min_interval: DurationUnit::new(10 * DurationUnit::MINUTE),
             leader_create_snapshot: None,
