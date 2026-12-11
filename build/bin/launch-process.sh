@@ -127,6 +127,44 @@ run_foreground() {
     exec "${SERVICE_CMD[@]}"
 }
 
+# Whether pid may be signalled at all: an integer above 1. `kill -0` passes
+# for 0 (our own process group) and a corrupted pid file must not carry such
+# a value into kill.
+pid_is_safe() {
+  local pid=$1
+  case "${pid}" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "${pid}" -gt 1 ] || return 1
+  return 0
+}
+
+# Process name of SERVICE_NAME as `ps -o comm` reports it on Linux (truncated
+# to TASK_COMM_LEN). Empty for an unknown service, whose pid is not checked.
+service_process_name() {
+  case "${SERVICE_NAME}" in
+    master|worker|mds|transfer) echo "curvine-server" ;;
+    s3-gateway) echo "curvine-s3-gateway" ;;
+    fuse) echo "curvine-fuse" ;;
+    *) echo "" ;;
+  esac
+}
+
+# Whether pid still runs the service binary. A pid file that survived a
+# reboot or container restart can name a reused pid; signalling it would hit
+# an unrelated process. local-cluster.sh guards the force-kill path the same
+# way (pid_is_service). When ps is unavailable, the name check is skipped.
+pid_runs_service() {
+  local pid=$1 expected comm
+  if command -v ps > /dev/null 2>&1; then
+    expected="$(service_process_name)"
+    [ -n "${expected}" ] || return 0
+    comm="$(ps -p "${pid}" -o comm= 2>/dev/null)"
+    [[ "${comm}" == *"${expected:0:15}"* ]] || return 1
+  fi
+  return 0
+}
+
 waitPid() {
   PID=$1
   n=`expr ${GRACEFULLY_TIMEOUT} / 3`
@@ -146,7 +184,17 @@ stop() {
   if [ -f "${PID_FILE}" ]; then
     local PID
     PID=$(cat "${PID_FILE}")
+    if ! pid_is_safe "$PID"; then
+      echo "pid file ${PID_FILE} holds an invalid pid; removing it"
+      rm -f "${PID_FILE}"
+      return 0
+    fi
     if kill -0 "$PID" > /dev/null 2>&1; then
+      if ! pid_runs_service "$PID"; then
+        echo "pid=${PID} in ${PID_FILE} no longer runs ${SERVICE_NAME}; dropping the stale pid file"
+        rm -f "${PID_FILE}"
+        return 0
+      fi
       echo "stopping ${SERVICE_NAME}"
 
       kill "${PID}"
@@ -192,7 +240,15 @@ reload() {
   
   if [ -f "${PID_FILE}" ]; then
     local OLD_PID=`cat ${PID_FILE}`
+    if ! pid_is_safe "$OLD_PID"; then
+      echo "pid file ${PID_FILE} holds an invalid pid; refusing to reload"
+      exit 1
+    fi
     if kill -0 $OLD_PID > /dev/null 2>&1; then
+      if ! pid_runs_service "$OLD_PID"; then
+        echo "pid=${OLD_PID} in ${PID_FILE} no longer runs ${SERVICE_NAME}; refusing to reload"
+        exit 1
+      fi
       echo "reloading ${SERVICE_NAME} (sending SIGUSR1 to pid ${OLD_PID})"
       kill -USR1 ${OLD_PID}
       if [ $? -ne 0 ]; then
