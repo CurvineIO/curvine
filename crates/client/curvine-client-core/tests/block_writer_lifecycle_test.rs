@@ -919,6 +919,19 @@ fn degraded_commit_prunes_cached_locations_for_seek_back_reopen() {
                 .collect::<Vec<_>>(),
             vec![41, 43]
         );
+        // Wait for the detached best-effort Cancel spawned on w2 eviction to
+        // land before snapshotting w2's Open count for the seek-back reopen.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !observed_connections(&obs2, RequestStatus::Cancel).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for best-effort cancel on evicted worker");
+
         let w2_opens_before = observed_connections(&obs2, RequestStatus::Open).len();
         let mut reopen = BlockWriter::new(ctx.clone(), reopen_lb0, off, 64)
             .await
