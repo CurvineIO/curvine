@@ -23,12 +23,12 @@ use crate::master::quota::eviction::EvictionConf;
 use crate::master::{
     MasterMonitor, MetaRaftJournal, MountManager, QuotaManager, SyncFsDir, SyncWorkerManager,
 };
-use curvine_config::ClusterConf;
+use curvine_config::{ClusterConf, LogBackend};
 use curvine_core_error::err_box;
 use curvine_error::FsResult;
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::proto::raft::SnapshotData;
-use curvine_raft::raft::storage::{AppStorage, LogStorage, RocksLogStorage};
+use curvine_raft::raft::storage::{AppStorage, LogStorage, LogStore};
 use curvine_raft::raft::{RaftClient, RaftResult, RoleMonitor, RoleStateListener};
 use curvine_runtime::common::FileUtils;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
@@ -64,6 +64,7 @@ struct FsInitParts {
 #[derive(Debug, Eq, PartialEq)]
 enum MasterDataDirState {
     RocksDb,
+    RaftEngine,
     CleanEmpty,
     Invalid,
 }
@@ -151,21 +152,28 @@ impl JournalSystem {
         let meta_state =
             Self::classify_master_data_dir(&meta_db_conf.base_dir, &meta_db_conf.data_dir, None);
         let recovery_marker = conf.journal.recovery_marker();
-        let journal_state = Self::classify_master_data_dir(
+        let journal_state = Self::classify_journal_data_dir(
             &journal_db_conf.base_dir,
             &journal_db_conf.data_dir,
             Some(&recovery_marker),
+            conf.journal.log_backend,
         );
 
-        if meta_state == MasterDataDirState::RocksDb && journal_state == MasterDataDirState::RocksDb
-        {
+        // The journal backend decides which store layout is valid in the
+        // journal dir; the meta store is always RocksDB.
+        let journal_ok = match conf.journal.log_backend {
+            LogBackend::Rocksdb => journal_state == MasterDataDirState::RocksDb,
+            LogBackend::RaftEngine => journal_state == MasterDataDirState::RaftEngine,
+        };
+
+        if meta_state == MasterDataDirState::RocksDb && journal_ok {
             return Ok(());
         }
 
         // An interrupted rebuild already validated the journal and discarded
         // the derived meta store; the journal loader resets and replays it
         // again on this start, so the half-built meta dir is not authoritative.
-        if journal_state == MasterDataDirState::RocksDb
+        if journal_ok
             && InodeStore::rebuild_marker_path(&meta_db_conf).try_exists()?
             && meta_state != MasterDataDirState::RocksDb
         {
@@ -185,13 +193,18 @@ impl JournalSystem {
         if meta_state != MasterDataDirState::RocksDb {
             invalid_dirs.push(format!("meta={}", meta_db_conf.data_dir));
         }
-        if journal_state != MasterDataDirState::RocksDb {
-            invalid_dirs.push(format!("journal={}", journal_db_conf.data_dir));
+        if !journal_ok {
+            let journal_path = match conf.journal.log_backend {
+                LogBackend::Rocksdb => &journal_db_conf.data_dir,
+                LogBackend::RaftEngine => &journal_db_conf.base_dir,
+            };
+            invalid_dirs.push(format!("journal={journal_path}"));
         }
 
         err_box!(
-            "format_master=false found inconsistent or invalid master data directories: {}. Meta and journal must either both be valid RocksDB stores or both be missing/clean empty; non-empty non-RocksDB directories are refused. For replacing an HA master, preseed a consistent meta and journal copy before starting the pod",
-            invalid_dirs.join(", ")
+            "format_master=false found inconsistent or invalid master data directories: {}. Meta must be a valid RocksDB store and the journal must match journal.log_backend ({:?}); both must either be valid or both be missing/clean empty; non-empty directories of the wrong format are refused. For replacing an HA master, preseed a consistent meta and journal copy before starting the pod",
+            invalid_dirs.join(", "),
+            conf.journal.log_backend
         )
     }
 
@@ -200,8 +213,21 @@ impl JournalSystem {
         data_dir: &str,
         allowed_entry: Option<&Path>,
     ) -> MasterDataDirState {
+        Self::classify_journal_data_dir(base_dir, data_dir, allowed_entry, LogBackend::Rocksdb)
+    }
+
+    fn classify_journal_data_dir(
+        base_dir: &str,
+        data_dir: &str,
+        allowed_entry: Option<&Path>,
+        log_backend: LogBackend,
+    ) -> MasterDataDirState {
         if Self::looks_like_rocksdb_data_dir(data_dir) {
             return MasterDataDirState::RocksDb;
+        }
+        if log_backend == LogBackend::RaftEngine && Self::looks_like_raft_engine_data_dir(base_dir)
+        {
+            return MasterDataDirState::RaftEngine;
         }
 
         let base_path = Path::new(base_dir);
@@ -271,6 +297,28 @@ impl JournalSystem {
             .unwrap_or(false)
     }
 
+    // A successful Engine::open creates an append-queue file even before the
+    // first write. LOCK alone can be left by an incomplete or damaged open;
+    // accepting it would let the engine silently recreate an empty journal.
+    fn looks_like_raft_engine_data_dir(path: &str) -> bool {
+        let path = Path::new(path);
+        if !path.is_dir() || !path.join("LOCK").is_file() {
+            return false;
+        }
+        fs::read_dir(path)
+            .map(|entries| {
+                entries.filter_map(Result::ok).any(|entry| {
+                    entry.path().is_file()
+                        && entry.file_name().to_str().is_some_and(|name| {
+                            name.strip_suffix(".raftlog").is_some_and(|seq| {
+                                seq.len() == 16 && seq.bytes().all(|byte| byte.is_ascii_digit())
+                            })
+                        })
+                })
+            })
+            .unwrap_or(false)
+    }
+
     pub fn from_conf(conf: &ClusterConf) -> FsResult<Self> {
         // Check the persistent marker before any directory formatting, even if
         // the configuration flag was removed during an interrupted recovery.
@@ -287,7 +335,7 @@ impl JournalSystem {
 
         let rt = conf.journal.create_runtime();
 
-        let log_store = RocksLogStorage::from_conf(&conf.journal, conf.format_master);
+        let log_store = LogStore::from_conf(&conf.journal, conf.format_master);
 
         let db_conf = conf.db_conf();
         if conf.format_master && FileUtils::exists(&db_conf.data_dir) {
@@ -395,7 +443,7 @@ impl JournalSystem {
     }
 
     // The raft log store, i.e. the journal RocksDB.
-    pub fn log_store(&self) -> RocksLogStorage {
+    pub fn log_store(&self) -> LogStore {
         self.raft_journal.log_store().clone()
     }
 

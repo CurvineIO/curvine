@@ -31,6 +31,12 @@ pub use self::rocks_storage_core::RocksStorageCore;
 mod rocks_log_storage;
 pub use self::rocks_log_storage::RocksLogStorage;
 
+mod raft_engine_log_storage;
+pub use self::raft_engine_log_storage::{RaftEngineCore, RaftEngineLogStorage};
+
+mod log_store;
+pub use self::log_store::LogStore;
+
 mod peer_storage;
 pub use self::peer_storage::PeerStorage;
 

@@ -36,7 +36,7 @@ use curvine_model::{
     ListOptions, MountInfo, MountOptions, Provider, StorageType, WorkerInfo, WriteType,
 };
 use curvine_raft::conf::JournalConfExt;
-use curvine_raft::raft::storage::RocksLogStorage;
+use curvine_raft::raft::storage::LogStore;
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::Runtime;
 use curvine_unified_fs::UfsFileSystem;
@@ -74,7 +74,7 @@ pub struct MasterRouterHandler {
     start_time_ms: i64,
     metrics: &'static MasterMetrics,
     fault_http: FaultHttpControl,
-    journal_store: RocksLogStorage,
+    journal_store: LogStore,
     /// A standby's worker manager and inode gauges are empty, so `/api/overview`
     /// must ask the active master through the normal client RPC path.
     standby_client: Option<Arc<dyn OverviewInfoSource>>,
@@ -90,7 +90,7 @@ impl MasterRouterHandler {
         mount_manager: Arc<MountManager>,
         metrics: &'static MasterMetrics,
         fault_http: FaultHttpControl,
-        journal_store: RocksLogStorage,
+        journal_store: LogStore,
         rt: Arc<Runtime>,
     ) -> Self {
         // `/api/overview` is polled by the UI every few seconds. Do not inherit
@@ -1323,7 +1323,7 @@ worker_num{tag=\"lost\"} 1
             start_time_ms: LocalTime::mills() as i64,
             metrics: Master::get_metrics().unwrap(),
             fault_http: FaultHttpControl::default(),
-            journal_store: RocksLogStorage::from_conf(&conf.journal, true),
+            journal_store: LogStore::from_conf(&conf.journal, true),
             standby_client: None,
             render_lock: Arc::new(Mutex::new(())),
         }
@@ -1548,7 +1548,7 @@ worker_num{tag=\"lost\"} 1
                 .set_role_for_test(curvine_raft::raft::RoleState::Follower);
         }
         let mount_manager = Arc::new(MountManager::new(fs.clone()));
-        let journal_store = RocksLogStorage::from_conf(&conf.journal, true);
+        let journal_store = LogStore::from_conf(&conf.journal, true);
         let rt = Arc::new(Runtime::single());
         MasterRouterHandler::new(
             conf,

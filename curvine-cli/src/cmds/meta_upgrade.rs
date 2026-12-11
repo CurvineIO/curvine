@@ -20,7 +20,7 @@
 
 use crate::upgrade::{run, UpgradeOptions, UpgradeReport};
 use clap::Parser;
-use curvine_config::{ClusterConf, ConfigLoader, DiscoveredPath};
+use curvine_config::{ClusterConf, ConfigLoader, DiscoveredPath, LogBackend};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_raft::conf::JournalConfExt;
 use std::path::PathBuf;
@@ -116,6 +116,14 @@ impl MetaUpgradeCommand {
         // old build left behind: a cluster that ran with the journal disabled
         // still has meta data to convert, and one that ran with it enabled has a
         // raft log that must be converted too. The directory decides.
+        let journal_source = self
+            .journal_dir
+            .as_deref()
+            .or_else(|| conf.as_ref().map(|conf| conf.journal.journal_dir.as_str()));
+        reject_raft_engine_journal(
+            journal_source,
+            conf.as_ref().map(|conf| conf.journal.log_backend),
+        )?;
         let journal_dir = match self.journal_dir {
             Some(dir) => Some(dir),
             None => conf
@@ -249,6 +257,21 @@ fn has_journal_store(dir: &str) -> bool {
     PathBuf::from(dir).join("data").join("CURRENT").exists()
 }
 
+fn reject_raft_engine_journal(dir: Option<&str>, backend: Option<LogBackend>) -> CommonResult<()> {
+    let engine_detected = dir.is_some_and(|dir| {
+        let base = PathBuf::from(dir);
+        base.join("LOCK").is_file()
+            || (base.join("data").join("LOCK").is_file()
+                && !base.join("data").join("CURRENT").is_file())
+    });
+    if backend == Some(LogBackend::RaftEngine) || engine_detected {
+        return err_box!(
+            "meta-upgrade does not support raft-engine journals (configured or detected); no upgrade output was created"
+        );
+    }
+    Ok(())
+}
+
 /// Load the cluster config, reporting where it came from. Returns `None` when no
 /// config file was configured or found, so the caller can fall back to explicit
 /// source directories.
@@ -295,6 +318,39 @@ fn etc_config() -> Option<DiscoveredPath> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_journals_are_rejected_before_upgrade() {
+        let root = std::env::temp_dir().join(format!(
+            "meta-upgrade-engine-{}",
+            curvine_runtime::common::Utils::rand_id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.to_str().unwrap();
+        assert!(reject_raft_engine_journal(Some(path), Some(LogBackend::RaftEngine)).is_err());
+        assert!(reject_raft_engine_journal(Some(path), None).is_ok());
+        std::fs::write(root.join("LOCK"), b"").unwrap();
+        assert!(reject_raft_engine_journal(Some(path), None).is_err());
+        let output = root.join("out");
+        let command = MetaUpgradeCommand {
+            out_dir: Some(output.to_string_lossy().into_owned()),
+            meta_dir: Some(root.join("meta").to_string_lossy().into_owned()),
+            journal_dir: Some(path.to_owned()),
+            with_meta_data: false,
+            dry_run: false,
+        };
+        let error = command.execute(None).unwrap_err();
+        assert!(error.to_string().contains("does not support raft-engine"));
+        assert!(error.to_string().contains("configured or detected"));
+        assert!(!output.exists());
+        std::fs::remove_file(root.join("LOCK")).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data/LOCK"), b"").unwrap();
+        assert!(reject_raft_engine_journal(Some(path), None).is_err());
+        std::fs::write(root.join("data/CURRENT"), b"").unwrap();
+        assert!(reject_raft_engine_journal(Some(path), None).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn install_targets_follow_the_config_not_the_source_overrides() {

@@ -29,7 +29,7 @@ use curvine_metrics::GaugeVec;
 use curvine_model::RenameFlags;
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::proto::raft::{AppliedIndex, FsmState, SnapshotData, SnapshotFileInfo};
-use curvine_raft::raft::storage::{AppStorage, ApplyMsg, LogStorage, RocksLogStorage};
+use curvine_raft::raft::storage::{AppStorage, ApplyMsg, LogStorage, LogStore};
 use curvine_raft::raft::{
     FollowerReadinessMonitor, OwedEntriesWriter, RaftClient, RaftResult, RaftUtils,
     OWED_ENTRIES_FILE, OWED_ENTRIES_PAGE,
@@ -60,7 +60,7 @@ pub struct JournalLoader {
     fs_dir: SyncFsDir,
     mnt_mgr: Arc<MountManager>,
     ufs_loader: UfsLoader,
-    log_store: RocksLogStorage,
+    log_store: LogStore,
     sender: AsyncSender<ApplyMsg>,
     fsm_state: Arc<Mutex<FsmState>>,
     retain_checkpoint_num: usize,
@@ -85,7 +85,7 @@ impl JournalLoader {
         let rt = conf.create_runtime();
         let client = RaftClient::from_conf(rt.clone(), conf);
         let journal_writer = Arc::new(JournalWriter::new(true, client, conf)?);
-        let log_store = RocksLogStorage::from_conf(conf, false);
+        let log_store = LogStore::from_conf(conf, false);
         Self::build(
             rt,
             fs_dir,
@@ -108,7 +108,7 @@ impl JournalLoader {
         mnt_mgr: Arc<MountManager>,
         conf: &JournalConf,
         cluster_conf: &ClusterConf,
-        log_store: RocksLogStorage,
+        log_store: LogStore,
         journal_writer: Arc<JournalWriter>,
         follower_readiness: FollowerReadinessMonitor,
         term: Arc<AtomicU64>,
@@ -136,7 +136,7 @@ impl JournalLoader {
         mnt_mgr: Arc<MountManager>,
         conf: &JournalConf,
         cluster_conf: &ClusterConf,
-        log_store: RocksLogStorage,
+        log_store: LogStore,
         journal_writer: Arc<JournalWriter>,
         follower_readiness: FollowerReadinessMonitor,
         testing: bool,
@@ -686,7 +686,7 @@ impl JournalLoader {
     /// Returns the payload length, or `None` when this member's log does not
     /// hold the whole range.
     fn write_owed_entries(
-        log_store: &RocksLogStorage,
+        log_store: &LogStore,
         dir: &str,
         owed_from: u64,
         owed_to: u64,
@@ -722,7 +722,7 @@ impl JournalLoader {
     }
 
     fn attach_owed_entries(
-        log_store: &RocksLogStorage,
+        log_store: &LogStore,
         dir: &str,
         data: &mut SnapshotData,
     ) -> RaftResult<()> {
@@ -2671,7 +2671,7 @@ mod tests {
             journal_dir: Utils::test_sub_dir(format!("owed-entries-{}", Utils::rand_id())),
             ..Default::default()
         };
-        let log_store = RocksLogStorage::from_conf(&conf, true);
+        let log_store = LogStore::from_conf(&conf, true);
         let entries: Vec<Entry> = (1..=3)
             .map(|index| Entry {
                 index,
