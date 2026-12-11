@@ -378,6 +378,19 @@ message GetFilesystemInfoResponse {
     optional ServerCompatibilityInfoProto compatibility = 1000;
 }
 
+// Request allocatable filesystem capacity for statfs without topology details.
+message GetFilesystemCapacityRequest {
+}
+
+// Only Live workers contribute. Masters send both counters, including explicit zeros.
+// Clients fetch full filesystem info if either counter is absent.
+message GetFilesystemCapacityResponse {
+    // Total allocatable capacity in bytes across Live workers.
+    optional int64 capacity = 1;
+    // Available allocatable bytes across Live workers, excluding scheduled bytes.
+    optional int64 available = 2;
+}
+
 message SetAttrOptsProto {
     required bool recursive = 1;
     optional int32 replicas = 2;
