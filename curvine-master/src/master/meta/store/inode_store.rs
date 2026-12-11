@@ -1827,9 +1827,29 @@ mod tests {
         }
 
         let (_, restored) = store.create_tree()?;
-        // get_file_counts() reads the process-global MasterMetrics gauges, which
-        // any other test in this binary overwrites, so count the restored tree.
-        assert_eq!(restored.children().len(), num_dirs as usize);
+
+        // create_tree ends by publishing the restored totals through
+        // FileSystemStats, which is what the overview endpoint reports
+        // (router_handler.rs). The counters are instance-local since #2888
+        // (`6c6209c6`), so this reads only this store's numbers.
+        assert_eq!(
+            store.get_file_counts(),
+            (num_dirs as i64, (num_dirs * files_per_dir) as i64)
+        );
+
+        // The same totals counted from the tree. This also fails when a restore
+        // drops one directory edge and duplicates another, which a count alone
+        // cannot see.
+        let mut names: Vec<String> = restored
+            .children()
+            .into_iter()
+            .map(|c| c.name().to_string())
+            .collect();
+        names.sort();
+        let mut expected_dirs: Vec<String> = (0..num_dirs).map(|i| format!("d{}", i)).collect();
+        expected_dirs.sort();
+        assert_eq!(names, expected_dirs);
+
         for dir in restored.children() {
             assert!(dir.is_dir(), "{} should be a directory", dir.name());
             assert_eq!(dir.children().len(), files_per_dir as usize);
@@ -1919,8 +1939,8 @@ mod tests {
             .map(|c| (c.name(), c.id()))
             .collect();
         assert_eq!(children, vec![("a", 6001), ("b", 6001), ("p", 6002)]);
-        // The three edges are files. The old count came from the shared gauges,
-        // which another test in this binary can overwrite mid-run.
+        // create_tree publishes the restored totals; instance-local since #2888.
+        assert_eq!(store.get_file_counts(), (0, 3));
         assert!(restored.children().iter().all(|child| child.is_file()));
         assert_eq!(store.get_ttl_bucket_list().total_inodes(), 1);
 
@@ -1964,8 +1984,10 @@ mod tests {
             assert_eq!(files, vec!["f0", "f1", "f2"], "under {}", dir.name());
             assert!(dir.get_child("f1").is_some());
         }
-        // 300 dirs x 3 files, counted from the restored tree because
-        // get_file_counts() reads gauges every test in this binary shares.
+        // create_tree publishes the restored totals; instance-local since #2888.
+        assert_eq!(store.get_file_counts(), (300, 900));
+
+        // And the same counts taken from the tree itself.
         assert_eq!(restored.children().len(), 300);
         assert_eq!(
             restored
@@ -2078,24 +2100,17 @@ mod tests {
         );
 
         let start = std::time::Instant::now();
-        let (last_inode_id, restored) = store.create_tree()?;
+        let (last_inode_id, _root) = store.create_tree()?;
         let elapsed_ms = start.elapsed().as_millis();
 
-        // Counted from the restored tree: get_file_counts() reads process-global
-        // gauges that parallel tests in this binary also write.
-        let dir_count = restored.children().len();
-        let file_count: usize = restored
-            .children()
-            .iter()
-            .map(|dir| dir.children().len())
-            .sum();
+        let (dir_count, file_count) = store.get_file_counts();
         println!(
             "bench: create_tree total={} ms, last_inode_id={}, dir_count={}, file_count={}",
             elapsed_ms, last_inode_id, dir_count, file_count
         );
 
-        assert_eq!(file_count, (num_dirs * files_per_dir) as usize);
-        assert_eq!(dir_count, num_dirs as usize);
+        assert_eq!(file_count, (num_dirs * files_per_dir) as i64);
+        assert_eq!(dir_count, num_dirs as i64);
 
         // Assert total < 10 seconds for ~100K inodes.
         assert!(
