@@ -1139,6 +1139,7 @@ impl CurvineFileSystem {
         file_uid: u32,
         file_gid: u32,
         mode: u32,
+        object_store: bool,
     ) -> FuseResult<()> {
         let caller_uid = header.uid;
         let caller_gid = header.gid;
@@ -1147,8 +1148,13 @@ impl CurvineFileSystem {
             return Ok(());
         }
 
+        // An object store cannot record an mtime, so the daemon keeps it in the
+        // dcache only and a denial here buys nothing: it breaks every tool that
+        // preserves times after a copy (`cp -p`, `rsync -a`, `rclone copy`).
+        // Write access is still required, exactly like the explicit `*_NOW`
+        // form below.
         let setting_now = (valid & (FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0;
-        if setting_now {
+        if setting_now || object_store {
             let permission_bits =
                 if FuseUtils::caller_in_file_group(caller_gid, file_gid, caller_pid) {
                     (mode >> 3) & 0o7
@@ -1584,6 +1590,7 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         if Self::is_time_only_setattr(op.arg.valid) {
+            let object_store = self.fs.get_mount(&path, RpcCode::SetAttr).await?.is_some();
             Self::check_utime_setattr_permission(
                 self.conf.check_permission,
                 op.arg.valid,
@@ -1591,6 +1598,7 @@ impl fs::FileSystem for CurvineFileSystem {
                 file_uid,
                 file_gid,
                 cur_status.mode,
+                object_store,
             )?;
         } else {
             Self::check_setattr_permission(
@@ -1849,6 +1857,16 @@ impl fs::FileSystem for CurvineFileSystem {
 
         let keep_cache = if self.conf.direct_io {
             false
+        } else if handle.writer_is_ufs()
+            && action.write()
+            && !truncate
+            && (op.arg.flags & libc::O_CREAT as u32) == 0
+        {
+            // A plain write open defers its object work, so the writer carries a
+            // placeholder status (length 0, not complete). Do not let it replace
+            // the length the inode already knows for an existing file; the
+            // writer's own progress is applied by get_attr while it is open.
+            true
         } else {
             // Page cache consistency is handled by open flags; explicit inode
             // invalidation can deadlock inside send_inode_out on some older kernels.
@@ -1895,8 +1913,12 @@ impl fs::FileSystem for CurvineFileSystem {
             );
         }
 
-        let (entry_valid, entry_valid_nsec, attr_valid, attr_valid_nsec) =
-            FuseUtils::kernel_cache_timeouts(&self.conf);
+        let (entry_valid, entry_valid_nsec, _, _) = FuseUtils::kernel_cache_timeouts(&self.conf);
+        // A just-created file is reported with length 0, but data may land (and be
+        // committed) before the kernel would ever ask again. Never let the kernel
+        // cache that zero: the next GETATTR is answered from the dcache, which
+        // release() refreshes with the committed length (#2881).
+        let (attr_valid, attr_valid_nsec) = (0, 0);
         // Creating a name bumps the parent's mtime/ctime on the master, but the
         // daemon's metadata cache would otherwise keep serving the old times to
         // the kernel's post-create GETATTR (pjdfstest open/00 33-34).
@@ -1993,11 +2015,20 @@ impl fs::FileSystem for CurvineFileSystem {
             }
         };
 
-        let (handle, mut release_result) = self.state.release_handle(ino, op.arg.fh).await?;
+        let (handle, mut release_result, written) =
+            self.state.release_handle(ino, op.arg.fh).await?;
 
         if handle.has_writer() {
-            self.state
-                .invalid_cache(op.header.nodeid, None, INVAL_REASON_RELEASE);
+            match written {
+                // The writer's committed length is already cached on the inode.
+                Some(_) => {}
+                // No committed length to cache: either this is a native mount,
+                // where the master stays authoritative, or the close did not
+                // complete cleanly. The next stat re-reads the backend.
+                None => self
+                    .state
+                    .invalid_cache(op.header.nodeid, None, INVAL_REASON_RELEASE),
+            }
         }
 
         let log_path = path
@@ -2363,7 +2394,9 @@ impl fs::FileSystem for CurvineFileSystem {
 
         if FuseUtils::s_isreg(op.arg.mode) {
             let create_in = fuse_create_in {
-                flags: OpenFlags::new_create().value(),
+                // mknod(2) must fail on an existing name; FUSE_CREATE without
+                // O_EXCL would open it instead.
+                flags: OpenFlags::new_create().set_exclusive(true).value(),
                 mode: op.arg.mode,
                 umask: op.arg.umask,
                 padding: op.arg.padding,
@@ -2374,7 +2407,7 @@ impl fs::FileSystem for CurvineFileSystem {
                 name: op.name,
             };
             let res = self.create(op).await?;
-            let (_, close_result) = self.state.release_handle(res.0.nodeid, res.1.fh).await?;
+            let (_, close_result, _) = self.state.release_handle(res.0.nodeid, res.1.fh).await?;
             close_result?;
             let out = fuse_entry_out {
                 nodeid: res.0.nodeid,
@@ -3473,8 +3506,38 @@ mod tests {
             0,
             100,
             0o660,
+            false,
         )
         .unwrap();
+    }
+
+    /// An object store cannot keep an mtime, so an explicit time from a caller
+    /// with write access must not fail the syscall: `cp -p`, `rsync -a` and
+    /// `rclone copy` all set the mtime right after writing.
+    #[test]
+    fn utime_setattr_allows_explicit_times_on_object_store_with_write() {
+        super::CurvineFileSystem::check_utime_setattr_permission(
+            true,
+            FATTR_MTIME,
+            &hdr(1000, 100, 0),
+            0,
+            100,
+            0o660,
+            true,
+        )
+        .unwrap();
+
+        let err = super::CurvineFileSystem::check_utime_setattr_permission(
+            true,
+            FATTR_MTIME,
+            &hdr(1000, 100, 0),
+            0,
+            100,
+            0o440,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.errno(), libc::EACCES);
     }
 
     #[test]
@@ -3486,6 +3549,7 @@ mod tests {
             0,
             100,
             0o666,
+            false,
         )
         .unwrap_err();
         assert_eq!(err.errno(), libc::EPERM);
@@ -3500,6 +3564,7 @@ mod tests {
             0,
             100,
             0o555,
+            false,
         )
         .unwrap_err();
         assert_eq!(err.errno(), libc::EACCES);
