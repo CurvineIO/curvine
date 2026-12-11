@@ -88,6 +88,16 @@ pub struct Inode {
     #[serde(default)]
     pub status_seq: u64,
 
+    /// Set when a local writer committed a length but the object may not be
+    /// published yet.
+    ///
+    /// A deferred create publishes at close, so for a moment the path exists in
+    /// this mount's cache and not in the backend. Lookups inside that window are
+    /// answered from the dcache while this is set; any backend status that lands
+    /// afterwards clears it, because backend truth wins.
+    #[serde(default)]
+    pub published_pending: bool,
+
     pub dir: Option<Box<DirEntry>>,
 
     pub mark_delete: bool,
@@ -284,6 +294,9 @@ impl Inode {
         self.lifecycle = Lifecycle::Cached;
         self.last_access = LocalTime::mills();
         self.status_seq = self.status_seq.saturating_add(1);
+        // The object appears when RELEASE completes; until a backend status says
+        // otherwise, answer lookups from this mount's cache.
+        self.published_pending = true;
     }
 
     pub fn update_dirty_len(&mut self, len: i64) -> FuseResult<()> {
@@ -342,6 +355,7 @@ impl Inode {
         self.lifecycle = Lifecycle::Cached;
         self.last_access = LocalTime::mills();
         self.status_seq = self.status_seq.saturating_add(1);
+        self.published_pending = false;
     }
 
     pub fn invalid_cache(&mut self) {
@@ -573,6 +587,23 @@ mod tests {
             inode.cache_valid(0),
             "the committed status must be servable"
         );
+    }
+
+    /// A commit marks the length as locally known but not yet published, so
+    /// lookups inside the publish window can be answered from the dcache.
+    /// Backend truth clears it.
+    #[test]
+    fn commit_marks_unpublished_and_backend_status_clears_it() {
+        let mut inode = Inode::with_status(7, 1, "f", FileStatus::default(), 0);
+
+        inode.commit_written_len(4096, 10);
+        assert!(inode.published_pending);
+
+        inode.update_status(FileStatus {
+            len: 4096,
+            ..Default::default()
+        });
+        assert!(!inode.published_pending);
     }
 
     /// An older mtime from a racy second writer must not roll the timestamp back.
