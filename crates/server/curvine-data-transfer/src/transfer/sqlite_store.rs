@@ -31,8 +31,8 @@ use std::path::Path;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
-    TransferStore, TransferTaskStateUpdate,
+    apply_task_report_progress, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
+    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
@@ -1106,7 +1106,7 @@ impl TransferStore for SqliteTransferStore {
         run_id: u64,
         after_ms: i64,
         limit: usize,
-    ) -> FsResult<Vec<TransferTaskRecord>> {
+    ) -> FsResult<FailedTaskScan> {
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(
@@ -1132,7 +1132,9 @@ impl TransferStore for SqliteTransferStore {
                 sqlite_task_row,
             )
             .map_err(sqlite_err)?;
-        collect_sqlite_rows(rows)
+        let tasks = collect_sqlite_rows(rows)?;
+        let through_ms = tasks.last().map(|task| task.updated_at).unwrap_or(after_ms);
+        Ok(FailedTaskScan { tasks, through_ms })
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {

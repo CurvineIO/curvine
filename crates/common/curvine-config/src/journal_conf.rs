@@ -173,6 +173,12 @@ pub struct JournalConf {
     /// written by a newer-schema leader during a rolling upgrade. Skipping is
     /// permanent: the dropped ops are never replayed again and this master may
     /// diverge from its peers.
+    ///
+    /// For recovery, preserve the checkpoint and journal first. Validate a
+    /// consistent checkpoint and retained committed log on an isolated copy,
+    /// comparing Raft indexes and terms (journal op IDs are not Raft indexes).
+    /// Enabling `journal.ignore_reply_error` does not repair missing namespace
+    /// history and must not substitute for validating the recovery input.
     pub ignore_reply_error: bool,
     pub max_retry_num: u64,
     pub skip_failed_ufs_replay_after_retry: bool,

@@ -27,8 +27,8 @@ use super::sql_record::{job_record_json, task_record_json, SCHEMA_LOCK_WAIT_SECS
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
-    TransferStore, TransferTaskStateUpdate,
+    apply_task_report_progress, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
+    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 5;
@@ -982,7 +982,7 @@ impl TransferStore for MysqlTransferStore {
         run_id: u64,
         after_ms: i64,
         limit: usize,
-    ) -> FsResult<Vec<TransferTaskRecord>> {
+    ) -> FsResult<FailedTaskScan> {
         let rows: Vec<TaskRow> = self
             .conn()?
             .exec(
@@ -1000,7 +1000,12 @@ impl TransferStore for MysqlTransferStore {
                 },
             )
             .map_err(mysql_err)?;
-        rows.into_iter().map(decode_task).collect()
+        let tasks = rows
+            .into_iter()
+            .map(decode_task)
+            .collect::<FsResult<Vec<_>>>()?;
+        let through_ms = tasks.last().map(|task| task.updated_at).unwrap_or(after_ms);
+        Ok(FailedTaskScan { tasks, through_ms })
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {
