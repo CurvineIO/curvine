@@ -21,6 +21,7 @@ log = { workspace = true }
 tokio = { workspace = true }
 opendal = { version = "0.55" }
 http = "1"
+url = { workspace = true }
 [dependencies.curvine-hdfs-jni]
 workspace = true
 optional = true

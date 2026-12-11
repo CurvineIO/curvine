@@ -624,4 +624,41 @@ mod tests {
 
         MountManager::normalize_mount_config(&mut info, false).unwrap();
     }
+
+    // The data endpoint group is validated when a mount is created or updated, so a header HTTP
+    // cannot carry is refused here instead of failing every read of the stored mount.
+    #[test]
+    fn normalize_mount_config_rejects_an_invalid_data_endpoint_header() {
+        let props = [
+            ("s3.endpoint_url", "http://s3.example.com"),
+            ("s3.region_name", "cn-test-1"),
+            ("s3.credentials.access", "access-key"),
+            ("s3.credentials.secret", "secret-key"),
+            ("ufs.data_endpoint", "https://cdn.example.com"),
+        ];
+
+        let mut valid = s3_mount_info(&props);
+        valid.properties.insert(
+            "ufs.data_endpoint.header.x-cache-tag".to_string(),
+            "datasets".to_string(),
+        );
+        MountManager::normalize_mount_config(&mut valid, false).unwrap();
+
+        let mut bad_name = s3_mount_info(&props);
+        bad_name.properties.insert(
+            "ufs.data_endpoint.header.bad name".to_string(),
+            "v".to_string(),
+        );
+        let err = MountManager::normalize_mount_config(&mut bad_name, false).unwrap_err();
+        assert!(err.to_string().contains("valid HTTP header"), "{err}");
+
+        let mut bad_value = s3_mount_info(&props);
+        bad_value.properties.insert(
+            "ufs.data_endpoint.header.authorization".to_string(),
+            "secret\r\nx-injected: 1".to_string(),
+        );
+        let err = MountManager::normalize_mount_config(&mut bad_value, false).unwrap_err();
+        assert!(err.to_string().contains("valid HTTP header value"), "{err}");
+        assert!(!err.to_string().contains("secret"), "{err}");
+    }
 }
