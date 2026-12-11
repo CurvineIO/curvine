@@ -21,6 +21,16 @@ use curvine_core_error::err_box;
 use prost::bytes::BytesMut;
 use std::future::Future;
 
+fn list_status_bytes_from(statuses: Vec<FileStatus>) -> FsResult<BytesMut> {
+    let statuses = statuses
+        .into_iter()
+        .map(ProtoUtils::file_status_to_pb)
+        .collect::<Vec<_>>();
+
+    let rep = ListStatusResponse { statuses };
+    Ok(ProtoUtils::encode(rep)?)
+}
+
 pub trait FileSystem<Writer, Reader> {
     fn fs_kind(&self) -> FsKind;
 
@@ -71,16 +81,21 @@ pub trait FileSystem<Writer, Reader> {
     }
 
     fn list_status_bytes(&self, path: &Path) -> impl Future<Output = FsResult<BytesMut>> {
-        async move {
-            let statuses = self.list_status(path).await?;
-            let statuses = statuses
-                .into_iter()
-                .map(ProtoUtils::file_status_to_pb)
-                .collect::<Vec<_>>();
+        async move { list_status_bytes_from(self.list_status(path).await?) }
+    }
 
-            let rep = ListStatusResponse { statuses };
-            Ok(ProtoUtils::encode(rep)?)
-        }
+    /// Serialized variant of [`Self::glob_status`]: the matched entries as a
+    /// `ListStatusResponse`, the same shape `list_status_bytes` returns.
+    /// Filesystems that keep the default `glob_status` reject this too.
+    fn glob_status_bytes(&self, path: &Path) -> impl Future<Output = FsResult<BytesMut>> {
+        async move { list_status_bytes_from(self.glob_status(path).await?) }
+    }
+
+    /// Serialized variant of [`Self::glob_entries`]: the matched entries as a
+    /// `ListStatusResponse`, the same shape `list_status_bytes` returns.
+    /// Filesystems that keep the default `glob_entries` reject this too.
+    fn glob_entries_bytes(&self, path: &Path) -> impl Future<Output = FsResult<BytesMut>> {
+        async move { list_status_bytes_from(self.glob_entries(path).await?) }
     }
 
     fn set_attr(&self, path: &Path, opts: SetAttrOpts) -> impl Future<Output = FsResult<()>>;
@@ -123,5 +138,141 @@ pub trait FileSystem<Writer, Reader> {
         _options: ListOptions,
     ) -> impl Future<Output = FsResult<ListStream>> {
         async move { err_box!("not supported list_stream") }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::*;
+
+    #[test]
+    fn list_status_bytes_from_encodes_every_status() {
+        let statuses = vec![
+            FileStatus {
+                name: "a.txt".to_string(),
+                path: "/dir/a.txt".to_string(),
+                len: 3,
+                ..Default::default()
+            },
+            FileStatus {
+                name: "sub".to_string(),
+                path: "/dir/sub".to_string(),
+                is_dir: true,
+                ..Default::default()
+            },
+        ];
+
+        let bytes = list_status_bytes_from(statuses).unwrap();
+        let rep = ListStatusResponse::decode(bytes).unwrap();
+
+        assert_eq!(rep.statuses.len(), 2);
+        assert_eq!(rep.statuses[0].name, "a.txt");
+        assert_eq!(rep.statuses[0].path, "/dir/a.txt");
+        assert!(rep.statuses[1].is_dir);
+    }
+
+    /// Distinguishes the two glob dialects: `glob_status` expands a literal
+    /// directory to its children, `glob_entries` returns the entry itself.
+    struct EntrySemanticsFs;
+
+    fn entry(path: &str, is_dir: bool) -> FileStatus {
+        FileStatus {
+            name: path.rsplit('/').next().unwrap().to_string(),
+            path: path.to_string(),
+            is_dir,
+            ..Default::default()
+        }
+    }
+
+    impl FileSystem<(), ()> for EntrySemanticsFs {
+        fn fs_kind(&self) -> FsKind {
+            FsKind::File
+        }
+
+        async fn mkdir(&self, _: &Path, _: bool) -> FsResult<bool> {
+            err_box!("unused")
+        }
+
+        async fn create(&self, _: &Path, _: bool) -> FsResult<()> {
+            err_box!("unused")
+        }
+
+        async fn append(&self, _: &Path) -> FsResult<()> {
+            err_box!("unused")
+        }
+
+        async fn exists(&self, _: &Path) -> FsResult<bool> {
+            err_box!("unused")
+        }
+
+        async fn open(&self, _: &Path) -> FsResult<()> {
+            err_box!("unused")
+        }
+
+        async fn rename(&self, _: &Path, _: &Path) -> FsResult<bool> {
+            err_box!("unused")
+        }
+
+        async fn delete(&self, _: &Path, _: bool) -> FsResult<DeleteResult> {
+            err_box!("unused")
+        }
+
+        async fn get_status(&self, _: &Path) -> FsResult<FileStatus> {
+            err_box!("unused")
+        }
+
+        async fn list_status(&self, _: &Path) -> FsResult<Vec<FileStatus>> {
+            err_box!("unused")
+        }
+
+        async fn set_attr(&self, _: &Path, _: SetAttrOpts) -> FsResult<()> {
+            err_box!("unused")
+        }
+
+        async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+            if path.path().ends_with('*') {
+                Ok(vec![entry("/dir/sub/child.txt", false)])
+            } else {
+                Ok(vec![entry("/dir/a.txt", false)])
+            }
+        }
+
+        async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+            if path.path().ends_with('*') {
+                Ok(vec![entry("/dir/sub", true)])
+            } else {
+                Ok(vec![entry("/dir", true)])
+            }
+        }
+    }
+
+    #[test]
+    fn glob_entries_bytes_returns_a_literal_entry_not_its_children() {
+        use futures::executor::block_on;
+
+        let fs = EntrySemanticsFs;
+        let bytes = block_on(fs.glob_entries_bytes(&Path::from_str("/dir").unwrap())).unwrap();
+        let rep = ListStatusResponse::decode(bytes).unwrap();
+
+        assert_eq!(rep.statuses.len(), 1);
+        assert_eq!(rep.statuses[0].name, "dir");
+        assert_eq!(rep.statuses[0].path, "/dir");
+        assert!(rep.statuses[0].is_dir);
+    }
+
+    #[test]
+    fn glob_entries_bytes_returns_matched_directories_themselves() {
+        use futures::executor::block_on;
+
+        let fs = EntrySemanticsFs;
+        let bytes = block_on(fs.glob_entries_bytes(&Path::from_str("/dir/*").unwrap())).unwrap();
+        let rep = ListStatusResponse::decode(bytes).unwrap();
+
+        assert_eq!(rep.statuses.len(), 1);
+        assert_eq!(rep.statuses[0].name, "sub");
+        assert_eq!(rep.statuses[0].path, "/dir/sub");
+        assert!(rep.statuses[0].is_dir);
     }
 }

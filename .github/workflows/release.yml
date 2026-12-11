@@ -195,7 +195,9 @@ jobs:
   runtime-image:
     name: Runtime image
     needs: prepare
-    # A reusable workflow cannot exceed the caller job's permissions.
+    # Reusable workflows cannot elevate caller permissions: each nested job's
+    # `permissions:` must be granted by this caller job, so packages: write is
+    # declared here explicitly (the workflow-level default is only read).
     permissions:
       contents: read
       packages: write
@@ -223,6 +225,8 @@ jobs:
   java-sdk:
     name: Java SDK
     needs: [prepare, create-release]
+    # The nested `publish` job requests contents: write to upload the JARs to
+    # the GitHub Release, so it must be granted here.
     permissions:
       contents: write
       packages: read
@@ -283,6 +287,11 @@ jobs:
   helm-dispatch:
     name: Helm release dispatch
     needs: [prepare, verify]
+    # trigger-helm-release.yml needs contents/actions/packages: read.
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     uses: ./.github/workflows/trigger-helm-release.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
