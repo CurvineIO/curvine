@@ -1002,6 +1002,17 @@ impl InodeStore {
     /// `(parent_id, name)`, so the result never depends on hash or scan order.
     /// Edges under a parent that is not a known directory are only used when
     /// nothing else is left, since the tree could not attach them anyway.
+    ///
+    /// The inode record is the best available signal, not an invariant: its
+    /// name can lag behind the edge name after older bugs or a checkpoint
+    /// restore (see `apply_rename`). When it does, the first rule matches
+    /// nothing and the fallbacks still give a deterministic, but possibly
+    /// stale, choice.
+    ///
+    /// Out of scope: this only chooses the surviving edge. It does not
+    /// recompute the parents' `nlink`, and it cannot recover a directory whose
+    /// record an earlier restore already rewrote to the stale name; for those,
+    /// restore an older checkpoint.
     fn canonical_directory_edges(data: &SnapshotData) -> HashMap<i64, (i64, String)> {
         let is_dir = |id: i64| data.dirs.contains_key(&id);
 
@@ -1806,11 +1817,17 @@ mod tests {
             batch.commit()?;
         }
 
-        let (_, restored) = store.create_tree()?;
-        let kept_a = restored.get_child("a").expect("directory a should exist");
-        assert!(kept_a.children().is_empty());
-        let kept_b = restored.get_child("b").expect("directory b should exist");
-        assert!(kept_b.get_child("x").is_some());
+        // The repair is durable: a second restart sees the same namespace.
+        for _ in 0..2 {
+            let (_, restored) = store.create_tree()?;
+            let kept_a = restored.get_child("a").expect("directory a should exist");
+            assert!(kept_a.children().is_empty());
+            let kept_b = restored.get_child("b").expect("directory b should exist");
+            assert!(kept_b.get_child("x").is_some());
+        }
+
+        assert_eq!(store.store.edges_iter(a.id())?.count(), 0);
+        assert_eq!(store.store.edges_iter(b.id())?.count(), 1);
 
         Ok(())
     }
@@ -1841,11 +1858,17 @@ mod tests {
             batch.commit()?;
         }
 
-        let (_, restored) = store.create_tree()?;
-        let kept_a = restored.get_child("a").expect("directory a should exist");
-        assert!(kept_a.children().is_empty());
-        let kept_b = restored.get_child("b").expect("directory b should exist");
-        assert!(kept_b.get_child("z").is_some());
+        // The repair is durable: a second restart sees the same namespace.
+        for _ in 0..2 {
+            let (_, restored) = store.create_tree()?;
+            let kept_a = restored.get_child("a").expect("directory a should exist");
+            assert!(kept_a.children().is_empty());
+            let kept_b = restored.get_child("b").expect("directory b should exist");
+            assert!(kept_b.get_child("z").is_some());
+        }
+
+        assert_eq!(store.store.edges_iter(a.id())?.count(), 0);
+        assert_eq!(store.store.edges_iter(b.id())?.count(), 1);
 
         Ok(())
     }
@@ -1870,6 +1893,32 @@ mod tests {
         let canonical = InodeStore::canonical_directory_edges(&data);
         assert_eq!(canonical.len(), 1);
         assert_eq!(canonical.get(&7003), Some(&(7001, "x".to_string())));
+    }
+
+    /// The record names a parent that is not a directory, while another edge
+    /// sits under the root. The attachable edge must win, so the directory
+    /// stays reachable.
+    #[test]
+    fn canonical_directory_edges_skips_a_recorded_parent_that_is_not_a_directory() {
+        let mut x = InodeView::new_dir("x".to_string(), InodeDir::new(7103, 0));
+        x.set_parent_id(7101);
+        let mut data = SnapshotData {
+            edges: HashMap::new(),
+            dirs: HashMap::new(),
+            files: Vec::new(),
+        };
+        data.dirs.insert(x.id(), x);
+        // 7101 is not in `dirs`; the root edge is the only one that can attach.
+        data.edges.insert(7101, vec![("x".to_string(), 7103)]);
+        data.edges
+            .insert(ROOT_INODE_ID, vec![("y".to_string(), 7103)]);
+
+        let canonical = InodeStore::canonical_directory_edges(&data);
+        assert_eq!(canonical.len(), 1);
+        assert_eq!(
+            canonical.get(&7103),
+            Some(&(ROOT_INODE_ID, "y".to_string()))
+        );
     }
 
     #[test]
