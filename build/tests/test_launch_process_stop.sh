@@ -88,9 +88,12 @@ output="$(run s3-gateway stop 2>&1)" || fail "stop with pid 1 failed: $output"
 [ ! -e "$PID_FILE" ] || fail "pid 1 file was not removed: $output"
 
 # pid 0 is our own process group: even with a matching process name it must
-# never reach kill.
+# never reach kill. The fixture name must match the 15-char prefix
+# (`curvine-s3-gate`) the launcher derives from `curvine-s3-gateway`,
+# otherwise the name check alone rejects pid 0 and this case would not notice
+# a regressed pid_is_safe guard.
 printf '0\n' > "$PID_FILE"
-echo "curvine-s3-gat" > "$COMM_FILE"
+echo "curvine-s3-gate" > "$COMM_FILE"
 output="$(run s3-gateway stop 2>&1)" || fail "stop with pid 0 failed: $output"
 [ ! -e "$PID_FILE" ] || fail "pid 0 file was not removed: $output"
 
@@ -147,7 +150,7 @@ MASTER_PID_FILE="$SANDBOX/logs/master.pid"
 printf '%s\n' "$SLEEP_PID" > "$MASTER_PID_FILE"
 cat > "$SANDBOX/lib/curvine-server" <<'FAKE'
 #!/usr/bin/env bash
-sleep 300
+exec sleep 300
 FAKE
 chmod +x "$SANDBOX/lib/curvine-server"
 output="$(run master start 2>&1)" || fail "start over a reused pid failed: $output"
