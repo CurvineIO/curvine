@@ -747,7 +747,7 @@ impl MasterHandler {
             .collect();
 
         let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
-        let located_block = self.fs.add_block_with_replication(
+        let located_block = self.fs.add_block(
             path,
             req.inode_id,
             client_addr,
@@ -755,7 +755,6 @@ impl MasterHandler {
             req.exclude_workers,
             req.file_len,
             last_block,
-            self.replication_handler.as_ref(),
         )?;
         let rep_header = ProtoUtils::located_block_to_pb(located_block);
         ctx.response(rep_header)
@@ -849,7 +848,7 @@ impl MasterHandler {
                 .collect();
 
             let last_block = req.last_block.map(ProtoUtils::extend_block_from_pb);
-            let located_block = self.fs.add_block_with_replication(
+            let located_block = self.fs.add_block(
                 path,
                 req.inode_id,
                 client_addr,
@@ -857,7 +856,6 @@ impl MasterHandler {
                 req.exclude_workers,
                 req.file_len,
                 last_block,
-                self.replication_handler.as_ref(),
             )?;
             results.push(ProtoUtils::located_block_to_pb(located_block));
         }
@@ -4002,5 +4000,86 @@ pub(crate) mod read_cache_tests {
         let worker = wm.get_worker(100).unwrap();
         assert_eq!(worker.scheduled_blocks[&c.block.id].1, 16 * M);
         assert_eq!(worker.allocatable_available(), 88 * M);
+    }
+
+    #[test]
+    fn complete_file0_wires_replication_handler_for_under_replicated_commit() {
+        use crate::master::replication::master_replication_manager::MasterReplicationManager;
+        use crate::master::{Master, MountManager};
+        use curvine_model::{BlockLocation, ClientAddress};
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        let mut conf = ClusterConf::format();
+        conf.master.meta_dir = format!(
+            "{}/curvine-handler-repl-{}",
+            std::env::temp_dir().display(),
+            Utils::uuid()
+        );
+        conf.master.block_replication_enabled = true;
+        let rt = Arc::new(AsyncRuntime::single());
+        let js = JournalSystem::from_conf(&conf).unwrap();
+        let fs = MasterFilesystem::with_js(&conf, &js);
+        fs.master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        for worker_id in [100, 200, 300] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = worker_id;
+            fs.add_test_worker(worker);
+        }
+
+        let path = "/handler-under-replicated.log";
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(3)
+            .client_name("client-1".to_string())
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+        let metrics = Master::get_metrics().unwrap();
+        let mount_manager = Arc::new(MountManager::new(fs.clone()));
+        let executor = Arc::new(GroupExecutor::new("test-ctrl", 1, 16));
+        let handler = MasterHandler::new(
+            &conf,
+            fs,
+            None,
+            None,
+            mount_manager,
+            executor,
+            manager.clone(),
+            rt,
+            metrics,
+        );
+
+        let req = CompleteFileRequest {
+            path: path.to_string(),
+            inode_id: None,
+            len: 128,
+            commit_blocks: vec![ProtoUtils::commit_block_to_pb(CommitBlock {
+                block_id: block.block.id,
+                block_len: 128,
+                locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+            })],
+            client_name: "client-1".to_string(),
+            only_flush: false,
+            return_file_blocks: Some(false),
+            set_attr_opts: None,
+            release_block_id: None,
+        };
+        handler.complete_file0(req, false).unwrap();
+
+        assert!(manager.has_pending_repair(block.block.id));
     }
 }
