@@ -536,3 +536,30 @@ fn flush_failure_is_reported_and_remains_sticky() {
         assert_eq!(server.object_bytes("my-bucket/test/failure"), Some(vec![]));
     });
 }
+
+#[test]
+fn multipart_commit_failure_is_reported_and_sticky() {
+    let (port, server) = TestS3Server::start();
+    let fs = server.fs_for(port, "s3://my-bucket/");
+    let path = Path::new("s3://my-bucket/test/commit-failure").unwrap();
+    let payload = vec![7u8; 9 * 1024 * 1024];
+    let rt = AsyncRuntime::single();
+    rt.block_on(async {
+        let mut writer = fs.create(&path, true).await.unwrap();
+        writer.write(&payload).await.unwrap();
+        server.state.lock().unwrap().fail_complete_calls = 100;
+        assert!(
+            writer.flush().await.is_err(),
+            "a failed CompleteMultipartUpload must fail the flush"
+        );
+        assert!(
+            writer.complete().await.is_err(),
+            "the commit failure must stay sticky"
+        );
+        assert_eq!(
+            server.object_bytes("my-bucket/test/commit-failure"),
+            Some(vec![]),
+            "a failed multipart commit must not publish the uploaded parts"
+        );
+    });
+}

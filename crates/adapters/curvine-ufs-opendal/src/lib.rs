@@ -1966,8 +1966,14 @@ mod range_read_tests {
             writer.write(b"first").await.unwrap();
             writer.flush().await.unwrap();
             assert_eq!(std::fs::read(dir.join("data")).unwrap(), b"first");
+            assert!(writer.spool.is_none());
             writer.write(b" second").await.unwrap();
+            assert!(
+                writer.spool.is_none(),
+                "the local filesystem backend appends in place instead of spooling the committed prefix"
+            );
             writer.complete().await.unwrap();
+            assert!(writer.spool.is_none());
             assert_eq!(std::fs::read(dir.join("data")).unwrap(), b"first second");
             std::fs::remove_dir_all(&dir).unwrap();
         });
