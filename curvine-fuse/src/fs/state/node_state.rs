@@ -1295,7 +1295,13 @@ impl NodeState {
             dir.get_path_name(ino, name)?
         };
 
-        let status = self.fs.get_status(&path).await?;
+        let status = match self.fs.get_status(&path).await {
+            Ok(status) => status,
+            Err(e) => match self.pending_child_status(ino, name) {
+                Some(status) if matches!(e, FsError::FileNotFound(_)) => status,
+                _ => return Err(e.into()),
+            },
+        };
         // Real FUSE Lookup path: record `node_cache_total{operation=lookup}` via the
         // existing `do_lookup_recorded` hit/miss machinery (is_real_lookup=true).
         let attr = self.do_lookup_recorded(ino, name, &status, true, self.conf.metrics_enabled)?;
@@ -1349,10 +1355,21 @@ impl NodeState {
         if !matches!(err, FsError::FileNotFound(_)) {
             return None;
         }
-        self.find_writer(ino).await.as_ref()?;
-        self.dir_read()
-            .get_inode(ino, None)
-            .map(|inode| inode.clone_status())
+        // Either the writer is still open (nothing published yet) or it just
+        // committed and RELEASE has not finished publishing the object. Both are
+        // this mount's own knowledge of a file the backend cannot see yet.
+        let has_writer = self.find_writer(ino).await.is_some();
+        let dir = self.dir_read();
+        let inode = dir.get_inode(ino, None)?;
+        (has_writer || inode.published_pending).then(|| inode.clone_status())
+    }
+
+    /// Whether the child inode exists only in this mount's cache because its
+    /// object has not been published yet.
+    fn pending_child_status(&self, parent: u64, name: &str) -> Option<FileStatus> {
+        let dir = self.dir_read();
+        let inode = dir.get_inode(parent, Some(name))?;
+        inode.published_pending.then(|| inode.clone_status())
     }
 
     fn unlinked_status(&self, ino: u64) -> Option<FileStatus> {
