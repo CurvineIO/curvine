@@ -1,144 +1,238 @@
 # Production tuning
 
-This guide describes the defaults that ship with Curvine and the knobs that
-matter when a cluster is used for large object-store loads or for training
-reads through FUSE. The defaults are chosen for a general-purpose cluster;
-the notes below say when to move away from them and what each move costs.
+The shipped defaults are meant to be safe for any workload. This guide lists
+the knobs worth changing on a large cluster that caches object-store data and
+serves it through FUSE, what each change buys, and what it costs.
 
-## FUSE client
+Numbers marked *measured* come from one deployment (see
+[Where the numbers come from](#where-the-numbers-come-from)); treat them as an
+indication, not a guarantee, and repeat the A/B on your own hardware. Numbers
+marked *arithmetic* are computed from the configuration and were not measured.
 
-FUSE is the read path for training jobs. A single `curvine-fuse` daemon copies
-every read, so both the kernel queue depth and the daemon's CPU budget matter.
+## FUSE client (`[fuse]`, `[client]`)
 
-| Key | Default | Notes |
-| --- | --- | --- |
-| `max_background` | 1024 | In-flight kernel FUSE requests. The old 256 serialized concurrent readers; 1024 lets ~128 concurrent readers run. Lower it only on memory-constrained nodes. |
-| `congestion_threshold` | 768 | Requests above this mark count as congestion and queue in the kernel. Keep it at 75% of `max_background`. |
-| `client.read_chunk-size` | 256KB | Size of one read RPC. Larger chunks lower request rate but waste memory per opened file. |
-| `client.read-chunk-num` | 12 | Per-file prefetch chunks; `256KB × 12` keeps a 3 MiB read window. |
-| `entry_timeout` / `attr_timeout` | 60s | Kernel dentry and attribute caches. At 1s every cold path lookup re-walks every ancestor directory; with UFS-backed mounts each ancestor is a `HEAD` to the object store (tens to hundreds of ms at a distant endpoint). |
+| Key | Default | Tuned value | Cost of the tuned value |
+| --- | --- | --- | --- |
+| `fuse.max_background` | 1024 | — | Up to 1024 background (readahead/writeback) requests reach the daemon at once. |
+| `fuse.congestion_threshold` | 768 | — | Keep it at or below `max_background`; 75% is the usual ratio. |
+| `client.read_chunk_size` | 128KB | 256KB | Larger read RPCs and larger RPC buffers for every connection of that client. |
+| `client.read_chunk_num` | 8 | 12 | The per-open-file read window is `read_chunk_size × read_chunk_num`: 1 MiB by default, 3 MiB tuned. |
+| `fuse.entry_timeout`, `fuse.attr_timeout` | 1s | 60s on read-mostly mounts only | Changes made by other clients stay invisible for longer; see below. |
 
-`entry_timeout`/`attr_timeout` are served from the kernel; freshness is
-enforced by cache invalidation, not by the timer. A deployment that requires
-cross-client metadata freshness tighter than a minute should lower them
-(e.g. `--entry-timeout 1s --attr-timeout 1s`) or set them to `0`.
+`max_background` and `congestion_threshold` are passed to the kernel when the
+mount is initialized. They only matter for many concurrent readers or writers;
+*measured* with 128 reader threads, raising 256/192 to 1024/768 took cold reads
+from 2.9 to 3.3 GB/s with a 1 MiB × 4 read window and from 4.5 to 6.3 GB/s with
+256 KB × 12. The default window (128 KB × 8) was not part of that comparison.
 
-Give the daemon real CPU: it is CPU-bound. A 2-core limit caps a cold read at
-roughly 1 GB/s even with the queue and window above; 8–16 cores are enough for
-a 100 GbE-class node.
+The read window is a `[client]` setting, so changing it in the cluster TOML
+changes every client that reads that file. To tune a FUSE mount only, pass
+`--client.read-chunk-size 256KB --client.read-chunk-num 12` to `curvine-fuse`.
 
-Known bad settings — all measured slower or hung:
+Give the daemon CPU before raising queue depth. *Measured*: the daemon used
+about 8 cores at 6.2 GB/s, and a 2-core limit held the same workload near
+1 GB/s.
 
-* `--direct-io`, or 4 MiB read chunks: the daemon hangs or reads stall.
-* `--client.read-parallel 4`, `--client.read-pipeline-depth 2..4`: throughput
-  drops (2.9 → 1.2–1.8 GB/s in one benchmark).
-* `--enable-splice`: no gain.
-* `--client.short-circuit false` or disabling read-ahead: slower, and the p90
-  collapses in the read-ahead case.
+Settings that *measured* slower or failed in the same benchmark: `--direct-io`
+and 4 MB read chunks (reads hung), `--client.read-parallel 4` and
+`--client.read-pipeline-depth 2..4` (2.9 → 1.2–1.8 GB/s), `--enable-splice` (no
+gain), `--client.short-circuit false` and disabling read-ahead (slower).
+
+### Metadata timeouts and freshness
+
+There is no master-to-client invalidation. A mount invalidates its caches only
+for operations issued through that same mount, so `entry_timeout` and
+`attr_timeout` are the freshness bound for everything other clients change.
+
+Two layers hold metadata:
+
+* the kernel keeps a looked-up name for `entry_timeout` and its attributes for
+  `attr_timeout`;
+* `curvine-fuse` keeps the status it fetched for `meta_cache_timeout`. When
+  that key is unset it follows `attr_timeout`, and `enable_meta_cache` is then
+  on whenever the window is non-zero.
+
+The layers add up: the daemon may answer the kernel from a copy that is about
+to expire, and the kernel then trusts the answer for its own timeout. A file
+that this mount has already looked up or listed can therefore keep its old size, mtime
+and mode, or stay visible after another client removed it, for up to
+`meta_cache_timeout + attr_timeout` (and `+ entry_timeout` for the name). That
+is about 2 s with the defaults and about 120 s with both timeouts at 60 s.
+
+Names this mount has not seen yet are not affected: `negative_timeout`
+defaults to 0, so a missing name is asked again on every lookup and a file
+created by another client is found on the next lookup. Directory listings are
+read from the backend on every `opendir`.
+
+Raise the timeouts only for mounts whose content other clients do not modify
+(a read-only dataset cache, for example), and say so explicitly:
+
+```toml
+[fuse]
+entry_timeout = "60s"
+attr_timeout = "60s"
+# Optional: keep the daemon-side window short while the kernel caches for 60s.
+# meta_cache_timeout = "1s"
+```
+
+Why it can be worth it: after the kernel entry of a directory expires, the next
+path walk through it asks the daemon again. On a `cache_mode` mount the status
+of a directory is taken from the UFS, so each expired ancestor costs one
+object-store request. *Measured* against a bucket about 125 ms away: opening a
+file whose ancestors had expired took 130–266 ms with 1 s timeouts and about
+5 ms with 60 s, and a small-file read benchmark went from 637 to 13,323 files/s.
+Mounts whose directories are served by the master (`fs_mode`, or no UFS) do
+not pay that request, and have much less to gain.
+
+## Master connections (`[client] master_conn_pool_size`)
+
+The default is 1: each client keeps one connection per master, which lets a
+master serve the largest number of clients. With the default
+`master.meta_request_concurrent = true`, the master works on at most
+`master.conn_limit` (8) requests of one connection at a time, so one client has
+at most `master_conn_pool_size × conn_limit` metadata requests in flight.
+
+Raise the pool on the few clients that issue many concurrent metadata requests
+(a FUSE daemon serving hundreds of threads, a worker running many load tasks).
+Each such client then holds that many sockets on every master. Keep 1 for
+fleets of many small clients, such as one client per executor.
+
+The Java binding carries its own copy of the client defaults (`FilesystemConf`:
+`master_conn_pool_size = 1`, `read_chunk_size = "128KB"`, `read_chunk_num = 8`)
+and always sends them, so the cluster TOML does not change a Java client. Set
+`fs.cv.master_conn_pool_size`, `fs.cv.read_chunk_size` and
+`fs.cv.read_chunk_num` in its Hadoop configuration instead.
 
 ## Load and export (`[job]`)
 
-One load task reads one object through `load_parallel_streams` sequential
-streams; each stream keeps `ufs_read_concurrent` range requests of
-`ufs_read_chunk_size` bytes in flight. The in-flight buffer per task is
-therefore
+One load task copies one object through up to `load_parallel_streams` streams;
+each stream keeps `ufs_read_concurrent` range requests of `ufs_read_chunk_size`
+bytes in flight. Per task that is
 
 ```
 load_parallel_streams × ufs_read_concurrent × ufs_read_chunk_size
-= 16 × 4 × 4 MiB = 256 MiB   (defaults)
+=  8 × 4 × 2 MiB =  64 MiB   (defaults)
+= 16 × 4 × 4 MiB = 256 MiB   (tuned for a distant object store)
 ```
 
-and a worker holds `worker_max_concurrent_tasks` such tasks. Size the worker
-memory limit for that product before raising any of the three; the failure
-mode of overshooting is a worker OOM, not a slower load.
+and a worker runs up to `worker_max_concurrent_tasks` (100) tasks, so the
+*arithmetic* upper bound is 6.4 GiB of read buffers per worker with the
+defaults and 25.6 GiB with the tuned values. Only objects large enough to use
+every stream reach it: a stream is added per `load_min_bytes_per_stream`
+(32 MiB) of object length.
 
 | Key | Default | Notes |
 | --- | --- | --- |
-| `load_parallel_streams` | 16 | An object is split into `len / load_min_bytes_per_stream` streams (32 MiB floor), capped by this value. |
-| `ufs_read_chunk_size` | 4MiB | Range size of one UFS request. The object-store default of 1–2 MiB cannot fill a distant link from a single stream. |
+| `load_parallel_streams` | 8 | Cap on streams per object. |
+| `ufs_read_chunk_size` | 2 MiB | Size of one UFS range request. |
 | `ufs_read_concurrent` | 4 | Range requests in flight per stream. |
-| `worker_max_concurrent_tasks` | 100 | Count ceiling per worker. Raise it with the byte budget, not instead of it. |
-| `worker_max_queued_tasks` | `0` (= 2× concurrency) | Tasks waiting for a permit. Beyond this the worker rejects new tasks with a retryable response, which paces dispatch. |
-| `task_timeout` | 7d | One task's execution budget. A 1h budget throws away bytes already transferred when a large object crosses a slow link or an S3 connection resets. Lower it if a deployment prefers a tighter retry loop. |
-| `task_report_interval` | 10s | Progress reports; also the effective lower bound of the adaptive-concurrency probe window. |
+| `worker_max_concurrent_tasks` | 100 | Tasks a worker runs at once. |
+| `worker_max_queued_tasks` | 0 (= 2 × concurrency) | Running plus waiting tasks; beyond it the worker rejects new tasks with a retryable response. |
+| `task_timeout` | 1h | Time budget of one task attempt; see below. |
 
-Mounts can override the stream knobs per mount with
-`load_task.parallel_streams`, `load_task.min_bytes_per_stream`,
-`opendal.read_chunk_size` and `opendal.read_concurrent` properties, which is
-the right place for a bucket that needs different behaviour.
+If you raise streams or chunk size, bound the bytes rather than trusting the
+task count: `[job.adaptive_concurrency] enabled = true` admits tasks against an
+in-flight byte budget probed inside `inflight_bytes_range` (default
+`"16MB..8GB"`), with `worker_max_concurrent_tasks` still the count ceiling.
+Size the worker memory limit for the upper end of that range. A mount can
+override the stream settings with the `load_task.parallel_streams`,
+`load_task.min_bytes_per_stream`, `opendal.read_chunk_size` and
+`opendal.read_concurrent` properties.
 
-### Global adaptive concurrency (`[transfer.global_adaptive_concurrency]`)
+### `task_timeout`
 
-When all workers share one egress, per-worker probing cannot find the knee:
-the gain one worker measures is bandwidth taken from the others. The transfer
-service can instead own one cluster-wide in-flight byte budget, probe it
-against aggregate goodput, and hand each worker a quota.
+`task_timeout` is checked between I/O steps of an attempt. When it is exceeded
+the attempt fails and a retry starts the object again from the first byte, so
+an object that cannot be copied within `task_timeout` never completes: at
+100 MiB/s the default of 1h covers objects up to roughly 350 GiB. Raise it
+(for example `task_timeout = "7d"`) for larger objects or slower links.
 
-```toml
-[transfer.global_adaptive_concurrency]
-enabled = true
-inflight_bytes_range = "256MB..64GB"  # floor = price of one large task (256 MiB)
-max_connections = 30000               # cluster-wide in-flight UFS requests
-max_bandwidth = "300MB/s"             # goodput cap; enforced by shrinking the budget
-```
+It does not interrupt a step that is stuck. A stuck step is ended by its own
+deadline instead:
 
-Only one transfer service may run with this enabled. The low end of the range
-is a hard floor and must cover one large task, otherwise large objects can
-never be admitted; keep `[job.adaptive_concurrency]` as the per-worker memory
-ceiling (`max_inflight_bytes`) when the global budget is on.
+* a read or write chunk, `stat` and `open` on an OpenDAL-backed UFS:
+  `opendal.operation_timeout` (30s, mount property);
+* the commit of an uploaded object: `opendal.commit_timeout` (600s);
+* data RPCs to Curvine workers: `client.data_timeout_ms` (300 s).
 
-## Worker data-plane runtime
+UFS adapters that do not go through OpenDAL rely on the timeouts of their own
+client library. Before raising `task_timeout` on such a mount, check that a
+stalled read fails there, because a slow attempt keeps its concurrency permit
+and its buffers until it finishes or the budget runs out.
 
-`[worker] transfer_io_threads` defaults to 32 and gives load/export/replication
-their own async runtime. With `0` the data plane shares the RPC runtime, and a
-task that writes blocks synchronously can starve `SubmitTask` and task reports
-until they time out (`dispatch failed: deadline has elapsed`).
-`transfer_blocking_threads` (default `max(worker_threads, 64)`) bounds concurrent
-local block I/O; size it for `worker_max_concurrent_tasks × load_parallel_streams`
-plus replication. Exceeding it queues writes, it does not fail them.
+## Worker data-plane runtime (`[worker]`)
 
-## Master
+`transfer_io_threads` defaults to 32: load, export and replication tasks run
+on their own async runtime. With `0` they share the RPC runtime, where the
+synchronous block writes of a transfer task can stall request handling until
+task submissions and reports time out.
 
-* `block_replication_enabled` defaults to `true`: the master replenishes
-  under-replicated blocks from live workers. This is background read traffic;
-  clusters that cannot afford it should disable it explicitly.
-* `web_write_enabled` defaults to `false`. The master web port has no
-  authentication, so the mutating routes (mount/unmount, `fs free`, UFS replay
-  skip) stay off unless an operator enables them on a trusted network.
-* `journal.snapshot_interval = "6h"`, `snapshot_entries = 1_000_000`: size the
-  journal volume for the entry rate, and lower the interval if a restart's
-  replay time matters more than snapshot cost.
+`transfer_blocking_threads` (default `max(64, 2 × CPUs)`) bounds concurrent
+local block I/O of that runtime. A write that finds the pool full waits; it
+does not fail.
 
-## Client defaults
+## Block replication (`[master]`)
 
-`[client] master_conn_pool_size` defaults to 16. A pool of 1 serializes
-concurrent FUSE and load metadata RPCs behind one connection; 16 removes the
-head-of-line blocking at the cost of up to 16 sockets per master per client.
-Fleets with tens of thousands of clients may prefer a smaller pool.
+`block_replication_enabled` defaults to `true`. When a replica is lost — its
+worker is removed after `worker_lost_interval` (10m), the worker reports the
+replica unusable, or a full block report no longer lists it — the master has a
+surviving replica copied to another worker, at most
+`block_replication_concurrency_limit` (1000) copies at a time. A block whose
+last replica is gone has no source and is not repaired.
 
-The block size is a deployment choice: the Helm chart pins 64 MiB, the binary
-default is 128 MiB. A file smaller than the block size is a single block, which
-also caps how many load streams it can use.
+The cost is worker-to-worker traffic after a worker loss. A worker that stays
+away longer than `worker_lost_interval` has its blocks copied elsewhere, so
+keep planned restarts shorter than that or raise the interval for the
+maintenance window. With `false` a lost replica is never replenished.
 
-## Transfer service
+## Transfer jobs (`[transfer]`)
 
-* Run one replica. With SQLite the chart forces `Recreate`; with a
-  cluster-wide adaptive budget a second instance would spend the whole budget
-  again, so keep it single-replica there too.
-* Use a durable store (PostgreSQL/MySQL) for jobs that must survive a restart;
-  the embedded/SQLite modes keep terminal jobs for 10 minutes, PostgreSQL for
-  7 days.
-* Give the process a `startupProbe`: recovering a job with millions of tasks
-  from the store can take minutes, and a liveness probe with a short grace
-  period will kill the process before it ever becomes ready.
+`max_tasks_per_transfer` defaults to 100,000. It counts the files a job has to
+copy (files an incremental plan skips do not count); a larger job is rejected
+while planning with `Transfer <job> files exceeds 100000`.
+
+The limit bounds memory. The planner builds the whole task list before it is
+stored, and in the default embedded mode the transfer service and its store
+live in the master's heap for as long as the job is kept (10 minutes after it
+ends). *Measured* with synthetic records (71–156 byte source URIs): 1.3–2.2 KB
+of heap per task in the planner's list and 1.6–2.5 KB per task in the
+in-memory store, allocator overhead not included.
+
+| `max_tasks_per_transfer` | Heap for the task list (*arithmetic* from the per-task figure) |
+| --- | --- |
+| 100,000 (default) | 0.13–0.25 GB |
+| 1,000,000 | 1.3–2.5 GB |
+| 7,000,000 | 9–17.5 GB |
+
+To load a dataset with more files, either split it into several jobs by
+prefix, or raise the limit and give the process that plans the job that much
+headroom. For limits in the millions run the transfer service standalone
+(`mode = "standalone"`) with a SQL store, so the task list is in the master's
+heap neither during nor after planning.
+
+## Where the numbers come from
+
+* FUSE throughput: one node with 8 NVMe drives and 48 cores; 16 processes × 8
+  threads issuing 8 MiB `preadv` calls over a 5 TB columnar dataset that was
+  already cached in Curvine. With `max_background = 1024`, a 256 KB × 12 read
+  window and 60 s metadata timeouts, four runs reached 5.9–6.4 GB/s; a parallel
+  file system mounted on the same node reached 5.7–6.2 GB/s on the same runs.
+* Metadata timeouts: a read-only `cache_mode` mount of a bucket in another
+  region (about 125 ms per request); 42,216 files, 57 GiB, read by 4 processes
+  × 32 threads.
+* Task records: 100,000 records built the way the planner builds them, counted
+  with a counting allocator.
+
+Not measured: worker memory under the load settings above, any setting on a
+cluster other than the one described, and the FUSE queue depth with the default
+read window.
 
 ## A/B checklist
 
-Measure before and after on the same node, same data and same concurrency:
+Change one knob at a time and compare on the same node, data and concurrency:
 
-* `cv report` for capacity, live workers, inode and block counts;
-* `GET /api/transfer/jobs` and `GET /api/transfer/concurrency` on the transfer
-  web port for job progress and the budget/quota state;
-* `GET /api/overview` on the master for the cluster summary;
-* the FUSE daemon's own CPU usage: if it is pinned at its limit, no queue-depth
-  change will help.
+* `cv report` for capacity, live workers and block counts;
+* `GET /api/transfer/jobs` on the transfer web port for job progress;
+* `GET /api/overview` on the master web port for the cluster summary;
+* the CPU usage of `curvine-fuse`: if it sits at its limit, queue depth and
+  read window will not help.
