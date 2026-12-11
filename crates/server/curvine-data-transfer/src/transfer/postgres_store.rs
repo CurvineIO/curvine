@@ -47,6 +47,9 @@ use crate::transfer::{
 const SPEC_SCHEMA_VERSION: u64 = 3;
 const TRANSFER_SCHEMA_VERSION: i64 = SPEC_SCHEMA_VERSION as i64;
 const TRANSFER_SCHEMA_LOCK: i64 = 8_195_260_721_118_841;
+/// `server_version_num` of the oldest PostgreSQL the store runs on. The batch
+/// transactions set `plan_cache_mode`, which PostgreSQL 12 introduced.
+const MIN_SERVER_VERSION_NUM: u32 = 120_000;
 /// Task rows one bulk cancel/requeue statement touches. Large enough that a
 /// million-task cancel is a few hundred statements, small enough that one
 /// statement stays a short transaction.
@@ -67,6 +70,7 @@ impl PostgresTransferStore {
         let tls = postgres_tls_connector(root_cert_path)?;
         let mut client =
             pg::Client::connect(config, MakeTlsConnector::new(tls)).map_err(FsError::common)?;
+        check_server_version(&client)?;
         init_schema(&mut client)?;
         Ok(Self { client })
     }
@@ -207,6 +211,37 @@ fn postgres_tls_connector(root_cert_path: Option<PathBuf>) -> FsResult<TlsConnec
     builder
         .build()
         .map_err(|_| FsError::common("Unable to initialize PostgreSQL TLS support"))
+}
+
+/// Refuse a server the store cannot run on before any statement changes it.
+/// Every connection is checked: a reconnect may reach another server.
+fn check_server_version(conn: &PgConnection) -> FsResult<()> {
+    let row = conn
+        .query_one(
+            "select current_setting('server_version_num'), current_setting('server_version')",
+            &[],
+        )
+        .map_err(postgres_err)?;
+    let version_num: String = row.get(0);
+    let version: String = row.get(1);
+    require_supported_server(&version_num, &version)
+}
+
+fn require_supported_server(version_num: &str, version: &str) -> FsResult<()> {
+    let minimum = MIN_SERVER_VERSION_NUM / 10_000;
+    let Ok(parsed) = version_num.parse::<u32>() else {
+        return Err(FsError::common(format!(
+            "PostgreSQL transfer store requires PostgreSQL {minimum} or later, but the server at \
+             transfer.store_url reports server_version_num '{version_num}'"
+        )));
+    };
+    if parsed < MIN_SERVER_VERSION_NUM {
+        return Err(FsError::common(format!(
+            "PostgreSQL transfer store requires PostgreSQL {minimum} or later, but the server at \
+             transfer.store_url runs PostgreSQL {version} (server_version_num {parsed})"
+        )));
+    }
+    Ok(())
 }
 
 fn init_schema(conn: &mut PgConnection) -> FsResult<()> {
@@ -889,6 +924,9 @@ fn select_task_for_update(
 /// costs the same, and the planner may answer a primary-key probe from another
 /// one by reading every task row of the job. Without the values the job is
 /// costed like an average job and the primary key wins.
+///
+/// The setting needs PostgreSQL 12, which `check_server_version` requires of
+/// every connection.
 fn plan_without_parameter_values(tx: &mut Transaction<'_>) -> FsResult<()> {
     tx.batch_execute("set local plan_cache_mode = force_generic_plan")
         .map_err(postgres_err)
@@ -2541,4 +2579,55 @@ fn apply_job_reports(
     update_tasks(tx, job_id, job.run_id, &rows)?;
     update_job(tx, &job)?;
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(version_num: &str, version: &str) -> String {
+        require_supported_server(version_num, version)
+            .expect_err("the server must be refused")
+            .to_string()
+    }
+
+    // Every batch transaction sets `plan_cache_mode`, so a server without it
+    // would fail each dispatched job instead of failing at startup.
+    #[test]
+    fn a_server_older_than_postgresql_12_is_refused_with_both_versions() {
+        for (version_num, version) in [
+            ("90624", "9.6.24"),
+            ("110022", "11.22"),
+            ("119999", "11.9999"),
+        ] {
+            let message = refusal(version_num, version);
+            assert!(
+                message.contains("requires PostgreSQL 12 or later"),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("runs PostgreSQL {version}")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn postgresql_12_and_later_are_accepted() {
+        for version_num in ["120000", "120001", "140011", "160004", "180000"] {
+            require_supported_server(version_num, "unused").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_server_version_that_is_not_a_number_is_refused() {
+        for version_num in ["", "16.4", "-1"] {
+            let message = refusal(version_num, "16.4");
+            assert!(
+                message.contains("requires PostgreSQL 12 or later"),
+                "{message}"
+            );
+            assert!(message.contains("server_version_num"), "{message}");
+        }
+    }
 }
