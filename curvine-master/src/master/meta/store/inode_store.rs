@@ -1471,7 +1471,14 @@ impl InodeStore {
     fn rebuild_store(conf: DBConf, source: Option<&str>) -> CommonResult<Arc<RocksInodeStore>> {
         FileUtils::delete_path(&conf.data_dir, true)?;
         if let Some(path) = source {
-            FileUtils::copy_dir(path, &conf.data_dir)?;
+            // A metadata snapshot directory also carries the journal entries
+            // the UFS replayer still owes. That payload is installed into the
+            // log store, not into the metadata database.
+            FileUtils::copy_dir_skipping(
+                path,
+                &conf.data_dir,
+                &[curvine_raft::raft::OWED_ENTRIES_FILE],
+            )?;
         }
         Ok(Arc::new(RocksInodeStore::new(conf, false)?))
     }

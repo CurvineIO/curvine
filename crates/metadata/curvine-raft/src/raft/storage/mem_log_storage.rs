@@ -57,6 +57,12 @@ impl LogStorage for MemLogStorage {
         panic!()
     }
 
+    fn put_covered_entries(&self, _entries: &[Entry]) -> RaftResult<()> {
+        // Test-only in-memory storage keeps no file snapshot envelope; installs
+        // that carry owed entries are exercised against `RocksLogStorage`.
+        err_box!("in-memory log storage cannot persist snapshot-covered entries")
+    }
+
     fn set_hard_state(&self, hard_state: &HardState) -> RaftResult<()> {
         let mut store = self.core.wl();
         store.set_hardstate(hard_state.clone());
