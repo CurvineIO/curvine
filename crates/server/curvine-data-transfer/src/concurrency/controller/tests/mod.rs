@@ -17,6 +17,7 @@ use std::time::Duration;
 
 mod climb;
 mod cluster;
+mod congestion;
 mod dispatch;
 mod lifecycle;
 mod operator;

@@ -105,6 +105,8 @@ struct State {
     congestion_completed: i64,
     congestion_tasks: u64,
     congestion_new_errors: u64,
+    /// Checks the sample of requests above has been gathered over.
+    congestion_checks: u32,
     congestion_skip: u32,
     window_blocked: bool,
     /// A task larger than the whole budget, or than the connection cap, is
@@ -168,6 +170,7 @@ impl State {
             congestion_completed: 0,
             congestion_tasks: 0,
             congestion_new_errors: 0,
+            congestion_checks: 0,
             congestion_skip: 0,
             window_blocked: false,
             oversized_waiting: None,
