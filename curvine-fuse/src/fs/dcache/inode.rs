@@ -113,6 +113,19 @@ pub struct Inode {
     #[serde(default)]
     pub master_id: Option<i64>,
 
+    /// A backend status carrying a positive id (the master file id, or the
+    /// synthetic FUSE ino from a re-stamped create/open snapshot) has been
+    /// applied to this inode.
+    ///
+    /// This is the discriminator for `NodeState::master_backed_nlink`, which
+    /// overrides the UFS nlink clamp for unlinked-but-open files. It must stay
+    /// independent of `master_id`: `set_master_id` deliberately clears the
+    /// master identity for non-positive backend ids (UFS/cache mounts, #2692),
+    /// and keying nlink on that field would turn a POSIX nlink 0 into a
+    /// clamped 1 for files created through such a mount.
+    #[serde(default)]
+    pub backend_id_recorded: bool,
+
     /// Lower bound for `mtime`/`ctime` applied to backend status refreshes.
     ///
     /// A deferred unlink (last name of an open file) only updates the parent
@@ -183,6 +196,7 @@ impl Inode {
             last_access: LocalTime::mills(),
             dir,
             master_id: (master_id > 0).then_some(master_id),
+            backend_id_recorded: master_id > 0,
             ..Default::default()
         }
     }
@@ -191,7 +205,11 @@ impl Inode {
     /// FUSE ino. Called from `update_status` when a backend status is applied
     /// (#1395).
     fn record_master_id(&mut self, backend_id: i64) {
-        if self.master_id.is_none() && backend_id > 0 {
+        if backend_id <= 0 {
+            return;
+        }
+        self.backend_id_recorded = true;
+        if self.master_id.is_none() {
             self.master_id = Some(backend_id);
         }
     }

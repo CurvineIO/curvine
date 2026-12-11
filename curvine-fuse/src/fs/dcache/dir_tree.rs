@@ -751,7 +751,11 @@ impl DirTree {
         let inodes_count = reader.read_len()?;
         self.inodes.reserve(inodes_count as usize);
         for _ in 0..inodes_count {
-            let inode: Inode = reader.read_struct()?;
+            let mut inode: Inode = reader.read_struct()?;
+            // State files written before `backend_id_recorded` existed keyed
+            // the nlink discriminator on `master_id.is_some()`, so derive the
+            // flag from that for a pre-upgrade restore (#2692).
+            inode.backend_id_recorded |= inode.master_id.is_some();
             self.inodes.insert(inode.ino, inode);
         }
 
