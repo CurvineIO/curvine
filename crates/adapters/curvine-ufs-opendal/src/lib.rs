@@ -30,11 +30,12 @@ use futures::StreamExt;
 use opendal::services::*;
 use opendal::{
     layers::{LoggingLayer, RetryLayer, TimeoutLayer},
-    ErrorKind, Metadata, Operator,
+    ErrorKind, Metadata, Operator, Scheme,
 };
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::time::error::Elapsed;
 
 fn storage_error(
@@ -575,10 +576,21 @@ pub struct OpendalWriter {
     chunk: BytesMut,
     chunk_size: usize,
     writer: Option<opendal::Writer>,
+    /// Byte offset durably committed to UFS by an earlier [`Writer::flush`].
+    ///
+    /// Used when more bytes are written after a `flush()` so non-append
+    /// object stores preserve `[0..committed_pos)` instead of overwriting from 0.
+    committed_pos: i64,
+    /// Anonymous local copy of the bytes sent to a writer that cannot append.
+    /// The first write resumed after a flush creates it from the committed
+    /// object, so later resumes replay the prefix without downloading it again.
+    /// See `OpendalConf` for its disk footprint and failure mode.
+    spool: Option<tokio::fs::File>,
     /// Hard upper bound for one chunk upload or abort, including opendal's own
     /// retries.
     operation_timeout: Duration,
-    /// Hard upper bound for the close that commits the object.
+    /// Hard upper bound for the close that commits the object, and for the
+    /// replay of the committed prefix by the first write after a flush.
     commit_timeout: Duration,
     /// The first failed upload step. A failed or timed-out chunk upload has
     /// already drained its bytes from `chunk`, and a failed close has already
@@ -659,19 +671,203 @@ impl OpendalWriter {
         }
     }
 
-    /// Upload one chunk without the outer deadline; see [`Writer::write_chunk`].
-    async fn write_chunk_inner(&mut self, chunk: DataSlice) -> FsResult<i64> {
-        if self.writer.is_none() {
-            self.writer = Some(
-                self.operator
-                    .writer(&self.object_path)
-                    .await
-                    .map_err(|e| opendal_error("Failed to create writer", &self.object_path, e))?,
-            );
+    fn supports_in_place_append(&self) -> bool {
+        // Only local POSIX files guarantee append-after-close on a normal file;
+        // object stores such as OSS/COS advertise append capability yet reject
+        // appending to objects finalized with PutObject or CompleteMultipartUpload.
+        self.operator.info().scheme() == Scheme::Fs.into_static()
+    }
+
+    async fn init_writer(&mut self, append: bool) -> FsResult<()> {
+        if self.writer.is_some() {
+            return Ok(());
+        }
+        let op = &self.operator;
+        let writer = if append {
+            op.writer_with(&self.object_path).append(true).await
+        } else {
+            op.writer(&self.object_path).await
+        }
+        .map_err(|e| opendal_error("Failed to create writer", &self.object_path, e))?;
+        self.writer = Some(writer);
+        Ok(())
+    }
+
+    // On the first resumed write, seed the spool from the committed object.
+    // Later resumes avoid downloads, but still upload the committed prefix.
+    async fn reopen_after_flush(&mut self) -> FsResult<()> {
+        let object_path = self.object_path.clone();
+        if self.supports_in_place_append() {
+            return with_deadline(
+                self.operation_timeout,
+                "reopen-append",
+                &object_path,
+                self.init_writer(true),
+            )
+            .await;
         }
 
+        with_named_deadline(
+            OpendalConf::COMMIT_TIMEOUT,
+            self.commit_timeout,
+            "flush-replay",
+            &object_path,
+            async {
+                if self.spool.is_none() {
+                    self.seed_spool().await?;
+                }
+                self.replay_spool().await
+            },
+        )
+        .await
+    }
+
+    async fn seed_spool(&mut self) -> FsResult<()> {
+        let total = u64::try_from(self.committed_pos)
+            .map_err(|_| FsError::common("invalid committed UFS position"))?;
+        let file = tempfile::tempfile()
+            .map_err(|e| FsError::common(format!("failed to create UFS write spool: {}", e)))?;
+        let mut spool = tokio::fs::File::from_std(file);
+        let mut offset = 0;
+        while offset < total {
+            let end = offset
+                .saturating_add(self.chunk_size.max(1) as u64)
+                .min(total);
+            let path = self.object_path.clone();
+            let data = with_deadline(self.operation_timeout, "flush-seed-read", &path, async {
+                self.operator
+                    .read_with(&path)
+                    .range(offset..end)
+                    .await
+                    .map_err(|e| opendal_error("Failed to read committed prefix", &path, e))
+            })
+            .await?
+            .to_bytes();
+            if data.len() != (end - offset) as usize {
+                return err_box!("committed UFS prefix has an unexpected length");
+            }
+            spool
+                .write_all(&data)
+                .await
+                .map_err(|e| FsError::common(format!("failed to write UFS write spool: {}", e)))?;
+            offset = end;
+        }
+        spool
+            .flush()
+            .await
+            .map_err(|e| FsError::common(format!("failed to flush UFS write spool: {}", e)))?;
+        self.spool = Some(spool);
+        Ok(())
+    }
+
+    async fn replay_spool(&mut self) -> FsResult<()> {
+        let object_path = self.object_path.clone();
+        let total = u64::try_from(self.committed_pos).map_err(|_| {
+            FsError::common(format!("Invalid committed_pos {}", self.committed_pos))
+        })?;
+        let spool = self
+            .spool
+            .as_mut()
+            .ok_or_else(|| FsError::common("missing local spool for committed UFS data"))?;
+        spool
+            .seek(std::io::SeekFrom::Start(0))
+            .await
+            .map_err(|e| FsError::common(format!("failed to seek UFS write spool: {}", e)))?;
+        let chunk_size = self.chunk_size.max(1) as u64;
+        let mut offset = 0u64;
+        while offset < total {
+            let end = offset.saturating_add(chunk_size).min(total);
+            let expected_len = (end - offset) as usize;
+            let mut bytes = vec![0; expected_len];
+            self.spool
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut bytes)
+                .await
+                .map_err(|e| FsError::common(format!("failed to read UFS write spool: {}", e)))?;
+
+            let timeout = self.operation_timeout;
+            let write_path = object_path.clone();
+            with_deadline(timeout, "flush-replay-write", &object_path, async {
+                self.init_writer(false).await?;
+                let writer = try_option_mut!(self.writer);
+                writer
+                    .write(bytes::Bytes::from(bytes))
+                    .await
+                    .map_err(|e| opendal_error("Failed to replay committed prefix", &write_path, e))
+            })
+            .await?;
+
+            offset = end;
+        }
+
+        self.spool
+            .as_mut()
+            .unwrap()
+            .seek(std::io::SeekFrom::End(0))
+            .await
+            .map_err(|e| FsError::common(format!("failed to seek UFS write spool: {}", e)))?;
+
+        Ok(())
+    }
+
+    /// Commit any open OpenDAL writer under `opendal.commit_timeout` so data
+    /// becomes visible and durable on the backing store.
+    async fn commit_writer(&mut self, operation: &'static str) -> FsResult<()> {
+        if self.writer.is_some() {
+            // `close` uploads the last part and, for a multipart upload, sends
+            // CompleteMultipartUpload, whose duration grows with the number of
+            // parts, so it is bounded by `opendal.commit_timeout`.
+            let timeout = self.commit_timeout;
+            let object_path = self.object_path.clone();
+            let writer = try_option_mut!(self.writer);
+            let res = with_named_deadline(
+                OpendalConf::COMMIT_TIMEOUT,
+                timeout,
+                operation,
+                &object_path,
+                async {
+                    writer
+                        .close()
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| opendal_error("Failed to close writer", &object_path, e))
+                },
+            )
+            .await;
+            if res.is_ok() {
+                self.writer = None;
+                self.committed_pos = self.pos;
+            }
+            self.record_failure(res).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_and_commit(&mut self, operation: &'static str) -> FsResult<()> {
+        self.check_not_failed().await?;
+        self.flush_chunk().await?;
+        self.commit_writer(operation).await
+    }
+
+    /// Upload one chunk without the outer deadline; see [`Writer::write_chunk`].
+    async fn write_chunk_inner(&mut self, chunk: DataSlice) -> FsResult<i64> {
         let data = chunk.to_bytes();
         let len = data.len();
+
+        if let Some(spool) = self.spool.as_mut() {
+            spool
+                .write_all(&data)
+                .await
+                .map_err(|e| FsError::common(format!("failed to write UFS write spool: {}", e)))?;
+            // Tokio may complete a file write on a blocking worker after
+            // write_all returns. Surface disk errors before accepting data.
+            spool
+                .flush()
+                .await
+                .map_err(|e| FsError::common(format!("failed to flush UFS write spool: {}", e)))?;
+        }
+        self.init_writer(false).await?;
 
         let writer = try_option_mut!(self.writer);
         writer
@@ -710,6 +906,10 @@ impl Writer for OpendalWriter {
 
     async fn write_chunk(&mut self, chunk: DataSlice) -> FsResult<i64> {
         self.check_not_failed().await?;
+        if self.writer.is_none() && self.committed_pos > 0 {
+            let res = self.reopen_after_flush().await;
+            self.record_failure(res).await?;
+        }
         let timeout = self.operation_timeout;
         let object_path = self.object_path.clone();
         let res = with_deadline(
@@ -723,42 +923,11 @@ impl Writer for OpendalWriter {
     }
 
     async fn flush(&mut self) -> FsResult<()> {
-        self.check_not_failed().await?;
-        self.flush_chunk().await?;
-        Ok(())
+        self.flush_and_commit("flush").await
     }
 
     async fn complete(&mut self) -> FsResult<()> {
-        self.flush().await?;
-
-        if self.writer.is_some() {
-            // `close` uploads the last part and, for a multipart upload, sends
-            // CompleteMultipartUpload, whose duration grows with the number of
-            // parts, so it is bounded by `opendal.commit_timeout`.
-            let timeout = self.commit_timeout;
-            let object_path = self.object_path.clone();
-            let writer = try_option_mut!(self.writer);
-            let res = with_named_deadline(
-                OpendalConf::COMMIT_TIMEOUT,
-                timeout,
-                "complete",
-                &object_path,
-                async {
-                    writer
-                        .close()
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| opendal_error("Failed to close writer", &object_path, e))
-                },
-            )
-            .await;
-            if res.is_ok() {
-                self.writer = None;
-            }
-            self.record_failure(res).await?;
-        }
-
-        Ok(())
+        self.flush_and_commit("complete").await
     }
 
     async fn cancel(&mut self) -> FsResult<()> {
@@ -1364,6 +1533,8 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
             chunk: BytesMut::with_capacity(8 * 1024 * 1024),
             chunk_size: 8 * 1024 * 1024,
             writer: None,
+            committed_pos: 0,
+            spool: None,
             operation_timeout: self.operation_timeout,
             commit_timeout: self.commit_timeout,
             failed: None,
@@ -1401,6 +1572,8 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
                         chunk: BytesMut::from(chunk.to_vec().as_slice()),
                         chunk_size: 8 * 1024 * 1024,
                         writer: None,
+                        committed_pos: 0,
+                        spool: None,
                         operation_timeout: self.operation_timeout,
                         commit_timeout: self.commit_timeout,
                         failed: None,
@@ -1728,6 +1901,132 @@ fn bound_stream_by_idle(
 mod range_read_tests {
     use super::*;
     use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+
+    /// A writer on the in-memory backend, which cannot append, so it takes the
+    /// spool-and-replay path after a flush.
+    fn memory_writer(chunk_size: usize) -> OpendalWriter {
+        OpendalWriter {
+            operator: Operator::new(Memory::default()).unwrap().finish(),
+            path: Path::new("file:///data").unwrap(),
+            object_path: "data".to_string(),
+            status: FileStatus::default(),
+            pos: 0,
+            chunk: BytesMut::new(),
+            chunk_size,
+            writer: None,
+            committed_pos: 0,
+            spool: None,
+            operation_timeout: Duration::from_secs(30),
+            commit_timeout: Duration::from_secs(30),
+            failed: None,
+        }
+    }
+
+    #[test]
+    fn streaming_writer_does_not_create_spool_until_resume() {
+        let rt = AsyncRuntime::single();
+        rt.block_on(async {
+            let mut writer = memory_writer(4);
+            writer.write(b"12345678").await.unwrap();
+            assert!(writer.spool.is_none());
+            writer.flush().await.unwrap();
+            assert!(writer.spool.is_none());
+            writer.write(b"next").await.unwrap();
+            writer.flush().await.unwrap();
+            assert!(writer.spool.is_some());
+            writer.complete().await.unwrap();
+            assert_eq!(
+                writer.operator.read("data").await.unwrap().to_bytes(),
+                &b"12345678next"[..]
+            );
+        });
+    }
+
+    /// A full temp filesystem must fail the write that hit it. Tokio's
+    /// `write_all` returns once the blocking write is dispatched, so only the
+    /// spool `flush` sees its `ENOSPC`; without it the chunk would be uploaded
+    /// and committed while the spool silently lacks it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_spool_fails_the_write_and_keeps_the_committed_object() {
+        let rt = AsyncRuntime::single();
+        rt.block_on(async {
+            let mut writer = memory_writer(4);
+            writer.write(b"12345678").await.unwrap();
+            writer.flush().await.unwrap();
+            // Resume: seed the spool, replay "12345678" and send "next" into a
+            // new upload that is not committed yet; "more" stays buffered.
+            writer.write(b"nextmore").await.unwrap();
+            assert!(writer.spool.is_some() && writer.writer.is_some());
+
+            // Every write to /dev/full fails with ENOSPC.
+            let full = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            writer.spool = Some(tokio::fs::File::from_std(full));
+
+            let err = writer
+                .flush()
+                .await
+                .expect_err("a chunk the spool cannot store must fail the flush");
+            assert!(err.to_string().contains("UFS write spool"), "{}", err);
+            assert!(
+                writer.complete().await.is_err(),
+                "the spool failure must stay sticky"
+            );
+            assert_eq!(
+                writer.operator.read("data").await.unwrap().to_bytes(),
+                &b"12345678"[..],
+                "the aborted upload must leave the last committed object in place"
+            );
+        });
+    }
+
+    #[test]
+    fn local_writer_can_continue_after_flush() {
+        let rt = AsyncRuntime::single();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "cv-opendal-flush-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let operator = Operator::new(Fs::default().root(&dir.to_string_lossy()))
+                .unwrap()
+                .finish();
+            let fs = OpendalFileSystem {
+                operator,
+                scheme: "file".to_string(),
+                bucket_or_container: String::new(),
+                read_chunk_size: OpendalConf::DEFAULT_READ_CHUNK_SIZE,
+                read_concurrent: OpendalConf::DEFAULT_READ_CONCURRENT,
+                operation_timeout: Duration::from_secs(30),
+                list_idle_timeout: Duration::from_secs(30),
+                commit_timeout: Duration::from_secs(30),
+            };
+            let path = Path::new("file:///data").unwrap();
+            let mut writer = fs.create(&path, true).await.unwrap();
+            writer.write(b"first").await.unwrap();
+            writer.flush().await.unwrap();
+            assert_eq!(std::fs::read(dir.join("data")).unwrap(), b"first");
+            assert!(writer.spool.is_none());
+            writer.write(b" second").await.unwrap();
+            assert!(
+                writer.spool.is_none(),
+                "the local filesystem backend appends in place instead of spooling the committed prefix"
+            );
+            writer.complete().await.unwrap();
+            assert!(writer.spool.is_none());
+            assert_eq!(std::fs::read(dir.join("data")).unwrap(), b"first second");
+            std::fs::remove_dir_all(&dir).unwrap();
+        });
+    }
 
     #[test]
     fn random_read_recovers_to_sequential_stream() {
