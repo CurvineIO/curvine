@@ -150,6 +150,19 @@ impl MountManager {
         Self::normalize_mount_config(mount, self.master_fs.conf.s3_allow_env_credentials)
     }
 
+    /// A new mount has no stored properties to delete from, so a create that names some is a
+    /// caller passing the wrong mode. Every transport reaches [`Self::add_mount`], which applies
+    /// this; the web route calls it first to answer HTTP 400.
+    pub(crate) fn check_create_removals(remove_properties: &[String]) -> FsResult<()> {
+        if remove_properties.is_empty() {
+            return Ok(());
+        }
+        Err(FsError::invalid_argument(
+            "remove_properties requires update=true: a new mount has no stored properties to \
+             remove",
+        ))
+    }
+
     /// same baseuri of ufs can only mount once
     ///
     /// ufs_uri maybe scheme://authority/xxxx/yyy,
@@ -161,6 +174,7 @@ impl MountManager {
         ufs_path: &str,
         mnt_opt: &MountOptions,
     ) -> FsResult<()> {
+        Self::check_create_removals(&mnt_opt.remove_properties)?;
         // The mount table keys on the exact stored string (`mountpath2id`, the
         // `is_mount_root` delete guard, and the umount lookup all compare it),
         // so every mount enters storage canonicalized, whatever the caller

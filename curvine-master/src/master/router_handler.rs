@@ -940,9 +940,9 @@ fn mount_options(req: &MountRequest) -> MountOptions {
         storage_type: req.storage_type,
         block_size: req.block_size,
         replicas: req.replicas,
-        // A create rejects a non-empty list before it reaches this point; the
-        // stored property set it would delete from does not exist yet.
-        remove_properties: Vec::new(),
+        // `MountManager::add_mount` rejects a non-empty list: the stored
+        // property set it would delete from does not exist yet.
+        remove_properties: req.remove_properties.clone(),
         write_type: req.write_type.unwrap_or(WriteType::FsMode),
         write_type_explicit: req.write_type.is_some(),
         provider: req.provider,
@@ -952,27 +952,11 @@ fn mount_options(req: &MountRequest) -> MountOptions {
     }
 }
 
-/// Reject `remove_properties` on a create: the mount it would delete
-/// properties from does not exist yet, so silently ignoring the list would
-/// hide a caller passing the wrong mode.
-fn check_remove_properties(req: &MountRequest) -> Result<(), String> {
-    if req.update || req.remove_properties.is_empty() {
-        return Ok(());
-    }
-    Err(
-        "remove_properties requires update=true: a new mount has no stored properties to remove"
-            .to_string(),
-    )
-}
-
 async fn mount(
     Extension(instance): Extension<Arc<MasterRouterHandler>>,
     Json(req): Json<MountRequest>,
 ) -> FsResult<Json<Value>> {
     instance.check_write_allowed()?;
-    if let Err(message) = check_remove_properties(&req) {
-        return Err(FsError::invalid_argument(message));
-    }
     if req.cv_path.trim().is_empty() {
         return err_box!("Curvine path cannot be empty");
     }
@@ -1053,15 +1037,18 @@ async fn mount(
     Ok(Json(json!({ "mount": info.map(masked_mount_info) })))
 }
 
-/// Router entry for `POST /api/mount`. `mount` cannot report the client error
-/// as HTTP 400 (`FsError` maps to 500), so a `remove_properties` on a create is
-/// answered here before the mount runs.
+/// Router entry for `POST /api/mount`. `mount` cannot report a client error
+/// as HTTP 400 (`FsError` maps to 500), so the mount manager's rule that a
+/// create carries no `remove_properties` is applied here first.
 async fn mount_http(
     Extension(instance): Extension<Arc<MasterRouterHandler>>,
     Json(req): Json<MountRequest>,
 ) -> Response {
-    if let Err(message) = check_remove_properties(&req) {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "message": message }))).into_response();
+    if !req.update {
+        if let Err(err) = MountManager::check_create_removals(&req.remove_properties) {
+            let message = err.to_string();
+            return (StatusCode::BAD_REQUEST, Json(json!({ "message": message }))).into_response();
+        }
     }
     match mount(Extension(instance), Json(req)).await {
         Ok(body) => body.into_response(),
@@ -2242,6 +2229,26 @@ worker_num{tag=\"lost\"} 1
         let message = value["message"].as_str().unwrap_or_default();
         assert!(message.contains("remove_properties"), "{message}");
         assert!(message.contains("update=true"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn mount_manager_rejects_remove_properties_on_a_create() {
+        // Called below the HTTP entry, as the RPC path does: the rule must hold
+        // in the mount manager, not only in the route that answers 400.
+        let handler = test_handler(true, true);
+        let mut req = mount_request("/mgr-rmprop", "file:///tmp/mgr-rmprop");
+        req.check_path_consist = Some(false);
+        req.skip_ufs_probe = Some(true);
+        req.remove_properties = vec!["ufs.data_endpoint".to_string()];
+
+        let err = call_mount(&handler, req).await.unwrap_err();
+        assert!(err.to_string().contains("remove_properties"), "{err}");
+        let path = FsPath::from_str("/mgr-rmprop").unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&path)
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
