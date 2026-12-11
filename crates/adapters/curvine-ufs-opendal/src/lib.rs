@@ -720,9 +720,10 @@ impl OpendalWriter {
         let total = u64::try_from(self.committed_pos).map_err(|_| {
             FsError::common(format!("Invalid committed_pos {}", self.committed_pos))
         })?;
-        let spool = self.spool.as_mut().ok_or_else(|| {
-            FsError::common("missing local spool for committed UFS data")
-        })?;
+        let spool = self
+            .spool
+            .as_mut()
+            .ok_or_else(|| FsError::common("missing local spool for committed UFS data"))?;
         spool
             .seek(std::io::SeekFrom::Start(0))
             .await
