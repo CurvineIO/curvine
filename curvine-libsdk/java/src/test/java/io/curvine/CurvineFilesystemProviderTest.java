@@ -129,6 +129,41 @@ public class CurvineFilesystemProviderTest {
         assertNull(provider.getFs());
     }
 
+    @Test
+    public void threadQueuedBehindAFailedCreationDoesNotRetryIt() throws Exception {
+        CountDownLatch creating = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        FakeFs rejected = new FakeFs(false, false);
+        TestProvider provider = new TestProvider(new Configuration(false), () -> {
+            creating.countDown();
+            release.await();
+            return rejected;
+        });
+
+        Thread first = new Thread(provider::getFs);
+        first.start();
+        assertTrue(creating.await(10, TimeUnit.SECONDS));
+
+        // The second caller passes the outer enabled check and waits for the provider lock.
+        AtomicReference<CurvineFileSystem> second = new AtomicReference<>();
+        Thread queued = new Thread(() -> second.set(provider.getFs()));
+        queued.start();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (queued.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+            Thread.yield();
+        }
+        assertEquals(Thread.State.BLOCKED, queued.getState());
+
+        release.countDown();
+        first.join(10_000);
+        queued.join(10_000);
+
+        assertFalse(queued.isAlive());
+        assertNull(second.get());
+        assertEquals("the failed creation must not be retried", 1, provider.created.get());
+        provider.close();
+    }
+
     private static void assertRejectedAndClosed(FakeFs fake) throws Exception {
         TestProvider provider = new TestProvider(new Configuration(false), () -> fake);
 
