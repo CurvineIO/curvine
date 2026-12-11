@@ -1034,7 +1034,10 @@ where
     /// runs at completion time and is issued by the driver, not by the pump.
     /// Contract: because the driver keeps applying later Readys while a
     /// transition is parked, the store must tolerate `Apply` messages
-    /// arriving ahead of the pump's `RoleChange` message.
+    /// arriving ahead of the pump's `RoleChange` message. Likewise the store
+    /// may receive `role_change(Leader)` for a newer term before the older
+    /// term's demotion (reset + scan) runs, so its demotion path must be safe
+    /// to run immediately after its own promotion catch-up.
     fn begin_role_change(&mut self, ss: SoftState, demoted: bool) {
         let pump = match self.role_change_pump.as_ref() {
             Some(pump) => pump.clone(),
