@@ -1098,7 +1098,7 @@ impl MasterReplicationManager {
 
         let now_ms = self.monotonic_millis();
         if metadata_result.is_err() || !success {
-            if snapshot.attempt.drain_epoch.is_some() {
+            if snapshot.attempt.drain_epoch().is_some() {
                 self.metrics.decommission_failed_total.inc();
             }
             // Reconciliation rechecks destination evidence before retrying metadata.
