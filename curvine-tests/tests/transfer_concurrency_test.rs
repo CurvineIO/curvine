@@ -73,13 +73,15 @@ async fn mount_with_files(
 }
 
 /// Submit `command` to a paused controller, check that nothing of it runs,
-/// then resume and check that every file under `cv_dir` is loaded.
+/// then resume and check that every file under `cv_dir` is loaded. Returns
+/// the most the service reported in flight above the workers' quotas while
+/// the job ran.
 async fn held_while_paused_then_loaded(
     transfer: &TransferClient,
     fs: &UnifiedFileSystem,
     command: TransferCommand,
     cv_dir: &Path,
-) {
+) -> i64 {
     let set_paused = |paused| async move {
         transfer
             .concurrency(TransferConcurrencyRequest {
@@ -110,10 +112,21 @@ async fn held_while_paused_then_loaded(
     // Resumed: it completes. That the budget of one file is kept while it
     // runs is what the unit tests of the controller, the scheduler and the
     // worker's gates check; twelve local 2 MiB copies are over too quickly
-    // to observe from here.
+    // to observe from here. What the service reports over the quotas is
+    // observed.
     assert_eq!(set_paused(false).await.paused, Some(false));
     let deadline = Instant::now() + Duration::from_secs(120);
+    let mut overshoot = 0;
     loop {
+        let status = transfer
+            .concurrency(TransferConcurrencyRequest::default())
+            .await
+            .unwrap();
+        overshoot = overshoot.max(
+            status
+                .overshoot_bytes
+                .expect("the service reports the overshoot"),
+        );
         let job = transfer.status_summary(&job.job_id).await.unwrap();
         let state = TransferState::from(job.state);
         if state.is_terminal() {
@@ -129,6 +142,7 @@ async fn held_while_paused_then_loaded(
         assert_eq!(file.len, FILE_LEN as i64);
         assert!(file.is_complete);
     }
+    overshoot
 }
 
 fn load_command(source: &Path, target: &Path) -> TransferCommand {
@@ -192,8 +206,9 @@ fn loads_run_under_the_cluster_wide_budget() {
 
         let (ufs_dir, cv_dir) =
             mount_with_files(&fs, &ufs_base, "gac_load", WriteType::CacheMode).await;
-        held_while_paused_then_loaded(&transfer, &fs, load_command(&ufs_dir, &cv_dir), &cv_dir)
-            .await;
+        let over_load =
+            held_while_paused_then_loaded(&transfer, &fs, load_command(&ufs_dir, &cv_dir), &cv_dir)
+                .await;
 
         // A mount resync that loads the entries it creates copies the same
         // data, so the budget holds it the same way.
@@ -202,7 +217,30 @@ fn loads_run_under_the_cluster_wide_budget() {
         let resync =
             TransferCommand::resync(ufs_dir.clone_uri(), cv_dir.clone_uri(), false, "test")
                 .with_load(true);
-        held_while_paused_then_loaded(&transfer, &fs, resync, &cv_dir).await;
+        let over_resync = held_while_paused_then_loaded(&transfer, &fs, resync, &cv_dir).await;
+
+        // The budget is best effort: a quota moves on to a worker whose
+        // tasks have waited, and the file its previous holder was copying
+        // is not preempted. But a file only starts under a quota, and no
+        // quota is larger than the budget of one file, so none of the three
+        // workers is ever more than one file over what it may hold.
+        let over = over_load.max(over_resync);
+        assert!(
+            over <= 3 * FILE_LEN as i64,
+            "the workers were {over} bytes over their quotas"
+        );
+        // Nothing runs any more, and nothing is over.
+        wait_for(
+            "no overshoot once the jobs are done",
+            Duration::from_secs(10),
+            || async {
+                transfer
+                    .concurrency(read())
+                    .await
+                    .is_ok_and(|status| status.overshoot_bytes == Some(0))
+            },
+        )
+        .await;
 
         let status = transfer.concurrency(read()).await.unwrap();
         assert_eq!(status.paused, Some(false));

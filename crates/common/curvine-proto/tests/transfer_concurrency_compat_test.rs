@@ -23,9 +23,10 @@
 //! messages below mirror the earlier declaration and the tests exchange
 //! messages with them in both directions.
 //!
-//! `min_inflight_bytes` of `TransferConcurrencyRequest` was added after the
-//! first builds with this feature were deployed. The last test exchanges the
-//! request with the message as those builds declare it.
+//! `min_inflight_bytes` of `TransferConcurrencyRequest` and `overshoot_bytes`
+//! of `TransferConcurrencyResponse` were added after the first builds with
+//! this feature were deployed. The last two tests exchange those messages
+//! with the messages as those builds declare them.
 
 use curvine_proto::{
     SyncTransferWorkerRequest, SyncTransferWorkerResponse, TransferConcurrencyRequest,
@@ -318,4 +319,43 @@ fn the_low_end_of_the_range_is_skipped_by_an_earlier_service_and_unset_by_an_ear
             ..Default::default()
         }
     );
+}
+
+/// `TransferConcurrencyResponse` before `overshoot_bytes` was added, with
+/// the fields the test compares.
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct EarlierTransferConcurrencyResponse {
+    #[prost(bool, optional, tag = "1")]
+    enabled: Option<bool>,
+    #[prost(int64, optional, tag = "5")]
+    used_bytes: Option<i64>,
+    #[prost(uint64, optional, tag = "26")]
+    dispatch_blocked_budget: Option<u64>,
+}
+
+/// An earlier client skips the overshoot and reads the rest of the status.
+/// An earlier service does not send it, which this build reads as unknown,
+/// not as zero: `cv transfer concurrency` prints `-` for it.
+#[test]
+fn the_overshoot_is_skipped_by_an_earlier_client_and_unset_by_an_earlier_service() {
+    let status = TransferConcurrencyResponse {
+        enabled: Some(true),
+        used_bytes: Some(96 << 20),
+        dispatch_blocked_budget: Some(7),
+        overshoot_bytes: Some(32 << 20),
+        ..Default::default()
+    };
+    let earlier = EarlierTransferConcurrencyResponse {
+        enabled: Some(true),
+        used_bytes: Some(96 << 20),
+        dispatch_blocked_budget: Some(7),
+    };
+    assert_eq!(
+        EarlierTransferConcurrencyResponse::decode(status.encode_to_vec().as_slice())
+            .expect("an unknown field is skipped"),
+        earlier
+    );
+    let read = TransferConcurrencyResponse::decode(earlier.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(read.overshoot_bytes, None);
+    assert_eq!(read.used_bytes, Some(96 << 20));
 }

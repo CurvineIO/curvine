@@ -1231,6 +1231,7 @@ fn concurrency_status_to_proto(snapshot: ControllerSnapshot) -> TransferConcurre
         congestion_cuts: Some(snapshot.congestion_cuts),
         congestion_errors: Some(snapshot.congestion_errors),
         dispatch_blocked_budget: Some(snapshot.dispatch_blocked_budget),
+        overshoot_bytes: Some(snapshot.overshoot_bytes),
     }
 }
 
