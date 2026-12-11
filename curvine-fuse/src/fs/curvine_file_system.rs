@@ -2022,8 +2022,9 @@ impl fs::FileSystem for CurvineFileSystem {
             match written {
                 // The writer's committed length is already cached on the inode.
                 Some(_) => {}
-                // The close did not complete cleanly, so the backend is the only
-                // trustworthy source for the file's final state.
+                // No committed length to cache: either this is a native mount,
+                // where the master stays authoritative, or the close did not
+                // complete cleanly. The next stat re-reads the backend.
                 None => self
                     .state
                     .invalid_cache(op.header.nodeid, None, INVAL_REASON_RELEASE),
