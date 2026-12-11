@@ -235,6 +235,12 @@ pub struct ClientConf {
     // If the cache misses, determine whether to allow Curvine to directly read data from the unified file system (UFS).
     #[client_cli]
     pub enable_rust_read_ufs: bool,
+    // Serve a mounted cache hit with a plain Curvine reader: a worker failure during the read is
+    // returned to the caller instead of being retried against the UFS, and the reader does not
+    // create the UFS client. (A mount with read_verify_ufs still creates it to check the cache.)
+    // Set by the Java proxy filesystems (S3A/COSN/HDFS), which fall back to the native UFS client
+    // themselves; other clients keep the default (false) Rust fallback.
+    pub disable_rust_fallback_read_ufs: bool,
 
     // Whether to enable client-side audit logging for UnifiedFileSystem operations.
     // The log target is "audit" and records: cmd, ok, src, dst, usedUs.
@@ -585,6 +591,7 @@ impl Default for ClientConf {
 
             enable_unified_fs: true,
             enable_rust_read_ufs: true,
+            disable_rust_fallback_read_ufs: false,
 
             audit_logging_enabled: true,
 

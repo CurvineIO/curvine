@@ -96,6 +96,7 @@ pub struct FilesystemConf {
 
     pub enable_unified_fs: bool,
     pub enable_rust_read_ufs: bool,
+    pub disable_rust_fallback_read_ufs: bool,
 
     #[serde(alias = "mount_update_ttl")]
     pub mount_update_ttl_ms: u64,
@@ -287,6 +288,7 @@ impl FilesystemConf {
 
             enable_unified_fs: self.enable_unified_fs,
             enable_rust_read_ufs: self.enable_rust_read_ufs,
+            disable_rust_fallback_read_ufs: self.disable_rust_fallback_read_ufs,
             mount_update_ttl_ms: self.mount_update_ttl_ms,
 
             sync_check_interval_min_ms: self.sync_check_interval_min_ms,
@@ -356,6 +358,45 @@ mod tests {
 
         conf.skip_trash = true;
         assert!(conf.into_cluster_conf().unwrap().client.skip_trash);
+    }
+
+    #[test]
+    fn rust_fallback_read_ufs_stays_on_unless_disabled() {
+        // Rust/Python SDK clients and Java tomls without the key keep the Rust UFS fallback.
+        let conf = FilesystemConf::with_master_addrs(["master-0:8995"]).unwrap();
+        let client = conf.into_cluster_conf().unwrap().client;
+        assert!(!client.disable_rust_fallback_read_ufs);
+        let client = java_toml("").into_cluster_conf().unwrap().client;
+        assert!(!client.disable_rust_fallback_read_ufs);
+
+        // The Java proxy sets it through fs.cv.disable_rust_fallback_read_ufs.
+        let client = java_toml("disable_rust_fallback_read_ufs = true")
+            .into_cluster_conf()
+            .unwrap()
+            .client;
+        assert!(client.disable_rust_fallback_read_ufs);
+    }
+
+    /// A minimal toml in the shape Java's `FilesystemConf.toToml()` writes, plus `extra`.
+    fn java_toml(extra: &str) -> FilesystemConf {
+        FilesystemConf::from_str(format!(
+            r#"
+                master_addrs = "master-0:8995"
+                block_size = "128MB"
+                write_chunk_size = "128KB"
+                read_chunk_size = "128KB"
+                read_slice_size = "0"
+                read_ahead_len = "0"
+                drop_cache_len = "1MB"
+                storage_type = "disk"
+                ttl_ms = "0"
+                ttl_action = "none"
+                small_file_size = "4MB"
+                large_file_size = "10GB"
+                {extra}
+            "#
+        ))
+        .unwrap()
     }
 
     #[test]

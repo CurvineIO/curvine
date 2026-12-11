@@ -18,7 +18,9 @@ import org.apache.hadoop.conf.Configuration;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Pure-Java tests for {@link CurvineFileSystem#mountCacheKey(FilesystemConf)}.
@@ -34,8 +36,8 @@ public class CurvineFileSystemMountCacheKeyTest {
         String unifiedKey = CurvineFileSystem.mountCacheKey(unified);
         String pureCvKey = CurvineFileSystem.mountCacheKey(pureCv);
 
-        assertEquals("localhost:8995|unified=true|rust_ufs=false", unifiedKey);
-        assertEquals("localhost:8995|unified=false|rust_ufs=false", pureCvKey);
+        assertEquals("localhost:8995|unified=true|rust_ufs=false|rust_fallback=true", unifiedKey);
+        assertEquals("localhost:8995|unified=false|rust_ufs=false|rust_fallback=true", pureCvKey);
         assertNotEquals(unifiedKey, pureCvKey);
     }
 
@@ -50,12 +52,27 @@ public class CurvineFileSystemMountCacheKeyTest {
     }
 
     @Test
+    public void proxyInstanceDoesNotShareMountWithPlainClient() throws Exception {
+        // The proxy's Curvine instance disables the Rust UFS fallback; a plain cv:// client on
+        // the same master must keep its own native mount with the fallback.
+        FilesystemConf plain = conf("localhost:8995", true, false);
+        FilesystemConf proxy = new FilesystemConf(
+                CurvineFilesystemProvider.proxyConf(hadoopConf("localhost:8995", true, false)));
+
+        assertTrue(proxy.disable_rust_fallback_read_ufs);
+        assertFalse(plain.disable_rust_fallback_read_ufs);
+        assertEquals("localhost:8995|unified=true|rust_ufs=false|rust_fallback=false",
+                CurvineFileSystem.mountCacheKey(proxy));
+        assertNotEquals(CurvineFileSystem.mountCacheKey(plain), CurvineFileSystem.mountCacheKey(proxy));
+    }
+
+    @Test
     public void defaultSingleClientKeepsStableKeyPerMaster() throws Exception {
         FilesystemConf first = conf("master-0:8995", true, false);
         FilesystemConf second = conf("master-0:8995", true, false);
 
         assertEquals(
-                "master-0:8995|unified=true|rust_ufs=false",
+                "master-0:8995|unified=true|rust_ufs=false|rust_fallback=true",
                 CurvineFileSystem.mountCacheKey(first));
         assertEquals(
                 CurvineFileSystem.mountCacheKey(first),
@@ -64,10 +81,14 @@ public class CurvineFileSystemMountCacheKeyTest {
 
     private static FilesystemConf conf(String masterAddrs, boolean unified, boolean rustUfs)
             throws Exception {
+        return new FilesystemConf(hadoopConf(masterAddrs, unified, rustUfs));
+    }
+
+    private static Configuration hadoopConf(String masterAddrs, boolean unified, boolean rustUfs) {
         Configuration conf = new Configuration();
         conf.set("fs.cv.master_addrs", masterAddrs);
         conf.set("fs.cv.enable_unified_fs", Boolean.toString(unified));
         conf.set("fs.cv.enable_rust_read_ufs", Boolean.toString(rustUfs));
-        return new FilesystemConf(conf);
+        return conf;
     }
 }
