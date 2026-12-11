@@ -317,11 +317,13 @@ mod tests {
     // detached task keeps its producer clone of the task queue.
     #[tokio::test]
     async fn dropping_the_tracker_cancels_in_flight_tasks() {
-        struct NotifyOnDrop(tokio::sync::oneshot::Sender<()>);
+        struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
 
         impl Drop for NotifyOnDrop {
             fn drop(&mut self) {
-                let _ = self.0.send(());
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
             }
         }
 
@@ -329,7 +331,7 @@ mod tests {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
-            let _notify = NotifyOnDrop(dropped_tx);
+            let _notify = NotifyOnDrop(Some(dropped_tx));
             let _ = started_tx.send(());
             std::future::pending::<()>().await;
         });
