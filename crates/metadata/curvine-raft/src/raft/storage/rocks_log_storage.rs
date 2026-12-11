@@ -253,7 +253,7 @@ mod tests {
     use crate::conf::JournalConfExt;
     use crate::raft::{OwedEntriesWriter, RaftUtils, OWED_ENTRIES_PAGE};
     use curvine_runtime::common::{FileUtils, Utils};
-    use prost::Message as _;
+    use prost_legacy::Message as _;
 
     fn test_store(
         name: &str,

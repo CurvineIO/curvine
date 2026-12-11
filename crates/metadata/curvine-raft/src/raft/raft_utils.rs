@@ -20,10 +20,10 @@ use crate::rocksdb::DBEngine;
 use bytes::BytesMut;
 use curvine_core_error::err_box;
 use curvine_runtime::common::{FileUtils, LocalTime};
-use prost::Message;
+use prost_legacy::Message as _;
 use raft::eraftpb::Entry;
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Snapshot payload file carrying the journal entries a snapshot covers but the
 /// UFS replayer still owes (`(ufs_applied, applied]`).
@@ -104,6 +104,20 @@ impl OwedEntriesWriter {
 pub struct RaftUtils;
 
 impl RaftUtils {
+    /// Snapshot manifests carry relative file paths. Reject traversal and
+    /// absolute paths before either serving or materializing their files.
+    pub fn validate_snapshot_file_path(path: &str) -> RaftResult<()> {
+        let path = Path::new(path);
+        if path.as_os_str().is_empty()
+            || path
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return err_box!("Invalid snapshot file path");
+        }
+        Ok(())
+    }
+
     pub fn owed_entries_path(dir: impl AsRef<Path>) -> PathBuf {
         dir.as_ref().join(OWED_ENTRIES_FILE)
     }

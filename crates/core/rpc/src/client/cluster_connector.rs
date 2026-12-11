@@ -106,7 +106,6 @@ impl ClusterConnector {
             membership.leader_id = Self::DEFAULT_LEADER_ID;
         }
 
-        let retained_addresses: Vec<_> = next.values().map(|peer| peer.addr().clone()).collect();
         let removed_addresses: Vec<_> = membership
             .peers
             .values()
@@ -116,9 +115,7 @@ impl ClusterConnector {
 
         membership.peers = next;
         for addr in removed_addresses {
-            if !retained_addresses.contains(&addr) {
-                self.factory.remove(&addr);
-            }
+            Self::remove_unused_client(&self.factory, &addr, &membership.peers);
         }
         Ok(())
     }
@@ -165,8 +162,16 @@ impl ClusterConnector {
         addr: &InetAddr,
         remaining: &HashMap<u64, Arc<NodeAddr>>,
     ) {
-        if !remaining.values().any(|peer| peer.addr() == addr) {
-            factory.remove(addr);
+        let grpc = &factory.conf().grpc;
+        let Ok(endpoint) = grpc.legacy_endpoint(addr) else {
+            return;
+        };
+        let still_used = remaining.values().any(|peer| {
+            grpc.legacy_endpoint(peer.addr())
+                .is_ok_and(|candidate| candidate == endpoint)
+        });
+        if !still_used {
+            factory.remove(&endpoint);
         }
     }
 
@@ -214,12 +219,19 @@ impl ClusterConnector {
 
     pub async fn get_client_with_id(&self, id: u64) -> IOResult<RpcClient> {
         let addr = self.get_addr(id)?;
-        self.factory.get(&addr.addr).await
+        self.factory
+            .get(self.conf().grpc.legacy_endpoint(&addr.addr)?.as_ref())
+            .await
     }
 
     pub async fn create_client_with_id(&self, id: u64, buffer: bool) -> IOResult<RpcClient> {
         let addr = self.get_addr(id)?;
-        self.factory.create(&addr.addr, buffer).await
+        self.factory
+            .create(
+                self.conf().grpc.legacy_endpoint(&addr.addr)?.as_ref(),
+                buffer,
+            )
+            .await
     }
 
     pub fn get_addr(&self, id: u64) -> IOResult<Arc<NodeAddr>> {
@@ -315,7 +327,12 @@ impl ClusterConnector {
             ));
         }
 
-        let client = match self.factory.get(&peer.addr).await {
+        let endpoint = self
+            .conf()
+            .grpc
+            .legacy_endpoint(&peer.addr)
+            .map_err(|e| (false, E::from(IOError::from(e))))?;
+        let client = match self.factory.get(&endpoint).await {
             Err(e) => return Err((true, e.into())),
             Ok(v) => v,
         };
@@ -328,7 +345,7 @@ impl ClusterConnector {
 
             Err(e) => {
                 client.set_closed();
-                self.factory.remove_client(&peer.addr, &client);
+                self.factory.remove_client(&endpoint, &client);
                 Err((true, e.into()))
             }
         }
@@ -364,7 +381,12 @@ impl ClusterConnector {
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
-        let client = match tokio::time::timeout_at(deadline, self.factory.get(&peer.addr)).await {
+        let endpoint = self
+            .conf()
+            .grpc
+            .legacy_endpoint(&peer.addr)
+            .map_err(|e| (false, E::from(IOError::from(e))))?;
+        let client = match tokio::time::timeout_at(deadline, self.factory.get(&endpoint)).await {
             Ok(Ok(client)) => client,
             Ok(Err(error)) => return Err((true, error.into())),
             Err(_) => {
@@ -386,12 +408,12 @@ impl ClusterConnector {
             },
             Ok(Err(error)) => {
                 client.set_closed();
-                self.factory.remove_client(&peer.addr, &client);
+                self.factory.remove_client(&endpoint, &client);
                 Err((true, error.into()))
             }
             Err(_) => {
                 client.set_closed();
-                self.factory.remove_client(&peer.addr, &client);
+                self.factory.remove_client(&endpoint, &client);
                 Err((
                     true,
                     IOError::create(format!(
@@ -824,6 +846,38 @@ mod tests {
         for reader in readers {
             reader.join().unwrap();
         }
+    }
+
+    #[test]
+    fn reconcile_retires_a_tunnel_pool_after_its_last_peer_leaves() {
+        let tunnel = start_echo_server();
+        let first = peer(1, "first.example", 8995);
+        let alias = peer(2, "alias.example", 8995);
+        let mut conf = ClientConf {
+            conn_size: 1,
+            ..Default::default()
+        };
+        conf.grpc.use_legacy_orpc = true;
+        for peer in [&first, &alias] {
+            conf.grpc
+                .legacy_tunnels
+                .insert(peer.addr.to_string(), tunnel.port);
+        }
+        let connector = ClusterConnector::new(ClientFactory::new(conf));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            connector
+                .reconcile_nodes([first.clone(), alias.clone()])
+                .unwrap();
+            let first_connection = connector.get_client_with_id(first.id).await.unwrap();
+            connector.reconcile_nodes([alias.clone()]).unwrap();
+            let shared = connector.get_client_with_id(alias.id).await.unwrap();
+            assert!(first_connection.same_connection(&shared));
+            connector.reconcile_nodes([]).unwrap();
+            connector.add_node(first.clone()).unwrap();
+            let fresh = connector.get_client_with_id(first.id).await.unwrap();
+            assert!(!first_connection.same_connection(&fresh));
+        });
     }
 
     #[test]

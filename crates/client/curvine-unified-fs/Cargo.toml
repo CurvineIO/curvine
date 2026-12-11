@@ -27,8 +27,7 @@ once_cell = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-curvine-net = { workspace = true }
-curvine-rpc = { workspace = true }
+tonic = "0.14.9"
 
 [features]
 default = []

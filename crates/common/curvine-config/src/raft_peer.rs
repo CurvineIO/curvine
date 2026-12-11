@@ -35,6 +35,10 @@ pub struct RaftPeer {
     #[serde(default, deserialize_with = "deserialize_trimmed_string")]
     pub hostname: String,
     pub port: u16,
+    /// Optional per-peer snapshot listener port; omitted peers use the
+    /// journal-wide snapshot_rpc_port.
+    #[serde(default, with = "curvine_runtime::common::text_only_option")]
+    pub snapshot_port: Option<u16>,
 }
 
 impl RaftPeer {
@@ -43,7 +47,13 @@ impl RaftPeer {
             id,
             hostname: hostname.as_ref().trim().to_string(),
             port,
+            snapshot_port: None,
         }
+    }
+
+    pub fn with_snapshot_port(mut self, port: u16) -> Self {
+        self.snapshot_port = Some(port);
+        self
     }
 
     pub fn from_addr<T: AsRef<str>>(hostname: T, port: u16) -> Self {
@@ -73,6 +83,7 @@ impl Default for RaftPeer {
             id: 0,
             hostname: "".to_string(),
             port: 0,
+            snapshot_port: None,
         }
     }
 }
@@ -81,6 +92,23 @@ impl Default for RaftPeer {
 mod tests {
     use super::RaftPeer;
     use curvine_net::net::InetAddr;
+
+    #[test]
+    fn legacy_raft_redirect_preserves_peer_boundaries() {
+        use curvine_runtime::common::SerdeUtils;
+        let peer = RaftPeer::new(2, "journal.example", 8996).with_snapshot_port(8999);
+        let old = (peer.id, &peer.hostname, peer.port);
+        let bytes = SerdeUtils::serialize(&(&peer, 73_u64)).unwrap();
+        assert_eq!(bytes, SerdeUtils::serialize(&(old, 73_u64)).unwrap());
+        let (decoded, following): (RaftPeer, u64) = SerdeUtils::deserialize(&bytes).unwrap();
+        assert_eq!(
+            (decoded.id, decoded.port, decoded.snapshot_port, following),
+            (2, 8996, None, 73)
+        );
+        assert!(toml::to_string(&peer)
+            .unwrap()
+            .contains("snapshot_port = 8999"));
+    }
 
     #[test]
     fn serde_trims_hostname() {

@@ -817,7 +817,7 @@ where
     ) -> RaftResult<()> {
         let snapshot_id = data.snapshot_id;
         let data_dir = data.data_dir();
-        let fsm_state = data.fsm_state.clone();
+        let fsm_state = data.fsm_state;
         let compact_index = data.fsm_state.compact_upto(min_commit);
         let spent = TimeSpent::new();
 

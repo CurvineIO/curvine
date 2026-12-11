@@ -204,6 +204,8 @@ log = { level = "info", log_dir = "logs", file_name = "mds.log" }
 
 # masta ha raft configuration.
 [journal]
+# ORPC snapshot data listener. The journal RPC port carries gRPC control.
+snapshot_rpc_port = 8999
 journal_addrs = [
     {id = 1, hostname = "localhost", port = 8996}
 ]
@@ -212,6 +214,8 @@ journal_dir = "testing/journal"
 
 # Worker configuration
 [worker]
+# The worker RPC port carries ORPC block data.
+control_rpc_port = 9005
 # Aggregate outgoing replication byte rate per Worker, e.g. "200MB" (MiB/s).
 # "0" is unlimited. The initial and maximum burst is one second of credit.
 # block_replication_bandwidth = "0"

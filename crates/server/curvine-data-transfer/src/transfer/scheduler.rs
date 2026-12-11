@@ -2339,59 +2339,25 @@ mod tests {
 
     #[test]
     fn unsupported_kind_requeues_and_excludes_only_that_kind_for_the_session() {
+        use crate::job_worker_client::grpc_tests::start_test_worker;
         use crate::transfer::{
             cluster_cache::ClusterSnapshot, ClusterMetadataCache, MemoryTransferStore,
         };
         use curvine_client_core::file::CurvineFileSystem;
         use curvine_config::ClusterConf;
         use curvine_model::{MountInfo, TransferProgress, TransferTaskRecord, WorkerStatus};
-        use curvine_net::net::NetUtils;
         use curvine_proto::{SubmitTaskRequest, SubmitTaskResponse};
-        use curvine_rpc::handler::{HandlerService, MessageHandler};
-        use curvine_rpc::message::{Message, MessageBuilder};
-        use curvine_rpc::server::{RpcServer, ServerConf};
         use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
         use std::sync::Arc;
 
-        struct RejectUnsupported;
-
-        impl MessageHandler for RejectUnsupported {
-            type Error = FsError;
-
-            fn handle(&self, msg: &Message) -> FsResult<Message> {
-                let request: SubmitTaskRequest = msg.parse_header()?;
-                Ok(MessageBuilder::success_with_header(
-                    msg,
-                    SubmitTaskResponse {
-                        task_id: request.task_command.len().to_string(),
-                        accepted: Some(false),
-                        reject_reason: Some("unsupported task kind".to_string()),
-                        retryable: Some(false),
-                        unsupported_kind: Some(true),
-                    },
-                )
-                .build())
-            }
-        }
-
-        struct RejectUnsupportedService;
-
-        impl HandlerService for RejectUnsupportedService {
-            type Item = RejectUnsupported;
-
-            fn get_message_handler(&self, _: Option<curvine_net::net::ConnState>) -> Self::Item {
-                RejectUnsupported
-            }
-        }
-
         let rt = Arc::new(AsyncRuntime::single());
-        let port = NetUtils::hold_available_port();
-        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
-        server_conf.io_threads = 1;
-        server_conf.worker_threads = 1;
-        let server = RpcServer::with_rt(rt.clone(), server_conf, RejectUnsupportedService);
-        let mut listener = server.start();
-        rt.block_on(listener.wait_running()).unwrap();
+        let (port, _stop, _server) = rt.block_on(start_test_worker(|request| SubmitTaskResponse {
+            task_id: request.task_command.len().to_string(),
+            accepted: Some(false),
+            reject_reason: Some("unsupported task kind".to_string()),
+            retryable: Some(false),
+            unsupported_kind: Some(true),
+        }));
 
         let conf = ClusterConf::default();
         let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
@@ -2401,7 +2367,8 @@ mod tests {
             worker_id: 7,
             hostname: "127.0.0.1".to_string(),
             ip_addr: "127.0.0.1".to_string(),
-            rpc_port: port as u32,
+            rpc_port: 0,
+            control_rpc_port: Some(port.into()),
             web_port: 0,
         };
         let mut worker = WorkerInfo::new(worker_address.clone(), 1);
@@ -2661,47 +2628,19 @@ mod tests {
     /// and Canceling are re-acquired while a lease is valid.
     #[test]
     fn capped_dispatch_pass_is_reacquired_on_the_next_tick() {
+        use crate::job_worker_client::grpc_tests::start_test_worker;
         use crate::transfer::cluster_cache::ClusterSnapshot;
         use curvine_model::{MountInfo, TransferWorkerCapabilities, WorkerAddress};
-        use curvine_net::net::{ConnState, NetUtils};
-        use curvine_proto::SubmitTaskResponse;
-        use curvine_rpc::handler::{HandlerService, MessageHandler};
-        use curvine_rpc::message::{Message, MessageBuilder};
-        use curvine_rpc::server::{RpcServer, ServerConf};
-
-        /// A worker that accepts every submitted task.
-        struct AcceptingWorker;
-
-        impl MessageHandler for AcceptingWorker {
-            type Error = FsError;
-
-            fn handle(&self, msg: &Message) -> FsResult<Message> {
-                Ok(MessageBuilder::success_with_header(
-                    msg,
-                    SubmitTaskResponse {
-                        accepted: Some(true),
-                        ..Default::default()
-                    },
-                )
-                .build())
-            }
-        }
-
-        impl HandlerService for AcceptingWorker {
-            type Item = Self;
-
-            fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
-                AcceptingWorker
-            }
-        }
+        use curvine_proto::{SubmitTaskRequest, SubmitTaskResponse};
 
         let rt = Arc::new(AsyncRuntime::single());
-        let port = NetUtils::hold_available_port();
-        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
-        server_conf.io_threads = 1;
-        server_conf.worker_threads = 1;
-        let mut listener = RpcServer::with_rt(rt.clone(), server_conf, AcceptingWorker).start();
-        rt.block_on(listener.wait_running()).unwrap();
+        let (port, _stop_worker, _worker_server) =
+            rt.block_on(start_test_worker(move |_: SubmitTaskRequest| {
+                SubmitTaskResponse {
+                    accepted: Some(true),
+                    ..Default::default()
+                }
+            }));
 
         let mut conf = ClusterConf::default();
         // ClusterConf::default() is not parsed through validate(), so both
@@ -2718,8 +2657,9 @@ mod tests {
                 worker_id: 7,
                 hostname: "127.0.0.1".to_string(),
                 ip_addr: "127.0.0.1".to_string(),
-                rpc_port: port as u32,
+                rpc_port: 0,
                 web_port: 0,
+                control_rpc_port: Some(port as u32),
             },
             1,
         );
@@ -2808,57 +2748,29 @@ mod tests {
         store: Arc<MemoryTransferStore>,
         job: TransferJobRecord,
         workers: Vec<WorkerInfo>,
-        _listener: curvine_rpc::server::ServerStateListener,
+        _worker: (
+            tokio::sync::oneshot::Sender<()>,
+            tokio::task::JoinHandle<()>,
+        ),
     }
 
     fn dispatch_fixture(tasks: usize, accept: bool) -> DispatchFixture {
+        use crate::job_worker_client::grpc_tests::start_test_worker;
         use crate::transfer::cluster_cache::ClusterSnapshot;
         use curvine_model::{MountInfo, WorkerStatus};
-        use curvine_net::net::NetUtils;
         use curvine_proto::{SubmitTaskRequest, SubmitTaskResponse};
-        use curvine_rpc::handler::{HandlerService, MessageHandler};
-        use curvine_rpc::message::{Message, MessageBuilder};
-        use curvine_rpc::server::{RpcServer, ServerConf};
-
-        struct Worker(bool);
-
-        impl MessageHandler for Worker {
-            type Error = FsError;
-
-            fn handle(&self, msg: &Message) -> FsResult<Message> {
-                let _: SubmitTaskRequest = msg.parse_header()?;
-                Ok(MessageBuilder::success_with_header(
-                    msg,
-                    SubmitTaskResponse {
-                        task_id: String::new(),
-                        accepted: Some(self.0),
-                        reject_reason: (!self.0).then(|| "queue full".to_string()),
-                        retryable: Some(!self.0),
-                        unsupported_kind: None,
-                    },
-                )
-                .build())
-            }
-        }
-
-        struct WorkerService(bool);
-
-        impl HandlerService for WorkerService {
-            type Item = Worker;
-
-            fn get_message_handler(&self, _: Option<curvine_net::net::ConnState>) -> Self::Item {
-                Worker(self.0)
-            }
-        }
 
         let rt = Arc::new(AsyncRuntime::single());
-        let port = NetUtils::hold_available_port();
-        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
-        server_conf.io_threads = 1;
-        server_conf.worker_threads = 1;
-        let service = WorkerService(accept);
-        let mut listener = RpcServer::with_rt(rt.clone(), server_conf, service).start();
-        rt.block_on(listener.wait_running()).unwrap();
+        let (port, stop_worker, worker_server) =
+            rt.block_on(start_test_worker(move |_: SubmitTaskRequest| {
+                SubmitTaskResponse {
+                    task_id: String::new(),
+                    accepted: Some(accept),
+                    reject_reason: (!accept).then(|| "queue full".to_string()),
+                    retryable: Some(!accept),
+                    unsupported_kind: None,
+                }
+            }));
 
         let mut conf = ClusterConf::default();
         conf.transfer.lease_timeout = Duration::from_secs(30);
@@ -2883,8 +2795,9 @@ mod tests {
                         worker_id,
                         hostname: "127.0.0.1".to_string(),
                         ip_addr: "127.0.0.1".to_string(),
-                        rpc_port: port as u32,
+                        rpc_port: 0,
                         web_port: 0,
+                        control_rpc_port: Some(port as u32),
                     },
                     1,
                 );
@@ -2954,7 +2867,7 @@ mod tests {
             store,
             job,
             workers,
-            _listener: listener,
+            _worker: (stop_worker, worker_server),
         }
     }
 
