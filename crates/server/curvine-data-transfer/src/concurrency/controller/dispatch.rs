@@ -125,8 +125,9 @@ impl ConcurrencyController {
         //    worker frees. With a claim it would take the quota of whoever
         //    finishes a task next, and since it is behind a worker that
         //    already runs several, task by task the budget would gather
-        //    on a few workers while the others idle. A slot that a worker
-        //    frees is headroom, which goes to whoever holds least.
+        //    on a few workers while the others idle. While the budget
+        //    covers what runs, a slot that a worker frees is headroom,
+        //    which goes to whoever holds least.
         // The cursor rotates ties so equal workers share the load.
         let needed: i64 = state
             .workers
