@@ -26,6 +26,7 @@ use curvine_model::{AccessMode, MountOptionsBuilder, SetAttrOptsBuilder, WriteTy
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_tests::Testing;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[test]
 fn a_bind_view_root_takes_chmod_and_chown() {
@@ -129,5 +130,78 @@ fn a_bind_view_root_takes_chmod_and_chown() {
             .await
             .unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::ReadOnly), "{err}");
+    });
+}
+
+/// Under an fs_mode source the namespace is what gets exported, so chmod/chown must not create
+/// the directory a view points at: the request fails like `stat` of the view does, and no
+/// directory reaches the UFS through the journal replay.
+#[test]
+fn chmod_does_not_create_an_fs_mode_view_root() {
+    let testing = Testing::builder().workers(1).build().unwrap();
+    let _cluster = testing.start_cluster().unwrap();
+    let rt = Arc::new(AsyncRuntime::single());
+    let fs = testing.get_unified_fs_with_rt(rt.clone()).unwrap();
+    let ufs_base = testing.ufs_path.clone();
+
+    rt.block_on(async move {
+        let ufs_root = format!("{ufs_base}/bind-attrs-fs");
+        std::fs::create_dir_all(&ufs_root).unwrap();
+
+        let source = Path::from_str("/bind-attrs-fs").unwrap();
+        let source_opts = MountOptionsBuilder::new()
+            .write_type(WriteType::FsMode)
+            .access_mode(AccessMode::ReadWrite)
+            .build();
+        fs.mount(
+            &Path::from_str(format!("file://{ufs_root}")).unwrap(),
+            &source,
+            source_opts,
+        )
+        .await
+        .unwrap();
+        let source_mount = fs
+            .fs_client()
+            .get_mount_info(&source)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let view = Path::from_str("/bind-attrs-fs-view").unwrap();
+        let view_opts = MountOptionsBuilder::new()
+            .access_mode(AccessMode::ReadWrite)
+            .build();
+        fs.bind_mount(&view, source_mount.mount_id, "ds", view_opts)
+            .await
+            .unwrap();
+        assert!(fs.get_status(&view).await.is_err());
+
+        let attrs = SetAttrOptsBuilder::new()
+            .mode(0o750)
+            .owner("120964")
+            .build();
+        let err = fs.fuse_set_attr(&view, attrs.clone()).await.unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::FileNotFound), "{err}");
+        let err = fs.set_attr(&view, attrs).await.unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::FileNotFound), "{err}");
+        let source_dir = Path::from_str("/bind-attrs-fs/ds").unwrap();
+        assert!(fs.fs_client().file_status(&source_dir).await.is_err());
+
+        // The replay onto the UFS is ordered: once a directory created afterwards has arrived
+        // there, every earlier entry has been applied too.
+        let marker = Path::from_str("/bind-attrs-fs/marker").unwrap();
+        fs.mkdir(&marker, false).await.unwrap();
+        let mut waiter = awaitility::at_most(Duration::from_secs(60));
+        waiter.poll_interval(Duration::from_millis(100));
+        waiter
+            .until_async(|| async { std::path::Path::new(&format!("{ufs_root}/marker")).is_dir() })
+            .await;
+        waiter
+            .result()
+            .expect("timed out waiting for the fs_mode replay to reach the UFS");
+        assert!(
+            !std::path::Path::new(&format!("{ufs_root}/ds")).exists(),
+            "a chmod must not create a directory in the UFS"
+        );
     });
 }
