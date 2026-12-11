@@ -191,11 +191,14 @@ impl ConcurrencyController {
             state.dispatch_blocked_budget += 1;
             return Dispatch::Blocked(BlockReason::Budget);
         }
-        // On the allowance the task waits for room that this worker frees.
-        // A task that fits a quota, or that the budget has room for, is
-        // given its quota at the worker's next sync.
-        let waits = on_allowance && rank.0 == 1;
+        // On the allowance the task waits for room that this worker frees,
+        // where its running tasks are such that they will; see
+        // [`Demand::frees_room_for`]. Otherwise, and when it fits a quota
+        // or the budget has room for it, it is given its quota at one of
+        // the worker's next syncs, as a queued task is.
         let entry = state.workers.get_mut(&chosen).expect("chosen is live");
+        let waits =
+            on_allowance && rank.0 == 1 && entry.bytes(sync_interval).frees_room_for(price.bytes);
         entry.unacked.push(Unacked {
             price,
             dispatched_at: now,
