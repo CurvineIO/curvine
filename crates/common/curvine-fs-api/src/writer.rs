@@ -16,7 +16,8 @@ use crate::fs::Path;
 use crate::state::{FileAllocOpts, FileStatus, SetAttrOpts};
 use crate::FsResult;
 use bytes::{BufMut, BytesMut};
-use curvine_core_error::err_box;
+use curvine_core_error::{err_box, err_ext};
+use curvine_error::FsError;
 use curvine_io::DataSlice;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use std::future::Future;
@@ -131,7 +132,7 @@ pub trait Writer {
     }
 
     fn resize(&mut self, _opts: FileAllocOpts) -> impl Future<Output = FsResult<()>> {
-        async move { err_box!("Not support") }
+        async move { err_ext!(FsError::unsupported("resize")) }
     }
 
     fn write_string(&mut self, content: impl AsRef<str>) -> impl Future<Output = FsResult<()>> {
