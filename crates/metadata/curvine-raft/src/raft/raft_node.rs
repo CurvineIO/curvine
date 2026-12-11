@@ -1032,6 +1032,9 @@ where
     /// completion is observed by `run0`, which keeps ticking, answering peers
     /// and applying entries in the meantime. The demotion's reset + replay
     /// runs at completion time and is issued by the driver, not by the pump.
+    /// Contract: because the driver keeps applying later Readys while a
+    /// transition is parked, the store must tolerate `Apply` messages
+    /// arriving ahead of the pump's `RoleChange` message.
     fn begin_role_change(&mut self, ss: SoftState, demoted: bool) {
         let pump = match self.role_change_pump.as_ref() {
             Some(pump) => pump.clone(),
@@ -1052,7 +1055,16 @@ where
         };
 
         let (done_tx, done) = oneshot::channel();
-        let _ = pump.send((ss.raft_state, done_tx));
+        if pump.send((ss.raft_state, done_tx)).is_err() {
+            // The pump task is gone (runtime shutting down): the receiver is
+            // dropped with the job, so the next run0 iteration reports the
+            // fatal "role change completion sender dropped". Keep the operator
+            // message pointed at the real event.
+            warn!(
+                "role change pump is gone; transition to {:?} will fail at completion",
+                ss.raft_state
+            );
+        }
         self.pending_role_changes.push_back(PendingRoleChange {
             soft_state: ss,
             term: self.raw.raft.term,
