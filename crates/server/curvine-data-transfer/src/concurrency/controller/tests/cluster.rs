@@ -43,14 +43,27 @@ pub(super) struct Shape {
     /// The store throttles: one request a second is retried for every task
     /// the cluster runs beyond this many.
     pub(super) retries_above: Option<usize>,
+    /// What one task copies when nothing holds it back varies by up to this
+    /// many percent, either way, from task to task. A window of three or
+    /// four tasks is then as fast as the tasks it happened to hold; a window
+    /// of a hundred is not.
+    pub(super) task_noise_percent: i64,
+}
+
+/// A running task: what it still has to copy, and the percent of the
+/// shape's task rate that it asks for.
+struct Task {
+    left: i64,
+    percent: i64,
 }
 
 struct Worker {
     id: u32,
     seq: u64,
     quota: i64,
-    /// Bytes each running task still has to copy.
-    running: Vec<i64>,
+    /// The controller that answered the worker last.
+    controller: String,
+    running: Vec<Task>,
     queued: usize,
     peak: i64,
     completed: i64,
@@ -75,6 +88,8 @@ pub(super) struct Window {
     pub(super) phase: &'static str,
     /// Congestion cuts so far.
     pub(super) cuts: u64,
+    /// [`UNLIMITED_STREAMS`] when no cap is in force.
+    pub(super) connection_cap: i64,
 }
 
 pub(super) struct Cluster {
@@ -91,6 +106,16 @@ pub(super) struct Cluster {
 
 impl Cluster {
     pub(super) fn new(conf: ControllerConf, shape: Shape) -> Self {
+        Self::with_quotas(conf, shape, "c1", 0)
+    }
+
+    /// The transfer service has just restarted, and every worker still
+    /// applies `quota` bytes that the controller before this one gave it.
+    pub(super) fn restarted(conf: ControllerConf, shape: Shape, quota: i64) -> Self {
+        Self::with_quotas(conf, shape, "c0", quota)
+    }
+
+    fn with_quotas(conf: ControllerConf, shape: Shape, granted_by: &str, quota: i64) -> Self {
         let now = Instant::now();
         let sync_interval = conf.sync_interval;
         let controller = ConcurrencyController::new(conf, "c1", now);
@@ -98,7 +123,8 @@ impl Cluster {
             .map(|id| Worker {
                 id,
                 seq: 0,
-                quota: 0,
+                quota,
+                controller: granted_by.to_string(),
                 running: Vec::new(),
                 queued: 0,
                 peak: 0,
@@ -123,18 +149,6 @@ impl Cluster {
         }
     }
 
-    /// Up to `percent` either way of 100: the same sequence on every run.
-    fn vary(&mut self, percent: i64) -> i64 {
-        if percent == 0 {
-            return 100;
-        }
-        // xorshift
-        self.random ^= self.random << 13;
-        self.random ^= self.random >> 7;
-        self.random ^= self.random << 17;
-        100 - percent + (self.random % (2 * percent as u64 + 1)) as i64
-    }
-
     fn step(&mut self) {
         self.now += STEP;
         let now = self.now;
@@ -149,32 +163,32 @@ impl Cluster {
 
         // The network: every task asks for its own rate, a worker's tasks
         // share the worker's, and all of them share the egress.
-        let alone = |worker: &Worker| match worker.running.len() as i64 {
-            0 => 0,
-            count => task_rate.min(worker_rate / count),
+        let alone = |worker: &Worker, task: &Task| {
+            (task_rate * task.percent / 100).min(worker_rate / worker.running.len() as i64)
         };
         let total: i64 = self
             .workers
             .iter()
-            .map(|worker| alone(worker) * worker.running.len() as i64)
+            .flat_map(|worker| worker.running.iter().map(move |task| alone(worker, task)))
             .sum();
         let tasks: usize = self.workers.iter().map(|w| w.running.len()).sum();
         for worker in &mut self.workers {
-            let rate = match alone(worker) {
-                rate if total > link_rate => {
-                    (rate as i128 * link_rate as i128 / total as i128) as i64
-                }
-                rate => rate,
-            };
+            let count = worker.running.len() as i64;
             let mut finished = 0usize;
-            for left in &mut worker.running {
-                let copied = (rate / STEPS_PER_SECOND).min(*left);
-                *left -= copied;
+            for task in &mut worker.running {
+                let rate = (task_rate * task.percent / 100).min(worker_rate / count);
+                let rate = if total > link_rate {
+                    (rate as i128 * link_rate as i128 / total as i128) as i64
+                } else {
+                    rate
+                };
+                let copied = (rate / STEPS_PER_SECOND).min(task.left);
+                task.left -= copied;
                 worker.completed += copied;
-                finished += usize::from(*left == 0);
+                finished += usize::from(task.left == 0);
             }
             if finished > 0 {
-                worker.running.retain(|left| *left > 0);
+                worker.running.retain(|task| task.left > 0);
                 worker.released_bytes += finished as i64 * price;
                 worker.released_tasks += finished as u64;
                 worker.changed = true;
@@ -202,7 +216,7 @@ impl Cluster {
         let sync_interval = self.sync_interval;
         for (index, worker) in self.workers.iter_mut().enumerate() {
             let now = now + STEP * index as u32 / (count + 1);
-            worker.admit(shape);
+            worker.admit(shape, &mut self.random);
             let due = now.saturating_duration_since(worker.synced_at) >= sync_interval;
             if !(worker.changed || due) {
                 continue;
@@ -216,7 +230,7 @@ impl Cluster {
                     worker_id: worker.id,
                     session: format!("s{}", worker.id),
                     seq: worker.seq,
-                    controller_id: "c1".to_string(),
+                    controller_id: worker.controller.clone(),
                     quota_bytes: worker.quota,
                     used_bytes: used,
                     queued_bytes: waiting * price,
@@ -237,10 +251,11 @@ impl Cluster {
                 now,
             );
             worker.quota = grant.quota_bytes;
+            worker.controller = grant.controller_id;
             worker.peak = used;
             worker.changed = false;
             worker.synced_at = now;
-            worker.admit(shape);
+            worker.admit(shape, &mut self.random);
         }
     }
 
@@ -251,11 +266,17 @@ impl Cluster {
         self.workers[0].changed = true;
     }
 
+    /// Another sequence of what varies, the same on every run with `seed`.
+    pub(super) fn seeded(mut self, seed: u64) -> Self {
+        self.random ^= seed.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        self
+    }
+
     /// Run `windows` probe windows of ten seconds and say what each saw.
     pub(super) fn run(&mut self, windows: usize) -> Vec<Window> {
         (0..windows)
             .map(|_| {
-                self.scale = self.vary(self.shape.noise_percent);
+                self.scale = vary(&mut self.random, self.shape.noise_percent);
                 let before: i64 = self.workers.iter().map(|worker| worker.completed).sum();
                 for _ in 0..10 * STEPS_PER_SECOND {
                     self.step();
@@ -273,16 +294,29 @@ impl Cluster {
                     goodput: (after - before) / 10,
                     phase: snapshot.phase,
                     cuts: snapshot.congestion_cuts,
+                    connection_cap: snapshot.connection_cap,
                 }
             })
             .collect()
     }
 }
 
+/// Up to `percent` either way of 100: the same sequence on every run.
+fn vary(random: &mut u64, percent: i64) -> i64 {
+    if percent == 0 {
+        return 100;
+    }
+    // xorshift
+    *random ^= *random << 13;
+    *random ^= *random >> 7;
+    *random ^= *random << 17;
+    100 - percent + (*random % (2 * percent as u64 + 1)) as i64
+}
+
 impl Worker {
     /// The worker's gate: a task starts when the quota has room for it, or
     /// on any quota at all when nothing is running.
-    fn admit(&mut self, shape: Shape) {
+    fn admit(&mut self, shape: Shape, random: &mut u64) {
         let price = shape.task_price.bytes;
         while self.queued > 0 && self.quota > 0 {
             let used = self.running.len() as i64 * price;
@@ -290,7 +324,10 @@ impl Worker {
                 break;
             }
             self.queued -= 1;
-            self.running.push(shape.task_len);
+            self.running.push(Task {
+                left: shape.task_len,
+                percent: vary(random, shape.task_noise_percent),
+            });
             self.peak = self.peak.max(used + price);
             self.changed = true;
         }

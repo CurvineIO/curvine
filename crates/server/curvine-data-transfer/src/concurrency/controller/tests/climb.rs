@@ -21,7 +21,7 @@ use super::*;
 /// 44 workers that each carry 24 MiB/s, objects of 288 MiB that one task
 /// copies at 13 MiB/s in 22 s, a task that holds 80 MiB in flight: three
 /// tasks fit the low end of the range, and 23 of them reach 300 MiB/s.
-fn large_objects() -> Shape {
+pub(super) fn large_objects() -> Shape {
     Shape {
         workers: 44,
         task_price: TaskPrice {
@@ -34,10 +34,11 @@ fn large_objects() -> Shape {
         link_rate: 4096 * MIB,
         noise_percent: 0,
         retries_above: None,
+        task_noise_percent: 0,
     }
 }
 
-fn wide_range() -> ControllerConf {
+pub(super) fn wide_range() -> ControllerConf {
     ControllerConf {
         min_bytes: 256 * MIB,
         max_bytes: 64 * 1024 * MIB,
@@ -73,20 +74,25 @@ fn spread(windows: &[Window]) -> usize {
 }
 
 /// One line per window, for the message of a failed assertion.
-fn trace(windows: &[Window]) -> String {
+pub(super) fn trace(windows: &[Window]) -> String {
     windows
         .iter()
         .enumerate()
         .map(|(index, window)| {
+            let cap = match window.connection_cap {
+                UNLIMITED_STREAMS => "no".to_string(),
+                cap => cap.to_string(),
+            };
             format!(
-                "{:4}: budget {:6} MiB, {:3} tasks on {:3} workers, {:4} MiB/s, {}, {} cuts\n",
+                "{:4}: budget {:6} MiB, {:3} tasks on {:3} workers, {:4} MiB/s, {}, {} cuts, {} connection cap\n",
                 index + 1,
                 window.target / MIB,
                 window.running,
                 window.busy_workers,
                 window.goodput / MIB,
                 window.phase,
-                window.cuts
+                window.cuts,
+                cap
             )
         })
         .collect()
@@ -357,6 +363,7 @@ fn small_objects_reach_the_knee_and_stop_there() {
             link_rate: 100 * MIB,
             noise_percent: 0,
             retries_above: None,
+            task_noise_percent: 0,
         },
     );
     let windows = cluster.run(240);
