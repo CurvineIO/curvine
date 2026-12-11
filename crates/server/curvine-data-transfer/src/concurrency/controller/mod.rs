@@ -300,6 +300,16 @@ impl State {
         self.settle_after(previous);
     }
 
+    /// Back to the low end of the range as a controller that has just
+    /// started: with the ramp. Steady state is for a budget that goodput was
+    /// measured at. At the low end it has no smaller budget to compare with,
+    /// and all it does there is wait ten windows before it tries one task
+    /// more: minutes, for a cluster that a budget of three tasks holds back.
+    fn start_over(&mut self) {
+        self.target = self.conf.min_bytes;
+        self.prober.restart();
+    }
+
     /// Whether enough time has passed since the quotas were last recomputed;
     /// see [`ALLOCATION_SPACING_PER_WORKER`].
     fn allocation_due(&self, now: Instant) -> bool {

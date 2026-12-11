@@ -172,10 +172,12 @@ impl State {
             if foreign && usage.quota_bytes > 0 {
                 if self.workers.is_empty() {
                     // Nobody in the ledger: whatever budget this controller
-                    // remembers is from another era.
+                    // remembers is from another era. It starts over, and
+                    // goes on in steady state only from a budget above the
+                    // low end, which the quotas below add up to or not.
                     self.inherit_until = Some(now + self.conf.quota_ttl);
                     self.inherited_bytes = 0;
-                    self.set_target(self.conf.min_bytes);
+                    self.start_over();
                 }
                 if self.inherit_until.is_some_and(|until| now <= until) {
                     self.inherited_bytes = self.inherited_bytes.saturating_add(usage.quota_bytes);

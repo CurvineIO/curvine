@@ -263,6 +263,17 @@ impl BudgetProber {
         self.policy.max_bytes = max_bytes.max(self.policy.min_bytes);
     }
 
+    /// Start over at the low end of the range, as a new probe does: the
+    /// caller knows of no budget that goodput was measured at. Bounds set
+    /// by the caller stay.
+    pub fn restart(&mut self) {
+        *self = Self {
+            ceiling: self.ceiling,
+            ramp_ceiling: self.ramp_ceiling,
+            ..Self::new(self.policy)
+        };
+    }
+
     /// The caller changed the budget on its own (a guard cut it, or it was
     /// restored from a previous controller). Continue from steady state at
     /// `target` and forget goodput measured under the old budget.
