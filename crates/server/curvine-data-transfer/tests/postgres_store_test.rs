@@ -985,8 +985,11 @@ fn postgres_task_summary_requeues_and_cancels_in_bulk() {
                 lease.lease_epoch,
                 2,
                 now,
+                "",
+                100,
             )
-            .unwrap(),
+            .unwrap()
+            .requeued,
         0,
         "a stale owner must not requeue tasks"
     );
@@ -999,8 +1002,11 @@ fn postgres_task_summary_requeues_and_cancels_in_bulk() {
                 lease.lease_epoch,
                 2,
                 now,
+                "",
+                100,
             )
-            .unwrap(),
+            .unwrap()
+            .requeued,
         1
     );
     let pending = store
@@ -2037,7 +2043,7 @@ fn postgres_retry_paths_tolerate_corrupt_failed_records() {
     retryable.progress.loaded_size = 10;
     retryable.progress.total_size = 100;
     retryable.progress.message = "disk full".to_string();
-    retryable.updated_at = now;
+    retryable.updated_at = now + 1;
     insert_task_row(&mut client, &retryable);
 
     let mut corrupt = transfer_task(&job);
@@ -2045,40 +2051,75 @@ fn postgres_retry_paths_tolerate_corrupt_failed_records() {
     corrupt.state = TransferTaskState::Failed;
     corrupt.updated_at = now;
     insert_task_row(&mut client, &corrupt);
+    // Truncated JSON, not `not json`: it has to pass the `loaded_size` SQL
+    // prefilter so the bulk requeue reaches the serde failure branch instead
+    // of the row being dropped in Postgres before Rust sees it.
     client
         .execute(
-            "update transfer_tasks set record_json = 'not json'
+            "update transfer_tasks set record_json = '{\"progress\":{\"loaded_size\":10},'
               where job_id = $1 and task_id = 't-corrupt'",
             &[&job.job_id],
         )
         .unwrap();
 
-    let listed = store
-        .list_failed_tasks_updated_after(&job.job_id, job.run_id, i64::MIN, 100)
+    // A page that holds only the corrupt row yields no task, but it must
+    // still move the watermark past the row: otherwise the same page is
+    // selected on every tick and newer failures are never retried.
+    let scan = store
+        .list_failed_tasks_updated_after(&job.job_id, job.run_id, i64::MIN, 1)
+        .unwrap();
+    assert!(
+        scan.tasks.is_empty(),
+        "the corrupt-only page parses to no task"
+    );
+    assert_eq!(scan.through_ms, corrupt.updated_at);
+    let scan = store
+        .list_failed_tasks_updated_after(&job.job_id, job.run_id, scan.through_ms, 100)
         .unwrap();
     assert_eq!(
-        listed
+        scan.tasks
             .iter()
             .map(|task| task.task_id.as_str())
             .collect::<Vec<_>>(),
         vec!["t-retryable"],
         "the unparsable failed row is skipped, the parsable one is listed"
     );
+    assert_eq!(scan.through_ms, retryable.updated_at);
 
+    // One bounded chunk per call: the corrupt-only chunk requeues nothing but
+    // reports the cursor of the row it examined, and the next call resumes
+    // from it instead of walking the failed set from the start.
+    let page = store
+        .requeue_failed_tasks_with_progress(
+            &job.job_id,
+            job.run_id,
+            &lease.owner,
+            lease.lease_epoch,
+            3,
+            now,
+            "",
+            1,
+        )
+        .unwrap();
+    assert_eq!(page.requeued, 0, "the corrupt-only chunk requeues nothing");
+    assert_eq!(page.resume_after.as_deref(), Some("t-corrupt"));
+    let page = store
+        .requeue_failed_tasks_with_progress(
+            &job.job_id,
+            job.run_id,
+            &lease.owner,
+            lease.lease_epoch,
+            3,
+            now,
+            page.resume_after.as_deref().unwrap(),
+            100,
+        )
+        .unwrap();
     assert_eq!(
-        store
-            .requeue_failed_tasks_with_progress(
-                &job.job_id,
-                job.run_id,
-                &lease.owner,
-                lease.lease_epoch,
-                3,
-                now,
-            )
-            .unwrap(),
-        1,
+        page.requeued, 1,
         "the bulk requeue moves the parsable candidate and skips the corrupt row"
     );
+    assert_eq!(page.resume_after, None, "the scan is exhausted");
     let outcome = store.task_outcome(&job.job_id, job.run_id).unwrap();
     assert_eq!(outcome.completed, 0);
     assert_eq!(outcome.failed, 1, "only the corrupt row is still failed");

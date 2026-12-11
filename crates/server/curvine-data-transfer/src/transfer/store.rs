@@ -24,6 +24,12 @@ use std::collections::HashSet;
 /// Task rows read per page by the store-level fallback scans below.
 pub(crate) const STORE_SCAN_PAGE: usize = 5_000;
 
+/// Failed rows one bulk-requeue call may examine. The call runs inside a
+/// single async worker job with a 30s budget, so a run that failed without
+/// retryable rows must not walk its whole failed set in one call; the caller
+/// resumes the scan from the returned cursor on the next tick.
+pub(crate) const RETRY_REQUEUE_SCAN_PAGE: usize = 5_000;
+
 /// Whether a failed task holds partial data and still has retries left.
 pub(crate) fn failed_task_can_retry(task: &TransferTaskRecord, max_retries: usize) -> bool {
     task.state == TransferTaskState::Failed
@@ -54,6 +60,28 @@ impl From<TransferTaskSummary> for TransferTaskOutcome {
             },
         }
     }
+}
+
+/// One page of [`TransferStore::list_failed_tasks_updated_after`]: the parsed
+/// failed rows and the highest `updated_at` the page examined. `through_ms`
+/// includes rows a store skipped because their record did not parse, so the
+/// caller's watermark advances past them instead of selecting the same page
+/// every tick.
+#[derive(Clone, Debug)]
+pub struct FailedTaskScan {
+    pub tasks: Vec<TransferTaskRecord>,
+    pub through_ms: i64,
+}
+
+/// One bounded chunk of [`TransferStore::requeue_failed_tasks_with_progress`]:
+/// how many rows moved back to Pending and the task-id cursor the next call
+/// resumes from. `resume_after` is `None` only when the failed set is
+/// exhausted, so a chunk that examined only non-retryable rows cannot be
+/// mistaken for the end of the scan.
+#[derive(Clone, Debug)]
+pub struct FailedRequeuePage {
+    pub requeued: usize,
+    pub resume_after: Option<String>,
 }
 
 /// Selection policy only; all modes share the existing atomic claim and capacity checks.
@@ -263,15 +291,18 @@ pub trait TransferStore: Send + Sync + 'static {
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>>;
 
-    /// Failed task rows updated after `after_ms`, oldest first. The scheduler
-    /// uses this watermark so permanent failures are not re-read every tick.
+    /// Failed task rows updated after `after_ms`, oldest first, plus the
+    /// highest `updated_at` the page examined. The scheduler uses this
+    /// watermark so permanent failures are not re-read every tick; the scan
+    /// is bounded by `limit`, and a skipped unparsable row still moves the
+    /// watermark past itself.
     fn list_failed_tasks_updated_after(
         &self,
         job_id: &str,
         run_id: u64,
         after_ms: i64,
         limit: usize,
-    ) -> FsResult<Vec<TransferTaskRecord>>;
+    ) -> FsResult<FailedTaskScan>;
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool>;
 
@@ -315,10 +346,14 @@ pub trait TransferStore: Send + Sync + 'static {
     }
 
     /// Move failed tasks that hold partial data and still have retries left
-    /// back to Pending. Returns how many moved, so the caller can renew the
-    /// lease and let them run. The default moves at most one page; a store with
-    /// a bulk update moves at most one chunk. Callers repeat until a terminal
-    /// transition happens.
+    /// back to Pending, examining at most `limit` rows after `after_task_id`
+    /// in task-id order. The returned cursor lets the caller resume the scan
+    /// on the next call; it is `None` only once the failed set is exhausted,
+    /// so the caller can tell an unfinished scan from a finished one and
+    /// never finalizes a run it has not fully examined. The default walks
+    /// `list_task_progress_page_after`; a store with a bulk update overrides
+    /// it so one call reads one bounded chunk of failed rows.
+    #[allow(clippy::too_many_arguments)]
     fn requeue_failed_tasks_with_progress(
         &self,
         job_id: &str,
@@ -327,46 +362,44 @@ pub trait TransferStore: Send + Sync + 'static {
         lease_epoch: u64,
         max_retries: usize,
         now_ms: i64,
-    ) -> FsResult<usize> {
+        after_task_id: &str,
+        limit: usize,
+    ) -> FsResult<FailedRequeuePage> {
+        let after = (!after_task_id.is_empty()).then_some(after_task_id);
+        let page = self.list_task_progress_page_after(job_id, run_id, after, limit)?;
+        let Some(last) = page.last() else {
+            return Ok(FailedRequeuePage {
+                requeued: 0,
+                resume_after: None,
+            });
+        };
+        let resume_after = (page.len() == limit).then(|| last.task_id.clone());
         let mut requeued = 0usize;
-        let mut after: Option<String> = None;
-        loop {
-            let page = self.list_task_progress_page_after(
-                job_id,
-                run_id,
-                after.as_deref(),
-                STORE_SCAN_PAGE,
-            )?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after = Some(last.task_id.clone());
-            for task in &page {
-                if !failed_task_can_retry(task, max_retries) {
-                    continue;
-                }
-                if self.update_task_state(TransferTaskStateUpdate {
-                    job_id: task.job_id.clone(),
-                    run_id: task.run_id,
-                    owner: owner.to_string(),
-                    lease_epoch,
-                    task_id: task.task_id.clone(),
-                    from_states: vec![TransferTaskState::Failed],
-                    state: TransferTaskState::Pending,
-                    message: format!(
-                        "retrying failed task after receiving {} bytes",
-                        task.progress.loaded_size
-                    ),
-                    now_ms,
-                })? {
-                    requeued += 1;
-                }
+        for task in &page {
+            if !failed_task_can_retry(task, max_retries) {
+                continue;
             }
-            if requeued >= STORE_SCAN_PAGE {
-                break;
+            if self.update_task_state(TransferTaskStateUpdate {
+                job_id: task.job_id.clone(),
+                run_id: task.run_id,
+                owner: owner.to_string(),
+                lease_epoch,
+                task_id: task.task_id.clone(),
+                from_states: vec![TransferTaskState::Failed],
+                state: TransferTaskState::Pending,
+                message: format!(
+                    "retrying failed task after receiving {} bytes",
+                    task.progress.loaded_size
+                ),
+                now_ms,
+            })? {
+                requeued += 1;
             }
         }
-        Ok(requeued)
+        Ok(FailedRequeuePage {
+            requeued,
+            resume_after,
+        })
     }
 
     /// Mark one run's recoverable tasks canceled and return the worker
