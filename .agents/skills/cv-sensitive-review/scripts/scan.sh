@@ -301,12 +301,16 @@ scan_history() {
 }
 
 scan_staged() {
-  local files f
+  local files f meta srcsha dstsha status p1 p2
   # Capture the list in this shell so a failing git command is reported as a scan
   # error instead of reading as "nothing staged" (same shape as scan_range()).
   # R is required: with rename detection on (git >= 2.9 default) a renamed and
   # edited file has status R, so AM would drop its whole staged change.
-  if ! files="$(git diff --cached --name-only --diff-filter=AMR 2>&1)"; then
+  # T (typechange, e.g. file <-> symlink) is required too: the new blob is the
+  # only thing carrying the change, and AM would skip it silently.
+  # --raw carries the blob IDs so a rename can be skipped only when the two
+  # sides are byte-identical: R100 is a similarity score, not proof of identity.
+  if ! files="$(git diff --cached --raw --diff-filter=AMRT 2>&1)"; then
     scan_error "git diff --cached failed: $(printf '%s\n' "$files" | grep -v '^$' | head -n 1)"
     return 0
   fi
@@ -318,8 +322,23 @@ scan_staged() {
   trap 'rm -rf "$tmpdir"' EXIT
   # Scan the staged blobs (what git will actually commit), not the working tree:
   # a key staged and then removed from the working copy would otherwise pass.
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
+  while IFS=$'\t' read -r meta p1 p2; do
+    [[ -z "$meta" ]] && continue
+    # ":<srcmode> <dstmode> <srcsha> <dstsha> <status>"
+    read -r _ _ srcsha dstsha status <<< "$meta"
+    if [[ "$status" == R* || "$status" == C* ]]; then
+      # A rename/copy that leaves the blob unchanged moves content already in
+      # the history; scanning the new path would fail the commit on a finding
+      # the change does not add. A different destination blob (rename with
+      # edits, or the same score over reordered bytes) is new content and is
+      # scanned.
+      if [[ "$dstsha" != 0000000* && "$srcsha" == "$dstsha" ]]; then
+        continue
+      fi
+      f="$p2"
+    else
+      f="$p1"
+    fi
     skipped "$f" && continue
     mkdir -p "$tmpdir/$(dirname "$f")"
     if ! git show ":$f" >"$tmpdir/$f" 2>/dev/null; then
@@ -345,12 +364,16 @@ scan_repo() {
 }
 
 scan_range() {
-  local range="$1" rev diff_out f
+  local range="$1" rev diff_out f meta srcsha dstsha status p1 p2
   rev="${range##*..}"
   # Capture the file list in this shell so a git failure can be reported as a scan
   # error rather than silently producing an empty (PASS) scan. R covers renames,
-  # whose old path is gone and whose new path carries the content to scan.
-  if ! diff_out="$(git diff --name-only --diff-filter=AMR "$range" 2>&1)"; then
+  # whose old path is gone and whose new path carries the content to scan; T
+  # (typechange) must be scanned because its new blob is the only carrier of the
+  # change. --raw carries the blob IDs git computed for both sides, so a rename
+  # is skipped only when the two blobs are byte-identical (for a three-dot range
+  # the source side is the merge base); R100 alone is only a similarity score.
+  if ! diff_out="$(git diff --raw --diff-filter=AMRT "$range" 2>&1)"; then
     scan_error "git diff failed for range $range: $(printf '%s\n' "$diff_out" | grep -v '^$' | head -n 1)"
     return 0
   fi
@@ -360,8 +383,20 @@ scan_range() {
     return 0
   fi
   trap 'rm -rf "$tmpdir"' EXIT
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
+  while IFS=$'\t' read -r meta p1 p2; do
+    [[ -z "$meta" ]] && continue
+    # ":<srcmode> <dstmode> <srcsha> <dstsha> <status>"
+    read -r _ _ srcsha dstsha status <<< "$meta"
+    if [[ "$status" == R* || "$status" == C* ]]; then
+      # Identical blobs add nothing to scan: the content is already in the
+      # history. Any different destination blob is new content and is scanned.
+      if [[ "$dstsha" != 0000000* && "$srcsha" == "$dstsha" ]]; then
+        continue
+      fi
+      f="$p2"
+    else
+      f="$p1"
+    fi
     skipped "$f" && continue
     mkdir -p "$tmpdir/$(dirname "$f")"
     if ! git show "$rev:$f" >"$tmpdir/$f" 2>/dev/null; then
