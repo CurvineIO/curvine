@@ -44,6 +44,9 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time;
 
+#[path = "auto_cache_batch.rs"]
+mod auto_cache_batch;
+
 const TRANSFER_SUBMIT_MAX_ATTEMPTS: usize = 3;
 
 #[allow(clippy::large_enum_variant)]
@@ -111,6 +114,7 @@ pub struct UnifiedFileSystem {
     enable_read_ufs: bool,
     audit_logging_enabled: bool,
     async_cache_pending: AsyncCachePending,
+    batch_hints: Option<tokio::sync::mpsc::Sender<auto_cache_batch::Hint>>,
     metrics: &'static ClientMetrics,
 }
 
@@ -137,8 +141,10 @@ impl UnifiedFileSystem {
         let async_cache_pending_capacity = conf.transfer.client_pending_queue_size();
         let async_cache_submit_concurrency = conf.transfer.client_submit_concurrency();
 
+        let batch_size = (conf.transfer.enable_batch_load && conf.transfer.is_standalone())
+            .then_some(conf.transfer.client_batch_size);
         let cv = CurvineFileSystem::with_rt_and_client_name(conf, rt.clone(), client_name)?;
-        let fs = UnifiedFileSystem {
+        let mut fs = UnifiedFileSystem {
             cv,
             mount_cache: Arc::new(MountCache::new(update_interval_ms)),
             enable_unified,
@@ -148,9 +154,16 @@ impl UnifiedFileSystem {
                 async_cache_pending_capacity,
                 async_cache_submit_concurrency,
             ),
+            batch_hints: None,
             metrics: FsContext::get_metrics(),
         };
-
+        if let Some(size) = batch_size {
+            fs.batch_hints = Some(auto_cache_batch::start(
+                &fs,
+                size,
+                async_cache_pending_capacity,
+            )?);
+        }
         Ok(fs)
     }
 
@@ -620,7 +633,18 @@ impl UnifiedFileSystem {
     }
 
     pub fn async_cache(&self, source_path: &Path) -> FsResult<()> {
-        let source_path = source_path.clone_uri();
+        self.async_cache_at_mount(source_path, None)
+    }
+
+    fn async_cache_at_mount(
+        &self,
+        source_path: &Path,
+        observed: Option<Arc<MountValue>>,
+    ) -> FsResult<()> {
+        let source_path = match observed.as_ref() {
+            Some(mount) if !source_path.is_cv() => mount.get_cv_path(source_path)?.clone_uri(),
+            _ => source_path.clone_uri(),
+        };
         let pending_permit = match self.async_cache_pending.try_admit(source_path.clone()) {
             AsyncCacheAdmission::Accepted(pending) => pending,
             AsyncCacheAdmission::AlreadyPending => {
@@ -643,10 +667,21 @@ impl UnifiedFileSystem {
                 return Ok(());
             }
         };
+        if let Some(sender) = &self.batch_hints {
+            if sender
+                .try_send(auto_cache_batch::Hint::new(pending_permit, observed))
+                .is_err()
+            {
+                self.metrics
+                    .async_cache_admission_skipped
+                    .with_label_values(&["overloaded"])
+                    .inc();
+            }
+            return Ok(());
+        }
         let fs = self.clone();
         let log = self.audit_logging_enabled;
         let metrics = self.metrics;
-
         self.fs_context().rt().spawn(async move {
             let _pending_permit = pending_permit;
             let _submit_permit = match fs
@@ -1609,11 +1644,9 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
                     .inc();
 
                 if mount.info.auto_cache() {
-                    // Auto-cache is advisory: scheduling failures must not block the
-                    // foreground read from falling back to UFS. Submit the addressed
-                    // Curvine path (not the UFS path) so a read through a bind view
-                    // keeps the view's policy on the load.
-                    if let Err(err) = self.async_cache(path) {
+                    // Admission is per addressed cache target, even when multiple
+                    // mounts read the same UFS object. Batch routing resolves the source.
+                    if let Err(err) = self.async_cache_at_mount(path, Some(mount.clone())) {
                         warn!("skip async cache request for {}: {}", path, err);
                     }
                 }

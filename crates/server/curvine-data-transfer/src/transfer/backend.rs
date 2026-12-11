@@ -44,6 +44,14 @@ pub enum TransferStoreBackend {
 }
 
 impl TransferStore for TransferStoreBackend {
+    fn load_batches(&self) -> Option<&dyn super::LoadBatchStore> {
+        match self {
+            #[cfg(feature = "transfer-store-postgres")]
+            Self::Postgres(store) => Some(store),
+            _ => None,
+        }
+    }
+
     fn check_available(&self) -> FsResult<()> {
         self.record_store_operation("check_available", || match self {
             Self::Memory(store) => store.check_available(),

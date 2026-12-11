@@ -55,6 +55,9 @@ const MIN_SERVER_VERSION_NUM: u32 = 120_000;
 /// statement stays a short transaction.
 const BULK_TASK_PAGE: usize = 50_000;
 
+#[path = "postgres_batch_load.rs"]
+mod batch;
+
 type PgConnection = pg::Client;
 
 pub struct PostgresTransferStore {
@@ -766,11 +769,15 @@ fn select_job_by_id_for_update(
     conn: &mut impl GenericClient,
     job_id: &str,
 ) -> FsResult<Option<TransferJobRecord>> {
-    select_job(
-        conn,
-        "select record_json, spec_version, spec_blob from transfer_jobs where job_id = $1 for update",
+    // Mutations only need the fields stored in record_json. Keep the immutable
+    // batch command in its dedicated column when updating the record.
+    conn.query_opt(
+        "select record_json from transfer_jobs where job_id = $1 for update",
         &[&job_id],
     )
+    .map_err(postgres_err)?
+    .map(|row| job_metadata(&row))
+    .transpose()
 }
 
 /// Lock the job row and tell whether this lease may still write the job.
@@ -1043,14 +1050,32 @@ fn count_rows(
         .map_err(|_| FsError::common("Transfer store returned a negative row count"))
 }
 
+// Batch replay needs the original command. Status and list only return public
+// fields; redact legacy inline manifests on the database side as well.
+const DISPLAY_METADATA: &str = "case when starts_with(job_id,'batch-run-')
+    then jsonb_set(record_json::jsonb,'{command_json}',to_jsonb(''::text))::text
+    else record_json end";
+
+fn job_metadata(row: &Row) -> FsResult<TransferJobRecord> {
+    let value: &str = row.try_get(0).map_err(postgres_err)?;
+    serde_json::from_str(value).map_err(json_err)
+}
+
 // The dedicated columns are authoritative, even after a legacy writer updates JSON.
 fn job_from_row(row: &Row) -> FsResult<TransferJobRecord> {
-    let value: &str = row.try_get(0).map_err(postgres_err)?;
-    let mut job: TransferJobRecord = serde_json::from_str(value).map_err(json_err)?;
+    let mut job = job_metadata(row)?;
     let version: i64 = row.try_get(1).map_err(postgres_err)?;
     job.spec_version = u32::try_from(version)
         .map_err(|_| FsError::common("Invalid PostgreSQL transfer job spec version"))?;
     job.spec_blob = row.try_get(2).map_err(postgres_err)?;
+    if job.job_id.starts_with(super::BATCH_RUN_PREFIX)
+        && job.command_json.is_empty()
+        && job.spec_version == batch::MANIFEST_VERSION
+    {
+        job.command_json = String::from_utf8(std::mem::take(&mut job.spec_blob))
+            .map_err(|_| FsError::common("invalid batch Load command encoding"))?;
+        job.spec_version = 0;
+    }
     Ok(job)
 }
 
@@ -1223,6 +1248,10 @@ fn is_postgres_connectivity_error(code: &SqlState) -> bool {
 }
 
 impl TransferStore for PostgresTransferStore {
+    fn load_batches(&self) -> Option<&dyn super::LoadBatchStore> {
+        Some(self)
+    }
+
     fn check_available(&self) -> FsResult<()> {
         self.conn()?
             .query_one("select 1", &[])
@@ -1385,7 +1414,10 @@ impl TransferStore for PostgresTransferStore {
             format!("where {}", clauses.join(" and "))
         };
         let sql = format!(
-            "select record_json, spec_version, spec_blob from transfer_jobs {where_sql}
+            "select {DISPLAY_METADATA},
+                case when starts_with(job_id,'batch-run-') then 0::bigint else spec_version end,
+                case when starts_with(job_id,'batch-run-') then ''::bytea else spec_blob end
+             from transfer_jobs {where_sql}
              order by updated_at desc, created_at desc, job_id desc
              limit ${} offset ${}",
             params.len() + 1,
@@ -1459,11 +1491,17 @@ impl TransferStore for PostgresTransferStore {
     }
 
     fn list_transfer_tasks(&self, job_id: &str, run_id: u64) -> FsResult<Vec<TransferTaskRecord>> {
+        if job_id.starts_with(super::BATCH_RUN_PREFIX) {
+            return self.batch_tasks(job_id, run_id, 0, i64::MAX);
+        }
         let mut conn = self.conn()?;
         select_tasks(&mut conn, job_id, run_id, None, None, true)
     }
 
     fn list_task_progress(&self, job_id: &str, run_id: u64) -> FsResult<Vec<TransferTaskRecord>> {
+        if job_id.starts_with(super::BATCH_RUN_PREFIX) {
+            return self.batch_tasks(job_id, run_id, 0, i64::MAX);
+        }
         let mut conn = self.conn()?;
         select_tasks(&mut conn, job_id, run_id, None, None, false)
     }
@@ -1475,6 +1513,9 @@ impl TransferStore for PostgresTransferStore {
         offset: usize,
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>> {
+        if job_id.starts_with(super::BATCH_RUN_PREFIX) {
+            return self.batch_tasks(job_id, run_id, offset, db_limit(limit)?);
+        }
         let rows = self
             .conn()?
             .query(
@@ -1528,6 +1569,13 @@ impl TransferStore for PostgresTransferStore {
                 Some(job) if job.run_id == run_id && !job.state.is_terminal() => job,
                 _ => return Ok(false),
             };
+            if job_id.starts_with(super::BATCH_RUN_PREFIX) {
+                tx.execute(
+                    "update transfer_load_runs set next_check=now() where job_id=$1",
+                    &[&job_id],
+                )
+                .map_err(postgres_err)?;
+            }
             job.cancel_requested = true;
             job.state = TransferState::Canceling;
             job.summary.message = "cancel requested".to_string();
@@ -2237,6 +2285,9 @@ impl TransferStore for PostgresTransferStore {
     }
 
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool> {
+        if report.job_id.starts_with(super::BATCH_FILE_PREFIX) {
+            return super::LoadBatchStore::report(self, report);
+        }
         self.transaction(|tx| {
             let mut job = match select_job_by_id_for_update(tx, &report.job_id)? {
                 Some(job) if job.run_id == report.run_id => job,
@@ -2286,15 +2337,20 @@ impl TransferStore for PostgresTransferStore {
     fn update_task_reports(&self, reports: Vec<TransferTaskReport>) -> Vec<FsResult<bool>> {
         let mut results: Vec<FsResult<bool>> = reports.iter().map(|_| Ok(false)).collect();
         for (positions, group) in group_by_job(reports, |report| &report.job_id) {
-            let applied = match self.transaction(|tx| apply_job_reports(tx, &group)) {
-                Ok(applied) => applied,
-                Err(err) if group.len() == 1 || is_store_unavailable_error(&err) => {
-                    repeat_store_error(&err, group.len())
+            let applied = if group[0].job_id.starts_with(super::BATCH_FILE_PREFIX) {
+                // File leases and retries live in transfer_load_files.
+                self.update_task_reports_singly(group)
+            } else {
+                match self.transaction(|tx| apply_job_reports(tx, &group)) {
+                    Ok(applied) => applied,
+                    Err(err) if group.len() == 1 || is_store_unavailable_error(&err) => {
+                        repeat_store_error(&err, group.len())
+                    }
+                    // The batch rolled back as a whole although the store answers.
+                    // Applying each report alone confines a report that cannot be
+                    // written to its own result.
+                    Err(_) => self.update_task_reports_singly(group),
                 }
-                // The batch rolled back as a whole although the store answers.
-                // Applying each report alone confines a report that cannot be
-                // written to its own result.
-                Err(_) => self.update_task_reports_singly(group),
             };
             for (position, result) in positions.into_iter().zip(applied) {
                 results[position] = result;

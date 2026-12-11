@@ -66,6 +66,10 @@ pub enum SchedulingPriority {
 }
 
 pub trait TransferStore: Send + Sync + 'static {
+    fn load_batches(&self) -> Option<&dyn super::LoadBatchStore> {
+        None
+    }
+
     fn check_available(&self) -> FsResult<()>;
 
     fn create_or_get_by_request_id(&self, job: TransferJobRecord) -> FsResult<TransferJobRecord>;

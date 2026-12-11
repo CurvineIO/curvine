@@ -93,6 +93,7 @@ pub struct TransferScheduler<S> {
     conf: TransferConf,
     worker_cursor: Arc<AtomicUsize>,
     admission_turn: Arc<AtomicBool>,
+    drain_batch_load: bool,
     last_cleanup_ms: Arc<AtomicU64>,
     failed_scan_watermarks: Arc<Mutex<HashMap<(String, u64), i64>>>,
 }
@@ -109,6 +110,7 @@ impl<S> Clone for TransferScheduler<S> {
             conf: self.conf.clone(),
             worker_cursor: self.worker_cursor.clone(),
             admission_turn: self.admission_turn.clone(),
+            drain_batch_load: self.drain_batch_load,
             last_cleanup_ms: self.last_cleanup_ms.clone(),
             failed_scan_watermarks: self.failed_scan_watermarks.clone(),
         }
@@ -191,6 +193,55 @@ impl SchedulerRun {
     }
 }
 
+async fn run_batch_loop<F: std::future::Future<Output = FsResult<bool>>>(
+    stop: &AtomicBool,
+    mut tick: impl FnMut() -> F,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        match tick().await {
+            Ok(true) => tokio::task::yield_now().await,
+            result => {
+                if let Err(err) = result {
+                    warn!("batch Load tick failed: {}", err);
+                }
+                tokio::time::sleep(SCHEDULER_TICK_INTERVAL).await;
+            }
+        }
+    }
+}
+
+// A synchronous store call blocks its entire task. Give each loop its own task
+// and drain both current ticks before reporting this generation's exit.
+async fn run_batch_loops(
+    maintain: impl std::future::Future<Output = ()> + Send + 'static,
+    dispatch: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let (maintenance, dispatch) = tokio::join!(tokio::spawn(maintain), tokio::spawn(dispatch));
+    for result in [maintenance, dispatch] {
+        if let Err(err) = result {
+            error!("batch Load scheduler task failed: {}", err);
+        }
+    }
+}
+
+// The claim already limits the number of files. Poll each on its own task so a
+// blocking store call cannot pause another file's preparation lease timer.
+async fn run_claimed_files(
+    files: impl Iterator<Item = impl std::future::Future<Output = FsResult<()>> + Send + 'static>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    for file in files {
+        tasks.spawn(file);
+    }
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => warn!("batch Load file dispatch failed: {}", err),
+            Err(err) => error!("batch Load file task failed: {}", err),
+        }
+    }
+}
+
 impl<S> TransferScheduler<S>
 where
     S: TransferStore,
@@ -214,9 +265,16 @@ where
             conf,
             worker_cursor: Arc::new(AtomicUsize::new(0)),
             admission_turn: Arc::new(AtomicBool::new(true)),
+            drain_batch_load: false,
             last_cleanup_ms: Arc::new(AtomicU64::new(0)),
             failed_scan_watermarks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    #[cfg(feature = "transfer-server")]
+    pub(super) fn with_batch_drain(mut self, enabled: bool) -> Self {
+        self.drain_batch_load = enabled;
+        self
     }
 
     /// Spawns the scheduler worker loops and returns a handle to this
@@ -233,7 +291,24 @@ where
         stop: Arc<AtomicBool>,
     ) -> SchedulerRun {
         let workers = self.conf.scheduler_workers();
-        let completion = WorkerCompletion::new(workers);
+        let completion = WorkerCompletion::new(workers + usize::from(self.drain_batch_load));
+        if self.drain_batch_load {
+            let scheduler = self.clone();
+            let stop = stop.clone();
+            let done = completion.clone();
+            rt.spawn(async move {
+                let maintenance = scheduler.clone();
+                let maintenance_stop = stop.clone();
+                run_batch_loops(
+                    async move {
+                        run_batch_loop(&maintenance_stop, || maintenance.maintain_batches()).await
+                    },
+                    async move { run_batch_loop(&stop, || scheduler.dispatch_batches()).await },
+                )
+                .await;
+                done.worker_exited();
+            });
+        }
         for index in 0..workers {
             let scheduler = self.clone();
             let stop = stop.clone();
@@ -252,6 +327,218 @@ where
             stop,
             stopped: tokio::sync::Mutex::new(completion.stopped()),
         }
+    }
+
+    fn batch_store(&self) -> FsResult<&dyn super::LoadBatchStore> {
+        self.store
+            .load_batches()
+            .ok_or_else(|| FsError::common("missing batch Load store"))
+    }
+
+    async fn maintain_batches(&self) -> FsResult<bool> {
+        let batches = self.batch_store()?;
+        let advanced = self.store_call(|| batches.advance(self.conf.max_executing_transfers()))?;
+        let cancels = self
+            .store_call(|| batches.claim_cancellations(self.conf.worker_dispatch_concurrency()))?;
+        if !cancels.is_empty() {
+            let live = self.cache.live_workers()?;
+            stream::iter(cancels)
+                .for_each_concurrent(
+                    self.conf.worker_dispatch_concurrency(),
+                    |(file, id, session)| {
+                        let worker = live
+                            .iter()
+                            .find(|w| w.worker_id() == id && w.worker_session_id == session);
+                        async move {
+                            if let Some(w) = worker {
+                                let result = async {
+                                    self.factory
+                                        .get_worker_client(&w.address)
+                                        .await?
+                                        .cancel_job(&file)
+                                        .await
+                                }
+                                .await;
+                                if let Err(err) = result {
+                                    warn!(
+                                        "cancel batch file {} on Worker {} failed: {}",
+                                        file, id, err
+                                    );
+                                }
+                            }
+                        }
+                    },
+                )
+                .await;
+        }
+        Ok(advanced)
+    }
+
+    async fn dispatch_batches(&self) -> FsResult<bool> {
+        let batches = self.batch_store()?;
+        let Ok(workers) = self.cache.live_workers_for_task(TransferKind::Load) else {
+            return Ok(false);
+        };
+        if workers.is_empty() {
+            return Ok(false);
+        }
+        let files = self.store_call(|| {
+            batches.claim(
+                duration_ms(self.conf.lease_timeout),
+                self.conf.task_max_retries.saturating_add(1),
+                self.conf.worker_dispatch_concurrency(),
+            )
+        })?;
+        if files.is_empty() {
+            return Ok(false);
+        }
+        let scheduler = Arc::new(self.clone());
+        let workers = Arc::new(workers);
+        run_claimed_files(files.into_iter().map(|mut file| {
+            let scheduler = scheduler.clone();
+            let workers = workers.clone();
+            async move {
+                let batches = scheduler.batch_store()?;
+                if let Some(probe) = file.probe.take() {
+                    if let Err(err) = scheduler.probe_batch_file(batches, &file, probe).await {
+                        warn!("batch Load probe for file {} failed: {}", file.id, err);
+                    }
+                } else {
+                    let worker = scheduler.choose_worker(&workers);
+                    let id = file.id;
+                    let attempt = file.attempt;
+                    if let Err(err) = scheduler.dispatch_batch_file(batches, file, worker).await {
+                        if let Err(store_err) = scheduler
+                            .store_call(|| batches.defer(id, attempt, err.to_string(), false))
+                        {
+                            warn!(
+                                "could not record failure for batch file {}: {}",
+                                id, store_err
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }))
+        .await;
+        Ok(true)
+    }
+
+    async fn probe_batch_file(
+        &self,
+        batches: &dyn super::LoadBatchStore,
+        file: &super::BatchFile,
+        probe: super::BatchProbe,
+    ) -> FsResult<()> {
+        let job = &file.job.job_id;
+        let query = async {
+            let workers = self.cache.live_workers()?;
+            let Some(worker) = workers
+                .iter()
+                .find(|w| w.worker_id() == probe.worker_id && w.worker_session_id == probe.session)
+            else {
+                return Ok(None);
+            };
+            let client = self.factory.get_worker_client(&worker.address).await?;
+            let response = client
+                .query_transfer_task(
+                    job,
+                    1,
+                    format!("{job}_task_0"),
+                    file.attempt,
+                    &probe.session,
+                )
+                .await?;
+            Ok::<_, FsError>(response.found.then_some(response))
+        };
+        let result = tokio::time::timeout(self.conf.lease_timeout, query)
+            .await
+            .map_err(|err| FsError::common(err.to_string()))
+            .and_then(|result| result);
+        self.store_call(|| {
+            probe.reconcile(
+                file,
+                batches,
+                result,
+                duration_ms(self.conf.lease_timeout),
+                duration_ms(self.conf.task_stale_timeout),
+            )
+        })
+    }
+
+    async fn dispatch_batch_file(
+        &self,
+        batches: &dyn super::LoadBatchStore,
+        file: super::BatchFile,
+        worker: WorkerInfo,
+    ) -> FsResult<()> {
+        let prepare = async {
+            let plan = self.planner.plan_batch_file(&file.job).await?;
+            if plan.skipped_files == 1 {
+                self.store_call(|| batches.skipped(file.id, file.attempt, plan.skipped_size))?;
+                return Ok(None);
+            }
+            let task = plan
+                .tasks
+                .first()
+                .ok_or_else(|| FsError::common("batch Load file has no planned task"))?;
+            let build = self.planner.prepare_task_payload(&file.job)?;
+            let request = build(&TaskDispatchContext {
+                task,
+                worker: &worker,
+                attempt_id: file.attempt,
+                now_ms: now_ms(),
+                report_endpoints: &self.report_endpoints,
+            })?;
+            let client = self.factory.get_worker_client(&worker.address).await?;
+            Ok::<_, FsError>(Some((client, request, plan.total_size)))
+        };
+        let prepared = prepare_with_lease(prepare, self.conf.lease_timeout, || {
+            self.store_call(|| {
+                batches.renew_preparation(
+                    file.id,
+                    file.attempt,
+                    duration_ms(self.conf.lease_timeout),
+                )
+            })
+        })
+        .await?;
+        let Some((client, request, total_size)) = prepared else {
+            return Ok(());
+        };
+        if !self.store_call(|| {
+            batches.start_file(
+                file.id,
+                file.attempt,
+                total_size,
+                worker.worker_id(),
+                worker.worker_session_id.clone(),
+                duration_ms(self.conf.lease_timeout),
+            )
+        })? {
+            return Ok(());
+        }
+        let reply = client.submit_task_response(request).await;
+        if reply
+            .as_ref()
+            .is_ok_and(|r| r.accepted == Some(false) && r.unsupported_kind == Some(true))
+        {
+            self.cache.reject_worker_kind(
+                worker.worker_id(),
+                &worker.worker_session_id,
+                TransferKind::Load,
+            );
+        }
+        // A failed rejection update may itself have committed. Leave recovery to
+        // the lease instead of retrying it as a different (non-backpressure) error.
+        if let Err(err) = self.store_call(|| file.finish_submission(batches, reply)) {
+            warn!(
+                "could not record batch Load submit result for file {}: {}",
+                file.id, err
+            );
+        }
+        Ok(())
     }
 
     pub(crate) async fn run_once(&self) -> FsResult<()> {
@@ -1809,6 +2096,25 @@ fn planning_should_continue(state: TransferState, cancel_requested: bool) -> boo
     state == TransferState::Planning && !cancel_requested
 }
 
+async fn prepare_with_lease<T>(
+    prepare: impl std::future::Future<Output = FsResult<Option<T>>>,
+    lease: Duration,
+    renew: impl Fn() -> FsResult<bool>,
+) -> FsResult<Option<T>> {
+    tokio::pin!(prepare);
+    let interval = planning_renew_interval(lease);
+    loop {
+        tokio::select! {
+            result = &mut prepare => return result,
+            _ = tokio::time::sleep(interval) => {
+                if !renew()? {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
 fn planning_renew_interval(lease_timeout: Duration) -> Duration {
     // Renew at a third of the lease. Do not round up to seconds: a configured
     // subsecond lease must be renewed before it expires.
@@ -3085,6 +3391,209 @@ mod tests {
         assert!(!planning_should_continue(TransferState::Planning, true));
         assert!(!planning_should_continue(TransferState::Canceling, false));
         assert!(!planning_should_continue(TransferState::Running, false));
+    }
+
+    #[test]
+    fn blocked_batch_store_allows_lease_renewal_and_shutdown_drains_both_loops() {
+        use tokio::sync::{oneshot, Notify};
+
+        let scheduler = test_scheduler(Arc::new(MemoryTransferStore::new()));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for release_maintenance_first in [true, false] {
+                let stop = Arc::new(AtomicBool::new(false));
+                let preparing = Arc::new(Notify::new());
+                let blocked = Arc::new(Notify::new());
+                let renewed = Arc::new(Notify::new());
+                let (release_store, store_gate) = crossbeam::channel::bounded(1);
+                let release_dispatch = Arc::new(Notify::new());
+                let (maintenance_done, mut maintenance_exit) = oneshot::channel();
+                let (dispatch_done, mut dispatch_exit) = oneshot::channel();
+                let deadline = Duration::from_secs(5);
+
+                let maintenance = {
+                    let (stop, preparing, blocked) =
+                        (stop.clone(), preparing.clone(), blocked.clone());
+                    let scheduler = scheduler.clone();
+                    async move {
+                        run_batch_loop(&stop, || async {
+                            preparing.notified().await;
+                            scheduler.store_call(|| {
+                                blocked.notify_one();
+                                store_gate
+                                    .recv_timeout(deadline)
+                                    .expect("store call never released");
+                                Ok(true)
+                            })
+                        })
+                        .await;
+                        maintenance_done.send(()).unwrap();
+                    }
+                };
+                let dispatch = {
+                    let (stop, renewed) = (stop.clone(), renewed.clone());
+                    let dispatch_gate = release_dispatch.clone();
+                    async move {
+                        run_batch_loop(&stop, || async {
+                            preparing.notify_one();
+                            blocked.notified().await;
+                            let prepare = async {
+                                dispatch_gate.notified().await;
+                                Ok(Some(()))
+                            };
+                            prepare_with_lease(prepare, Duration::from_millis(30), || {
+                                renewed.notify_one();
+                                Ok(true)
+                            })
+                            .await?;
+                            Ok(true)
+                        })
+                        .await;
+                        dispatch_done.send(()).unwrap();
+                    }
+                };
+                let mut run = tokio::spawn(run_batch_loops(maintenance, dispatch));
+                tokio::time::timeout(deadline, renewed.notified())
+                    .await
+                    .expect("blocked store stalled lease renewal");
+                stop.store(true, Ordering::Relaxed);
+                if release_maintenance_first {
+                    release_store.send(()).unwrap();
+                    tokio::time::timeout(deadline, &mut maintenance_exit)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(tokio::time::timeout(Duration::from_millis(30), &mut run)
+                        .await
+                        .is_err());
+                    release_dispatch.notify_one();
+                } else {
+                    release_dispatch.notify_one();
+                    tokio::time::timeout(deadline, &mut dispatch_exit)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(tokio::time::timeout(Duration::from_millis(30), &mut run)
+                        .await
+                        .is_err());
+                    release_store.send(()).unwrap();
+                }
+                tokio::time::timeout(deadline, run).await.unwrap().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn blocked_file_allows_sibling_to_renew_preparation_lease() {
+        use futures::FutureExt;
+        use tokio::sync::oneshot;
+
+        let scheduler = test_scheduler(Arc::new(MemoryTransferStore::new()));
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let lease = Duration::from_millis(300);
+            let deadline = Duration::from_secs(5);
+            let (preparing, started) = oneshot::channel();
+            let (blocked, entered) = oneshot::channel();
+            let (release, gate) = crossbeam::channel::bounded(1);
+            let (renewed, mut renewals) = tokio::sync::mpsc::unbounded_channel();
+            let (finish, finished) = oneshot::channel();
+
+            let sibling = scheduler.clone();
+            let file_b = async move {
+                let prepare = async {
+                    preparing.send(()).unwrap();
+                    finished.await.unwrap();
+                    Ok(Some(()))
+                };
+                prepare_with_lease(prepare, lease, || {
+                    sibling.store_call(|| {
+                        renewed.send(tokio::time::Instant::now()).unwrap();
+                        Ok(true)
+                    })
+                })
+                .await?;
+                Ok(())
+            };
+            let blocking = scheduler.clone();
+            let file_a = async move {
+                started.await.unwrap();
+                blocking.store_call(|| {
+                    blocked.send(tokio::time::Instant::now()).unwrap();
+                    gate.recv_timeout(deadline)
+                        .expect("file A was never released");
+                    Ok(())
+                })
+            };
+            let files = [file_b.left_future(), file_a.right_future()];
+            let dispatch = tokio::spawn(run_claimed_files(files.into_iter()));
+            let blocked_at = tokio::time::timeout(deadline, entered)
+                .await
+                .unwrap()
+                .unwrap();
+            // Keep A blocked beyond the initial lease. Observe renewals on both
+            // sides of that deadline before allowing A's store call to return.
+            tokio::time::timeout(deadline, async {
+                let mut renewed_before_expiry = false;
+                while let Some(at) = renewals.recv().await {
+                    if at < blocked_at {
+                        continue;
+                    }
+                    if at >= blocked_at + lease {
+                        assert!(renewed_before_expiry, "file B missed its first renewal");
+                        return;
+                    }
+                    renewed_before_expiry = true;
+                }
+                panic!("file B stopped renewing while file A was blocked");
+            })
+            .await
+            .expect("file A stalled file B's lease renewal");
+            release.send(()).unwrap();
+            finish.send(()).unwrap();
+            tokio::time::timeout(deadline, dispatch)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn slow_batch_preparation_renews_and_stops_on_lost_ownership() {
+        // The planner can finish only after its lease has been renewed twice.
+        let (tx, mut rx) = tokio::sync::watch::channel(0);
+        let prepare = async {
+            rx.wait_for(|count| *count >= 2).await.unwrap();
+            Ok(Some(42))
+        };
+        let lease = Duration::from_millis(30);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            prepare_with_lease(prepare, lease, || {
+                tx.send_modify(|count| *count += 1);
+                Ok(true)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, Some(42));
+        let lost = tokio::time::timeout(
+            Duration::from_secs(2),
+            prepare_with_lease::<i32>(std::future::pending(), lease, || Ok(false)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(lost.is_none());
     }
 
     #[test]

@@ -314,6 +314,19 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # max_queued_tasks = 32
 
 [transfer]
+# Standalone PostgreSQL only. Enable on Transfer servers and auto-cache clients
+# for immutable UFS inputs. Upgrade all Transfer endpoints before enabling it:
+# replay and retry of newly stored batch manifests require a batch-aware reader.
+# Canceling the last consumer retries Worker cancellation until a terminal report
+# or lease expiry. After expiry a partitioned Worker or delayed Submit may still
+# publish its old copy. Before reusing a target for different content or options,
+# confirm the old Worker has stopped or use a distinct target.
+# A failed background fill can leave a file cold. Mounts that permit direct UFS
+# reads can still serve it from UFS. See docs/transfer-batch-load.md for job outcomes.
+# Both sizes count files.
+# enable_batch_load = false
+# batch_size = 256
+# client_batch_size = 32
 # Opt in to fair Pending/maintenance scheduling and a short Running-check cooldown.
 # False preserves the original owned -> expired -> Pending order without a cooldown.
 # Apply consistently across schedulers and restart the service after changing it.

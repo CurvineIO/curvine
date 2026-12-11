@@ -356,3 +356,101 @@ fn planned_totals_and_completed_files_land_in_the_job_summary() {
     assert_eq!(job.summary.loaded_files, 1);
     assert_eq!(job.summary.loaded_size, 100);
 }
+
+#[cfg(feature = "transfer-server")]
+#[path = "../../../tests/common/pg_schema.rs"]
+mod pg_schema;
+
+#[cfg(feature = "transfer-server")]
+#[test]
+fn batch_hint_rpc_shares_a_manifest_and_rejects_stale_or_invalid_hints() {
+    use super::cluster_cache::ClusterSnapshot;
+    use super::{
+        ClusterMetadataCache, LoadBatchStore, PostgresTransferStore, TransferHandler, TransferStore,
+    };
+    use curvine_client_core::file::CurvineFileSystem;
+    use curvine_config::ClusterConf;
+    use curvine_fs_api::RpcCode;
+    use curvine_model::{MountInfo, TransferCommand};
+    use curvine_proto::{SubmitLoadHintsRequest, SubmitLoadHintsResponse};
+    use curvine_rpc::{handler::MessageHandler, message::Builder};
+    use curvine_runtime::runtime::Runtime;
+    use std::time::Duration;
+
+    let Some((url, _schema)) = pg_schema::test_store_url() else {
+        return;
+    };
+    let store = Arc::new(PostgresTransferStore::open(&url).unwrap());
+    store.configure(true).unwrap();
+    let rt = Arc::new(Runtime::single());
+    let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+    let cache = ClusterMetadataCache::new(fs);
+    let mount = MountInfo {
+        cv_path: "/cache".into(),
+        ufs_path: "s3://bucket/data".into(),
+        mount_id: 42,
+        auto_cache: true,
+        ..Default::default()
+    };
+    cache.set_test_snapshot(ClusterSnapshot {
+        mounts: vec![mount.clone()],
+        ..Default::default()
+    });
+    let service = TransferService::with_cache(store.clone(), cache, Duration::from_secs(30))
+        .with_batch_load(true, 2, 16);
+    let mut cmd = TransferCommand {
+        kind: TransferKind::Load,
+        source_path: mount.ufs_path.clone(),
+        target_path: mount.cv_path.clone(),
+        client_request_id: "manifest".into(),
+        submitter: "curvine-cli".into(),
+        files: vec!["one".into()],
+        ..Default::default()
+    };
+    cmd.set_overwrite(true);
+    let job = service
+        .submit_transfer(SubmitTransferRequest {
+            source_path: cmd.source_path.clone(),
+            target_path: cmd.target_path.clone(),
+            kind: cmd.kind as i32,
+            submitter: cmd.submitter.clone(),
+            tenant: cmd.tenant.clone(),
+            client_request_id: cmd.client_request_id.clone(),
+            command: serde_json::to_vec(&cmd).unwrap(),
+            protocol_version: Some(2),
+        })
+        .unwrap();
+    let handler = TransferHandler::new(service);
+    let hints = SubmitLoadHintsRequest {
+        request_id: "hints".into(),
+        mount_id: 42,
+        source_root: mount.ufs_path.clone(),
+        target_root: mount.cv_path.clone(),
+        mount_fingerprint: mount.load_hint_fingerprint().unwrap(),
+        sources: vec!["s3://bucket/data/one".into(), "s3://other/outside".into()],
+    };
+    let send = |req| -> curvine_error::FsResult<SubmitLoadHintsResponse> {
+        let msg = Builder::new()
+            .code(RpcCode::SubmitLoadHints)
+            .proto_header(req)
+            .build();
+        Ok(handler.handle(&msg)?.parse_header()?)
+    };
+    for _ in 0..2 {
+        let rep = send(hints.clone()).unwrap();
+        assert!(rep.results[0].accepted);
+        assert!(!rep.results[1].accepted);
+    }
+    let mut old = hints;
+    old.mount_fingerprint = "obsolete".into();
+    assert!(send(old).is_err());
+    for _ in 0..3 {
+        store.advance(2).unwrap();
+    }
+    store.request_cancel(&job.job_id, 1, 5000).unwrap();
+    store.advance(2).unwrap();
+    let work = store.claim(60000, 3, 2).unwrap();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].job.target_path, "/cache/one");
+    assert!(store.claim(60000, 3, 2).unwrap().is_empty());
+}

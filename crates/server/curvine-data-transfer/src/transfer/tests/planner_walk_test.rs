@@ -605,6 +605,24 @@ async fn single_file_root_is_planned_or_skipped_without_a_listing() {
     assert!(planned.tasks.is_empty());
     assert_eq!((planned.skipped_files, planned.skipped_size), (1, 42));
     assert_eq!(tree.started(), 0);
+
+    // Batch planning already fetched this immutable file's status. A stale
+    // cache entry must produce one copy without another UFS status request.
+    let mut batch_walk = walk();
+    batch_walk.refresh_stale_sources = false;
+    let planned = batch_walk
+        .run(
+            file(&source_path, 42, 5),
+            Some(cached(&target_path, 42, 4)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        planned_pairs(&planned),
+        BTreeSet::from([(source_path, target_path)])
+    );
+    assert_eq!(tree.status_calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
