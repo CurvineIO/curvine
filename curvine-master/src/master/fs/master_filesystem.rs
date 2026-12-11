@@ -1601,6 +1601,14 @@ impl MasterFilesystem {
                     });
                 status.name = name.to_string();
                 status.path = format!("{}{}{}", display_dir, PATH_SEPARATOR, name);
+                // A mount root is a name the mount table owns, an alias of the inode the mount
+                // resolves to. Its identity on the client is local: two bind views of one
+                // directory resolve to the same inode, and a consumer that keys nodes by this
+                // id (the FUSE dcache) would merge them into one node and let a request
+                // through a read-only view travel the writable view's path. Report the entry
+                // without an id, as an unmaterialized mount root already is, so a listing
+                // numbers each mount point on its own.
+                status.id = UFS_INODE_ID;
                 Some(status)
             })
             .collect();
@@ -10523,11 +10531,11 @@ mod tests {
         let view = views[0];
         assert!(view.is_dir);
         assert_eq!(view.path, "/view");
-        assert_eq!(
-            view.id,
-            fs.file_status("/data/ds").unwrap().id,
-            "the entry carries the source's inode"
-        );
+        // The entry is an alias of a real inode, but it does not carry that inode's id: a
+        // consumer that keys nodes by id must give each mount point a node of its own, or two
+        // bind views of one directory merge and a read-only view travels the writable path.
+        assert_eq!(view.id, UFS_INODE_ID);
+        assert_ne!(fs.file_status("/data/ds").unwrap().id, UFS_INODE_ID);
 
         // The source's parent does not gain a second name for the view.
         let source_listing = fs.list_status("/data").unwrap();
