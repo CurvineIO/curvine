@@ -12,11 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{
-    MemoryTransferStore, TransferStore, TransferTaskOutcome, TransferTaskStateUpdate,
-};
 #[cfg(feature = "transfer-store-sqlite")]
 use super::TransferPlanBatch;
+use super::{MemoryTransferStore, TransferStore, TransferTaskOutcome, TransferTaskStateUpdate};
 use curvine_model::{
     TransferCommand, TransferJobRecord, TransferKind, TransferListFilter, TransferProgress,
     TransferState, TransferTaskRecord, TransferTaskState,

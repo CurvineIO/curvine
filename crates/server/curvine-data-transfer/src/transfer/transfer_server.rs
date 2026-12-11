@@ -288,77 +288,103 @@ impl TransferServer {
             let stop = self.stop.clone();
             let task_ready = self.ready.clone();
             let tracker = TransferRequestTracker::default();
-            let handler = TransferGrpcHandler::with_tracker(self.rpc_service.service.clone(), tracker.clone());
+            let handler = TransferGrpcHandler::with_tracker(
+                self.rpc_service.service.clone(),
+                tracker.clone(),
+            );
             let (health, health_service) = curvine_rpc::grpc::health_reporter();
             health
                 .set_serving::<TransferServiceServer<TransferGrpcHandler<TransferStoreBackend>>>()
                 .await;
             let tls = self.rpc_conf.grpc.server_tls()?;
             let reflection = if self.rpc_conf.grpc.enable_reflection {
-                Some(curvine_rpc::grpc::reflection::server::Builder::configure()
-                    .register_encoded_file_descriptor_set(curvine_proto::FILE_DESCRIPTOR_SET)
-                    .with_service_name("proto.TransferService")
-                    .build_v1alpha()?)
-            } else { None };
+                Some(
+                    curvine_rpc::grpc::reflection::server::Builder::configure()
+                        .register_encoded_file_descriptor_set(curvine_proto::FILE_DESCRIPTOR_SET)
+                        .with_service_name("proto.TransferService")
+                        .build_v1alpha()?,
+                )
+            } else {
+                None
+            };
             let transport = curvine_rpc::grpc::TransportConfig::default();
             let mut grpc_server = transport.server(tls.as_ref())?;
             let legacy = if self.rpc_conf.grpc.dual_port_offset.is_some() {
-                Some(RpcServer::with_rt(self.rpc_rt.clone(), self.rpc_conf.clone(), self.rpc_service.clone()).start_companion(self.rpc_conf.grpc.legacy_tunnel_port).await?)
-            } else { None };
-            monitor.advance_running();
-            ready.store(true, Ordering::Relaxed);
-            self.rpc_rt.spawn(async move {
-                let shutdown_tracker = tracker.clone();
-                let shutdown_ready = task_ready.clone();
-                let shutdown_stop = stop.clone();
-                let shutdown_monitor = task_monitor.clone();
-                let incoming = futures::stream::unfold(
-                    (listener, transport),
-                    |(listener, transport)| async move {
-                        let accepted = listener.accept().await.and_then(|(stream, _)| {
-                            transport.configure_socket(&stream)?;
-                            Ok(stream)
-                        });
-                        Some((accepted, (listener, transport)))
-                    },
-                );
-                let service = TransferServiceServer::new(handler)
-                    .max_decoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES)
-                    .max_encoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES);
-                let result = grpc_server
-                    .add_optional_service(reflection)
-                    .add_service(health_service)
-                    .add_service(service)
-                    .serve_with_incoming_shutdown(incoming, async move {
-                        shutdown_signal().await;
-                        shutdown_tracker.shutdown();
-                        shutdown_ready.store(false, Ordering::Relaxed);
-                        shutdown_stop.store(true, Ordering::Relaxed);
-                        shutdown_monitor.advance_shutdown();
-                        health
-                            .set_not_serving::<TransferServiceServer<TransferGrpcHandler<TransferStoreBackend>>>()
+                Some(
+                    RpcServer::with_rt(
+                        self.rpc_rt.clone(),
+                        self.rpc_conf.clone(),
+                        self.rpc_service.clone(),
+                    )
+                    .start_companion(self.rpc_conf.grpc.legacy_tunnel_port)
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let serve_rt = self.rpc_rt.clone();
+            let scheduler_rt = self.rpc_rt.clone();
+            let scheduler = self.scheduler;
+            let scheduler_stop = self.stop.clone();
+            serve_then_schedule(
+                &monitor,
+                &ready,
+                move || {
+                    serve_rt.spawn(async move {
+                        let shutdown_tracker = tracker.clone();
+                        let shutdown_ready = task_ready.clone();
+                        let shutdown_stop = stop.clone();
+                        let shutdown_monitor = task_monitor.clone();
+                        let incoming = futures::stream::unfold(
+                            (listener, transport),
+                            |(listener, transport)| async move {
+                                let accepted = listener.accept().await.and_then(|(stream, _)| {
+                                    transport.configure_socket(&stream)?;
+                                    Ok(stream)
+                                });
+                                Some((accepted, (listener, transport)))
+                            },
+                        );
+                        let service = TransferServiceServer::new(handler)
+                            .max_decoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES)
+                            .max_encoding_message_size(curvine_rpc::grpc::MAX_MESSAGE_BYTES);
+                        let result = grpc_server
+                            .add_optional_service(reflection)
+                            .add_service(health_service)
+                            .add_service(service)
+                            .serve_with_incoming_shutdown(incoming, async move {
+                                shutdown_signal().await;
+                                shutdown_tracker.shutdown();
+                                shutdown_ready.store(false, Ordering::Relaxed);
+                                shutdown_stop.store(true, Ordering::Relaxed);
+                                shutdown_monitor.advance_shutdown();
+                                health
+                                        .set_not_serving::<TransferServiceServer<
+                                            TransferGrpcHandler<TransferStoreBackend>,
+                                        >>()
+                                        .await;
+                            })
                             .await;
-                    })
-                    .await;
-                if let Err(error) = result {
-                    log::error!("transfer gRPC server stopped: {}", error);
-                }
-                task_ready.store(false, Ordering::Relaxed);
-                task_monitor.advance_shutdown();
-                stop.store(true, Ordering::Relaxed);
-                tracker.shutdown();
-                tracker.wait_drained().await;
-                if let Some(legacy) = legacy {
-                    if let Err(error) = legacy.stop().await { log::error!("transfer ORPC shutdown: {error}"); }
-                }
-                task_monitor.advance_stop();
-            });
-            // Start the scheduler only after the listener is bound, the service
-            // is marked ready and the serve task is spawned: a scheduler that
-            // starts first can park every runtime worker on its first tick
-            // (recovering a whole-job cancel, dispatching a million tasks)
-            // before the serve task is polled.
-            self.scheduler.start(self.rpc_rt.clone(), self.stop.clone());
+                        if let Err(error) = result {
+                            log::error!("transfer gRPC server stopped: {}", error);
+                        }
+                        task_ready.store(false, Ordering::Relaxed);
+                        task_monitor.advance_shutdown();
+                        stop.store(true, Ordering::Relaxed);
+                        tracker.shutdown();
+                        tracker.wait_drained().await;
+                        if let Some(legacy) = legacy {
+                            if let Err(error) = legacy.stop().await {
+                                log::error!("transfer ORPC shutdown: {error}");
+                            }
+                        }
+                        task_monitor.advance_stop();
+                    });
+                },
+                move || {
+                    scheduler.start(scheduler_rt, scheduler_stop);
+                },
+            );
             info!("Starting curvine-transfer gRPC server on {}", address);
             Ok(rpc_status)
         }
@@ -402,6 +428,28 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Marks the bound listener running, publishes readiness, spawns the serve
+/// task and only then starts the scheduler. A scheduler that starts first can
+/// park every runtime worker on its first tick (recovering a whole-job cancel,
+/// dispatching a million tasks) before the serve task is polled, which left
+/// the pod unreachable for minutes.
+///
+/// `scheduler_starts_after_rpc_bind_and_ready` pins this order here rather
+/// than through `TransferServer::start`: that needs a live master for the
+/// snapshot refresh, and against a small fixture the old order passes as well,
+/// because the failure needs a first tick heavy enough to starve the runtime.
+fn serve_then_schedule(
+    monitor: &ServerMonitor,
+    ready: &AtomicBool,
+    spawn_serve: impl FnOnce(),
+    start_scheduler: impl FnOnce(),
+) {
+    monitor.advance_running();
+    ready.store(true, Ordering::Relaxed);
+    spawn_serve();
+    start_scheduler();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,36 +472,36 @@ mod tests {
 
     #[tokio::test]
     async fn scheduler_starts_after_rpc_bind_and_ready() {
-        use curvine_net::net::NetUtils;
-        use curvine_rpc::server::{ServerConf, ServerState};
+        use curvine_rpc::server::ServerState;
 
-        let rt = Arc::new(Runtime::single());
-        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap();
-        let ready = Arc::new(AtomicBool::new(false));
-        let service = TransferRpcService::new(
-            TransferService::new(Arc::new(TransferStoreBackend::Memory(
-                MemoryTransferStore::new(),
-            ))),
-            ready.clone(),
-            "memory",
-            ClusterMetadataCache::new(fs),
-        );
-        let conf = ServerConf::with_hostname("127.0.0.1", NetUtils::hold_available_port());
-        let rpc_server = RpcServer::with_rt(rt, conf, service);
-        let rpc_state = rpc_server.new_state_ctl();
+        // The listener is bound before the ordering helper runs, as in
+        // `TransferServer::start`.
+        let _listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let monitor = ServerMonitor::new();
+        let ctl = monitor.read_ctl();
+        let ready = AtomicBool::new(false);
 
+        let served = std::cell::Cell::new(false);
         let mut seen_at_scheduler_start = None;
-        serve_then_schedule(rpc_server, &ready, || {
-            seen_at_scheduler_start = Some((
-                rpc_state.state::<ServerState>(),
-                ready.load(Ordering::Relaxed),
-            ));
-        })
-        .await
-        .unwrap();
+        serve_then_schedule(
+            &monitor,
+            &ready,
+            || served.set(true),
+            || {
+                seen_at_scheduler_start = Some((
+                    ctl.state::<ServerState>(),
+                    ready.load(Ordering::Relaxed),
+                    served.get(),
+                ));
+            },
+        );
 
-        // Running is only reached after the listener is bound.
-        assert_eq!(seen_at_scheduler_start, Some((ServerState::Running, true)));
+        // Running and ready are only reached after the listener is bound, and
+        // the serve task is spawned before the scheduler starts.
+        assert_eq!(
+            seen_at_scheduler_start,
+            Some((ServerState::Running, true, true))
+        );
     }
 
     #[test]

@@ -177,7 +177,10 @@ impl MasterReplicationManager {
         }
         let address = worker.control_addr();
         if let Some(channel) = self.grpc_channels.get(&address) {
-            return Ok(JobWorkerClient::with_grpc(channel.clone(), self.submit_timeout));
+            return Ok(JobWorkerClient::with_grpc(
+                channel.clone(),
+                self.submit_timeout,
+            ));
         }
         let uri = self.grpc.uri(&address.hostname, address.port);
         let tls = self
