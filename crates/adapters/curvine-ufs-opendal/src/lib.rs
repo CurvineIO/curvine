@@ -19,7 +19,9 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{FileSystem, FsKind, ListStream, Path, Reader, Writer};
 use curvine_io::DataSlice;
-use curvine_model::{DeleteResult, FileStatus, FileType, ListOptions, SetAttrOpts, StoragePolicy};
+use curvine_model::{
+    DeleteResult, FileStatus, FileType, ListOptions, OpenFlags, SetAttrOpts, StoragePolicy,
+};
 use curvine_ufs_api::OpendalConf;
 #[cfg(feature = "opendal-oss")]
 use curvine_ufs_api::OssHdfsConf;
@@ -586,6 +588,14 @@ pub struct OpendalWriter {
     /// Once set, every later write, flush, and complete fails instead of
     /// reporting a partial or missing upload as committed.
     failed: Option<WriterFailure>,
+    /// Object work the open deferred, so `open(2)` costs no round trip and the
+    /// kernel can release the parent-directory lock it holds over `->create`:
+    /// an exclusive create probes once before the first chunk, and a handle
+    /// that never writes runs the whole plan in `complete`.
+    plan: CreatePlan,
+    /// True when this mount may express "create only if absent" as a
+    /// conditional write (`If-None-Match: *`).
+    conditional: bool,
 }
 
 /// The first failure of an [`OpendalWriter`], kept so a retried call reports
@@ -597,6 +607,27 @@ struct WriterFailure {
 }
 
 impl OpendalWriter {
+    /// Run the object work the open deferred, once.
+    async fn ensure_created(&mut self) -> FsResult<()> {
+        let plan = std::mem::replace(&mut self.plan, CreatePlan::None);
+        let res = apply_create_plan(
+            &self.operator,
+            self.operation_timeout,
+            self.conditional,
+            &self.path,
+            &self.object_path,
+            plan,
+        )
+        .await;
+        if res.is_err() {
+            // Sticky like every other failure of this writer: a retried
+            // `complete` must retry the create rather than report success with
+            // no object.
+            self.plan = plan;
+        }
+        self.record_failure(res).await
+    }
+
     async fn check_not_failed(&self) -> FsResult<()> {
         let Some(failure) = &self.failed else {
             return Ok(());
@@ -662,6 +693,26 @@ impl OpendalWriter {
     /// Upload one chunk without the outer deadline; see [`Writer::write_chunk`].
     async fn write_chunk_inner(&mut self, chunk: DataSlice) -> FsResult<i64> {
         if self.writer.is_none() {
+            if self.plan == CreatePlan::Exclusive {
+                // The one deferred plan that must refuse: report EEXIST before
+                // any bytes are staged. Every other plan is satisfied by the
+                // upload itself, which replaces the object at close.
+                let operator = self.operator.clone();
+                let object_path = self.object_path.clone();
+                let path = self.path.clone();
+                let exists = with_deadline(self.operation_timeout, "create", &object_path, async {
+                    match operator.stat(&object_path).await {
+                        Ok(_) => Ok(true),
+                        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+                        Err(e) => Err(opendal_error("Failed to stat", path.full_path(), e)),
+                    }
+                })
+                .await?;
+                if exists {
+                    return err_ext!(FsError::file_exists(self.path.full_path()));
+                }
+            }
+            self.plan = CreatePlan::None;
             self.writer = Some(
                 self.operator
                     .writer(&self.object_path)
@@ -731,6 +782,14 @@ impl Writer for OpendalWriter {
     async fn complete(&mut self) -> FsResult<()> {
         self.flush().await?;
 
+        if self.writer.is_none() {
+            // Nothing was ever written, so no object was published: the
+            // create/truncate work the open deferred has to run now, or the file
+            // would never appear at all (touch) and `O_TRUNC` would never empty
+            // it.
+            return self.ensure_created().await;
+        }
+
         if self.writer.is_some() {
             // `close` uploads the last part and, for a multipart upload, sends
             // CompleteMultipartUpload, whose duration grows with the number of
@@ -762,6 +821,7 @@ impl Writer for OpendalWriter {
     }
 
     async fn cancel(&mut self) -> FsResult<()> {
+        self.plan = CreatePlan::None;
         self.abort_upload().await;
         Ok(())
     }
@@ -796,6 +856,12 @@ pub struct OpendalFileSystem {
     /// Hard upper bound for a UFS operation whose duration grows with the
     /// object size. Configured through `opendal.commit_timeout`.
     commit_timeout: Duration,
+    /// True when this mount talks to AWS S3 itself, whose `PutObject` honours
+    /// `If-None-Match: *`. A compatible store reached through `s3.endpoint_url`
+    /// advertises the same opendal capability but does not necessarily enforce
+    /// the precondition, and a silently ignored precondition would empty an
+    /// existing object, so those mounts keep the probe-then-create path.
+    native_conditional_write: bool,
 }
 
 impl OpendalFileSystem {
@@ -1035,6 +1101,7 @@ impl OpendalFileSystem {
             operation_timeout: opendal_conf.operation_timeout,
             list_idle_timeout: opendal_conf.list_idle_timeout,
             commit_timeout: opendal_conf.commit_timeout,
+            native_conditional_write: Self::is_native_s3(scheme, &conf),
         })
     }
 
@@ -1306,6 +1373,180 @@ impl OpendalFileSystem {
 
         Ok(metadata.map(|m| Self::read_status(path, &m)))
     }
+
+    /// Build the writer handed out by [`Self::create`] and
+    /// [`Self::open_for_write`].
+    fn writer_for(
+        &self,
+        path: &Path,
+        object_path: String,
+        status: FileStatus,
+        plan: CreatePlan,
+    ) -> OpendalWriter {
+        OpendalWriter {
+            operator: self.operator.clone(),
+            path: path.clone(),
+            object_path,
+            status,
+            pos: 0,
+            chunk: BytesMut::with_capacity(8 * 1024 * 1024),
+            chunk_size: 8 * 1024 * 1024,
+            writer: None,
+            operation_timeout: self.operation_timeout,
+            commit_timeout: self.commit_timeout,
+            failed: None,
+            plan,
+            conditional: self.conditional_write_supported(),
+        }
+    }
+
+    /// True when this mount can create an object only when it does not exist in
+    /// one request (`If-None-Match: *`), so a create needs no existence probe.
+    ///
+    /// Two gates, because a silently ignored precondition is a data-loss bug
+    /// rather than a slow path: the backend must advertise the capability, and
+    /// the mount must be AWS S3 itself (see [`Self::is_native_s3`]).
+    fn conditional_write_supported(&self) -> bool {
+        self.native_conditional_write
+            && self
+                .operator
+                .info()
+                .full_capability()
+                .write_with_if_not_exists
+    }
+
+    /// True for an `s3` mount that talks to AWS: either no custom endpoint is
+    /// configured, or it points at an `amazonaws.com` host.
+    fn is_native_s3(scheme: &str, conf: &HashMap<String, String>) -> bool {
+        if scheme != "s3" {
+            return false;
+        }
+        match conf.get(curvine_ufs_api::S3Conf::ENDPOINT) {
+            None => true,
+            Some(endpoint) => endpoint.contains("amazonaws.com"),
+        }
+    }
+}
+
+/// Store an empty object, replacing any content already there.
+async fn put_empty_object(
+    operator: &Operator,
+    timeout: Duration,
+    path: &Path,
+    object_path: &str,
+) -> FsResult<()> {
+    with_deadline(timeout, "create", object_path, async {
+        operator
+            .write(object_path, opendal::Buffer::new())
+            .await
+            .map_err(|e| opendal_error("Failed to create empty file", path.full_path(), e))
+            .map(|_| ())
+    })
+    .await
+}
+
+/// Store an empty object without disturbing an existing one.
+///
+/// Returns `true` when this call created the object.
+async fn put_empty_object_if_absent(
+    operator: &Operator,
+    timeout: Duration,
+    path: &Path,
+    object_path: &str,
+) -> FsResult<bool> {
+    with_deadline(timeout, "create", object_path, async {
+        match operator
+            .write_with(object_path, opendal::Buffer::new())
+            .if_not_exists(true)
+            .await
+        {
+            Ok(_) => Ok(true),
+            // 412 PreconditionFailed is "the object is already there". S3 also
+            // answers 409 when two conditional writers race; both mean this call
+            // did not create the object.
+            Err(e) if e.kind() == ErrorKind::ConditionNotMatch => Ok(false),
+            Err(e) => Err(opendal_error(
+                "Failed to create empty file",
+                path.full_path(),
+                e,
+            )),
+        }
+    })
+    .await
+}
+
+/// Run the object work an open deferred.
+///
+/// Called from `complete` when the handle never wrote a byte, so a plain
+/// `touch` still lands an object and `O_TRUNC` still empties it.
+async fn apply_create_plan(
+    operator: &Operator,
+    timeout: Duration,
+    conditional: bool,
+    path: &Path,
+    object_path: &str,
+    plan: CreatePlan,
+) -> FsResult<()> {
+    match plan {
+        CreatePlan::None => Ok(()),
+
+        CreatePlan::Truncate => put_empty_object(operator, timeout, path, object_path).await,
+
+        CreatePlan::Exclusive | CreatePlan::IfAbsent => {
+            let created = if conditional {
+                put_empty_object_if_absent(operator, timeout, path, object_path).await?
+            } else {
+                let exists = match operator.stat(object_path).await {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(opendal_error("Failed to stat", path.full_path(), e));
+                    }
+                };
+                if !exists {
+                    put_empty_object(operator, timeout, path, object_path).await?;
+                }
+                !exists
+            };
+
+            if !created && plan == CreatePlan::Exclusive {
+                return err_ext!(FsError::file_exists(path.full_path()));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// What an `open(2)` must do to the object before any data is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreatePlan {
+    /// No object work at all: the caller only opens for writing, it does not
+    /// ask for creation or truncation.
+    None,
+    /// Create the object when it is missing; an existing object keeps its
+    /// content (`O_CREAT` without `O_EXCL`).
+    IfAbsent,
+    /// Create the object when it is missing; an existing object is `EEXIST`
+    /// (`O_CREAT|O_EXCL`).
+    Exclusive,
+    /// Replace the object with an empty one (`O_TRUNC`).
+    Truncate,
+}
+
+impl CreatePlan {
+    fn from_flags(flags: OpenFlags) -> Self {
+        // `O_EXCL` outranks `O_TRUNC`: POSIX reports EEXIST for
+        // `O_CREAT|O_EXCL|O_TRUNC` on an existing file rather than emptying it.
+        if flags.exclusive() {
+            Self::Exclusive
+        } else if flags.truncate() {
+            Self::Truncate
+        } else if flags.create() {
+            Self::IfAbsent
+        } else {
+            Self::None
+        }
+    }
 }
 
 impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
@@ -1339,35 +1580,55 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
             return err_ext!(FsError::file_exists(path.full_path()));
         }
 
-        if !exist {
-            // If no data is written to OpenDal, no file will be created.
-            // This does not conform to POSIX semantics, so an empty file is created.
-            self.with_deadline("create", &object_path, async {
-                self.operator
-                    .write(&object_path, opendal::Buffer::new())
-                    .await
-                    .map_err(|e| {
-                        opendal_error("Failed to create empty file", path.full_path(), e)
-                    })?;
-                Ok(())
-            })
-            .await?;
+        if exist {
+            // Overwriting an existing object: empty it when the handle closes,
+            // so a caller that writes nothing still truncates it.
+            return Ok(self.writer_for(
+                path,
+                object_path,
+                Self::write_status(path),
+                CreatePlan::Truncate,
+            ));
         }
 
-        let status = Self::write_status(path);
-        Ok(OpendalWriter {
-            operator: self.operator.clone(),
-            path: path.clone(),
+        // If no data is written to OpenDal, no file will be created.
+        // This does not conform to POSIX semantics, so an empty file is created.
+        put_empty_object(&self.operator, self.operation_timeout, path, &object_path).await?;
+
+        Ok(self.writer_for(
+            path,
             object_path,
-            status,
-            pos: 0,
-            chunk: BytesMut::with_capacity(8 * 1024 * 1024),
-            chunk_size: 8 * 1024 * 1024,
-            writer: None,
-            operation_timeout: self.operation_timeout,
-            commit_timeout: self.commit_timeout,
-            failed: None,
-        })
+            Self::write_status(path),
+            CreatePlan::None,
+        ))
+    }
+
+    /// Open for writing the way `open(2)` does, without touching the object.
+    ///
+    /// The kernel runs `->create` with the parent directory's `i_rwsem` held, so
+    /// any object-store round trip here serialises every create in that
+    /// directory: one create per 0.6 s against a remote bucket, regardless of
+    /// how many writers run in parallel. The create/truncate work is therefore
+    /// deferred to the first write (exclusivity) or to `complete` (an empty
+    /// file), where it runs outside that lock.
+    ///
+    /// `O_CREAT` on an existing object keeps its content, `O_EXCL` is the only
+    /// flag that turns an existing object into an error, and a plain
+    /// `open(O_WRONLY)` never touches the object at all. Because the object work
+    /// is deferred, an `O_EXCL` conflict is reported by the first write or by
+    /// `complete`, not by this call.
+    ///
+    /// Note that an object store has no in-place update: a write on a handle
+    /// opened over existing content replaces the whole object, and a handle that
+    /// never writes leaves it untouched.
+    async fn open_for_write(&self, path: &Path, flags: OpenFlags) -> FsResult<OpendalWriter> {
+        let object_path = self.get_object_path(path)?;
+        Ok(self.writer_for(
+            path,
+            object_path,
+            Self::write_status(path),
+            CreatePlan::from_flags(flags),
+        ))
     }
 
     async fn append(&self, path: &Path) -> FsResult<OpendalWriter> {
@@ -1404,6 +1665,8 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
                         operation_timeout: self.operation_timeout,
                         commit_timeout: self.commit_timeout,
                         failed: None,
+                        plan: CreatePlan::None,
+                        conditional: false,
                     });
                 }
                 err_ext!(FsError::unsupported(format!(
@@ -1761,6 +2024,7 @@ mod range_read_tests {
                     operation_timeout: Duration::from_secs(30),
                     list_idle_timeout: Duration::from_secs(600),
                     commit_timeout: Duration::from_secs(600),
+                    native_conditional_write: false,
                 };
                 let mut reader = fs.open(&path).await.unwrap();
 
@@ -1863,6 +2127,7 @@ mod delete_tests {
                 operation_timeout: Duration::from_secs(30),
                 list_idle_timeout: Duration::from_secs(30),
                 commit_timeout: Duration::from_secs(30),
+                native_conditional_write: false,
             };
 
             let empty = Path::new("file:///empty").unwrap();
@@ -2088,6 +2353,7 @@ mod deadline_tests {
                 operation_timeout: Duration::from_secs(30),
                 list_idle_timeout: Duration::from_secs(30),
                 commit_timeout: Duration::from_secs(30),
+                native_conditional_write: false,
             };
 
             let path = Path::new("file:///").unwrap();
@@ -2197,6 +2463,191 @@ mod deadline_tests {
                 "s3://bucket/dir/".to_string(),
             ));
             assert!(stream.collect_vec().await.unwrap().len() == 1);
+        });
+    }
+}
+
+#[cfg(test)]
+mod create_plan_tests {
+    use super::CreatePlan;
+    use curvine_model::OpenFlags;
+
+    #[test]
+    fn plan_follows_posix_open_flags() {
+        assert_eq!(
+            CreatePlan::from_flags(OpenFlags::new_write_only()),
+            CreatePlan::None
+        );
+        assert_eq!(
+            CreatePlan::from_flags(OpenFlags::new_write_only().set_create(true)),
+            CreatePlan::IfAbsent
+        );
+        assert_eq!(
+            CreatePlan::from_flags(
+                OpenFlags::new_write_only()
+                    .set_create(true)
+                    .set_exclusive(true)
+            ),
+            CreatePlan::Exclusive
+        );
+        assert_eq!(
+            CreatePlan::from_flags(
+                OpenFlags::new_write_only()
+                    .set_create(true)
+                    .set_truncate(true)
+            ),
+            CreatePlan::Truncate
+        );
+    }
+
+    /// POSIX reports EEXIST for `O_CREAT|O_EXCL|O_TRUNC` on an existing file
+    /// instead of emptying it, so exclusivity must outrank truncation.
+    #[test]
+    fn exclusive_outranks_truncate() {
+        let flags = OpenFlags::new_write_only()
+            .set_create(true)
+            .set_exclusive(true)
+            .set_truncate(true);
+        assert_eq!(CreatePlan::from_flags(flags), CreatePlan::Exclusive);
+    }
+
+    /// `open(O_TRUNC)` without `O_CREAT` still empties the object; object stores
+    /// have no separate truncate call to fall back on.
+    #[test]
+    fn truncate_without_create_still_empties() {
+        assert_eq!(
+            CreatePlan::from_flags(OpenFlags::new_write_only().set_truncate(true)),
+            CreatePlan::Truncate
+        );
+    }
+}
+
+#[cfg(test)]
+mod native_s3_tests {
+    use super::OpendalFileSystem;
+    use std::collections::HashMap;
+
+    fn conf(endpoint: Option<&str>) -> HashMap<String, String> {
+        let mut conf = HashMap::new();
+        if let Some(endpoint) = endpoint {
+            conf.insert(
+                curvine_ufs_api::S3Conf::ENDPOINT.to_string(),
+                endpoint.to_string(),
+            );
+        }
+        conf
+    }
+
+    /// AWS S3 honours `If-None-Match: *`, so a create needs no probe.
+    #[test]
+    fn aws_uses_conditional_create() {
+        assert!(OpendalFileSystem::is_native_s3("s3", &conf(None)));
+        assert!(OpendalFileSystem::is_native_s3(
+            "s3",
+            &conf(Some("https://s3.us-west-2.amazonaws.com"))
+        ));
+    }
+
+    /// A custom endpoint is a compatible store: opendal advertises the same
+    /// capability, but a silently ignored precondition would empty an existing
+    /// object, so those mounts must keep the probe-then-create path.
+    #[test]
+    fn compatible_endpoints_keep_the_probe() {
+        assert!(!OpendalFileSystem::is_native_s3(
+            "s3",
+            &conf(Some("https://minio.example:9000"))
+        ));
+        assert!(!OpendalFileSystem::is_native_s3("oss", &conf(None)));
+    }
+}
+
+#[cfg(test)]
+mod deferred_create_tests {
+    use super::*;
+    use curvine_fs_api::{FileSystem, Writer};
+    use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+
+    fn fs_for(dir: &std::path::Path) -> OpendalFileSystem {
+        let operator = Operator::new(Fs::default().root(&dir.to_string_lossy()))
+            .unwrap()
+            .finish();
+        OpendalFileSystem {
+            operator,
+            scheme: "file".to_string(),
+            bucket_or_container: String::new(),
+            read_chunk_size: OpendalConf::DEFAULT_READ_CHUNK_SIZE,
+            read_concurrent: OpendalConf::DEFAULT_READ_CONCURRENT,
+            operation_timeout: Duration::from_secs(30),
+            list_idle_timeout: Duration::from_secs(30),
+            commit_timeout: Duration::from_secs(30),
+            native_conditional_write: false,
+        }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `open(2)` must not touch the object.
+    ///
+    /// The kernel holds the parent directory's `i_rwsem` across `->create`, so a
+    /// round trip there serialises every create in that directory. The
+    /// create/truncate work therefore has to land at close, not at open.
+    #[test]
+    fn open_defers_object_work_until_close() {
+        let rt = AsyncRuntime::single();
+        rt.block_on(async {
+            let dir = temp_dir("cv-opendal-deferred");
+            let fs = fs_for(&dir);
+
+            let existing = dir.join("existing.bin");
+            std::fs::write(&existing, b"abc").unwrap();
+            let path = Path::new("file:///existing.bin").unwrap();
+            let mut writer = fs
+                .open_for_write(
+                    &path,
+                    OpenFlags::new_write_only()
+                        .set_create(true)
+                        .set_truncate(true),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read(&existing).unwrap(),
+                b"abc",
+                "O_TRUNC must not empty the object at open"
+            );
+            writer.complete().await.unwrap();
+            assert_eq!(
+                std::fs::read(&existing).unwrap(),
+                b"",
+                "the deferred truncation must land at close"
+            );
+
+            let fresh = dir.join("fresh.bin");
+            let path = Path::new("file:///fresh.bin").unwrap();
+            let mut writer = fs
+                .open_for_write(&path, OpenFlags::new_write_only().set_create(true))
+                .await
+                .unwrap();
+            assert!(
+                !fresh.exists(),
+                "O_CREAT must not create the object at open"
+            );
+            writer.complete().await.unwrap();
+            assert_eq!(std::fs::read(&fresh).unwrap(), b"");
+
+            std::fs::remove_dir_all(&dir).unwrap();
         });
     }
 }

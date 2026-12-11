@@ -77,6 +77,20 @@ impl FileHandle {
         }
     }
 
+    /// True when this handle writes through an object-store backend.
+    pub fn writer_is_ufs(&self) -> bool {
+        match self {
+            FileHandle::Backend(h) => h.writer_is_ufs(),
+        }
+    }
+
+    /// Bytes, mtime and whether anything was written, if this handle writes.
+    pub fn writer_progress(&self) -> Option<crate::fs::fuse_writer::WriterProgress> {
+        match self {
+            FileHandle::Backend(h) => h.writer_progress(),
+        }
+    }
+
     /// True when this handle can satisfy write-related side effects (backend writer).
     pub fn has_writer(&self) -> bool {
         match self {
