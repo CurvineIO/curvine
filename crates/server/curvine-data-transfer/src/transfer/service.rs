@@ -1327,7 +1327,7 @@ pub fn encode_transfer_command(command: &TransferCommand) -> FsResult<Vec<u8>> {
     Ok(SerdeUtils::serialize_json(command)?)
 }
 
-fn decode_transfer_command(bytes: &[u8]) -> FsResult<TransferCommand> {
+pub(crate) fn decode_transfer_command(bytes: &[u8]) -> FsResult<TransferCommand> {
     serde_json::from_slice(bytes).map_err(|_| FsError::common("Invalid transfer command payload"))
 }
 
