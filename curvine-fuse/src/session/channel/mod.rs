@@ -118,6 +118,19 @@ impl MetaTaskTracker {
     }
 }
 
+impl Drop for MetaTaskTracker {
+    fn drop(&mut self) {
+        // A dropped JoinHandle only detaches its task. The receiver can be
+        // aborted by the supervisor (`abort_all`), so its trailing `shutdown`
+        // never runs; abort here so tracked tasks cannot outlive the receiver
+        // and keep the task queue open. Joining is left to `shutdown`, which
+        // a Drop cannot await.
+        for handle in self.lock().iter() {
+            handle.abort();
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum SplicePipeSetupError {
     Capacity(IOError),
@@ -296,6 +309,41 @@ mod tests {
     async fn tracker_shutdown_without_tasks_is_noop() {
         let tracker = MetaTaskTracker::default();
         assert_eq!(tracker.shutdown(Duration::from_secs(1)).await, 0);
+    }
+
+    // `shutdown` only runs when the receiver task ends normally. When the
+    // supervisor aborts the receiver, dropping the tracker must still cancel
+    // in-flight tasks: a dropped JoinHandle alone only detaches them, and a
+    // detached task keeps its producer clone of the task queue.
+    #[tokio::test]
+    async fn dropping_the_tracker_cancels_in_flight_tasks() {
+        struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let tracker = MetaTaskTracker::default();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _notify = NotifyOnDrop(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+        tracker.track(handle);
+
+        drop(tracker);
+
+        tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("dropping the tracker must cancel the in-flight task")
+            .expect("the task future must be dropped, not detached");
     }
 
     #[test]
