@@ -25,6 +25,7 @@
 
 use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path, Reader, Writer};
+use curvine_model::FileAllocOpts;
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_ufs_api::OpendalConf;
 use curvine_ufs_opendal::OpendalFileSystem;
@@ -654,4 +655,49 @@ fn rename_copy_is_bounded_by_commit_timeout() {
         assert_bounded_timeout(start, err);
     });
     assert_stalled_at(&stalled, "PUT");
+}
+
+#[test]
+fn failed_resize_on_existing_s3_object_returns_unsupported_without_writing() {
+    let (fs, log) = scripted_fs(answer_open_setup);
+    let path = Path::new("s3://bucket/object.bin").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        let mut writer = fs
+            .create(&path, true)
+            .await
+            .expect("create(overwrite=true) must pass on an existing S3 object");
+        writer
+            .write(b"pending S3 bytes")
+            .await
+            .expect("small S3 write stays buffered locally");
+
+        let err = writer
+            .resize(FileAllocOpts::with_truncate(100))
+            .await
+            .expect_err("S3 writer resize must be rejected as unsupported");
+        assert!(
+            matches!(err, FsError::Unsupported(_)),
+            "expected Unsupported (ENOSYS) instead of Common/EIO, got: {:?}",
+            err
+        );
+
+        writer.cancel().await.expect("cancel after failed resize");
+    });
+
+    let seen = log.seen();
+    assert!(
+        !seen
+            .iter()
+            .any(|r| r.starts_with("PUT") || r.starts_with("POST")),
+        "failed resize + cancel must not overwrite existing S3 object, requests: {:?}",
+        seen
+    );
+    let stalled = log.stalled.lock().unwrap();
+    assert!(
+        stalled.is_empty(),
+        "no request should have stalled: {:?}",
+        *stalled
+    );
 }
