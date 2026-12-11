@@ -1240,7 +1240,9 @@ impl MasterReplicationManager {
 
         let now_ms = self.monotonic_millis();
         if metadata_result.is_err() || !success {
-            if snapshot.attempt.drain_epoch().is_some() {
+            // Like the admission path above: the metric is drain-only, so a
+            // Move attempt (also fenced by an epoch) must not count here.
+            if snapshot.attempt.reason.drain().is_some() {
                 self.metrics.decommission_failed_total.inc();
             }
             // Reconciliation rechecks destination evidence before retrying metadata.
