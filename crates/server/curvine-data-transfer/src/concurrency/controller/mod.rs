@@ -313,7 +313,8 @@ impl State {
     /// bound on the ramp, the hold, the connection cap, and the wait for
     /// the cluster to drain to the cut. They were measured on workers that
     /// are no longer in the ledger, and a ramp that stopped at that bound
-    /// would be the wait again.
+    /// would be the wait again. The retried requests counted towards the
+    /// next cut were theirs as well.
     fn start_over(&mut self) {
         self.target = self.conf.min_bytes;
         self.prober.restart();
@@ -321,6 +322,7 @@ impl State {
         self.conn_backoff = None;
         self.hold_windows = 0;
         self.settling = None;
+        self.forget_congestion_sample();
     }
 
     /// Whether enough time has passed since the quotas were last recomputed;

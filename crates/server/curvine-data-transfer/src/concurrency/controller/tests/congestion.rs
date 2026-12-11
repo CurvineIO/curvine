@@ -109,6 +109,39 @@ fn retried_requests_of_a_minute_ago_are_not_counted() {
     assert_eq!(controller.snapshot(now).congestion_cuts, 1);
 }
 
+/// Nine retried requests wait in the sample of a controller that then
+/// loses its worker for longer than a quota lasts and is found again by a
+/// worker of another controller. It starts over, and one retried request
+/// after that is the first, not the tenth.
+#[test]
+fn retried_requests_from_before_a_controller_started_over_are_not_counted() {
+    let slow = |_: i64| 8 * MIB;
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c1", t0);
+    controller.sync(usage(1, 1), t0);
+    let mut worker = Driver::new(t0);
+    worker.retry(9);
+    let now = worker.run(&controller, 1, 0, slow);
+    assert_eq!(controller.snapshot(now).congestion_errors, 9);
+
+    let later = now + Duration::from_secs(6);
+    controller.sync(
+        WorkerUsage {
+            controller_id: "c0".to_string(),
+            quota_bytes: 64 * MIB,
+            ..usage(1, 9_999)
+        },
+        later,
+    );
+    assert_eq!(controller.snapshot(later).phase, "startup");
+    let mut worker = Driver::new(later);
+    worker.retry(1);
+    let now = worker.run(&controller, 1, 0, slow);
+    let snapshot = controller.snapshot(now);
+    assert_eq!(snapshot.congestion_errors, 10);
+    assert_eq!(snapshot.congestion_cuts, 0);
+}
+
 /// The low end of the range is 256 MiB: 64 ranged reads of 4 MiB, which
 /// three tasks of 20 requests are within. Most of their requests fail. The
 /// budget cannot go below its low end, and the connection cap does not go

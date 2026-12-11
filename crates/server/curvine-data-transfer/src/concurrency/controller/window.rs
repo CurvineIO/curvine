@@ -187,7 +187,7 @@ impl State {
         true
     }
 
-    fn forget_congestion_sample(&mut self) {
+    pub(super) fn forget_congestion_sample(&mut self) {
         self.congestion_completed = 0;
         self.congestion_tasks = 0;
         self.congestion_new_errors = 0;
