@@ -13,11 +13,12 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -33,8 +34,8 @@ use curvine_error::{FsError, FsResult};
 use curvine_fault::FaultHttpControl;
 use curvine_model::{
     is_sensitive_config_key, AccessMode, FileBlocks, FileStatus, FilesystemInfo, FreeResult,
-    ListOptions, MountInfo, MountOptions, Provider, StorageType, UfsReplayStatus, WorkerInfo,
-    WriteType,
+    ListOptions, MountInfo, MountOptions, Provider, StorageType, UfsReplayStatus,
+    UfsReplayUnskipResult, WorkerInfo, WriteType,
 };
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::raft::storage::RocksLogStorage;
@@ -45,6 +46,7 @@ use curvine_web::router::RouterHandler;
 use futures::future::BoxFuture;
 
 use crate::master::fs::{DeleteMode, MasterFilesystem, SessionSummary};
+use crate::master::journal::UfsReplayControl;
 use crate::master::meta::parse_glob_pattern;
 use crate::master::mount::{normalize_cv_path, MountManager};
 use crate::master::MasterMetrics;
@@ -519,6 +521,7 @@ fn is_web_mutation(method: &Method, path: &str) -> bool {
                     | "/api/mount"
                     | "/api/umount"
                     | "/api/journal/ufs-replay/skip"
+                    | "/api/journal/ufs-replay/unskip"
             ))
 }
 
@@ -603,6 +606,10 @@ async fn forward_mutation_to_leader(
             return (StatusCode::BAD_REQUEST, format!("invalid method: {err}")).into_response()
         }
     };
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0);
     let headers = req.headers().clone();
     let body = match to_bytes(req.into_body(), 2 * 1024 * 1024).await {
         Ok(body) => body,
@@ -626,6 +633,11 @@ async fn forward_mutation_to_leader(
         if let Ok(value) = value.to_str() {
             outbound = outbound.header(name.as_str(), value);
         }
+    }
+    // The active master sees this standby as the peer. Hand it the address
+    // the request came from, after whatever chain the request already claims.
+    if let Some(peer) = peer {
+        outbound = outbound.header(FORWARDED_FOR, peer.ip().to_string());
     }
     let upstream = match outbound.send().await {
         Ok(response) => response,
@@ -1060,22 +1072,111 @@ async fn ufs_replay_status(
     Ok(Json(instance.fs.ufs_replay_status()?))
 }
 
+const FORWARDED_FOR: &str = "x-forwarded-for";
+
+/// Who sent a web request, for the master log: the peer address and, when a
+/// standby forwarded the request, the chain it reported. This port has no
+/// authentication, so the chain is a claim; it is recorded bounded and next
+/// to the peer address, never instead of it.
+fn web_origin(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
+    let peer = peer.map_or_else(|| "unknown".to_string(), |addr| addr.to_string());
+    let chain: Vec<&str> = headers
+        .get_all(FORWARDED_FOR)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    if chain.is_empty() {
+        return format!("http {}", peer);
+    }
+    let chain: String = chain.join(", ").chars().take(128).collect();
+    format!("http {} (forwarded for {})", peer, chain)
+}
+
+impl MasterRouterHandler {
+    /// `MasterHandler` audits every RPC. The web routes that register or
+    /// withdraw a skip leave the same record under the same switch, so the
+    /// audit trail names who gave up an entry whichever way the request came.
+    fn audit_ufs_replay(&self, cmd: &str, ok: bool, peer: Option<SocketAddr>, src: String) {
+        if !self.conf.master.audit_logging_enabled {
+            return;
+        }
+        let ip = peer.map(|addr| addr.ip().to_string()).unwrap_or_default();
+        log::info!(
+            target: "audit",
+            "cmd={} ok={} ip={} src={} via=http dst=",
+            cmd, ok, ip, src
+        );
+    }
+}
+
 /// Body of `POST /api/journal/ufs-replay/skip`: the journal indexes the
-/// replayer must step over. Their UFS effects are not performed, and the
-/// registration is lost when the active master changes.
+/// replayer must step over, whose UFS effects are then not performed. Without
+/// `force` only the entry the replayer is failing on is accepted.
 #[derive(Deserialize)]
 struct UfsReplaySkipRequest {
     indexes: Vec<u64>,
+    #[serde(default)]
+    force: bool,
 }
 
 async fn ufs_replay_skip(
     Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     Json(req): Json<UfsReplaySkipRequest>,
 ) -> FsResult<Json<Value>> {
     instance.check_write_allowed()?;
-    let status = instance.fs.ufs_replay_skip(&req.indexes)?;
+    let peer = peer.map(|info| info.0);
+    let result = instance
+        .fs
+        .ufs_replay_skip(&req.indexes, req.force, &web_origin(peer, &headers));
+    instance.audit_ufs_replay(
+        "UfsReplaySkip",
+        result.is_ok(),
+        peer,
+        format!(
+            "ufs-replay-skip force={} {}",
+            req.force,
+            UfsReplayControl::audit_indexes(&req.indexes)
+        ),
+    );
+    let result = result?;
     // "registered", not "skipped": the replayer steps over them later.
-    Ok(Json(json!({ "registered": req.indexes, "status": status })))
+    Ok(Json(json!({
+        "registered": req.indexes,
+        "entries": result.entries,
+        "status": result.status,
+    })))
+}
+
+/// Body of `POST /api/journal/ufs-replay/unskip`: the journal indexes whose
+/// skip registration is withdrawn.
+#[derive(Deserialize)]
+struct UfsReplayUnskipRequest {
+    indexes: Vec<u64>,
+}
+
+async fn ufs_replay_unskip(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(req): Json<UfsReplayUnskipRequest>,
+) -> FsResult<Json<UfsReplayUnskipResult>> {
+    instance.check_write_allowed()?;
+    let peer = peer.map(|info| info.0);
+    let result = instance
+        .fs
+        .ufs_replay_unskip(&req.indexes, &web_origin(peer, &headers));
+    instance.audit_ufs_replay(
+        "UfsReplayUnskip",
+        result.is_ok(),
+        peer,
+        format!(
+            "ufs-replay-unskip {}",
+            UfsReplayControl::audit_indexes(&req.indexes)
+        ),
+    );
+    Ok(Json(result?))
 }
 
 impl RouterHandler for MasterRouterHandler {
@@ -1150,6 +1251,7 @@ impl RouterHandler for MasterRouterHandler {
             .route("/api/umount", post(umount))
             .route("/api/journal/ufs-replay", get(ufs_replay_status))
             .route("/api/journal/ufs-replay/skip", post(ufs_replay_skip))
+            .route("/api/journal/ufs-replay/unskip", post(ufs_replay_unskip))
             .layer(middleware::from_fn_with_state(
                 instance.clone(),
                 forward_mutation_to_leader,
@@ -1391,6 +1493,11 @@ worker_num{tag=\"lost\"} 1
                 "/api/journal/ufs-replay/skip",
                 r#"{"indexes":[1]}"#,
             ),
+            (
+                Method::POST,
+                "/api/journal/ufs-replay/unskip",
+                r#"{"indexes":[1]}"#,
+            ),
         ] {
             let response = router
                 .clone()
@@ -1481,6 +1588,8 @@ worker_num{tag=\"lost\"} 1
         let rt = Runtime::single();
         const STATUS: &str = "/api/journal/ufs-replay";
         const SKIP: &str = "/api/journal/ufs-replay/skip";
+        const UNSKIP: &str = "/api/journal/ufs-replay/unskip";
+        const FORCED: &str = r#"{"indexes":[1],"force":true}"#;
 
         // One committed entry stays owed, (ufs_applied, applied] = (0, 1]: the
         // replayer is retired first, or it would consume the entry mid-test.
@@ -1509,7 +1618,7 @@ worker_num{tag=\"lost\"} 1
 
         // A replayer that is not leading would drop the skip, so it refuses it.
         js.journal_loader().ufs_loader().set_leader(false);
-        let (code, rep) = rt.block_on(json_call(&router, Method::POST, SKIP, r#"{"indexes":[1]}"#));
+        let (code, rep) = rt.block_on(json_call(&router, Method::POST, SKIP, FORCED));
         assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{rep}");
         assert!(
             rep["message"].as_str().unwrap().contains("not running"),
@@ -1517,7 +1626,8 @@ worker_num{tag=\"lost\"} 1
         );
 
         js.journal_loader().ufs_loader().set_leader(true);
-        let (code, rep) = rt.block_on(json_call(&router, Method::POST, SKIP, r#"{"indexes":[2]}"#));
+        let out_of_range = r#"{"indexes":[2],"force":true}"#;
+        let (code, rep) = rt.block_on(json_call(&router, Method::POST, SKIP, out_of_range));
         assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{rep}");
         assert!(
             rep["message"]
@@ -1527,9 +1637,23 @@ worker_num{tag=\"lost\"} 1
             "{rep}"
         );
 
+        // A body without `force` is the guarded skip: entry 1 is owed but the
+        // replayer is not failing on it, so naming it is refused.
         let (code, rep) = rt.block_on(json_call(&router, Method::POST, SKIP, r#"{"indexes":[1]}"#));
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{rep}");
+        assert!(
+            rep["message"]
+                .as_str()
+                .unwrap()
+                .contains("not failing on any entry"),
+            "{rep}"
+        );
+
+        let (code, rep) = rt.block_on(json_call(&router, Method::POST, SKIP, FORCED));
         assert_eq!(code, StatusCode::OK, "{rep}");
         assert_eq!(rep["registered"], json!([1]));
+        // The entry carries no UFS operation, and the answer says so.
+        assert_eq!(rep["entries"], json!([{ "index": 1, "ops": [] }]));
         assert_eq!(rep["status"]["skip_indexes"], json!([1]));
 
         let (code, status) = rt.block_on(json_call(&router, Method::GET, STATUS, ""));
@@ -1537,19 +1661,58 @@ worker_num{tag=\"lost\"} 1
         assert_eq!(status["is_leader"], true);
         assert_eq!(status["skip_indexes"], json!([1]));
 
+        let both = r#"{"indexes":[1,5]}"#;
+        let (code, rep) = rt.block_on(json_call(&router, Method::POST, UNSKIP, both));
+        assert_eq!(code, StatusCode::OK, "{rep}");
+        assert_eq!(rep["withdrawn"], json!([1]));
+        assert_eq!(rep["not_registered"], json!([5]));
+        assert_eq!(rep["status"]["skip_indexes"], json!([]));
+        assert_eq!(rep["status"]["ufs_applied"], 0);
+
         drop(router);
         drop(handler);
         js.shutdown();
     }
 
     #[test]
-    fn ufs_replay_skip_is_a_web_mutation() {
+    fn ufs_replay_skip_and_unskip_are_web_mutations() {
         // The predicate drives both the 403 gate and the standby forwarding.
-        assert!(is_web_mutation(
-            &Method::POST,
-            "/api/journal/ufs-replay/skip"
-        ));
+        for path in [
+            "/api/journal/ufs-replay/skip",
+            "/api/journal/ufs-replay/unskip",
+        ] {
+            assert!(is_web_mutation(&Method::POST, path), "{path}");
+        }
         assert!(!is_web_mutation(&Method::GET, "/api/journal/ufs-replay"));
+    }
+
+    #[test]
+    fn web_origin_names_the_peer_and_bounds_the_forwarded_chain() {
+        let peer: SocketAddr = "10.0.0.9:4242".parse().unwrap();
+        assert_eq!(web_origin(None, &HeaderMap::new()), "http unknown");
+        assert_eq!(
+            web_origin(Some(peer), &HeaderMap::new()),
+            "http 10.0.0.9:4242"
+        );
+
+        // A standby appends its own header to whatever the request claimed.
+        let mut headers = HeaderMap::new();
+        headers.append(FORWARDED_FOR, HeaderValue::from_static("10.0.0.7"));
+        headers.append(FORWARDED_FOR, HeaderValue::from_static("10.0.0.8"));
+        assert_eq!(
+            web_origin(Some(peer), &headers),
+            "http 10.0.0.9:4242 (forwarded for 10.0.0.7, 10.0.0.8)"
+        );
+
+        // The chain is caller-controlled; it must not grow the log line.
+        let mut headers = HeaderMap::new();
+        headers.append(
+            FORWARDED_FOR,
+            HeaderValue::from_str(&"x".repeat(4096)).unwrap(),
+        );
+        let origin = web_origin(Some(peer), &headers);
+        assert!(origin.starts_with("http 10.0.0.9:4242 (forwarded for x"));
+        assert!(origin.len() < 200, "{}", origin.len());
     }
 
     #[tokio::test]

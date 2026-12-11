@@ -12,16 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Wire contract of the UFS replay status messages.
+//! Wire contract of the UFS replay messages.
 //!
 //! The first revision of these messages declared the always-set fields
 //! `required`, and a master or client built from it has to keep working against
 //! this one. The tags and types are the same and both sides always send those
 //! fields, so the two schemas must produce and accept the same bytes.
+//!
+//! The skip request later gained `force` and the skip response `entries`. A
+//! master and a client on either side of that change must still read each
+//! other, which the mirrors of the previous skip messages below pin down.
 
 use curvine_proto::{
-    UfsReplayFailingProto, UfsReplayOpProto, UfsReplaySkipResponse, UfsReplayStatusProto,
-    UfsReplayStatusResponse,
+    UfsReplayEntryProto, UfsReplayFailingProto, UfsReplayOpProto, UfsReplaySkipRequest,
+    UfsReplaySkipResponse, UfsReplayStatusProto, UfsReplayStatusResponse, UfsReplayUnskipRequest,
+    UfsReplayUnskipResponse,
 };
 use prost::Message;
 
@@ -187,8 +192,10 @@ fn a_client_with_the_required_schema_reads_this_master() {
         let status = UfsReplayStatusResponse {
             status: Some(optional.clone()),
         };
+        // `entries` came later and is covered by its own tests below.
         let skip = UfsReplaySkipResponse {
             status: Some(optional),
+            entries: vec![],
         };
         for bytes in [status.encode_to_vec(), skip.encode_to_vec()] {
             assert_eq!(
@@ -238,4 +245,120 @@ fn an_absent_field_reaches_the_receiver_as_absent() {
     );
     let op = UfsReplayOpProto::decode(&[][..]).unwrap();
     assert_eq!((op.kind, op.path), (None, None));
+}
+
+/// The skip request as first released: no `force`.
+#[derive(Clone, PartialEq, Message)]
+struct PrevUfsReplaySkipRequest {
+    #[prost(uint64, repeated, packed = "false", tag = "1")]
+    indexes: Vec<u64>,
+}
+
+/// The skip response as first released: the status and nothing else.
+#[derive(Clone, PartialEq, Message)]
+struct PrevUfsReplaySkipResponse {
+    #[prost(message, optional, tag = "1")]
+    status: Option<UfsReplayStatusProto>,
+}
+
+#[test]
+fn a_skip_request_from_the_previous_client_arrives_without_force() {
+    let bytes = PrevUfsReplaySkipRequest {
+        indexes: vec![1042, 1043],
+    }
+    .encode_to_vec();
+
+    // The master has to tell "not sent" from "sent as false or true": absent
+    // is what it maps to the guarded skip.
+    let req = UfsReplaySkipRequest::decode(bytes.as_slice()).unwrap();
+    assert_eq!(req.indexes, vec![1042, 1043]);
+    assert_eq!(req.force, None);
+
+    // And a request that leaves `force` out is byte-identical to the previous
+    // client's, so nothing else about it can differ on the wire.
+    let unset = UfsReplaySkipRequest {
+        indexes: vec![1042, 1043],
+        force: None,
+    };
+    assert_eq!(unset.encode_to_vec(), bytes);
+}
+
+#[test]
+fn the_previous_master_reads_the_indexes_of_a_forced_skip_request() {
+    for force in [Some(true), Some(false)] {
+        let bytes = UfsReplaySkipRequest {
+            indexes: vec![7],
+            force,
+        }
+        .encode_to_vec();
+
+        // It drops the flag it does not know, which is why the CLI checks the
+        // failing index itself before it sends an unforced request.
+        let req = PrevUfsReplaySkipRequest::decode(bytes.as_slice()).unwrap();
+        assert_eq!(req.indexes, vec![7]);
+    }
+}
+
+#[test]
+fn the_skip_response_reads_the_same_with_and_without_entries() {
+    let (_, status) = cases().remove(0);
+    let entries = vec![
+        UfsReplayEntryProto {
+            index: Some(42),
+            ops: vec![UfsReplayOpProto {
+                kind: Some("rename".to_string()),
+                path: Some("/mnt/a".to_string()),
+                dst: Some("/mnt/b".to_string()),
+            }],
+            error: None,
+        },
+        UfsReplayEntryProto {
+            index: Some(43),
+            ops: vec![],
+            error: Some("cannot decode journal entry 43".to_string()),
+        },
+    ];
+
+    // This master, the previous client: the status is intact and the entries
+    // it does not know are skipped.
+    let bytes = UfsReplaySkipResponse {
+        status: Some(status.clone()),
+        entries: entries.clone(),
+    }
+    .encode_to_vec();
+    let prev = PrevUfsReplaySkipResponse::decode(bytes.as_slice()).unwrap();
+    assert_eq!(prev.status, Some(status.clone()));
+    let this = UfsReplaySkipResponse::decode(bytes.as_slice()).unwrap();
+    assert_eq!(this.entries, entries);
+
+    // The previous master, this client: the same status and no entries.
+    let bytes = PrevUfsReplaySkipResponse {
+        status: Some(status.clone()),
+    }
+    .encode_to_vec();
+    let this = UfsReplaySkipResponse::decode(bytes.as_slice()).unwrap();
+    assert_eq!(this.status, Some(status));
+    assert!(this.entries.is_empty());
+}
+
+#[test]
+fn an_absent_field_of_the_newer_messages_reaches_the_receiver_as_absent() {
+    let entry = UfsReplayEntryProto::decode(&[][..]).unwrap();
+    assert_eq!((entry.index, entry.error), (None, None));
+    assert!(entry.ops.is_empty());
+
+    let unskip = UfsReplayUnskipResponse::decode(&[][..]).unwrap();
+    assert_eq!(unskip.status, None);
+    assert!(unskip.withdrawn.is_empty() && unskip.not_registered.is_empty());
+
+    // The two index lists of an unskip response must not be swapped.
+    let bytes = UfsReplayUnskipResponse {
+        status: None,
+        withdrawn: vec![1],
+        not_registered: vec![2, 3],
+    }
+    .encode_to_vec();
+    assert_eq!(bytes, [0x10, 1, 0x18, 2, 0x18, 3]);
+    let req = UfsReplayUnskipRequest { indexes: vec![5] }.encode_to_vec();
+    assert_eq!(req, [0x08, 5]);
 }

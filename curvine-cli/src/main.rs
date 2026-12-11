@@ -334,6 +334,19 @@ mod tests {
             CurvineArgs::try_parse_from(["curvine", "ufs-replay", "skip"]).is_err(),
             "skip needs at least one index"
         );
+
+        for args in [
+            vec!["curvine", "ufs-replay", "skip", "--any", "12", "13"],
+            vec!["curvine", "ufs-replay", "unskip", "12", "13"],
+        ] {
+            let parsed = CurvineArgs::try_parse_from(&args)
+                .unwrap_or_else(|e| panic!("{:?} should parse: {}", args, e));
+            assert!(matches!(parsed.command, Some(Commands::UfsReplay(_))));
+        }
+        assert!(
+            CurvineArgs::try_parse_from(["curvine", "ufs-replay", "unskip"]).is_err(),
+            "unskip needs at least one index"
+        );
     }
 
     #[test]

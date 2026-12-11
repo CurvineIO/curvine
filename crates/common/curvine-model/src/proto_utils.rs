@@ -922,15 +922,7 @@ impl ProtoUtils {
                 failures: Some(failing.failures),
                 failing_for_ms: Some(failing.failing_for_ms),
                 error: Some(failing.error),
-                ops: failing
-                    .ops
-                    .into_iter()
-                    .map(|op| UfsReplayOpProto {
-                        kind: Some(op.kind),
-                        path: Some(op.path),
-                        dst: op.dst,
-                    })
-                    .collect(),
+                ops: Self::ufs_replay_ops_to_pb(failing.ops),
             }),
         }
     }
@@ -957,17 +949,11 @@ impl ProtoUtils {
                     "status.failing.failing_for_ms",
                 )?,
                 error: Self::ufs_replay_field(failing.error, "status.failing.error")?,
-                ops: failing
-                    .ops
-                    .into_iter()
-                    .map(|op| {
-                        Ok(UfsReplayOp {
-                            kind: Self::ufs_replay_field(op.kind, "status.failing.ops.kind")?,
-                            path: Self::ufs_replay_field(op.path, "status.failing.ops.path")?,
-                            dst: op.dst,
-                        })
-                    })
-                    .collect::<FsResult<Vec<_>>>()?,
+                ops: Self::ufs_replay_ops_from_pb(
+                    failing.ops,
+                    "status.failing.ops.kind",
+                    "status.failing.ops.path",
+                )?,
             }),
         };
         Ok(UfsReplayStatus {
@@ -978,6 +964,94 @@ impl ProtoUtils {
             is_leader: Self::ufs_replay_field(status.is_leader, "status.is_leader")?,
             skip_indexes: status.skip_indexes,
             failing,
+        })
+    }
+
+    fn ufs_replay_ops_to_pb(ops: Vec<UfsReplayOp>) -> Vec<UfsReplayOpProto> {
+        ops.into_iter()
+            .map(|op| UfsReplayOpProto {
+                kind: Some(op.kind),
+                path: Some(op.path),
+                dst: op.dst,
+            })
+            .collect()
+    }
+
+    fn ufs_replay_ops_from_pb(
+        ops: Vec<UfsReplayOpProto>,
+        kind_field: &str,
+        path_field: &str,
+    ) -> FsResult<Vec<UfsReplayOp>> {
+        ops.into_iter()
+            .map(|op| {
+                Ok(UfsReplayOp {
+                    kind: Self::ufs_replay_field(op.kind, kind_field)?,
+                    path: Self::ufs_replay_field(op.path, path_field)?,
+                    dst: op.dst,
+                })
+            })
+            .collect()
+    }
+
+    pub fn ufs_replay_skip_result_to_pb(result: UfsReplaySkipResult) -> UfsReplaySkipResponse {
+        UfsReplaySkipResponse {
+            status: Some(Self::ufs_replay_status_to_pb(result.status)),
+            entries: result
+                .entries
+                .into_iter()
+                .map(|entry| UfsReplayEntryProto {
+                    index: Some(entry.index),
+                    ops: Self::ufs_replay_ops_to_pb(entry.ops),
+                    error: entry.error,
+                })
+                .collect(),
+        }
+    }
+
+    /// Reads a skip response. `entries` is `repeated`, so a master that
+    /// predates the field yields an empty list; an entry that is present has
+    /// to carry its index and complete ops, like the status.
+    pub fn ufs_replay_skip_result_from_pb(
+        rep: UfsReplaySkipResponse,
+    ) -> FsResult<UfsReplaySkipResult> {
+        let entries = rep
+            .entries
+            .into_iter()
+            .map(|entry| {
+                Ok(UfsReplayEntry {
+                    index: Self::ufs_replay_field(entry.index, "entries.index")?,
+                    ops: Self::ufs_replay_ops_from_pb(
+                        entry.ops,
+                        "entries.ops.kind",
+                        "entries.ops.path",
+                    )?,
+                    error: entry.error,
+                })
+            })
+            .collect::<FsResult<Vec<_>>>()?;
+        Ok(UfsReplaySkipResult {
+            status: Self::ufs_replay_status_from_pb(rep.status)?,
+            entries,
+        })
+    }
+
+    pub fn ufs_replay_unskip_result_to_pb(
+        result: UfsReplayUnskipResult,
+    ) -> UfsReplayUnskipResponse {
+        UfsReplayUnskipResponse {
+            status: Some(Self::ufs_replay_status_to_pb(result.status)),
+            withdrawn: result.withdrawn,
+            not_registered: result.not_registered,
+        }
+    }
+
+    pub fn ufs_replay_unskip_result_from_pb(
+        rep: UfsReplayUnskipResponse,
+    ) -> FsResult<UfsReplayUnskipResult> {
+        Ok(UfsReplayUnskipResult {
+            status: Self::ufs_replay_status_from_pb(rep.status)?,
+            withdrawn: rep.withdrawn,
+            not_registered: rep.not_registered,
         })
     }
 
@@ -1089,8 +1163,8 @@ mod tests {
     };
     use crate::utils::ProtoUtils;
     use crate::{
-        TransferKind, TransferWorkerCapabilities, UfsReplayFailing, UfsReplayOp, UfsReplayStatus,
-        WorkerInfo,
+        TransferKind, TransferWorkerCapabilities, UfsReplayEntry, UfsReplayFailing, UfsReplayOp,
+        UfsReplaySkipResult, UfsReplayStatus, UfsReplayUnskipResult, WorkerInfo,
     };
     use curvine_sys::version::ComponentVersion;
     use prost::Message;
@@ -1634,6 +1708,116 @@ mod tests {
         }
 
         let err = ProtoUtils::ufs_replay_status_from_pb(None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("field `status` is missing"), "{}", err);
+    }
+
+    fn sample_ufs_replay_skip_result() -> UfsReplaySkipResult {
+        UfsReplaySkipResult {
+            status: sample_ufs_replay_status(),
+            entries: vec![
+                UfsReplayEntry {
+                    index: 42,
+                    ops: vec![
+                        UfsReplayOp {
+                            kind: "delete".to_string(),
+                            path: "/mnt/a".to_string(),
+                            dst: None,
+                        },
+                        UfsReplayOp {
+                            kind: "rename".to_string(),
+                            path: "/mnt/b".to_string(),
+                            dst: Some("/mnt/c".to_string()),
+                        },
+                    ],
+                    error: None,
+                },
+                UfsReplayEntry {
+                    index: 43,
+                    ops: vec![],
+                    error: Some("cannot decode journal entry 43".to_string()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn ufs_replay_skip_result_round_trip_keeps_the_entries_and_the_status() {
+        use crate::proto::UfsReplaySkipResponse;
+
+        let result = sample_ufs_replay_skip_result();
+        let pb = ProtoUtils::ufs_replay_skip_result_to_pb(result.clone());
+        assert_eq!(pb.entries[0].index, Some(42));
+        assert_eq!(pb.entries[0].ops[1].dst.as_deref(), Some("/mnt/c"));
+        assert_eq!(pb.entries[1].index, Some(43));
+        assert_eq!(
+            pb.entries[1].error.as_deref(),
+            Some("cannot decode journal entry 43")
+        );
+
+        let decoded = UfsReplaySkipResponse::decode(pb.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            ProtoUtils::ufs_replay_skip_result_from_pb(decoded).unwrap(),
+            result
+        );
+
+        // A master that predates `entries` sends none: still a valid answer.
+        let mut pb = ProtoUtils::ufs_replay_skip_result_to_pb(result.clone());
+        pb.entries.clear();
+        let old = ProtoUtils::ufs_replay_skip_result_from_pb(pb).unwrap();
+        assert_eq!(old.status, result.status);
+        assert!(old.entries.is_empty());
+    }
+
+    #[test]
+    fn ufs_replay_skip_result_rejects_an_entry_with_a_missing_field() {
+        use crate::proto::UfsReplaySkipResponse;
+
+        type Clear = fn(&mut UfsReplaySkipResponse);
+        let cases: [(&str, Clear); 4] = [
+            ("status", |pb| pb.status = None),
+            // The second entry: checking the first one alone must not pass.
+            ("entries.index", |pb| pb.entries[1].index = None),
+            ("entries.ops.kind", |pb| pb.entries[0].ops[1].kind = None),
+            ("entries.ops.path", |pb| pb.entries[0].ops[1].path = None),
+        ];
+        for (field, clear) in cases {
+            let mut pb = ProtoUtils::ufs_replay_skip_result_to_pb(sample_ufs_replay_skip_result());
+            clear(&mut pb);
+            let decoded = UfsReplaySkipResponse::decode(pb.encode_to_vec().as_slice()).unwrap();
+            let err = ProtoUtils::ufs_replay_skip_result_from_pb(decoded)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("field `{}` is missing", field)),
+                "{}: {}",
+                field,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn ufs_replay_unskip_result_round_trip_keeps_the_two_lists_apart() {
+        use crate::proto::UfsReplayUnskipResponse;
+
+        let result = UfsReplayUnskipResult {
+            status: sample_ufs_replay_status(),
+            withdrawn: vec![44],
+            not_registered: vec![41, 60],
+        };
+        let pb = ProtoUtils::ufs_replay_unskip_result_to_pb(result.clone());
+        assert_eq!(pb.withdrawn, vec![44]);
+        assert_eq!(pb.not_registered, vec![41, 60]);
+
+        let decoded = UfsReplayUnskipResponse::decode(pb.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            ProtoUtils::ufs_replay_unskip_result_from_pb(decoded).unwrap(),
+            result
+        );
+
+        let err = ProtoUtils::ufs_replay_unskip_result_from_pb(UfsReplayUnskipResponse::default())
             .unwrap_err()
             .to_string();
         assert!(err.contains("field `status` is missing"), "{}", err);

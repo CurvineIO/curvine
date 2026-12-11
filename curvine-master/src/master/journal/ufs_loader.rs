@@ -25,8 +25,8 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_model::{
-    TransferCommand, TransferKind, TransferState, UfsReplayFailing, UfsReplayOp, UfsReplayStatus,
-    SOURCE_NOT_FOUND_MARKER,
+    TransferCommand, TransferKind, TransferState, UfsReplayEntry, UfsReplayFailing, UfsReplayOp,
+    UfsReplaySkipResult, UfsReplayStatus, UfsReplayUnskipResult, SOURCE_NOT_FOUND_MARKER,
 };
 use curvine_raft::proto::raft::{AppliedIndex, FsmState};
 use curvine_raft::raft::storage::{LogStorage, RocksLogStorage};
@@ -65,9 +65,26 @@ const UFS_STALLED: &str = "stalled";
 const UFS_FAILED: &str = "failed";
 const UFS_SKIPPED: &str = "skipped";
 
-/// Most indexes one skip request may name. A skip gives up UFS effects, so it
-/// is meant for the handful of entries an operator inspected, not for ranges.
-const MAX_SKIP_INDEXES: usize = 1024;
+/// Most indexes one skip or unskip request may name. A skip gives up UFS
+/// effects, so it is meant for the handful of entries an operator inspected,
+/// not for ranges; the bound also caps the journal reads behind one response,
+/// which describes every entry it names.
+const MAX_SKIP_INDEXES: usize = 64;
+
+/// The stable log target of every record an operator may have to collect
+/// later: it is the target the RPC audit trail uses, so it lands in the audit
+/// log file when `master.audit_logging_enabled` routes that target there.
+const AUDIT_TARGET: &str = "audit";
+
+/// Outcome of trying to step over an entry that had a skip registered.
+enum Skip {
+    /// The registration was consumed and the watermark moved; carries the
+    /// watermark when a marker has to be journaled for it.
+    Done(Option<AppliedIndex>),
+    /// The operator withdrew the registration first: the entry is still owed
+    /// and has to be replayed.
+    Withdrawn,
+}
 
 /// The entry the replayer is retrying, kept for the operator status.
 struct FailingEntry {
@@ -88,23 +105,37 @@ struct ReplayState {
 /// Operator handle on the UFS replayer: what it is stuck on, and the escape
 /// hatch that makes it step over an entry without running its UFS effects.
 ///
-/// The skip registry is deliberately in memory only. Replay is leader-local,
-/// so a registration is dropped as soon as this master stops leading and the
-/// operator has to re-issue it on the new leader, which retries the entry
-/// first and may well succeed where this one did not.
+/// The skip registry is deliberately in memory only, and replay is
+/// leader-local: a registration the replayer has not consumed is dropped as
+/// soon as this master stops leading, and the new leader retries that entry
+/// itself. A consumed registration is a different matter. The replayer moved
+/// `ufs_applied` past the entry and journaled that watermark, so no master
+/// ever attempts the entry again, on a leader change or a restart.
 #[derive(Clone)]
 pub struct UfsReplayControl {
     is_leader: Arc<AtomicBool>,
     fsm_state: Arc<Mutex<FsmState>>,
     state: Arc<Mutex<ReplayState>>,
+    // What an entry would do on UFS is read from the journal and, for a
+    // release-writer op, from the namespace. Neither is ever touched while
+    // `state` is locked.
+    log_store: RocksLogStorage,
+    fs_dir: SyncFsDir,
 }
 
 impl UfsReplayControl {
-    fn new(is_leader: Arc<AtomicBool>, fsm_state: Arc<Mutex<FsmState>>) -> Self {
+    fn new(
+        is_leader: Arc<AtomicBool>,
+        fsm_state: Arc<Mutex<FsmState>>,
+        log_store: RocksLogStorage,
+        fs_dir: SyncFsDir,
+    ) -> Self {
         Self {
             is_leader,
             fsm_state,
             state: Default::default(),
+            log_store,
+            fs_dir,
         }
     }
 
@@ -142,56 +173,229 @@ impl UfsReplayControl {
         })
     }
 
-    /// Register journal indexes whose UFS effects the replayer must not run.
-    ///
-    /// Only indexes still owed are accepted, and one bad index rejects the
-    /// whole request: a typo must not silently give up the effects of an entry
-    /// nobody looked at.
-    pub fn skip(&self, indexes: &[u64]) -> FsResult<UfsReplayStatus> {
+    /// The indexes of a request as one bounded audit field. A request is
+    /// audited before it is validated, so an oversized one must not become an
+    /// arbitrarily long line.
+    pub fn audit_indexes(indexes: &[u64]) -> String {
+        const AUDITED_INDEXES: usize = 8;
+        format!(
+            "count={} first={:?}",
+            indexes.len(),
+            &indexes[..indexes.len().min(AUDITED_INDEXES)]
+        )
+    }
+
+    /// The distinct indexes a request names, ascending.
+    fn named_indexes(action: &str, indexes: &[u64]) -> FsResult<BTreeSet<u64>> {
         if indexes.is_empty() {
-            return Err(FsError::invalid_argument(
-                "ufs replay skip: no journal index given",
-            ));
+            return Err(FsError::invalid_argument(format!(
+                "ufs replay {}: no journal index given",
+                action
+            )));
         }
         if indexes.len() > MAX_SKIP_INDEXES {
             return Err(FsError::invalid_argument(format!(
-                "ufs replay skip: {} indexes given, at most {} are accepted per request",
+                "ufs replay {}: {} indexes given, at most {} are accepted per request",
+                action,
                 indexes.len(),
                 MAX_SKIP_INDEXES
             )));
         }
+        Ok(indexes.iter().copied().collect())
+    }
 
+    fn check_leading(&self, action: &str) -> FsResult<()> {
+        if self.is_leader.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        err_box!(
+            "ufs replay {}: the UFS replayer of this master is not running (it is not the \
+             leader, or has not finished taking over); retry on the active master",
+            action
+        )
+    }
+
+    /// Register journal indexes whose UFS effects the replayer must not run.
+    ///
+    /// A skip cannot be undone once the replayer consumed it, so the request
+    /// has to name the entry it means. Without `force` that is the entry the
+    /// replayer is failing on and nothing else: a mistyped index is refused
+    /// instead of giving up the effects of an entry nobody looked at. With
+    /// `force` any index still owed is accepted, which is how an entry ahead
+    /// of the replayer is registered. One bad index rejects the whole request.
+    ///
+    /// The result describes every named entry, so the caller sees what the
+    /// registration gives up while `unskip` can still withdraw it. `origin`
+    /// says who asked and only goes to the log.
+    pub fn skip(
+        &self,
+        indexes: &[u64],
+        force: bool,
+        origin: &str,
+    ) -> FsResult<UfsReplaySkipResult> {
+        let named = Self::named_indexes("skip", indexes)?;
         {
             // Leadership is read under the state lock, so a demotion cannot
             // clear the registry between this check and the insert.
             let mut state = self.state();
-            if !self.is_leader.load(Ordering::Acquire) {
-                return err_box!(
-                    "ufs replay skip: the UFS replayer of this master is not running \
-                     (it is not the leader, or has not finished taking over); retry on \
-                     the active master"
-                );
-            }
+            self.check_leading("skip")?;
             let (from, to) = self.owed_range()?;
-            if let Some(index) = indexes.iter().find(|x| **x <= from || **x > to) {
+            if let Some(index) = named.iter().find(|x| **x <= from || **x > to) {
                 return Err(FsError::invalid_argument(format!(
                     "ufs replay skip: index {} is outside the owed range ({}, {}]",
                     index, from, to
                 )));
             }
-            state.skips.extend(indexes);
+            if !force {
+                let failing = state.failing.as_ref().map(|x| x.index);
+                if let Some(index) = named.iter().find(|x| Some(**x) != failing) {
+                    let reason = match failing {
+                        Some(failing) => format!(
+                            "index {} is not the entry the replayer is failing on ({})",
+                            index, failing
+                        ),
+                        None => format!(
+                            "the replayer is not failing on any entry, so index {} is not stuck",
+                            index
+                        ),
+                    };
+                    return Err(FsError::invalid_argument(format!(
+                        "ufs replay skip: {}; skipping any other owed entry has to be forced \
+                         (`cv ufs-replay skip --any`, or \"force\": true over HTTP)",
+                        reason
+                    )));
+                }
+            }
+            state.skips.extend(&named);
         }
         // The registration is not journaled; this line is the only trace of
         // one that a leader change drops before the replayer consumes it.
         warn!(
-            "ufs replay: skip registered on operator request for entries {:?}",
-            indexes
+            "ufs replay: skip registered on operator request from {} for entries {:?} \
+             (force={})",
+            origin, named, force
         );
-        self.status()
+        let entries = named
+            .iter()
+            .map(|index| self.describe_index(*index))
+            .collect();
+        Ok(UfsReplaySkipResult {
+            status: self.status()?,
+            entries,
+        })
+    }
+
+    /// Withdraw registrations the replayer has not consumed yet.
+    ///
+    /// Consuming a registration and moving the watermark past its entry happen
+    /// under the state lock (`consume_skip`), and so does the removal here.
+    /// An index reported as withdrawn was therefore removed in time and its
+    /// entry is replayed as usual; any other index had no registration left,
+    /// either because the replayer is already past the entry or because it
+    /// was never registered on this leader.
+    pub fn unskip(&self, indexes: &[u64], origin: &str) -> FsResult<UfsReplayUnskipResult> {
+        let named = Self::named_indexes("unskip", indexes)?;
+        let mut withdrawn = Vec::new();
+        let mut not_registered = Vec::new();
+        {
+            let mut state = self.state();
+            self.check_leading("unskip")?;
+            for index in named {
+                if state.skips.remove(&index) {
+                    withdrawn.push(index);
+                } else {
+                    not_registered.push(index);
+                }
+            }
+        }
+        warn!(
+            "ufs replay: skip withdrawn on operator request from {} for entries {:?}; no \
+             registration was left for {:?}",
+            origin, withdrawn, not_registered
+        );
+        Ok(UfsReplayUnskipResult {
+            status: self.status()?,
+            withdrawn,
+            not_registered,
+        })
     }
 
     fn is_registered(&self, index: u64) -> bool {
         self.state().skips.contains(&index)
+    }
+
+    /// Consume the registration of `index` and run `advance`, which moves the
+    /// watermark past the entry, as one step under the state lock. Returns
+    /// false, without advancing, when the registration is gone. A failed
+    /// `advance` leaves the registration in place.
+    ///
+    /// `advance` only takes the `fsm_state` lock, in the order `skip` already
+    /// takes the two.
+    fn consume_skip(
+        &self,
+        index: u64,
+        advance: impl FnOnce() -> CommonResult<()>,
+    ) -> CommonResult<bool> {
+        let mut state = self.state();
+        if !state.skips.contains(&index) {
+            return Ok(false);
+        }
+        advance()?;
+        state.skips.remove(&index);
+        Ok(true)
+    }
+
+    /// What the journal entry at `index` would do on UFS. Reads the journal
+    /// and possibly the namespace: never call it with `state` locked.
+    fn describe_index(&self, index: u64) -> UfsReplayEntry {
+        let described = match self.log_store.scan_entries(index, index + 1) {
+            Ok(entries) if entries.len() == 1 && entries[0].index == index => {
+                self.describe_entry(&entries[0]).map_err(|e| e.to_string())
+            }
+            Ok(_) => Err(format!("journal entry {} is not on disk", index)),
+            Err(e) => Err(format!("reading journal entry {} failed: {}", index, e)),
+        };
+        match described {
+            Ok(ops) => UfsReplayEntry {
+                index,
+                ops,
+                error: None,
+            },
+            Err(error) => UfsReplayEntry {
+                index,
+                ops: Vec::new(),
+                error: Some(error),
+            },
+        }
+    }
+
+    fn describe_entry(&self, entry: &Entry) -> CommonResult<Vec<UfsReplayOp>> {
+        let (_, ops) = UfsLoader::decode_ufs_ops(entry)?;
+        Ok(ops.iter().map(|op| self.describe_op(op)).collect())
+    }
+
+    fn describe_op(&self, op: &JournalEntry) -> UfsReplayOp {
+        let (kind, path, dst) = match op {
+            JournalEntry::Mkdir(e) => ("mkdir", e.path.clone(), None),
+            JournalEntry::CompleteFile(e) => ("complete_file", e.path.clone(), None),
+            JournalEntry::Rename(e) => ("rename", e.src.clone(), Some(e.dst.clone())),
+            JournalEntry::Delete(e) => ("delete", e.path.clone(), None),
+            // The entry only names the inode; show where it lives now.
+            JournalEntry::ReleaseWriter(e) => {
+                let path = self.fs_dir.read().get_inode_path(e.ino);
+                let path = match path.map(Path::from_str) {
+                    Ok(Ok(path)) => path.full_path().to_string(),
+                    _ => format!("inode:{}", e.ino),
+                };
+                ("release_writer", path, None)
+            }
+            _ => ("other", String::new(), None),
+        };
+        UfsReplayOp {
+            kind: kind.to_string(),
+            path,
+            dst,
+        }
     }
 
     fn record_failure(
@@ -339,7 +543,12 @@ impl UfsLoader {
         };
 
         let is_leader = Arc::new(AtomicBool::new(false));
-        let control = UfsReplayControl::new(is_leader.clone(), fsm_state.clone());
+        let control = UfsReplayControl::new(
+            is_leader.clone(),
+            fsm_state.clone(),
+            log_store.clone(),
+            fs_dir.clone(),
+        );
         Ok(Self {
             mount_manager,
             ufs_factory,
@@ -362,8 +571,10 @@ impl UfsLoader {
     pub fn set_leader(&self, is_leader: bool) {
         self.is_leader.store(is_leader, Ordering::Release);
         if !is_leader {
-            // Skips are leader-local: the next leader retries the entry itself
-            // and the operator re-issues the skip there if it still fails.
+            // Unconsumed registrations are leader-local: the next leader
+            // retries those entries itself, and the operator re-issues the
+            // skip there if one still fails. Entries this leader already
+            // stepped over stay skipped, their watermark is journaled.
             self.control.clear_unless_leader();
         }
     }
@@ -633,7 +844,13 @@ impl UfsLoader {
             // A registered skip is honoured before every attempt, so one that
             // arrives while the entry is failing applies on the next retry.
             let attempt = if self.control.is_registered(entry.index) {
-                self.skip_entry(entry)
+                match self.skip_entry(entry) {
+                    Ok(Skip::Done(reached)) => Ok(reached),
+                    // Start over: the entry is owed again, and leadership and
+                    // shutdown are re-read before it is attempted.
+                    Ok(Skip::Withdrawn) => continue,
+                    Err(e) => Err(e),
+                }
             } else {
                 self.replay_entry(entry).await
             };
@@ -662,7 +879,7 @@ impl UfsLoader {
                     let since = *failing_since.get_or_insert_with(Instant::now);
                     self.control
                         .record_failure(entry.index, since, e.to_string(), || {
-                            self.describe_entry(entry)
+                            self.control.describe_entry(entry).unwrap_or_default()
                         });
                     if since.elapsed() >= STALL_AFTER {
                         self.set_stalled(true);
@@ -704,13 +921,18 @@ impl UfsLoader {
 
     /// Advance the watermark past `entry` exactly as a successful replay
     /// would, without running any of its UFS effects.
-    fn skip_entry(&self, entry: &Entry) -> CommonResult<Option<AppliedIndex>> {
+    ///
+    /// The entry is decoded and described first, outside the registry lock.
+    /// The registration is then consumed and the watermark advanced in one
+    /// step, so a withdrawal either comes first and wins (`Skip::Withdrawn`,
+    /// nothing moved) or finds the registration gone and reports that.
+    fn skip_entry(&self, entry: &Entry) -> CommonResult<Skip> {
         let (applied, owes_marker, skipped) = match Self::decode_ufs_ops(entry) {
             Ok((applied, ops)) => {
                 let skipped: Vec<String> = ops
                     .iter()
                     .map(|op| {
-                        let op = self.describe_op(op);
+                        let op = self.control.describe_op(op);
                         match op.dst {
                             Some(dst) => format!("{} {} -> {}", op.kind, op.path, dst),
                             None => format!("{} {}", op.kind, op.path),
@@ -726,7 +948,12 @@ impl UfsLoader {
             Err(e) => (Self::build_applied(entry), true, e.to_string()),
         };
 
-        self.advance(applied.clone())?;
+        if !self
+            .control
+            .consume_skip(entry.index, || self.advance(applied.clone()))?
+        {
+            return Ok(Skip::Withdrawn);
+        }
         self.metrics
             .journal_ufs
             .with_label_values(&[UFS_SKIPPED])
@@ -736,7 +963,14 @@ impl UfsLoader {
              performed: [{}]",
             entry.index, skipped
         );
-        Ok(owes_marker.then_some(applied))
+        // The same record in the audit trail's format, so the entries that
+        // have to be reconciled by hand can be listed after the fact.
+        info!(
+            target: AUDIT_TARGET,
+            "cmd=UfsReplaySkipped ok=true ip= src=ufs-replay-skipped index={} ops=[{}] dst=",
+            entry.index, skipped
+        );
+        Ok(Skip::Done(owes_marker.then_some(applied)))
     }
 
     /// The watermark `entry` advances to, and the ops of it that owe a UFS
@@ -768,36 +1002,6 @@ impl UfsLoader {
             }
         }
         Ok((applied, ops))
-    }
-
-    fn describe_entry(&self, entry: &Entry) -> Vec<UfsReplayOp> {
-        match Self::decode_ufs_ops(entry) {
-            Ok((_, ops)) => ops.iter().map(|op| self.describe_op(op)).collect(),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    fn describe_op(&self, op: &JournalEntry) -> UfsReplayOp {
-        let (kind, path, dst) = match op {
-            JournalEntry::Mkdir(e) => ("mkdir", e.path.clone(), None),
-            JournalEntry::CompleteFile(e) => ("complete_file", e.path.clone(), None),
-            JournalEntry::Rename(e) => ("rename", e.src.clone(), Some(e.dst.clone())),
-            JournalEntry::Delete(e) => ("delete", e.path.clone(), None),
-            // The entry only names the inode; show where it lives now.
-            JournalEntry::ReleaseWriter(e) => {
-                let path = match self.get_real_path(e.ino) {
-                    Ok(path) => path.full_path().to_string(),
-                    Err(_) => format!("inode:{}", e.ino),
-                };
-                ("release_writer", path, None)
-            }
-            _ => ("other", String::new(), None),
-        };
-        UfsReplayOp {
-            kind: kind.to_string(),
-            path,
-            dst,
-        }
     }
 
     fn build_applied(entry: &Entry) -> AppliedIndex {
@@ -1445,7 +1649,7 @@ mod tests {
             "replay is strictly ordered: nothing after the failing entry may run"
         );
 
-        env.ufs.control().skip(&[1])?;
+        env.ufs.control().skip(&[1], false, "test")?;
         wait_for("the replayer to drain past the skipped entry", || {
             env.status().pending == 0
         });
@@ -1481,7 +1685,11 @@ mod tests {
         );
         assert_eq!(env.status().ufs_applied, 0);
 
-        let reached = env.ufs.skip_entry(&entry)?.expect("a mkdir owes a marker");
+        env.ufs.control().skip(&[1], true, "test")?;
+        let Skip::Done(reached) = env.ufs.skip_entry(&entry)? else {
+            panic!("a registered skip must be consumed");
+        };
+        let reached = reached.expect("a mkdir owes a marker");
         assert_eq!((reached.index, reached.term, reached.op_id), (1, 5, 4));
         let state = env.loader.get_fsm_state();
         assert_eq!(state.ufs_applied, reached);
@@ -1495,10 +1703,11 @@ mod tests {
     fn skip_rejects_indexes_outside_the_owed_range() -> FsResult<()> {
         let env = ReplayEnv::new("skip-validation")?;
         let control = env.ufs.control();
-        let rejected = |indexes: &[u64]| control.skip(indexes).unwrap_err().to_string();
+        let rejected =
+            |indexes: &[u64]| control.skip(indexes, true, "test").unwrap_err().to_string();
 
         assert!(rejected(&[]).contains("no journal index given"));
-        assert!(rejected(&vec![1; MAX_SKIP_INDEXES + 1]).contains("at most 1024"));
+        assert!(rejected(&vec![1; MAX_SKIP_INDEXES + 1]).contains("at most 64"));
         assert!(rejected(&[0]).contains("index 0 is outside the owed range (0, 2]"));
         assert!(rejected(&[3]).contains("index 3 is outside the owed range (0, 2]"));
         // One bad index rejects the whole request, the good one included.
@@ -1513,10 +1722,10 @@ mod tests {
         })?;
         assert!(rejected(&[1]).contains("index 1 is outside the owed range (1, 2]"));
 
-        assert_eq!(control.skip(&[2])?.skip_indexes, vec![2]);
+        assert_eq!(control.skip(&[2], true, "test")?.status.skip_indexes, [2]);
         assert_eq!(
-            control.skip(&[2])?.skip_indexes,
-            vec![2],
+            control.skip(&[2, 2], true, "test")?.status.skip_indexes,
+            [2],
             "registering an index twice is a no-op"
         );
 
@@ -1553,7 +1762,7 @@ mod tests {
         );
         assert!(failing.ops.is_empty(), "{:?}", failing.ops);
 
-        env.ufs.control().skip(&[1])?;
+        env.ufs.control().skip(&[1], false, "test")?;
         wait_for("the skip to pass the undecodable entry", || {
             env.status().ufs_applied == 1
         });
@@ -1579,7 +1788,8 @@ mod tests {
         // Unblock index 1, so the replayer reaches index 2 on its own.
         fs::remove_file(env.ufs_root.join("blocked"))?;
         fs::create_dir(env.ufs_root.join("blocked"))?;
-        env.ufs.control().skip(&[2])?;
+        // Index 2 is not failing, so naming it has to be forced.
+        env.ufs.control().skip(&[2], true, "test")?;
 
         assert!(env.rt.block_on(env.ufs.cycle()));
         assert!(
@@ -1632,7 +1842,8 @@ mod tests {
     fn skips_do_not_survive_losing_leadership() -> FsResult<()> {
         let env = ReplayEnv::new("skip-demotion")?;
         let control = env.ufs.control();
-        assert_eq!(control.skip(&[1, 2])?.skip_indexes, vec![1, 2]);
+        let registered = control.skip(&[1, 2], true, "test")?;
+        assert_eq!(registered.status.skip_indexes, [1, 2]);
 
         env.ufs.set_leader(false);
         let status = env.status();
@@ -1641,18 +1852,214 @@ mod tests {
             status.skip_indexes.is_empty(),
             "a registration must not outlive the leadership it was made under"
         );
-        assert!(
-            control
-                .skip(&[1])
-                .unwrap_err()
-                .to_string()
-                .contains("not running"),
-            "a standby replayer must refuse a skip it would drop"
-        );
+        for refused in [
+            control.skip(&[1], true, "test").map(|_| ()),
+            control.unskip(&[1], "test").map(|_| ()),
+        ] {
+            assert!(
+                refused.unwrap_err().to_string().contains("not running"),
+                "a standby replayer must refuse a request for a registry it dropped"
+            );
+        }
 
         // Regaining leadership starts from an empty registry.
         env.ufs.set_leader(true);
         assert!(env.status().skip_indexes.is_empty());
+
+        env.shutdown();
+        Ok(())
+    }
+
+    // The guard against a mistyped index: an unforced skip names the entry
+    // the replayer is failing on, or it is refused.
+    #[test]
+    fn unforced_skip_takes_only_the_failing_entry() -> FsResult<()> {
+        let env = ReplayEnv::new("skip-identity")?;
+        let control = env.ufs.control();
+        let rejected = |indexes: &[u64]| {
+            control
+                .skip(indexes, false, "test")
+                .unwrap_err()
+                .to_string()
+        };
+
+        // Both entries are owed, so the range check alone would accept them.
+        assert!(rejected(&[1]).contains("not failing on any entry"));
+
+        control.record_failure(1, Instant::now(), "boom".to_string(), Vec::new);
+        let err = rejected(&[2]);
+        assert!(
+            err.contains("index 2 is not the entry the replayer is failing on (1)"),
+            "{err}"
+        );
+        assert!(err.contains("--any"), "{err}");
+        // The failing index does not carry a stray one in with it.
+        assert!(rejected(&[1, 2]).contains("index 2 is not the entry"));
+        assert!(env.status().skip_indexes.is_empty());
+
+        assert_eq!(control.skip(&[1], false, "test")?.status.skip_indexes, [1]);
+        // Registering ahead of the replayer stays possible, when it is asked for.
+        assert_eq!(
+            control.skip(&[2], true, "test")?.status.skip_indexes,
+            [1, 2]
+        );
+
+        env.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn skip_describes_every_entry_it_names() -> FsResult<()> {
+        let env = ReplayEnv::new("skip-describe")?;
+        let control = env.ufs.control();
+
+        let entries = control.skip(&[2, 1, 2], true, "test")?.entries;
+        let mkdir_op = |path: &str| UfsReplayOp {
+            kind: "mkdir".to_string(),
+            path: path.to_string(),
+            dst: None,
+        };
+        assert_eq!(
+            entries,
+            vec![
+                UfsReplayEntry {
+                    index: 1,
+                    ops: vec![mkdir_op("/mnt/blocked/child")],
+                    error: None,
+                },
+                UfsReplayEntry {
+                    index: 2,
+                    ops: vec![mkdir_op("/mnt/ok")],
+                    error: None,
+                },
+            ]
+        );
+
+        // An entry that cannot be read or decoded is still answered for, with
+        // the reason its operations are unknown.
+        env.js.append_committed_entry_for_test(Entry {
+            index: 3,
+            term: 5,
+            data: b"corrupt".to_vec(),
+            ..Default::default()
+        })?;
+        let corrupt = control.describe_index(3);
+        assert!(corrupt.ops.is_empty());
+        let error = corrupt.error.expect("an undecodable entry has no ops");
+        assert!(error.contains("cannot decode journal entry 3"), "{error}");
+        let missing = control.describe_index(4);
+        assert_eq!(
+            missing.error.as_deref(),
+            Some("journal entry 4 is not on disk")
+        );
+
+        env.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn unskip_withdraws_a_registration_the_replayer_has_not_consumed() -> FsResult<()> {
+        let env = ReplayEnv::new("unskip")?;
+        let control = env.ufs.control();
+        control.skip(&[1, 2], true, "test")?;
+
+        let result = control.unskip(&[2, 7], "test")?;
+        assert_eq!(result.withdrawn, [2]);
+        assert_eq!(result.not_registered, [7], "7 was never registered");
+        assert_eq!(result.status.skip_indexes, [1]);
+
+        // Entry 1 is still skipped; entry 2 is replayed because its
+        // registration was withdrawn in time.
+        assert!(env.rt.block_on(env.ufs.cycle()));
+        assert!(env.rt.block_on(env.ufs.cycle()));
+        assert_eq!(env.status().ufs_applied, 2);
+        assert!(env.ufs_root.join("blocked").is_file());
+        assert!(
+            env.ufs_root.join("ok").is_dir(),
+            "a withdrawn entry must be replayed on UFS"
+        );
+
+        // Too late for entry 1: the answer says so and shows the replayer past it.
+        let result = control.unskip(&[1], "test")?;
+        assert!(result.withdrawn.is_empty());
+        assert_eq!(result.not_registered, [1]);
+        assert!(result.status.ufs_applied >= 1);
+
+        let rejected = |indexes: &[u64]| control.unskip(indexes, "test").unwrap_err().to_string();
+        assert!(rejected(&[]).contains("no journal index given"));
+        assert!(rejected(&vec![1; MAX_SKIP_INDEXES + 1]).contains("at most 64"));
+
+        env.shutdown();
+        Ok(())
+    }
+
+    // A withdrawal that arrives before the replayer consumes the registration
+    // wins: the watermark does not move and the entry is attempted again.
+    #[test]
+    fn withdrawn_skip_leaves_the_entry_owed() -> FsResult<()> {
+        let env = ReplayEnv::new("unskip-before-consume")?;
+        let control = env.ufs.control();
+        let entry = raft_entry(1, mkdir(4, "/mnt/blocked/child", 9_000_003));
+
+        control.skip(&[1], true, "test")?;
+        assert_eq!(control.unskip(&[1], "test")?.withdrawn, [1]);
+        assert!(
+            matches!(env.ufs.skip_entry(&entry)?, Skip::Withdrawn),
+            "a withdrawn registration must not be consumed"
+        );
+        assert_eq!(env.status().ufs_applied, 0);
+
+        // The replayer goes back to retrying it, which is what the operator
+        // asked for by withdrawing.
+        let replayer = env.ufs.clone();
+        let task = env
+            .rt
+            .spawn(async move { replayer.replay_one(&entry).await });
+        wait_for("the entry to be attempted again", || {
+            env.status().failing.is_some_and(|x| x.index == 1)
+        });
+        assert_eq!(env.status().ufs_applied, 0);
+
+        env.ufs.stop();
+        assert!(matches!(env.rt.block_on(task).unwrap(), Step::Stop));
+        env.shutdown();
+        Ok(())
+    }
+
+    // Consuming a registration and moving the watermark are one step for a
+    // concurrent withdrawal: it cannot report "withdrawn" for an entry that is
+    // being stepped over, and once it gets in the watermark is already past.
+    #[test]
+    fn unskip_cannot_interleave_with_a_skip_being_consumed() -> FsResult<()> {
+        let env = ReplayEnv::new("unskip-race")?;
+        let control = env.ufs.control();
+        control.skip(&[1], true, "test")?;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let consumed = control.consume_skip(1, || {
+            let control = control.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(control.unskip(&[1], "test"));
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_millis(300)).is_err(),
+                "the withdrawal must wait for the consumption to finish"
+            );
+            env.ufs.advance(AppliedIndex {
+                term: 5,
+                index: 1,
+                ..Default::default()
+            })
+        })?;
+        assert!(consumed);
+
+        let result = rx.recv_timeout(Duration::from_secs(30)).unwrap()?;
+        assert!(result.withdrawn.is_empty(), "{:?}", result.withdrawn);
+        assert_eq!(result.not_registered, [1]);
+        assert_eq!(
+            result.status.ufs_applied, 1,
+            "a withdrawal that came too late sees the replayer past the entry"
+        );
 
         env.shutdown();
         Ok(())

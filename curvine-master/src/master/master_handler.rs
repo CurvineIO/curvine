@@ -17,6 +17,7 @@ use crate::master::fs::{
     BlockReportResult, CompleteFileOptions, DeleteMode, FsRetryCache, MasterFilesystem,
     OperationStatus,
 };
+use crate::master::journal::UfsReplayControl;
 use crate::master::meta::trash::TrashCursor;
 use crate::master::meta::TrashListing;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
@@ -1614,23 +1615,35 @@ impl MasterHandler {
 
     fn ufs_replay_skip(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let req: UfsReplaySkipRequest = ctx.parse_header()?;
-        // Audited before the request is validated, so an oversized one must
-        // not become an arbitrarily long audit line.
-        const AUDITED_INDEXES: usize = 8;
-        let shown = &req.indexes[..req.indexes.len().min(AUDITED_INDEXES)];
+        // An old client does not send `force`; it then gets the guarded skip.
+        let force = req.force.unwrap_or(false);
         ctx.set_audit(
             Some(format!(
-                "ufs-replay-skip count={} first={:?}",
-                req.indexes.len(),
-                shown
+                "ufs-replay-skip force={} {}",
+                force,
+                UfsReplayControl::audit_indexes(&req.indexes)
             )),
             None,
         );
 
-        let status = self.fs.ufs_replay_skip(&req.indexes)?;
-        ctx.response(UfsReplaySkipResponse {
-            status: Some(ProtoUtils::ufs_replay_status_to_pb(status)),
-        })
+        let origin = format!("rpc {}", self.client_ip());
+        let result = self.fs.ufs_replay_skip(&req.indexes, force, &origin)?;
+        ctx.response(ProtoUtils::ufs_replay_skip_result_to_pb(result))
+    }
+
+    fn ufs_replay_unskip(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let req: UfsReplayUnskipRequest = ctx.parse_header()?;
+        ctx.set_audit(
+            Some(format!(
+                "ufs-replay-unskip {}",
+                UfsReplayControl::audit_indexes(&req.indexes)
+            )),
+            None,
+        );
+
+        let origin = format!("rpc {}", self.client_ip());
+        let result = self.fs.ufs_replay_unskip(&req.indexes, &origin)?;
+        ctx.response(ProtoUtils::ufs_replay_unskip_result_to_pb(result))
     }
 
     fn link_retry_check(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -1977,6 +1990,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::CreateLeaderSnapshot => self.create_leader_snapshot(ctx),
                 RpcCode::UfsReplayStatus => self.ufs_replay_status(ctx),
                 RpcCode::UfsReplaySkip => self.ufs_replay_skip(ctx),
+                RpcCode::UfsReplayUnskip => self.ufs_replay_unskip(ctx),
 
                 // Worker related requests
                 RpcCode::WorkerHeartbeat => self.worker_heartbeat(ctx),
