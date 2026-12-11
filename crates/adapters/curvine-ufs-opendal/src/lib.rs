@@ -978,7 +978,8 @@ impl OpendalFileSystem {
     /// for the accessor the reader uses.
     fn create_operator(
         scheme: &str,
-        bucket_or_container: &str,
+        // Only the object-store backends use it, and each of them is behind a feature.
+        #[allow(unused_variables)] bucket_or_container: &str,
         conf: &HashMap<String, String>,
     ) -> FsResult<Operator> {
         let operator = match scheme {
@@ -1015,7 +1016,7 @@ impl OpendalFileSystem {
             }
 
             #[cfg(any(feature = "opendal-hdfs", feature = "opendal-hdfs-native"))]
-            "hdfs" => Self::create_hdfs_operator(&bucket_or_container, &conf)?,
+            "hdfs" => Self::create_hdfs_operator(bucket_or_container, conf)?,
 
             #[cfg(feature = "opendal-webhdfs")]
             "webhdfs" => {
