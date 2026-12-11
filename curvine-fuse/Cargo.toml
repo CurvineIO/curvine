@@ -70,3 +70,5 @@ pkg-config = "0.3.27"
 
 [dev-dependencies]
 curvine-client-core = { workspace = true, features = ["test-util"] }
+curvine-proto = { workspace = true }
+curvine-rpc = { workspace = true }

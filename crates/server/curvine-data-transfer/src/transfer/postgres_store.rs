@@ -39,9 +39,9 @@ use url::Url;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, is_store_unavailable_error, TransferPlanBatch,
-    TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskOutcome,
-    TransferTaskStateUpdate,
+    apply_task_report_progress, failed_task_can_retry, is_store_unavailable_error,
+    FailedRequeuePage, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
+    TransferRequeueUpdate, TransferStore, TransferTaskOutcome, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
@@ -1071,6 +1071,64 @@ fn task_from_columns(row: &Row, first: usize) -> FsResult<TransferTaskRecord> {
     Ok(task)
 }
 
+/// Ids of failed tasks that hold partial data and still have retries left,
+/// filtered in Rust so a malformed `record_json` is skipped instead of failing
+/// a throwing SQL cast. One call reads at most one keyset page of `limit`
+/// failed rows via the `(job_id, run_id, task_id)` primary key; the returned
+/// cursor advances across every examined row, including rows the filter
+/// rejects, so a run whose failed records all have zero progress still moves
+/// forward in bounded chunks instead of being re-read end to end on each tick.
+/// Returns the ids and the task-id cursor to resume from; `None` means the
+/// failed set is exhausted.
+fn failed_retry_candidates(
+    conn: &(impl GenericClient + ?Sized),
+    job_id: &str,
+    run_id: i64,
+    max_retries: usize,
+    after_task_id: &str,
+    limit: usize,
+) -> FsResult<(Vec<String>, Option<String>)> {
+    let chunk = db_limit(limit)?;
+    // Filtering happens in Rust on purpose: a regex in this statement would be
+    // evaluated for every failed row before `limit` applies, so a run with no
+    // retryable row left would scan its whole failed set on every call.
+    let rows = conn
+        .query(
+            "select task_id, record_json from transfer_tasks
+              where job_id = $1 and run_id = $2 and state = $3
+                and task_id > $4
+              order by task_id asc
+              limit $5",
+            &[
+                &job_id,
+                &run_id,
+                &(TransferTaskState::Failed as i32),
+                &after_task_id,
+                &chunk,
+            ],
+        )
+        .map_err(postgres_err)?;
+    let Some(last) = rows.last() else {
+        return Ok((Vec::new(), None));
+    };
+    let resume_after = (rows.len() == limit).then(|| last.get(0));
+    let mut ids = Vec::new();
+    for row in &rows {
+        let task_id: String = row.get(0);
+        let value: &str = row.get(1);
+        match serde_json::from_str::<TransferTaskRecord>(value) {
+            Ok(task) if failed_task_can_retry(&task, max_retries) => ids.push(task_id),
+            Ok(_) => {}
+            Err(e) => log::warn!(
+                "skipping unparsable failed transfer task {}: {}",
+                task_id,
+                e
+            ),
+        }
+    }
+    Ok((ids, resume_after))
+}
+
 fn tenant_summary_from_row(row: &Row) -> FsResult<TransferTenantSummary> {
     Ok(TransferTenantSummary {
         tenant: row.get(0),
@@ -1091,29 +1149,49 @@ fn read_u64(row: &Row, index: usize) -> FsResult<u64> {
     })
 }
 
+/// How many failed records are sampled for the summary message. The terminal
+/// transition runs inside one async worker call with a 30s budget, so the
+/// scan must stay bounded: a run where no failed record carries a message
+/// must not parse every failed row.
+const FAILED_MESSAGE_SCAN_LIMIT: i64 = 100;
+
+#[derive(serde::Deserialize)]
+struct FailedTaskRecord {
+    progress: Option<FailedTaskProgress>,
+}
+
+#[derive(serde::Deserialize)]
+struct FailedTaskProgress {
+    #[serde(default)]
+    message: String,
+}
+
 /// Summary message of a run with `failed` failed tasks: the count and the
-/// first non-empty error by task id.
+/// first non-empty error among a bounded sample of failed records. Parsing
+/// happens here, not in SQL: `record_json::jsonb` raises on a malformed row
+/// and would fail the terminal transition for good; an unparsable record is
+/// skipped instead.
 fn failed_tasks_message(
     conn: &PgConnection,
     job_id: &str,
     run_id: i64,
     failed: u64,
 ) -> FsResult<String> {
-    let first_error = conn
-        .query_opt(
-            "select coalesce(record_json::jsonb->'progress'->>'message', '')
+    let rows = conn
+        .query(
+            "select record_json
                from transfer_tasks
               where job_id = $1 and run_id = $2 and state = 4
-                and coalesce(record_json::jsonb->'progress'->>'message', '') <> ''
-              order by task_id asc
-              limit 1",
-            &[&job_id, &run_id],
+              limit $3",
+            &[&job_id, &run_id, &FAILED_MESSAGE_SCAN_LIMIT],
         )
-        .map_err(postgres_err)?
-        .map(|row| {
-            let message: String = row.get(0);
-            message
-        });
+        .map_err(postgres_err)?;
+    let first_error = rows.iter().find_map(|row| {
+        let record: &str = row.get(0);
+        let record: FailedTaskRecord = serde_json::from_str(record).ok()?;
+        let message = record.progress?.message;
+        (!message.trim().is_empty()).then_some(message)
+    });
     let first_error = first_error.unwrap_or_else(|| "transfer task failed".to_string());
     Ok(format!(
         "{} transfer task(s) failed: {}",
@@ -2005,7 +2083,7 @@ impl TransferStore for PostgresTransferStore {
         run_id: u64,
         after_ms: i64,
         limit: usize,
-    ) -> FsResult<Vec<TransferTaskRecord>> {
+    ) -> FsResult<FailedTaskScan> {
         let conn = self.conn()?;
         let run_id = db_u64(run_id)?;
         let limit = db_limit(limit)?;
@@ -2013,7 +2091,7 @@ impl TransferStore for PostgresTransferStore {
         let rows = conn
             .query(
                 &format!(
-                    "select {columns} from transfer_tasks
+                    "select {columns}, updated_at from transfer_tasks
                      where job_id = $1 and run_id = $2 and state = $3
                        and updated_at > $4
                      order by updated_at asc
@@ -2028,7 +2106,24 @@ impl TransferStore for PostgresTransferStore {
                 ],
             )
             .map_err(postgres_err)?;
-        rows.iter().map(task_from_row).collect()
+        let mut tasks = Vec::with_capacity(rows.len());
+        let mut through_ms = after_ms;
+        for row in &rows {
+            // Appended last so `task_from_row` keeps its column layout. The
+            // watermark must include a row this loop skips: otherwise one
+            // unparsable record with the lowest `updated_at` selects the same
+            // page on every tick and newer failures are never retried.
+            let updated_at: i64 = row.get(3);
+            through_ms = through_ms.max(updated_at);
+            match task_from_row(row) {
+                Ok(task) => tasks.push(task),
+                Err(e) => log::warn!(
+                    "skipping unparsable failed transfer task while retrying: {}",
+                    e
+                ),
+            }
+        }
+        Ok(FailedTaskScan { tasks, through_ms })
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {
@@ -2057,9 +2152,9 @@ impl TransferStore for PostgresTransferStore {
             .map_err(postgres_err)
     }
 
-    /// Counts come from the `(job_id, run_id, state)` index and only failed
-    /// rows are parsed for the message, so a multi-million-task run is not
-    /// read row by row.
+    /// Counts come from the `(job_id, run_id, state)` index; the failure
+    /// message is parsed from a bounded sample of failed records, so a
+    /// multi-million-task run is not read row by row.
     fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskOutcome> {
         let run_id = db_u64(run_id)?;
         let conn = self.conn()?;
@@ -2092,8 +2187,13 @@ impl TransferStore for PostgresTransferStore {
         Ok(outcome)
     }
 
-    /// Move the failed tasks that hold partial data back to Pending in one
-    /// update per chunk, instead of one transaction per task.
+    /// Move the failed tasks that hold partial data back to Pending, instead
+    /// of one transaction per task. Candidates are parsed in Rust, so a
+    /// malformed `record_json` is skipped instead of failing a throwing
+    /// `::jsonb` cast; the update only casts records this method has parsed.
+    /// One call examines one bounded chunk of the failed set; the returned
+    /// cursor tells the caller whether the scan is finished.
+    #[allow(clippy::too_many_arguments)]
     fn requeue_failed_tasks_with_progress(
         &self,
         job_id: &str,
@@ -2102,23 +2202,41 @@ impl TransferStore for PostgresTransferStore {
         lease_epoch: u64,
         max_retries: usize,
         now_ms: i64,
-    ) -> FsResult<usize> {
+        after_task_id: &str,
+        limit: usize,
+    ) -> FsResult<FailedRequeuePage> {
         let run_id = db_u64(run_id)?;
         let lease_epoch = db_u64(lease_epoch)?;
-        let max_retries = i64::try_from(max_retries).unwrap_or(i64::MAX);
-        let limit = db_limit(BULK_TASK_PAGE)?;
         self.transaction(|tx| {
-            // Locking the job row keeps this statement, which locks a chunk of
-            // task rows, ordered with batched reports and attempt starts.
+            // Locking the job row keeps the candidate scan and the update,
+            // which locks a chunk of task rows, ordered with batched reports
+            // and attempt starts.
             if !lock_writable_job(tx, job_id, run_id, owner, lease_epoch, now_ms)? {
-                return Ok(0);
+                return Ok(FailedRequeuePage {
+                    requeued: 0,
+                    resume_after: None,
+                });
+            }
+            let (retryable, resume_after) = failed_retry_candidates(
+                tx,
+                job_id,
+                run_id,
+                max_retries,
+                after_task_id,
+                limit,
+            )?;
+            if retryable.is_empty() {
+                return Ok(FailedRequeuePage {
+                    requeued: 0,
+                    resume_after,
+                });
             }
             let updated = tx
                 .execute(
                     "update transfer_tasks t
                         set state = 1,
                             result_json = '',
-                            updated_at = $4,
+                            updated_at = $3,
                             record_json = jsonb_set(
                                 jsonb_set(
                                     jsonb_set(
@@ -2129,27 +2247,22 @@ impl TransferStore for PostgresTransferStore {
                                             to_jsonb(coalesce(
                                                 (t.record_json::jsonb->>'retry_count')::bigint, 0)
                                                 + 1)),
-                                        '{updated_at}', to_jsonb($4::bigint)),
-                                    '{progress,update_time}', to_jsonb($4::bigint)),
+                                        '{updated_at}', to_jsonb($3::bigint)),
+                                    '{progress,update_time}', to_jsonb($3::bigint)),
                                 '{progress,message}',
                                 to_jsonb('retrying failed task after receiving '
                                     || coalesce(t.record_json::jsonb->'progress'->>'loaded_size', '0')
                                     || ' bytes'))
-                      from (
-                          select task_id from transfer_tasks
-                           where job_id = $1 and run_id = $2 and state = 4
-                             and coalesce((record_json::jsonb->>'retry_count')::bigint, 0) < $3
-                             and coalesce((record_json::jsonb->'progress'->>'loaded_size')::bigint, 0) > 0
-                           limit $5
-                      ) s
+                      from unnest($4::text[]) as s(task_id)
                      where t.job_id = $1 and t.run_id = $2 and t.task_id = s.task_id
-                       and t.state = 4
-                       and coalesce((t.record_json::jsonb->>'retry_count')::bigint, 0) < $3
-                       and coalesce((t.record_json::jsonb->'progress'->>'loaded_size')::bigint, 0) > 0",
-                    &[&job_id, &run_id, &max_retries, &now_ms, &limit],
+                       and t.state = 4",
+                    &[&job_id, &run_id, &now_ms, &retryable],
                 )
                 .map_err(postgres_err)?;
-            Ok(usize::try_from(updated).unwrap_or(usize::MAX))
+            Ok(FailedRequeuePage {
+                requeued: usize::try_from(updated).unwrap_or(usize::MAX),
+                resume_after,
+            })
         })
     }
 

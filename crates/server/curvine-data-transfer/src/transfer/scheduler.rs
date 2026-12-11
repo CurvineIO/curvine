@@ -14,7 +14,7 @@
 
 use super::SchedulingPriority;
 use crate::common::UfsFactory;
-use crate::transfer::store::failed_task_can_retry;
+use crate::transfer::store::{failed_task_can_retry, RETRY_REQUEUE_SCAN_PAGE};
 use crate::transfer::{
     is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
     TaskDispatchContext, TaskPayloadBuilder, TransferPlanBatch, TransferPlannedTasks,
@@ -95,6 +95,11 @@ pub struct TransferScheduler<S> {
     admission_turn: Arc<AtomicBool>,
     last_cleanup_ms: Arc<AtomicU64>,
     failed_scan_watermarks: Arc<Mutex<HashMap<(String, u64), i64>>>,
+    /// Resume cursor of the bulk failed-retry scan, per `(job_id, run_id)`.
+    /// The scan examines one bounded chunk of the failed set per call; the
+    /// cursor is what makes the next tick continue instead of walking the set
+    /// from the start inside one 30s worker call.
+    failed_requeue_cursors: Arc<Mutex<HashMap<(String, u64), String>>>,
 }
 
 impl<S> Clone for TransferScheduler<S> {
@@ -111,6 +116,7 @@ impl<S> Clone for TransferScheduler<S> {
             admission_turn: self.admission_turn.clone(),
             last_cleanup_ms: self.last_cleanup_ms.clone(),
             failed_scan_watermarks: self.failed_scan_watermarks.clone(),
+            failed_requeue_cursors: self.failed_requeue_cursors.clone(),
         }
     }
 }
@@ -216,6 +222,7 @@ where
             admission_turn: Arc::new(AtomicBool::new(true)),
             last_cleanup_ms: Arc::new(AtomicU64::new(0)),
             failed_scan_watermarks: Arc::new(Mutex::new(HashMap::new())),
+            failed_requeue_cursors: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1194,9 +1201,9 @@ where
     }
 
     fn clear_failed_scan_watermark(&self, job: &TransferJobRecord) {
-        self.failed_scan_watermarks
-            .lock()
-            .remove(&(job.job_id.clone(), job.run_id));
+        let key = (job.job_id.clone(), job.run_id);
+        self.failed_scan_watermarks.lock().remove(&key);
+        self.failed_requeue_cursors.lock().remove(&key);
     }
 
     fn requeue_failed_task(
@@ -1259,8 +1266,11 @@ where
             after_ms,
             self.conf.max_tasks_per_transfer,
         )?;
-        let mut watermark = after_ms;
-        for task in tasks {
+        // `through_ms` covers rows the store skipped (an unparsable record),
+        // so the watermark leaves them behind instead of selecting the same
+        // page on every tick.
+        let mut watermark = after_ms.max(tasks.through_ms);
+        for task in tasks.tasks {
             watermark = watermark.max(task.updated_at);
             let _ = self.requeue_failed_task(&task, lease, now)?;
         }
@@ -1301,7 +1311,17 @@ where
         let now = now_ms();
         // Both the retry pass and the outcome are store operations now: a
         // million-task job must not move a million rows into the scheduler.
-        let retried = self.store_call(|| {
+        // The requeue scans the failed set one bounded chunk per call; the
+        // cursor is kept here so the next tick resumes where this one stopped
+        // instead of restarting the scan inside one 30s worker call.
+        let key = (job.job_id.clone(), job.run_id);
+        let after_task_id = self
+            .failed_requeue_cursors
+            .lock()
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let page = self.store_call(|| {
             self.store.requeue_failed_tasks_with_progress(
                 &job.job_id,
                 job.run_id,
@@ -1309,9 +1329,24 @@ where
                 lease.lease_epoch,
                 self.conf.task_max_retries,
                 now,
+                &after_task_id,
+                RETRY_REQUEUE_SCAN_PAGE,
             )
         })?;
-        if retried > 0 {
+        match &page.resume_after {
+            Some(cursor) => {
+                self.failed_requeue_cursors
+                    .lock()
+                    .insert(key, cursor.clone());
+            }
+            None => {
+                self.failed_requeue_cursors.lock().remove(&key);
+            }
+        }
+        if page.requeued > 0 || page.resume_after.is_some() {
+            // Tasks moved back to Pending, or the scan still has chunks it
+            // has not examined: finalizing now could miss a retryable failed
+            // task further down the task-id order.
             let renewed = self.store.renew_lease(
                 &lease.job_id,
                 lease.run_id,
@@ -2122,16 +2157,24 @@ mod tests {
         ));
         store.insert_tasks(tasks).unwrap();
         let scheduler = test_scheduler(store.clone());
-        scheduler
-            .finalize_transfer(&job, &test_lease(&job))
-            .await
-            .unwrap();
+        // The requeue scan is bounded to one chunk per tick, so the failed
+        // task beyond the first chunk is found on a later tick.
+        let mut pending = Vec::new();
+        for _ in 0..3 {
+            scheduler
+                .finalize_transfer(&job, &test_lease(&job))
+                .await
+                .unwrap();
+            pending = store
+                .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
+                .unwrap();
+            if !pending.is_empty() {
+                break;
+            }
+        }
 
         let current = store.get_transfer(&job.job_id).unwrap().unwrap();
         assert_eq!(current.state, TransferState::Running);
-        let pending = store
-            .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
-            .unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].task_id, "zz-failed-with-data");
         assert_eq!(pending[0].retry_count, 1);
@@ -2155,12 +2198,19 @@ mod tests {
         tasks.push(named_task("zz-failed", TransferTaskState::Failed, 0, 0));
         store.insert_tasks(tasks).unwrap();
         let scheduler = test_scheduler(store.clone());
-        scheduler
-            .finalize_transfer(&job, &test_lease(&job))
-            .await
-            .unwrap();
-
-        let current = store.get_transfer(&job.job_id).unwrap().unwrap();
+        // The requeue scan is bounded to one chunk per tick, so the summary
+        // beyond the first chunk is reached on a later tick.
+        let mut current = job.clone();
+        for _ in 0..3 {
+            scheduler
+                .finalize_transfer(&job, &test_lease(&job))
+                .await
+                .unwrap();
+            current = store.get_transfer(&job.job_id).unwrap().unwrap();
+            if current.state != TransferState::Running {
+                break;
+            }
+        }
         assert_eq!(current.state, TransferState::PartialSuccess);
         let completed = format!("{TASK_SCAN_PAGE} file(s) completed");
         assert!(
