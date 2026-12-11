@@ -332,6 +332,21 @@ impl WriteFileBlocks {
             // stale resize alloc_opts. Otherwise the next rewrite reopen re-applies
             // an old truncate and shrinks the staging copy (LTP ftest/pwrite).
             lb.block.alloc_opts = None;
+            // Prune any evicted replicas from cached block locations and refresh
+            // `has_spdk` from the surviving committed locations so a later
+            // seek-back reopen targets only surviving workers with accurate storage info.
+            if !commit.locations.is_empty() {
+                lb.locs.retain(|addr| {
+                    commit
+                        .locations
+                        .iter()
+                        .any(|loc| loc.worker_id == addr.worker_id)
+                });
+                lb.has_spdk = commit
+                    .locations
+                    .iter()
+                    .any(|loc| loc.storage_type == StorageType::SpdkDisk);
+            }
         } else {
             return err_box!("Not found block {}", commit.block_id);
         }
@@ -382,5 +397,67 @@ impl WriteFileBlocks {
 
     pub fn last_block(&self) -> Option<ExtendedBlock> {
         self.block_locs.last().map(|x| x.block.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FileStatus;
+
+    #[test]
+    fn add_commit_prunes_locations_and_refreshes_has_spdk() {
+        let mut status = FileStatus::with_name(1, "spdk-prune".into(), false);
+        status.block_size = 64;
+        let mut file_blocks = WriteFileBlocks::new(FileBlocks::new(status, vec![]));
+
+        let w1 = WorkerAddress {
+            worker_id: 1,
+            hostname: "h1".into(),
+            ip_addr: "127.0.0.1".into(),
+            rpc_port: 9001,
+            web_port: 9002,
+        };
+        let w2 = WorkerAddress {
+            worker_id: 2,
+            hostname: "h2".into(),
+            ip_addr: "127.0.0.1".into(),
+            rpc_port: 9003,
+            web_port: 9004,
+        };
+        let mut lb = LocatedBlock::new(
+            ExtendedBlock::new(100, 0, StorageType::Disk, FileType::File),
+            vec![w1, w2],
+        );
+        lb.has_spdk = true;
+        file_blocks.add_block(lb).unwrap();
+
+        // Evicting the SPDK replica on worker 2 leaves only Disk on worker 1.
+        file_blocks
+            .add_commit(CommitBlock {
+                block_id: 100,
+                block_len: 16,
+                locations: vec![BlockLocation::new(1, StorageType::Disk)],
+            })
+            .unwrap();
+
+        let (_, updated) = file_blocks.get_block(0).unwrap();
+        assert_eq!(
+            updated.locs.iter().map(|l| l.worker_id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(!updated.has_spdk);
+
+        // If a later commit reports SpdkDisk on worker 1, has_spdk turns back on.
+        file_blocks
+            .add_commit(CommitBlock {
+                block_id: 100,
+                block_len: 32,
+                locations: vec![BlockLocation::new(1, StorageType::SpdkDisk)],
+            })
+            .unwrap();
+
+        let (_, updated_spdk) = file_blocks.get_block(0).unwrap();
+        assert!(updated_spdk.has_spdk);
     }
 }

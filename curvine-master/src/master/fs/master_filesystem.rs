@@ -3234,7 +3234,7 @@ impl MasterFilesystem {
         for (item, exists) in checked {
             let loc = BlockLocation::new(list.worker_id, item.storage_type);
             match item.status {
-                BlockReportStatus::Finalized | BlockReportStatus::Writing => {
+                BlockReportStatus::Finalized => {
                     let state = match exists {
                         Some(v) => v,
                         None => {
@@ -3250,6 +3250,31 @@ impl MasterFilesystem {
                     wm.release_quarantine(list.worker_id, item.id);
                     match state {
                         BlockInodeState::File => batch.push((true, item.id, loc)),
+                        BlockInodeState::Missing | BlockInodeState::NotFile => {
+                            batch.push((false, item.id, loc));
+                            wm.remove_block(list.worker_id, item.id);
+                        }
+                    }
+                }
+                // An unfinalized Writing replica must not be registered as a
+                // readable block location: a replica evicted mid-write on a
+                // degraded pipeline stays in Writing on its worker, and a later
+                // full block report would otherwise re-advertise that partial
+                // replica alongside committed survivors.
+                BlockReportStatus::Writing => {
+                    let state = match exists {
+                        Some(v) => v,
+                        None => {
+                            warn!(
+                                "block_report invariant violated: missing inode state for block {}",
+                                item.id
+                            );
+                            continue;
+                        }
+                    };
+
+                    match state {
+                        BlockInodeState::File => {}
                         BlockInodeState::Missing | BlockInodeState::NotFile => {
                             batch.push((false, item.id, loc));
                             wm.remove_block(list.worker_id, item.id);
@@ -3571,6 +3596,7 @@ impl MasterFilesystem {
                     clear_deferred.push(item.id);
                 }
                 BlockReportStatus::Finalized | BlockReportStatus::Writing => {
+                    let is_finalized = item.status == BlockReportStatus::Finalized;
                     let inode_state = match self.block_inode_state(item.id) {
                         Ok(state) => state,
                         Err(error) => {
@@ -3589,18 +3615,23 @@ impl MasterFilesystem {
                     };
                     match inode_state {
                         BlockInodeState::File => {
-                            batch.push((true, item.id, location));
+                            if is_finalized {
+                                batch.push((true, item.id, location));
+                            }
                             clear_deferred.push(item.id);
                         }
                         BlockInodeState::Missing | BlockInodeState::NotFile => {
-                            deferred_reports.push(DeferredBlockReport {
-                                worker_id,
-                                block_id: item.id,
-                                storage_type: item.storage_type,
-                                remove_if_missing: full_report
-                                    || item.status == BlockReportStatus::Finalized,
-                                leader_contact_sequence: observed_contact_sequence,
-                            });
+                            let remove_if_missing = full_report || is_finalized;
+                            if is_finalized || remove_if_missing {
+                                deferred_reports.push(DeferredBlockReport {
+                                    worker_id,
+                                    block_id: item.id,
+                                    storage_type: item.storage_type,
+                                    add_if_file: is_finalized,
+                                    remove_if_missing,
+                                    leader_contact_sequence: observed_contact_sequence,
+                                });
+                            }
                         }
                     }
                 }
@@ -3791,11 +3822,13 @@ impl MasterFilesystem {
                 }
                 match fs_dir.block_inode_state(report.block_id)? {
                     BlockInodeState::File => {
-                        batch.push((
-                            true,
-                            report.block_id,
-                            BlockLocation::new(report.worker_id, report.storage_type),
-                        ));
+                        if report.add_if_file {
+                            batch.push((
+                                true,
+                                report.block_id,
+                                BlockLocation::new(report.worker_id, report.storage_type),
+                            ));
+                        }
                         resolved_chunk.push((report.worker_id, report.block_id));
                     }
                     BlockInodeState::Missing | BlockInodeState::NotFile => {
@@ -5521,6 +5554,7 @@ mod tests {
             worker_id: 7,
             block_id: 1,
             storage_type: StorageType::Disk,
+            add_if_file: true,
             remove_if_missing: true,
             leader_contact_sequence: 0,
         };
@@ -10316,6 +10350,74 @@ mod tests {
             "expected floor >= {}, got {}",
             stale_inode_id,
             floor(&fs)
+        );
+    }
+
+    #[test]
+    fn full_block_report_does_not_register_evicted_writing_replica() {
+        let fs = test_fs("full-block-report-evicted-writing");
+        let file = fs.create("/degraded.bin", false).unwrap();
+        let block_id = InodeId::create_block_id(file.id, 0).unwrap();
+
+        // Worker 1 is the committed survivor; worker 2 was evicted mid-write
+        // and still holds an unfinalized Writing replica.
+        let mut w1 = WorkerInfo::default();
+        w1.address.worker_id = 1;
+        w1.address.hostname = "w1".into();
+        w1.address.ip_addr = "127.0.0.1".into();
+        w1.address.rpc_port = 9001;
+        let mut w2 = WorkerInfo::default();
+        w2.address.worker_id = 2;
+        w2.address.hostname = "w2".into();
+        w2.address.ip_addr = "127.0.0.1".into();
+        w2.address.rpc_port = 9002;
+        fs.add_test_worker(w1);
+        fs.add_test_worker(w2);
+
+        fs.block_report(
+            BlockReportList {
+                report_id: 1,
+                batch_index: None,
+                cluster_id: "curvine".into(),
+                worker_id: 1,
+                full_report: false,
+                total_len: 1,
+                blocks: vec![BlockReportInfo::new(
+                    block_id,
+                    BlockReportStatus::Finalized,
+                    StorageType::Disk,
+                    64,
+                )],
+            },
+            None,
+        )
+        .unwrap();
+
+        fs.block_report(
+            BlockReportList {
+                report_id: 2,
+                batch_index: None,
+                cluster_id: "curvine".into(),
+                worker_id: 2,
+                full_report: true,
+                total_len: 1,
+                blocks: vec![BlockReportInfo::new(
+                    block_id,
+                    BlockReportStatus::Writing,
+                    StorageType::Disk,
+                    16,
+                )],
+            },
+            None,
+        )
+        .unwrap();
+
+        let locs = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        let worker_ids: Vec<u32> = locs.iter().map(|l| l.worker_id).collect();
+        assert_eq!(
+            worker_ids,
+            vec![1],
+            "evicted Writing replica must not be re-advertised by full block report"
         );
     }
 

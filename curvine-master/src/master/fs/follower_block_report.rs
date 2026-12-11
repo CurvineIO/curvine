@@ -25,6 +25,7 @@ pub(super) struct DeferredBlockReport {
     pub worker_id: u32,
     pub block_id: i64,
     pub storage_type: StorageType,
+    pub add_if_file: bool,
     pub remove_if_missing: bool,
     pub leader_contact_sequence: u64,
 }
@@ -340,6 +341,7 @@ mod tests {
             worker_id,
             block_id,
             storage_type: StorageType::Disk,
+            add_if_file: true,
             remove_if_missing: true,
             leader_contact_sequence: 1,
         }
