@@ -43,7 +43,14 @@ const CONGESTION_MIN_ERRORS: u64 = 10;
 /// they are this many: enough for 1% of them to be
 /// [`CONGESTION_MIN_ERRORS`]. A cluster that makes that many between two
 /// checks is judged at every check, as before; one that makes a hundred
-/// is judged on up to ten checks' worth.
+/// is judged on up to ten checks' worth. A sample begins where the last
+/// one ended, not with a retried request, so whether a burst and a request
+/// retried later are judged together depends on where that boundary lies.
+/// Beginning it with the first retried request was tried: a rate just
+/// above 1% is then never diluted by the clean requests before it, and an
+/// up test that brushes a store's limit for one window is cut every time
+/// (288 to 251 MiB/s in a simulation of an egress of 23 tasks under a
+/// store that takes 28).
 const CONGESTION_SAMPLE_REQUESTS: u64 = 100 * CONGESTION_MIN_ERRORS;
 /// A sample is not gathered over more checks than this: a request that was
 /// retried a minute ago says nothing about the requests made now.
@@ -51,9 +58,13 @@ const CONGESTION_SAMPLE_CHECKS: u32 = 30;
 /// Congestion cuts stop at this many connections. Requests that still fail
 /// there are not failing because of concurrency (a broken endpoint, a bad
 /// credential), and one connection for the whole cluster would not help.
-/// They stop as well at the connections that the low end of the budget
-/// range holds, see [`State::connections_of`]: the budget does not go below
-/// that end, and a cap below its connections would take it there.
+/// They stop as well at the connections that what is in flight holds in
+/// ranged reads, up to the low end of the budget range; see
+/// [`State::connections_of`]. The budget does not go below that end, and a
+/// cap below the connections of its tasks would take it there. Tasks of
+/// objects smaller than a range hold more connections than that for their
+/// bytes, and there the cap is the only thing a cut can lower: it is cut
+/// in proportion, as above the low end.
 const CONGESTION_MIN_CONNECTIONS: i64 = 8;
 /// The ramp does not go past the budget the last congestion cut left: it
 /// would be back where the requests failed within a few windows, and be cut
@@ -144,10 +155,10 @@ impl State {
             return false;
         }
         self.congestion_checks += 1;
+        let errors = self.congestion_new_errors;
         // A task makes at least one request; a large one makes one per range.
         let ranges = self.congestion_completed / self.conf.read_chunk_bytes.max(1);
         let requests = self.congestion_tasks.saturating_add(ranges as u64).max(1);
-        let errors = self.congestion_new_errors;
         if errors < CONGESTION_MIN_ERRORS || errors.saturating_mul(100) <= requests {
             if requests >= CONGESTION_SAMPLE_REQUESTS
                 || self.congestion_checks >= CONGESTION_SAMPLE_CHECKS
@@ -163,15 +174,21 @@ impl State {
             CONGESTION_CUT_PERCENT
         };
         let target = self.target;
-        self.set_target((target as i128 * percent as i128 / 100) as i64);
+        // At the low end of the range a cut cannot lower the budget. The
+        // probe then goes on where it was: sent back to steady state and
+        // held for a cut that took nothing away, a ramp that had just
+        // begun would wait ten windows for an up test instead.
+        if target > self.conf.min_bytes {
+            self.set_target((target as i128 * percent as i128 / 100) as i64);
+            self.hold_windows = CONGESTION_HOLD_WINDOWS;
+        }
         let in_flight = peak_streams.max(1);
         let cap = self.connection_cap();
         let base = cap.map_or(in_flight, |cap| cap.min(in_flight));
         let floor = self
-            .connections_of(self.conf.min_bytes)
+            .connections_of(self.in_flight().min(self.conf.min_bytes))
             .max(CONGESTION_MIN_CONNECTIONS);
         self.conn_backoff = Some((base * percent / 100).max(floor));
-        self.hold_windows = CONGESTION_HOLD_WINDOWS;
         self.ramp_ceiling = (self.target > self.conf.min_bytes).then_some(self.target);
         self.congestion_skip = CONGESTION_COOLDOWN_CHECKS;
         self.congestion_cuts += 1;
