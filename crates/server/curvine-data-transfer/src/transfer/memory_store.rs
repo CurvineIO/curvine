@@ -140,6 +140,8 @@ impl TransferStore for MemoryTransferStore {
         &self,
         job: TransferJobRecord,
     ) -> FsResult<TransferJobRecord> {
+        #[cfg(all(test, feature = "transfer-web"))]
+        self.wait_gate();
         let mut inner = self.inner.lock();
         let request_key = (job.submitter.clone(), job.client_request_id.clone());
         if let Some(job_id) = inner.request_index.get(&request_key) {
