@@ -17,6 +17,7 @@ use super::capacity_balance::{
 };
 use super::fs::policy::{ChooseContext, WeightedWorkerPolicy, WorkerPolicy};
 use super::fs::MasterFilesystem;
+use super::master_metrics::MasterMetrics;
 use super::replication::master_replication_manager::{MasterReplicationManager, MoveRequest};
 use curvine_error::{FsError, FsResult};
 use curvine_model::WorkerInfo;
@@ -45,6 +46,20 @@ pub(crate) enum Phase {
     LeadershipChanged,
 }
 
+impl Phase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+            Self::Balanced => "balanced",
+            Self::Blocked => "blocked",
+            Self::LeadershipChanged => "leadership_changed",
+        }
+    }
+}
 #[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct BalanceStatus {
     phase: Phase,
@@ -73,8 +88,8 @@ struct Round {
     cursor: Option<i64>,
     remaining: u64,
 }
-
 struct Pending {
+    len: u64,
     block_id: i64,
     request: MoveRequest,
     /// A successful Move has been acknowledged by metadata. The watermark is
@@ -86,17 +101,23 @@ struct Pending {
 pub(crate) struct CapacityBalancer {
     // Serializes control operations with each bounded scan/admission step.
     state: FastMutex<State>,
-}
-
-impl Default for CapacityBalancer {
-    fn default() -> Self {
-        Self {
-            state: FastMutex::new(State::default()),
-        }
-    }
+    metrics: &'static MasterMetrics,
 }
 
 impl CapacityBalancer {
+    pub(crate) fn new(metrics: &'static MasterMetrics, enabled: bool) -> Self {
+        let balancer = Self {
+            state: FastMutex::new(State::default()),
+            metrics,
+        };
+        balancer.metrics.balancer.set_state(if enabled {
+            Phase::Idle.as_str()
+        } else {
+            Phase::Disabled.as_str()
+        });
+        balancer
+    }
+
     pub(crate) fn start(
         &self,
         fs: &MasterFilesystem,
@@ -114,7 +135,7 @@ impl CapacityBalancer {
                 "threshold must be between 0 and 1",
             ));
         }
-        Self::observe_epoch(fs, &mut state);
+        self.observe_epoch(fs, &mut state);
         if state.status.phase == Phase::Running {
             return if state.status.threshold_bps == Some(threshold) {
                 Ok(state.status.clone())
@@ -139,23 +160,36 @@ impl CapacityBalancer {
             },
             ..Default::default()
         };
+        self.metrics.balancer.set_state(Phase::Running.as_str());
         Ok(state.status.clone())
     }
 
     pub(crate) fn stop(&self, fs: &MasterFilesystem) -> FsResult<BalanceStatus> {
         let mut state = self.state.lock();
         fs.master_monitor.check_serving()?;
-        Self::observe_epoch(fs, &mut state);
+        self.observe_epoch(fs, &mut state);
         if state.status.phase == Phase::Running {
             state.stop();
         }
+        let status = if fs.conf.balancer_enabled {
+            state.status.phase.as_str()
+        } else {
+            Phase::Disabled.as_str()
+        };
+        self.metrics.balancer.set_state(status);
         Ok(state.status.clone())
     }
 
     pub(crate) fn status(&self, fs: &MasterFilesystem) -> FsResult<BalanceStatus> {
         let mut state = self.state.lock();
         fs.master_monitor.check_serving()?;
-        Self::observe_epoch(fs, &mut state);
+        self.observe_epoch(fs, &mut state);
+        let phase = if fs.conf.balancer_enabled {
+            state.status.phase
+        } else {
+            Phase::Disabled
+        };
+        self.metrics.balancer.set_state(phase.as_str());
         Ok(if fs.conf.balancer_enabled {
             state.status.clone()
         } else {
@@ -166,13 +200,13 @@ impl CapacityBalancer {
         })
     }
 
-    fn observe_epoch(fs: &MasterFilesystem, state: &mut State) {
+    fn observe_epoch(&self, fs: &MasterFilesystem, state: &mut State) {
         if state
             .epoch
             .is_some_and(|epoch| !fs.can_dispatch_drain_deletes(epoch))
             && matches!(state.status.phase, Phase::Running | Phase::Stopping)
         {
-            state.leadership_changed();
+            state.leadership_changed(&self.metrics.balancer);
         }
     }
 
@@ -201,10 +235,13 @@ impl CapacityBalancer {
 
     fn tick(&self, fs: &MasterFilesystem, replication: &MasterReplicationManager) {
         let mut state = self.state.lock();
-        Self::observe_epoch(fs, &mut state);
-        if let Err(error) = state.advance(fs, replication) {
+        self.observe_epoch(fs, &mut state);
+        self.metrics.balancer.set_state(state.status.phase.as_str());
+        if let Err(error) = state.advance(fs, replication, &self.metrics.balancer) {
+            self.metrics.balancer.error("internal_error");
             state.block(error.to_string());
         }
+        self.metrics.balancer.set_state(state.status.phase.as_str());
     }
 }
 
@@ -218,10 +255,11 @@ impl State {
         };
     }
 
-    fn leadership_changed(&mut self) {
+    fn leadership_changed(&mut self, metrics: &super::master_metrics::BalancerMetrics) {
         self.round = None;
         self.pending = None;
         self.status.inflight_block = None;
+        metrics.inflight_moves.set(0);
         self.status.phase = Phase::LeadershipChanged;
         self.status.detail = Some("serving epoch changed; a new manual start is required".into());
     }
@@ -236,20 +274,35 @@ impl State {
         &mut self,
         fs: &MasterFilesystem,
         replication: &MasterReplicationManager,
+        metrics: &super::master_metrics::BalancerMetrics,
     ) -> FsResult<()> {
         if let Some(pending) = self.pending.as_mut() {
-            let Some(moved) = pending.settled(fs, replication)? else {
+            let Some(settlement) = pending.settled(fs, replication)? else {
                 return Ok(());
             };
+            let (confirmed, fresh) = settlement;
+            let pending_len = pending.len;
             self.pending = None;
             self.status.inflight_block = None;
-            if moved {
+            metrics.inflight_moves.set(0);
+            if confirmed {
                 self.status.completed_moves = self.status.completed_moves.saturating_add(1);
+                metrics.bytes_moved_total.inc_by(pending_len as i64);
             }
             if self.status.phase == Phase::Stopping {
+                if !confirmed {
+                    metrics.error("move_not_settled");
+                }
                 self.status.phase = Phase::Stopped;
-            } else if self.status.phase == Phase::Running && !moved {
-                self.block("Move did not settle with a released source and fresh capacity reports");
+            } else if self.status.phase == Phase::Running && (!confirmed || !fresh) {
+                if !confirmed {
+                    metrics.error("move_not_settled");
+                }
+                self.block(if confirmed {
+                    "Move completed but fresh capacity reports were not observed"
+                } else {
+                    "Move did not settle with a released source and fresh capacity reports"
+                });
             }
         }
         if self.status.phase != Phase::Running {
@@ -262,18 +315,21 @@ impl State {
             return Ok(());
         };
         if self.round.is_none() {
-            self.begin_round(fs)?;
+            self.begin_round(fs, metrics)?;
         }
         let Some(round) = self.round.as_mut() else {
             return Ok(());
         };
-        if let Some((len, pending)) = round.scan(fs, replication, epoch)? {
+        if let Some((len, pending)) = round.scan(fs, replication, metrics, epoch)? {
             self.status.round_admitted_bytes += len;
             self.status.inflight_block = Some(pending.block_id);
+            metrics.inflight_moves.set(1);
+            metrics.bytes_admitted_total.inc_by(len as i64);
             self.pending = Some(pending);
         } else if round.source_index == round.sources.len() {
             if self.status.round_admitted_bytes == 0 {
                 self.block("no eligible block fits the current source, target and round budgets");
+                metrics.error("no_progress");
             } else {
                 // All admitted Moves have settled, including fresh capacity evidence.
                 self.round = None;
@@ -282,7 +338,11 @@ impl State {
         Ok(())
     }
 
-    fn begin_round(&mut self, fs: &MasterFilesystem) -> FsResult<()> {
+    fn begin_round(
+        &mut self,
+        fs: &MasterFilesystem,
+        metrics: &super::master_metrics::BalancerMetrics,
+    ) -> FsResult<()> {
         let mut samples = Vec::new();
         let mut sessions = BTreeMap::new();
         let now = LocalTime::mills();
@@ -307,17 +367,34 @@ impl State {
         )
         .map_err(|error| FsError::invalid_argument(error.to_string()))?;
         match plan.outcome {
-            PlanOutcome::Balanced => self.status.phase = Phase::Balanced,
+            PlanOutcome::Balanced => {
+                self.status.phase = Phase::Balanced;
+                metrics.set_state(Phase::Balanced.as_str());
+            }
             PlanOutcome::Planned => {
                 self.status.round = self.status.round.saturating_add(1);
+                metrics.rounds_total.inc();
+                metrics
+                    .round_bytes_planned_total
+                    .inc_by(plan.total_bytes as i64);
                 self.status.round_budget_bytes = plan.total_bytes;
                 self.status.round_admitted_bytes = 0;
                 self.round = Some(Round::from_plan(plan, sessions));
             }
-            PlanOutcome::NoEligibleWorkers => self.block("no fresh Worker to plan against"),
-            PlanOutcome::NoFeasibleMove => self.block("no feasible source and target byte budgets"),
+            PlanOutcome::NoEligibleWorkers => {
+                self.block("no fresh Worker to plan against");
+                metrics.set_state(Phase::Blocked.as_str());
+                metrics.error("no_feasible_move");
+            }
+            PlanOutcome::NoFeasibleMove => {
+                self.block("no feasible source and target byte budgets");
+                metrics.set_state(Phase::Blocked.as_str());
+                metrics.error("no_feasible_move");
+            }
             PlanOutcome::BudgetExhausted => {
-                self.block("round budget is zero; set master.balancer_bytes_per_iteration")
+                self.block("round budget is zero; set master.balancer_bytes_per_iteration");
+                metrics.set_state(Phase::Blocked.as_str());
+                metrics.error("no_feasible_move");
             }
         }
         Ok(())
@@ -362,6 +439,7 @@ impl Round {
         &mut self,
         fs: &MasterFilesystem,
         replication: &MasterReplicationManager,
+        metrics: &super::master_metrics::BalancerMetrics,
         epoch: Epoch,
     ) -> FsResult<Option<(u64, Pending)>> {
         let Some(&(source, source_left)) = self.sources.get(self.source_index) else {
@@ -386,7 +464,12 @@ impl Round {
             dir.scan_worker_block_ids(source, self.cursor, BLOCKS_PER_TICK)?
         };
         for block_id in ids {
-            if replication.block_copy_busy(block_id) || !fs.can_dispatch_drain_deletes(epoch) {
+            if replication.block_copy_busy(block_id) {
+                metrics.skipped("busy");
+                continue;
+            }
+            if !fs.can_dispatch_drain_deletes(epoch) {
+                metrics.skipped("leadership_changed");
                 continue;
             }
             let dir = fs.fs_dir.read();
@@ -394,10 +477,12 @@ impl Round {
             let Some(block) = dir.replication_block_state(block_id)? else {
                 continue;
             };
-            if !block.complete
-                || block.len <= 0
-                || block.len as u64 > source_left.min(self.remaining)
-            {
+            if !block.complete {
+                metrics.skipped("incomplete");
+                continue;
+            }
+            if block.len <= 0 || block.len as u64 > source_left.min(self.remaining) {
+                metrics.skipped("oversized_or_invalid");
                 continue;
             }
             let len = block.len as u64;
@@ -425,6 +510,7 @@ impl Round {
             let Ok(chosen) = WeightedWorkerPolicy::new()
                 .choose(registered, ChooseContext::with_num(1, block.len, excluded))
             else {
+                metrics.skipped("no_target");
                 continue;
             };
             let Some(target) = chosen.first().map(|w| w.worker_id) else {
@@ -454,6 +540,7 @@ impl Round {
                 return Ok(Some((
                     len,
                     Pending {
+                        len,
                         block_id,
                         request,
                         observed_at_ms: None,
@@ -481,7 +568,7 @@ impl Pending {
         &mut self,
         fs: &MasterFilesystem,
         replication: &MasterReplicationManager,
-    ) -> FsResult<Option<bool>> {
+    ) -> FsResult<Option<(bool, bool)>> {
         if replication.block_copy_busy(self.block_id) {
             return Ok(None);
         }
@@ -491,12 +578,12 @@ impl Pending {
             workers.get_worker(self.request.source),
             workers.get_worker(self.request.target),
         ) else {
-            return Ok(Some(false));
+            return Ok(Some((false, false)));
         };
         if source.worker_session_id != self.request.source_session
             || target.worker_session_id != self.request.target_session
         {
-            return Ok(Some(false));
+            return Ok(Some((false, false)));
         }
         if workers.has_replica_release(self.block_id, self.request.source) {
             // The release is authoritative only after the Worker has reported
@@ -504,7 +591,7 @@ impl Pending {
             return Ok(None);
         }
         let Some(state) = dir.replication_block_state(self.block_id)? else {
-            return Ok(Some(false));
+            return Ok(Some((false, false)));
         };
         let source_present = state
             .locations
@@ -519,10 +606,10 @@ impl Pending {
             // the fenced source release. Keep the single in-flight Move fenced
             // until the deletion acknowledgement removes the source metadata.
             // The early return above already ruled out a queued release.
-            return Ok(Some(false));
+            return Ok(Some((false, false)));
         }
         if !target_present || state.needs_replica(self.block_id, &workers) {
-            return Ok(Some(false));
+            return Ok(Some((false, false)));
         }
         let observed = match self.observed_at_ms {
             Some(observed) => observed,
@@ -539,9 +626,9 @@ impl Pending {
             Instant::now() + Duration::from_millis(fs.conf.worker_lost_interval_ms().max(1))
         });
         if source.last_update > observed && target.last_update > observed {
-            Ok(Some(true))
+            Ok(Some((true, true)))
         } else if Instant::now() >= deadline {
-            Ok(Some(false))
+            Ok(Some((true, false)))
         } else {
             Ok(None)
         }
@@ -618,7 +705,9 @@ mod tests {
             epoch: Some(fs.drain_delete_epoch()),
             ..Default::default()
         };
-        state.begin_round(&fs).unwrap();
+        let _serial = Master::metric_test_serial();
+        let metrics = Master::get_metrics().unwrap();
+        state.begin_round(&fs, &metrics.balancer).unwrap();
         assert_eq!(state.status.phase, Phase::Balanced);
         assert_eq!(state.status.detail, None);
     }
@@ -712,6 +801,7 @@ mod tests {
 
     fn pending_move(block_id: i64, source: u32, target: u32) -> Pending {
         Pending {
+            len: 4,
             block_id,
             request: MoveRequest {
                 source,
@@ -749,7 +839,10 @@ mod tests {
         let block = settle_block(&fs, "/move", 2, &[1, 2]);
         let manager = settle_manager(&fs, &conf);
         let mut pending = pending_move(block, 1, 2);
-        assert_eq!(pending.settled(&fs, &manager).unwrap(), Some(false));
+        assert_eq!(
+            pending.settled(&fs, &manager).unwrap(),
+            Some((false, false))
+        );
     }
 
     #[test]
@@ -771,13 +864,13 @@ mod tests {
                 wm.worker_map.workers.get_mut(&id).unwrap().last_update = observed + 1;
             }
         }
-        assert_eq!(pending.settled(&fs, &manager).unwrap(), Some(true));
+        assert_eq!(pending.settled(&fs, &manager).unwrap(), Some((true, true)));
 
         // Missing the refresh deadline reports a failed settlement.
         let mut stale = pending_move(block, 1, 2);
         assert_eq!(stale.settled(&fs, &manager).unwrap(), None);
         stale.refresh_deadline = Some(Instant::now() - Duration::from_millis(1));
-        assert_eq!(stale.settled(&fs, &manager).unwrap(), Some(false));
+        assert_eq!(stale.settled(&fs, &manager).unwrap(), Some((true, false)));
     }
 
     #[test]
@@ -788,6 +881,7 @@ mod tests {
                 ..Default::default()
             },
             pending: Some(Pending {
+                len: 1_024,
                 block_id: 7,
                 request: MoveRequest {
                     source: 1,
@@ -808,6 +902,11 @@ mod tests {
 
     #[test]
     fn leadership_change_clears_only_leader_local_controller_state() {
+        use crate::master::Master;
+
+        let _serial = Master::metric_test_serial();
+        let metrics = Master::get_metrics().unwrap();
+        metrics.balancer.inflight_moves.set(1);
         let mut state = State {
             status: BalanceStatus {
                 phase: Phase::Running,
@@ -815,6 +914,7 @@ mod tests {
             },
             epoch: Some((1, 2)),
             pending: Some(Pending {
+                len: 1_024,
                 block_id: 8,
                 request: MoveRequest {
                     source: 1,
@@ -827,10 +927,11 @@ mod tests {
             }),
             ..Default::default()
         };
-        state.leadership_changed();
+        state.leadership_changed(&metrics.balancer);
         assert_eq!(state.status.phase, Phase::LeadershipChanged);
         assert!(state.pending.is_none());
         assert!(state.round.is_none());
         assert_eq!(state.status.inflight_block, None);
+        assert_eq!(metrics.balancer.inflight_moves.get(), 0);
     }
 }
