@@ -609,6 +609,16 @@ jobs:
         run: |
           cargo test -p curvine-server --test journal_consistency_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
 
+      # `journal_test` only ran in the daily coverage workflow, so five of its
+      # tests failed on the nightly run for weeks unnoticed (#2817). The two
+      # raft/coalesce tests are skipped here: they intermittently fail with and
+      # without any change and need their own fix before they can gate PRs.
+      - name: Journal replay tests
+        run: |
+          cargo test -p curvine-server --test journal_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1 \
+            --skip test_raft_consensus_and_state_synchronization_between_two_masters \
+            --skip test_coalesced_add_block_replays_identically_on_follower
+
       - name: Replication lifecycle regression tests
         run: |
           # Exercise the real Master/Worker submit, dropped-report, reaper and
