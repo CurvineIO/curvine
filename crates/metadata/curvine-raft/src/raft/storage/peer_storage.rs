@@ -24,6 +24,7 @@ use log::{error, info, warn};
 use prost::Message;
 use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
 use raft::{GetEntriesContext, RaftState, StateRole, Storage};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -43,33 +44,32 @@ pub struct PeerStorage<A, B> {
     pub(crate) client: RaftClient,
 }
 
-/// Admission of peer snapshot adoptions, keyed by (index, owner). Ownership
-/// travels with the admitted job: the slot is cleared when that job ends, and
-/// only while it still names that job, so a newer report supersedes an older
-/// adoption without being cleared by it.
+/// Admission of peer snapshot adoptions, keyed by (index, owner). A key is
+/// admitted at most once while its job runs, and each guard removes exactly
+/// its own key on drop, so an older admission can never clear a newer one.
+/// Adoptions of different keys (a newer checkpoint, another owner) proceed
+/// side by side; the log store discards an older copy that finishes second.
 #[derive(Clone, Default)]
 struct AdoptionSlots {
-    key: Arc<Mutex<Option<(u64, u64)>>>,
+    keys: Arc<Mutex<HashSet<(u64, u64)>>>,
 }
 
 impl AdoptionSlots {
     /// Admit an adoption for `key`; `None` means the same key is already in
     /// flight and the report should be treated as accepted.
     fn begin(&self, key: (u64, u64)) -> Option<AdoptionSlot> {
-        let mut slot = self.lock();
-        if *slot == Some(key) {
+        if !self.lock().insert(key) {
             return None;
         }
-        *slot = Some(key);
         Some(AdoptionSlot {
             slots: self.clone(),
             key,
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(u64, u64)>> {
-        match self.key.lock() {
-            Ok(slot) => slot,
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<(u64, u64)>> {
+        match self.keys.lock() {
+            Ok(keys) => keys,
             Err(poisoned) => poisoned.into_inner(),
         }
     }
@@ -82,10 +82,7 @@ struct AdoptionSlot {
 
 impl Drop for AdoptionSlot {
     fn drop(&mut self) {
-        let mut slot = self.slots.lock();
-        if *slot == Some(self.key) {
-            *slot = None;
-        }
+        self.slots.lock().remove(&self.key);
     }
 }
 
@@ -464,24 +461,6 @@ where
         // private copy and register that instead.
         if snapshot.node_id != self.id && snapshot.files_data.is_some() {
             let reported_index = snapshot.fsm_state.applied.index;
-            if let Some(latest) = self.log_store.latest_snapshot()? {
-                let registered_index = latest.get_metadata().index;
-                if reported_index < registered_index {
-                    return Ok(false);
-                }
-                if reported_index == registered_index {
-                    // Same index: only worth adopting when the registered copy
-                    // is still a peer's directory.
-                    let owned = SnapshotData::decode(latest.data.as_ref())
-                        .map(|registered| registered.node_id == self.id)
-                        .unwrap_or(false);
-                    if owned {
-                        return Ok(false);
-                    }
-                }
-            }
-
-            let snapshot_id = snapshot.snapshot_id;
             let owner = snapshot.node_id;
             // A report for a checkpoint already being adopted (an RPC retry,
             // a re-report) must not start a second full copy: the executor is
@@ -490,11 +469,20 @@ where
             let Some(adopted) = self.adoption_in_flight.begin((reported_index, owner)) else {
                 info!(
                     "adopt snapshot {} from node {} is already in flight",
-                    snapshot_id, owner
+                    snapshot.snapshot_id, owner
                 );
                 return Ok(true);
             };
 
+            // Decide under the admission, not before it: a retry can read
+            // `latest_snapshot` before a finished adoption publishes its local
+            // copy, and only reach `begin` after that job released its key.
+            // With the key held, this read observes every earlier adoption.
+            if !self.adoption_is_needed(reported_index)? {
+                return Ok(false);
+            }
+
+            let snapshot_id = snapshot.snapshot_id;
             let ps = self.clone();
             // The adoption can take as long as the checkpoint is large; never
             // block the raft driver on a full executor queue. The slot guard
@@ -559,6 +547,28 @@ where
         }
 
         Ok(accepted)
+    }
+
+    /// Whether a reported snapshot at `reported_index` still needs adopting:
+    /// only when it is newer than the registered copy, or the registered copy
+    /// at the same index is still a peer's directory.
+    fn adoption_is_needed(&self, reported_index: u64) -> RaftResult<bool> {
+        let Some(latest) = self.log_store.latest_snapshot()? else {
+            return Ok(true);
+        };
+        let registered_index = latest.get_metadata().index;
+        if reported_index < registered_index {
+            return Ok(false);
+        }
+        if reported_index == registered_index {
+            let owned = SnapshotData::decode(latest.data.as_ref())
+                .map(|registered| registered.node_id == self.id)
+                .unwrap_or(false);
+            if owned {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Download a checkpoint another member reported and register this
@@ -792,14 +802,14 @@ mod adoption_slots_tests {
     }
 
     #[test]
-    fn the_slot_clears_when_the_adoption_ends() {
+    fn a_retry_after_the_admission_ended_is_admitted_again() {
         let slots = AdoptionSlots::default();
         drop(slots.begin((7, 2)).expect("first report admitted"));
         assert!(slots.begin((7, 2)).is_some());
     }
 
     #[test]
-    fn a_newer_report_supersedes_without_being_cleared_by_the_older_one() {
+    fn the_guard_removes_only_its_own_key() {
         let slots = AdoptionSlots::default();
         let older = slots.begin((7, 2)).expect("older report admitted");
         let newer = slots.begin((8, 2)).expect("newer report admitted");
@@ -808,8 +818,34 @@ mod adoption_slots_tests {
             slots.begin((8, 2)).is_none(),
             "the older guard must not clear the newer key"
         );
+        assert!(
+            slots.begin((7, 2)).is_some(),
+            "the older key must be free once its job ended"
+        );
         drop(newer);
         assert!(slots.begin((8, 2)).is_some());
+    }
+
+    /// A report for index 8 can supersede index 7 while 7 still downloads and
+    /// complete first; a retry of 7 must then wait for the original job
+    /// instead of starting a third copy. The set admits A -> B -> A as exactly
+    /// two jobs, and an older guard can no longer clear a newer admission of
+    /// the same key.
+    #[test]
+    fn a_superseded_key_is_admitted_at_most_once() {
+        let slots = AdoptionSlots::default();
+        let older = slots.begin((7, 2)).expect("adoption of 7 admitted");
+        let newer = slots.begin((8, 2)).expect("adoption of 8 admitted");
+        drop(newer);
+        assert!(
+            slots.begin((7, 2)).is_none(),
+            "the retry of 7 must wait for the still-running adoption"
+        );
+        drop(older);
+        assert!(
+            slots.begin((7, 2)).is_some(),
+            "the key is free again once the running job ends"
+        );
     }
 
     #[test]
