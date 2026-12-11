@@ -203,57 +203,67 @@ impl MiniCluster {
     /// handles this cluster retained are dropped before the wait: they keep the
     /// filesystem and block-store graphs alive, and the servers cannot release
     /// their runtimes while those are held elsewhere. Idempotent.
+    ///
+    /// A server leaves the cluster only once its thread is joined, so a panic
+    /// part-way through leaves the remainder for the next call — `Drop` makes
+    /// one — instead of dropping handles whose threads still run.
     pub fn stop(&self) {
-        let (masters, workers) = {
-            let mut guard = self.servers.lock().unwrap();
-            if guard.stopped {
-                return;
-            }
-            guard.stopped = true;
-            (
-                std::mem::take(&mut guard.masters),
-                std::mem::take(&mut guard.workers),
-            )
-        };
+        if self
+            .servers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped
+        {
+            return;
+        }
 
         self.master_entries.clear();
         #[cfg(feature = "fault-injection")]
         self.worker_stores.clear();
 
-        info!(
-            "stopping mini cluster: {} masters, {} workers",
-            masters.len(),
-            workers.len()
-        );
-
-        for worker in &workers {
+        // Workers before masters: a worker's rpc shutdown hook unregisters it
+        // from the master, and doing that against a stopped master turns a fast
+        // goodbye into minutes of retries. Every server gets its own budget, so
+        // one that spends all of it unregistering cannot leave the servers
+        // behind it — masters included — with no time at all.
+        while let Some(worker) = Self::take_next(&self.servers, |servers| &mut servers.workers) {
             worker.shutdown.shutdown();
+            Self::await_stop(worker);
         }
-        // Wait for the workers before touching the masters: a worker's rpc
-        // shutdown hook unregisters it from the master, and doing that against
-        // a stopped master turns a fast goodbye into minutes of retries.
-        let deadline = Instant::now() + Self::STOP_TIMEOUT;
-        for worker in workers {
-            Self::await_stop(worker, deadline);
+        while let Some(master) = Self::take_next(&self.servers, |servers| &mut servers.masters) {
+            master.shutdown.shutdown();
+            Self::await_stop(master);
         }
 
-        for master in &masters {
-            master.shutdown.shutdown();
-        }
-        // One budget for the whole cluster: a wedged runtime must not hang the
-        // caller, and every server already had its stop request.
-        for master in masters {
-            Self::await_stop(master, deadline);
+        self.servers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped = true;
+    }
+
+    /// Takes the oldest server of one kind out of the cluster, if any is left.
+    ///
+    /// The lock is released before the server is stopped, and taken again per
+    /// server, so a panic while stopping one cannot poison the way to the rest.
+    fn take_next<S>(
+        servers: &Mutex<RunningServers>,
+        pick: impl FnOnce(&mut RunningServers) -> &mut Vec<RunningServer<S>>,
+    ) -> Option<RunningServer<S>> {
+        let mut guard = servers.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = pick(&mut guard);
+        if queue.is_empty() {
+            None
+        } else {
+            Some(queue.remove(0))
         }
     }
 
-    /// Longest a `stop` waits for all of a cluster's servers to return.
+    /// Longest a `stop` waits for one server to return.
     const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
-    fn await_stop<S>(server: RunningServer<S>, deadline: Instant) {
-        let expected = server
-            .done
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    fn await_stop<S>(server: RunningServer<S>) {
+        let started = Instant::now();
+        let expected = server.done.recv_timeout(Self::STOP_TIMEOUT);
         match expected {
             // The thread reported it returned, or dropped the sender by
             // unwinding: either way it is not running any more.
@@ -261,9 +271,9 @@ impl MiniCluster {
                 let _ = server.thread.join();
             }
             Err(RecvTimeoutError::Timeout) => warn!(
-                "mini cluster {} did not stop within {}s",
+                "mini cluster {} did not stop within {:?}",
                 server.label,
-                Self::STOP_TIMEOUT.as_secs()
+                started.elapsed()
             ),
         }
     }
