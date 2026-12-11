@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::common::UfsFactory;
+use crate::concurrency::{task_price, task_uses_egress, TaskPrice};
 use crate::job_worker_client::legacy_load_task_request;
 use crate::transfer::planner_registry::PlannerRegistry;
 use crate::transfer::{job_mount_snapshot, ClusterMetadataCache, MountSnapshot, TransferMetrics};
@@ -105,6 +106,10 @@ pub struct TaskDispatchContext<'a> {
 pub type TaskPayloadBuilder =
     Box<dyn Fn(&TaskDispatchContext<'_>) -> FsResult<SubmitTaskRequest> + Send + Sync>;
 
+/// Batch-scoped pricing of a task against the cluster-wide in-flight budget.
+/// `None` for a task whose UFS traffic does not cross the shared egress.
+pub type TaskPricer = Box<dyn Fn(&TransferTaskRecord) -> Option<TaskPrice> + Send + Sync>;
+
 #[async_trait]
 pub trait TransferPlannerPlugin: Send + Sync {
     /// Kinds this implementation handles.
@@ -147,6 +152,24 @@ pub trait TransferPlannerPlugin: Send + Sync {
         context: &PlannerContext,
         progress: Option<&PlanningProgressSink>,
     ) -> FsResult<PlannedTransfer>;
+
+    /// Prepare, once per batch, how this planner's tasks are priced against
+    /// the cluster-wide in-flight budget. The default is "not at all": a
+    /// planner that does not say what its tasks hold is dispatched without it.
+    fn prepare_task_pricer(
+        &self,
+        _job: &TransferJobRecord,
+        _context: &PlannerContext,
+    ) -> FsResult<Option<TaskPricer>> {
+        Ok(None)
+    }
+
+    /// Whether tasks of one job can differ in being priced. When they cannot,
+    /// a batch the budget has stopped is left Pending without pricing the
+    /// rest of it.
+    fn task_prices_differ(&self) -> bool {
+        false
+    }
 
     /// Prepare a payload encoder once per batch. New kinds use the job's spec
     /// version and the task's opaque spec bytes in the protobuf envelope.
@@ -935,6 +958,19 @@ impl TransferPlanner {
             .prepare_task_payload(job, &self.context)
     }
 
+    pub(crate) fn prepare_task_pricer(
+        &self,
+        job: &TransferJobRecord,
+    ) -> FsResult<Option<TaskPricer>> {
+        self.registry
+            .get(job.kind)?
+            .prepare_task_pricer(job, &self.context)
+    }
+
+    pub(crate) fn task_prices_differ(&self, kind: TransferKind) -> FsResult<bool> {
+        Ok(self.registry.get(kind)?.task_prices_differ())
+    }
+
     pub(crate) fn task_type(&self, kind: TransferKind) -> FsResult<TransferKind> {
         Ok(self.registry.get(kind)?.task_type(kind))
     }
@@ -1028,6 +1064,35 @@ impl TransferPlannerPlugin for LoadExportPlanner {
         progress: Option<&PlanningProgressSink>,
     ) -> FsResult<PlannedTransfer> {
         context.plan_load_export(job, progress).await
+    }
+
+    fn prepare_task_pricer(
+        &self,
+        job: &TransferJobRecord,
+        context: &PlannerContext,
+    ) -> FsResult<Option<TaskPricer>> {
+        let mount = job_mount_snapshot(job, &context.cache)?;
+        let job_info = context.transfer_job_info(job, &mount);
+        Ok(Some(Box::new(move |task| {
+            // The same task description the worker prices, so the scheduler
+            // and the worker's gate agree on what the task holds.
+            let source_meta =
+                serde_json::from_str::<TransferSourcePlan>(&task.source_read_plan_json)
+                    .map(|plan| plan.source)
+                    .unwrap_or_default();
+            let info = TransferTaskInfo {
+                job: job_info.clone(),
+                task_id: task.task_id.clone(),
+                worker: Default::default(),
+                source_path: task.source_path.clone(),
+                target_path: task.target_path.clone(),
+                create_time: 0,
+                source_read_plan_json: String::new(),
+                source_meta,
+                transfer_report: None,
+            };
+            task_uses_egress(&info).then(|| task_price(&info))
+        })))
     }
 
     fn prepare_task_payload(

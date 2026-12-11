@@ -28,10 +28,9 @@
 //! the budget up while goodput improves and settles one step below the level
 //! where it stopped improving.
 
-use curvine_config::{JobConf, LoadTransferDefaults};
-use curvine_fs_api::Path;
+pub use crate::concurrency::ProbePolicy;
+use crate::concurrency::{task_pipeline, BudgetProber, DropReason, ProbeOutcome, WindowSample};
 use curvine_model::TransferTaskInfo;
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -114,93 +113,6 @@ static INFLIGHT_WINDOWS_DROPPED: LazyLock<Option<curvine_metrics::CounterVec>> =
         .ok()
     });
 
-/// Policy for probing the in-flight byte budget.
-///
-/// Every `window` the controller measures goodput (completed bytes per second,
-/// fed by [`InflightBytesGate::record_completed`]) and only accepts the sample
-/// when the budget was actually the binding constraint (the window's in-flight
-/// peak reached 90% of the target and at least one whole task fit in the
-/// completed bytes). A worker that is app-limited must not read as "the budget
-/// is too large".
-///
-/// Startup: while goodput improves by at least `min_gain_percent`, grow by
-/// `growth_percent` (floored at one task's footprint); after `settle_windows`
-/// flat windows return to the last budget that produced a gain.
-///
-/// Steady state: every `probe_interval_rounds` windows (or immediately when
-/// goodput falls `drop_percent` below the recent baseline, rate limited by
-/// `min_probe_interval_rounds`) probe down 25%, then up 25%, and keep the
-/// direction that wins by `probe_gain_percent`. Down-probing is what pulls a
-/// budget that is too large back during a plateau.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProbePolicy {
-    pub min_bytes: i64,
-    pub max_bytes: i64,
-    pub window: Duration,
-    pub growth_percent: u32,
-    pub min_gain_percent: u32,
-    pub settle_windows: u32,
-    pub warmup_windows: u32,
-    pub probe_interval_rounds: u32,
-    pub min_probe_interval_rounds: u32,
-    pub baseline_rounds: u32,
-    pub drop_percent: u32,
-    pub probe_gain_percent: u32,
-    /// Budget step for the up test. Kept separate from `probe_gain_percent`
-    /// (the acceptance bar): a 5% budget step on a budget that holds 64 tasks
-    /// can only buy a 4.7% gain even under perfect scaling, so it could never
-    /// pass its own acceptance bar.
-    pub probe_step_percent: u32,
-}
-
-impl ProbePolicy {
-    /// Grow by 50%, but never by less than the largest permit a task has
-    /// reserved. A pure 50% step can land inside the same task slot (16 MiB ->
-    /// 24 MiB still admits one 16 MiB task) and look flat; growing by a whole
-    /// task slot always changes the admitted task count.
-    pub const DEFAULT_GROWTH_PERCENT: u32 = 50;
-    /// Require a real gain before growing again. 32 -> 64 MiB at the knee of the
-    /// dummy-server sweep bought +11% for 2x the memory; 15% rejects that.
-    pub const DEFAULT_MIN_GAIN_PERCENT: u32 = 15;
-    pub const DEFAULT_SETTLE_WINDOWS: u32 = 2;
-    pub const DEFAULT_WARMUP_WINDOWS: u32 = 1;
-    pub const DEFAULT_PROBE_INTERVAL_ROUNDS: u32 = 10;
-    pub const DEFAULT_MIN_PROBE_INTERVAL_ROUNDS: u32 = 5;
-    pub const DEFAULT_BASELINE_ROUNDS: u32 = 10;
-    pub const DEFAULT_DROP_PERCENT: u32 = 20;
-    pub const DEFAULT_PROBE_GAIN_PERCENT: u32 = 5;
-    pub const DEFAULT_PROBE_STEP_PERCENT: u32 = 25;
-
-    pub fn new(min_bytes: i64, max_bytes: i64, window: Duration) -> Self {
-        let min_bytes = min_bytes.max(1);
-        Self {
-            min_bytes,
-            max_bytes: max_bytes.max(min_bytes),
-            window,
-            growth_percent: Self::DEFAULT_GROWTH_PERCENT,
-            min_gain_percent: Self::DEFAULT_MIN_GAIN_PERCENT,
-            settle_windows: Self::DEFAULT_SETTLE_WINDOWS,
-            warmup_windows: Self::DEFAULT_WARMUP_WINDOWS,
-            probe_interval_rounds: Self::DEFAULT_PROBE_INTERVAL_ROUNDS,
-            min_probe_interval_rounds: Self::DEFAULT_MIN_PROBE_INTERVAL_ROUNDS,
-            baseline_rounds: Self::DEFAULT_BASELINE_ROUNDS,
-            drop_percent: Self::DEFAULT_DROP_PERCENT,
-            probe_gain_percent: Self::DEFAULT_PROBE_GAIN_PERCENT,
-            probe_step_percent: Self::DEFAULT_PROBE_STEP_PERCENT,
-        }
-    }
-}
-
-impl Default for ProbePolicy {
-    fn default() -> Self {
-        Self::new(
-            256 * 1024 * 1024,
-            8 * 1024 * 1024 * 1024,
-            Duration::from_secs(3),
-        )
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GateSnapshot {
     pub target_bytes: i64,
@@ -213,46 +125,16 @@ pub struct GateSnapshot {
     pub completed_bytes: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Startup,
-    Steady,
-    ProbeDown,
-    ProbeUp,
-}
-
 struct ProbeState {
     last_completed: i64,
-    warmup_left: u32,
-    phase: Phase,
-    /// Startup: goodput of the previous accepted window, and the budget that
-    /// produced the last gain (the fallback when the ramp flattens).
-    prev_goodput: u64,
-    last_good_target: i64,
-    flat_rounds: u32,
-    /// Steady state: rounds since the last probe cycle, and the goodput of the
-    /// last `baseline_rounds` valid windows.
-    rounds_since_probe: u32,
-    baseline: VecDeque<u64>,
-    /// Probe cycle: the budget and goodput the current down/up test is judged
-    /// against.
-    probe_base_w: i64,
-    probe_base_g: u64,
+    prober: BudgetProber,
 }
 
 impl ProbeState {
     fn new(policy: &ProbePolicy) -> Self {
         Self {
             last_completed: 0,
-            warmup_left: policy.warmup_windows,
-            phase: Phase::Startup,
-            prev_goodput: 0,
-            last_good_target: policy.min_bytes,
-            flat_rounds: 0,
-            rounds_since_probe: 0,
-            baseline: VecDeque::with_capacity(policy.baseline_rounds.max(1) as usize),
-            probe_base_w: policy.min_bytes,
-            probe_base_g: 0,
+            prober: BudgetProber::new(*policy),
         }
     }
 }
@@ -264,6 +146,11 @@ struct GateInner {
     /// Peak in-flight bytes since the last probe tick: proves the budget was
     /// the binding constraint during the window.
     window_peak: AtomicI64,
+    /// Peak since the last quota sync, reported to the transfer controller.
+    sync_peak: AtomicI64,
+    /// A worker has one metered gate (the byte budget). Other instances, such
+    /// as the stream gate, must not overwrite its gauges.
+    metered: bool,
     /// Largest reservation seen, used as the minimum probe step so a growth
     /// step always fits one more task.
     max_permit: AtomicI64,
@@ -285,9 +172,20 @@ pub struct InflightBytesGate {
 
 impl InflightBytesGate {
     pub fn new(target_bytes: i64) -> Self {
+        Self::build(target_bytes, true)
+    }
+
+    /// A gate that does not publish the `worker_load_inflight_*` metrics.
+    pub fn unmetered(target: i64) -> Self {
+        Self::build(target, false)
+    }
+
+    fn build(target_bytes: i64, metered: bool) -> Self {
         let target = target_bytes.max(1);
-        if let Some(gauge) = INFLIGHT_TARGET.as_ref() {
-            gauge.set(target);
+        if metered {
+            if let Some(gauge) = INFLIGHT_TARGET.as_ref() {
+                gauge.set(target);
+            }
         }
         Self {
             inner: Arc::new(GateInner {
@@ -295,6 +193,8 @@ impl InflightBytesGate {
                 used: AtomicI64::new(0),
                 peak_used: AtomicI64::new(0),
                 window_peak: AtomicI64::new(0),
+                sync_peak: AtomicI64::new(0),
+                metered,
                 max_permit: AtomicI64::new(0),
                 active: AtomicUsize::new(0),
                 waiters: AtomicUsize::new(0),
@@ -327,10 +227,12 @@ impl InflightBytesGate {
         self.inner.used.load(Ordering::Acquire)
     }
 
+    /// Set the budget. Zero admits nothing: a worker whose quota went to
+    /// another worker must not start a task on the "one task always runs" rule.
     pub fn set_target(&self, bytes: i64) {
-        let target = bytes.max(1);
+        let target = bytes.max(0);
         self.inner.target.store(target, Ordering::Release);
-        if let Some(gauge) = INFLIGHT_TARGET.as_ref() {
+        if let Some(gauge) = self.inner.metric(&INFLIGHT_TARGET) {
             gauge.set(target);
         }
         // A raised budget may unblock waiters; a lowered one never adds work.
@@ -339,61 +241,89 @@ impl InflightBytesGate {
 
     /// Reserve `bytes` of the in-flight budget, waiting until they fit.
     ///
-    /// A request larger than the whole budget is clamped to the budget: a single
-    /// task must always be able to run, otherwise lowering the budget below one
-    /// task's cost deadlocks every load.
+    /// A request larger than a non-zero budget is clamped to the budget: a
+    /// single task must always be able to run, otherwise lowering the budget
+    /// below one task's cost deadlocks every load.
     pub async fn acquire(&self, bytes: i64) -> InflightPermit {
-        let requested = bytes.max(1);
-        // Remember the task's real footprint even when the reservation is
-        // clamped to a smaller budget, so growth steps can cross task sizes.
-        self.inner
-            .max_permit
-            .fetch_max(requested, Ordering::Relaxed);
         let started = Instant::now();
         let mut waited = false;
         loop {
-            let target = self.inner.target.load(Ordering::Acquire).max(1);
-            let size = requested.min(target);
-            if self.inner.try_reserve(size) {
+            if let Some(permit) = self.try_acquire(bytes) {
                 if waited {
                     let wait_ns = started.elapsed().as_nanos() as u64;
                     self.inner
                         .wait_ns_total
                         .fetch_add(wait_ns, Ordering::Relaxed);
-                    if let Some(counter) = INFLIGHT_WAIT_MS.as_ref() {
+                    if let Some(counter) = self.inner.metric(&INFLIGHT_WAIT_MS) {
                         counter.inc_by((wait_ns / 1_000_000) as i64);
                     }
                     if wait_ns >= 10_000_000_000 {
                         log::warn!(
                             "inflight byte admission waited {}s: task {} bytes, target {}, used {}",
                             wait_ns / 1_000_000_000,
-                            size,
+                            permit.size,
                             self.target_bytes(),
                             self.used_bytes()
                         );
                     }
                 }
-                return InflightPermit {
-                    inner: self.inner.clone(),
-                    size,
-                };
+                return permit;
             }
 
             if !waited {
                 waited = true;
                 self.inner.waits_total.fetch_add(1, Ordering::Relaxed);
-                if let Some(counter) = INFLIGHT_WAITS.as_ref() {
+                if let Some(counter) = self.inner.metric(&INFLIGHT_WAITS) {
                     counter.inc();
                 }
             }
-            self.inner.waiters.fetch_add(1, Ordering::AcqRel);
-            // The timeout is a safety net: `notify_waiters` only wakes futures
-            // that already registered, and a missed wakeup must not hang a task.
-            tokio::select! {
-                _ = self.inner.notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            self.changed().await;
+        }
+    }
+
+    /// One attempt at [`Self::acquire`]: the reservation, or `None` when it
+    /// does not fit now. A budget of 0 admits nothing.
+    pub fn try_acquire(&self, bytes: i64) -> Option<InflightPermit> {
+        let requested = bytes.max(1);
+        // Remember the task's real footprint even when the reservation is
+        // clamped to a smaller budget, so growth steps can cross task sizes.
+        self.inner
+            .max_permit
+            .fetch_max(requested, Ordering::Relaxed);
+        let target = self.inner.target.load(Ordering::Acquire);
+        let size = requested.min(target);
+        (target > 0 && self.inner.try_reserve(size)).then(|| InflightPermit {
+            inner: self.inner.clone(),
+            size,
+        })
+    }
+
+    /// Whether [`Self::try_acquire`] would succeed now. Nothing is reserved,
+    /// so the answer can be out of date by the time the caller acts on it.
+    pub fn fits(&self, bytes: i64) -> bool {
+        let target = self.inner.target.load(Ordering::Acquire);
+        let size = bytes.max(1).min(target);
+        target > 0 && self.inner.used.load(Ordering::Acquire).saturating_add(size) <= target
+    }
+
+    /// Wait until a failed [`Self::try_acquire`] is worth repeating: a permit
+    /// was released, the budget moved, or 20 ms passed. The timeout is a
+    /// safety net: `notify_waiters` only wakes futures that already
+    /// registered, and a missed wakeup must not hang a task.
+    pub async fn changed(&self) {
+        // Dropping the future (a task canceled while it waits) must take the
+        // waiter out of the count again.
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
             }
-            self.inner.waiters.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.inner.waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiting = Waiting(&self.inner.waiters);
+        tokio::select! {
+            _ = self.inner.notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
         }
     }
 
@@ -411,7 +341,7 @@ impl InflightBytesGate {
     /// windows (the budget was not what limited them) are dropped: they carry
     /// no information about the right budget.
     pub fn probe_tick(&self, elapsed: Duration) -> Option<i64> {
-        let policy = self.inner.probe?;
+        self.inner.probe?;
         let completed = self.inner.completed.load(Ordering::Relaxed);
         // A budget that was already full at the tick is binding too: no new
         // admission happened, but only because every byte was reserved.
@@ -425,15 +355,6 @@ impl InflightBytesGate {
         let delta = (completed - state.last_completed).max(0);
         state.last_completed = completed;
 
-        if state.warmup_left > 0 {
-            state.warmup_left -= 1;
-            drop_window("warmup");
-            return None;
-        }
-        if delta == 0 {
-            drop_window("idle");
-            return None;
-        }
         let target = self.target_bytes();
         let max_permit = self.inner.max_permit.load(Ordering::Relaxed).max(1);
         // App-limited sample: the queue was empty (upstream slow, disk slow, no
@@ -441,226 +362,76 @@ impl InflightBytesGate {
         // than the next task still counts as binding: nothing else fits.
         let reached_budget = window_peak * 10 >= target * 9;
         let next_task_cannot_fit = window_peak.saturating_add(max_permit) > target;
-        if !reached_budget && !next_task_cannot_fit {
-            drop_window("app_limited");
-            log::debug!(
-                "inflight byte probe: window dropped (app-limited) peak {} target {} delta {}",
-                window_peak,
-                target,
-                delta
-            );
-            return None;
-        }
-        let goodput = (delta as f64 / elapsed.as_secs_f64().max(0.001)) as u64;
-        if let Some(gauge) = INFLIGHT_WINDOW_PEAK.as_ref() {
-            gauge.set(window_peak);
-        }
-        if let Some(gauge) = INFLIGHT_WINDOW_GOODPUT.as_ref() {
-            gauge.set(goodput as i64);
-        }
-        log::debug!(
-            "inflight byte probe: window target {} peak {} completed {} goodput {} B/s phase {:?}",
+        let outcome = state.prober.on_window(WindowSample {
             target,
-            window_peak,
             delta,
-            goodput,
-            state.phase
-        );
-        let baseline_rounds = policy.baseline_rounds.max(1) as usize;
-        if state.baseline.len() >= baseline_rounds {
-            state.baseline.pop_front();
-        }
-        state.baseline.push_back(goodput);
-
-        match state.phase {
-            Phase::Startup => self.probe_startup(&policy, &mut state, target, goodput, max_permit),
-            Phase::Steady => self.probe_steady(&policy, &mut state, target, goodput, max_permit),
-            Phase::ProbeDown => self.probe_down(&policy, &mut state, target, goodput, max_permit),
-            Phase::ProbeUp => self.probe_up(&policy, &mut state, target, goodput),
-        }
-    }
-
-    fn grow_target(&self, policy: &ProbePolicy, target: i64, max_permit: i64) -> i64 {
-        let ratio_step = target as i128 * policy.growth_percent as i128 / 100;
-        let step = ratio_step.max(max_permit as i128).max(1);
-        (target as i128 + step).min(policy.max_bytes as i128) as i64
-    }
-
-    fn probe_startup(
-        &self,
-        policy: &ProbePolicy,
-        state: &mut ProbeState,
-        target: i64,
-        goodput: u64,
-        max_permit: i64,
-    ) -> Option<i64> {
-        let improved = state.prev_goodput == 0
-            || goodput * 100 >= state.prev_goodput * (100 + policy.min_gain_percent as u64);
-        if improved {
-            state.flat_rounds = 0;
-            state.prev_goodput = goodput;
-            state.last_good_target = target;
-            let grown = self.grow_target(policy, target, max_permit);
-            if grown <= target {
-                state.phase = Phase::Steady;
-                state.rounds_since_probe = 0;
-                return Some(target);
+            elapsed,
+            binding: reached_budget || next_task_cannot_fit,
+            max_permit,
+        });
+        match outcome {
+            ProbeOutcome::Dropped(reason) => {
+                drop_window(reason.as_str());
+                if reason == DropReason::AppLimited {
+                    log::debug!(
+                        "inflight byte probe: window dropped (app-limited) peak {} target {} delta {}",
+                        window_peak,
+                        target,
+                        delta
+                    );
+                }
+                None
             }
-            self.set_target(grown);
-            log::info!(
-                "inflight byte probe: startup {} -> {} bytes ({} B/s)",
-                target,
-                grown,
-                goodput
-            );
-            return Some(grown);
-        }
-
-        // A step that still fits the same number of tasks cannot change
-        // throughput (a 64-byte task in a 16 -> 80 byte budget is still one
-        // task). Grow again instead of calling this window flat.
-        let last_count = (state.last_good_target / max_permit).max(1);
-        let now_count = (target / max_permit).max(1);
-        if now_count <= last_count {
-            let grown = self.grow_target(policy, target, max_permit);
-            if grown > target {
-                self.set_target(grown);
-                return Some(grown);
+            ProbeOutcome::Evaluated {
+                goodput,
+                target: decided,
+            } => {
+                if let Some(gauge) = INFLIGHT_WINDOW_PEAK.as_ref() {
+                    gauge.set(window_peak);
+                }
+                if let Some(gauge) = INFLIGHT_WINDOW_GOODPUT.as_ref() {
+                    gauge.set(goodput as i64);
+                }
+                log::debug!(
+                    "inflight byte probe: window target {} peak {} completed {} goodput {} B/s phase {:?}",
+                    target,
+                    window_peak,
+                    delta,
+                    goodput,
+                    state.prober.phase()
+                );
+                if let Some(decided) = decided {
+                    if decided != target {
+                        self.set_target(decided);
+                    }
+                }
+                decided
             }
         }
-        state.flat_rounds += 1;
-        if state.flat_rounds < policy.settle_windows.max(1) {
-            return None;
-        }
-        state.phase = Phase::Steady;
-        state.rounds_since_probe = 0;
-        let settled = state
-            .last_good_target
-            .clamp(policy.min_bytes, policy.max_bytes);
-        self.set_target(settled);
-        log::info!(
-            "inflight byte probe: startup settled at {} bytes ({} B/s)",
-            settled,
-            goodput
-        );
-        Some(settled)
-    }
-
-    fn probe_steady(
-        &self,
-        policy: &ProbePolicy,
-        state: &mut ProbeState,
-        target: i64,
-        goodput: u64,
-        max_permit: i64,
-    ) -> Option<i64> {
-        state.rounds_since_probe += 1;
-        let baseline = *state.baseline.iter().max().unwrap_or(&goodput);
-        let dropped = baseline > 0 && goodput * 100 < baseline * (100 - policy.drop_percent as u64);
-        let due = state.rounds_since_probe >= policy.probe_interval_rounds.max(1);
-        let allowed = state.rounds_since_probe >= policy.min_probe_interval_rounds.max(1);
-        if !(due || (dropped && allowed)) {
-            return None;
-        }
-        // Never probe below one task's real footprint: a smaller budget is
-        // clamped on admission and cannot be compared.
-        let floor = policy.min_bytes.max(max_permit);
-        let down = (target as i128 * 3 / 4).max(floor as i128) as i64;
-        if down >= target {
-            // At the floor (or below one task) there is nothing to compare a
-            // down test against; probe up instead so a bandwidth increase can
-            // still be discovered.
-            let ratio = target as i128 * policy.probe_step_percent as i128 / 100;
-            let step = ratio.max(max_permit as i128).max(1);
-            let up = (target as i128 + step).min(policy.max_bytes as i128) as i64;
-            if up <= target {
-                return None;
-            }
-            state.probe_base_w = target;
-            state.probe_base_g = goodput;
-            state.phase = Phase::ProbeUp;
-            self.set_target(up);
-            log::info!(
-                "inflight byte probe: up-only test {} -> {} bytes ({} B/s)",
-                target,
-                up,
-                goodput
-            );
-            return Some(up);
-        }
-        state.probe_base_w = target;
-        state.probe_base_g = goodput;
-        state.phase = Phase::ProbeDown;
-        self.set_target(down);
-        log::info!(
-            "inflight byte probe: down test {} -> {} bytes ({} B/s, baseline {} B/s)",
-            target,
-            down,
-            goodput,
-            baseline
-        );
-        Some(down)
-    }
-
-    fn probe_down(
-        &self,
-        policy: &ProbePolicy,
-        state: &mut ProbeState,
-        target: i64,
-        goodput: u64,
-        max_permit: i64,
-    ) -> Option<i64> {
-        // Keep the smaller budget unless it lost more than the dead band.
-        let dead_band = 100u64.saturating_sub(policy.probe_gain_percent as u64);
-        if goodput * 100 >= state.probe_base_g * dead_band {
-            state.probe_base_w = target;
-            state.probe_base_g = goodput;
-        } else {
-            self.set_target(state.probe_base_w);
-        }
-        // The up step is `probe_step_percent` but never less than one task, so
-        // a budget that fits only one task can still discover a second one.
-        let ratio = state.probe_base_w as i128 * policy.probe_step_percent as i128 / 100;
-        let step = ratio.max(max_permit as i128).max(1);
-        let up = (state.probe_base_w as i128 + step).min(policy.max_bytes as i128) as i64;
-        if up <= state.probe_base_w {
-            state.phase = Phase::Steady;
-            state.rounds_since_probe = 0;
-            return Some(state.probe_base_w);
-        }
-        state.phase = Phase::ProbeUp;
-        self.set_target(up);
-        log::info!(
-            "inflight byte probe: up test {} -> {} bytes ({} B/s)",
-            state.probe_base_w,
-            up,
-            goodput
-        );
-        Some(up)
-    }
-
-    fn probe_up(
-        &self,
-        policy: &ProbePolicy,
-        state: &mut ProbeState,
-        target: i64,
-        goodput: u64,
-    ) -> Option<i64> {
-        let accept = goodput * 100 >= state.probe_base_g * (100 + policy.probe_gain_percent as u64);
-        let final_target = if accept { target } else { state.probe_base_w };
-        self.set_target(final_target);
-        state.phase = Phase::Steady;
-        state.rounds_since_probe = 0;
-        log::info!(
-            "inflight byte probe: steady at {} bytes after up test ({} B/s)",
-            final_target,
-            goodput
-        );
-        Some(final_target)
     }
 
     pub fn probe_configured(&self) -> bool {
         self.inner.probe.is_some()
+    }
+
+    /// In-flight peak since the previous call.
+    pub fn take_sync_peak(&self) -> i64 {
+        let used = self.used_bytes();
+        self.inner.sync_peak.swap(used, Ordering::Relaxed).max(used)
+    }
+
+    /// Put back a peak whose report did not arrive.
+    pub fn restore_sync_peak(&self, peak: i64) {
+        self.inner.sync_peak.fetch_max(peak, Ordering::Relaxed);
+    }
+
+    /// Largest reservation any task has asked for.
+    pub fn max_permit(&self) -> i64 {
+        self.inner.max_permit.load(Ordering::Relaxed)
+    }
+
+    pub fn waiters(&self) -> usize {
+        self.inner.waiters.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> GateSnapshot {
@@ -678,6 +449,14 @@ impl InflightBytesGate {
 }
 
 impl GateInner {
+    fn metric<'a, T>(&self, metric: &'a LazyLock<Option<T>>) -> Option<&'a T> {
+        if self.metered {
+            metric.as_ref()
+        } else {
+            None
+        }
+    }
+
     fn try_reserve(&self, size: i64) -> bool {
         let mut current = self.used.load(Ordering::Acquire);
         loop {
@@ -696,14 +475,15 @@ impl GateInner {
                     self.active.fetch_add(1, Ordering::Relaxed);
                     self.peak_used.fetch_max(next, Ordering::Relaxed);
                     self.window_peak.fetch_max(next, Ordering::Relaxed);
+                    self.sync_peak.fetch_max(next, Ordering::Relaxed);
                     self.max_permit.fetch_max(size, Ordering::Relaxed);
-                    if let Some(gauge) = INFLIGHT_BYTES.as_ref() {
+                    if let Some(gauge) = self.metric(&INFLIGHT_BYTES) {
                         gauge.set(next);
                     }
-                    if let Some(gauge) = INFLIGHT_ACTIVE.as_ref() {
+                    if let Some(gauge) = self.metric(&INFLIGHT_ACTIVE) {
                         gauge.set(self.active.load(Ordering::Relaxed) as i64);
                     }
-                    if let Some(counter) = INFLIGHT_GRANTS.as_ref() {
+                    if let Some(counter) = self.metric(&INFLIGHT_GRANTS) {
                         counter.inc();
                     }
                     return true;
@@ -730,10 +510,10 @@ impl Drop for InflightPermit {
     fn drop(&mut self) {
         self.inner.active.fetch_sub(1, Ordering::Relaxed);
         let used = self.inner.used.fetch_sub(self.size, Ordering::AcqRel) - self.size;
-        if let Some(gauge) = INFLIGHT_BYTES.as_ref() {
+        if let Some(gauge) = self.inner.metric(&INFLIGHT_BYTES) {
             gauge.set(used.max(0));
         }
-        if let Some(gauge) = INFLIGHT_ACTIVE.as_ref() {
+        if let Some(gauge) = self.inner.metric(&INFLIGHT_ACTIVE) {
             gauge.set(self.inner.active.load(Ordering::Relaxed) as i64);
         }
         self.inner.notify.notify_waiters();
@@ -746,67 +526,10 @@ fn drop_window(reason: &str) {
     }
 }
 
-/// Bytes one load task is allowed to hold in flight.
-///
-/// Mirrors the accounting documented on `[job] ufs_read_*`: one reader keeps
-/// `read_concurrent * read_chunk_size` bytes buffered, and a load-job task fans
-/// out into `parallel_streams` readers. The number of readers is capped by the
-/// source object size and `load_task.min_bytes_per_stream`, just like the
-/// runner's `effective_streams` path; otherwise small objects would reserve the
-/// full fan-out budget. Transfer-service tasks keep the single stream path, so
-/// they only pay for one reader.
+/// Bytes one task's read pipeline may hold in flight; see
+/// [`task_pipeline`](crate::concurrency::task_pipeline).
 pub fn task_inflight_bytes(task: &TransferTaskInfo) -> i64 {
-    let props = &task.job.mount_info.properties;
-    let parse = |key: &str, default: i64| -> i64 {
-        props
-            .get(key)
-            .and_then(|v| v.parse::<i64>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(default)
-    };
-    let chunk = parse(
-        LoadTransferDefaults::READ_CHUNK_SIZE,
-        JobConf::DEFAULT_UFS_READ_CHUNK_SIZE as i64,
-    );
-    let concurrent = parse(
-        LoadTransferDefaults::READ_CONCURRENT,
-        JobConf::DEFAULT_UFS_READ_CONCURRENT as i64,
-    );
-    // Only UFS-to-Curvine loads fan out into parallel readers. Export and
-    // replay tasks read the single Curvine source path.
-    let is_load = Path::from_str(&task.source_path)
-        .map(|path| !path.is_cv())
-        .unwrap_or(false)
-        && Path::from_str(&task.target_path)
-            .map(|path| path.is_cv())
-            .unwrap_or(false);
-    let configured_streams = if is_load {
-        parse(
-            LoadTransferDefaults::PARALLEL_STREAMS,
-            JobConf::DEFAULT_LOAD_PARALLEL_STREAMS as i64,
-        )
-    } else {
-        1
-    };
-    let streams = if is_load && task.source_meta.len > 0 && !task.source_meta.is_dir {
-        let min_bytes = parse(
-            LoadTransferDefaults::MIN_BYTES_PER_STREAM,
-            JobConf::DEFAULT_LOAD_MIN_BYTES_PER_STREAM_BYTES,
-        );
-        let by_size = (task.source_meta.len / min_bytes.max(1)).clamp(1, configured_streams);
-        // The runner rounds each segment to a block and collapses a file that
-        // cannot produce more than one segment onto the single-stream path.
-        let block = task.job.block_size.max(1);
-        let raw = (task.source_meta.len + by_size - 1) / by_size;
-        let segment = ((raw + block - 1) / block * block).max(block);
-        ((task.source_meta.len + segment - 1) / segment).clamp(1, by_size)
-    } else {
-        configured_streams
-    };
-    chunk
-        .saturating_mul(concurrent)
-        .saturating_mul(streams)
-        .max(1)
+    task_pipeline(task).bytes()
 }
 
 #[cfg(test)]
@@ -1096,6 +819,7 @@ mod tests {
 
     #[test]
     fn task_cost_accounts_for_streams_and_transfer_tasks() {
+        use curvine_config::LoadTransferDefaults;
         use curvine_model::{
             MountInfo, StorageType, TransferJobInfo, TransferTaskInfo, TtlAction, WorkerAddress,
         };

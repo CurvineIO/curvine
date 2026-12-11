@@ -27,19 +27,25 @@ use curvine_model::{
 };
 use curvine_proto::{
     ListTransferTenantsRequest, ListTransferTenantsResponse, ListTransfersRequest,
-    ListTransfersResponse, SubmitTransferRequest, TransferJobStatusProto, TransferProgressProto,
-    TransferTaskReportRequest, TransferTaskStateProto, TransferTaskStatusProto,
-    TransferTaskSummaryProto, TransferTenantSummaryProto,
+    ListTransfersResponse, SetTransferConcurrencyTargetRequest,
+    SetTransferConcurrencyTargetResponse, SubmitTransferRequest, SyncTransferWorkerRequest,
+    SyncTransferWorkerResponse, TransferConcurrencyRequest, TransferConcurrencyResponse,
+    TransferJobStatusProto, TransferProgressProto, TransferTaskReportRequest,
+    TransferTaskStateProto, TransferTaskStatusProto, TransferTaskSummaryProto,
+    TransferTenantSummaryProto,
 };
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::common::SerdeUtils;
 use log::{info, warn};
 use parking_lot::Mutex;
 use prost::Message;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use super::task_result::StoredTaskResult;
+use crate::concurrency::{
+    ConcurrencyController, ControllerSnapshot, LimitsUpdate, Refused, WorkerUsage,
+};
 use crate::transfer::{ClusterMetadataCache, PlannerRegistry, TransferMetrics, TransferStore};
 
 const PROGRESS_REPORT_COALESCE_BATCH: usize = 256;
@@ -73,6 +79,8 @@ pub struct TransferService<S> {
     planners: Arc<PlannerRegistry>,
     task_stale_timeout_ms: i64,
     report_dispatcher: Option<TransferReportDispatcher<S>>,
+    /// Cluster-wide in-flight budget; `None` when workers admit on their own.
+    concurrency: Option<Arc<ConcurrencyController>>,
     /// job_key -> last auto-repair attempt time (ms).
     /// Cooldown is per-process / per-replica, not shared across transfer instances.
     auto_repair_last_attempt_ms: Arc<Mutex<HashMap<String, i64>>>,
@@ -87,6 +95,7 @@ impl<S> Clone for TransferService<S> {
             planners: self.planners.clone(),
             task_stale_timeout_ms: self.task_stale_timeout_ms,
             report_dispatcher: self.report_dispatcher.clone(),
+            concurrency: self.concurrency.clone(),
             auto_repair_last_attempt_ms: self.auto_repair_last_attempt_ms.clone(),
         }
     }
@@ -109,6 +118,7 @@ where
             task_stale_timeout_ms: i64::try_from(task_stale_timeout.as_millis())
                 .unwrap_or(i64::MAX),
             report_dispatcher: None,
+            concurrency: None,
             auto_repair_last_attempt_ms: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -165,6 +175,11 @@ where
 
     pub fn with_planner_registry(mut self, planners: Arc<PlannerRegistry>) -> Self {
         self.planners = planners;
+        self
+    }
+
+    pub fn with_concurrency(mut self, controller: Option<Arc<ConcurrencyController>>) -> Self {
+        self.concurrency = controller;
         self
     }
 
@@ -610,6 +625,123 @@ where
             )));
         }
         Ok(self.get_transfer(job_id)?.state)
+    }
+
+    /// A worker's periodic admission report; the answer is its quota.
+    pub fn sync_worker(
+        &self,
+        req: SyncTransferWorkerRequest,
+    ) -> FsResult<SyncTransferWorkerResponse> {
+        // Checked before anything else, so a service that runs no budget
+        // refuses a malformed report too instead of answering it.
+        let usage = worker_usage_from_proto(req)?;
+        let Some(controller) = &self.concurrency else {
+            // The worker is configured for a cluster-wide budget this service
+            // does not run. Say so instead of handing out a made-up quota.
+            return Ok(SyncTransferWorkerResponse {
+                managed: Some(false),
+                ..Default::default()
+            });
+        };
+        let grant = controller.sync(usage, Instant::now());
+        Ok(SyncTransferWorkerResponse {
+            managed: Some(true),
+            controller_id: Some(grant.controller_id),
+            quota_bytes: Some(grant.quota_bytes),
+            quota_streams: Some(grant.quota_streams),
+            sync_interval_ms: Some(grant.sync_interval.as_millis().min(u32::MAX as u128) as u32),
+            conflict: Some(grant.conflict),
+        })
+    }
+
+    /// The state of the cluster-wide budget, after applying any limits the
+    /// request sets.
+    pub fn concurrency_status(
+        &self,
+        req: TransferConcurrencyRequest,
+    ) -> FsResult<TransferConcurrencyResponse> {
+        let Some(controller) = &self.concurrency else {
+            let changes = req.max_connections.is_some()
+                || req.max_bandwidth.is_some()
+                || req.min_stream_rate.is_some()
+                || req.min_inflight_bytes.is_some()
+                || req.max_inflight_bytes.is_some()
+                || req.paused.is_some();
+            if changes {
+                return Err(FsError::invalid_argument(
+                    "transfer.global_adaptive_concurrency is not enabled on this transfer service; there are no limits to change",
+                ));
+            }
+            return Ok(TransferConcurrencyResponse {
+                enabled: Some(false),
+                ..Default::default()
+            });
+        };
+        if req.max_connections.is_some_and(|value| value < 0) {
+            return Err(FsError::invalid_argument(
+                "max_connections must be 0 (unlimited) or greater",
+            ));
+        }
+        if req.min_inflight_bytes.is_some_and(|value| value <= 0) {
+            return Err(FsError::invalid_argument(
+                "min_inflight_bytes must be greater than 0",
+            ));
+        }
+        if req.max_inflight_bytes.is_some_and(|value| value <= 0) {
+            return Err(FsError::invalid_argument(
+                "max_inflight_bytes must be greater than 0",
+            ));
+        }
+        let now = Instant::now();
+        controller
+            .update_limits(
+                LimitsUpdate {
+                    max_connections: req.max_connections,
+                    max_bandwidth: req.max_bandwidth,
+                    min_stream_rate: req.min_stream_rate,
+                    min_bytes: req.min_inflight_bytes,
+                    max_bytes: req.max_inflight_bytes,
+                    paused: req.paused,
+                },
+                now,
+            )
+            .map_err(refused)?;
+        Ok(concurrency_status_to_proto(controller.snapshot(now)))
+    }
+
+    /// Debugging aid, not configuration: set the budget the probe is at,
+    /// once, and answer with the state of the budget after that. See
+    /// [`ConcurrencyController::override_target`].
+    pub fn set_concurrency_target(
+        &self,
+        req: SetTransferConcurrencyTargetRequest,
+    ) -> FsResult<SetTransferConcurrencyTargetResponse> {
+        // `optional` on the wire and mandatory here. Checked before anything
+        // else, so a service that runs no budget refuses a malformed request
+        // for what it is.
+        let target_bytes = req.target_bytes.ok_or_else(|| {
+            FsError::invalid_argument("SetTransferConcurrencyTargetRequest is missing target_bytes")
+        })?;
+        Ok(SetTransferConcurrencyTargetResponse {
+            status: Some(self.override_concurrency_target(target_bytes)?),
+        })
+    }
+
+    /// [`Self::set_concurrency_target`] for a caller in this process.
+    pub fn override_concurrency_target(
+        &self,
+        target_bytes: i64,
+    ) -> FsResult<TransferConcurrencyResponse> {
+        let Some(controller) = &self.concurrency else {
+            return Err(FsError::invalid_argument(
+                "transfer.global_adaptive_concurrency is not enabled on this transfer service; there is no budget to set",
+            ));
+        };
+        let now = Instant::now();
+        controller
+            .override_target(target_bytes, now)
+            .map_err(refused)?;
+        Ok(concurrency_status_to_proto(controller.snapshot(now)))
     }
 
     pub fn report_task(&self, req: TransferTaskReportRequest) -> FsResult<bool> {
@@ -1092,6 +1224,72 @@ fn validate_protocol_version(protocol_version: Option<u32>) -> FsResult<()> {
         )));
     }
     Ok(())
+}
+
+/// A worker's report as the controller books it. `worker_id`,
+/// `worker_session_id` and `seq` are `optional` on the wire and mandatory
+/// here: a report without one is refused, never booked to worker 0, an empty
+/// session or sequence 0. Any other field the worker does not send counts as 0.
+fn worker_usage_from_proto(req: SyncTransferWorkerRequest) -> FsResult<WorkerUsage> {
+    let missing = |field: &str| {
+        FsError::invalid_argument(format!("SyncTransferWorkerRequest is missing {field}"))
+    };
+    Ok(WorkerUsage {
+        worker_id: req.worker_id.ok_or_else(|| missing("worker_id"))?,
+        session: req
+            .worker_session_id
+            .ok_or_else(|| missing("worker_session_id"))?,
+        seq: req.seq.ok_or_else(|| missing("seq"))?,
+        controller_id: req.controller_id.unwrap_or_default(),
+        quota_bytes: req.quota_bytes.unwrap_or(0),
+        used_bytes: req.used_bytes.unwrap_or(0),
+        queued_bytes: req.queued_bytes.unwrap_or(0),
+        peak_bytes: req.peak_bytes.unwrap_or(0),
+        max_task_bytes: req.max_task_bytes.unwrap_or(0),
+        completed_bytes_total: req.completed_bytes_total.unwrap_or(0),
+        released_bytes_total: req.released_bytes_total.unwrap_or(0),
+        released_tasks_total: req.released_tasks_total.unwrap_or(0),
+        used_streams: req.used_streams.unwrap_or(0),
+        queued_streams: req.queued_streams.unwrap_or(0),
+        max_task_streams: req.max_task_streams.unwrap_or(0),
+        congestion_errors_total: req.congestion_errors_total.unwrap_or(0),
+    })
+}
+
+fn refused(refused: Refused) -> FsError {
+    FsError::invalid_argument(refused.to_string())
+}
+
+fn concurrency_status_to_proto(snapshot: ControllerSnapshot) -> TransferConcurrencyResponse {
+    TransferConcurrencyResponse {
+        enabled: Some(true),
+        controller_id: Some(snapshot.controller_id),
+        target_bytes: Some(snapshot.target_bytes),
+        granted_bytes: Some(snapshot.granted_bytes),
+        used_bytes: Some(snapshot.used_bytes),
+        queued_bytes: Some(snapshot.queued_bytes),
+        horizon_bytes: Some(snapshot.horizon_bytes),
+        used_streams: Some(snapshot.used_streams),
+        connection_cap: Some(snapshot.connection_cap),
+        max_connections: Some(snapshot.max_connections),
+        max_bandwidth: Some(snapshot.max_bandwidth),
+        min_stream_rate: Some(snapshot.min_stream_rate),
+        min_inflight_bytes: Some(snapshot.min_bytes),
+        max_inflight_bytes: Some(snapshot.max_bytes),
+        goodput_bytes_per_sec: Some(snapshot.goodput_bytes_per_sec),
+        phase: Some(snapshot.phase.to_string()),
+        workers: Some(snapshot.workers.min(u32::MAX as usize) as u32),
+        conflict: Some(snapshot.conflict),
+        paused: Some(snapshot.paused),
+        windows_evaluated: Some(snapshot.windows_evaluated),
+        windows_dropped_warmup: Some(snapshot.windows_dropped_warmup),
+        windows_dropped_idle: Some(snapshot.windows_dropped_idle),
+        windows_dropped_app_limited: Some(snapshot.windows_dropped_app_limited),
+        congestion_cuts: Some(snapshot.congestion_cuts),
+        congestion_errors: Some(snapshot.congestion_errors),
+        dispatch_blocked_budget: Some(snapshot.dispatch_blocked_budget),
+        overshoot_bytes: Some(snapshot.overshoot_bytes),
+    }
 }
 
 fn bounded_page_size(page_size: Option<u32>) -> usize {

@@ -38,7 +38,7 @@ use curvine_error::{ErrorKind, FsError, FsResult};
 use curvine_fs_api::Path;
 use curvine_model::{
     plan_resync, resync_plan_is_stale, ResyncAction, ResyncTaskPlan, TransferKind,
-    WorkerTaskProgress, WorkerTaskState,
+    TransferTaskInfo, WorkerTaskProgress, WorkerTaskState,
 };
 use log::{info, warn};
 use std::sync::Arc;
@@ -64,6 +64,14 @@ impl ResyncPlugin {
             task_timeout_ms,
         }
     }
+
+    /// Whether the task loads the entry it creates. The planner prices
+    /// exactly these tasks against the cluster-wide budget; every other
+    /// resync task only talks to the master.
+    pub(crate) fn loads_data(task: &TransferTaskInfo) -> bool {
+        serde_json::from_str::<ResyncTaskPlan>(&task.source_read_plan_json)
+            .is_ok_and(|plan| plan.load)
+    }
 }
 
 impl JobPlugin for ResyncPlugin {
@@ -79,6 +87,10 @@ impl JobPlugin for ResyncPlugin {
         // Two master RPCs per metadata task; a created entry that loads its
         // data also copies the object (see `ResyncTaskPlan::load`).
         ResourceClass::Remote
+    }
+
+    fn copies_data(&self, task: &TransferTaskInfo) -> bool {
+        Self::loads_data(task)
     }
 
     fn create_executor(
@@ -361,5 +373,31 @@ mod tests {
         }
         let report = execution.terminal_report.expect("terminal report");
         assert_eq!(report.progress.state, WorkerTaskState::Failed);
+    }
+
+    #[test]
+    fn only_an_entry_that_loads_its_data_copies_data() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap();
+        let factory = Arc::new(crate::common::UfsFactory::with_rt(
+            &ClusterConf::default().client,
+            rt,
+        ));
+        let plugin = ResyncPlugin::new(fs, factory, 60_000, 60_000);
+        let mut task = refused_task("unused");
+        let mut copies_data = |load| {
+            let plan = ResyncTaskPlan {
+                ufs: FileStatus::default(),
+                cv: None,
+                refuse: None,
+                load,
+            };
+            task.source_read_plan_json = serde_json::to_string(&plan).unwrap();
+            plugin.copies_data(&task)
+        };
+        assert!(copies_data(true));
+        assert!(!copies_data(false));
+        task.source_read_plan_json = "not a plan".to_string();
+        assert!(!plugin.copies_data(&task));
     }
 }

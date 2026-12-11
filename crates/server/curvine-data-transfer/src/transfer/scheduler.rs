@@ -14,6 +14,7 @@
 
 use super::SchedulingPriority;
 use crate::common::UfsFactory;
+use crate::concurrency::{BlockReason, ConcurrencyController, Dispatch, TaskPrice};
 use crate::transfer::store::{failed_task_can_retry, RETRY_REQUEUE_SCAN_PAGE};
 use crate::transfer::{
     is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
@@ -40,7 +41,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 const PLANNING_REQUEUE_DELAY_MS: i64 = 1_000;
@@ -70,6 +71,68 @@ fn terminal_state_for_outcome(outcome: &TransferTaskOutcome) -> TransferState {
 
 /// Delay between two ticks of a scheduler worker loop.
 const SCHEDULER_TICK_INTERVAL: Duration = Duration::from_millis(200);
+/// Jobs examined per state when looking for another transfer service.
+const FOREIGN_LEASE_SCAN_LIMIT: usize = 1_000;
+/// A job that was held back by the budget counts as waiting for it this long
+/// after its last dispatch pass.
+const BUDGET_WAIT_TTL: Duration = Duration::from_secs(30);
+/// Spacing of the warning that no worker can take controlled tasks.
+const NO_WORKER_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// What one dispatch pass over one job may take from the cluster-wide budget.
+#[derive(Default)]
+struct DispatchPass {
+    /// This job's share of the headroom, fixed when the pass places its
+    /// first controlled task.
+    share: Option<i64>,
+    spent: i64,
+}
+
+impl DispatchPass {
+    /// Whether `price` would take the job past its share. The first task of a
+    /// pass is never refused here, so a job always progresses when the budget
+    /// itself has room.
+    fn exhausted(
+        &mut self,
+        controller: &ConcurrencyController,
+        price: TaskPrice,
+        now: Instant,
+        sharers: impl FnOnce() -> usize,
+    ) -> bool {
+        let share = *self
+            .share
+            .get_or_insert_with(|| controller.headroom_bytes(now) / sharers().max(1) as i64);
+        self.spent > 0 && self.spent.saturating_add(price.bytes) > share
+    }
+}
+
+/// Jobs that had controlled tasks left over when the budget, or their share
+/// of it, ran out. They are the ones the headroom is divided between: a job
+/// whose tasks are all dispatched takes none of it, so it must not shrink the
+/// share of a job that is still waiting.
+#[derive(Default)]
+struct BudgetWaiters {
+    since: HashMap<String, Instant>,
+    no_worker_warned: Option<Instant>,
+}
+
+impl BudgetWaiters {
+    /// How many jobs share the headroom, `job_id` among them.
+    fn sharers(&mut self, job_id: &str, now: Instant) -> usize {
+        self.since
+            .retain(|_, seen| now.saturating_duration_since(*seen) <= BUDGET_WAIT_TTL);
+        self.since.len() + usize::from(!self.since.contains_key(job_id))
+    }
+}
+
+/// Job leases held by other transfer services, as of the previous check.
+#[derive(Default)]
+struct ForeignLeaseWatch {
+    checked: Option<Instant>,
+    /// job id -> (owner, lease expiry)
+    seen: HashMap<String, (String, i64)>,
+    reported: bool,
+}
 
 use crate::transfer::{ClusterMetadataCache, TransferMetrics};
 
@@ -95,6 +158,10 @@ pub struct TransferScheduler<S> {
     admission_turn: Arc<AtomicBool>,
     last_cleanup_ms: Arc<AtomicU64>,
     failed_scan_watermarks: Arc<Mutex<HashMap<(String, u64), i64>>>,
+    /// Cluster-wide in-flight budget; `None` when workers admit on their own.
+    concurrency: Option<Arc<ConcurrencyController>>,
+    foreign_leases: Arc<Mutex<ForeignLeaseWatch>>,
+    budget_waiters: Arc<Mutex<BudgetWaiters>>,
     /// Resume cursor of the bulk failed-retry scan, per `(job_id, run_id)`.
     /// The scan examines one bounded chunk of the failed set per call; the
     /// cursor is what makes the next tick continue instead of walking the set
@@ -116,6 +183,9 @@ impl<S> Clone for TransferScheduler<S> {
             admission_turn: self.admission_turn.clone(),
             last_cleanup_ms: self.last_cleanup_ms.clone(),
             failed_scan_watermarks: self.failed_scan_watermarks.clone(),
+            concurrency: self.concurrency.clone(),
+            foreign_leases: self.foreign_leases.clone(),
+            budget_waiters: self.budget_waiters.clone(),
             failed_requeue_cursors: self.failed_requeue_cursors.clone(),
         }
     }
@@ -222,8 +292,17 @@ where
             admission_turn: Arc::new(AtomicBool::new(true)),
             last_cleanup_ms: Arc::new(AtomicU64::new(0)),
             failed_scan_watermarks: Arc::new(Mutex::new(HashMap::new())),
+            concurrency: None,
+            foreign_leases: Arc::new(Mutex::new(ForeignLeaseWatch::default())),
+            budget_waiters: Arc::new(Mutex::new(BudgetWaiters::default())),
             failed_requeue_cursors: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Dispatch against a cluster-wide in-flight budget.
+    pub fn with_concurrency(mut self, controller: Option<Arc<ConcurrencyController>>) -> Self {
+        self.concurrency = controller;
+        self
     }
 
     /// Spawns the scheduler worker loops and returns a handle to this
@@ -263,6 +342,14 @@ where
 
     pub(crate) async fn run_once(&self) -> FsResult<()> {
         let now_ms = now_ms();
+        self.watch_foreign_leases(now_ms);
+        if let Some(controller) = &self.concurrency {
+            // Also advances the controller's clock when no worker is syncing.
+            let now = Instant::now();
+            controller.tick(now);
+            let snapshot = controller.snapshot(now);
+            record_metric(|metrics| metrics.set_concurrency(&snapshot));
+        }
         self.cleanup_terminal_transfers(now_ms)?;
         let (active, executing) = self.transfer_counts()?;
         self.record_job_counts(active, executing);
@@ -754,6 +841,10 @@ where
         lease: TransferLease,
     ) -> FsResult<()> {
         let mut dispatched = 0usize;
+        // One pass over a job may take an equal share of what the budget has
+        // left, not all of it: a preheat with a million pending tasks must
+        // leave room for the one-file load submitted next to it.
+        let mut pass = DispatchPass::default();
         let mut batches = 0usize;
         loop {
             if self.cancel_requested(&job, &lease).await? {
@@ -765,10 +856,11 @@ where
                 self.conf.planning_batch_size(),
             )?;
             if tasks.is_empty() {
+                self.budget_waiters.lock().since.remove(&job.job_id);
                 break;
             }
 
-            let started = match self.dispatch_batch(&job, &lease, tasks).await {
+            let started = match self.dispatch_batch(&job, &lease, tasks, &mut pass).await {
                 Ok(started) => started,
                 Err(err) => {
                     record_metric(|metrics| metrics.inc_dispatch("failure", 1));
@@ -884,6 +976,7 @@ where
         job: &TransferJobRecord,
         lease: &TransferLease,
         tasks: Vec<TransferTaskRecord>,
+        pass: &mut DispatchPass,
     ) -> FsResult<usize> {
         let kind = self.planner.task_type(job.kind)?;
         let workers = match self.cache.live_workers_for_task(kind) {
@@ -903,19 +996,112 @@ where
         let limit = self.conf.worker_dispatch_concurrency();
         let task_stale_timeout_ms = duration_ms(self.conf.task_stale_timeout);
 
-        // Each task picks its own worker here, in claim order and before any
-        // attempt starts, so batching the attempt starts cannot change how
-        // tasks are spread over workers.
-        let prepared = stream::iter(tasks.into_iter().map(|task| {
-            let worker = self.choose_worker(&workers);
+        // With a cluster-wide budget, a task that crosses the egress goes to
+        // the worker the controller picks, or stays Pending when the budget is
+        // taken. Placement happens here, before any RPC: the controller
+        // charges each placement at once, so a batch cannot overshoot.
+        let pricer = match &self.concurrency {
+            Some(_) => self.planner.prepare_task_pricer(job)?,
+            None => None,
+        };
+        let controlled = self.concurrency.as_ref().zip(pricer.as_ref());
+        let worker_ids: Vec<u32> = workers.iter().map(|worker| worker.worker_id()).collect();
+        let mut blocked: Option<BlockReason> = None;
+        let mut share_spent = false;
+        let mut uncontrolled = match controlled {
+            Some(_) => self.planner.task_prices_differ(job.kind)?,
+            None => false,
+        };
+        let mut placements: Vec<(TransferTaskRecord, WorkerInfo, Option<TaskPrice>)> =
+            Vec::with_capacity(tasks.len());
+        for task in tasks {
+            // Once the budget has stopped this job, the rest of the batch
+            // stays Pending without being priced. Tasks of a load or an
+            // export share one mount, so they are controlled or not together;
+            // only a planner that prices some of its tasks, or a batch that
+            // has shown otherwise, is looked at task by task.
+            if controlled.is_some() && (blocked.is_some() || share_spent) && !uncontrolled {
+                continue;
+            }
+            let Some((controller, price)) =
+                controlled.and_then(|(controller, pricer)| Some((controller, pricer(&task)?)))
+            else {
+                uncontrolled |= controlled.is_some();
+                placements.push((task, self.choose_worker(&workers), None));
+                continue;
+            };
+            if blocked.is_some() || share_spent {
+                continue;
+            }
+            let now = Instant::now();
+            if pass.exhausted(controller, price, now, || {
+                self.budget_waiters.lock().sharers(&job.job_id, now)
+            }) {
+                share_spent = true;
+                continue;
+            }
+            match controller.try_dispatch(&worker_ids, price, now) {
+                Dispatch::Worker(worker_id) => {
+                    let worker = workers
+                        .iter()
+                        .find(|worker| worker.worker_id() == worker_id)
+                        .cloned()
+                        .expect("the controller chooses among the given workers");
+                    pass.spent = pass.spent.saturating_add(price.bytes);
+                    placements.push((task, worker, Some(price)));
+                }
+                Dispatch::Blocked(reason) => blocked = Some(reason),
+            }
+        }
+        if blocked == Some(BlockReason::Budget) || share_spent {
+            self.budget_waiters
+                .lock()
+                .since
+                .insert(job.job_id.clone(), Instant::now());
+        }
+        if let Some(reason) = blocked {
+            record_metric(|metrics| metrics.inc_dispatch(reason.metric_label(), 1));
+            match reason {
+                BlockReason::Conflict => error!(
+                    "transfer {} is not dispatched: more than one transfer service is running, and transfer.global_adaptive_concurrency needs exactly one",
+                    job.job_id
+                ),
+                BlockReason::NoWorker => {
+                    // Nothing fails and nothing moves: say why.
+                    let now = Instant::now();
+                    let mut waiters = self.budget_waiters.lock();
+                    if waiters.no_worker_warned.is_none_or(|warned| {
+                        now.saturating_duration_since(warned) >= NO_WORKER_WARN_INTERVAL
+                    }) {
+                        waiters.no_worker_warned = Some(now);
+                        warn!(
+                            "transfer {} is not dispatched: none of the {} live workers is syncing with the cluster-wide transfer budget (transfer.global_adaptive_concurrency must be enabled on the workers, and they must run a build that supports it)",
+                            job.job_id,
+                            worker_ids.len()
+                        );
+                    }
+                }
+                BlockReason::Budget | BlockReason::Busy | BlockReason::Paused => {}
+            }
+        }
+
+        // Placement already named the worker (the budget may have picked it).
+        // Preparing the task and starting its attempt are separate steps so
+        // the attempts of a chunk share one store transaction. The price is
+        // settled when the submit is: confirmed on accept, refunded when the
+        // worker refuses it or the attempt is never started.
+        let prepared = stream::iter(placements.into_iter().map(|(task, worker, price)| {
             let factory = self.factory.clone();
             let cache = self.cache.clone();
             let build_payload = &build_payload;
             let owner = lease.owner.clone();
             let lease_epoch = lease.lease_epoch;
             let report_endpoints = self.report_endpoints.clone();
+            let charge = price
+                .zip(self.concurrency.clone())
+                .map(|(price, controller)| (price, controller, worker.worker_id()));
             async move {
-                prepare_dispatch(DispatchTaskRequest {
+                match prepare_dispatch(DispatchTaskRequest {
                     factory,
                     cache,
                     build_payload,
@@ -928,10 +1114,92 @@ where
                     task_stale_timeout_ms,
                 })
                 .await
+                {
+                    Ok(Some((start, mut submit))) => {
+                        submit.charge = charge;
+                        Ok(Some((start, submit)))
+                    }
+                    // The worker could not be reached: the task stays Pending.
+                    // Give the budget back and let that worker drain, exactly
+                    // as the per-task dispatcher did on a refused hand-off.
+                    Ok(None) => {
+                        settle_charge(charge, ChargeOutcome::Refused);
+                        Ok(None)
+                    }
+                    Err(err) => {
+                        settle_charge(charge, ChargeOutcome::Undo);
+                        Err(err)
+                    }
+                }
             }
         }))
         .buffer_unordered(limit);
         dispatch_prepared(self.store.as_ref(), limit, prepared).await
+    }
+
+    /// A second transfer service sharing this store would spend the cluster's
+    /// budget a second time. A job lease that another owner keeps renewing is
+    /// proof that one is alive (a lease that merely has not expired is not:
+    /// that is what a restart leaves behind).
+    fn watch_foreign_leases(&self, now_ms: i64) {
+        let Some(controller) = &self.concurrency else {
+            return;
+        };
+        let now = Instant::now();
+        let interval = self.conf.global_adaptive_concurrency.quota_ttl;
+        {
+            let mut watch = self.foreign_leases.lock();
+            if watch
+                .checked
+                .is_some_and(|checked| now.saturating_duration_since(checked) < interval)
+            {
+                return;
+            }
+            watch.checked = Some(now);
+        }
+        let mut current: HashMap<String, (String, i64)> = HashMap::new();
+        for state in [TransferState::Dispatching, TransferState::Running] {
+            let jobs = match self
+                .store
+                .list_transfers(curvine_model::TransferListFilter {
+                    state: Some(state),
+                    limit: FOREIGN_LEASE_SCAN_LIMIT,
+                    ..Default::default()
+                }) {
+                Ok(jobs) => jobs,
+                Err(err) => {
+                    debug!("skip the foreign transfer lease check: {}", err);
+                    return;
+                }
+            };
+            for job in jobs {
+                if !job.owner.is_empty() && job.owner != self.owner && job.lease_expire_at > now_ms
+                {
+                    current.insert(job.job_id, (job.owner, job.lease_expire_at));
+                }
+            }
+        }
+        let mut watch = self.foreign_leases.lock();
+        let renewed = current.iter().find(|(job_id, (owner, expire_at))| {
+            watch
+                .seen
+                .get(*job_id)
+                .is_some_and(|(seen_owner, seen_expire)| {
+                    seen_owner == owner && expire_at > seen_expire
+                })
+        });
+        if let Some((job_id, (owner, _))) = renewed {
+            controller.report_foreign_controller(now);
+            if !std::mem::replace(&mut watch.reported, true) {
+                error!(
+                    "transfer service {} is renewing the lease of transfer {} while this one ({}) runs: transfer.global_adaptive_concurrency needs exactly one transfer service",
+                    owner, job_id, self.owner
+                );
+            }
+        } else {
+            watch.reported = false;
+        }
+        watch.seen = current;
     }
 
     async fn check_running_transfer(
@@ -1531,6 +1799,36 @@ struct PreparedSubmit {
     attempt_id: u64,
     client: JobWorkerClient,
     request: SubmitTaskRequest,
+    /// What the cluster-wide budget holds for this task, if anything. It is
+    /// settled with the worker's answer, or refunded when the attempt is
+    /// never started.
+    charge: Option<(TaskPrice, Arc<ConcurrencyController>, u32)>,
+}
+
+/// How a task's budget reservation ended.
+#[derive(Clone, Copy)]
+enum ChargeOutcome {
+    /// The worker took the task; its own reports account for it from here.
+    Started,
+    /// The worker refused it (queue full, unsupported kind, unreachable):
+    /// refund and let that worker drain before placing there again.
+    Refused,
+    /// Nothing was handed over: refund without touching the worker.
+    Undo,
+}
+
+fn settle_charge(
+    charge: Option<(TaskPrice, Arc<ConcurrencyController>, u32)>,
+    outcome: ChargeOutcome,
+) {
+    let Some((price, controller, worker_id)) = charge else {
+        return;
+    };
+    match outcome {
+        ChargeOutcome::Started => controller.confirm_dispatch(worker_id, price),
+        ChargeOutcome::Refused => controller.reject_dispatch(worker_id, price, Instant::now()),
+        ChargeOutcome::Undo => controller.undo_dispatch(worker_id, price),
+    }
 }
 
 type PreparedDispatch = (TaskAttemptStart, PreparedSubmit);
@@ -1614,6 +1912,11 @@ where
         }
     }
     if starts.is_empty() || failure.lock().is_some() {
+        // No attempt of this chunk is committed: nothing was handed over, so
+        // give every reservation of the chunk back.
+        for submit in submits {
+            settle_charge(submit.charge, ChargeOutcome::Undo);
+        }
         return Vec::new();
     }
     let started = store.start_task_attempts(starts);
@@ -1622,8 +1925,12 @@ where
         .zip(started)
         .filter_map(|(submit, started)| match started {
             Ok(true) => Some(submit),
-            Ok(false) => None,
+            Ok(false) => {
+                settle_charge(submit.charge, ChargeOutcome::Undo);
+                None
+            }
             Err(err) => {
+                settle_charge(submit.charge, ChargeOutcome::Undo);
                 record_dispatch_failure(failure, err);
                 None
             }
@@ -1700,6 +2007,7 @@ async fn prepare_dispatch(request: DispatchTaskRequest<'_>) -> FsResult<Option<P
             attempt_id,
             client,
             request,
+            charge: None,
         },
     )))
 }
@@ -1719,8 +2027,10 @@ where
         attempt_id,
         client,
         request,
+        charge,
     } = submit;
-    match client.submit_task_response(request).await {
+    let settled: FsResult<bool> = async move {
+        match client.submit_task_response(request).await {
         Ok(response) if response.accepted.unwrap_or(true) => Ok(true),
         Ok(response) => {
             let reason = response.reject_reason.unwrap_or_default();
@@ -1799,6 +2109,17 @@ where
             Ok(true)
         }
     }
+    }
+    .await;
+    match &settled {
+        // From here on the worker's own reports account for it.
+        Ok(true) => settle_charge(charge, ChargeOutcome::Started),
+        // The worker did not take it (queue full, unreachable): refund and let
+        // it drain before placing there again.
+        Ok(false) => settle_charge(charge, ChargeOutcome::Refused),
+        Err(_) => settle_charge(charge, ChargeOutcome::Undo),
+    }
+    settled
 }
 
 fn now_ms() -> i64 {
@@ -2986,11 +3307,12 @@ mod tests {
 
         let accepted = fixture
             .rt
-            .block_on(
-                fixture
-                    .scheduler
-                    .dispatch_batch(job, &test_lease(job), claimed.clone()),
-            )
+            .block_on(fixture.scheduler.dispatch_batch(
+                job,
+                &test_lease(job),
+                claimed.clone(),
+                &mut DispatchPass::default(),
+            ))
             .unwrap();
         assert_eq!(accepted, TASKS - 1);
 
@@ -3241,5 +3563,476 @@ mod tests {
             store.get_transfer(&job.job_id).unwrap().unwrap().state,
             TransferState::Dispatching
         );
+    }
+
+    /// The budget decides how many tasks of a batch are dispatched; the rest
+    /// stay Pending. A task the worker refuses gives its bytes back.
+    #[test]
+    fn the_cluster_budget_gates_dispatch_and_refunds_refused_tasks() {
+        use crate::concurrency::{ConcurrencyController, ControllerConf, WorkerUsage};
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use curvine_model::{FileStatus, MountInfo, TransferSourcePlan, WorkerStatus};
+        use curvine_net::net::NetUtils;
+        use curvine_proto::{SubmitTaskRequest, SubmitTaskResponse};
+        use curvine_rpc::handler::{HandlerService, MessageHandler};
+        use curvine_rpc::message::{Message, MessageBuilder};
+        use curvine_rpc::server::{RpcServer, ServerConf};
+        use curvine_runtime::runtime::RpcRuntime;
+
+        /// A worker that takes every task, or refuses every task as "queue full".
+        struct FakeWorker(Arc<AtomicBool>);
+
+        impl MessageHandler for FakeWorker {
+            type Error = FsError;
+
+            fn handle(&self, msg: &Message) -> FsResult<Message> {
+                let _: SubmitTaskRequest = msg.parse_header()?;
+                let refuse = self.0.load(Ordering::Relaxed);
+                Ok(MessageBuilder::success_with_header(
+                    msg,
+                    SubmitTaskResponse {
+                        task_id: String::new(),
+                        accepted: Some(!refuse),
+                        reject_reason: refuse.then(|| "queue full".to_string()),
+                        retryable: Some(refuse),
+                        unsupported_kind: None,
+                    },
+                )
+                .build())
+            }
+        }
+
+        struct FakeWorkerService(Arc<AtomicBool>);
+
+        impl HandlerService for FakeWorkerService {
+            type Item = FakeWorker;
+
+            fn get_message_handler(&self, _: Option<curvine_net::net::ConnState>) -> Self::Item {
+                FakeWorker(self.0.clone())
+            }
+        }
+
+        let refuse = Arc::new(AtomicBool::new(false));
+        let rt = Arc::new(AsyncRuntime::single());
+        let port = NetUtils::hold_available_port();
+        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+        server_conf.io_threads = 1;
+        server_conf.worker_threads = 1;
+        let server = RpcServer::with_rt(rt.clone(), server_conf, FakeWorkerService(refuse.clone()));
+        let mut listener = server.start();
+        rt.block_on(listener.wait_running()).unwrap();
+
+        let mut conf = ClusterConf::default();
+        conf.transfer.lease_timeout = Duration::from_secs(30);
+        let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
+        let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
+        let cache = ClusterMetadataCache::new(fs.clone());
+        let heartbeat = curvine_proto::WorkerHeartbeatRequest {
+            transfer_task_submit: Some(true),
+            transfer_report_target: Some(true),
+            transfer_query_task: Some(true),
+            transfer_attempt_safe_output: Some(true),
+            transfer_source_read_plan: Some(true),
+            ..Default::default()
+        };
+        let workers: Vec<WorkerInfo> = [7u32, 8]
+            .into_iter()
+            .map(|worker_id| {
+                let mut worker = WorkerInfo::new(
+                    curvine_model::WorkerAddress {
+                        worker_id,
+                        hostname: "127.0.0.1".to_string(),
+                        ip_addr: "127.0.0.1".to_string(),
+                        rpc_port: port as u32,
+                        web_port: 0,
+                    },
+                    1,
+                );
+                worker.worker_session_id = format!("session-{worker_id}");
+                worker.status = WorkerStatus::Live;
+                worker.transfer_capabilities =
+                    curvine_model::ProtoUtils::transfer_capabilities_from_heartbeat(&heartbeat);
+                worker
+                    .transfer_capabilities
+                    .task_types
+                    .push(TransferKind::Resync);
+                worker
+            })
+            .collect();
+        let mount = MountInfo {
+            cv_path: "/mnt".to_string(),
+            ufs_path: "s3://bucket".to_string(),
+            ..Default::default()
+        };
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![mount.clone()],
+            workers: workers.clone(),
+            updated_at: LocalTime::mills() as i64,
+        });
+
+        let store = Arc::new(MemoryTransferStore::new());
+        let now = LocalTime::mills() as i64;
+        let job = TransferJobRecord {
+            job_key: "budget-test".to_string(),
+            job_id: "budget-job".to_string(),
+            run_id: 1,
+            kind: TransferKind::Load,
+            spec_version: 0,
+            spec_blob: Vec::new(),
+            source_path: "s3://bucket/data".to_string(),
+            target_path: "cv://mnt/data".to_string(),
+            command_json: String::new(),
+            mount_snapshot_json: serde_json::to_string(&mount).unwrap(),
+            secret_ref_json: String::new(),
+            cluster_snapshot_version: 1,
+            cv_metadata_epoch: None,
+            state: TransferState::Dispatching,
+            owner: "scheduler".to_string(),
+            lease_epoch: 1,
+            lease_expire_at: now + 60_000,
+            cancel_requested: false,
+            summary: TransferProgress::default(),
+            client_request_id: "budget-request".to_string(),
+            submitter: "test".to_string(),
+            tenant: "test".to_string(),
+            created_at: now,
+            updated_at: now,
+        };
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        // Ten large objects: each task costs its whole read pipeline.
+        let plan = serde_json::to_string(&TransferSourcePlan {
+            source: FileStatus {
+                len: 64 * 1024 * 1024 * 1024,
+                ..Default::default()
+            },
+            blocks: None,
+        })
+        .unwrap();
+        store
+            .insert_tasks(
+                (0..10)
+                    .map(|index| TransferTaskRecord {
+                        job_id: job.job_id.clone(),
+                        run_id: job.run_id,
+                        task_id: format!("task-{index}"),
+                        attempt_id: 0,
+                        spec_blob: Vec::new(),
+                        result_json: String::new(),
+                        source_path: format!("s3://bucket/data/{index}"),
+                        target_path: format!("cv://mnt/data/{index}"),
+                        worker_id: 0,
+                        worker_session_id: String::new(),
+                        source_read_plan_json: plan.clone(),
+                        report_target_json: String::new(),
+                        state: TransferTaskState::Pending,
+                        progress: TransferProgress::default(),
+                        retry_count: 0,
+                        attempt_started_at: 0,
+                        last_report_at: 0,
+                        stale_deadline_at: 0,
+                        updated_at: now,
+                    })
+                    .collect(),
+            )
+            .unwrap();
+
+        let planner = TransferPlanner::new(
+            fs,
+            factory.clone(),
+            cache.clone(),
+            conf.client.clone(),
+            100,
+            1,
+            LoadTransferDefaults::from_job(&conf.job),
+        );
+        let pending = || {
+            store
+                .claim_pending_tasks(&job.job_id, job.run_id, 100)
+                .unwrap()
+        };
+        let price = planner.prepare_task_pricer(&job).unwrap().unwrap()(&pending()[0])
+            .expect("a load from s3 crosses the egress");
+        assert!(price.bytes > 0 && price.streams > 0);
+
+        // Two workers in the ledger.
+        let controller_with = |min_bytes: i64| {
+            let controller = Arc::new(ConcurrencyController::new(
+                ControllerConf {
+                    min_bytes,
+                    max_bytes: 100 * price.bytes,
+                    ..ControllerConf::default()
+                },
+                "controller",
+                Instant::now(),
+            ));
+            for worker in &workers {
+                controller.sync(
+                    WorkerUsage {
+                        worker_id: worker.worker_id(),
+                        session: worker.worker_session_id.clone(),
+                        seq: 1,
+                        ..WorkerUsage::default()
+                    },
+                    Instant::now(),
+                );
+            }
+            controller
+        };
+        // A budget of exactly three tasks.
+        let new_controller = || controller_with(3 * price.bytes);
+        let lease = test_lease(&job);
+        let scheduler_with = |controller: &Arc<ConcurrencyController>| {
+            TransferScheduler::new(
+                store.clone(),
+                planner.clone(),
+                cache.clone(),
+                factory.clone(),
+                "scheduler".to_string(),
+                Vec::new(),
+                conf.transfer.clone(),
+            )
+            .with_concurrency(Some(controller.clone()))
+        };
+
+        // Refused by every worker: nothing starts and the budget is whole again.
+        refuse.store(true, Ordering::Relaxed);
+        let controller = new_controller();
+        let scheduler = scheduler_with(&controller);
+        let started = rt
+            .block_on(scheduler.dispatch_batch(
+                &job,
+                &lease,
+                pending(),
+                &mut DispatchPass::default(),
+            ))
+            .unwrap();
+        assert_eq!(started, 0);
+        assert_eq!(pending().len(), 10);
+        assert_eq!(controller.headroom_bytes(Instant::now()), 3 * price.bytes);
+
+        // Another job is waiting for the budget too: this one takes its half
+        // of the headroom, rounded to at least one task, and leaves the rest.
+        // A job that is not waiting for the budget takes no share.
+        refuse.store(false, Ordering::Relaxed);
+        let controller = new_controller();
+        let scheduler = scheduler_with(&controller);
+        scheduler
+            .budget_waiters
+            .lock()
+            .since
+            .insert("another-job".to_string(), Instant::now());
+        let started = rt
+            .block_on(scheduler.dispatch_batch(
+                &job,
+                &lease,
+                pending(),
+                &mut DispatchPass::default(),
+            ))
+            .unwrap();
+        assert_eq!(started, 1);
+        assert_eq!(pending().len(), 9);
+        assert_eq!(controller.headroom_bytes(Instant::now()), 2 * price.bytes);
+        assert!(scheduler
+            .budget_waiters
+            .lock()
+            .since
+            .contains_key(&job.job_id));
+
+        // Alone: three tasks fit the budget, the rest stay Pending, and the
+        // next batch is held back whole.
+        let controller = new_controller();
+        let scheduler = scheduler_with(&controller);
+        let mut pass = DispatchPass::default();
+        let started = rt
+            .block_on(scheduler.dispatch_batch(&job, &lease, pending(), &mut pass))
+            .unwrap();
+        assert_eq!(started, 3);
+        assert_eq!(pending().len(), 6);
+        assert_eq!(controller.headroom_bytes(Instant::now()), 0);
+        let started = rt
+            .block_on(scheduler.dispatch_batch(&job, &lease, pending(), &mut pass))
+            .unwrap();
+        assert_eq!(started, 0);
+        assert_eq!(pending().len(), 6);
+
+        // Without a controller the same batch goes out whole.
+        let unmanaged = TransferScheduler::new(
+            store.clone(),
+            planner.clone(),
+            cache.clone(),
+            factory.clone(),
+            "scheduler".to_string(),
+            Vec::new(),
+            conf.transfer.clone(),
+        );
+        let started = rt
+            .block_on(unmanaged.dispatch_batch(
+                &job,
+                &lease,
+                pending(),
+                &mut DispatchPass::default(),
+            ))
+            .unwrap();
+        assert_eq!(started, 6);
+        assert!(pending().is_empty());
+
+        // A resync that loads the entries it creates: those tasks are priced
+        // like a load, the metadata tasks next to them are not priced at all.
+        let mut resync = job.clone();
+        resync.job_key = "budget-resync".to_string();
+        resync.job_id = "budget-resync-job".to_string();
+        resync.client_request_id = "budget-resync-request".to_string();
+        resync.kind = TransferKind::Resync;
+        resync.source_path = "s3://bucket/tree".to_string();
+        resync.target_path = "cv://mnt/tree".to_string();
+        resync.command_json = serde_json::to_string(
+            &curvine_model::TransferCommand::resync(
+                resync.source_path.clone(),
+                resync.target_path.clone(),
+                false,
+                "test",
+            )
+            .with_load(true),
+        )
+        .unwrap();
+        store.create_or_get_by_request_id(resync.clone()).unwrap();
+        let resync_plan = |load| {
+            serde_json::to_string(&curvine_model::ResyncTaskPlan {
+                ufs: FileStatus {
+                    len: 64 * 1024 * 1024 * 1024,
+                    ..Default::default()
+                },
+                cv: None,
+                refuse: None,
+                load,
+            })
+            .unwrap()
+        };
+        // The loading tasks come first, so a stopped budget meets them first.
+        store
+            .insert_tasks(
+                [true, true, false, false]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, load)| TransferTaskRecord {
+                        job_id: resync.job_id.clone(),
+                        run_id: resync.run_id,
+                        task_id: format!("resync-{index}"),
+                        attempt_id: 0,
+                        spec_blob: Vec::new(),
+                        result_json: String::new(),
+                        source_path: format!("s3://bucket/tree/{index}"),
+                        target_path: format!("cv://mnt/tree/{index}"),
+                        worker_id: 0,
+                        worker_session_id: String::new(),
+                        source_read_plan_json: resync_plan(load),
+                        report_target_json: String::new(),
+                        state: TransferTaskState::Pending,
+                        progress: TransferProgress::default(),
+                        retry_count: 0,
+                        attempt_started_at: 0,
+                        last_report_at: 0,
+                        stale_deadline_at: 0,
+                        updated_at: now,
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        let resync_pending = || {
+            store
+                .claim_pending_tasks(&resync.job_id, resync.run_id, 100)
+                .unwrap()
+        };
+        let resync_pricer = planner.prepare_task_pricer(&resync).unwrap().unwrap();
+        let prices: Vec<_> = resync_pending().iter().map(&resync_pricer).collect();
+        let load_price = prices[0].expect("a loading resync task crosses the egress");
+        assert_eq!(prices[1], Some(load_price));
+        assert_eq!(&prices[2..], &[None, None]);
+
+        // The worker decides from the payload it receives, and must reach the
+        // same verdict and the same price for every task.
+        let build_payload = planner.prepare_task_payload(&resync).unwrap();
+        for (task, price) in resync_pending().iter().zip(&prices) {
+            let request = build_payload(&crate::transfer::TaskDispatchContext {
+                task,
+                worker: &workers[0],
+                attempt_id: 1,
+                now_ms: now,
+                report_endpoints: &[],
+            })
+            .unwrap();
+            let received: curvine_model::TransferTaskInfo =
+                curvine_runtime::common::SerdeUtils::deserialize(&request.task_command).unwrap();
+            let on_worker = (crate::worker::task::ResyncPlugin::loads_data(&received)
+                && crate::concurrency::task_uses_egress(&received))
+            .then(|| crate::concurrency::task_price(&received));
+            assert_eq!(on_worker, *price, "task {}", task.task_id);
+        }
+
+        // Without `--load` the job has nothing to price.
+        let mut plain = resync.clone();
+        plain.command_json = serde_json::to_string(&curvine_model::TransferCommand::resync(
+            resync.source_path.clone(),
+            resync.target_path.clone(),
+            false,
+            "test",
+        ))
+        .unwrap();
+        assert!(planner.prepare_task_pricer(&plain).unwrap().is_none());
+
+        // Paused, the budget holds the loading tasks; the metadata tasks
+        // behind them still go out.
+        let resync_lease = test_lease(&resync);
+        let controller = controller_with(2 * load_price.bytes);
+        controller
+            .update_limits(
+                crate::concurrency::LimitsUpdate {
+                    paused: Some(true),
+                    ..Default::default()
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        let scheduler = scheduler_with(&controller);
+        let started = rt
+            .block_on(scheduler.dispatch_batch(
+                &resync,
+                &resync_lease,
+                resync_pending(),
+                &mut DispatchPass::default(),
+            ))
+            .unwrap();
+        assert_eq!(started, 2);
+        let held: Vec<_> = resync_pending()
+            .into_iter()
+            .map(|task| task.task_id)
+            .collect();
+        assert_eq!(held, ["resync-0", "resync-1"]);
+        assert_eq!(
+            controller.headroom_bytes(Instant::now()),
+            2 * load_price.bytes
+        );
+
+        // Resumed, they are charged to the budget like any load.
+        controller
+            .update_limits(
+                crate::concurrency::LimitsUpdate {
+                    paused: Some(false),
+                    ..Default::default()
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        let started = rt
+            .block_on(scheduler.dispatch_batch(
+                &resync,
+                &resync_lease,
+                resync_pending(),
+                &mut DispatchPass::default(),
+            ))
+            .unwrap();
+        assert_eq!(started, 2);
+        assert_eq!(controller.headroom_bytes(Instant::now()), 0);
     }
 }

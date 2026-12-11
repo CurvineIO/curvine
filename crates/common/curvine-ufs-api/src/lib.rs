@@ -24,6 +24,12 @@ pub use self::ufs_utils::UfsUtils;
 mod conf;
 pub use self::conf::*;
 
+mod egress;
+pub use self::egress::{
+    egress_retries_total, record_egress_retry, ufs_crosses_egress, EGRESS_GROUP_NONE,
+    EGRESS_GROUP_PROPERTY,
+};
+
 pub const FOLDER_SUFFIX: &str = "/";
 
 #[macro_export]

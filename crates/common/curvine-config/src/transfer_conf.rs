@@ -15,7 +15,7 @@
 use crate::{FsError, FsResult};
 use curvine_model::TransferKind;
 use curvine_rpc::server::ServerConf;
-use curvine_runtime::common::{DurationUnit, LogConf};
+use curvine_runtime::common::{ByteUnit, DurationUnit, LogConf};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -48,6 +48,174 @@ pub const DEFAULT_ENABLED_TRANSFER_KINDS: [TransferKind; 3] = [
     TransferKind::Export,
     TransferKind::Resync,
 ];
+
+/// `[transfer.global_adaptive_concurrency]` — one in-flight byte budget for the whole
+/// cluster, owned by the transfer service.
+///
+/// A cluster behind a single egress shares its bandwidth and its connection
+/// table, so a budget probed by each worker on its own cannot find the knee:
+/// the gain one worker measures is share taken from the others. When this is
+/// enabled the transfer service probes one budget against the goodput of all
+/// workers, hands each worker a quota, and stops dispatching once the budget
+/// (plus what workers drain between two syncs) is taken. Workers then stop
+/// probing; `[job.adaptive_concurrency]`'s upper bound stays as a per-worker
+/// memory ceiling.
+///
+/// The limits are best effort: quotas move between workers without a
+/// handshake, so the cluster may exceed them for about one `sync_interval`.
+///
+/// Only one transfer service may run. With several, each would spend the
+/// whole budget; startup rejects more than one `transfer.endpoints` entry and
+/// a running service stops dispatching when it sees another one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransferConcurrencyConf {
+    pub enabled: bool,
+    /// Range the cluster-wide budget is probed in.
+    #[serde(rename = "inflight_bytes_range")]
+    pub inflight_bytes_range_str: String,
+    /// Cluster-wide cap on in-flight UFS requests. 0 = unlimited. Small
+    /// objects are priced by their length, so the byte budget alone does not
+    /// bound how many connections they open.
+    pub max_connections: usize,
+    /// Cluster-wide goodput cap, e.g. "400MB/s". Empty = probe to the knee.
+    /// Enforced by shrinking the budget, not by a data-path rate limiter.
+    #[serde(rename = "max_bandwidth")]
+    pub max_bandwidth_str: String,
+    /// Lowest acceptable goodput per in-flight request, e.g. "1MB/s". Empty =
+    /// unconstrained. Keeps large objects from being starved past their read
+    /// deadline when many streams share the link.
+    #[serde(rename = "min_stream_rate")]
+    pub min_stream_rate_str: String,
+    #[serde(rename = "probe_window")]
+    pub probe_window_str: String,
+    #[serde(rename = "sync_interval")]
+    pub sync_interval_str: String,
+    /// A worker that has not synced for this long leaves the ledger: its quota
+    /// returns to the pool and it receives no new work.
+    #[serde(rename = "quota_ttl")]
+    pub quota_ttl_str: String,
+
+    #[serde(skip)]
+    pub min_bytes: i64,
+    #[serde(skip)]
+    pub max_bytes: i64,
+    #[serde(skip)]
+    pub max_bandwidth: u64,
+    #[serde(skip)]
+    pub min_stream_rate: u64,
+    #[serde(skip)]
+    pub probe_window: Duration,
+    #[serde(skip)]
+    pub sync_interval: Duration,
+    #[serde(skip)]
+    pub quota_ttl: Duration,
+}
+
+impl TransferConcurrencyConf {
+    pub const DEFAULT_RANGE: &'static str = "64MB..64GB";
+    pub const DEFAULT_PROBE_WINDOW: &'static str = "10s";
+    pub const DEFAULT_SYNC_INTERVAL: &'static str = "1s";
+    pub const DEFAULT_QUOTA_TTL: &'static str = "5s";
+
+    /// The two ends of an `inflight_bytes_range` such as "64MB..64GB", in
+    /// bytes. Also what `cv transfer concurrency --inflight-bytes-range`
+    /// takes, so the option and the configuration file are spelt alike.
+    pub fn parse_inflight_bytes_range(range: &str) -> FsResult<(i64, i64)> {
+        let range = range.trim();
+        let Some((lo, hi)) = range.split_once("..").or_else(|| range.split_once('-')) else {
+            return Err(FsError::common(format!(
+                "transfer.global_adaptive_concurrency.inflight_bytes_range {range:?} must be \"min..max\""
+            )));
+        };
+        let min_bytes = ByteUnit::from_str(lo.trim())?.as_byte() as i64;
+        let max_bytes = ByteUnit::from_str(hi.trim())?.as_byte() as i64;
+        if min_bytes <= 0 || max_bytes < min_bytes {
+            return Err(FsError::common(format!(
+                "transfer.global_adaptive_concurrency.inflight_bytes_range {range:?} must have 0 < min <= max"
+            )));
+        }
+        Ok((min_bytes, max_bytes))
+    }
+
+    fn init(&mut self) -> FsResult<()> {
+        (self.min_bytes, self.max_bytes) =
+            Self::parse_inflight_bytes_range(&self.inflight_bytes_range_str)?;
+        self.max_bandwidth = Self::parse_rate("max_bandwidth", &self.max_bandwidth_str)?;
+        self.min_stream_rate = Self::parse_rate("min_stream_rate", &self.min_stream_rate_str)?;
+        self.probe_window = DurationUnit::from_str(&self.probe_window_str)?.as_duration();
+        self.sync_interval = DurationUnit::from_str(&self.sync_interval_str)?.as_duration();
+        self.quota_ttl = DurationUnit::from_str(&self.quota_ttl_str)?.as_duration();
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.sync_interval < Duration::from_millis(100) {
+            return Err(FsError::common(
+                "transfer.global_adaptive_concurrency.sync_interval must be at least 100ms",
+            ));
+        }
+        // A window must see every worker report a few times, and a worker must
+        // be allowed to miss a sync without losing its quota.
+        if self.probe_window < self.sync_interval * 3 {
+            return Err(FsError::common(
+                "transfer.global_adaptive_concurrency.probe_window must be at least 3 x sync_interval",
+            ));
+        }
+        if self.quota_ttl < self.sync_interval * 3 {
+            return Err(FsError::common(
+                "transfer.global_adaptive_concurrency.quota_ttl must be at least 3 x sync_interval",
+            ));
+        }
+        Ok(())
+    }
+
+    /// "400MB/s", "400MB" or empty (0 = not set).
+    fn parse_rate(key: &str, text: &str) -> FsResult<u64> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(0);
+        }
+        let size = text
+            .strip_suffix("/s")
+            .or_else(|| text.strip_suffix("/S"))
+            .unwrap_or(text);
+        let bytes = ByteUnit::from_str(size.trim())
+            .map_err(|err| {
+                FsError::common(format!(
+                    "transfer.global_adaptive_concurrency.{key} {text:?} is not a rate like \"400MB/s\": {err}"
+                ))
+            })?
+            .as_byte();
+        if bytes == 0 {
+            return Err(FsError::common(format!(
+                "transfer.global_adaptive_concurrency.{key} must be greater than 0; leave it empty to disable"
+            )));
+        }
+        Ok(bytes)
+    }
+}
+
+impl Default for TransferConcurrencyConf {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            inflight_bytes_range_str: Self::DEFAULT_RANGE.to_string(),
+            max_connections: 0,
+            max_bandwidth_str: String::new(),
+            min_stream_rate_str: String::new(),
+            probe_window_str: Self::DEFAULT_PROBE_WINDOW.to_string(),
+            sync_interval_str: Self::DEFAULT_SYNC_INTERVAL.to_string(),
+            quota_ttl_str: Self::DEFAULT_QUOTA_TTL.to_string(),
+            min_bytes: 0,
+            max_bytes: 0,
+            max_bandwidth: 0,
+            min_stream_rate: 0,
+            probe_window: Duration::default(),
+            sync_interval: Duration::default(),
+            quota_ttl: Duration::default(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -84,6 +252,8 @@ pub struct TransferConf {
     /// Opt in to alternating Pending admission and maintenance with a Running-check cooldown.
     /// False preserves the original owned -> expired -> Pending scheduling policy.
     pub enable_fair_scheduling: bool,
+    /// Cluster-wide in-flight budget; see [`TransferConcurrencyConf`].
+    pub global_adaptive_concurrency: TransferConcurrencyConf,
     /// Maximum number of distinct auto-cache requests waiting for or performing submission.
     /// This includes requests waiting for a `client_submit_concurrency` permit.
     pub client_pending_queue_size: usize,
@@ -271,6 +441,17 @@ impl TransferConf {
             return Err(FsError::common(
                 "transfer.ufs_max_concurrency_per_endpoint must be greater than 0",
             ));
+        }
+        self.global_adaptive_concurrency.init()?;
+        if self.global_adaptive_concurrency.enabled
+            && !self.is_embedded()
+            && self.endpoints.len() > 1
+        {
+            // Every transfer service would hand out the whole budget.
+            return Err(FsError::common(format!(
+                "transfer.global_adaptive_concurrency needs a single transfer service, but transfer.endpoints lists {}; run one replica or disable transfer.global_adaptive_concurrency",
+                self.endpoints.len()
+            )));
         }
         if self.cluster_snapshot_max_staleness.is_zero() {
             return Err(FsError::common(
@@ -514,6 +695,7 @@ impl Default for TransferConf {
             allow_submit_with_stale_snapshot: false,
             max_running_transfers: 64,
             enable_fair_scheduling: false,
+            global_adaptive_concurrency: TransferConcurrencyConf::default(),
             client_pending_queue_size: Self::DEFAULT_CLIENT_PENDING_QUEUE_SIZE,
             client_submit_concurrency: Self::DEFAULT_CLIENT_SUBMIT_CONCURRENCY,
             max_tasks_per_transfer: Self::DEFAULT_MAX_TASKS_PER_TRANSFER,
@@ -876,5 +1058,87 @@ mod tests {
 
         assert!(!text.contains("secret"));
         assert!(!text.contains("store_url"));
+    }
+
+    #[test]
+    fn global_adaptive_concurrency_is_off_by_default_and_parses_its_limits() {
+        let mut conf = TransferConf::default();
+        conf.init().unwrap();
+        assert!(!conf.global_adaptive_concurrency.enabled);
+        assert_eq!(conf.global_adaptive_concurrency.min_bytes, 64 * 1024 * 1024);
+        assert_eq!(conf.global_adaptive_concurrency.max_bandwidth, 0);
+
+        let mut conf: TransferConf = toml::from_str(
+            r#"
+                [global_adaptive_concurrency]
+                enabled = true
+                inflight_bytes_range = "128MB..2GB"
+                max_connections = 500
+                max_bandwidth = "400MB/s"
+                min_stream_rate = "1MB"
+                probe_window = "20s"
+                sync_interval = "2s"
+                quota_ttl = "10s"
+            "#,
+        )
+        .unwrap();
+        conf.init().unwrap();
+        let settings = &conf.global_adaptive_concurrency;
+        assert!(settings.enabled);
+        assert_eq!(settings.min_bytes, 128 * 1024 * 1024);
+        assert_eq!(settings.max_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(settings.max_connections, 500);
+        assert_eq!(settings.max_bandwidth, 400 * 1024 * 1024);
+        assert_eq!(settings.min_stream_rate, 1024 * 1024);
+        assert_eq!(settings.probe_window, Duration::from_secs(20));
+        assert_eq!(settings.sync_interval, Duration::from_secs(2));
+        assert_eq!(settings.quota_ttl, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn global_adaptive_concurrency_rejects_settings_that_cannot_work() {
+        for (text, expected) in [
+            (r#"inflight_bytes_range = "2GB..1GB""#, "0 < min <= max"),
+            (r#"inflight_bytes_range = "1GB""#, "min..max"),
+            (r#"max_bandwidth = "fast""#, "max_bandwidth"),
+            (r#"max_bandwidth = "0MB/s""#, "leave it empty"),
+            (r#"probe_window = "2s""#, "probe_window"),
+            (r#"quota_ttl = "1s""#, "quota_ttl"),
+            (r#"sync_interval = "10ms""#, "sync_interval"),
+        ] {
+            let mut conf: TransferConf = toml::from_str(&format!(
+                "[global_adaptive_concurrency]\nenabled = true\n{text}"
+            ))
+            .unwrap();
+            let err = conf.init().unwrap_err().to_string();
+            assert!(err.contains(expected), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn global_adaptive_concurrency_needs_a_single_transfer_service() {
+        let mut conf: TransferConf = toml::from_str(
+            r#"
+                endpoints = ["transfer-01:9010", "transfer-02:9010"]
+                [global_adaptive_concurrency]
+                enabled = true
+            "#,
+        )
+        .unwrap();
+        let err = conf.init().unwrap_err().to_string();
+        assert!(err.contains("single transfer service"), "{err}");
+
+        // One standalone endpoint, or the embedded service, is fine.
+        for text in [
+            "endpoints = [\"transfer-01:9010\"]\n[global_adaptive_concurrency]\nenabled = true",
+            "[global_adaptive_concurrency]\nenabled = true",
+        ] {
+            let mut conf: TransferConf = toml::from_str(text).unwrap();
+            conf.init().unwrap();
+        }
+        // Several endpoints are still allowed while the budget is off.
+        let mut conf: TransferConf =
+            toml::from_str("endpoints = [\"transfer-01:9010\", \"transfer-02:9010\"]").unwrap();
+        conf.init().unwrap();
     }
 }

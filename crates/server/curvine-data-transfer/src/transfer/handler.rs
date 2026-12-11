@@ -19,8 +19,10 @@ use curvine_model::{TransferState, TransferTaskCounts};
 use curvine_proto::{
     CancelTransferRequest, CancelTransferResponse, GetTransferStatusRequest,
     GetTransferStatusResponse, ListTransferTenantsRequest, ListTransfersRequest,
-    RetryTransferRequest, SubmitTransferRequest, SubmitTransferResponse, TransferTaskReportRequest,
-    TransferTaskReportResponse, WatchTransferRequest, WatchTransferResponse,
+    RetryTransferRequest, SetTransferConcurrencyTargetRequest, SubmitTransferRequest,
+    SubmitTransferResponse, SyncTransferWorkerRequest, TransferConcurrencyRequest,
+    TransferTaskReportRequest, TransferTaskReportResponse, WatchTransferRequest,
+    WatchTransferResponse,
 };
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Builder, Message};
@@ -159,6 +161,24 @@ where
         let response = TransferTaskReportResponse { accepted };
         Ok(Builder::success(msg).proto_header(response).build())
     }
+
+    fn sync_worker(&self, msg: &Message) -> FsResult<Message> {
+        let req: SyncTransferWorkerRequest = msg.parse_header()?;
+        let response = self.service.sync_worker(req)?;
+        Ok(Builder::success(msg).proto_header(response).build())
+    }
+
+    fn concurrency(&self, msg: &Message) -> FsResult<Message> {
+        let req: TransferConcurrencyRequest = msg.parse_header()?;
+        let response = self.service.concurrency_status(req)?;
+        Ok(Builder::success(msg).proto_header(response).build())
+    }
+
+    fn set_concurrency_target(&self, msg: &Message) -> FsResult<Message> {
+        let req: SetTransferConcurrencyTargetRequest = msg.parse_header()?;
+        let response = self.service.set_concurrency_target(req)?;
+        Ok(Builder::success(msg).proto_header(response).build())
+    }
 }
 
 impl<S> MessageHandler for TransferHandler<S>
@@ -177,6 +197,9 @@ where
             RpcCode::CancelTransfer => self.cancel_transfer(msg),
             RpcCode::ReportTransferTask => self.report_task(msg),
             RpcCode::ListTransferTenants => self.list_transfer_tenants(msg),
+            RpcCode::SyncTransferWorker => self.sync_worker(msg),
+            RpcCode::TransferConcurrency => self.concurrency(msg),
+            RpcCode::SetTransferConcurrencyTarget => self.set_concurrency_target(msg),
             code => Err(FsError::common(format!(
                 "Unsupported transfer rpc code {}",
                 code

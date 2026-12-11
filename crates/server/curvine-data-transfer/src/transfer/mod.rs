@@ -54,7 +54,7 @@ pub use self::planner_registry::PlannerRegistry;
 mod planner;
 pub use self::planner::{
     LoadExportPlanner, PlannedTransfer, PlannerContext, PlanningProgress, PlanningProgressSink,
-    TaskDispatchContext, TaskPayloadBuilder, TransferPlanner, TransferPlannerPlugin,
+    TaskDispatchContext, TaskPayloadBuilder, TaskPricer, TransferPlanner, TransferPlannerPlugin,
 };
 
 mod resync_planner;

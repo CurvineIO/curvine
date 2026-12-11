@@ -15,31 +15,34 @@
 use super::terminal_recovery::{PendingReport, RetainedTask, TerminalRecovery};
 use super::terminal_report::{deliver_with_capacity, ReportOutcome, ReportPolicy};
 use crate::common::UfsFactory;
+use crate::concurrency::{task_price, task_uses_egress, TaskPrice};
 use crate::worker::task::inflight_gate::{
     task_inflight_bytes, InflightBytesGate, InflightPermit, ProbePolicy,
 };
+use crate::worker::task::task_context::TaskMetering;
 use crate::worker::task::{
     JobExecutor, JobRegistry, ProgressReporter, ResourceClass, ResyncPlugin, TaskContext,
     TaskEnvelope, TaskOutcome, TaskStore, TaskTerminalReport, TransferPlugin,
 };
 use curvine_client_core::file::{CurvineFileSystem, FsContext};
 use curvine_config::{ClusterConf, JobConf};
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_metrics::{Gauge, GaugeVec, Metrics};
 use curvine_model::{
     TransferKind, TransferTaskInfo, TransferTaskReportInfo, TransferTaskResult, WorkerTaskProgress,
     WorkerTaskState,
 };
+use curvine_proto::{SyncTransferWorkerRequest, SyncTransferWorkerResponse};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_transfer_client::TransferClient;
 use dashmap::mapref::entry::Entry;
 use log::{debug, info, warn};
 use once_cell::sync::Lazy;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 static TASK_METRICS: Lazy<TaskMetrics> = Lazy::new(|| TaskMetrics {
     admitted: task_gauge(
@@ -107,6 +110,235 @@ static INFLIGHT_PRICE_FALLBACK: std::sync::LazyLock<Option<curvine_metrics::Coun
         .ok()
     });
 
+static QUOTA_BYTES: std::sync::LazyLock<Option<curvine_metrics::Gauge>> =
+    std::sync::LazyLock::new(|| {
+        curvine_metrics::Metrics::new_gauge(
+            "worker_transfer_quota_bytes",
+            "In-flight byte quota granted to this worker by the transfer service",
+        )
+        .ok()
+    });
+
+static QUOTA_STREAMS: std::sync::LazyLock<Option<curvine_metrics::Gauge>> =
+    std::sync::LazyLock::new(|| {
+        curvine_metrics::Metrics::new_gauge(
+            "worker_transfer_quota_streams",
+            "UFS request quota granted to this worker by the transfer service (-1: unlimited)",
+        )
+        .ok()
+    });
+
+static QUOTA_SYNC_FAILURES: std::sync::LazyLock<Option<curvine_metrics::Counter>> =
+    std::sync::LazyLock::new(|| {
+        curvine_metrics::Metrics::new_counter(
+            "worker_transfer_quota_sync_failures_total",
+            "Quota syncs with the transfer service that failed; the worker keeps its last quota",
+        )
+        .ok()
+    });
+
+/// Stream gate target meaning "no connection limit".
+const NO_STREAM_LIMIT: i64 = i64::MAX / 4;
+/// A worker with tasks waiting for quota asks again this soon.
+const QUOTA_STARVED_INTERVAL: Duration = Duration::from_millis(250);
+/// Syncs triggered by task arrivals and completions are spaced at least this far.
+const QUOTA_MIN_SYNC_GAP: Duration = Duration::from_millis(100);
+const QUOTA_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Worker side of the cluster-wide transfer budget
+/// (`[transfer.global_adaptive_concurrency]`).
+///
+/// The transfer service owns the budget. This worker reports what it holds and
+/// applies the quota it is given; it does not probe. Both gates start closed:
+/// until the service has answered, it does not know this worker and sends it
+/// no controlled work.
+struct ManagedAdmission {
+    bytes: Arc<InflightBytesGate>,
+    streams: Arc<InflightBytesGate>,
+    /// This worker's memory ceiling, whatever quota it is given. `i64::MAX`
+    /// when `[job.adaptive_concurrency]` is off.
+    local_max_bytes: i64,
+    /// The same ceiling for tasks outside the cluster-wide budget, which the
+    /// quota gates do not see.
+    local: Option<Arc<InflightBytesGate>>,
+    queued_bytes: AtomicI64,
+    queued_streams: AtomicI64,
+    released_bytes: AtomicI64,
+    released_tasks: AtomicU64,
+    /// Prices of the tasks queued or running, for the largest of them.
+    live: Mutex<LivePrices>,
+    /// Waiting tasks in arrival order. Only the oldest may take quota. The
+    /// gates are not queues: without an order, a large task would wait for as
+    /// long as smaller ones keep arriving and fitting into what is free.
+    turns: Mutex<Turns>,
+    turn: Notify,
+    /// Wakes the sync loop when a task arrives or finishes, so the scheduler
+    /// hears about a freed slot without waiting for the next interval.
+    kick: Notify,
+}
+
+#[derive(Default)]
+struct Turns {
+    next: u64,
+    waiting: VecDeque<u64>,
+}
+
+impl ManagedAdmission {
+    fn new(local_max_bytes: i64, local_gate: bool) -> Self {
+        // Metered: this is the gate the worker's in-flight metrics describe.
+        let bytes = Arc::new(InflightBytesGate::new(1));
+        bytes.set_target(0);
+        let streams = Arc::new(InflightBytesGate::unmetered(1));
+        streams.set_target(0);
+        Self {
+            bytes,
+            streams,
+            local_max_bytes,
+            local: local_gate.then(|| Arc::new(InflightBytesGate::unmetered(local_max_bytes))),
+            queued_bytes: AtomicI64::new(0),
+            queued_streams: AtomicI64::new(0),
+            released_bytes: AtomicI64::new(0),
+            released_tasks: AtomicU64::new(0),
+            live: Mutex::new(LivePrices::default()),
+            turns: Mutex::new(Turns::default()),
+            turn: Notify::new(),
+            kick: Notify::new(),
+        }
+    }
+
+    fn live(&self) -> std::sync::MutexGuard<'_, LivePrices> {
+        self.live.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn turns(&self) -> std::sync::MutexGuard<'_, Turns> {
+        self.turns.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Whether `ticket` belongs to the oldest waiting task.
+    fn is_first(&self, ticket: u64) -> bool {
+        self.turns().waiting.front() == Some(&ticket)
+    }
+
+    /// Wait until the order of waiting tasks may have changed. The timeout
+    /// covers a change between the caller's look and this call.
+    async fn turn_changed(&self) {
+        tokio::select! {
+            _ = self.turn.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+}
+
+/// Multiset of task prices. The service sizes quotas in units of the largest
+/// task a worker has, which must follow the tasks it has now: one large
+/// object long ago says nothing about a queue of small ones.
+#[derive(Default)]
+struct LivePrices {
+    bytes: BTreeMap<i64, usize>,
+    streams: BTreeMap<i64, usize>,
+}
+
+impl LivePrices {
+    fn add(&mut self, price: TaskPrice) {
+        *self.bytes.entry(price.bytes).or_default() += 1;
+        *self.streams.entry(price.streams).or_default() += 1;
+    }
+
+    fn remove(&mut self, price: TaskPrice) {
+        for (prices, key) in [
+            (&mut self.bytes, price.bytes),
+            (&mut self.streams, price.streams),
+        ] {
+            if let Some(count) = prices.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 {
+                    prices.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Largest byte and stream price, 0 without tasks.
+    fn max(&self) -> (i64, i64) {
+        let largest = |prices: &BTreeMap<i64, usize>| prices.keys().next_back().copied();
+        (
+            largest(&self.bytes).unwrap_or(0),
+            largest(&self.streams).unwrap_or(0),
+        )
+    }
+}
+
+/// One controlled task's place in the worker's accounting: queued until its
+/// permits are granted, released when it ends.
+struct ManagedTask {
+    admission: Arc<ManagedAdmission>,
+    price: TaskPrice,
+    /// Its place among the waiting tasks.
+    ticket: u64,
+    queued: bool,
+}
+
+impl ManagedTask {
+    fn enqueue(admission: Arc<ManagedAdmission>, price: TaskPrice) -> Self {
+        admission
+            .queued_bytes
+            .fetch_add(price.bytes, Ordering::AcqRel);
+        admission
+            .queued_streams
+            .fetch_add(price.streams, Ordering::AcqRel);
+        admission.live().add(price);
+        let ticket = {
+            let mut turns = admission.turns();
+            let ticket = turns.next;
+            turns.next += 1;
+            turns.waiting.push_back(ticket);
+            ticket
+        };
+        admission.kick.notify_one();
+        Self {
+            admission,
+            price,
+            ticket,
+            queued: true,
+        }
+    }
+
+    /// The task holds its quota now, or gave up waiting for it.
+    fn dequeue(&mut self) {
+        if std::mem::take(&mut self.queued) {
+            self.admission
+                .queued_bytes
+                .fetch_sub(self.price.bytes, Ordering::AcqRel);
+            self.admission
+                .queued_streams
+                .fetch_sub(self.price.streams, Ordering::AcqRel);
+            {
+                let mut turns = self.admission.turns();
+                if let Some(index) = turns.waiting.iter().position(|t| *t == self.ticket) {
+                    turns.waiting.remove(index);
+                }
+            }
+            self.admission.turn.notify_waiters();
+        }
+    }
+}
+
+impl Drop for ManagedTask {
+    fn drop(&mut self) {
+        if self.queued {
+            // Canceled before it ran: it never held anything to release.
+            self.dequeue();
+        } else {
+            self.admission
+                .released_bytes
+                .fetch_add(self.price.bytes, Ordering::AcqRel);
+            self.admission.released_tasks.fetch_add(1, Ordering::AcqRel);
+        }
+        self.admission.live().remove(self.price);
+        self.admission.kick.notify_one();
+    }
+}
+
 pub struct TaskManager {
     rt: Arc<Runtime>,
     fs: CurvineFileSystem,
@@ -133,6 +365,9 @@ pub struct TaskManager {
     registry: Arc<JobRegistry>,
     /// Adaptive in-flight byte admission; `None` when disabled.
     inflight_gate: Option<Arc<InflightBytesGate>>,
+    /// Set when the transfer service owns the budget; `inflight_gate` is then
+    /// its byte gate and only egress tasks pass it.
+    managed: Option<Arc<ManagedAdmission>>,
     /// Bytes already fed into the gate's goodput, per task.
     sampled_bytes: Arc<Mutex<HashMap<String, i64>>>,
     /// Probe driver; aborted when this manager is dropped so a rebuilt
@@ -265,7 +500,28 @@ impl TaskManager {
             conf.job.task_timeout.as_millis() as u64,
         ))?;
         let registry = Arc::new(registry);
-        let (inflight_gate, probe) = if conf.job.adaptive_concurrency.enabled {
+        let global = &conf.transfer.global_adaptive_concurrency;
+        if global.enabled && transfer_client.is_none() {
+            warn!(
+                "transfer.global_adaptive_concurrency is enabled but this worker has no transfer service to sync with; falling back to local admission"
+            );
+        }
+        let (inflight_gate, probe, managed) = if global.enabled && transfer_client.is_some() {
+            let local_ceiling = conf.job.adaptive_concurrency.enabled;
+            let local_max_bytes = if local_ceiling {
+                conf.job.adaptive_concurrency.max_bytes
+            } else {
+                i64::MAX
+            };
+            info!(
+                "transfer concurrency is managed by the transfer service: sync every {:?}, local byte ceiling {}, count cap {}",
+                global.sync_interval,
+                local_max_bytes,
+                conf.job.worker_max_concurrent_tasks
+            );
+            let managed = Arc::new(ManagedAdmission::new(local_max_bytes, local_ceiling));
+            (Some(managed.bytes.clone()), None, Some(managed))
+        } else if conf.job.adaptive_concurrency.enabled {
             info!(
                 "adaptive transfer concurrency enabled: budget {}..{} bytes, probe window {:?}, count cap {}",
                 conf.job.adaptive_concurrency.min_bytes,
@@ -281,9 +537,10 @@ impl TaskManager {
             (
                 Some(Arc::new(InflightBytesGate::with_probe(policy))),
                 Some(policy.window),
+                None,
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let mut mgr = Self {
             rt,
@@ -307,6 +564,7 @@ impl TaskManager {
             metrics: &TASK_METRICS,
             registry,
             inflight_gate,
+            managed,
             sampled_bytes: Arc::new(Mutex::new(HashMap::new())),
             probe_task: None,
         };
@@ -321,7 +579,7 @@ impl TaskManager {
             let probe_task = mgr.rt.spawn(async move {
                 loop {
                     tokio::time::sleep(sample_interval).await;
-                    feed_task_progress(&gate, &tasks, &sampled);
+                    feed_task_progress(&gate, &tasks, &sampled, false);
                     if gate.probe_tick(sample_interval).is_none() && !gate.probe_configured() {
                         break;
                     }
@@ -331,6 +589,34 @@ impl TaskManager {
         }
 
         Ok(mgr)
+    }
+
+    /// Start reporting to the transfer service that owns the cluster-wide
+    /// budget. A no-op unless `[transfer.global_adaptive_concurrency]` is enabled.
+    pub fn start_quota_sync(&mut self, worker_id: u32) {
+        let (Some(admission), Some(client)) = (self.managed.clone(), self.transfer_client.clone())
+        else {
+            return;
+        };
+        let interval = self
+            .fs
+            .fs_context()
+            .conf()
+            .transfer
+            .global_adaptive_concurrency
+            .sync_interval;
+        let sync = QuotaSync {
+            client,
+            admission,
+            tasks: self.tasks.clone(),
+            sampled: self.sampled_bytes.clone(),
+            worker_id,
+            session: self.worker_session_id.clone(),
+            interval,
+        };
+        if let Some(previous) = self.probe_task.replace(self.rt.spawn(sync.run())) {
+            previous.abort();
+        }
     }
 
     /// Submits a load task for execution with concurrency control.
@@ -464,11 +750,29 @@ impl TaskManager {
         let report_pending = self.terminal_report_pending.clone();
         let recovery_sender = self.terminal_recovery.sender();
         let stopped = self.terminal_recovery.stopped();
-        // The byte budget paces data copies; a resync task moves no data.
-        let gate = if envelope.task_kind == TransferKind::Resync {
-            None
-        } else {
-            self.inflight_gate.clone()
+        // Decided once, here; the progress feeds follow the same decision.
+        // The plugin and the job's planner agree on which tasks copy data:
+        // the scheduler charged the budget for exactly those.
+        let metering = TaskMetering::decide(
+            plugin.copies_data(&context.info),
+            self.managed.is_some(),
+            task_uses_egress(&context.info),
+        );
+        context.set_metering(metering);
+        let managed_task = self
+            .managed
+            .clone()
+            .filter(|_| metering == TaskMetering::Budget)
+            .map(|admission| {
+                let price = task_price(&context.info);
+                (admission.clone(), ManagedTask::enqueue(admission, price))
+            });
+        // A task outside the cluster-wide budget does not spend from it; it
+        // only answers to this worker's own ceiling.
+        let gate = match (metering, &self.managed) {
+            (TaskMetering::Unmetered, _) => None,
+            (TaskMetering::Gate, Some(admission)) => admission.local.clone(),
+            _ => self.inflight_gate.clone(),
         };
         let sampled_bytes = self.sampled_bytes.clone();
         let declared_bytes = task_inflight_bytes(&context.info);
@@ -481,7 +785,8 @@ impl TaskManager {
             .as_ref()
             .map(|metric| InFlightMetric::new(metric, kind));
 
-        // Spawn task with concurrency control: count slot first, then the
+        // Spawn task with concurrency control: the count slot, and for a task
+        // under the cluster-wide budget its quota, for any other task the
         // adaptive byte reservation when enabled.
         self.rt.spawn(async move {
             let before_start = |outcome: TaskOutcome, progress| super::TaskExecution {
@@ -492,12 +797,20 @@ impl TaskManager {
                 }),
                 ..outcome.into()
             };
+            let (turn, mut managed_task) = match managed_task {
+                Some((admission, task)) => (
+                    Some((admission, task.ticket, task.price.streams)),
+                    Some(task),
+                ),
+                None => (None, None),
+            };
             let permits = tokio::select! {
                 biased;
                 _ = context.wait_for_cancel() => None,
                 permits = acquire_execution_permits(
                     semaphore,
                     class_semaphore,
+                    turn,
                     gate.clone(),
                     context.info.clone(),
                     declared_bytes,
@@ -511,6 +824,11 @@ impl TaskManager {
                     context.set_canceled("task canceled before execution"),
                 )),
                 Some(Ok(_permits)) => {
+                    // It stayed "queued" for the service until it held both
+                    // its quota and its slot.
+                    if let Some(task) = managed_task.as_mut() {
+                        task.dequeue();
+                    }
                     let _running_metric = metrics
                         .running
                         .as_ref()
@@ -522,15 +840,14 @@ impl TaskManager {
                             None
                         }
                     };
+                    // The sample entry goes even when no gate takes the bytes.
+                    let prev = sampled_bytes
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .remove(&sample_key(&context.info))
+                        .unwrap_or(0);
                     if let Some(gate) = &gate {
-                        let size = context.progress().loaded_size;
-                        let key = sample_key(&context.info);
-                        let prev = sampled_bytes
-                            .lock()
-                            .unwrap_or_else(|err| err.into_inner())
-                            .remove(&key)
-                            .unwrap_or(0);
-                        gate.record_completed(size - prev);
+                        gate.record_completed(context.live_bytes() - prev);
                     }
                     result
                 }
@@ -552,6 +869,7 @@ impl TaskManager {
             // execution slots. Drop the gauge before making the admission
             // slots available again.
             drop(admitted_metric);
+            drop(managed_task);
             drop(class_slot);
             drop(slot_guard);
             if let Some(terminal) = execution
@@ -743,29 +1061,79 @@ async fn acquire_execution_slots(
     ))
 }
 
+/// Permits a task holds while it runs, released together.
+type ExecutionPermits = (
+    OwnedSemaphorePermit,
+    Option<OwnedSemaphorePermit>,
+    Option<InflightPermit>,
+    Option<InflightPermit>,
+);
+
+/// A task under the cluster-wide budget (`managed`: the admission, the task's
+/// place in line, its connections) needs its quota, connections and bytes,
+/// and the count slots. It takes all of them or none, in arrival order, and
+/// holds nothing while it waits for any of them. A slot held while waiting
+/// for quota would keep tasks outside the budget from running on a worker
+/// that has no quota; quota held while waiting for a slot would be reported
+/// to the service as in use, and the service would leave it with a worker
+/// that is not using it.
+///
+/// Any other task takes the count slots, then the local byte gate, as it
+/// always did.
 async fn acquire_execution_permits(
     global: Arc<Semaphore>,
     class: Option<Arc<Semaphore>>,
+    managed: Option<(Arc<ManagedAdmission>, u64, i64)>,
     gate: Option<Arc<InflightBytesGate>>,
     task: TransferTaskInfo,
     declared_bytes: i64,
-) -> Result<
-    (
-        OwnedSemaphorePermit,
-        Option<OwnedSemaphorePermit>,
-        Option<InflightPermit>,
-    ),
-    String,
-> {
-    let (permit, class_permit) = acquire_execution_slots(global, class).await?;
-    let inflight = match gate {
-        Some(gate) => {
+) -> Result<ExecutionPermits, String> {
+    match managed {
+        Some((admission, ticket, count)) => {
+            let (streams, bytes) = (&admission.streams, &admission.bytes);
             let cost = priced_inflight_bytes(&task, declared_bytes);
-            Some(gate.acquire(cost).await)
+            loop {
+                // In arrival order: the caller leaves the line once it holds
+                // what this returns.
+                if !admission.is_first(ticket) {
+                    admission.turn_changed().await;
+                    continue;
+                }
+                // Looking costs nothing; reserving and giving back would wake
+                // every other waiter each time.
+                if !streams.fits(count) {
+                    streams.changed().await;
+                    continue;
+                }
+                if !bytes.fits(cost) {
+                    bytes.changed().await;
+                    continue;
+                }
+                let (permit, class_permit) =
+                    acquire_execution_slots(global.clone(), class.clone()).await?;
+                // The quota may have gone while this task waited for a slot:
+                // then everything goes back and it waits for quota again.
+                let Some(stream_permit) = streams.try_acquire(count) else {
+                    continue;
+                };
+                let Some(inflight) = bytes.try_acquire(cost) else {
+                    continue;
+                };
+                return Ok((permit, class_permit, Some(stream_permit), Some(inflight)));
+            }
         }
-        None => None,
-    };
-    Ok((permit, class_permit, inflight))
+        None => {
+            let (permit, class_permit) = acquire_execution_slots(global, class).await?;
+            let inflight = match gate {
+                Some(gate) => {
+                    let cost = priced_inflight_bytes(&task, declared_bytes);
+                    Some(gate.acquire(cost).await)
+                }
+                None => None,
+            };
+            Ok((permit, class_permit, None, inflight))
+        }
+    }
 }
 
 /// Outcome of publishing a submission into the task map.
@@ -946,10 +1314,15 @@ fn sample_key(info: &TransferTaskInfo) -> String {
     format!("{}:{}:{}", info.task_id, run_id, attempt_id)
 }
 
+/// Feed the bytes tasks copied since the last call into the gate's goodput.
+/// With `budget_only`, only tasks holding quota from the cluster-wide budget
+/// are counted: the budget is probed against their bytes alone. Tasks admitted
+/// outside any gate are never counted.
 fn feed_task_progress(
     gate: &InflightBytesGate,
     tasks: &TaskStore,
     sampled: &Mutex<HashMap<String, i64>>,
+    budget_only: bool,
 ) {
     let mut fresh = 0i64;
     let mut sampled = sampled.lock().unwrap_or_else(|err| err.into_inner());
@@ -960,7 +1333,12 @@ fn feed_task_progress(
         if ctx.get_state().is_finish() || ctx.is_cancel() {
             continue;
         }
-        let size = ctx.progress().loaded_size;
+        match ctx.metering() {
+            TaskMetering::Unmetered => continue,
+            TaskMetering::Gate if budget_only => continue,
+            _ => {}
+        }
+        let size = ctx.live_bytes();
         if size <= 0 {
             continue;
         }
@@ -973,6 +1351,173 @@ fn feed_task_progress(
     }
     if fresh > 0 {
         gate.record_completed(fresh);
+    }
+}
+
+/// The worker's side of the quota sync: report, apply the grant, repeat.
+struct QuotaSync {
+    client: TransferClient,
+    admission: Arc<ManagedAdmission>,
+    tasks: TaskStore,
+    sampled: Arc<Mutex<HashMap<String, i64>>>,
+    worker_id: u32,
+    session: String,
+    interval: Duration,
+}
+
+impl QuotaSync {
+    async fn run(mut self) {
+        let mut seq = 0u64;
+        let mut controller_id: Option<String> = None;
+        let mut quota_bytes = 0i64;
+        let mut failures = 0u64;
+        let mut unmanaged = false;
+        let mut conflict = false;
+        let mut last = Instant::now();
+        loop {
+            // A worker with tasks waiting for quota asks again soon; a task
+            // arriving or finishing asks at once.
+            let admission = self.admission.clone();
+            let starved = admission.bytes.waiters() > 0 || admission.streams.waiters() > 0;
+            let wait = if starved {
+                self.interval.min(QUOTA_STARVED_INTERVAL)
+            } else {
+                self.interval
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = admission.kick.notified() => {}
+            }
+            if let Some(rest) = QUOTA_MIN_SYNC_GAP.checked_sub(last.elapsed()) {
+                tokio::time::sleep(rest).await;
+            }
+            last = Instant::now();
+
+            feed_task_progress(&admission.bytes, &self.tasks, &self.sampled, true);
+            seq += 1;
+            let peak_bytes = admission.bytes.take_sync_peak();
+            let (max_task_bytes, max_task_streams) = admission.live().max();
+            let request = SyncTransferWorkerRequest {
+                worker_id: Some(self.worker_id),
+                worker_session_id: Some(self.session.clone()),
+                seq: Some(seq),
+                controller_id: controller_id.clone(),
+                quota_bytes: Some(quota_bytes),
+                used_bytes: Some(admission.bytes.used_bytes()),
+                queued_bytes: Some(admission.queued_bytes.load(Ordering::Acquire).max(0)),
+                peak_bytes: Some(peak_bytes),
+                max_task_bytes: Some(max_task_bytes),
+                completed_bytes_total: Some(admission.bytes.snapshot().completed_bytes),
+                released_bytes_total: Some(admission.released_bytes.load(Ordering::Acquire)),
+                released_tasks_total: Some(admission.released_tasks.load(Ordering::Acquire)),
+                used_streams: Some(admission.streams.used_bytes()),
+                queued_streams: Some(admission.queued_streams.load(Ordering::Acquire).max(0)),
+                max_task_streams: Some(max_task_streams),
+                congestion_errors_total: Some(curvine_ufs_api::egress_retries_total()),
+            };
+            let answer = tokio::time::timeout(QUOTA_SYNC_TIMEOUT, self.client.sync_worker(request))
+                .await
+                .map(|answer| answer.and_then(checked_answer));
+            let (managed, response) = match answer {
+                Ok(Ok(answer)) => answer,
+                failed => {
+                    // The peak is a per-report figure; the totals carry
+                    // themselves over to the next report.
+                    admission.bytes.restore_sync_peak(peak_bytes);
+                    let reason = match failed {
+                        Ok(Err(err)) => err.to_string(),
+                        _ => "timed out".to_string(),
+                    };
+                    Self::sync_failed(&mut failures, &reason);
+                    continue;
+                }
+            };
+            if failures > 0 {
+                info!("transfer quota sync recovered after {failures} failed attempts");
+                failures = 0;
+            }
+
+            if !managed {
+                // The service runs no cluster-wide budget, so nobody would
+                // ever grant a quota: admit on the local limits alone.
+                if !std::mem::replace(&mut unmanaged, true) {
+                    warn!(
+                        "transfer.global_adaptive_concurrency is enabled on this worker but not on the transfer service; admitting tasks without a cluster-wide budget"
+                    );
+                }
+                quota_bytes = 0;
+                admission.bytes.set_target(admission.local_max_bytes);
+                admission.streams.set_target(NO_STREAM_LIMIT);
+                Self::publish_quota(0, -1);
+                continue;
+            }
+            unmanaged = false;
+            controller_id = response.controller_id;
+            let granted = response.quota_bytes.unwrap_or(0).max(0);
+            // Report what is enforced: that is what a restarted service
+            // inherits as this worker's share.
+            quota_bytes = granted.min(admission.local_max_bytes);
+            let quota_streams = response.quota_streams.unwrap_or(-1);
+            admission.bytes.set_target(quota_bytes);
+            admission.streams.set_target(if quota_streams < 0 {
+                NO_STREAM_LIMIT
+            } else {
+                quota_streams
+            });
+            Self::publish_quota(granted, quota_streams.max(-1));
+            if let Some(millis) = response.sync_interval_ms.filter(|millis| *millis > 0) {
+                self.interval = Duration::from_millis(millis as u64).max(QUOTA_MIN_SYNC_GAP);
+            }
+            let now_conflict = response.conflict.unwrap_or(false);
+            if now_conflict && !conflict {
+                log::error!(
+                    "more than one transfer service is answering this cluster's workers; transfer.global_adaptive_concurrency needs exactly one, and dispatch stays blocked until the others are stopped"
+                );
+            }
+            conflict = now_conflict;
+        }
+    }
+
+    /// Quota as granted; -1 streams means no connection limit.
+    fn publish_quota(bytes: i64, streams: i64) {
+        if let Some(gauge) = QUOTA_BYTES.as_ref() {
+            gauge.set(bytes);
+        }
+        if let Some(gauge) = QUOTA_STREAMS.as_ref() {
+            gauge.set(streams);
+        }
+    }
+
+    /// The worker keeps the quota it has: a short outage of the transfer
+    /// service must not stall work that is already here, and no new controlled
+    /// work arrives while the service cannot hear this worker.
+    fn sync_failed(failures: &mut u64, reason: &str) {
+        *failures += 1;
+        if let Some(counter) = QUOTA_SYNC_FAILURES.as_ref() {
+            counter.inc();
+        }
+        if *failures == 1 || (*failures).is_multiple_of(60) {
+            warn!(
+                "transfer quota sync failed ({} in a row), keeping the last quota: {}",
+                failures, reason
+            );
+        }
+    }
+}
+
+/// Reads `managed` out of a sync answer. It is `optional` on the wire and
+/// mandatory here: an answer without it is a failed sync, so the worker keeps
+/// the quota it holds. Reading its absence as `false` would open the gates to
+/// the local limits on the word of a peer that never said the cluster has no
+/// budget.
+fn checked_answer(
+    response: SyncTransferWorkerResponse,
+) -> FsResult<(bool, SyncTransferWorkerResponse)> {
+    match response.managed {
+        Some(managed) => Ok((managed, response)),
+        None => Err(FsError::common(
+            "SyncTransferWorkerResponse is missing managed",
+        )),
     }
 }
 
@@ -1010,9 +1555,9 @@ mod task_result_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        admit_task, priced_inflight_bytes, publish, release_admission, reserve_slot, AdmissionSlot,
-        JobExecutor, JobRegistry, Published, TaskContext, TaskEnvelope, TaskManager, TaskStore,
-        TaskSubmitResult,
+        admit_task, priced_inflight_bytes, publish, release_admission, reserve_slot, sample_key,
+        AdmissionSlot, JobExecutor, JobRegistry, ManagedAdmission, Published, TaskContext,
+        TaskEnvelope, TaskManager, TaskMetering, TaskStore, TaskSubmitResult,
     };
     use crate::worker::task::{JobFuture, JobPlugin, ProgressReporter, ResourceClass, TaskOutcome};
     use curvine_config::ClusterConf;
@@ -1023,7 +1568,7 @@ mod tests {
     };
     use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
 
     #[test]
@@ -1182,6 +1727,119 @@ mod tests {
         let published = manager.tasks.map().get("task").expect("old attempt stays");
         assert!(Arc::ptr_eq(published.value(), &running));
         assert_eq!(running.get_state(), WorkerTaskState::Loading);
+    }
+
+    /// A resync-kind plugin whose tasks all copy data, or all do not.
+    struct ResyncTestPlugin {
+        copies_data: bool,
+        /// The context of the task an executor was last built for.
+        built_for: Arc<Mutex<Option<Arc<TaskContext>>>>,
+    }
+
+    impl JobPlugin for ResyncTestPlugin {
+        fn task_kinds(&self) -> Vec<TransferKind> {
+            vec![TransferKind::Resync]
+        }
+
+        fn name(&self) -> &'static str {
+            "resync-test-plugin"
+        }
+
+        fn resource_class(&self) -> ResourceClass {
+            ResourceClass::Cpu
+        }
+
+        fn copies_data(&self, _task: &TransferTaskInfo) -> bool {
+            self.copies_data
+        }
+
+        fn create_executor(
+            &self,
+            task: Arc<TaskContext>,
+            _reporter: ProgressReporter,
+        ) -> FsResult<Box<dyn JobExecutor>> {
+            *self.built_for.lock().unwrap() = Some(task);
+            ok_factory()
+        }
+    }
+
+    /// A worker under the cluster-wide budget with both gates closed, running
+    /// one resync-kind task from an object store, with a goodput sample
+    /// already recorded under the task's key.
+    fn managed_resync_submission(
+        copies_data: bool,
+    ) -> (TaskManager, Arc<ManagedAdmission>, Arc<TaskContext>) {
+        let rt = Arc::new(AsyncRuntime::single());
+        let conf = ClusterConf::default();
+        let mut manager = TaskManager::with_rt(rt, &conf, "session").unwrap();
+        let mut registry = JobRegistry::new();
+        let built_for = Arc::new(Mutex::new(None));
+        registry
+            .register(ResyncTestPlugin {
+                copies_data,
+                built_for: built_for.clone(),
+            })
+            .unwrap();
+        manager.registry = Arc::new(registry);
+        let admission = Arc::new(ManagedAdmission::new(i64::MAX, false));
+        manager.inflight_gate = Some(admission.bytes.clone());
+        manager.managed = Some(admission.clone());
+
+        let mut submitted = task(1, 1);
+        submitted.source_path = "s3://bucket/key".to_string();
+        assert!(super::task_uses_egress(&submitted));
+        let key = sample_key(&submitted);
+        manager.sampled_bytes.lock().unwrap().insert(key, 7);
+        manager
+            .submit_task_with_kind(TransferKind::Resync, submitted)
+            .unwrap();
+        // Not looked up in the task map: a task that copies nothing may
+        // have run to its end and left the map by now.
+        let context = built_for.lock().unwrap().clone().unwrap();
+        (manager, admission, context)
+    }
+
+    /// A task that copies nothing runs with both gates closed, holds no
+    /// quota, and leaves no goodput sample behind.
+    #[test]
+    fn a_task_that_copies_nothing_runs_outside_the_cluster_wide_budget() {
+        let (manager, admission, context) = managed_resync_submission(false);
+        assert_eq!(context.metering(), TaskMetering::Unmetered);
+        assert_eq!(admission.queued_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(admission.live().max(), (0, 0));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !manager.sampled_bytes.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the resync task did not run to its completion flush"
+            );
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(admission.released_tasks.load(Ordering::Acquire), 0);
+        assert_eq!(admission.bytes.snapshot().completed_bytes, 0);
+    }
+
+    /// The same task, when it copies data, waits for quota like a load.
+    #[test]
+    fn a_resync_task_that_copies_data_waits_for_quota() {
+        let (manager, admission, context) = managed_resync_submission(true);
+        assert_eq!(context.metering(), TaskMetering::Budget);
+        let (bytes, streams) = admission.live().max();
+        assert!(bytes > 0 && streams > 0);
+        assert_eq!(admission.queued_bytes.load(Ordering::Acquire), bytes);
+        // The gates are closed, so it has not run to its completion flush.
+        thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(manager.sampled_bytes.lock().unwrap().len(), 1);
+        assert_eq!(admission.released_tasks.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_copying_task_outside_the_budget_answers_to_the_local_gate() {
+        // Not across the egress, or on a worker under no cluster-wide budget.
+        assert_eq!(TaskMetering::decide(true, true, false), TaskMetering::Gate);
+        assert_eq!(TaskMetering::decide(true, false, true), TaskMetering::Gate);
+        assert_eq!(TaskMetering::decide(true, true, true), TaskMetering::Budget);
     }
 
     #[test]
@@ -1603,7 +2261,7 @@ mod progress_feed_tests {
         let ctx = store.insert(task("finished"));
         ctx.update_progress(100, 1000, false);
         ctx.update_state(WorkerTaskState::Completed, "done");
-        feed_task_progress(&gate, &store, &sampled);
+        feed_task_progress(&gate, &store, &sampled, false);
         assert_eq!(gate.snapshot().completed_bytes, 0);
     }
 
@@ -1616,15 +2274,412 @@ mod progress_feed_tests {
         let second = store.insert(task("t2"));
 
         first.update_progress(100, 1000, false);
-        feed_task_progress(&gate, &store, &sampled);
+        feed_task_progress(&gate, &store, &sampled, false);
         assert_eq!(gate.snapshot().completed_bytes, 100);
 
         first.update_progress(400, 1000, false);
         second.update_progress(50, 500, false);
-        feed_task_progress(&gate, &store, &sampled);
+        feed_task_progress(&gate, &store, &sampled, false);
         assert_eq!(gate.snapshot().completed_bytes, 450);
 
-        feed_task_progress(&gate, &store, &sampled);
+        feed_task_progress(&gate, &store, &sampled, false);
         assert_eq!(gate.snapshot().completed_bytes, 450);
+    }
+
+    #[test]
+    fn the_budget_feed_counts_only_tasks_holding_quota() {
+        let gate = InflightBytesGate::new(1024 * 1024);
+        let store = TaskStore::new();
+        let sampled = Mutex::new(HashMap::new());
+        let budget = store.insert(task("budget"));
+        budget.set_metering(TaskMetering::Budget);
+        let local = store.insert(task("local"));
+        // A task that copies nothing, such as a metadata-only resync task.
+        let resync = store.insert(task("resync"));
+        resync.set_metering(TaskMetering::Unmetered);
+        for ctx in [&budget, &local, &resync] {
+            ctx.update_progress(100, 1000, false);
+        }
+
+        feed_task_progress(&gate, &store, &sampled, true);
+        assert_eq!(gate.snapshot().completed_bytes, 100);
+        let keys: Vec<_> = sampled.lock().unwrap().keys().cloned().collect();
+        assert_eq!(keys, vec![sample_key(&budget.info)]);
+    }
+
+    #[test]
+    fn no_feed_counts_a_task_admitted_outside_the_gates() {
+        let gate = InflightBytesGate::new(1024 * 1024);
+        let store = TaskStore::new();
+        let sampled = Mutex::new(HashMap::new());
+        let resync = store.insert(task("resync"));
+        resync.set_metering(TaskMetering::Unmetered);
+        resync.update_progress(100, 1000, false);
+
+        feed_task_progress(&gate, &store, &sampled, false);
+        assert_eq!(gate.snapshot().completed_bytes, 0);
+        assert!(sampled.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod managed_admission_tests {
+    use super::*;
+    use curvine_fs_api::RpcCode;
+    use curvine_net::net::NetUtils;
+    use curvine_rpc::handler::{HandlerService, MessageHandler};
+    use curvine_rpc::message::{Message, MessageBuilder};
+    use curvine_rpc::server::{RpcServer, ServerConf};
+    use curvine_runtime::runtime::AsyncRuntime;
+    use std::future::Future;
+    use std::sync::atomic::AtomicBool;
+
+    /// What a fake transfer service saw and what it answers.
+    #[derive(Default)]
+    struct FakeService {
+        managed: AtomicBool,
+        /// Answer without saying whether the service runs a budget.
+        omit_managed: AtomicBool,
+        requests: Mutex<Vec<SyncTransferWorkerRequest>>,
+    }
+
+    struct FakeHandler(Arc<FakeService>);
+
+    impl MessageHandler for FakeHandler {
+        type Error = FsError;
+
+        fn handle(&self, msg: &Message) -> FsResult<Message> {
+            assert_eq!(RpcCode::from(msg.code()), RpcCode::SyncTransferWorker);
+            let request: SyncTransferWorkerRequest = msg.parse_header()?;
+            self.0.requests.lock().unwrap().push(request);
+            let managed = self.0.managed.load(Ordering::Relaxed);
+            let answer = if self.0.omit_managed.load(Ordering::Relaxed) {
+                // Neither "managed" nor "unmanaged", with a quota that no
+                // reading of such an answer may apply.
+                SyncTransferWorkerResponse {
+                    managed: None,
+                    quota_bytes: Some(1),
+                    quota_streams: Some(1),
+                    ..Default::default()
+                }
+            } else {
+                SyncTransferWorkerResponse {
+                    managed: Some(managed),
+                    controller_id: managed.then(|| "controller-1".to_string()),
+                    quota_bytes: managed.then_some(48 * 1024 * 1024),
+                    quota_streams: managed.then_some(12),
+                    sync_interval_ms: Some(100),
+                    conflict: Some(false),
+                }
+            };
+            Ok(MessageBuilder::success_with_header(msg, answer).build())
+        }
+    }
+
+    struct FakeHandlerService(Arc<FakeService>);
+
+    impl HandlerService for FakeHandlerService {
+        type Item = FakeHandler;
+
+        fn get_message_handler(&self, _: Option<curvine_net::net::ConnState>) -> Self::Item {
+            FakeHandler(self.0.clone())
+        }
+    }
+
+    fn wait_for(what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A worker with the cluster-wide budget on that syncs with `service`
+    /// every 100 ms once its quota sync is started. The runtime serves the
+    /// fake service.
+    fn managed_worker(service: &Arc<FakeService>) -> (Arc<AsyncRuntime>, TaskManager) {
+        let rt = Arc::new(AsyncRuntime::single());
+        let port = NetUtils::hold_available_port();
+        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+        server_conf.io_threads = 1;
+        server_conf.worker_threads = 1;
+        let server =
+            RpcServer::with_rt(rt.clone(), server_conf, FakeHandlerService(service.clone()));
+        let mut listener = server.start();
+        rt.block_on(listener.wait_running()).unwrap();
+
+        let mut conf = ClusterConf::default();
+        conf.transfer.endpoints = vec![format!("127.0.0.1:{port}")];
+        conf.transfer.global_adaptive_concurrency.enabled = true;
+        conf.transfer.global_adaptive_concurrency.sync_interval = Duration::from_millis(100);
+        let manager =
+            TaskManager::with_rt(Arc::new(AsyncRuntime::single()), &conf, "session-1").unwrap();
+        (rt, manager)
+    }
+
+    #[test]
+    fn a_managed_worker_reports_to_the_service_and_applies_its_quota() {
+        let service = Arc::new(FakeService::default());
+        service.managed.store(true, Ordering::Relaxed);
+        let (rt, mut manager) = managed_worker(&service);
+        let admission = manager.managed.clone().expect("the worker is managed");
+        // Closed until the service has answered: it does not know this worker
+        // yet, so it cannot have sent it controlled work.
+        assert_eq!(admission.bytes.target_bytes(), 0);
+        assert_eq!(admission.streams.target_bytes(), 0);
+
+        manager.start_quota_sync(42);
+        wait_for("the first grant", || {
+            admission.bytes.target_bytes() == 48 * 1024 * 1024
+                && admission.streams.target_bytes() == 12
+        });
+        wait_for("a sync that echoes the controller", || {
+            service
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.controller_id.as_deref() == Some("controller-1"))
+        });
+        {
+            let requests = service.requests.lock().unwrap();
+            let first = &requests[0];
+            assert_eq!(first.worker_id, Some(42));
+            assert_eq!(first.worker_session_id.as_deref(), Some("session-1"));
+            assert_eq!(first.seq, Some(1));
+            assert_eq!(first.controller_id, None);
+            assert_eq!(first.quota_bytes, Some(0));
+            let echoed = requests
+                .iter()
+                .find(|request| request.controller_id.is_some())
+                .unwrap();
+            assert_eq!(echoed.quota_bytes, Some(48 * 1024 * 1024));
+        }
+
+        // A queued task is reported as queued, an admitted one as in flight,
+        // a finished one as released.
+        let price = TaskPrice {
+            bytes: 16 * 1024 * 1024,
+            streams: 4,
+        };
+        let mut task = ManagedTask::enqueue(admission.clone(), price);
+        let report = |pick: fn(&SyncTransferWorkerRequest) -> bool| {
+            service.requests.lock().unwrap().iter().any(pick)
+        };
+        wait_for("the queued task to be reported", || {
+            report(|request| {
+                request.queued_bytes == Some(16 * 1024 * 1024) && request.queued_streams == Some(4)
+            })
+        });
+        let streams = rt.block_on(admission.streams.acquire(price.streams));
+        let bytes = rt.block_on(admission.bytes.acquire(price.bytes));
+        task.dequeue();
+        wait_for("the running task to be reported", || {
+            report(|request| {
+                request.used_bytes == Some(16 * 1024 * 1024)
+                    && request.used_streams == Some(4)
+                    && request.queued_bytes == Some(0)
+                    && request.max_task_bytes == Some(16 * 1024 * 1024)
+                    && request.max_task_streams == Some(4)
+            })
+        });
+        drop((streams, bytes, task));
+        wait_for("the finished task to be reported", || {
+            report(|request| {
+                request.released_bytes_total == Some(16 * 1024 * 1024)
+                    && request.released_tasks_total == Some(1)
+                    && request.used_bytes == Some(0)
+            })
+        });
+
+        // A service that runs no cluster-wide budget grants nothing, so the
+        // worker opens its gates instead of waiting for a quota forever.
+        service.managed.store(false, Ordering::Relaxed);
+        wait_for("the gates to open", || {
+            admission.bytes.target_bytes() == i64::MAX
+                && admission.streams.target_bytes() == NO_STREAM_LIMIT
+        });
+    }
+
+    #[test]
+    fn an_answer_without_managed_is_a_failed_sync_that_keeps_the_quota() {
+        let service = Arc::new(FakeService::default());
+        service.managed.store(true, Ordering::Relaxed);
+        let (_rt, mut manager) = managed_worker(&service);
+        let admission = manager.managed.clone().expect("the worker is managed");
+        manager.start_quota_sync(42);
+        wait_for("the first grant", || {
+            admission.bytes.target_bytes() == 48 * 1024 * 1024
+                && admission.streams.target_bytes() == 12
+        });
+
+        let failed_syncs = || QUOTA_SYNC_FAILURES.as_ref().unwrap().get();
+        let failed_before = failed_syncs();
+
+        // Every report from index `seen` on is answered without the flag, and
+        // the worker sends a report only once it is done with the previous
+        // answer, so three such answers have been handled when a fourth
+        // report arrives.
+        service.omit_managed.store(true, Ordering::Relaxed);
+        let seen = service.requests.lock().unwrap().len();
+        wait_for("three answers without the flag to be handled", || {
+            service.requests.lock().unwrap().len() > seen + 3
+        });
+
+        // Each was counted as a failed sync. The counter is the process's, so
+        // other tests can only add to it.
+        assert!(failed_syncs() >= failed_before + 3);
+
+        // Taken for `false`, the answer would have opened the gates to the
+        // local limits; taken for `true`, it would have set them to its quota
+        // of 1 and replaced the controller.
+        assert_eq!(admission.bytes.target_bytes(), 48 * 1024 * 1024);
+        assert_eq!(admission.streams.target_bytes(), 12);
+        let requests = service.requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        assert_eq!(last.quota_bytes, Some(48 * 1024 * 1024));
+        assert_eq!(last.controller_id.as_deref(), Some("controller-1"));
+    }
+
+    #[test]
+    fn a_sync_answer_must_say_whether_the_service_runs_a_budget() {
+        let answer = |managed| SyncTransferWorkerResponse {
+            managed,
+            quota_bytes: Some(1),
+            ..Default::default()
+        };
+        assert!(checked_answer(answer(Some(true))).unwrap().0);
+        assert!(!checked_answer(answer(Some(false))).unwrap().0);
+        let err = checked_answer(answer(None)).unwrap_err();
+        assert!(err.to_string().contains("missing managed"), "{err}");
+    }
+
+    #[test]
+    fn a_task_canceled_while_queued_is_not_counted_as_released() {
+        let admission = Arc::new(ManagedAdmission::new(i64::MAX, false));
+        let task = ManagedTask::enqueue(
+            admission.clone(),
+            TaskPrice {
+                bytes: 100,
+                streams: 2,
+            },
+        );
+        assert_eq!(admission.queued_bytes.load(Ordering::Acquire), 100);
+        assert_eq!(admission.queued_streams.load(Ordering::Acquire), 2);
+        assert_eq!(admission.live().max(), (100, 2));
+        drop(task);
+        assert_eq!(admission.queued_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(admission.queued_streams.load(Ordering::Acquire), 0);
+        assert_eq!(admission.released_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(admission.released_tasks.load(Ordering::Acquire), 0);
+        // The largest task follows the tasks the worker has now.
+        assert_eq!(admission.live().max(), (0, 0));
+    }
+
+    fn poll_once<T>(rt: &AsyncRuntime, future: impl Future<Output = T>) -> Option<T> {
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_millis(100), future)
+                .await
+                .ok()
+        })
+    }
+
+    #[test]
+    fn a_task_holds_nothing_while_it_waits_for_quota_or_for_a_slot() {
+        let rt = AsyncRuntime::single();
+        let admission = Arc::new(ManagedAdmission::new(i64::MAX, false));
+        let slots = Arc::new(Semaphore::new(1));
+        let info = super::task_result_tests::sample_task();
+        let enter =
+            |bytes: i64| ManagedTask::enqueue(admission.clone(), TaskPrice { bytes, streams: 4 });
+        let permits = |task: &ManagedTask| {
+            acquire_execution_permits(
+                slots.clone(),
+                None,
+                Some((admission.clone(), task.ticket, task.price.streams)),
+                None,
+                info.clone(),
+                task.price.bytes,
+            )
+        };
+
+        // Connections are on offer but bytes are not: the task takes nothing,
+        // so the service does not see connections in use by a worker that
+        // cannot run, and a task outside the budget still gets the slot.
+        let mut first = enter(16);
+        admission.streams.set_target(8);
+        assert!(poll_once(&rt, permits(&first)).is_none());
+        assert_eq!(admission.streams.used_bytes(), 0);
+        assert_eq!(slots.available_permits(), 1);
+        // The canceled wait left no waiter behind to keep the sync loop busy.
+        assert_eq!(admission.bytes.waiters(), 0);
+        assert_eq!(admission.streams.waiters(), 0);
+
+        admission.bytes.set_target(16);
+        let held = poll_once(&rt, permits(&first))
+            .expect("the quota fits now")
+            .unwrap();
+        first.dequeue();
+        assert_eq!(admission.streams.used_bytes(), 4);
+        assert_eq!(admission.bytes.used_bytes(), 16);
+        assert_eq!(slots.available_permits(), 0);
+
+        // A second task: connections fit, bytes do not.
+        let second = enter(16);
+        assert!(poll_once(&rt, permits(&second)).is_none());
+        assert_eq!(admission.streams.used_bytes(), 4);
+
+        // Now its quota fits and the only count slot is taken: it must not
+        // sit on quota the service would count as in use.
+        admission.bytes.set_target(32);
+        assert!(poll_once(&rt, permits(&second)).is_none());
+        assert_eq!(admission.streams.used_bytes(), 4);
+        assert_eq!(admission.bytes.used_bytes(), 16);
+
+        drop(held);
+        assert_eq!(admission.streams.used_bytes(), 0);
+        assert_eq!(admission.bytes.used_bytes(), 0);
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    #[test]
+    fn quota_is_taken_in_arrival_order() {
+        let rt = AsyncRuntime::single();
+        let admission = Arc::new(ManagedAdmission::new(i64::MAX, false));
+        admission.streams.set_target(100);
+        admission.bytes.set_target(16);
+        let slots = Arc::new(Semaphore::new(8));
+        let info = super::task_result_tests::sample_task();
+        let enter =
+            |bytes: i64| ManagedTask::enqueue(admission.clone(), TaskPrice { bytes, streams: 4 });
+        let permits = |task: &ManagedTask| {
+            acquire_execution_permits(
+                slots.clone(),
+                None,
+                Some((admission.clone(), task.ticket, task.price.streams)),
+                None,
+                info.clone(),
+                task.price.bytes,
+            )
+        };
+
+        let mut running = enter(8);
+        let _held = poll_once(&rt, permits(&running)).unwrap().unwrap();
+        running.dequeue();
+
+        // A large task does not fit next to the running one. A small one
+        // behind it would, and if it went ahead, and the next small one after
+        // it, the large task would wait for as long as small ones keep coming.
+        let large = enter(16);
+        let mut small = enter(4);
+        assert!(poll_once(&rt, permits(&large)).is_none());
+        assert!(poll_once(&rt, permits(&small)).is_none());
+        assert_eq!(admission.bytes.used_bytes(), 8);
+
+        // The large task is canceled: the line moves on.
+        drop(large);
+        let _small_held = poll_once(&rt, permits(&small)).unwrap().unwrap();
+        small.dequeue();
+        assert_eq!(admission.bytes.used_bytes(), 12);
     }
 }

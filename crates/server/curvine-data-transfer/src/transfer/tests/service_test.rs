@@ -13,17 +13,23 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::time::Instant;
 
+use curvine_error::FsError;
 use curvine_model::{
     FileStatus, StoragePolicy, StorageState, StorageType, TransferKind, TransferState, TtlAction,
 };
-use curvine_proto::SubmitTransferRequest;
+use curvine_proto::{
+    SetTransferConcurrencyTargetRequest, SubmitTransferRequest, SyncTransferWorkerRequest,
+    TransferConcurrencyRequest,
+};
 
 use super::service::{
     auto_repair_eligible, auto_repair_in_cooldown, cv_cache_target_needs_repair,
     AUTO_REPAIR_COOLDOWN_MS,
 };
 use super::{MemoryTransferStore, TransferService};
+use crate::concurrency::{ConcurrencyController, ControllerConf};
 
 fn load_submit_request(client_request_id: &str) -> SubmitTransferRequest {
     SubmitTransferRequest {
@@ -355,4 +361,201 @@ fn planned_totals_and_completed_files_land_in_the_job_summary() {
     assert_eq!(job.summary.total_size, 100);
     assert_eq!(job.summary.loaded_files, 1);
     assert_eq!(job.summary.loaded_size, 100);
+}
+
+fn service_without_budget() -> TransferService<MemoryTransferStore> {
+    TransferService::new(Arc::new(MemoryTransferStore::new()))
+}
+
+fn service_with_budget() -> (
+    Arc<ConcurrencyController>,
+    TransferService<MemoryTransferStore>,
+) {
+    let controller = Arc::new(ConcurrencyController::new(
+        ControllerConf::default(),
+        "controller-1",
+        Instant::now(),
+    ));
+    let service = service_without_budget().with_concurrency(Some(controller.clone()));
+    (controller, service)
+}
+
+fn sync_report() -> SyncTransferWorkerRequest {
+    SyncTransferWorkerRequest {
+        worker_id: Some(7),
+        worker_session_id: Some("session-1".to_string()),
+        seq: Some(1),
+        ..Default::default()
+    }
+}
+
+/// `worker_id`, `worker_session_id` and `seq` are `optional` on the wire and
+/// mandatory to the service: a report without one is refused, by a service
+/// that runs no budget too, and reaches no ledger.
+#[test]
+fn a_worker_report_without_its_identity_is_refused() {
+    let (controller, with_budget) = service_with_budget();
+    let without_budget = service_without_budget();
+
+    type Strip = fn(&mut SyncTransferWorkerRequest);
+    let cases: [(&str, Strip); 3] = [
+        ("worker_id", |report| report.worker_id = None),
+        ("worker_session_id", |report| {
+            report.worker_session_id = None
+        }),
+        ("seq", |report| report.seq = None),
+    ];
+    for (field, strip) in cases {
+        let mut report = sync_report();
+        strip(&mut report);
+        for service in [&with_budget, &without_budget] {
+            let err = service.sync_worker(report.clone()).unwrap_err();
+            assert!(matches!(err, FsError::InvalidArgument(_)), "{field}: {err}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("SyncTransferWorkerRequest is missing {field}")),
+                "{field}: {err}"
+            );
+        }
+    }
+    assert_eq!(controller.snapshot(Instant::now()).workers, 0);
+
+    // The same report with its identity is booked and answered.
+    let answer = with_budget.sync_worker(sync_report()).unwrap();
+    assert_eq!(answer.managed, Some(true));
+    assert_eq!(controller.snapshot(Instant::now()).workers, 1);
+    let answer = without_budget.sync_worker(sync_report()).unwrap();
+    assert_eq!(answer.managed, Some(false));
+}
+
+/// Readers refuse a status without `enabled`, so the service sends it also
+/// when it is false. It is a boolean in the JSON of the REST API and of
+/// `cv transfer concurrency --format json`, which print this message.
+#[test]
+fn a_budget_status_always_says_whether_the_budget_is_on() {
+    let (_controller, with_budget) = service_with_budget();
+    for (service, enabled) in [(with_budget, true), (service_without_budget(), false)] {
+        let status = service
+            .concurrency_status(TransferConcurrencyRequest::default())
+            .unwrap();
+        assert_eq!(status.enabled, Some(enabled));
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["enabled"], serde_json::json!(enabled));
+    }
+}
+
+const MIB: i64 = 1024 * 1024;
+
+fn range_request(min_mib: Option<i64>, max_mib: Option<i64>) -> TransferConcurrencyRequest {
+    TransferConcurrencyRequest {
+        min_inflight_bytes: min_mib.map(|mib| mib * MIB),
+        max_inflight_bytes: max_mib.map(|mib| mib * MIB),
+        ..Default::default()
+    }
+}
+
+/// Both ends of the budget range are limits like the others. A range that
+/// cannot be is refused, with everything else the request asked for.
+#[test]
+fn the_budget_range_is_changed_through_the_limits_request() {
+    let (controller, service) = service_with_budget();
+    let status = service
+        .concurrency_status(range_request(Some(128), Some(1024)))
+        .unwrap();
+    assert_eq!(
+        (
+            status.min_inflight_bytes,
+            status.target_bytes,
+            status.max_inflight_bytes
+        ),
+        (Some(128 * MIB), Some(128 * MIB), Some(1024 * MIB))
+    );
+
+    let cases = [
+        (
+            range_request(Some(0), None),
+            "min_inflight_bytes must be greater than 0",
+        ),
+        (
+            range_request(None, Some(0)),
+            "max_inflight_bytes must be greater than 0",
+        ),
+        (range_request(Some(2048), None), "0 < min <= max"),
+        // An upper end below the low end is refused, not raised to it.
+        (range_request(None, Some(64)), "0 < min <= max"),
+    ];
+    for (request, message) in cases {
+        let request = TransferConcurrencyRequest {
+            max_connections: Some(9),
+            ..request
+        };
+        let err = service.concurrency_status(request.clone()).unwrap_err();
+        assert!(
+            matches!(err, FsError::InvalidArgument(_)),
+            "{request:?}: {err}"
+        );
+        assert!(err.to_string().contains(message), "{request:?}: {err}");
+        let snapshot = controller.snapshot(Instant::now());
+        assert_eq!(
+            (snapshot.min_bytes, snapshot.max_bytes),
+            (128 * MIB, 1024 * MIB)
+        );
+        assert_eq!(snapshot.max_connections, 0);
+    }
+
+    // A service that runs no budget has no range to change, and says so.
+    let err = service_without_budget()
+        .concurrency_status(range_request(Some(128), None))
+        .unwrap_err();
+    assert!(matches!(err, FsError::InvalidArgument(_)), "{err}");
+    assert!(err.to_string().contains("is not enabled"), "{err}");
+}
+
+/// `target_bytes` is `optional` on the wire and mandatory to the service,
+/// and a service that runs no budget answers a request to set one with an
+/// error, never with a status that could pass for success.
+#[test]
+fn setting_the_budget_by_hand_is_checked_where_it_arrives() {
+    let (controller, with_budget) = service_with_budget();
+    let without_budget = service_without_budget();
+    let target = |bytes: i64| SetTransferConcurrencyTargetRequest {
+        target_bytes: Some(bytes),
+    };
+    let refused = |answer: curvine_error::FsResult<_>, message: &str| {
+        let err: FsError = answer.map(|_| ()).unwrap_err();
+        assert!(matches!(err, FsError::InvalidArgument(_)), "{err}");
+        assert!(err.to_string().contains(message), "{err}");
+    };
+
+    for service in [&with_budget, &without_budget] {
+        refused(
+            service.set_concurrency_target(SetTransferConcurrencyTargetRequest::default()),
+            "SetTransferConcurrencyTargetRequest is missing target_bytes",
+        );
+    }
+    refused(
+        without_budget.set_concurrency_target(target(128 * MIB)),
+        "is not enabled",
+    );
+    // ControllerConf::default() probes in 64 MiB..64 GiB.
+    refused(
+        with_budget.set_concurrency_target(target(MIB)),
+        "outside the budget range 67108864..68719476736 bytes",
+    );
+    assert_eq!(controller.snapshot(Instant::now()).target_bytes, 64 * MIB);
+
+    // Inside the range: the answer is the status after the change.
+    let status = with_budget
+        .set_concurrency_target(target(128 * MIB))
+        .unwrap()
+        .status
+        .expect("the answer carries the status");
+    assert_eq!(status.enabled, Some(true));
+    assert_eq!(status.target_bytes, Some(128 * MIB));
+    assert_eq!(
+        status,
+        with_budget
+            .concurrency_status(TransferConcurrencyRequest::default())
+            .unwrap()
+    );
 }

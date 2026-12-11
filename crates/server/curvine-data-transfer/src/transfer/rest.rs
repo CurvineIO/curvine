@@ -17,7 +17,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use curvine_error::FsError;
 use curvine_model::{
@@ -25,9 +25,9 @@ use curvine_model::{
 };
 use curvine_proto::{
     ListTransferTenantsRequest, ListTransfersRequest, SubmitTransferRequest,
-    TransferJobStatusProto, TransferKindProto, TransferProgressProto, TransferStateProto,
-    TransferTaskStateProto, TransferTaskStatusProto, TransferTaskSummaryProto,
-    TransferTenantSummaryProto,
+    TransferConcurrencyRequest, TransferConcurrencyResponse, TransferJobStatusProto,
+    TransferKindProto, TransferProgressProto, TransferStateProto, TransferTaskStateProto,
+    TransferTaskStatusProto, TransferTaskSummaryProto, TransferTenantSummaryProto,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -72,6 +72,14 @@ pub(crate) fn router(service: TransferService<TransferStoreBackend>) -> Router {
         .route("/api/transfer/jobs/:job_id/retry", post(retry_job))
         .route("/api/transfer/tenants", get(list_tenants))
         .route("/api/transfer/mounts", get(list_mounts))
+        .route(
+            "/api/transfer/concurrency",
+            get(get_concurrency).put(put_concurrency),
+        )
+        .route(
+            "/api/transfer/concurrency/target",
+            put(put_concurrency_target),
+        )
         .with_state(RestState::new(service))
 }
 
@@ -669,6 +677,77 @@ async fn retry_job(
 ) -> ApiResult<Json<JobDto>> {
     let service = state.service.clone();
     on_blocking_pool(move || collect_retry(&service, &job_id).map(Json)).await
+}
+
+/// State of the cluster-wide in-flight budget (`enabled: false` when
+/// `transfer.global_adaptive_concurrency` is off).
+async fn get_concurrency(
+    State(state): State<RestState>,
+) -> ApiResult<Json<TransferConcurrencyResponse>> {
+    state
+        .service
+        .concurrency_status(TransferConcurrencyRequest::default())
+        .map(Json)
+        .map_err(ApiError::from_fs)
+}
+
+/// Body of `PUT /api/transfer/concurrency`. A misspelt field is an error: a
+/// limit the operator believes is set must not be silently ignored.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConcurrencyUpdateBody {
+    max_connections: Option<i64>,
+    /// Bytes per second.
+    max_bandwidth: Option<u64>,
+    /// Bytes per second.
+    min_stream_rate: Option<u64>,
+    max_inflight_bytes: Option<i64>,
+    paused: Option<bool>,
+    min_inflight_bytes: Option<i64>,
+}
+
+/// Change limits of the cluster-wide budget until the service restarts.
+async fn put_concurrency(
+    State(state): State<RestState>,
+    body: Bytes,
+) -> ApiResult<Json<TransferConcurrencyResponse>> {
+    let update = serde_json::from_slice::<ConcurrencyUpdateBody>(&body)
+        .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))?;
+    state
+        .service
+        .concurrency_status(TransferConcurrencyRequest {
+            max_connections: update.max_connections,
+            max_bandwidth: update.max_bandwidth,
+            min_stream_rate: update.min_stream_rate,
+            max_inflight_bytes: update.max_inflight_bytes,
+            paused: update.paused,
+            min_inflight_bytes: update.min_inflight_bytes,
+        })
+        .map(Json)
+        .map_err(ApiError::from_fs)
+}
+
+/// Body of `PUT /api/transfer/concurrency/target`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConcurrencyTargetBody {
+    target_bytes: i64,
+}
+
+/// Debugging aid, not configuration: set the budget the probe is at, once.
+/// Answers like `GET /api/transfer/concurrency`, with the budget as it is
+/// after the change.
+async fn put_concurrency_target(
+    State(state): State<RestState>,
+    body: Bytes,
+) -> ApiResult<Json<TransferConcurrencyResponse>> {
+    let target = serde_json::from_slice::<ConcurrencyTargetBody>(&body)
+        .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))?;
+    state
+        .service
+        .override_concurrency_target(target.target_bytes)
+        .map(Json)
+        .map_err(ApiError::from_fs)
 }
 
 fn collect_jobs<S: TransferStore>(
@@ -1733,6 +1812,118 @@ mod tests {
         assert_ne!(retried.job_id, job);
         assert_eq!(retried.kind, "load");
         assert_eq!(retried.state, "pending");
+    }
+
+    fn budget_state() -> (Arc<crate::concurrency::ConcurrencyController>, RestState) {
+        let controller = Arc::new(crate::concurrency::ConcurrencyController::new(
+            crate::concurrency::ControllerConf::default(),
+            "controller-1",
+            std::time::Instant::now(),
+        ));
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let service = TransferService::new(store).with_concurrency(Some(controller.clone()));
+        (controller, RestState::new(service))
+    }
+
+    const MIB: i64 = 1024 * 1024;
+
+    #[tokio::test]
+    async fn put_concurrency_sets_both_ends_of_the_budget_range() {
+        let (controller, state) = budget_state();
+        let put = |body: &'static str| {
+            put_concurrency(State(state.clone()), Bytes::from_static(body.as_bytes()))
+        };
+
+        let Json(status) =
+            put(r#"{"min_inflight_bytes": 134217728, "max_inflight_bytes": 1073741824}"#)
+                .await
+                .unwrap();
+        assert_eq!(
+            (
+                status.min_inflight_bytes,
+                status.target_bytes,
+                status.max_inflight_bytes
+            ),
+            (Some(128 * MIB), Some(128 * MIB), Some(1024 * MIB))
+        );
+
+        let cases = [
+            (r#"{"min_inflight_byte": 268435456}"#, "unknown field"),
+            (
+                r#"{"min_inflight_bytes": 0}"#,
+                "min_inflight_bytes must be greater than 0",
+            ),
+            (
+                r#"{"max_inflight_bytes": 1048576, "max_connections": 9}"#,
+                "0 < min <= max",
+            ),
+            // The budget itself is not a limit; it has a route of its own.
+            (r#"{"target_bytes": 268435456}"#, "unknown field"),
+        ];
+        for (body, message) in cases {
+            let err = put(body).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(err.message.contains(message), "{body}: {}", err.message);
+        }
+        let snapshot = controller.snapshot(std::time::Instant::now());
+        assert_eq!(
+            (
+                snapshot.min_bytes,
+                snapshot.target_bytes,
+                snapshot.max_bytes
+            ),
+            (128 * MIB, 128 * MIB, 1024 * MIB)
+        );
+        assert_eq!(snapshot.max_connections, 0);
+    }
+
+    #[tokio::test]
+    async fn put_concurrency_target_sets_the_budget_and_answers_with_the_status() {
+        let (controller, state) = budget_state();
+        let put = |body: &'static str| {
+            put_concurrency_target(State(state.clone()), Bytes::from_static(body.as_bytes()))
+        };
+
+        let Json(status) = put(r#"{"target_bytes": 268435456}"#).await.unwrap();
+        assert_eq!(status.enabled, Some(true));
+        assert_eq!(status.target_bytes, Some(256 * MIB));
+        let Json(read) = get_concurrency(State(state.clone())).await.unwrap();
+        assert_eq!(read, status);
+
+        let cases = [
+            ("{}", "missing field `target_bytes`"),
+            (
+                r#"{"target_bytes": 536870912, "pin": true}"#,
+                "unknown field",
+            ),
+            (r#"{"target_bytes": "512MB"}"#, "invalid JSON body"),
+            // ControllerConf::default() probes in 64 MiB..64 GiB.
+            (
+                r#"{"target_bytes": 1048576}"#,
+                "outside the budget range 67108864..68719476736 bytes",
+            ),
+        ];
+        for (body, message) in cases {
+            let err = put(body).await.unwrap_err();
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(err.message.contains(message), "{body}: {}", err.message);
+        }
+        assert_eq!(
+            controller.snapshot(std::time::Instant::now()).target_bytes,
+            256 * MIB
+        );
+
+        // A service that runs no budget has none to set.
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let without_budget = RestState::new(TransferService::new(store));
+        let err = put_concurrency_target(
+            State(without_budget),
+            Bytes::from_static(br#"{"target_bytes": 268435456}"#),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("is not enabled"), "{}", err.message);
     }
 
     /// A store read that waits on the database must not park the runtime worker
