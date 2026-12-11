@@ -17,11 +17,12 @@
 #![recursion_limit = "256"]
 
 //! chmod/chown of a mount point: a bind view aliases a source directory, and the mount point
-//! takes the mode and owner of that shared inode, materializing it when nothing has yet.
+//! takes the mode and owner of that shared inode. A cache-mode view records the directory in the
+//! namespace when nothing has yet; an fs_mode view never creates it.
 
 use curvine_error::ErrorKind;
 use curvine_fs_api::{FileSystem, Path};
-use curvine_model::{AccessMode, MountOptionsBuilder, SetAttrOptsBuilder, WriteType};
+use curvine_model::{AccessMode, MountOptionsBuilder, SetAttrOptsBuilder, WriteType, UFS_INODE_ID};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_tests::Testing;
 use std::sync::Arc;
@@ -78,15 +79,22 @@ fn a_bind_view_root_takes_chmod_and_chown() {
         assert_eq!(status.mode & 0o7777, 0o750);
         assert_eq!(status.owner, "120964");
 
-        // The mount point and its source are one inode.
+        // The mount point and its source are one inode in the master.
         let shared = fs.fs_client().file_status(&source_dir).await.unwrap();
-        assert_eq!(shared.id, status.id);
+        assert_eq!(
+            fs.fs_client().file_status(&view).await.unwrap().id,
+            shared.id
+        );
         assert_eq!(shared.mode & 0o7777, 0o750);
         assert_eq!(shared.owner, "120964");
+        // The client reports the mount point without that id: a consumer that keys nodes by id
+        // (the FUSE dcache) must not merge two views of the directory into one node.
+        assert_eq!(status.id, UFS_INODE_ID);
 
         // FUSE's getattr of the mount point reports the master's attributes: the UFS status of
         // an object store carries no mode or owner.
         let got = fs.get_status(&view).await.unwrap();
+        assert_eq!(got.id, UFS_INODE_ID);
         assert_eq!(got.mode & 0o7777, 0o750);
         assert_eq!(got.owner, "120964");
 
