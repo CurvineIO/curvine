@@ -36,8 +36,8 @@ use super::pg_compat::CancelHandle;
 use super::postgres_store::repeat_store_error;
 use super::SchedulingPriority;
 use super::{
-    PostgresTransferStore, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
-    TransferStore, TransferTaskStateUpdate,
+    FailedRequeuePage, FailedTaskScan, PostgresTransferStore, TransferPlanBatch,
+    TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 
 struct Job {
@@ -469,7 +469,7 @@ impl TransferStore for AsyncPostgresWorker {
         run_id: u64,
         after_ms: i64,
         limit: usize,
-    ) -> FsResult<Vec<TransferTaskRecord>> {
+    ) -> FsResult<FailedTaskScan> {
         let job_id = job_id.to_owned();
         self.call(move |store| {
             store.list_failed_tasks_updated_after(&job_id, run_id, after_ms, limit)
@@ -499,9 +499,12 @@ impl TransferStore for AsyncPostgresWorker {
         lease_epoch: u64,
         max_retries: usize,
         now_ms: i64,
-    ) -> FsResult<usize> {
+        after_task_id: &str,
+        limit: usize,
+    ) -> FsResult<FailedRequeuePage> {
         let job_id = job_id.to_owned();
         let owner = owner.to_owned();
+        let after_task_id = after_task_id.to_owned();
         self.call(move |store| {
             store.requeue_failed_tasks_with_progress(
                 &job_id,
@@ -510,6 +513,8 @@ impl TransferStore for AsyncPostgresWorker {
                 lease_epoch,
                 max_retries,
                 now_ms,
+                &after_task_id,
+                limit,
             )
         })
     }
