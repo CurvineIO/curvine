@@ -284,8 +284,9 @@ impl FileLayout {
         }
         let dest = Self::checksum_path_of(&active);
         if let Err(e) = fs::rename(sidecar, &dest) {
-            // Falling back to the pre-marker behavior keeps the block
-            // readable, only unverified.
+            // The fallback is the pre-marker behavior: the sidecar is
+            // discarded, so the block reads unverified under `AllowMissing`,
+            // while `RequireSidecar` keeps rejecting it until it is rewritten.
             log::warn!(
                 "failed to recover checksum sidecar of block {}: {}",
                 block_id,
