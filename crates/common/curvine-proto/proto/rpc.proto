@@ -41,6 +41,7 @@ service MasterService {
   rpc Free(FreeRequest) returns (FreeResponse);
   rpc Rename(RenameRequest) returns (RenameResponse);
   rpc ListStatus(ListStatusRequest) returns (ListStatusResponse);
+  rpc GlobStatus(GlobStatusRequest) returns (ListStatusResponse);
   rpc ListOptions(ListOptionsRequest) returns (ListOptionsResponse);
   rpc GetBlockLocations(GetBlockLocationsRequest) returns (GetBlockLocationsResponse);
   rpc GetFileBlockDetails(GetFileBlockDetailsRequest) returns (GetFileBlockDetailsResponse);
@@ -53,6 +54,7 @@ service MasterService {
   rpc GetLock(GetLockRequest) returns (GetLockResponse);
   rpc SetLock(SetLockRequest) returns (SetLockResponse);
   rpc Mount(MountRequest) returns (MountResponse);
+  rpc BindMount(BindMountRequest) returns (BindMountResponse);
   rpc UnMount(UnMountRequest) returns (UnMountResponse);
   rpc GetMountTable(GetMountTableRequest) returns (GetMountTableResponse);
   rpc GetMountInfo(GetMountInfoRequest) returns (GetMountInfoResponse);

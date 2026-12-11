@@ -60,7 +60,8 @@ impl JobWorkerClient {
         }
     }
 
-    pub(crate) fn with_grpc(channel: Channel, timeout: Duration) -> Self {
+    /// Wraps an already-connected gRPC channel as a worker client.
+    pub fn with_grpc(channel: Channel, timeout: Duration) -> Self {
         Self {
             client: WorkerTransport::Grpc(channel),
             timeout,

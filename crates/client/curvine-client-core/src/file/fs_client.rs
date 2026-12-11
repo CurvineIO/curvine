@@ -1940,6 +1940,12 @@ mod tests {
             ListStatusResponse
         ),
         (
+            glob_status,
+            GlobStatus,
+            GlobStatusRequest,
+            ListStatusResponse
+        ),
+        (
             list_options,
             ListOptions,
             ListOptionsRequest,
@@ -1981,6 +1987,7 @@ mod tests {
         (get_lock, GetLock, GetLockRequest, GetLockResponse),
         (set_lock, SetLock, SetLockRequest, SetLockResponse),
         (mount, Mount, MountRequest, MountResponse),
+        (bind_mount, BindMount, BindMountRequest, BindMountResponse),
         (un_mount, UnMount, UnMountRequest, UnMountResponse),
         (
             get_mount_table,

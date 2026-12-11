@@ -354,6 +354,13 @@ impl GrpcService for MasterGrpcHandler {
         self.dispatch(RpcCode::ListStatus, request).await
     }
 
+    async fn glob_status(
+        &self,
+        request: Request<GlobStatusRequest>,
+    ) -> Result<Response<ListStatusResponse>, Status> {
+        self.dispatch(RpcCode::GlobStatus, request).await
+    }
+
     async fn list_options(
         &self,
         request: Request<ListOptionsRequest>,
@@ -433,6 +440,13 @@ impl GrpcService for MasterGrpcHandler {
         request: Request<MountRequest>,
     ) -> Result<Response<MountResponse>, Status> {
         self.dispatch(RpcCode::Mount, request).await
+    }
+
+    async fn bind_mount(
+        &self,
+        request: Request<BindMountRequest>,
+    ) -> Result<Response<BindMountResponse>, Status> {
+        self.dispatch(RpcCode::BindMount, request).await
     }
 
     async fn un_mount(

@@ -231,6 +231,7 @@ fn worker_addr(worker_id: u32, addr: SocketAddr) -> WorkerAddress {
         hostname: addr.ip().to_string(),
         ip_addr: addr.ip().to_string(),
         rpc_port: u32::from(addr.port()),
+        control_rpc_port: None,
         web_port: 8000,
     }
 }

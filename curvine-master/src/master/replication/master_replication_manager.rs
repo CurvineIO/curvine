@@ -57,6 +57,7 @@ pub struct MasterReplicationManager {
     tracker: Arc<ReplicationTracker>,
     grpc: curvine_rpc::grpc::GrpcConfig,
     legacy: Option<Arc<curvine_rpc::client::ClientFactory>>,
+    grpc_channels: dashmap::DashMap<curvine_net::net::InetAddr, tonic::transport::Channel>,
 
     replication_enabled: bool,
     submit_timeout: Duration,
@@ -139,6 +140,7 @@ impl MasterReplicationManager {
                     conf.client_rpc_conf(),
                 ))
             }),
+            grpc_channels: dashmap::DashMap::new(),
             replication_enabled: conf.master.block_replication_enabled,
             submit_timeout: Duration::from_millis(
                 conf.master.block_replication_submit_timeout_ms(),
@@ -174,13 +176,25 @@ impl MasterReplicationManager {
             return Ok(JobWorkerClient::with_orpc(client, self.submit_timeout));
         }
         let address = worker.control_addr();
-        JobWorkerClient::connect_grpc_with_config(
-            &address.hostname,
-            address.port,
-            self.submit_timeout,
-            &self.grpc,
-        )
-        .await
+        if let Some(channel) = self.grpc_channels.get(&address) {
+            return Ok(JobWorkerClient::with_grpc(channel.clone(), self.submit_timeout));
+        }
+        let uri = self.grpc.uri(&address.hostname, address.port);
+        let tls = self
+            .grpc
+            .client_tls(&address.hostname)
+            .map_err(|e| curvine_error::FsError::common(e.to_string()))?;
+        let transport = curvine_rpc::grpc::TransportConfig {
+            connect_timeout: self.submit_timeout,
+            request_timeout: Some(self.submit_timeout),
+            ..Default::default()
+        };
+        let endpoint = transport
+            .endpoint(uri, tls.as_ref())
+            .map_err(|e| curvine_error::FsError::common(e.to_string()))?;
+        let channel = endpoint.connect_lazy();
+        let channel = self.grpc_channels.entry(address).or_insert(channel).clone();
+        Ok(JobWorkerClient::with_grpc(channel, self.submit_timeout))
     }
 
     fn handle(async_runtime: Arc<AsyncRuntime>, me: Arc<Self>, mut recv: Receiver<BlockId>) {

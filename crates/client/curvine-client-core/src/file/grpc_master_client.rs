@@ -332,6 +332,7 @@ impl GrpcMasterClient {
             RpcCode::Free => call!(free, FreeRequest),
             RpcCode::Rename => call!(rename, RenameRequest),
             RpcCode::ListStatus => call!(list_status, ListStatusRequest),
+            RpcCode::GlobStatus => call!(glob_status, GlobStatusRequest),
             RpcCode::ListOptions => call!(list_options, ListOptionsRequest),
             RpcCode::GetBlockLocations => call!(get_block_locations, GetBlockLocationsRequest),
             RpcCode::GetFileBlockDetails => {
@@ -346,6 +347,7 @@ impl GrpcMasterClient {
             RpcCode::GetLock => call!(get_lock, GetLockRequest),
             RpcCode::SetLock => call!(set_lock, SetLockRequest),
             RpcCode::Mount => call!(mount, MountRequest),
+            RpcCode::BindMount => call!(bind_mount, BindMountRequest),
             RpcCode::UnMount => call!(un_mount, UnMountRequest),
             RpcCode::GetMountTable => call!(get_mount_table, GetMountTableRequest),
             RpcCode::GetMountInfo => call!(get_mount_info, GetMountInfoRequest),
