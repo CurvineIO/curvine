@@ -347,6 +347,14 @@ fn cdn_refusing_reads(_req: &Seen) -> Reply {
     Reply::status(403)
 }
 
+/// An object store whose object exists and is empty.
+fn origin_with_an_empty_object(req: &Seen) -> Reply {
+    match req.method.as_str() {
+        "HEAD" => Reply::ok(Vec::new()),
+        _ => Reply::status(500),
+    }
+}
+
 /// A caching proxy in front of the origin: same path layout, forwards the origin request.
 fn plain_proxy(req: &Seen) -> Reply {
     match req.method.as_str() {
@@ -477,6 +485,9 @@ fn reads_are_served_by_a_signed_cloudfront_data_endpoint() {
     let reads = cdn.requests("GET");
     assert_eq!(reads.len(), 1, "one read, got: {reads:?}");
     let read = &reads[0];
+    // The object fits in one chunk, and the read is still a ranged `GET` for all of it: the data
+    // plane has to answer 206 here too.
+    assert_eq!(read.header("range"), Some("bytes=0-4112"));
     // `object` mode addresses the key at the root of the data endpoint: no `/bucket` segment.
     assert!(
         read.target.starts_with("/datasets/a.glb?"),
@@ -554,6 +565,24 @@ fn a_positioned_read_asks_the_data_plane_for_its_own_range() {
 
     assert_eq!(data, cdn_object()[2500..2600]);
     assert_eq!(cdn.ranges(), ["bytes=2500-3523"]);
+}
+
+#[test]
+fn an_empty_object_is_read_without_asking_the_data_plane() {
+    let origin = serve(origin_with_an_empty_object);
+    let cdn = serve(signed_cdn);
+    let path = object_path();
+    let fs = OpendalFileSystem::new(&path, cloudfront_conf(&origin, &cdn)).expect("mount");
+    let rt = AsyncRuntime::single();
+
+    // The length comes from the origin `HEAD`; with nothing to read no `GET` is issued, so there
+    // is no `Range` for the data plane to answer (an object store answers one on an empty object
+    // with 416).
+    let data = read_once(&fs, &path, &rt, 64);
+
+    assert!(data.is_empty());
+    assert!(cdn.all().is_empty(), "{:?}", cdn.all());
+    assert!(origin.requests("GET").is_empty(), "{:?}", origin.all());
 }
 
 #[test]
