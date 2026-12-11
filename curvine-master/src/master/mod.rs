@@ -22,6 +22,7 @@ use curvine_runtime::sync::ArcRwLock;
 pub(crate) mod metadata_codec;
 pub(crate) use self::metadata_codec::MetadataCodec;
 
+pub mod capacity_balance;
 pub mod meta;
 
 pub mod replication;
