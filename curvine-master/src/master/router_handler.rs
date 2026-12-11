@@ -32,18 +32,21 @@ use curvine_core_error::err_box;
 use curvine_error::{FsError, FsResult};
 use curvine_fault::FaultHttpControl;
 use curvine_model::{
-    is_sensitive_config_key, AccessMode, FileBlocks, FileStatus, FilesystemInfo, FreeResult,
-    ListOptions, MountInfo, MountOptions, Provider, StorageType, WorkerInfo, WriteType,
+    is_sensitive_config_key, resync_ufs_start, AccessMode, FileBlocks, FileStatus, FilesystemInfo,
+    FreeResult, ListOptions, MountInfo, MountOptions, Provider, StorageType, TransferCommand,
+    WorkerInfo, WriteType,
 };
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::Runtime;
+use curvine_transfer_client::TransferClient;
 use curvine_unified_fs::UfsFileSystem;
 use curvine_web::router::RouterHandler;
 use futures::future::BoxFuture;
 
 use crate::master::fs::{DeleteMode, MasterFilesystem, SessionSummary};
+use crate::master::journal::master_transfer_client;
 use crate::master::meta::parse_glob_pattern;
 use crate::master::mount::{normalize_cv_path, MountManager};
 use crate::master::MasterMetrics;
@@ -59,6 +62,32 @@ trait OverviewInfoSource: Send + Sync {
 impl OverviewInfoSource for FsClient {
     fn get_filesystem_info(&self) -> BoxFuture<'_, FsResult<FilesystemInfo>> {
         Box::pin(FsClient::get_filesystem_info(self))
+    }
+}
+
+/// Small seam around the one transfer submission the mount handler makes, so
+/// the first-mount auto-resync decision is testable without a live transfer
+/// service.
+trait ResyncSubmitter: Send + Sync {
+    /// Submits a resync of `ufs_path` into `cv_path` and returns the job id.
+    fn submit_resync(
+        &self,
+        ufs_path: String,
+        cv_path: String,
+    ) -> BoxFuture<'static, FsResult<String>>;
+}
+
+impl ResyncSubmitter for TransferClient {
+    fn submit_resync(
+        &self,
+        ufs_path: String,
+        cv_path: String,
+    ) -> BoxFuture<'static, FsResult<String>> {
+        let client = self.clone();
+        Box::pin(async move {
+            let command = TransferCommand::resync(ufs_path, cv_path, false, "curvine-web");
+            Ok(client.submit(command).await?.job_id)
+        })
     }
 }
 
@@ -81,6 +110,9 @@ pub struct MasterRouterHandler {
     /// Serializes the rendering of the metrics text output, so that concurrent
     /// scrapes never interleave partially observed values.
     render_lock: Arc<Mutex<()>>,
+    /// Submits the first-mount resync as a transfer job. `None` when the
+    /// client cannot be built, in which case resync stays CLI-only.
+    transfer: Option<Arc<dyn ResyncSubmitter>>,
 }
 
 impl MasterRouterHandler {
@@ -103,6 +135,14 @@ impl MasterRouterHandler {
             client_conf.client.conn_retry_max_duration_ms.min(1_000);
         client_conf.client.rpc_timeout_ms = client_conf.client.rpc_timeout_ms.min(3_000);
         client_conf.client.conn_timeout_ms = client_conf.client.conn_timeout_ms.min(1_000);
+        let transfer: Option<Arc<dyn ResyncSubmitter>> =
+            match master_transfer_client(&conf, rt.clone()) {
+                Ok(client) => Some(Arc::new(client)),
+                Err(err) => {
+                    log::warn!("cannot create transfer client: {err}");
+                    None
+                }
+            };
         let standby_client = match FsContext::with_rt(client_conf, rt) {
             Ok(context) => {
                 let client: Arc<dyn OverviewInfoSource> =
@@ -125,6 +165,7 @@ impl MasterRouterHandler {
             journal_store,
             standby_client,
             render_lock: Arc::new(Mutex::new(())),
+            transfer,
         }
     }
 
@@ -175,6 +216,43 @@ impl MasterRouterHandler {
             return err_box!("{}", msg);
         }
         Ok(())
+    }
+
+    /// Submit the first-mount resync of an `fs_mode` mount as a transfer job,
+    /// mirroring the CLI's automatic resync. The mount is already stored, so a
+    /// transfer service that cannot be reached is logged, not a mount failure.
+    fn spawn_auto_resync(&self, mount: &MountInfo) {
+        let Some(transfer) = self.transfer.clone() else {
+            log::warn!(
+                "auto resync for {} skipped: no transfer client",
+                mount.cv_path
+            );
+            return;
+        };
+        let cv_path = match FsPath::from_str(&mount.cv_path) {
+            Ok(path) => path,
+            Err(err) => {
+                log::warn!("auto resync for {} skipped: {err}", mount.cv_path);
+                return;
+            }
+        };
+        // The walk covers the mount root, so the UFS side is the mount's own
+        // UFS path. The transfer service does the planning and the rewrite.
+        let ufs_path = match resync_ufs_start(mount, &cv_path) {
+            Ok(path) => path,
+            Err(err) => {
+                log::warn!("auto resync for {} skipped: {err}", mount.cv_path);
+                return;
+            }
+        };
+        let cv_text = cv_path.path().to_string();
+        let ufs_text = ufs_path.full_path().to_string();
+        tokio::spawn(async move {
+            match transfer.submit_resync(ufs_text, cv_text.clone()).await {
+                Ok(job_id) => log::info!("auto resync submitted for {cv_text}: job {job_id}"),
+                Err(err) => log::warn!("auto resync for {cv_text} was not submitted: {err}"),
+            }
+        });
     }
 }
 
@@ -760,8 +838,9 @@ fn write_rejection(enabled: bool, active: bool, active_web_addr: Option<&str>) -
 
 /// Body of `POST /api/free`: free `path` the way `cv free [-r]` does. On a
 /// cache-mode mount this drops the Curvine metadata and cached blocks (the UFS
-/// data is kept and re-listed on the next access); on any other path it only
-/// releases the cached blocks, leaving metadata and UFS untouched. `path` is
+/// data is kept and re-listed on the next access); on a mounted non-cache path
+/// it only releases the cached blocks, leaving metadata and UFS untouched. An
+/// unmounted path is refused, exactly as `cv free` refuses it. `path` is
 /// normalized like the mount APIs, and the root is rejected: a free always
 /// names an existing entry below it.
 #[derive(Deserialize)]
@@ -785,7 +864,8 @@ async fn free(
 }
 
 /// Mirror `UnifiedFileSystem::free`: a cache-mode mount drops Curvine metadata
-/// and blocks, every other path only releases cached blocks. The master never
+/// and blocks, a mounted non-cache path only releases cached blocks, and an
+/// unmounted path is refused just as `cv free` refuses it. The master never
 /// touches the UFS here, so the backing data survives a cache-mode free.
 fn free_path(instance: &MasterRouterHandler, path: &str, recursive: bool) -> FsResult<FreeResult> {
     let mount = instance
@@ -793,7 +873,7 @@ fn free_path(instance: &MasterRouterHandler, path: &str, recursive: bool) -> FsR
         .get_mount_info(&FsPath::from_str(path)?)?;
     match mount {
         Some(mount) if mount.is_cache_mode() => free_cache_mode(instance, path, &mount, recursive),
-        _ => {
+        Some(_) => {
             // Outside a cache-mode mount this only releases cached blocks, so a
             // non-recursive directory free is a no-op that would report
             // success. Reject it like `/api/fs/free` instead.
@@ -805,6 +885,9 @@ fn free_path(instance: &MasterRouterHandler, path: &str, recursive: bool) -> FsR
             }
             instance.fs.free(path, recursive)
         }
+        None => err_box!(
+            "the current path is not mounted to ufs, so the `free` command cannot be executed."
+        ),
     }
 }
 
@@ -1018,6 +1101,16 @@ async fn mount(
         .mount_manager
         .mount(None, &cv_path_text, &ufs_uri, &opts)?;
     let info = instance.mount_manager.get_mount_info(&cv_path)?;
+    // A first fs_mode mount submits a resync transfer job in the background,
+    // like the CLI's first-mount auto resync (`first_fs_mode_mount &&
+    // !skip_ufs_probe`). With skip_ufs_probe the resync is skipped too: it
+    // reads UFS from this host, whose identity may differ from the cluster's.
+    // Updates never trigger a resync.
+    if let Some(info) = &info {
+        if info.is_fs_mode() && !req.skip_ufs_probe.unwrap_or(false) {
+            instance.spawn_auto_resync(info);
+        }
+    }
     Ok(Json(json!({ "mount": info.map(masked_mount_info) })))
 }
 
@@ -1326,6 +1419,7 @@ worker_num{tag=\"lost\"} 1
             journal_store: RocksLogStorage::from_conf(&conf.journal, true),
             standby_client: None,
             render_lock: Arc::new(Mutex::new(())),
+            transfer: None,
         }
     }
 
@@ -1403,6 +1497,9 @@ worker_num{tag=\"lost\"} 1
     #[tokio::test]
     async fn free_requires_an_absolute_non_root_path() {
         let handler = web_gate_handler(true);
+        // `/api/free` refuses an unmounted path (like `cv free`), so this test
+        // mounts an fs-mode UFS: it only exercises path normalization.
+        let _ = mount_local_ufs(&handler, "/data", false).await;
         handler.fs.create("/data/file.log", true).unwrap();
         let router = handler.router();
 
@@ -1448,6 +1545,9 @@ worker_num{tag=\"lost\"} 1
     #[tokio::test]
     async fn free_rejects_a_non_recursive_directory() {
         let handler = web_gate_handler(true);
+        // Freeing an unmounted path is refused (like `cv free`), so mount an
+        // fs-mode UFS to reach the non-cache branch this test covers.
+        let _ = mount_local_ufs(&handler, "/data", false).await;
         handler.fs.create("/data/file.log", true).unwrap();
         let router = handler.router();
 
@@ -1595,14 +1695,12 @@ worker_num{tag=\"lost\"} 1
         let handler = test_handler(true, true);
         handler.fs.create("/free-plain", true).unwrap();
 
-        // A plain (unmounted, uncached) file has no cached blocks to release.
-        let Json(res) = call_free(&handler, "/free-plain").await.unwrap();
-        assert_eq!(res["inodes"], 0);
-        assert_eq!(res["bytes"], 0);
-
-        // Filesystem errors surface unchanged: root and missing paths.
-        assert!(call_free(&handler, "/").await.is_err());
-        assert!(call_free(&handler, "/free-missing").await.is_err());
+        // The gate lets the mutation reach the handler: an unmounted path is
+        // refused by the free logic itself (as `cv free` does), not by the gate.
+        let err = call_free(&handler, "/free-plain").await.unwrap_err();
+        assert!(err.to_string().contains("not mounted"), "{err}");
+        // The refused free left the file in place.
+        assert!(handler.fs.file_status("/free-plain").is_ok());
     }
 
     async fn call_free_recursive(
@@ -1655,6 +1753,104 @@ worker_num{tag=\"lost\"} 1
         // Curvine metadata is removed; the UFS object is untouched.
         assert!(handler.fs.file_status("/free-cache/file").is_err());
         assert_eq!(std::fs::read(&ufs_file).unwrap(), b"ufs-payload");
+    }
+
+    #[tokio::test]
+    async fn free_cache_mode_over_http_drops_metadata_but_keeps_ufs() {
+        let handler = test_handler(true, true);
+        let dir = mount_local_ufs(&handler, "/free-http-cache", true).await;
+        let ufs_file = std::path::Path::new(&dir).join("file");
+        std::fs::write(&ufs_file, b"ufs-payload").unwrap();
+        handler.fs.create("/free-http-cache/file", true).unwrap();
+        assert!(handler.fs.file_status("/free-http-cache/file").is_ok());
+
+        // Drive the real Web router (write gate + leader forwarding + handler)
+        // over HTTP, so the endpoint itself is what is verified.
+        let response = handler
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/free")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"/free-http-cache/file"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["inodes"], 1);
+
+        // Curvine metadata is removed; the UFS object is untouched.
+        assert!(handler.fs.file_status("/free-http-cache/file").is_err());
+        assert_eq!(std::fs::read(&ufs_file).unwrap(), b"ufs-payload");
+    }
+
+    #[tokio::test]
+    async fn free_fs_mode_over_http_keeps_metadata_and_ufs() {
+        let handler = test_handler(true, true);
+        let dir = mount_local_ufs(&handler, "/free-http-fsmode", false).await;
+        let ufs_file = std::path::Path::new(&dir).join("file");
+        std::fs::write(&ufs_file, b"ufs-payload").unwrap();
+        handler.fs.create("/free-http-fsmode/file", true).unwrap();
+
+        // A non-cache (fs_mode) free only releases cached blocks; it must not
+        // drop the Curvine metadata or touch the UFS, matching `cv free`.
+        let response = handler
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/free")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"/free-http-fsmode/file"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        // No cached blocks exist in this test, so nothing is released.
+        assert_eq!(value["inodes"], 0);
+        assert_eq!(value["bytes"], 0);
+
+        // Metadata and the UFS object both survive the non-cache free.
+        assert!(handler.fs.file_status("/free-http-fsmode/file").is_ok());
+        assert_eq!(std::fs::read(&ufs_file).unwrap(), b"ufs-payload");
+    }
+
+    #[tokio::test]
+    async fn free_unmounted_over_http_is_refused_like_cli() {
+        let handler = test_handler(true, true);
+        handler.fs.create("/free-http-plain", true).unwrap();
+
+        // `cv free` refuses a path that is not mounted to a UFS; the Web
+        // endpoint must refuse it too instead of releasing blocks.
+        let response = handler
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/free")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"/free-http-plain"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // The free handler surfaces FsError as a 500 with a message body.
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            value["message"].as_str().unwrap().contains("not mounted"),
+            "{value}"
+        );
+        // The refused free left the file in place.
+        assert!(handler.fs.file_status("/free-http-plain").is_ok());
     }
 
     #[tokio::test]
@@ -1922,7 +2118,9 @@ worker_num{tag=\"lost\"} 1
     async fn mount_skip_ufs_probe_stores_an_unreachable_ufs() {
         use curvine_runtime::common::Utils;
 
-        let handler = test_handler(true, true);
+        let recorder = Arc::new(RecordingSubmitter::default());
+        let mut handler = test_handler(true, true);
+        handler.transfer = Some(recorder.clone());
         // A local path that does not exist: the reachability probe would fail.
         // test_sub_dir creates its directory, so append an absent child.
         let parent = Utils::test_sub_dir(format!(
@@ -1949,6 +2147,9 @@ worker_num{tag=\"lost\"} 1
             .get_mount_info(&FsPath::from_str("/web-mnt-skip-probe").unwrap())
             .unwrap();
         assert!(stored.is_some());
+        // Like the CLI (`first_fs_mode_mount && !skip_ufs_probe`), skipping the
+        // probe means no first-mount resync job is submitted.
+        assert!(recorder.submissions().is_empty());
     }
 
     #[tokio::test]
@@ -2314,5 +2515,92 @@ worker_num{tag=\"lost\"} 1
             started.elapsed()
         );
         stalled.abort();
+    }
+
+    /// Records the resync submissions a handler makes, so the mount tests can
+    /// assert what the transfer service would have received.
+    #[derive(Default)]
+    struct RecordingSubmitter {
+        submissions: Mutex<Vec<(String, String)>>,
+    }
+
+    impl RecordingSubmitter {
+        fn submissions(&self) -> Vec<(String, String)> {
+            self.submissions.lock().unwrap().clone()
+        }
+    }
+
+    impl ResyncSubmitter for RecordingSubmitter {
+        fn submit_resync(
+            &self,
+            ufs_path: String,
+            cv_path: String,
+        ) -> BoxFuture<'static, FsResult<String>> {
+            self.submissions.lock().unwrap().push((ufs_path, cv_path));
+            Box::pin(async { Ok("rec-job".to_string()) })
+        }
+    }
+
+    /// Wait for the background submission to land; the mount handler spawns it.
+    async fn wait_submissions(recorder: &RecordingSubmitter) -> Vec<(String, String)> {
+        for _ in 0..200 {
+            let got = recorder.submissions();
+            if !got.is_empty() {
+                return got;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("no resync submission within 2s");
+    }
+
+    #[tokio::test]
+    async fn first_fs_mode_mount_submits_a_resync_job() {
+        use curvine_runtime::common::Utils;
+        let recorder = Arc::new(RecordingSubmitter::default());
+        let mut handler = test_handler(true, true);
+        handler.transfer = Some(recorder.clone());
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/auto-resync-{}",
+            Utils::rand_str(6)
+        ));
+
+        let mut req = mount_request("/web-auto-resync", &format!("file://{dir}"));
+        req.check_path_consist = Some(false);
+        req.write_type = Some(WriteType::FsMode);
+        let _ = call_mount(&handler, req).await.unwrap();
+
+        // One resync job covering this mount root, submitted in the background.
+        let got = wait_submissions(&recorder).await;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "/web-auto-resync");
+        assert!(got[0].0.contains(&dir), "ufs path: {}", got[0].0);
+
+        // An update of the same mount does not submit another resync.
+        let mut upd = mount_request("/web-auto-resync", "");
+        upd.update = true;
+        upd.ttl_ms = Some(999);
+        let _ = call_mount(&handler, upd).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(recorder.submissions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cache_mode_mount_submits_no_resync_job() {
+        use curvine_runtime::common::Utils;
+        let recorder = Arc::new(RecordingSubmitter::default());
+        let mut handler = test_handler(true, true);
+        handler.transfer = Some(recorder.clone());
+        let dir = Utils::test_sub_dir(format!(
+            "router-handler-test/cache-no-resync-{}",
+            Utils::rand_str(6)
+        ));
+
+        let mut req = mount_request("/web-cache-no-resync", &format!("file://{dir}"));
+        req.check_path_consist = Some(false);
+        req.write_type = Some(WriteType::CacheMode);
+        let _ = call_mount(&handler, req).await.unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(recorder.submissions().is_empty());
     }
 }
