@@ -15,6 +15,7 @@
 use super::*;
 use std::time::Duration;
 
+mod allowance;
 mod climb;
 mod cluster;
 mod congestion;
@@ -25,6 +26,7 @@ mod measure;
 mod operator;
 mod probe;
 mod scale;
+mod spread;
 
 const MIB: i64 = 1024 * 1024;
 

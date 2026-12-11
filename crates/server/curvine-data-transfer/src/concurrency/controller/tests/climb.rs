@@ -47,7 +47,7 @@ pub(super) fn wide_range() -> ControllerConf {
 }
 
 /// The range above with `max_bandwidth = 300 MiB/s`.
-fn capped() -> ControllerConf {
+pub(super) fn capped() -> ControllerConf {
     ControllerConf {
         max_bandwidth: 300 * MIB as u64,
         ..wide_range()
@@ -344,9 +344,8 @@ fn a_congestion_cut_at_the_low_end_does_not_hold_the_climb() {
 
 /// Objects of 4 MiB that take half a second each, on eight workers behind
 /// an egress of 100 MiB/s, which a dozen of them fill.
-#[test]
-fn small_objects_reach_the_knee_and_stop_there() {
-    let mut cluster = Cluster::new(
+pub(super) fn small_objects() -> Cluster {
+    Cluster::new(
         ControllerConf {
             min_bytes: 16 * MIB,
             ..conf()
@@ -365,7 +364,12 @@ fn small_objects_reach_the_knee_and_stop_there() {
             retries_above: None,
             task_noise_percent: 0,
         },
-    );
+    )
+}
+
+#[test]
+fn small_objects_reach_the_knee_and_stop_there() {
+    let mut cluster = small_objects();
     let windows = cluster.run(240);
     let goodput = mean_goodput(&windows[120..]);
     assert!(goodput >= 90 * MIB, "{} MiB/s of 100", goodput / MIB);

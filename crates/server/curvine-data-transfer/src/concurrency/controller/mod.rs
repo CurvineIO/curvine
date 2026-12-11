@@ -394,7 +394,7 @@ impl State {
                     Claim {
                         used: demand.used,
                         queued: demand.queued,
-                        horizon: demand.horizon,
+                        horizon: demand.covered(),
                         unit: demand.unit,
                         // The byte quota in both dimensions: a worker must
                         // come first in both or it holds one without the other.

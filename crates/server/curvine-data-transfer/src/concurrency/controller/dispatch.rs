@@ -14,7 +14,7 @@
 
 //! The dispatch gate: whether one more task may go out, and to which worker.
 
-use super::ledger::{Demand, Unacked};
+use super::ledger::{Demand, OnAllowance, Unacked};
 use super::types::{BlockReason, Dispatch, TaskPrice, UNLIMITED_STREAMS};
 use super::ConcurrencyController;
 use std::time::Instant;
@@ -120,10 +120,13 @@ impl ConcurrencyController {
         //    quota for it. The worker must itself drain what the task
         //    needs, in bytes and in connections, before its next syncs: the
         //    allowance is the sum over all workers, and many small shares of
-        //    it are not a place for a task. Queued behind a worker that does
-        //    not make room for it, the task claims quota for itself, which
-        //    is taken from whoever finishes a task next, and task by task
-        //    the budget gathers on a few workers while the others idle.
+        //    it are not a place for a task. The task holds no claim on the
+        //    budget while it waits there: it starts on room that its own
+        //    worker frees. With a claim it would take the quota of whoever
+        //    finishes a task next, and since it is behind a worker that
+        //    already runs several, task by task the budget would gather
+        //    on a few workers while the others idle. A slot that a worker
+        //    frees is headroom, which goes to whoever holds least.
         // The cursor rotates ties so equal workers share the load.
         let needed: i64 = state
             .workers
@@ -187,12 +190,22 @@ impl ConcurrencyController {
             state.dispatch_blocked_budget += 1;
             return Dispatch::Blocked(BlockReason::Budget);
         }
+        // On the allowance the task waits for room that this worker frees.
+        // A task that fits a quota, or that the budget has room for, is
+        // given its quota at the worker's next sync.
+        let waits = on_allowance && rank.0 == 1;
         let entry = state.workers.get_mut(&chosen).expect("chosen is live");
         entry.unacked.push(Unacked {
             price,
             dispatched_at: now,
             taken_at_seq: None,
+            on_allowance: waits,
         });
+        if waits {
+            entry
+                .on_allowance
+                .push_back(OnAllowance { price, since: now });
+        }
         Dispatch::Worker(chosen)
     }
 
@@ -222,7 +235,14 @@ impl ConcurrencyController {
                 .iter()
                 .rposition(|task| task.taken_at_seq.is_none() && task.price == price)
             {
-                entry.unacked.swap_remove(index);
+                let task = entry.unacked.swap_remove(index);
+                let waiting = entry
+                    .on_allowance
+                    .iter()
+                    .rposition(|waiting| task.on_allowance && waiting.price == price);
+                if let Some(index) = waiting {
+                    entry.on_allowance.remove(index);
+                }
             }
         }
     }
