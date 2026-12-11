@@ -581,13 +581,16 @@ pub struct OpendalWriter {
     /// Used when more bytes are written after a `flush()` so non-append
     /// object stores preserve `[0..committed_pos)` instead of overwriting from 0.
     committed_pos: i64,
-    // Anonymous local copy of bytes sent to an object-store writer. This
-    // avoids downloading the entire committed object on every later write.
+    /// Anonymous local copy of the bytes sent to a writer that cannot append.
+    /// The first write resumed after a flush creates it from the committed
+    /// object, so later resumes replay the prefix without downloading it again.
+    /// See `OpendalConf` for its disk footprint and failure mode.
     spool: Option<tokio::fs::File>,
     /// Hard upper bound for one chunk upload or abort, including opendal's own
     /// retries.
     operation_timeout: Duration,
-    /// Hard upper bound for the close that commits the object.
+    /// Hard upper bound for the close that commits the object, and for the
+    /// replay of the committed prefix by the first write after a flush.
     commit_timeout: Duration,
     /// The first failed upload step. A failed or timed-out chunk upload has
     /// already drained its bytes from `chunk`, and a failed close has already
