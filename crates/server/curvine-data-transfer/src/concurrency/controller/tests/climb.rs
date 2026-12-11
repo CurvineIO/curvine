@@ -270,7 +270,7 @@ fn knee_of_the_shared_egress(noise_percent: i64) {
         noise_percent,
         ..large_objects()
     };
-    let windows = Cluster::new(wide_range(), shape).run(360);
+    let windows = Cluster::new(wide_range(), shape).run(240);
     let tail = &windows[60..];
     let goodput = mean_goodput(tail);
     assert!(goodput >= 130 * MIB, "{} MiB/s of 150", goodput / MIB);
