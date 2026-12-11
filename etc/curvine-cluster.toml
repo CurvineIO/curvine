@@ -102,6 +102,15 @@ meta_dir = "testing/meta"
 # trash_purge_interval = "1s"
 # delete_stage_min_children = 4096
 
+# Block re-replication. On by default: when a replica is lost (its worker is
+# removed after worker_lost_interval, reports the replica unusable, or a full
+# block report no longer lists it) the master copies the block from a surviving
+# replica to another worker. This is background worker-to-worker traffic, at
+# most block_replication_concurrency_limit copies at once. With false a lost
+# replica is never replenished.
+# block_replication_enabled = true
+# block_replication_concurrency_limit = 1000
+
 # S3 UFS mounts. `s3.credentials.type = role` and `= auto` resolve the credential from the node
 # environment (instance role, IRSA, AWS_* variables), i.e. from the cluster's own cloud identity
 # rather than from a key the caller supplies. The mount RPC is not authenticated, so any client
@@ -217,6 +226,10 @@ journal_dir = "testing/journal"
 # This is trusted administrator configuration and is not capped by the master.
 weight = 1
 dir_reserved = "0"
+# Load/export/replication tasks run on their own runtime with this many async
+# threads, so their synchronous block I/O cannot stall RPC handling. 0 runs
+# them on the RPC runtime instead.
+# transfer_io_threads = 32
 # Optional follower worker-state mirroring. The byte budget must accommodate
 # the full block inventory plus per-peer Start messages and queue descriptors;
 # otherwise follower location reads fall back to the leader. Limits: 1..4096
@@ -344,9 +357,16 @@ log = { level = "info", log_dir = "logs", file_name = "transfer.log" }
 # Kernel-side metadata cache timeouts (`DurationUnit`: integer milliseconds
 # or strings such as "1s" / "500ms"). The previous `*_ms` keys are still
 # accepted as aliases. Bare integers are milliseconds, not seconds.
-attr_timeout = "60s"      # kernel attribute cache; 0 disables it
-entry_timeout = "60s"     # kernel dentry (name lookup) cache; 0 disables it
+# A change made through another client is not pushed to this mount, so these
+# values (plus the userspace window below) bound how long it stays invisible.
+# See docs/production-tuning.md before raising them.
+attr_timeout = "1s"       # kernel attribute cache; 0 disables it
+entry_timeout = "1s"      # kernel dentry (name lookup) cache; 0 disables it
 negative_timeout = 0      # negative-lookup (ENOENT) cache; 0 = disabled
+# Kernel cap on outstanding background (readahead/writeback) requests, and the
+# mark above which the kernel treats the mount as congested.
+# max_background = 1024
+# congestion_threshold = 768
 
 # User-side metadata cache: the inode/status copies curvine-fuse keeps for
 # itself. Both keys are optional (tri-state): omitted = derive from the kernel

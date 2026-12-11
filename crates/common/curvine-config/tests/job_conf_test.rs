@@ -23,17 +23,17 @@ fn default_job_conf_is_valid_and_keeps_transfer_tuning() {
 
     assert_eq!(
         conf.task_timeout,
-        Duration::from_secs(7 * 24 * 60 * 60),
-        "the default task budget is seven days"
+        Duration::from_secs(60 * 60),
+        "the default task budget is one hour"
     );
     assert_eq!(conf.task_report_interval, Duration::from_secs(10));
     assert_eq!(
         conf.worker_max_concurrent_tasks,
         JobConf::DEFAULT_WORKER_MAX_CONCURRENT_TASKS
     );
-    assert_eq!(conf.load_parallel_streams, 16);
+    assert_eq!(conf.load_parallel_streams, 8);
     assert_eq!(conf.load_min_bytes_per_stream, 32 * 1024 * 1024);
-    assert_eq!(conf.ufs_read_chunk_size, 4 * 1024 * 1024);
+    assert_eq!(conf.ufs_read_chunk_size, 2 * 1024 * 1024);
     assert_eq!(conf.ufs_read_concurrent, 4);
 }
 
@@ -57,7 +57,7 @@ fn load_transfer_defaults_fill_the_mount_properties() {
     );
     assert_eq!(
         properties[LoadTransferDefaults::READ_CHUNK_SIZE],
-        (4 * 1024 * 1024).to_string()
+        (2 * 1024 * 1024).to_string()
     );
     assert_eq!(properties[LoadTransferDefaults::READ_CONCURRENT], "4");
 }

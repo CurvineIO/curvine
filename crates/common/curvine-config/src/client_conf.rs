@@ -203,9 +203,8 @@ pub struct ClientConf {
     pub data_timeout_ms: u64,
     pub pipeline_timeout_ms: u64,
 
-    // Pool size 3 reaches the highest QPS. The default 16 removes head-of-line
-    // blocking when many FUSE/load RPCs run concurrently; one client then holds
-    // up to 16 sockets per master, so very large client fleets may lower it.
+    // Pool size 3 reaches the highest QPS. Pool size 1 keeps one connection per master
+    // and supports the most clients, so the default is 1.
     #[client_cli]
     pub master_conn_pool_size: usize,
 
@@ -528,8 +527,8 @@ impl Default for ClientConf {
             write_batch_chunks: 1,
 
             read_chunk_size: 0,
-            read_chunk_size_str: "256KB".to_owned(),
-            read_chunk_num: 12,
+            read_chunk_size_str: "128KB".to_owned(),
+            read_chunk_num: 8,
             read_pipeline_depth: 1,
             read_parallel: Self::DEFAULT_READ_PARALLEL,
             read_slice_size: 0,
@@ -574,7 +573,7 @@ impl Default for ClientConf {
             rpc_timeout_ms: 120 * 1000,
             data_timeout_ms: Self::DEFAULT_DATA_TIMEOUT_MS,
             pipeline_timeout_ms: 120 * 1000,
-            master_conn_pool_size: 16,
+            master_conn_pool_size: 1,
 
             enable_read_ahead: true,
             read_ahead_len: 0,

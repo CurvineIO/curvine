@@ -334,6 +334,6 @@ fn rejects_invalid_octal_umask() {
 }
 
 #[test]
-fn default_master_conn_pool_size_is_sixteen() {
-    assert_eq!(ClientConf::default().master_conn_pool_size, 16);
+fn default_master_conn_pool_size_is_one() {
+    assert_eq!(ClientConf::default().master_conn_pool_size, 1);
 }
