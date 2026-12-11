@@ -1688,20 +1688,20 @@ worker_num{tag=\"lost\"} 1
 
     #[test]
     fn web_origin_names_the_peer_and_bounds_the_forwarded_chain() {
-        let peer: SocketAddr = "10.0.0.9:4242".parse().unwrap();
+        let peer: SocketAddr = "192.0.2.9:4242".parse().unwrap();
         assert_eq!(web_origin(None, &HeaderMap::new()), "http unknown");
         assert_eq!(
             web_origin(Some(peer), &HeaderMap::new()),
-            "http 10.0.0.9:4242"
+            "http 192.0.2.9:4242"
         );
 
         // A standby appends its own header to whatever the request claimed.
         let mut headers = HeaderMap::new();
-        headers.append(FORWARDED_FOR, HeaderValue::from_static("10.0.0.7"));
-        headers.append(FORWARDED_FOR, HeaderValue::from_static("10.0.0.8"));
+        headers.append(FORWARDED_FOR, HeaderValue::from_static("192.0.2.7"));
+        headers.append(FORWARDED_FOR, HeaderValue::from_static("192.0.2.8"));
         assert_eq!(
             web_origin(Some(peer), &headers),
-            "http 10.0.0.9:4242 (forwarded for 10.0.0.7, 10.0.0.8)"
+            "http 192.0.2.9:4242 (forwarded for 192.0.2.7, 192.0.2.8)"
         );
 
         // The chain is caller-controlled; it must not grow the log line.
@@ -1711,7 +1711,7 @@ worker_num{tag=\"lost\"} 1
             HeaderValue::from_str(&"x".repeat(4096)).unwrap(),
         );
         let origin = web_origin(Some(peer), &headers);
-        assert!(origin.starts_with("http 10.0.0.9:4242 (forwarded for x"));
+        assert!(origin.starts_with("http 192.0.2.9:4242 (forwarded for x"));
         assert!(origin.len() < 200, "{}", origin.len());
     }
 
