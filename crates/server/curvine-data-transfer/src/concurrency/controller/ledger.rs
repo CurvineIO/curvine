@@ -133,6 +133,17 @@ impl Demand {
         let unit = price.min(self.unit).max(1);
         self.horizon / unit * unit
     }
+
+    /// Whether a task of `price` that is queued here on the dispatch
+    /// allowance waits for room that the running tasks free. It does when
+    /// it is as large as any task the worker has, or when the worker runs
+    /// that much besides its largest task. A small task behind nothing but
+    /// one larger task does not: the drain rate that put it there is of
+    /// tasks that have ended, and the task that runs ends when it ends, in
+    /// minutes for a large object.
+    pub(super) fn frees_room_for(&self, price: i64) -> bool {
+        price >= self.unit || self.used - self.unit >= price
+    }
 }
 
 impl WorkerEntry {
@@ -248,23 +259,33 @@ impl State {
             // from another controller (this one restarted, or took over from a
             // master that lost leadership) tells where the budget was: resume
             // there instead of ramping from the minimum again.
-            if foreign && usage.quota_bytes > 0 {
+            if foreign {
                 if self.workers.is_empty() {
                     // Nobody in the ledger: whatever budget this controller
                     // remembers is from another era. It starts over, and
-                    // goes on in steady state only from a budget above the
-                    // low end, which the quotas below add up to or not.
+                    // takes the budget from the quotas that the workers
+                    // report from here on. The first of them need not hold
+                    // one: in a cluster with fewer tasks than workers it is
+                    // as often a worker without.
                     self.inherit_until = Some(now + self.conf.quota_ttl);
                     self.inherited_bytes = 0;
+                    self.inherited_used = 0;
                     self.start_over();
                 }
                 if self.inherit_until.is_some_and(|until| now <= until) {
-                    self.inherited_bytes = self.inherited_bytes.saturating_add(usage.quota_bytes);
+                    self.inherited_bytes = self
+                        .inherited_bytes
+                        .saturating_add(usage.quota_bytes.max(0));
+                    self.inherited_used =
+                        self.inherited_used.saturating_add(usage.used_bytes.max(0));
                     let resumed = self
                         .inherited_bytes
                         .clamp(self.conf.min_bytes, self.conf.max_bytes);
                     if resumed > self.target {
                         self.set_target(resumed);
+                    }
+                    if self.target > self.conf.min_bytes {
+                        self.resume_probe();
                     }
                 }
             }

@@ -173,13 +173,59 @@ fn a_budget_resumed_at_the_low_end_starts_with_the_ramp() {
         (64 * MIB, "startup")
     );
 
-    // With a fifth worker the quotas add up to more than the low end: a
-    // budget the probe had arrived at, and it goes on from there.
+    // With a fifth worker the quotas add up to more than the low end, and
+    // the cluster is as idle as it was: nothing says that this budget is
+    // near the knee, and the ramp goes on from it.
     controller.sync(held(5), t0);
     let snapshot = controller.snapshot(t0);
     assert_eq!(
         (snapshot.target_bytes, snapshot.phase),
-        (80 * MIB, "steady")
+        (80 * MIB, "startup")
+    );
+
+    // A sixth worker runs what it holds, and with it the cluster runs half
+    // of the budget: that budget was in force, and the probe goes on from
+    // it in steady state.
+    controller.sync(
+        WorkerUsage {
+            quota_bytes: 80 * MIB,
+            used_bytes: 80 * MIB,
+            ..held(6)
+        },
+        t0,
+    );
+    let snapshot = controller.snapshot(t0);
+    assert_eq!(
+        (snapshot.target_bytes, snapshot.phase),
+        (160 * MIB, "steady")
+    );
+}
+
+/// In a cluster with fewer tasks than workers, the worker that a restarted
+/// controller hears first is as often one without a quota. The budget is
+/// resumed all the same from the workers that hold one.
+#[test]
+fn a_restart_is_resumed_whichever_worker_reports_first() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c2", t0);
+    let idle = WorkerUsage {
+        controller_id: "c1".to_string(),
+        ..usage(1, 77)
+    };
+    controller.sync(idle, t0);
+    controller.sync(
+        WorkerUsage {
+            controller_id: "c1".to_string(),
+            quota_bytes: 300 * MIB,
+            used_bytes: 300 * MIB,
+            ..usage(2, 77)
+        },
+        t0,
+    );
+    let snapshot = controller.snapshot(t0);
+    assert_eq!(
+        (snapshot.target_bytes, snapshot.phase),
+        (300 * MIB, "steady")
     );
 }
 

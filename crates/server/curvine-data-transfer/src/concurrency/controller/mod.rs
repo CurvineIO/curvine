@@ -130,9 +130,11 @@ struct State {
     /// The budget the last congestion cut left, larger with every window
     /// since. The probe's ramp stops there.
     ramp_ceiling: Option<i64>,
-    /// Quotas reported by workers a previous controller was serving, and until
-    /// when further ones still count towards the budget to resume from.
+    /// Quotas reported by workers a previous controller was serving, what
+    /// those workers had in flight, and until when further ones still count
+    /// towards the budget to resume from.
     inherited_bytes: i64,
+    inherited_used: i64,
     inherit_until: Option<Instant>,
 
     conflict_first: Option<Instant>,
@@ -181,6 +183,7 @@ impl State {
             settling: None,
             ramp_ceiling: None,
             inherited_bytes: 0,
+            inherited_used: 0,
             inherit_until: None,
             conflict_first: None,
             conflict_last: None,
@@ -323,6 +326,24 @@ impl State {
         self.hold_windows = 0;
         self.settling = None;
         self.forget_congestion_sample();
+    }
+
+    /// The budget has been taken over from the quotas that workers hold,
+    /// above the low end. Where they run what they hold, that budget was
+    /// in force a moment ago and the probe goes on from it in steady state:
+    /// a ramp would put half as many tasks again onto a cluster that is
+    /// at its knee. Where they run less than half of it, the cluster was
+    /// idle when the controller before this one left, at whatever budget it
+    /// had come to, and nothing says that this is near the knee. When work
+    /// comes, the ramp finds out in a few windows what steady state takes a
+    /// probe cycle a step for, as it does from the low end.
+    fn resume_probe(&mut self) {
+        let idle = self.inherited_used.saturating_mul(2) < self.target;
+        if idle {
+            self.prober.restart();
+        } else {
+            self.prober.rebase(self.target);
+        }
     }
 
     /// Whether enough time has passed since the quotas were last recomputed;
