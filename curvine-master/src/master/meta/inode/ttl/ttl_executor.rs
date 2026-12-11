@@ -61,16 +61,6 @@ impl InodeTtlExecutor {
         Ok(inode)
     }
 
-    fn is_trash_entry(inode: &InodeView) -> bool {
-        if inode.is_file_entry() {
-            return false;
-        }
-        inode
-            .x_attr()
-            .map(|x_attr| x_attr.contains_key(trash::TRASH_XATTR_ORIGIN))
-            .unwrap_or(false)
-    }
-
     /// Serving readiness for TTL and quota cleanup. A leader that is still
     /// replaying the inherited journal tail is not serving: its namespace lacks
     /// the entries the previous term wrote, so a cleanup now would mutate that
@@ -119,7 +109,7 @@ impl InodeTtlExecutor {
         // report `handled` with zero reclaimed bytes even when it has no TTL,
         // so eviction drops it from the candidate set without counting it as
         // progress. Blocks stay allocated until a purge reclaims them.
-        if Self::is_trash_entry(&inode) {
+        if inode.is_trash_entry() {
             debug!("skip ttl action for trash entry inode_id={}", inode_id);
             return Ok((true, inode, 0));
         }
