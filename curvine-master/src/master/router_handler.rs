@@ -1340,6 +1340,22 @@ worker_num{tag=\"lost\"} 1
                     "s3.endpoint_url".to_string(),
                     "https://example.com".to_string(),
                 ),
+                (
+                    "ufs.data_endpoint".to_string(),
+                    "https://cdn.example.com".to_string(),
+                ),
+                (
+                    "ufs.data_endpoint.header.authorization".to_string(),
+                    "Bearer header-secret".to_string(),
+                ),
+                (
+                    "ufs.data_endpoint.header.cookie".to_string(),
+                    "session=cookie-secret".to_string(),
+                ),
+                (
+                    "ufs.data_endpoint.query.Signature".to_string(),
+                    "query-secret".to_string(),
+                ),
             ]),
             ..Default::default()
         };
@@ -1349,6 +1365,20 @@ worker_num{tag=\"lost\"} 1
         assert_eq!(masked.properties["s3.credentials.secret"], "******");
         assert_eq!(masked.properties["s3.credentials.type"], "static");
         assert_eq!(masked.properties["s3.endpoint_url"], "https://example.com");
+        assert_eq!(
+            masked.properties["ufs.data_endpoint"],
+            "https://cdn.example.com"
+        );
+        for key in [
+            "ufs.data_endpoint.header.authorization",
+            "ufs.data_endpoint.header.cookie",
+            "ufs.data_endpoint.query.Signature",
+        ] {
+            assert_eq!(masked.properties[key], "******", "{key}");
+        }
+        // The redacted view is what the API serializes: no secret may survive in it.
+        let body = serde_json::to_string(&masked).unwrap();
+        assert!(!body.contains("-secret"), "{body}");
     }
 
     fn web_gate_handler(web_write_enabled: bool) -> MasterRouterHandler {
