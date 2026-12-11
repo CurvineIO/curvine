@@ -222,6 +222,9 @@ impl WorkerEntry {
         self.on_allowance
             .retain(|task| now.saturating_duration_since(task.since) <= patience);
         // What is not queued any more has started. The oldest go first.
+        // Which of the queued tasks started is not reported: when it was
+        // another one, the entry goes on to stand for a task that is left,
+        // which then waits for room as this one would have, and no longer.
         let queued = self.outstanding_bytes() - self.usage.used_bytes;
         let mut waiting: i64 = self.on_allowance.iter().map(|task| task.price.bytes).sum();
         while waiting > queued {
