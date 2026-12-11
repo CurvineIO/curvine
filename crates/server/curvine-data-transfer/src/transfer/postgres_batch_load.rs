@@ -77,6 +77,7 @@ fn compatible_mapping(job: &TransferJobRecord, other_source: &str, other_target:
         })
 }
 
+// manifest_files deduplicates destinations so ATTACH_PAGE never upserts the same row twice.
 fn encode_pages(files: &[(String, String)], size: usize) -> FsResult<Vec<String>> {
     let mut pages = Vec::new();
     let mut page = String::from("[");

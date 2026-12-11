@@ -280,10 +280,9 @@ impl FsDir {
 
         let dir = InodeDir::with_opts(self.next_inode_id()?, LocalTime::mills() as i64, opts);
 
-        inp = self.add_last_inode(inp, InodeView::new_dir(name.clone(), dir.clone()))?;
+        inp = self.add_last_inode(inp, InodeView::new_dir(name, dir))?;
 
-        let parent_path = inp.get_valid_parent_path();
-        self.journal_writer.log_mkdir(self, &parent_path, &dir)?;
+        self.journal_writer.log_mkdir(self, &inp)?;
 
         Ok(inp)
     }

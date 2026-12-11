@@ -33,6 +33,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::pg_compat::CancelHandle;
+use super::postgres_store::repeat_store_error;
 use super::SchedulingPriority;
 use super::{
     PostgresTransferStore, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
@@ -618,6 +619,23 @@ impl TransferStore for AsyncPostgresWorker {
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool> {
         self.call(move |store| store.update_task_report(report))
     }
+
+    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> Vec<FsResult<bool>> {
+        let count = starts.len();
+        self.call(move |store| Ok(store.start_task_attempts(starts)))
+            .unwrap_or_else(|err| repeat_store_error(&err, count))
+    }
+
+    fn report_batch_size(&self) -> usize {
+        PostgresTransferStore::REPORT_BATCH_SIZE
+    }
+
+    fn update_task_reports(&self, reports: Vec<TransferTaskReport>) -> Vec<FsResult<bool>> {
+        let count = reports.len();
+        self.call(move |store| Ok(store.update_task_reports(reports)))
+            .unwrap_or_else(|err| repeat_store_error(&err, count))
+    }
+
     fn acquire_runnable_transfer_with_priority(
         &self,
         owner: &str,

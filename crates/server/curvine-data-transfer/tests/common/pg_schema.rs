@@ -19,7 +19,7 @@ use std::str::FromStr;
 
 pub struct TestSchema {
     url: String,
-    name: String,
+    pub(super) name: String,
 }
 
 impl Drop for TestSchema {
