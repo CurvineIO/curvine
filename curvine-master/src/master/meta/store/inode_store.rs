@@ -1177,6 +1177,14 @@ impl InodeStore {
         Ok(locations)
     }
 
+    /// Read several block locations while reusing one RocksDB iterator.
+    pub fn get_block_locations_many(
+        &self,
+        block_ids: impl IntoIterator<Item = i64>,
+    ) -> CommonResult<HashMap<i64, Vec<BlockLocation>>> {
+        self.store.get_locations_many(block_ids)
+    }
+
     pub fn get_block_locations(&self, block_id: i64) -> CommonResult<Vec<BlockLocation>> {
         self.store.get_locations(block_id)
     }

@@ -100,7 +100,7 @@ impl BlockMap {
     /// Mark the replica quarantined and drop its pending delete (the worker
     /// parks it anyway). `remove_blocks` re-issues it when the block goes; that
     /// delete stays pending until the worker releases the extent.
-    /// Returns true if the marker is new.
+    /// Returns true if the marker is new. The boolean is currently test-facing; production callers ignore whether the marker was new.
     pub fn quarantine_block(&mut self, worker_id: u32, block_id: i64) -> bool {
         let inserted = self
             .quarantined
