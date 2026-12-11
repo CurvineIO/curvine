@@ -1458,8 +1458,12 @@ impl MasterHandler {
         let mnt_opt = ProtoUtils::mount_options_from_pb(request.mount_options);
         ctx.set_audit(Some(request.cv_path.to_string()), None);
 
-        self.mount_manager
-            .bind_mount(&request.cv_path, request.source_mount_id, &mnt_opt)?;
+        self.mount_manager.bind_mount(
+            &request.cv_path,
+            request.source_mount_id,
+            request.bind_sub_path.as_deref().unwrap_or_default(),
+            &mnt_opt,
+        )?;
         ctx.response(BindMountResponse::default())
     }
 

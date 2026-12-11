@@ -5293,3 +5293,191 @@ fn released_first_block_replays_to_the_same_tree() -> CommonResult<()> {
     assert!(fs2.get_block_locations(path)?.block_locs.is_empty());
     Ok(())
 }
+
+// Two names of one inode (hard links): renaming one onto the other is a POSIX
+// no-op. The rename used to unlink the destination and then write back a
+// stale clone of the source inode, persisting nlink = 2 for a single edge.
+#[derive(Debug, PartialEq, Eq)]
+struct HardLinkState {
+    a: Option<(i64, u32)>,
+    b: Option<(i64, u32)>,
+    persisted_nlink: Option<u32>,
+    edges_to_inode: usize,
+    file_counts: (i64, i64),
+    sum_hash: u128,
+}
+
+fn hard_link_state(fs: &MasterFilesystem, ino: i64) -> HardLinkState {
+    // Resolve paths before taking the namespace read guard: the lock is not
+    // reentrant.
+    let status = |path: &str| fs.file_status(path).ok().map(|s| (s.id, s.nlink));
+    let (a, b) = (status("/a"), status("/b"));
+    let file_counts = fs.get_file_counts();
+    let sum_hash = fs.sum_hash().unwrap();
+    let guard = fs.fs_dir.read();
+    let rocks = guard.get_rocks_store();
+    let persisted_nlink = rocks.get_inode(ino).unwrap().map(|v| v.nlink().unwrap());
+    let mut edges_to_inode = 0;
+    for kv in rocks.iter_cf("edges").unwrap() {
+        let (_key, value) = kv.unwrap();
+        if i64::from_be_bytes(value[..8].try_into().unwrap()) == ino {
+            edges_to_inode += 1;
+        }
+    }
+    HardLinkState {
+        a,
+        b,
+        persisted_nlink,
+        edges_to_inode,
+        file_counts,
+        sum_hash,
+    }
+}
+
+fn create_file_with_block_on_worker(
+    fs: &MasterFilesystem,
+    path: &str,
+) -> CommonResult<(i64, i64, WorkerAddress)> {
+    let client = ClientAddress::default();
+    let status = fs.create(path, true)?;
+    let block = fs.add_block(path, None, client.clone(), vec![], vec![], 0, None)?;
+    let worker_address = block.locs[0].clone();
+    fs.fs_dir.write().add_block_location(
+        block.block.id,
+        BlockLocation::with_id(worker_address.worker_id),
+    )?;
+    fs.complete_file(
+        path,
+        None,
+        status.block_size,
+        vec![full_commit(&block, status.block_size)],
+        &client.client_name,
+        false,
+        None,
+    )?;
+    Ok((status.id, block.block.id, worker_address))
+}
+
+// Block deletes the master queued for a worker, as the worker sees them in its
+// next heartbeat reply.
+fn queued_block_deletes(
+    handler: &MasterHandler,
+    worker_address: &WorkerAddress,
+) -> CommonResult<HashSet<i64>> {
+    let heartbeat = Builder::new_rpc(RpcCode::WorkerHeartbeat)
+        .proto_header(WorkerHeartbeatRequest {
+            cluster_id: ClusterConf::format().cluster_id,
+            worker_id: worker_address.worker_id,
+            fs_ctime: 0,
+            address: ProtoUtils::worker_address_to_pb(worker_address),
+            failed_dirs: 0,
+            status: HeartbeatStatus::Running.into(),
+            software_version: String::new(),
+            ..Default::default()
+        })
+        .build();
+    let mut ctx = RpcContext::new(&heartbeat);
+    let rep: WorkerHeartbeatResponse = handler.worker_heartbeat(&mut ctx)?.parse_header()?;
+    Ok(ProtoUtils::worker_cmd_from_pb(rep.cmds)
+        .into_iter()
+        .flat_map(|cmd| match cmd {
+            WorkerCommand::DeleteBlock(cmd) => cmd.blocks,
+        })
+        .collect())
+}
+
+fn create_file_with_block(fs: &MasterFilesystem, path: &str) -> CommonResult<(i64, i64)> {
+    let client = ClientAddress::default();
+    let status = fs.create(path, true)?;
+    let block = fs.add_block(path, None, client.clone(), vec![], vec![], 0, None)?;
+    fs.complete_file(
+        path,
+        None,
+        status.block_size,
+        vec![full_commit(&block, status.block_size)],
+        &client.client_name,
+        false,
+        None,
+    )?;
+    Ok((status.id, block.id))
+}
+
+#[test]
+fn test_rename_onto_own_hard_link_is_noop() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let handler = new_handler_with_conf("rename-own-hard-link", |_| {});
+    let fs = handler.clone_fs();
+    let (ino, block_id, worker_address) = create_file_with_block_on_worker(&fs, "/a")?;
+    fs.link("/a", "/b")?;
+    let linked = hard_link_state(&fs, ino);
+    assert_eq!(linked.a, Some((ino, 2)));
+    assert_eq!(linked.b, Some((ino, 2)));
+    assert_eq!(linked.persisted_nlink, Some(2));
+    assert_eq!(linked.edges_to_inode, 2);
+
+    // RENAME_NOREPLACE still reports the existing destination.
+    let err = fs
+        .rename("/a", "/b", RenameFlags::new(1))
+        .expect_err("NOREPLACE onto an existing name must fail");
+    assert!(err.to_string().contains("already exists"), "got: {err}");
+    assert_eq!(hard_link_state(&fs, ino), linked);
+
+    // RENAME_EXCHANGE of two names of one inode stays a no-op.
+    fs.rename("/a", "/b", RenameFlags::new(2))?;
+    assert_eq!(hard_link_state(&fs, ino), linked);
+
+    // A plain rename keeps both names and the link count.
+    fs.rename("/a", "/b", RenameFlags::empty())?;
+    let renamed = hard_link_state(&fs, ino);
+    assert_eq!(renamed.a, Some((ino, 2)), "/a must survive: {renamed:?}");
+    assert_eq!(renamed.b, Some((ino, 2)), "/b must survive: {renamed:?}");
+    assert_eq!(renamed.persisted_nlink, Some(2), "{renamed:?}");
+    assert_eq!(renamed.edges_to_inode, 2, "{renamed:?}");
+    assert_eq!(renamed.file_counts, linked.file_counts);
+
+    // Dropping the first name keeps the file; dropping the last reclaims the
+    // inode and its blocks.
+    let first = fs.delete("/a", false)?;
+    assert_eq!(first.inodes, 0, "inode freed with a name left");
+    assert!(
+        !queued_block_deletes(&handler, &worker_address)?.contains(&block_id),
+        "block queued for removal while a name remains"
+    );
+    let kept = hard_link_state(&fs, ino);
+    assert_eq!(kept.b, Some((ino, 1)), "{kept:?}");
+    assert_eq!(kept.persisted_nlink, Some(1), "{kept:?}");
+    assert_eq!(kept.edges_to_inode, 1, "{kept:?}");
+
+    let last = fs.delete("/b", false)?;
+    assert_eq!(last.inodes, 1, "last unlink must free the inode");
+    let queued = queued_block_deletes(&handler, &worker_address)?;
+    assert!(
+        queued.contains(&block_id),
+        "block {block_id} was not queued for removal: {queued:?}"
+    );
+    let gone = hard_link_state(&fs, ino);
+    assert_eq!(gone.persisted_nlink, None, "inode leaked: {gone:?}");
+    assert_eq!(gone.edges_to_inode, 0, "{gone:?}");
+    Ok(())
+}
+
+#[test]
+fn test_idempotent_rename_onto_own_hard_link() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (fs, js, loader, _js2, fs2) = setup_pair("rename-own-hard-link");
+    let (ino, _block_id) = create_file_with_block(&fs, "/a")?;
+    fs.link("/a", "/b")?;
+    fs.rename("/a", "/b", RenameFlags::empty())?;
+
+    let entries = js.fs().fs_dir.read().take_entries();
+    apply_entries(&loader, &entries, 1)?;
+
+    let live = hard_link_state(&fs, ino);
+    let replayed = hard_link_state(&fs2, ino);
+    assert_eq!(live, replayed, "replay must match the live namespace");
+    assert_eq!(replayed.a, Some((ino, 2)), "{replayed:?}");
+    assert_eq!(replayed.b, Some((ino, 2)), "{replayed:?}");
+    assert_eq!(replayed.persisted_nlink, Some(2), "{replayed:?}");
+    assert_eq!(replayed.edges_to_inode, 2, "{replayed:?}");
+    Ok(())
+}

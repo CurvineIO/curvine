@@ -15,11 +15,11 @@
 use crate::proto::raft::{SnapshotData, SnapshotFileInfo};
 use crate::raft::snapshot::DownloadJob;
 use crate::raft::storage::AppStorage;
-use crate::raft::{RaftClient, RaftError, RaftResult, RaftUtils};
+use crate::raft::{RaftClient, RaftError, RaftResult, RaftUtils, OWED_ENTRIES_FILE};
 use curvine_config::JournalConf;
 use curvine_core_error::err_box;
 use curvine_runtime::common::{FileUtils, Utils};
-use log::{debug, info};
+use log::{debug, info, warn};
 use std::path::{Path, PathBuf};
 
 pub enum SnapshotFetcher {
@@ -45,7 +45,24 @@ impl SnapshotFetcher {
             }
         }
         if node_id == data.node_id {
-            if let Some(files) = data.files_data.as_ref() {
+            if let Some(files) = data.files_data.as_mut() {
+                // The owed journal entries are not checkpoint data, and the
+                // install falls back to the local log without them: a missing
+                // or cut payload must not make this member's own snapshot
+                // unusable. It leaves the manifest instead, so the snapshot is
+                // registered, and later served, as what is really on disk.
+                let dir = &files.dir;
+                let listed = files.files.len();
+                files
+                    .files
+                    .retain(|file| file.path != OWED_ENTRIES_FILE || Self::file_ready(dir, file));
+                if files.files.len() != listed {
+                    warn!(
+                        "local snapshot {} lists {} but the file under {} is missing or cut, \
+                         using the snapshot without it",
+                        data.snapshot_id, OWED_ENTRIES_FILE, files.dir
+                    );
+                }
                 if !Self::local_snapshot_ready(&files.dir, &files.files) {
                     return err_box!(
                         "local snapshot {} is incomplete under {}, it cannot be reused",
@@ -95,6 +112,11 @@ impl SnapshotFetcher {
         Ok(SnapshotFetcher::Remote(data, Box::new(download_job)))
     }
 
+    fn file_ready(dir: &str, file: &SnapshotFileInfo) -> bool {
+        let path = Path::new(dir).join(&file.path);
+        matches!(FileUtils::metadata(&path), Ok(meta) if meta.len() == file.len)
+    }
+
     /// A local copy is reusable only when every manifest file exists with the
     /// expected length. mtime/ctime are deliberately not compared: copying the
     /// directory legitimately changes them. Anything missing falls back to the
@@ -104,10 +126,7 @@ impl SnapshotFetcher {
             return false;
         }
 
-        files.iter().all(|file| {
-            let path = Path::new(dir).join(&file.path);
-            matches!(FileUtils::metadata(&path), Ok(meta) if meta.len() == file.len)
-        })
+        files.iter().all(|file| Self::file_ready(dir, file))
     }
 
     /// Materializes a snapshot that is already readable on this host into `dir`

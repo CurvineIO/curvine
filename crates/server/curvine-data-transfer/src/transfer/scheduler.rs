@@ -14,22 +14,27 @@
 
 use super::SchedulingPriority;
 use crate::common::UfsFactory;
+use crate::transfer::store::{failed_task_can_retry, RETRY_REQUEUE_SCAN_PAGE};
 use crate::transfer::{
     is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
     TaskDispatchContext, TaskPayloadBuilder, TransferPlanBatch, TransferPlannedTasks,
-    TransferPlanner, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    TransferPlanner, TransferRequeueUpdate, TransferStore, TransferTaskOutcome,
+    TransferTaskStateUpdate,
 };
+use crate::JobWorkerClient;
 use curvine_config::TransferConf;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_model::{
     TaskAttemptStart, TransferJobRecord, TransferKind, TransferLease, TransferPlanningProgress,
-    TransferProgress, TransferState, TransferStateUpdate, TransferSummaryAccumulator,
-    TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTaskSummary, WorkerInfo,
+    TransferProgress, TransferState, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
+    TransferTaskState, WorkerInfo,
 };
+use curvine_proto::SubmitTaskRequest;
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::RpcRuntime;
-use futures::stream::{self, StreamExt, TryStreamExt};
+use futures::future;
+use futures::stream::{self, Stream, StreamExt};
 use log::{debug, error, info, warn};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -44,18 +49,19 @@ const PLANNING_REQUEUE_DELAY_MS: i64 = 1_000;
 const PLAN_PERSIST_BATCH: usize = 5_000;
 /// Task rows read per page when a whole-job scan (finalize, cancel) cannot
 /// avoid walking every task. Bounds the scan memory for large jobs.
+/// Test-only: generate jobs larger than one store page. The store owns the
+/// real page size (`STORE_SCAN_PAGE`).
+#[cfg(test)]
 const TASK_SCAN_PAGE: usize = 5_000;
+/// Pending-task batches one dispatch pass may claim. A million-task job then
+/// yields to the other work instead of holding the store and its workers for
+/// the whole run; the next tick continues where this pass stopped.
+const MAX_DISPATCH_BATCHES_PER_PASS: usize = 8;
 
-fn failed_task_can_retry(task: &TransferTaskRecord, max_retries: usize) -> bool {
-    task.state == TransferTaskState::Failed
-        && task.progress.loaded_size > 0
-        && (task.retry_count as usize) < max_retries
-}
-
-fn terminal_state_for_summary(summary: &TransferTaskSummary) -> TransferState {
-    if summary.counts.failed == 0 {
+fn terminal_state_for_outcome(outcome: &TransferTaskOutcome) -> TransferState {
+    if outcome.failed == 0 {
         TransferState::Completed
-    } else if summary.counts.completed > 0 {
+    } else if outcome.completed > 0 {
         TransferState::PartialSuccess
     } else {
         TransferState::Failed
@@ -89,6 +95,11 @@ pub struct TransferScheduler<S> {
     admission_turn: Arc<AtomicBool>,
     last_cleanup_ms: Arc<AtomicU64>,
     failed_scan_watermarks: Arc<Mutex<HashMap<(String, u64), i64>>>,
+    /// Resume cursor of the bulk failed-retry scan, per `(job_id, run_id)`.
+    /// The scan examines one bounded chunk of the failed set per call; the
+    /// cursor is what makes the next tick continue instead of walking the set
+    /// from the start inside one 30s worker call.
+    failed_requeue_cursors: Arc<Mutex<HashMap<(String, u64), String>>>,
 }
 
 impl<S> Clone for TransferScheduler<S> {
@@ -105,6 +116,7 @@ impl<S> Clone for TransferScheduler<S> {
             admission_turn: self.admission_turn.clone(),
             last_cleanup_ms: self.last_cleanup_ms.clone(),
             failed_scan_watermarks: self.failed_scan_watermarks.clone(),
+            failed_requeue_cursors: self.failed_requeue_cursors.clone(),
         }
     }
 }
@@ -210,6 +222,7 @@ where
             admission_turn: Arc::new(AtomicBool::new(true)),
             last_cleanup_ms: Arc::new(AtomicU64::new(0)),
             failed_scan_watermarks: Arc::new(Mutex::new(HashMap::new())),
+            failed_requeue_cursors: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -741,6 +754,7 @@ where
         lease: TransferLease,
     ) -> FsResult<()> {
         let mut dispatched = 0usize;
+        let mut batches = 0usize;
         loop {
             if self.cancel_requested(&job, &lease).await? {
                 return Ok(());
@@ -802,6 +816,13 @@ where
                     lease.job_id, lease.owner, lease.lease_epoch
                 );
                 return Ok(());
+            }
+            batches += 1;
+            if batches >= MAX_DISPATCH_BATCHES_PER_PASS {
+                // Stop this pass. The job must leave Dispatching before the
+                // next tick can re-acquire it: only Running and Canceling are
+                // picked up while the lease is valid.
+                break;
             }
         }
 
@@ -880,20 +901,21 @@ where
         };
         let build_payload = self.planner.prepare_task_payload(job)?;
         let limit = self.conf.worker_dispatch_concurrency();
+        let task_stale_timeout_ms = duration_ms(self.conf.task_stale_timeout);
 
-        let started = stream::iter(tasks.into_iter().map(|task| {
+        // Each task picks its own worker here, in claim order and before any
+        // attempt starts, so batching the attempt starts cannot change how
+        // tasks are spread over workers.
+        let prepared = stream::iter(tasks.into_iter().map(|task| {
             let worker = self.choose_worker(&workers);
-            let store = self.store.clone();
             let factory = self.factory.clone();
             let cache = self.cache.clone();
             let build_payload = &build_payload;
             let owner = lease.owner.clone();
             let lease_epoch = lease.lease_epoch;
             let report_endpoints = self.report_endpoints.clone();
-            let task_stale_timeout_ms = duration_ms(self.conf.task_stale_timeout);
             async move {
-                dispatch_one(DispatchTaskRequest {
-                    store,
+                prepare_dispatch(DispatchTaskRequest {
                     factory,
                     cache,
                     build_payload,
@@ -908,10 +930,8 @@ where
                 .await
             }
         }))
-        .buffer_unordered(limit)
-        .try_collect::<Vec<_>>()
-        .await?;
-        Ok(started.into_iter().filter(|value| *value).count())
+        .buffer_unordered(limit);
+        dispatch_prepared(self.store.as_ref(), limit, prepared).await
     }
 
     async fn check_running_transfer(
@@ -1181,9 +1201,9 @@ where
     }
 
     fn clear_failed_scan_watermark(&self, job: &TransferJobRecord) {
-        self.failed_scan_watermarks
-            .lock()
-            .remove(&(job.job_id.clone(), job.run_id));
+        let key = (job.job_id.clone(), job.run_id);
+        self.failed_scan_watermarks.lock().remove(&key);
+        self.failed_requeue_cursors.lock().remove(&key);
     }
 
     fn requeue_failed_task(
@@ -1246,8 +1266,11 @@ where
             after_ms,
             self.conf.max_tasks_per_transfer,
         )?;
-        let mut watermark = after_ms;
-        for task in tasks {
+        // `through_ms` covers rows the store skipped (an unparsable record),
+        // so the watermark leaves them behind instead of selecting the same
+        // page on every tick.
+        let mut watermark = after_ms.max(tasks.through_ms);
+        for task in tasks.tasks {
             watermark = watermark.max(task.updated_at);
             let _ = self.requeue_failed_task(&task, lease, now)?;
         }
@@ -1286,26 +1309,44 @@ where
             return Ok(());
         }
         let now = now_ms();
-        let mut summary = TransferSummaryAccumulator::new(now);
-        let mut retried = false;
-        let mut after_task_id: Option<String> = None;
-        loop {
-            let page = self.store.list_task_progress_page_after(
+        // Both the retry pass and the outcome are store operations now: a
+        // million-task job must not move a million rows into the scheduler.
+        // The requeue scans the failed set one bounded chunk per call; the
+        // cursor is kept here so the next tick resumes where this one stopped
+        // instead of restarting the scan inside one 30s worker call.
+        let key = (job.job_id.clone(), job.run_id);
+        let after_task_id = self
+            .failed_requeue_cursors
+            .lock()
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let page = self.store_call(|| {
+            self.store.requeue_failed_tasks_with_progress(
                 &job.job_id,
                 job.run_id,
-                after_task_id.as_deref(),
-                TASK_SCAN_PAGE,
-            )?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after_task_id = Some(last.task_id.clone());
-            for task in &page {
-                summary.push(task);
-                retried |= self.requeue_failed_task(task, lease, now)?;
+                &lease.owner,
+                lease.lease_epoch,
+                self.conf.task_max_retries,
+                now,
+                &after_task_id,
+                RETRY_REQUEUE_SCAN_PAGE,
+            )
+        })?;
+        match &page.resume_after {
+            Some(cursor) => {
+                self.failed_requeue_cursors
+                    .lock()
+                    .insert(key, cursor.clone());
+            }
+            None => {
+                self.failed_requeue_cursors.lock().remove(&key);
             }
         }
-        if retried {
+        if page.requeued > 0 || page.resume_after.is_some() {
+            // Tasks moved back to Pending, or the scan still has chunks it
+            // has not examined: finalizing now could miss a retryable failed
+            // task further down the task-id order.
             let renewed = self.store.renew_lease(
                 &lease.job_id,
                 lease.run_id,
@@ -1319,24 +1360,25 @@ where
             });
             return Ok(());
         }
-        let summary = summary.finish();
-        let state = terminal_state_for_summary(&summary);
+        // Only what the transition reads; the full summary walks every task
+        // record of the run.
+        let outcome = self.store_call(|| self.store.task_outcome(&job.job_id, job.run_id))?;
+        let state = terminal_state_for_outcome(&outcome);
         let message = match (state, job.kind) {
             // A resync moves no data: report what it reconciled.
-            (TransferState::Completed, TransferKind::Resync) => format!(
-                "resync complete: {} entries reconciled",
-                summary.counts.completed
-            ),
+            (TransferState::Completed, TransferKind::Resync) => {
+                format!("resync complete: {} entries reconciled", outcome.completed)
+            }
             (TransferState::PartialSuccess, TransferKind::Resync) => format!(
                 "{}; {} entries reconciled",
-                summary.progress.message, summary.counts.completed
+                outcome.failure_message, outcome.completed
             ),
             (TransferState::Completed, _) => "all tasks completed".to_string(),
             (TransferState::PartialSuccess, _) => format!(
                 "{}; {} file(s) completed and remain cached",
-                summary.progress.message, summary.counts.completed
+                outcome.failure_message, outcome.completed
             ),
-            _ => summary.progress.message,
+            _ => outcome.failure_message,
         };
         if self.transition(job, lease, &[TransferState::Running], state, message)? {
             self.failed_scan_watermarks
@@ -1362,49 +1404,20 @@ where
         lease: &TransferLease,
         message: &str,
     ) -> FsResult<()> {
-        let mut workers = HashSet::new();
-        let now = now_ms();
-        let mut after_task_id: Option<String> = None;
-        loop {
-            let page = self.store.list_task_progress_page_after(
+        // The store cancels the recoverable rows in bulk and tells us which
+        // worker sessions still hold a live attempt; walking the whole task
+        // table here is what made a big-job cancel take minutes.
+        let canceled = self.store_call(|| {
+            self.store.cancel_recoverable_tasks(
                 &job.job_id,
                 job.run_id,
-                after_task_id.as_deref(),
-                TASK_SCAN_PAGE,
-            )?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            after_task_id = Some(last.task_id.clone());
-            for task in &page {
-                if !matches!(
-                    task.state,
-                    TransferTaskState::Pending
-                        | TransferTaskState::Running
-                        | TransferTaskState::Stale
-                ) {
-                    continue;
-                }
-                if task.state == TransferTaskState::Pending
-                    || task.state == TransferTaskState::Stale
-                    || (task.state == TransferTaskState::Running && task.stale_deadline_at <= now)
-                {
-                    let _ = self.store.update_task_state(TransferTaskStateUpdate {
-                        job_id: task.job_id.clone(),
-                        run_id: task.run_id,
-                        owner: lease.owner.clone(),
-                        lease_epoch: lease.lease_epoch,
-                        task_id: task.task_id.clone(),
-                        from_states: vec![task.state],
-                        state: TransferTaskState::Canceled,
-                        message: message.to_string(),
-                        now_ms: now,
-                    })?;
-                } else if task.worker_id != 0 {
-                    workers.insert((task.worker_id, task.worker_session_id.clone()));
-                }
-            }
-        }
+                &lease.owner,
+                lease.lease_epoch,
+                message,
+                now_ms(),
+            )
+        })?;
+        let workers: HashSet<(u32, String)> = canceled.into_iter().collect();
 
         let live_workers = match self.cache.live_workers() {
             Ok(workers) => workers,
@@ -1493,8 +1506,7 @@ where
     }
 }
 
-struct DispatchTaskRequest<'a, S> {
-    store: Arc<S>,
+struct DispatchTaskRequest<'a> {
     factory: Arc<UfsFactory>,
     cache: ClusterMetadataCache,
     build_payload: &'a TaskPayloadBuilder,
@@ -1507,12 +1519,122 @@ struct DispatchTaskRequest<'a, S> {
     task_stale_timeout_ms: i64,
 }
 
-async fn dispatch_one<S>(request: DispatchTaskRequest<'_, S>) -> FsResult<bool>
+/// A task whose worker is connected and whose payload is built. Starting its
+/// attempt is the only step left before the submit RPC.
+struct PreparedSubmit {
+    cache: ClusterMetadataCache,
+    kind: TransferKind,
+    owner: String,
+    lease_epoch: u64,
+    task: TransferTaskRecord,
+    worker: WorkerInfo,
+    attempt_id: u64,
+    client: JobWorkerClient,
+    request: SubmitTaskRequest,
+}
+
+type PreparedDispatch = (TaskAttemptStart, PreparedSubmit);
+
+/// Start and submit the prepared tasks, and count the tasks a worker accepted.
+/// `None` items are tasks that could not be prepared and stay Pending.
+///
+/// The tasks that are prepared when the store is free, at most `limit`, start
+/// their attempts in one store call, so they pay for one transaction instead
+/// of one each; no task waits for a chunk to fill. Every attempt of a chunk is
+/// committed as Running before any of its submits is sent, so a worker never
+/// reports an attempt the store does not know. At most `limit` submits are
+/// unanswered and at most one chunk of started attempts waits for a submit
+/// slot.
+///
+/// A failure, be it a task that cannot be prepared, a start that fails or a
+/// worker answer that cannot be settled, stops new attempts from starting.
+/// The attempts that are already Running still get their submits sent and
+/// settled before the first failure is returned: dropping them would leave
+/// each one Running without a worker until its stale deadline, at the cost of
+/// a retry. Only a scheduler that stops in between leaves such an attempt,
+/// and the stale-attempt check requeues it like a submit lost on the way.
+async fn dispatch_prepared<S>(
+    store: &S,
+    limit: usize,
+    prepared: impl Stream<Item = FsResult<Option<PreparedDispatch>>>,
+) -> FsResult<usize>
 where
     S: TransferStore,
 {
+    let failure = Mutex::new(None);
+    let accepted = prepared
+        .take_while(|_| future::ready(failure.lock().is_none()))
+        .ready_chunks(limit)
+        .flat_map(|chunk| stream::iter(start_chunk(store, chunk, &failure)))
+        .map(|submit| submit_started(store, submit))
+        .buffer_unordered(limit)
+        .fold(0usize, |accepted, settled| {
+            future::ready(match settled {
+                Ok(task_accepted) => accepted + usize::from(task_accepted),
+                Err(err) => {
+                    record_dispatch_failure(&failure, err);
+                    accepted
+                }
+            })
+        })
+        .await;
+    match failure.into_inner() {
+        Some(err) => Err(err),
+        None => Ok(accepted),
+    }
+}
+
+/// Keep the first failure of a dispatch pass.
+fn record_dispatch_failure(failure: &Mutex<Option<FsError>>, err: FsError) {
+    failure.lock().get_or_insert(err);
+}
+
+/// Start the attempts of one chunk in one store call and return the tasks
+/// whose attempt started. Nothing of a chunk is committed before that call, so
+/// a chunk that meets a failed dispatch, or holds a task that failed to
+/// prepare, starts no attempt at all.
+fn start_chunk<S>(
+    store: &S,
+    chunk: Vec<FsResult<Option<PreparedDispatch>>>,
+    failure: &Mutex<Option<FsError>>,
+) -> Vec<PreparedSubmit>
+where
+    S: TransferStore,
+{
+    let mut starts = Vec::with_capacity(chunk.len());
+    let mut submits = Vec::with_capacity(chunk.len());
+    for prepared in chunk {
+        match prepared {
+            Ok(Some((start, submit))) => {
+                starts.push(start);
+                submits.push(submit);
+            }
+            Ok(None) => {}
+            Err(err) => record_dispatch_failure(failure, err),
+        }
+    }
+    if starts.is_empty() || failure.lock().is_some() {
+        return Vec::new();
+    }
+    let started = store.start_task_attempts(starts);
+    submits
+        .into_iter()
+        .zip(started)
+        .filter_map(|(submit, started)| match started {
+            Ok(true) => Some(submit),
+            Ok(false) => None,
+            Err(err) => {
+                record_dispatch_failure(failure, err);
+                None
+            }
+        })
+        .collect()
+}
+
+/// Connect the task's worker and build its payload and attempt start. `None`
+/// leaves the task Pending for the next scheduler tick.
+async fn prepare_dispatch(request: DispatchTaskRequest<'_>) -> FsResult<Option<PreparedDispatch>> {
     let DispatchTaskRequest {
-        store,
         factory,
         cache,
         build_payload,
@@ -1541,7 +1663,7 @@ where
                 task.target_path,
                 err
             );
-            return Ok(false);
+            return Ok(None);
         }
     };
     // Local encoding errors must not leave an attempt marked as running.
@@ -1552,7 +1674,7 @@ where
         now_ms: now,
         report_endpoints: &report_endpoints,
     })?;
-    let started = store.start_task_attempt(TaskAttemptStart {
+    let start = TaskAttemptStart {
         job_id: task.job_id.clone(),
         run_id: task.run_id,
         owner: owner.clone(),
@@ -1565,11 +1687,39 @@ where
             .map_err(|_| FsError::common("Unable to prepare transfer report endpoints"))?,
         now_ms: now,
         stale_deadline_at: now.saturating_add(task_stale_timeout_ms),
-    })?;
-    if !started {
-        return Ok(false);
-    }
+    };
+    Ok(Some((
+        start,
+        PreparedSubmit {
+            cache,
+            kind,
+            owner,
+            lease_epoch,
+            task,
+            worker,
+            attempt_id,
+            client,
+            request,
+        },
+    )))
+}
 
+/// Submit a task whose attempt is Running and settle the worker's answer.
+async fn submit_started<S>(store: &S, submit: PreparedSubmit) -> FsResult<bool>
+where
+    S: TransferStore,
+{
+    let PreparedSubmit {
+        cache,
+        kind,
+        owner,
+        lease_epoch,
+        task,
+        worker,
+        attempt_id,
+        client,
+        request,
+    } = submit;
     match client.submit_task_response(request).await {
         Ok(response) if response.accepted.unwrap_or(true) => Ok(true),
         Ok(response) => {
@@ -1875,19 +2025,19 @@ mod tests {
         let failed = task(TransferTaskState::Failed, 0, 0);
         let summary = summarize_transfer_tasks([&completed, &failed], 1);
         assert_eq!(
-            terminal_state_for_summary(&summary),
+            terminal_state_for_outcome(&summary.into()),
             TransferState::PartialSuccess
         );
 
         let failed_only = summarize_transfer_tasks([&failed], 1);
         assert_eq!(
-            terminal_state_for_summary(&failed_only),
+            terminal_state_for_outcome(&failed_only.into()),
             TransferState::Failed
         );
 
         let completed_only = summarize_transfer_tasks([&completed], 1);
         assert_eq!(
-            terminal_state_for_summary(&completed_only),
+            terminal_state_for_outcome(&completed_only.into()),
             TransferState::Completed
         );
     }
@@ -2007,16 +2157,24 @@ mod tests {
         ));
         store.insert_tasks(tasks).unwrap();
         let scheduler = test_scheduler(store.clone());
-        scheduler
-            .finalize_transfer(&job, &test_lease(&job))
-            .await
-            .unwrap();
+        // The requeue scan is bounded to one chunk per tick, so the failed
+        // task beyond the first chunk is found on a later tick.
+        let mut pending = Vec::new();
+        for _ in 0..3 {
+            scheduler
+                .finalize_transfer(&job, &test_lease(&job))
+                .await
+                .unwrap();
+            pending = store
+                .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
+                .unwrap();
+            if !pending.is_empty() {
+                break;
+            }
+        }
 
         let current = store.get_transfer(&job.job_id).unwrap().unwrap();
         assert_eq!(current.state, TransferState::Running);
-        let pending = store
-            .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
-            .unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].task_id, "zz-failed-with-data");
         assert_eq!(pending[0].retry_count, 1);
@@ -2040,12 +2198,19 @@ mod tests {
         tasks.push(named_task("zz-failed", TransferTaskState::Failed, 0, 0));
         store.insert_tasks(tasks).unwrap();
         let scheduler = test_scheduler(store.clone());
-        scheduler
-            .finalize_transfer(&job, &test_lease(&job))
-            .await
-            .unwrap();
-
-        let current = store.get_transfer(&job.job_id).unwrap().unwrap();
+        // The requeue scan is bounded to one chunk per tick, so the summary
+        // beyond the first chunk is reached on a later tick.
+        let mut current = job.clone();
+        for _ in 0..3 {
+            scheduler
+                .finalize_transfer(&job, &test_lease(&job))
+                .await
+                .unwrap();
+            current = store.get_transfer(&job.job_id).unwrap().unwrap();
+            if current.state != TransferState::Running {
+                break;
+            }
+        }
         assert_eq!(current.state, TransferState::PartialSuccess);
         let completed = format!("{TASK_SCAN_PAGE} file(s) completed");
         assert!(
@@ -2280,22 +2445,25 @@ mod tests {
                 task_command: Vec::new(),
             })
         });
-        let started = rt
-            .block_on(dispatch_one(DispatchTaskRequest {
-                store: store.clone(),
-                factory: factory.clone(),
-                cache: cache.clone(),
-                build_payload: &build_payload,
-                kind: TransferKind::Export,
-                owner: "scheduler".to_string(),
-                lease_epoch: 1,
-                task,
-                worker: worker.clone(),
-                report_endpoints: Vec::new(),
-                task_stale_timeout_ms: 60_000,
-            }))
+        let accepted = rt
+            .block_on(dispatch_prepared(
+                store.as_ref(),
+                1,
+                stream::once(prepare_dispatch(DispatchTaskRequest {
+                    factory: factory.clone(),
+                    cache: cache.clone(),
+                    build_payload: &build_payload,
+                    kind: TransferKind::Export,
+                    owner: "scheduler".to_string(),
+                    lease_epoch: 1,
+                    task,
+                    worker: worker.clone(),
+                    report_endpoints: Vec::new(),
+                    task_stale_timeout_ms: 60_000,
+                })),
+            ))
             .unwrap();
-        assert!(!started);
+        assert_eq!(accepted, 0);
 
         let task = store
             .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 1)
@@ -2452,6 +2620,386 @@ mod tests {
             store.get_transfer(&job.job_id).unwrap().unwrap().state,
             TransferState::Running
         );
+    }
+
+    /// A dispatch pass stops after `MAX_DISPATCH_BATCHES_PER_PASS` batches. The
+    /// job must then be picked up again one tick later: left in Dispatching it
+    /// is stranded behind the lease the pass just renewed, because only Running
+    /// and Canceling are re-acquired while a lease is valid.
+    #[test]
+    fn capped_dispatch_pass_is_reacquired_on_the_next_tick() {
+        use crate::job_worker_client::grpc_tests::start_test_worker;
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use curvine_model::{MountInfo, TransferWorkerCapabilities, WorkerAddress};
+        use curvine_proto::{SubmitTaskRequest, SubmitTaskResponse};
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let (port, _stop_worker, _worker_server) =
+            rt.block_on(start_test_worker(move |_: SubmitTaskRequest| {
+                SubmitTaskResponse {
+                    accepted: Some(true),
+                    ..Default::default()
+                }
+            }));
+
+        let mut conf = ClusterConf::default();
+        // ClusterConf::default() is not parsed through validate(), so both
+        // durations are zero; use the parsed defaults. The lease has to outlive
+        // a tick for a stranded job to show, and a zero stale timeout would
+        // turn the dispatched tasks stale on the second pass.
+        conf.transfer.lease_timeout = Duration::from_secs(120);
+        conf.transfer.task_stale_timeout = Duration::from_secs(60);
+        let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
+        let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
+        let cache = ClusterMetadataCache::new(fs.clone());
+        let mut worker = WorkerInfo::new(
+            WorkerAddress {
+                worker_id: 7,
+                hostname: "127.0.0.1".to_string(),
+                ip_addr: "127.0.0.1".to_string(),
+                rpc_port: 0,
+                web_port: 0,
+                control_rpc_port: Some(port as u32),
+            },
+            1,
+        );
+        worker.worker_session_id = "accepting-worker".to_string();
+        worker.transfer_capabilities =
+            TransferWorkerCapabilities::with_task_types(vec![TransferKind::Load]);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo::default()],
+            workers: vec![worker],
+            updated_at: now_ms(),
+        });
+
+        let store = Arc::new(MemoryTransferStore::new());
+        let mut job = running_job();
+        job.mount_snapshot_json = serde_json::to_string(&MountInfo::default()).unwrap();
+        // A tick only re-acquires an owned job that was last updated before it.
+        job.updated_at -= 1_000;
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let planner = TransferPlanner::new(
+            fs,
+            factory.clone(),
+            cache.clone(),
+            conf.client.clone(),
+            100,
+            1,
+            LoadTransferDefaults::from_job(&conf.job),
+        );
+        let scheduler = TransferScheduler::new(
+            store.clone(),
+            planner,
+            cache,
+            factory,
+            job.owner.clone(),
+            Vec::new(),
+            conf.transfer,
+        );
+        // One task more than a single pass may claim.
+        let one_pass = MAX_DISPATCH_BATCHES_PER_PASS * scheduler.conf.planning_batch_size();
+        store
+            .insert_tasks(
+                (0..=one_pass)
+                    .map(|index| {
+                        named_task(
+                            &format!("task-{index:05}"),
+                            TransferTaskState::Pending,
+                            0,
+                            0,
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        let running_and_pending = || {
+            let counts = store.task_summary(&job.job_id, job.run_id).unwrap().counts;
+            (counts.running, counts.pending)
+        };
+
+        rt.block_on(scheduler.run_once()).unwrap();
+        assert_eq!(
+            running_and_pending(),
+            (one_pass as u64, 1),
+            "one pass must stop at the batch cap"
+        );
+
+        // The worker loop sleeps one tick between two passes.
+        std::thread::sleep(SCHEDULER_TICK_INTERVAL);
+        rt.block_on(scheduler.run_once()).unwrap();
+        assert_eq!(
+            running_and_pending(),
+            (one_pass as u64 + 1, 0),
+            "the next tick must re-acquire the job and dispatch the rest"
+        );
+        assert_eq!(
+            store.get_transfer(&job.job_id).unwrap().unwrap().state,
+            TransferState::Running
+        );
+    }
+
+    /// A Running job with Pending tasks and four live workers that share one
+    /// RPC endpoint. The endpoint either accepts every submit or rejects it
+    /// for lack of queue room.
+    struct DispatchFixture {
+        rt: Arc<AsyncRuntime>,
+        scheduler: TransferScheduler<MemoryTransferStore>,
+        store: Arc<MemoryTransferStore>,
+        job: TransferJobRecord,
+        workers: Vec<WorkerInfo>,
+        _worker: (
+            tokio::sync::oneshot::Sender<()>,
+            tokio::task::JoinHandle<()>,
+        ),
+    }
+
+    fn dispatch_fixture(tasks: usize, accept: bool) -> DispatchFixture {
+        use crate::job_worker_client::grpc_tests::start_test_worker;
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use curvine_model::{MountInfo, WorkerStatus};
+        use curvine_proto::{SubmitTaskRequest, SubmitTaskResponse};
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let (port, stop_worker, worker_server) =
+            rt.block_on(start_test_worker(move |_: SubmitTaskRequest| {
+                SubmitTaskResponse {
+                    task_id: String::new(),
+                    accepted: Some(accept),
+                    reject_reason: (!accept).then(|| "queue full".to_string()),
+                    retryable: Some(!accept),
+                    unsupported_kind: None,
+                }
+            }));
+
+        let mut conf = ClusterConf::default();
+        conf.transfer.lease_timeout = Duration::from_secs(30);
+        conf.transfer.task_stale_timeout = Duration::from_secs(60);
+        let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
+        let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
+        let cache = ClusterMetadataCache::new(fs.clone());
+        let capabilities = curvine_model::ProtoUtils::transfer_capabilities_from_heartbeat(
+            &curvine_proto::WorkerHeartbeatRequest {
+                transfer_task_submit: Some(true),
+                transfer_report_target: Some(true),
+                transfer_query_task: Some(true),
+                transfer_attempt_safe_output: Some(true),
+                transfer_source_read_plan: Some(true),
+                ..Default::default()
+            },
+        );
+        let workers: Vec<_> = (11..15)
+            .map(|worker_id| {
+                let mut worker = WorkerInfo::new(
+                    curvine_model::WorkerAddress {
+                        worker_id,
+                        hostname: "127.0.0.1".to_string(),
+                        ip_addr: "127.0.0.1".to_string(),
+                        rpc_port: 0,
+                        web_port: 0,
+                        control_rpc_port: Some(port as u32),
+                    },
+                    1,
+                );
+                worker.worker_session_id = format!("session-{worker_id}");
+                worker.status = WorkerStatus::Live;
+                worker.transfer_capabilities = capabilities.clone();
+                worker
+            })
+            .collect();
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo::default()],
+            workers,
+            updated_at: now_ms(),
+        });
+        let workers = cache.live_workers_for_task(TransferKind::Export).unwrap();
+        assert_eq!(workers.len(), 4);
+
+        let store = Arc::new(MemoryTransferStore::new());
+        let job = TransferJobRecord {
+            kind: TransferKind::Export,
+            source_path: "cv://source".to_string(),
+            target_path: "file:///target".to_string(),
+            mount_snapshot_json: serde_json::to_string(&MountInfo::default()).unwrap(),
+            ..running_job()
+        };
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        store
+            .insert_tasks(
+                (0..tasks)
+                    .map(|index| TransferTaskRecord {
+                        attempt_id: 0,
+                        // Distinct times fix the claim order.
+                        updated_at: job.updated_at + index as i64,
+                        ..named_task(
+                            &format!("task-{index:02}"),
+                            TransferTaskState::Pending,
+                            0,
+                            0,
+                        )
+                    })
+                    .collect(),
+            )
+            .unwrap();
+
+        let planner = TransferPlanner::new(
+            fs,
+            factory.clone(),
+            cache.clone(),
+            conf.client.clone(),
+            100,
+            1,
+            LoadTransferDefaults::from_job(&conf.job),
+        );
+        let scheduler = TransferScheduler::new(
+            store.clone(),
+            planner,
+            cache,
+            factory,
+            job.owner.clone(),
+            Vec::new(),
+            conf.transfer,
+        );
+        DispatchFixture {
+            rt,
+            scheduler,
+            store,
+            job,
+            workers,
+            _worker: (stop_worker, worker_server),
+        }
+    }
+
+    #[test]
+    fn batched_attempt_start_keeps_each_task_on_its_own_worker() {
+        const TASKS: usize = 11;
+        const FINISHED: usize = 5;
+        let fixture = dispatch_fixture(TASKS, true);
+        let (store, job) = (&fixture.store, &fixture.job);
+        let claimed = store
+            .claim_pending_tasks(&job.job_id, job.run_id, TASKS)
+            .unwrap();
+        assert_eq!(claimed.len(), TASKS);
+        // One claimed task finishes before the batch starts, so its attempt
+        // start fails in the middle of the batch.
+        assert!(store
+            .update_task_state(TransferTaskStateUpdate {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: job.owner.clone(),
+                lease_epoch: job.lease_epoch,
+                task_id: claimed[FINISHED].task_id.clone(),
+                from_states: vec![TransferTaskState::Pending],
+                state: TransferTaskState::Completed,
+                message: "finished elsewhere".into(),
+                now_ms: now_ms(),
+            })
+            .unwrap());
+
+        let accepted = fixture
+            .rt
+            .block_on(
+                fixture
+                    .scheduler
+                    .dispatch_batch(job, &test_lease(job), claimed.clone()),
+            )
+            .unwrap();
+        assert_eq!(accepted, TASKS - 1);
+
+        let stored = store.list_transfer_tasks(&job.job_id, job.run_id).unwrap();
+        let mut per_worker = HashMap::new();
+        for (position, task) in claimed.iter().enumerate() {
+            let stored = stored
+                .iter()
+                .find(|stored| stored.task_id == task.task_id)
+                .unwrap();
+            if position == FINISHED {
+                assert_eq!(stored.state, TransferTaskState::Completed);
+                assert_eq!(stored.worker_id, 0);
+                continue;
+            }
+            // Per-task dispatch gives the n-th claimed task the n-th turn of
+            // the round robin, whether or not earlier tasks started.
+            let worker = &fixture.workers[position % fixture.workers.len()];
+            assert_eq!(stored.state, TransferTaskState::Running);
+            assert_eq!(
+                (stored.worker_id, stored.worker_session_id.as_str()),
+                (worker.worker_id(), worker.worker_session_id.as_str()),
+                "task at claim position {position}"
+            );
+            *per_worker.entry(stored.worker_id).or_insert(0usize) += 1;
+        }
+        let counts: Vec<_> = fixture
+            .workers
+            .iter()
+            .map(|worker| per_worker[&worker.worker_id()])
+            .collect();
+        assert_eq!(counts, [3, 2, 3, 2]);
+    }
+
+    #[test]
+    fn a_failed_dispatch_still_settles_the_attempts_it_started() {
+        const TASKS: usize = 4;
+        // Every submit is rejected, so a settled attempt is back to Pending
+        // while an abandoned one would stay Running.
+        let fixture = dispatch_fixture(TASKS, false);
+        let (store, job, scheduler) = (&fixture.store, &fixture.job, &fixture.scheduler);
+        let lease = test_lease(job);
+        let build_payload = scheduler.planner.prepare_task_payload(job).unwrap();
+        let claimed = store
+            .claim_pending_tasks(&job.job_id, job.run_id, TASKS)
+            .unwrap();
+        let ready: Vec<_> = claimed
+            .into_iter()
+            .zip(&fixture.workers)
+            .map(|(task, worker)| {
+                fixture.rt.block_on(prepare_dispatch(DispatchTaskRequest {
+                    factory: scheduler.factory.clone(),
+                    cache: scheduler.cache.clone(),
+                    build_payload: &build_payload,
+                    kind: job.kind,
+                    owner: lease.owner.clone(),
+                    lease_epoch: lease.lease_epoch,
+                    task,
+                    worker: worker.clone(),
+                    report_endpoints: Vec::new(),
+                    task_stale_timeout_ms: 60_000,
+                }))
+            })
+            .collect();
+        assert!(ready.iter().all(|task| matches!(task, Ok(Some(_)))));
+        // The failing task becomes ready one poll after the others, so the
+        // others form a chunk whose attempts are committed before the failure.
+        let mut polled = false;
+        let failing = future::poll_fn(move |cx| {
+            if polled {
+                return std::task::Poll::Ready(Err(FsError::common("payload cannot be built")));
+            }
+            polled = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        });
+        let prepared = stream::iter(ready).chain(stream::once(failing));
+
+        let dispatched =
+            fixture
+                .rt
+                .block_on(dispatch_prepared(store.as_ref(), 2 * TASKS, prepared));
+
+        let err = dispatched.unwrap_err();
+        assert!(err.to_string().contains("payload cannot be built"));
+        let tasks = store.list_transfer_tasks(&job.job_id, job.run_id).unwrap();
+        assert_eq!(tasks.len(), TASKS);
+        for task in tasks {
+            assert_eq!(task.attempt_id, 1, "{} started", task.task_id);
+            assert_eq!(
+                task.state,
+                TransferTaskState::Pending,
+                "{} was submitted and its rejection settled",
+                task.task_id
+            );
+        }
     }
 
     #[tokio::test]

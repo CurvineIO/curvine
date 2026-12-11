@@ -58,6 +58,7 @@ tonic = "0.14.9"
 futures = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 curvine-master = { workspace = true }
 prost = { workspace = true }
 curvine-storage-local = { workspace = true, features = ["test-util"] }

@@ -66,5 +66,6 @@ curvine-tests/regression_result
 .kiro/
 .plans/
 plans/
+.review/
 .mcp.json
 opencode.jsonc

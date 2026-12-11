@@ -59,7 +59,7 @@ impl ConnectionPeer {
 pub struct WorkerHandler {
     pub legacy_control: bool,
     pub store: BlockStore,
-    pub handler: FastMutex<Option<BlockHandler>>,
+    pub handler: FastMutex<Option<(i64, BlockHandler)>>,
     pub task_manager: Arc<TaskManager>,
     pub rt: Arc<Runtime>,
     pub replication_handler: WorkerReplicationHandler,
@@ -360,40 +360,52 @@ impl WorkerHandler {
     fn get_handler<'a>(
         &self,
         msg: &Message,
-        handler: &'a mut Option<BlockHandler>,
+        handler: &'a mut Option<(i64, BlockHandler)>,
     ) -> FsResult<&'a mut BlockHandler> {
         let code = RpcCode::from(msg.code());
 
+        if msg.request_status() != RequestStatus::Open {
+            if let Some((session_req_id, _)) = handler.as_ref() {
+                if *session_req_id != msg.req_id() {
+                    let expected = *session_req_id;
+                    let _ = handler.take();
+                    return err_box!(
+                        "Session req_id mismatch, expected {}, actual {}",
+                        expected,
+                        msg.req_id()
+                    );
+                }
+            }
+        }
+
         let need_new_handler = match msg.request_status() {
             RequestStatus::Open => true,
-            _ => handler.is_none() || !Self::handler_matches_code(handler, code),
+            _ => handler
+                .as_ref()
+                .is_none_or(|(_, h)| !Self::handler_matches_code(h, code)),
         };
 
         if need_new_handler {
-            let _ = handler.replace(BlockHandler::new(
-                code,
-                self.store.clone(),
-                self.client_addr.clone(),
-            )?);
+            let _ = handler.replace((
+                msg.req_id(),
+                BlockHandler::new(code, self.store.clone(), self.client_addr.clone())?,
+            ));
         }
 
         match handler.as_mut() {
             None => err_box!("The request is not initialized"),
-            Some(v) => Ok(v),
+            Some((_, v)) => Ok(v),
         }
     }
 
     // Check if the current handler type matches the request code
-    fn handler_matches_code(handler: &Option<BlockHandler>, code: RpcCode) -> bool {
+    fn handler_matches_code(handler: &BlockHandler, code: RpcCode) -> bool {
         matches!(
             (handler, code),
-            (Some(BlockHandler::Writer(_)), RpcCode::WriteBlock)
-                | (Some(BlockHandler::Reader(_)), RpcCode::ReadBlock)
-                | (
-                    Some(BlockHandler::BatchWriter(_)),
-                    RpcCode::WriteBlocksBatch
-                )
-                | (Some(BlockHandler::BatchWriter(_)), RpcCode::WriteBlock)
+            (BlockHandler::Writer(_), RpcCode::WriteBlock)
+                | (BlockHandler::Reader(_), RpcCode::ReadBlock)
+                | (BlockHandler::BatchWriter(_), RpcCode::WriteBlocksBatch)
+                | (BlockHandler::BatchWriter(_), RpcCode::WriteBlock)
         )
     }
 
@@ -1033,11 +1045,16 @@ mod tests {
         Ok(service.get_message_handler(None))
     }
 
-    fn write_frame(block: &ExtendedBlock, status: RequestStatus, seq_id: i32) -> Message {
+    fn write_frame_with_req(
+        block: &ExtendedBlock,
+        status: RequestStatus,
+        req_id: i64,
+        seq_id: i32,
+    ) -> Message {
         Builder::new()
             .code(RpcCode::WriteBlock)
             .request(status)
-            .req_id(1)
+            .req_id(req_id)
             .seq_id(seq_id)
             .proto_header(BlockWriteRequest {
                 block: ProtoUtils::extend_block_to_pb(block.clone()),
@@ -1051,6 +1068,10 @@ mod tests {
             })
             .data(DataSlice::Empty)
             .build()
+    }
+
+    fn write_frame(block: &ExtendedBlock, status: RequestStatus, seq_id: i32) -> Message {
+        write_frame_with_req(block, status, 1, seq_id)
     }
 
     fn has_handler(worker: &WorkerHandler) -> bool {
@@ -1119,6 +1140,36 @@ mod tests {
         assert!(
             !has_handler(&worker),
             "a successful Complete must retire the handler"
+        );
+        Ok(())
+    }
+
+    /// A non-Open frame with a different req_id must drop the active handler
+    /// (releasing its lease) and return an error, rather than letting another
+    /// session touch or leave behind the previous session's handler.
+    #[test]
+    fn non_open_frame_with_mismatched_req_id_drops_handler_and_errors() -> FsResult<()> {
+        let worker = worker_handler("mismatched-req-id-drops-handler")?;
+        let block = ExtendedBlock::new(73, 1024, StorageType::Disk, FileType::File);
+
+        send(
+            &worker,
+            &write_frame_with_req(&block, RequestStatus::Open, 10, 1),
+        )?;
+        assert!(has_handler(&worker));
+
+        let err = send(
+            &worker,
+            &write_frame_with_req(&block, RequestStatus::Running, 99, 2),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Session req_id mismatch"),
+            "expected session req_id mismatch error, got: {err}"
+        );
+        assert!(
+            !has_handler(&worker),
+            "mismatched non-Open frame must drop the active handler"
         );
         Ok(())
     }

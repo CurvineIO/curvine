@@ -87,6 +87,7 @@ url = { workspace = true, optional = true }
 postgres = { workspace = true }
 curvine-test-tls = { workspace = true }
 reqwest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]
 name = "postgres_store_test"

@@ -160,6 +160,14 @@ jobs:
         with:
           path: artifacts
 
+      # Consumers that cannot read the release API digest still need an
+      # expected SHA-256; publish one next to the tarball.
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd artifacts/curvine-rocky9-x86_64
+          sha256sum curvine-*.tar.gz > SHA256SUMS
+
       - name: Create Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
@@ -187,6 +195,12 @@ jobs:
   runtime-image:
     name: Runtime image
     needs: prepare
+    # Reusable workflows cannot elevate caller permissions: each nested job's
+    # `permissions:` must be granted by this caller job, so packages: write is
+    # declared here explicitly (the workflow-level default is only read).
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/build-runtime-image.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
@@ -197,6 +211,9 @@ jobs:
   csi-image:
     name: CSI image
     needs: prepare
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/build-csi-image.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
@@ -208,6 +225,11 @@ jobs:
   java-sdk:
     name: Java SDK
     needs: [prepare, create-release]
+    # The nested `publish` job requests contents: write to upload the JARs to
+    # the GitHub Release, so it must be granted here.
+    permissions:
+      contents: write
+      packages: read
     uses: ./.github/workflows/build-java-sdk.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
@@ -252,6 +274,8 @@ jobs:
 
           echo "${assets}" | grep -q '^curvine-.*\.tar\.gz$' \
             || { echo "::error::binary tarball missing from release ${TAG}"; exit 1; }
+          echo "${assets}" | grep -q '^SHA256SUMS$' \
+            || { echo "::error::SHA256SUMS missing from release ${TAG}"; exit 1; }
           echo "${assets}" | grep -q '^curvine-hadoop-.*\.jar$' \
             || { echo "::error::curvine-hadoop JAR missing from release ${TAG}"; exit 1; }
           echo "${assets}" | grep -q '^curvine-hadoop-.*-client\.jar$' \
@@ -263,6 +287,11 @@ jobs:
   helm-dispatch:
     name: Helm release dispatch
     needs: [prepare, verify]
+    # trigger-helm-release.yml needs contents/actions/packages: read.
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     uses: ./.github/workflows/trigger-helm-release.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}

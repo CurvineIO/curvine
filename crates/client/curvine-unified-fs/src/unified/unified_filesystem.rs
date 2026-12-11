@@ -345,10 +345,27 @@ impl UnifiedFileSystem {
         &self,
         cv_path: &Path,
         source_mount_id: u32,
+        bind_sub_path: &str,
         opts: MountOptions,
     ) -> FsResult<()> {
         let fut = async {
-            self.cv.bind_mount(cv_path, source_mount_id, opts).await?;
+            let result = self
+                .cv
+                .bind_mount(cv_path, source_mount_id, bind_sub_path, opts)
+                .await;
+            if let Err(err) = result {
+                // The bind may have created a view before the client-side
+                // verification failed and removed it again. Refresh so the
+                // cache cannot keep serving that transient view; the refresh
+                // must not mask the original bind error.
+                if let Err(refresh_err) = self.mount_cache.check_update(self, true).await {
+                    warn!(
+                        "failed to refresh mount cache after bind error: {}",
+                        refresh_err
+                    );
+                }
+                return Err(err);
+            }
             self.mount_cache.check_update(self, true).await?;
             Ok(())
         };
@@ -1023,6 +1040,14 @@ impl UnifiedFileSystem {
         Box::pin(self.open_with_opts0(path, opts, flags, false))
     }
 
+    async fn delete_cv_cache_best_effort(&self, path: &Path) {
+        if let Err(e) = self.cv.delete_with_opts(path, false, true).await {
+            if !matches!(e, FsError::FileNotFound(_)) {
+                warn!("failed to delete cache for {}: {}", path, e);
+            }
+        }
+    }
+
     async fn open_cv_writer(
         &self,
         path: &Path,
@@ -1085,43 +1110,41 @@ impl UnifiedFileSystem {
                 }
 
                 Some((ufs_path, mount)) => {
-                    if let Err(e) = self.cv.delete_with_opts(path, false, true).await {
-                        if !matches!(e, FsError::FileNotFound(_)) {
-                            warn!("failed to delete cache for {}: {}", path, e);
-                        }
-                    }
-
                     write_path = ufs_path.full_path().to_owned();
                     let ufs = mount.ufs()?;
                     if flags.append() {
-                        return ufs.append(&ufs_path).await;
-                    }
-
-                    let writer = ufs.create(&ufs_path, flags.overwrite()).await?;
-
-                    if mount.info.write_cache_enabled() {
-                        let mirror_opts = mount.info.merge_create_opts(opts);
-                        match WriteCacheWriter::new(
-                            writer,
-                            self.cv.clone(),
-                            ufs,
-                            path.clone(),
-                            ufs_path.clone(),
-                            mirror_opts,
-                        )
-                        .await
-                        {
-                            Ok(writer) => Ok(UnifiedWriter::WriteCache(Box::new(writer))),
-                            Err((writer, e)) => {
-                                warn!(
-                                    "failed to open write cache mirror for cv_path={}, ufs_path={}: {}",
-                                    path, ufs_path, e
-                                );
-                                Ok(writer)
-                            }
-                        }
-                    } else {
+                        let writer = ufs.append(&ufs_path).await?;
+                        self.delete_cv_cache_best_effort(path).await;
                         Ok(writer)
+                    } else {
+                        let writer = ufs.create(&ufs_path, flags.overwrite()).await?;
+
+                        if mount.info.write_cache_enabled() {
+                            let mirror_opts = mount.info.merge_create_opts(opts);
+                            match WriteCacheWriter::new(
+                                writer,
+                                self.cv.clone(),
+                                ufs,
+                                path.clone(),
+                                ufs_path.clone(),
+                                mirror_opts,
+                            )
+                            .await
+                            {
+                                Ok(writer) => Ok(UnifiedWriter::WriteCache(Box::new(writer))),
+                                Err((writer, e)) => {
+                                    warn!(
+                                        "failed to open write cache mirror for cv_path={}, ufs_path={}: {}",
+                                        path, ufs_path, e
+                                    );
+                                    self.delete_cv_cache_best_effort(path).await;
+                                    Ok(writer)
+                                }
+                            }
+                        } else {
+                            self.delete_cv_cache_best_effort(path).await;
+                            Ok(writer)
+                        }
                     }
                 }
             }

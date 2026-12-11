@@ -291,6 +291,13 @@ where
                 // log store application snapshot.
                 snapshot.data = data.encode_to_vec();
                 ps.log_store.apply_snapshot(snapshot.clone())?;
+                // A snapshot taken while UFS side effects were still owed
+                // carries that journal range in its payload. Restore it below
+                // `first_index` so UFS replay can finish after this member is
+                // promoted. A range that cannot be restored is reported and
+                // left to the UFS replayer's gap detection: failing here would
+                // keep the member from ever starting again.
+                ps.restore_owed_entries(&data)?;
                 crate::fault_point! {
                     async,
                     name: "raft.recovery.snapshot.before_apply",
