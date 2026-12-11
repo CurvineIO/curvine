@@ -30,6 +30,7 @@ use curvine_model::{
     CreateFileOpts, DeleteResult, FileAllocOpts, FileLock, FileStatus, FilesystemInfo, FreeResult,
     ListOptions, MkdirOpts, MkdirOptsBuilder, MountInfo, MountOptions, OpenFlags, RenameFlags,
     RestoreTrashResult, SetAttrOpts, TransferCommand, TransferKind, TransferState, TrashEntry,
+    UFS_INODE_ID,
 };
 use curvine_runtime::common::TimeSpent;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
@@ -261,6 +262,19 @@ impl UnifiedFileSystem {
     /// the mounted tree.
     fn is_mount_root(path: &Path, mount: &MountInfo) -> bool {
         path.path() == mount.cv_path
+    }
+
+    /// The master's status of a cache-mode mount root, as this client reports it.
+    ///
+    /// The mode, owner and times are those of the inode the mount point resolves to; the inode id
+    /// is withheld. Two bind views of one directory resolve to the same inode, and the FUSE
+    /// dcache takes a second name for a known id as another link to one node and re-points the
+    /// node's path at it: a request sent through a read-only view would then travel the
+    /// writable view's path and pass its access check. Without an id each mount point keeps a
+    /// node of its own, as every entry inside a cache-mode mount does.
+    fn mount_root_status(mut status: FileStatus) -> FileStatus {
+        status.id = UFS_INODE_ID;
+        status
     }
 
     fn is_mount_write_rpc(rpc_code: RpcCode) -> bool {
@@ -1199,7 +1213,7 @@ impl UnifiedFileSystem {
                 // a bind mount of a local directory does.
                 Some((_, mount)) if Self::is_mount_root(path, &mount.info) => {
                     let status = self.cv.set_attr(path, opts).await?;
-                    Ok(Some(status))
+                    Ok(Some(Self::mount_root_status(status)))
                 }
 
                 // An entry under a mount carries the UFS object's attributes; Curvine does not
@@ -1668,9 +1682,10 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
                     // A mount point is a directory the mount describes, not cached data: the
                     // master holds its mode and owner (set through chmod/chown on the mount
                     // point), while the UFS status of an object store carries none. Reading the
-                    // master here also keeps two names of a shared inode — a bind view and its
-                    // source — in agreement.
-                    Ok(status) if Self::is_mount_root(path, &mnt.info) => Ok(status),
+                    // master here also keeps the views of one directory in agreement.
+                    Ok(status) if Self::is_mount_root(path, &mnt.info) => {
+                        Ok(Self::mount_root_status(status))
+                    }
 
                     Ok(mut v) => match self.check_cache_validity(&v, &ufs_path, &mnt).await? {
                         CacheValidity::Valid => {
