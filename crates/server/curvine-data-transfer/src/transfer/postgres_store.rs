@@ -1072,9 +1072,12 @@ fn task_from_columns(row: &Row, first: usize) -> FsResult<TransferTaskRecord> {
 }
 
 /// Ids of failed tasks that hold partial data and still have retries left,
-/// parsed in Rust so a malformed `record_json` is skipped instead of failing
-/// a throwing SQL cast. Examines at most `limit` failed rows after
-/// `after_task_id`, so one call never walks the whole failed set.
+/// filtered in Rust so a malformed `record_json` is skipped instead of failing
+/// a throwing SQL cast. One call reads at most one keyset page of `limit`
+/// failed rows via the `(job_id, run_id, task_id)` primary key; the returned
+/// cursor advances across every examined row, including rows the filter
+/// rejects, so a run whose failed records all have zero progress still moves
+/// forward in bounded chunks instead of being re-read end to end on each tick.
 /// Returns the ids and the task-id cursor to resume from; `None` means the
 /// failed set is exhausted.
 fn failed_retry_candidates(
@@ -1085,16 +1088,15 @@ fn failed_retry_candidates(
     after_task_id: &str,
     limit: usize,
 ) -> FsResult<(Vec<String>, Option<String>)> {
-    // The prefilter is non-throwing, and it can only skip rows the parse
-    // below would reject: serde writes `"loaded_size":N` compactly and a
-    // retryable record always has a positive loaded_size.
     let chunk = db_limit(limit)?;
+    // Filtering happens in Rust on purpose: a regex in this statement would be
+    // evaluated for every failed row before `limit` applies, so a run with no
+    // retryable row left would scan its whole failed set on every call.
     let rows = conn
         .query(
             "select task_id, record_json from transfer_tasks
               where job_id = $1 and run_id = $2 and state = $3
                 and task_id > $4
-                and record_json ~ '\"loaded_size\"[[:space:]]*:[[:space:]]*[0-9]*[1-9]'
               order by task_id asc
               limit $5",
             &[

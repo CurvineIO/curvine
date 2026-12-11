@@ -2051,9 +2051,9 @@ fn postgres_retry_paths_tolerate_corrupt_failed_records() {
     corrupt.state = TransferTaskState::Failed;
     corrupt.updated_at = now;
     insert_task_row(&mut client, &corrupt);
-    // Truncated JSON, not `not json`: it has to pass the `loaded_size` SQL
-    // prefilter so the bulk requeue reaches the serde failure branch instead
-    // of the row being dropped in Postgres before Rust sees it.
+    // Truncated JSON: the page scan lists it, and the bulk requeue reaches the
+    // serde failure branch and skips the row with a warning instead of
+    // aborting the tick.
     client
         .execute(
             "update transfer_tasks set record_json = '{\"progress\":{\"loaded_size\":10},'
@@ -2123,4 +2123,79 @@ fn postgres_retry_paths_tolerate_corrupt_failed_records() {
     let outcome = store.task_outcome(&job.job_id, job.run_id).unwrap();
     assert_eq!(outcome.completed, 0);
     assert_eq!(outcome.failed, 1, "only the corrupt row is still failed");
+}
+
+/// A failed set where no row can be retried must still be consumed one bounded
+/// keyset page per call: the cursor advances across every examined row, so
+/// each tick reads at most `limit` failed records instead of re-scanning the
+/// whole set when a zero-result page cannot finalize the scan.
+#[test]
+fn postgres_retry_scan_pages_through_zero_progress_failures() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!(
+            "CURVINE_TRANSFER_POSTGRES_URL is not set; skipping PostgreSQL zero-progress page test"
+        );
+        return;
+    };
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        curvine_runtime::common::LocalTime::mills()
+    );
+    let job = transfer_job(&suffix, &format!("/postgres-retry-zero-progress/{suffix}"));
+    let store = PostgresTransferStore::open(&url).unwrap();
+    store
+        .create_or_get_by_request_id_checked(job.clone())
+        .unwrap();
+    let now = curvine_runtime::common::LocalTime::mills() as i64;
+    let lease = store
+        .acquire_runnable_transfer("postgres-store-test", 60_000, now, 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.job_id, job.job_id);
+
+    let mut client = admin_client(&url).unwrap();
+    for task_id in ["t-zero-1", "t-zero-2", "t-zero-3", "t-zero-4"] {
+        let mut task = transfer_task(&job);
+        task.task_id = task_id.to_string();
+        task.state = TransferTaskState::Failed;
+        task.updated_at = now;
+        insert_task_row(&mut client, &task);
+    }
+
+    let requeue = |after_task_id: &str| {
+        store
+            .requeue_failed_tasks_with_progress(
+                &job.job_id,
+                job.run_id,
+                &lease.owner,
+                lease.lease_epoch,
+                3,
+                now,
+                after_task_id,
+                2,
+            )
+            .unwrap()
+    };
+
+    // Two rows per call; none of them is retryable (loaded_size = 0), but
+    // each page still reports the last row it examined, so a full page of
+    // unreachable candidates cannot stall the scan on its first chunk.
+    let page = requeue("");
+    assert_eq!(page.requeued, 0);
+    assert_eq!(page.resume_after.as_deref(), Some("t-zero-2"));
+    let page = requeue(page.resume_after.as_deref().unwrap());
+    assert_eq!(page.requeued, 0);
+    assert_eq!(page.resume_after.as_deref(), Some("t-zero-4"));
+    let page = requeue(page.resume_after.as_deref().unwrap());
+    assert_eq!(page.requeued, 0);
+    assert_eq!(
+        page.resume_after, None,
+        "an exhausted scan is distinguishable from a full page"
+    );
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap().failed,
+        4,
+        "zero-progress failures stay failed when the scan cannot retry them"
+    );
 }
