@@ -1423,8 +1423,35 @@ impl OpendalFileSystem {
         }
         match conf.get(curvine_ufs_api::S3Conf::ENDPOINT) {
             None => true,
-            Some(endpoint) => endpoint.contains("amazonaws.com"),
+            Some(endpoint) => Self::is_aws_host(endpoint),
         }
+    }
+
+    /// Match the endpoint's host against AWS's domain, exactly.
+    ///
+    /// A substring test also accepts a look-alike such as
+    /// `https://s3.amazonaws.com.cdn.example`; this gate exists because a
+    /// silently ignored `If-None-Match: *` empties an existing object, so a
+    /// look-alike must keep the probe.
+    fn is_aws_host(endpoint: &str) -> bool {
+        // Hosts are case-insensitive, and so is the scheme in practice.
+        let endpoint = endpoint.to_ascii_lowercase();
+        let authority = endpoint
+            .split_once("://")
+            .map_or(endpoint.as_str(), |(_, rest)| rest)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        let host_port = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        // An IPv6 literal (`[::1]:9000`) is never an AWS host.
+        if host_port.starts_with('[') {
+            return false;
+        }
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        let host = host.trim_end_matches('.');
+        host == "amazonaws.com" || host.ends_with(".amazonaws.com")
     }
 }
 
@@ -1496,13 +1523,17 @@ async fn apply_create_plan(
             let created = if conditional {
                 put_empty_object_if_absent(operator, timeout, path, object_path).await?
             } else {
-                let exists = match operator.stat(object_path).await {
-                    Ok(_) => true,
-                    Err(e) if e.kind() == ErrorKind::NotFound => false,
-                    Err(e) => {
-                        return Err(opendal_error("Failed to stat", path.full_path(), e));
+                // Runs from `complete()` inside RELEASE, which holds the
+                // per-path lock: a stalled HEAD must fail within
+                // `opendal.operation_timeout` like every other probe here.
+                let exists = with_deadline(timeout, "create", object_path, async {
+                    match operator.stat(object_path).await {
+                        Ok(_) => Ok(true),
+                        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+                        Err(e) => Err(opendal_error("Failed to stat", path.full_path(), e)),
                     }
-                };
+                })
+                .await?;
                 if !exists {
                     put_empty_object(operator, timeout, path, object_path).await?;
                 }
@@ -2558,6 +2589,41 @@ mod native_s3_tests {
             &conf(Some("https://minio.example:9000"))
         ));
         assert!(!OpendalFileSystem::is_native_s3("oss", &conf(None)));
+    }
+
+    /// The host has to be AWS's domain, not merely contain it: a look-alike
+    /// served by another operator would get the conditional create and lose an
+    /// existing object if the precondition is ignored.
+    #[test]
+    fn aws_look_alike_hosts_keep_the_probe() {
+        for endpoint in [
+            "https://s3.amazonaws.com.cdn.example",
+            "https://amazonaws.com.example",
+            "https://notamazonaws.com",
+            "http://127.0.0.1:9000",
+        ] {
+            assert!(
+                !OpendalFileSystem::is_native_s3("s3", &conf(Some(endpoint))),
+                "{endpoint} is not AWS"
+            );
+        }
+    }
+
+    /// A real AWS host is accepted however it is spelled.
+    #[test]
+    fn aws_host_forms_use_conditional_create() {
+        for endpoint in [
+            "HTTPS://S3.US-WEST-2.AMAZONAWS.COM",
+            "https://s3.us-west-2.amazonaws.com:443",
+            "https://s3.us-west-2.amazonaws.com/",
+            "https://amazonaws.com",
+            "https://user:pass@s3.amazonaws.com",
+        ] {
+            assert!(
+                OpendalFileSystem::is_native_s3("s3", &conf(Some(endpoint))),
+                "{endpoint} is AWS"
+            );
+        }
     }
 }
 
