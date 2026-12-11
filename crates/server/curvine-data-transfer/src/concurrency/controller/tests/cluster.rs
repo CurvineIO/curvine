@@ -61,6 +61,7 @@ struct Worker {
     id: u32,
     seq: u64,
     quota: i64,
+    quota_streams: i64,
     /// The controller that answered the worker last.
     controller: String,
     running: Vec<Task>,
@@ -92,6 +93,8 @@ pub(super) struct Window {
     pub(super) cuts: u64,
     /// [`UNLIMITED_STREAMS`] when no cap is in force.
     pub(super) connection_cap: i64,
+    /// Requests retried so far.
+    pub(super) retried: u64,
 }
 
 pub(super) struct Cluster {
@@ -126,6 +129,7 @@ impl Cluster {
                 id,
                 seq: 0,
                 quota,
+                quota_streams: UNLIMITED_STREAMS,
                 controller: granted_by.to_string(),
                 running: Vec::new(),
                 queued: 0,
@@ -253,6 +257,7 @@ impl Cluster {
                 now,
             );
             worker.quota = grant.quota_bytes;
+            worker.quota_streams = grant.quota_streams;
             worker.controller = grant.controller_id;
             worker.peak = used;
             worker.changed = false;
@@ -303,6 +308,7 @@ impl Cluster {
                     phase: snapshot.phase,
                     cuts: snapshot.congestion_cuts,
                     connection_cap: snapshot.connection_cap,
+                    retried: snapshot.congestion_errors,
                 }
             })
             .collect()
@@ -326,9 +332,15 @@ impl Worker {
     /// on any quota at all when nothing is running.
     fn admit(&mut self, shape: Shape, random: &mut u64) {
         let price = shape.task_price.bytes;
-        while self.queued > 0 && self.quota > 0 {
+        let streams = shape.task_price.streams;
+        while self.queued > 0 && self.quota > 0 && self.quota_streams != 0 {
             let used = self.running.len() as i64 * price;
             if used + price.min(self.quota) > self.quota {
+                break;
+            }
+            let limit = self.quota_streams;
+            let held = self.running.len() as i64 * streams;
+            if limit != UNLIMITED_STREAMS && held + streams.min(limit) > limit {
                 break;
             }
             self.queued -= 1;

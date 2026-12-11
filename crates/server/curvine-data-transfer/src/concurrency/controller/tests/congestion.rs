@@ -97,13 +97,31 @@ fn retried_requests_of_a_minute_ago_are_not_counted() {
     let mut worker = Driver::new(t0);
     worker.run(&controller, 1, 0, slow);
     worker.retry(9);
-    // The sample that holds them ends a minute after the controller started.
-    worker.run(&controller, 6, 0, slow);
+    // The sample that holds them ends a minute after the controller
+    // started, one check before the next nine are seen.
+    worker.run(&controller, 5, 0, slow);
     worker.retry(9);
     let now = worker.run(&controller, 1, 0, slow);
     assert_eq!(controller.snapshot(now).congestion_cuts, 0);
 
     // The tenth of one minute is a rate: of the few requests made, most.
+    worker.retry(1);
+    let now = worker.run(&controller, 1, 0, slow);
+    assert_eq!(controller.snapshot(now).congestion_cuts, 1);
+}
+
+/// Within that minute they are: the tenth comes forty seconds after the
+/// nine.
+#[test]
+fn retried_requests_of_half_a_minute_ago_are_counted() {
+    let slow = |_: i64| 8 * MIB;
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c1", t0);
+    controller.sync(usage(1, 1), t0);
+    let mut worker = Driver::new(t0);
+    worker.run(&controller, 1, 0, slow);
+    worker.retry(9);
+    worker.run(&controller, 4, 0, slow);
     worker.retry(1);
     let now = worker.run(&controller, 1, 0, slow);
     assert_eq!(controller.snapshot(now).congestion_cuts, 1);
@@ -174,5 +192,74 @@ fn a_cut_leaves_the_connections_that_the_low_end_of_the_range_holds() {
     let snapshot = controller.snapshot(now);
     assert_eq!(snapshot.congestion_cuts, 1);
     assert_eq!(snapshot.target_bytes, 256 * MIB);
-    assert_eq!(snapshot.connection_cap, 64);
+    // The connections of the three tasks, which are what is in flight.
+    assert_eq!(snapshot.connection_cap, 60);
+    // Nothing was cut, and the ramp that the controller started with is
+    // not over for it.
+    assert_eq!(snapshot.phase, "startup");
+}
+
+/// A low end of 2 GiB, raised to skip the climb, and objects of 1 MiB: 300
+/// of them in flight hold 300 connections where ranged reads of 300 MiB
+/// would hold 75. The byte budget is far from what limits the cluster and
+/// cannot go lower; the connection cap is what a cut has to lower, and it
+/// goes where the cut takes it, not to the 512 that the low end would hold
+/// in ranged reads.
+#[test]
+fn a_cut_lowers_the_connections_of_small_objects_under_a_raised_low_end() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(
+        ControllerConf {
+            min_bytes: 2048 * MIB,
+            ..conf()
+        },
+        "c1",
+        t0,
+    );
+    let report = |seq: u64, errors: u64| WorkerUsage {
+        used_bytes: 300 * MIB,
+        peak_bytes: 300 * MIB,
+        max_task_bytes: MIB,
+        used_streams: 300,
+        max_task_streams: 1,
+        congestion_errors_total: errors,
+        ..usage(1, seq)
+    };
+    controller.sync(report(1, 0), t0);
+    controller.sync(report(2, 40), t0 + Duration::from_secs(1));
+    let now = t0 + Duration::from_secs(2);
+    controller.sync(report(3, 40), now);
+    let snapshot = controller.snapshot(now);
+    assert_eq!(snapshot.congestion_cuts, 1);
+    assert_eq!(snapshot.target_bytes, 2048 * MIB);
+    assert_eq!(snapshot.connection_cap, 150);
+}
+
+/// Forty requests are retried while the ramp has just begun at the low
+/// end. The cut takes nothing away, and the ramp goes on: the window that
+/// the cut fell into is measured again from the cut, which costs a step of
+/// the ramp at most, where a hold and a return to steady state would cost
+/// the climb.
+#[test]
+fn a_cut_at_the_low_end_leaves_the_ramp_to_go_on() {
+    let open = |target: i64| target / 4;
+    let ramp = |retried: u64| {
+        let t0 = Instant::now();
+        let controller = ConcurrencyController::new(conf(), "c1", t0);
+        controller.sync(usage(1, 1), t0);
+        let mut worker = Driver::new(t0);
+        worker.retry(retried);
+        let now = worker.run(&controller, 6, 0, open);
+        let snapshot = controller.snapshot(now);
+        (snapshot.congestion_cuts, snapshot.target_bytes)
+    };
+    let (cuts, budget) = ramp(40);
+    assert_eq!(cuts, 1);
+    let (_, undisturbed) = ramp(0);
+    assert!(
+        budget * 3 >= undisturbed * 2,
+        "{} MiB after six windows, {} without the cut",
+        budget / MIB,
+        undisturbed / MIB
+    );
 }

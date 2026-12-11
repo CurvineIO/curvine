@@ -127,30 +127,65 @@ fn a_restart_on_an_idle_cluster_gets_to_the_bandwidth_cap_and_not_past_it() {
     );
 }
 
-/// Most requests of the three tasks at the low end fail at once: a
-/// congestion cut. The budget cannot go below the low end and the
-/// connection cap stays at what that budget holds. From there on the cap
-/// goes where the probe takes the budget, and is not what the cluster
-/// waits for on the way to the egress.
+/// Most requests of the three tasks at the low end fail at once, in the
+/// second window after a start: a congestion cut. The budget cannot go
+/// below the low end and the connection cap stays at what its tasks hold.
+/// Nothing was taken away, so the ramp goes on, the cap goes where the
+/// ramp takes the budget, and the egress is full as soon as without.
 #[test]
-fn a_congestion_cut_at_the_low_end_does_not_cap_the_climb() {
+fn a_congestion_cut_at_the_low_end_does_not_stop_the_climb() {
     let mut cluster = Cluster::new(wide_open(), large_cluster());
     let mut windows = cluster.run(1);
     cluster.retry_requests(40);
-    windows.extend(cluster.run(39));
+    windows.extend(cluster.run(15));
     assert_eq!(windows.last().unwrap().cuts, 1, "{}", trace(&windows));
-    let starved = first(&windows, |window| {
-        window.connection_cap < window.target / (4 * MIB)
-    });
-    assert!(
-        starved.is_none(),
-        "in window {starved:?} the budget held more connections than the cap\n{}",
-        trace(&windows)
-    );
     let arrives = first(&windows, |window| window.goodput >= NEARLY);
     assert!(
-        arrives.is_some_and(|window| window <= 40),
+        arrives.is_some_and(|window| window <= 14),
         "the egress was full in window {arrives:?}\n{}",
+        trace(&windows)
+    );
+}
+
+/// Objects of 1 MiB, a connection and a second each, behind a store that
+/// retries requests beyond 300 connections, under a low end of 2 GiB. In
+/// bytes the budget is never what limits the cluster. The connection cap
+/// is, once the first cuts have brought it under what the store takes, and
+/// it stays there: no window holds many more connections than the store
+/// takes, and requests are retried when the cap comes back up to it, not
+/// all the time.
+#[test]
+fn a_raised_low_end_leaves_the_connections_of_small_objects_to_cut() {
+    let conf = ControllerConf {
+        min_bytes: 2048 * MIB,
+        ..conf()
+    };
+    let shape = Shape {
+        workers: 8,
+        task_price: TaskPrice {
+            bytes: MIB,
+            streams: 1,
+        },
+        task_len: MIB,
+        task_rate: MIB,
+        worker_rate: 400 * MIB,
+        link_rate: 1000 * MIB,
+        noise_percent: 0,
+        retries_above: Some(300),
+        task_noise_percent: 0,
+    };
+    let windows = Cluster::new(conf, shape).run(16);
+    let settled = &windows[4..];
+    let most = settled.iter().map(|window| window.running).max().unwrap();
+    assert!(
+        most <= 400,
+        "{most} connections for a store that takes 300\n{}",
+        trace(&windows)
+    );
+    let retried = windows[15].retried - windows[4].retried;
+    assert!(
+        retried <= 1500,
+        "{retried} requests were retried in 110 seconds\n{}",
         trace(&windows)
     );
 }
