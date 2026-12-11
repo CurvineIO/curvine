@@ -30,7 +30,6 @@ use futures::StreamExt;
 use opendal::services::*;
 use opendal::{
     layers::{LoggingLayer, RetryLayer, TimeoutLayer},
-    raw::HttpClient,
     ErrorKind, Metadata, Operator,
 };
 use std::collections::HashMap;
@@ -38,6 +37,7 @@ use std::pin::Pin;
 use std::time::Duration;
 use tokio::time::error::Elapsed;
 
+#[cfg(feature = "opendal-s3")]
 mod data_plane;
 
 fn storage_error(
@@ -150,6 +150,50 @@ mod s3_settings_tests {
 
         assert!(!settings.force_path_style);
         assert!(settings.disable_list_objects_v2);
+    }
+
+    #[test]
+    fn object_key_prefix_follows_the_endpoint_path_and_the_addressing_style() {
+        // (endpoint, s3.force.path.style, prefix in front of the key of bucket `bkt`)
+        for (endpoint, path_style, expected) in [
+            ("http://s3.example.com", "true", "/bkt/"),
+            ("http://s3.example.com/", "true", "/bkt/"),
+            ("http://s3.example.com", "false", "/"),
+            (
+                "https://origin.example.com/gateway",
+                "true",
+                "/gateway/bkt/",
+            ),
+            (
+                "https://origin.example.com/gateway/",
+                "true",
+                "/gateway/bkt/",
+            ),
+            ("https://origin.example.com/gateway", "false", "/gateway/"),
+            ("https://origin.example.com/a/b", "false", "/a/b/"),
+            // OpenDAL assumes https when the endpoint has no scheme.
+            ("origin.example.com/gateway", "true", "/gateway/bkt/"),
+        ] {
+            let settings = S3OperatorSettings::from_conf(&config(&[
+                ("s3.endpoint_url", endpoint),
+                ("s3.force.path.style", path_style),
+                ("s3.credentials.access", "access-key"),
+                ("s3.credentials.secret", "secret-key"),
+            ]))
+            .unwrap();
+            assert_eq!(
+                settings.object_key_prefix("bkt").unwrap(),
+                expected,
+                "{endpoint} path_style={path_style}"
+            );
+        }
+
+        // No endpoint: the default one has no base path.
+        let settings = S3OperatorSettings {
+            force_path_style: true,
+            ..Default::default()
+        };
+        assert_eq!(settings.object_key_prefix("bkt").unwrap(), "/bkt/");
     }
 
     #[test]
@@ -320,6 +364,37 @@ impl S3OperatorSettings {
         }
 
         builder
+    }
+
+    /// The path an object request carries in front of the object key.
+    ///
+    /// OpenDAL builds a request URL as `<endpoint>[/<bucket>]/<key>`: the endpoint keeps its own
+    /// base path, and the bucket follows it for path-style addressing (it moves into the host
+    /// otherwise). The data plane strips this prefix to address the key, so it is derived from
+    /// the same resolved settings the operator is built from.
+    pub(crate) fn object_key_prefix(&self, bucket: &str) -> FsResult<String> {
+        let mut prefix = match &self.endpoint {
+            None => String::new(),
+            Some(endpoint) => {
+                // Same normalization as the S3 builder: https when the scheme is missing, no
+                // trailing slash.
+                let endpoint = if endpoint.starts_with("http") {
+                    endpoint.clone()
+                } else {
+                    format!("https://{endpoint}")
+                };
+                let url = url::Url::parse(&endpoint).map_err(|err| {
+                    FsError::common(format!("s3.endpoint_url is not a valid URL: {}", err))
+                })?;
+                url.path().trim_end_matches('/').to_string()
+            }
+        };
+        if self.force_path_style {
+            prefix.push('/');
+            prefix.push_str(bucket);
+        }
+        prefix.push('/');
+        Ok(prefix)
     }
 }
 
@@ -859,48 +934,42 @@ impl OpendalFileSystem {
     fn data_endpoint(
         scheme: &str,
         conf: &HashMap<String, String>,
-    ) -> FsResult<Option<(curvine_ufs_api::DataEndpoint, bool)>> {
+    ) -> FsResult<Option<curvine_ufs_api::DataEndpoint>> {
         let endpoint = curvine_ufs_api::DataEndpoint::from_properties(conf).map_err(|err| {
             FsError::common(format!("Invalid data endpoint configuration: {}", err))
         })?;
-        let Some(endpoint) = endpoint else {
-            return Ok(None);
-        };
-
-        if !matches!(scheme, "s3" | "s3a") {
+        if endpoint.is_some() && !matches!(scheme, "s3" | "s3a") {
             return Err(FsError::unsupported(format!(
                 "{} is only supported for s3:// and s3a:// mounts, not {}://",
                 curvine_ufs_api::URL,
                 scheme
             )));
         }
-
-        // Path-style S3 keeps the bucket in the path; virtual-host style puts it in the host.
-        let bucket_in_path = conf
-            .get("s3.force.path.style")
-            .map(|value| value.eq_ignore_ascii_case("true"))
-            .unwrap_or(true);
-
-        Ok(Some((endpoint, bucket_in_path)))
+        Ok(endpoint)
     }
 
-    /// Install the data plane on the operator that serves object reads.
-    fn with_data_endpoint(
-        op: Operator,
+    /// The accessor object reads use when the mount configures a data endpoint: a second S3
+    /// operator whose HTTP client rewrites object `GET`s.
+    #[cfg(feature = "opendal-s3")]
+    fn data_plane_operator(
+        scheme: &str,
+        bucket: &str,
+        conf: &HashMap<String, String>,
         endpoint: curvine_ufs_api::DataEndpoint,
-        bucket_in_path: String,
-    ) -> Operator {
+    ) -> FsResult<Operator> {
+        // Resolved by the settings the operator itself is built from, so the prefix the rewrite
+        // strips cannot disagree with the addressing style the backend uses.
+        let key_prefix = S3OperatorSettings::from_conf(conf)?.object_key_prefix(bucket)?;
+        let op = Self::create_operator(scheme, bucket, conf)?;
         // `update_http_client` is the only hook that hands over the client the backend is already
         // using (`HttpClientLayer` would replace it, and the wrapper has to delegate to it).
         #[allow(deprecated)]
         op.update_http_client(|client| {
-            HttpClient::with(data_plane::DataPlaneHttp::new(
-                client,
-                endpoint.clone(),
-                bucket_in_path.clone(),
+            opendal::raw::HttpClient::with(data_plane::DataPlaneHttp::new(
+                client, endpoint, key_prefix,
             ))
         });
-        op
+        Ok(op)
     }
 
     /// Build the operator for `scheme`.
@@ -1102,17 +1171,17 @@ impl OpendalFileSystem {
         // be mixed into a write.
         let read_operator = match Self::data_endpoint(scheme, &conf)? {
             None => operator.clone(),
-            Some((endpoint, bucket_in_path)) => {
-                let bucket_in_path = if bucket_in_path {
-                    bucket_or_container.clone()
-                } else {
-                    String::new()
-                };
-                Self::with_data_endpoint(
-                    Self::create_operator(scheme, &bucket_or_container, &conf)?,
-                    endpoint,
-                    bucket_in_path,
-                )
+            #[cfg(feature = "opendal-s3")]
+            Some(endpoint) => {
+                Self::data_plane_operator(scheme, &bucket_or_container, &conf, endpoint)?
+            }
+            // Unreachable in practice: without the S3 backend no `s3://` operator was built above.
+            #[cfg(not(feature = "opendal-s3"))]
+            Some(_) => {
+                return Err(FsError::unsupported(format!(
+                    "{} requires the S3 backend",
+                    curvine_ufs_api::URL
+                )))
             }
         };
 

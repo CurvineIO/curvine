@@ -21,6 +21,7 @@ log = { workspace = true }
 fastrand = { workspace = true }
 url = { workspace = true }
 base64 = "0.22"
+http = "1"
 rsa = { version = "0.9", features = ["pem", "getrandom"] }
 sha1 = { version = "0.10", features = ["oid"] }
 

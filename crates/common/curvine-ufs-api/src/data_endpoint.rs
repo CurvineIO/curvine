@@ -47,8 +47,9 @@
 //!
 //! Only object `GET`s are rewritten. Listings are `GET`s with a query (`?list-type=2`, `?prefix=`,
 //! …) and stay on the control plane, as do `HEAD`, `PUT`, multipart and `DELETE`, so the data
-//! plane only has to serve `GET /<key>`. The response is passed back to OpenDAL unchanged, so
-//! range reads, retries, timeouts and error mapping behave exactly as they do against the origin.
+//! plane only has to serve `GET /<key>`. The response is passed back to OpenDAL, so retries,
+//! timeouts and error mapping behave exactly as they do against the origin; the adapter only
+//! checks that a ranged read was answered with the range it asked for.
 //!
 //! | Property | Default | Meaning |
 //! | --- | --- | --- |
@@ -59,12 +60,24 @@
 //! | [`CLOUDFRONT_KEY_PAIR_ID`] / [`CLOUDFRONT_PRIVATE_KEY`] | — | CloudFront key pair ID and PEM key (PKCS#1 or PKCS#8; `\n` escapes accepted). |
 //! | [`CLOUDFRONT_EXPIRE_SECONDS`] | `3600` | Lifetime of a generated signed URL. |
 //!
-//! Every key is validated when the mount is created: an unknown `ufs.data_endpoint.*` key, a
-//! signer without its keys, or `cloudfront` without `object` fails the mount instead of silently
-//! leaving reads on the primary endpoint.
+//! Every key is validated when the mount is created, so a configuration that could not serve a
+//! read fails the mount instead of failing (or silently misrouting) every read later:
+//!
+//! * an unknown `ufs.data_endpoint.*` key, a signer without its keys, `cloudfront` without
+//!   `object`;
+//! * a [`URL`] that carries credentials (`user:password@`): they would not be sent, use
+//!   [`HEADER_PREFIX`]`authorization`;
+//! * with `proxy`, a [`URL`] with a path or any [`QUERY_PREFIX`] key: proxy mode forwards the
+//!   origin request unchanged, and either one would alter the path or query its signature covers;
+//! * a [`HEADER_PREFIX`] key that is not a valid HTTP header name, or whose value is not a valid
+//!   header value (CR/LF and other control characters);
+//! * with `cloudfront`, a plain `http` [`URL`] (a signed URL is a bearer credential; loopback
+//!   hosts are exempt) or a [`CLOUDFRONT_EXPIRE_SECONDS`] above
+//!   [`MAX_CLOUDFRONT_EXPIRE_SECONDS`].
 
 use crate::curvine_core_error::{err_box, CommonResult};
 use base64::Engine;
+use http::header::{HeaderName, HeaderValue};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1v15::SigningKey;
 use rsa::pkcs8::DecodePrivateKey;
@@ -92,6 +105,10 @@ pub const CLOUDFRONT_KEY_PAIR_ID: &str = "ufs.data_endpoint.cloudfront.key_pair_
 pub const CLOUDFRONT_PRIVATE_KEY: &str = "ufs.data_endpoint.cloudfront.private_key";
 pub const CLOUDFRONT_EXPIRE_SECONDS: &str = "ufs.data_endpoint.cloudfront.expire_seconds";
 pub const DEFAULT_CLOUDFRONT_EXPIRE_SECONDS: u64 = 3600;
+/// Longest accepted signed-URL lifetime: `2^31 - 1` seconds, about 68 years. Anything larger is a
+/// mistake (milliseconds, a pasted token), and the bound keeps `now + expire_seconds` from
+/// overflowing when a URL is signed.
+pub const MAX_CLOUDFRONT_EXPIRE_SECONDS: u64 = i32::MAX as u64;
 
 /// How many signed URLs are kept for reuse. A retry of the same object (and a second reader of it)
 /// hits the cache instead of paying another RSA signature.
@@ -102,7 +119,9 @@ const SIGNATURE_CACHE_LIMIT: usize = 4096;
 pub enum DataEndpointMode {
     /// Keep the request path and query the mount would have sent to its primary endpoint, and
     /// only swap scheme/host. Use it for a proxy that understands the origin's path layout and
-    /// authenticates like the origin (the origin signature is preserved).
+    /// authenticates like the origin (the origin signature is preserved). Because that signature
+    /// covers the path and the query, the data endpoint must be a bare `scheme://host[:port]` and
+    /// `ufs.data_endpoint.query.*` is rejected in this mode.
     #[default]
     Proxy,
     /// Address the object at the root of the data endpoint: `<data_endpoint>/<key>`. Required when
@@ -159,8 +178,9 @@ impl DataEndpointSigner {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataPlaneRequest {
     pub url: String,
-    /// Headers configured through `ufs.data_endpoint.header.*`.
-    pub headers: Vec<(String, String)>,
+    /// Headers configured through `ufs.data_endpoint.header.*`, validated when the mount was
+    /// parsed.
+    pub headers: Vec<(HeaderName, HeaderValue)>,
     /// The origin request was signed for the primary endpoint; its `Authorization` and `x-amz-*`
     /// headers describe that host, not this one, and must be dropped.
     pub drop_origin_headers: bool,
@@ -171,7 +191,7 @@ pub struct DataPlaneRequest {
 pub struct DataEndpoint {
     url: Url,
     mode: DataEndpointMode,
-    headers: Vec<(String, String)>,
+    headers: Vec<(HeaderName, HeaderValue)>,
     query: Vec<(String, String)>,
     signer: Option<CloudFrontSigner>,
 }
@@ -225,6 +245,16 @@ impl DataEndpoint {
                 QUERY_PREFIX
             );
         }
+        // Only the host and port of the URL are used to address a read, so credentials in it
+        // would be dropped and every read would leave unauthenticated. The value is not echoed.
+        if !url.username().is_empty() || url.password().is_some() {
+            return err_box!(
+                "{} must not carry credentials (user:password@): they are not sent with a read; \
+                 use {}authorization instead",
+                URL,
+                HEADER_PREFIX
+            );
+        }
 
         let mode = match properties.get(MODE).filter(|v| !v.trim().is_empty()) {
             Some(value) => DataEndpointMode::parse(value)?,
@@ -241,6 +271,44 @@ impl DataEndpoint {
                  root of the data endpoint",
                 SIGN,
                 MODE
+            );
+        }
+        if mode == DataEndpointMode::Proxy {
+            // Proxy mode forwards the origin request as signed: its path and query are covered by
+            // the origin signature, so nothing may be prepended or appended to them.
+            if !base_path(&url).is_empty() {
+                return err_box!(
+                    "{} must not carry a path when {} = proxy (got '{}'): the origin request \
+                     path is forwarded unchanged; a path prefix is only applied when {} = object",
+                    URL,
+                    MODE,
+                    url.path(),
+                    MODE
+                );
+            }
+            if let Some(key) = properties
+                .keys()
+                .filter(|key| key.starts_with(QUERY_PREFIX))
+                .min()
+            {
+                return err_box!(
+                    "{:?} is only supported when {} = object: proxy mode forwards the \
+                     origin-signed request, and an added query parameter invalidates that \
+                     signature",
+                    key,
+                    MODE
+                );
+            }
+        }
+        if signer_kind == DataEndpointSigner::CloudFront
+            && url.scheme() != "https"
+            && !is_loopback(&url)
+        {
+            return err_box!(
+                "{} = cloudfront requires an https {}: a signed URL is a bearer credential and \
+                 must not travel in clear text",
+                SIGN,
+                URL
             );
         }
         let signer = match signer_kind {
@@ -262,7 +330,7 @@ impl DataEndpoint {
         Ok(Some(Self {
             url,
             mode,
-            headers: prefixed_pairs(properties, HEADER_PREFIX),
+            headers: static_headers(properties)?,
             query: prefixed_pairs(properties, QUERY_PREFIX),
             signer,
         }))
@@ -281,26 +349,25 @@ impl DataEndpoint {
 
     /// Rewrite the object `GET` the mount would have issued against its primary endpoint.
     ///
-    /// `origin_url` is that absolute URL. `bucket_in_path` is the mount's bucket when the backend
-    /// puts it in the path (path-style S3), and `""` when it lives in the host (virtual-host
-    /// style); it is only used to strip `/<bucket>` in [`DataEndpointMode::Object`].
-    pub fn rewrite(
-        &self,
-        origin_url: &str,
-        bucket_in_path: &str,
-    ) -> CommonResult<DataPlaneRequest> {
+    /// `origin_url` is that absolute URL. `key_prefix` is the path such a request carries in
+    /// front of the object key: the base path of the origin endpoint, if it has one, followed by
+    /// `/<bucket>/` for path-style addressing or `/` when the bucket lives in the host. It is only
+    /// used to find the key in [`DataEndpointMode::Object`].
+    pub fn rewrite(&self, origin_url: &str, key_prefix: &str) -> CommonResult<DataPlaneRequest> {
         let origin = Url::parse(origin_url).map_err(|_| {
             format!("cannot rewrite an invalid URL for the data endpoint: {origin_url}")
         })?;
 
-        let base = self.url.path().trim_end_matches('/');
+        // `from_properties` guarantees an empty base path and no static query in proxy mode, so
+        // the origin path and query pass through untouched there.
+        let base = base_path(&self.url);
         let (path, query) = match self.mode {
             DataEndpointMode::Proxy => (
                 origin.path().to_string(),
                 origin.query().map(str::to_string),
             ),
             DataEndpointMode::Object => {
-                let key = object_key(origin.path(), bucket_in_path)?;
+                let key = object_key(origin.path(), key_prefix)?;
                 (format!("/{key}"), None)
             }
         };
@@ -383,21 +450,32 @@ fn is_open_ended_key(key: &str) -> bool {
     })
 }
 
-/// The percent-encoded object key of `origin_path`, without the bucket segment.
-fn object_key<'a>(origin_path: &'a str, bucket_in_path: &str) -> CommonResult<&'a str> {
-    let path = origin_path.trim_start_matches('/');
-    if bucket_in_path.is_empty() {
-        return Ok(path);
-    }
-
-    match origin_path.strip_prefix(&format!("/{bucket_in_path}/")) {
+/// The percent-encoded object key of `origin_path`: whatever follows `key_prefix`.
+fn object_key<'a>(origin_path: &'a str, key_prefix: &str) -> CommonResult<&'a str> {
+    match origin_path.strip_prefix(key_prefix) {
         Some(key) => Ok(key),
         None => err_box!(
-            "cannot address object '{}' at the data endpoint root: the path does not start with \
-             /{}/ though the mount is path-style",
+            "cannot address object '{}' at the data endpoint root: the request path does not \
+             start with '{}', the prefix the mount's endpoint and addressing style put in front \
+             of an object key",
             origin_path,
-            bucket_in_path
+            key_prefix
         ),
+    }
+}
+
+/// The path of the data endpoint URL without its trailing slashes; empty for a bare host.
+fn base_path(url: &Url) -> &str {
+    url.path().trim_end_matches('/')
+}
+
+/// True when `url` names this host, where a clear-text request never reaches a network.
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+        None => false,
     }
 }
 
@@ -433,6 +511,38 @@ fn prefixed_pairs(properties: &HashMap<String, String>, prefix: &str) -> Vec<(St
     pairs
 }
 
+/// The `ufs.data_endpoint.header.*` pairs as HTTP headers.
+///
+/// A name or value HTTP cannot carry is rejected here, at mount time, instead of failing every
+/// read. Values are not echoed in the error (and are marked sensitive): they may be credentials.
+fn static_headers(
+    properties: &HashMap<String, String>,
+) -> CommonResult<Vec<(HeaderName, HeaderValue)>> {
+    let mut headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
+    for (name, value) in prefixed_pairs(properties, HEADER_PREFIX) {
+        let key = format!("{HEADER_PREFIX}{name}");
+        let header = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| format!("{key:?} does not name a valid HTTP header"))?;
+        let mut value = HeaderValue::from_str(&value).map_err(|_| {
+            format!(
+                "the value of {key:?} is not a valid HTTP header value: control characters such \
+                 as CR and LF are not allowed"
+            )
+        })?;
+        value.set_sensitive(true);
+        // Header names are case-insensitive, property keys are not.
+        if headers.iter().any(|(seen, _)| *seen == header) {
+            return err_box!(
+                "{:?} sets the header '{}' a second time under another spelling",
+                key,
+                header
+            );
+        }
+        headers.push((header, value));
+    }
+    Ok(headers)
+}
+
 /// CloudFront signed URLs (canned policy).
 ///
 /// The signature is `RSA-SHA1(policy)` where the policy pins the exact URL and an expiry, then
@@ -462,7 +572,13 @@ impl fmt::Debug for CloudFrontSigner {
 
 impl CloudFrontSigner {
     fn from_properties(properties: &HashMap<String, String>) -> CommonResult<Self> {
-        let key_pair_id = required(properties, CLOUDFRONT_KEY_PAIR_ID)?;
+        // The ID is appended to every signed URL, so it is stored in its URL-encoded form.
+        let key_pair_id: String = url::form_urlencoded::byte_serialize(
+            required(properties, CLOUDFRONT_KEY_PAIR_ID)?
+                .trim()
+                .as_bytes(),
+        )
+        .collect();
         let private_key = required(properties, CLOUDFRONT_PRIVATE_KEY)?;
         // Mount properties travel as single-line flags, so an escaped newline is the common shape.
         let private_key = if private_key.contains('\n') {
@@ -491,8 +607,12 @@ impl CloudFrontSigner {
             })?,
             None => DEFAULT_CLOUDFRONT_EXPIRE_SECONDS,
         };
-        if expire_seconds == 0 {
-            return err_box!("{} must be greater than 0", CLOUDFRONT_EXPIRE_SECONDS);
+        if expire_seconds == 0 || expire_seconds > MAX_CLOUDFRONT_EXPIRE_SECONDS {
+            return err_box!(
+                "{} must be between 1 and {} seconds",
+                CLOUDFRONT_EXPIRE_SECONDS,
+                MAX_CLOUDFRONT_EXPIRE_SECONDS
+            );
         }
 
         Ok(Self {
@@ -514,6 +634,7 @@ impl CloudFrontSigner {
         }
 
         // The policy pins the URL being requested, so it must be built from the final URL.
+        // `expire_seconds` is bounded by `MAX_CLOUDFRONT_EXPIRE_SECONDS`, so this cannot overflow.
         let expires = now + self.expire_seconds;
         let policy = cloudfront_policy(url, expires);
         let signature = self.key.sign(policy.as_bytes()).to_vec();
@@ -682,6 +803,7 @@ mod tests {
     fn open_ended_header_and_query_keys_are_accepted() {
         let mut properties = base();
         properties.insert(URL.to_string(), "https://cdn.example.com".to_string());
+        properties.insert(MODE.to_string(), "object".to_string());
         properties.insert(format!("{HEADER_PREFIX}x-anything"), "1".to_string());
         properties.insert(format!("{QUERY_PREFIX}anything"), "2".to_string());
 
@@ -712,7 +834,7 @@ mod tests {
         let request = endpoint
             .rewrite(
                 "https://s3.example.com/datasets/raw_data/a%20b.glb",
-                "datasets",
+                "/datasets/",
             )
             .unwrap();
 
@@ -731,7 +853,7 @@ mod tests {
 
         let endpoint = DataEndpoint::from_properties(&properties).unwrap().unwrap();
         let request = endpoint
-            .rewrite("https://datasets.s3.example.com/raw_data/a.glb", "")
+            .rewrite("https://datasets.s3.example.com/raw_data/a.glb", "/")
             .unwrap();
 
         assert_eq!(request.url, "https://cdn.example.com/raw_data/a.glb");
@@ -750,7 +872,7 @@ mod tests {
         let request = endpoint
             .rewrite(
                 "https://s3.example.com/datasets/raw_data/a.glb?response-content-type=text/plain",
-                "datasets",
+                "/datasets/",
             )
             .unwrap();
 
@@ -760,7 +882,10 @@ mod tests {
         );
         assert_eq!(
             request.headers,
-            vec![("x-cache-tag".to_string(), "datasets".to_string())]
+            vec![(
+                HeaderName::from_static("x-cache-tag"),
+                HeaderValue::from_static("datasets")
+            )]
         );
         assert!(!request.drop_origin_headers);
     }
@@ -774,7 +899,7 @@ mod tests {
 
         let endpoint = DataEndpoint::from_properties(&properties).unwrap().unwrap();
         let request = endpoint
-            .rewrite("https://s3.example.com/bucket/k", "bucket")
+            .rewrite("https://s3.example.com/bucket/k", "/bucket/")
             .unwrap();
 
         assert_eq!(request.url, "https://cdn.example.com/k?token=a+b%26c");
@@ -826,7 +951,7 @@ mod tests {
 
         let endpoint = DataEndpoint::from_properties(&properties).unwrap().unwrap();
         let request = endpoint
-            .rewrite("https://s3.example.com/bucket/raw/a.glb", "bucket")
+            .rewrite("https://s3.example.com/bucket/raw/a.glb", "/bucket/")
             .unwrap();
 
         let (unsigned, query) = request.url.split_once('?').expect("signed query");
@@ -861,23 +986,78 @@ mod tests {
             .expect("the signed URL must verify against the key");
     }
 
-    #[test]
-    fn repeated_reads_reuse_the_signature() {
+    fn cloudfront_properties() -> HashMap<String, String> {
         let mut properties = base();
         properties.insert(URL.to_string(), "https://cdn.example.com".to_string());
         properties.insert(MODE.to_string(), "object".to_string());
         properties.insert(SIGN.to_string(), "cloudfront".to_string());
         properties.insert(CLOUDFRONT_KEY_PAIR_ID.to_string(), "KTEST".to_string());
         properties.insert(CLOUDFRONT_PRIVATE_KEY.to_string(), test_key());
+        properties
+    }
 
-        let endpoint = DataEndpoint::from_properties(&properties).unwrap().unwrap();
+    #[test]
+    fn repeated_reads_reuse_the_signature() {
+        let endpoint = DataEndpoint::from_properties(&cloudfront_properties())
+            .unwrap()
+            .unwrap();
+        let unsigned = "https://cdn.example.com/k";
         let first = endpoint
-            .rewrite("https://s3.example.com/bucket/k", "bucket")
+            .rewrite("https://s3.example.com/bucket/k", "/bucket/")
             .unwrap();
+
+        // RSA PKCS#1 v1.5 is deterministic: two signatures made within the same second are
+        // equal, so comparing URLs cannot tell a cache hit from a second signature. Replace what
+        // the first read stored with a marker and require the second read to return it.
+        let marker = format!("{unsigned}?served-from-the-cache");
+        {
+            let signer = endpoint.signer.as_ref().expect("signer");
+            let mut cache = signer.cache.lock().unwrap();
+            let (_, signed) = cache
+                .entries
+                .get_mut(unsigned)
+                .expect("the first read must store its signed URL");
+            assert_eq!(*signed, first.url);
+            *signed = marker.clone();
+        }
+
         let second = endpoint
-            .rewrite("https://s3.example.com/bucket/k", "bucket")
+            .rewrite("https://s3.example.com/bucket/k", "/bucket/")
             .unwrap();
-        assert_eq!(first.url, second.url);
+        assert_eq!(second.url, marker, "the second read must hit the cache");
+    }
+
+    #[test]
+    fn a_cached_signature_about_to_expire_is_signed_again() {
+        let endpoint = DataEndpoint::from_properties(&cloudfront_properties())
+            .unwrap()
+            .unwrap();
+        let unsigned = "https://cdn.example.com/k";
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        endpoint
+            .signer
+            .as_ref()
+            .expect("signer")
+            .cache
+            .lock()
+            .unwrap()
+            .entries
+            .insert(
+                unsigned.to_string(),
+                (now + 30, format!("{unsigned}?about-to-expire")),
+            );
+
+        let request = endpoint
+            .rewrite("https://s3.example.com/bucket/k", "/bucket/")
+            .unwrap();
+        assert!(
+            request.url.contains("Signature="),
+            "an entry with 30 s left must not be handed out: {}",
+            request.url
+        );
     }
 
     #[test]
@@ -890,21 +1070,341 @@ mod tests {
         properties.insert(CLOUDFRONT_PRIVATE_KEY.to_string(), test_key());
 
         let endpoint = DataEndpoint::from_properties(&properties).unwrap().unwrap();
-        let first = endpoint.rewrite("https://s3.example.com/b/a", "b").unwrap();
-        let second = endpoint.rewrite("https://s3.example.com/b/c", "b").unwrap();
+        let first = endpoint
+            .rewrite("https://s3.example.com/b/a", "/b/")
+            .unwrap();
+        let second = endpoint
+            .rewrite("https://s3.example.com/b/c", "/b/")
+            .unwrap();
         assert_ne!(first.url, second.url);
     }
 
     #[test]
-    fn object_mode_rejects_a_path_without_the_bucket() {
+    fn object_mode_rejects_a_path_outside_the_key_prefix() {
         let mut properties = base();
         properties.insert(URL.to_string(), "https://cdn.example.com".to_string());
         properties.insert(MODE.to_string(), "object".to_string());
 
         let endpoint = DataEndpoint::from_properties(&properties).unwrap().unwrap();
         let err = endpoint
-            .rewrite("https://s3.example.com/other/a.glb", "datasets")
+            .rewrite("https://s3.example.com/other/a.glb", "/datasets/")
             .expect_err("must fail");
-        assert!(err.to_string().contains("datasets"));
+        assert!(err.to_string().contains("/datasets/"));
+    }
+
+    /// `(mode, data endpoint, static query, origin request, key prefix, rewritten URL)`.
+    type RewriteCase = (
+        &'static str,
+        &'static str,
+        Option<(&'static str, &'static str)>,
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+
+    #[test]
+    fn rewrite_addresses_the_object_for_every_mode_and_origin_layout() {
+        const CASES: &[RewriteCase] = &[
+            // proxy: only scheme and authority change, whatever the origin layout.
+            (
+                "proxy",
+                "http://cache.example.com:3128",
+                None,
+                "https://s3.example.com/bucket/a/b.glb",
+                "/bucket/",
+                "http://cache.example.com:3128/bucket/a/b.glb",
+            ),
+            (
+                "proxy",
+                "https://cache.example.com/",
+                None,
+                "https://bucket.s3.example.com/a/b.glb",
+                "/",
+                "https://cache.example.com/a/b.glb",
+            ),
+            (
+                "proxy",
+                "https://cache.example.com",
+                None,
+                "https://origin.example.com/gateway/bucket/a/b.glb",
+                "/gateway/bucket/",
+                "https://cache.example.com/gateway/bucket/a/b.glb",
+            ),
+            // object: the key at the root of the data endpoint, or below its base path.
+            (
+                "object",
+                "https://cdn.example.com",
+                None,
+                "https://s3.example.com/bucket/a/b.glb",
+                "/bucket/",
+                "https://cdn.example.com/a/b.glb",
+            ),
+            (
+                "object",
+                "https://cdn.example.com/base/",
+                None,
+                "https://s3.example.com/bucket/a/b.glb",
+                "/bucket/",
+                "https://cdn.example.com/base/a/b.glb",
+            ),
+            (
+                "object",
+                "https://cdn.example.com",
+                None,
+                "https://bucket.s3.example.com/a/b.glb",
+                "/",
+                "https://cdn.example.com/a/b.glb",
+            ),
+            // An origin endpoint with a base path, path-style and virtual-host style: the base
+            // path is part of the prefix, never of the key.
+            (
+                "object",
+                "https://cdn.example.com",
+                None,
+                "https://origin.example.com/gateway/bucket/a/b.glb",
+                "/gateway/bucket/",
+                "https://cdn.example.com/a/b.glb",
+            ),
+            (
+                "object",
+                "https://cdn.example.com",
+                None,
+                "https://bucket.origin.example.com/gateway/a/b.glb",
+                "/gateway/",
+                "https://cdn.example.com/a/b.glb",
+            ),
+            // A key whose first segment is spelled like the bucket keeps that segment.
+            (
+                "object",
+                "https://cdn.example.com",
+                None,
+                "https://bucket.s3.example.com/bucket/a.glb",
+                "/",
+                "https://cdn.example.com/bucket/a.glb",
+            ),
+            (
+                "object",
+                "https://cdn.example.com/base",
+                Some(("token", "a b&c")),
+                "https://s3.example.com/bucket/k%20v",
+                "/bucket/",
+                "https://cdn.example.com/base/k%20v?token=a+b%26c",
+            ),
+        ];
+
+        for (mode, data_endpoint, query, origin, key_prefix, expected) in CASES {
+            let mut properties = base();
+            properties.insert(URL.to_string(), data_endpoint.to_string());
+            properties.insert(MODE.to_string(), mode.to_string());
+            if let Some((name, value)) = query {
+                properties.insert(format!("{QUERY_PREFIX}{name}"), value.to_string());
+            }
+
+            let endpoint = DataEndpoint::from_properties(&properties)
+                .unwrap_or_else(|err| panic!("{mode} {data_endpoint}: {err}"))
+                .unwrap();
+            let request = endpoint.rewrite(origin, key_prefix).unwrap();
+            assert_eq!(request.url, *expected, "{mode} {data_endpoint} <- {origin}");
+            assert_eq!(request.drop_origin_headers, *mode == "object");
+        }
+    }
+
+    #[test]
+    fn proxy_mode_rejects_an_endpoint_path() {
+        for url in [
+            "https://cache.example.com/cache",
+            "https://cache.example.com/cache/",
+        ] {
+            let mut properties = base();
+            properties.insert(URL.to_string(), url.to_string());
+
+            let err = DataEndpoint::from_properties(&properties).expect_err(url);
+            assert!(err.to_string().contains("/cache"), "{err}");
+            assert!(err.to_string().contains(MODE), "{err}");
+
+            // The same URL is a base path in object mode.
+            properties.insert(MODE.to_string(), "object".to_string());
+            assert!(DataEndpoint::from_properties(&properties).is_ok());
+        }
+    }
+
+    #[test]
+    fn proxy_mode_rejects_static_query_parameters() {
+        let mut properties = base();
+        properties.insert(URL.to_string(), "https://cache.example.com".to_string());
+        properties.insert(format!("{QUERY_PREFIX}token"), "secret-value".to_string());
+
+        for mode in [None, Some("proxy")] {
+            if let Some(mode) = mode {
+                properties.insert(MODE.to_string(), mode.to_string());
+            }
+            let err = DataEndpoint::from_properties(&properties).expect_err("must fail");
+            let message = err.to_string();
+            assert!(
+                message.contains("ufs.data_endpoint.query.token"),
+                "{message}"
+            );
+            assert!(message.contains(MODE), "{message}");
+            assert!(!message.contains("secret-value"), "{message}");
+        }
+    }
+
+    #[test]
+    fn rejects_credentials_in_the_url() {
+        for url in [
+            "https://user:hunter2@cache.example.com:3128",
+            "https://user@cache.example.com",
+            "https://:hunter2@cache.example.com",
+        ] {
+            let mut properties = base();
+            properties.insert(URL.to_string(), url.to_string());
+
+            let err = DataEndpoint::from_properties(&properties).expect_err(url);
+            let message = err.to_string();
+            assert!(
+                message.contains("ufs.data_endpoint.header.authorization"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("hunter2") && !message.contains("user@"),
+                "the credentials must not be echoed: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_header_names() {
+        for name in ["bad name", "x-a\r\nx-injected", "x:y", "näme", "x-a\n"] {
+            let mut properties = base();
+            properties.insert(URL.to_string(), "https://cdn.example.com".to_string());
+            properties.insert(format!("{HEADER_PREFIX}{name}"), "v".to_string());
+
+            let err = DataEndpoint::from_properties(&properties).expect_err(name);
+            let message = err.to_string();
+            assert!(message.contains("valid HTTP header"), "{message}");
+            assert!(
+                !message.contains('\r') && !message.contains('\n'),
+                "the key must be escaped in the message: {message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_header_values() {
+        for value in ["secret\r\nx-injected: 1", "secret\nmore", "secret\u{7f}"] {
+            let mut properties = base();
+            properties.insert(URL.to_string(), "https://cdn.example.com".to_string());
+            properties.insert(format!("{HEADER_PREFIX}authorization"), value.to_string());
+
+            let err = DataEndpoint::from_properties(&properties).expect_err("must fail");
+            let message = err.to_string();
+            assert!(
+                message.contains("ufs.data_endpoint.header.authorization"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("secret"),
+                "the value must not be echoed: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_one_header_under_two_spellings() {
+        let mut properties = base();
+        properties.insert(URL.to_string(), "https://cdn.example.com".to_string());
+        properties.insert(format!("{HEADER_PREFIX}X-Tag"), "a".to_string());
+        properties.insert(format!("{HEADER_PREFIX}x-tag"), "b".to_string());
+
+        let err = DataEndpoint::from_properties(&properties).expect_err("must fail");
+        assert!(err.to_string().contains("x-tag"), "{err}");
+    }
+
+    #[test]
+    fn static_headers_are_typed_and_hidden_from_debug_output() {
+        let mut properties = base();
+        properties.insert(URL.to_string(), "https://cdn.example.com".to_string());
+        properties.insert(
+            format!("{HEADER_PREFIX}Authorization"),
+            "Bearer secret-value".to_string(),
+        );
+
+        let endpoint = DataEndpoint::from_properties(&properties).unwrap().unwrap();
+        let request = endpoint
+            .rewrite("https://s3.example.com/bucket/k", "/bucket/")
+            .unwrap();
+        assert_eq!(request.headers.len(), 1);
+        assert_eq!(request.headers[0].0, http::header::AUTHORIZATION);
+        assert_eq!(request.headers[0].1, "Bearer secret-value");
+        assert!(!format!("{request:?}").contains("secret-value"));
+        assert!(!format!("{endpoint:?}").contains("secret-value"));
+    }
+
+    #[test]
+    fn rejects_an_expiry_that_cannot_be_added_to_the_clock() {
+        for raw in [
+            u64::MAX.to_string(),
+            (MAX_CLOUDFRONT_EXPIRE_SECONDS + 1).to_string(),
+            "0".to_string(),
+        ] {
+            let mut properties = cloudfront_properties();
+            properties.insert(CLOUDFRONT_EXPIRE_SECONDS.to_string(), raw.clone());
+
+            let err = DataEndpoint::from_properties(&properties).expect_err(&raw);
+            assert!(err.to_string().contains(CLOUDFRONT_EXPIRE_SECONDS), "{err}");
+        }
+
+        // The largest accepted value still signs: the expiry does not overflow.
+        let mut properties = cloudfront_properties();
+        properties.insert(
+            CLOUDFRONT_EXPIRE_SECONDS.to_string(),
+            MAX_CLOUDFRONT_EXPIRE_SECONDS.to_string(),
+        );
+        let endpoint = DataEndpoint::from_properties(&properties).unwrap().unwrap();
+        let request = endpoint
+            .rewrite("https://s3.example.com/bucket/k", "/bucket/")
+            .unwrap();
+        assert!(request.url.contains("Expires="), "{}", request.url);
+    }
+
+    #[test]
+    fn cloudfront_requires_https_except_on_loopback() {
+        let mut properties = cloudfront_properties();
+        properties.insert(URL.to_string(), "http://cdn.example.com".to_string());
+        let err = DataEndpoint::from_properties(&properties).expect_err("must fail");
+        assert!(err.to_string().contains("https"), "{err}");
+
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            properties.insert(URL.to_string(), url.to_string());
+            assert!(DataEndpoint::from_properties(&properties).is_ok(), "{url}");
+        }
+
+        // Without a signer the URL carries no credential, so plain http stays allowed.
+        let mut unsigned = base();
+        unsigned.insert(URL.to_string(), "http://cache.example.com:3128".to_string());
+        assert!(DataEndpoint::from_properties(&unsigned).is_ok());
+    }
+
+    #[test]
+    fn the_key_pair_id_cannot_add_query_parameters() {
+        let mut properties = cloudfront_properties();
+        properties.insert(
+            CLOUDFRONT_KEY_PAIR_ID.to_string(),
+            " K1&Expires=9 ".to_string(),
+        );
+
+        let endpoint = DataEndpoint::from_properties(&properties).unwrap().unwrap();
+        let request = endpoint
+            .rewrite("https://s3.example.com/bucket/k", "/bucket/")
+            .unwrap();
+        assert!(
+            request.url.ends_with("&Key-Pair-Id=K1%26Expires%3D9"),
+            "{}",
+            request.url
+        );
     }
 }
