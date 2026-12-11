@@ -1091,29 +1091,49 @@ fn read_u64(row: &Row, index: usize) -> FsResult<u64> {
     })
 }
 
+/// How many failed records are sampled for the summary message. The terminal
+/// transition runs inside one async worker call with a 30s budget, so the
+/// scan must stay bounded: a run where no failed record carries a message
+/// must not parse every failed row.
+const FAILED_MESSAGE_SCAN_LIMIT: i64 = 100;
+
+#[derive(serde::Deserialize)]
+struct FailedTaskRecord {
+    progress: Option<FailedTaskProgress>,
+}
+
+#[derive(serde::Deserialize)]
+struct FailedTaskProgress {
+    #[serde(default)]
+    message: String,
+}
+
 /// Summary message of a run with `failed` failed tasks: the count and the
-/// first non-empty error by task id.
+/// first non-empty error among a bounded sample of failed records. Parsing
+/// happens here, not in SQL: `record_json::jsonb` raises on a malformed row
+/// and would fail the terminal transition for good; an unparsable record is
+/// skipped instead.
 fn failed_tasks_message(
     conn: &PgConnection,
     job_id: &str,
     run_id: i64,
     failed: u64,
 ) -> FsResult<String> {
-    let first_error = conn
-        .query_opt(
-            "select coalesce(record_json::jsonb->'progress'->>'message', '')
+    let rows = conn
+        .query(
+            "select record_json
                from transfer_tasks
               where job_id = $1 and run_id = $2 and state = 4
-                and coalesce(record_json::jsonb->'progress'->>'message', '') <> ''
-              order by task_id asc
-              limit 1",
-            &[&job_id, &run_id],
+              limit $3",
+            &[&job_id, &run_id, &FAILED_MESSAGE_SCAN_LIMIT],
         )
-        .map_err(postgres_err)?
-        .map(|row| {
-            let message: String = row.get(0);
-            message
-        });
+        .map_err(postgres_err)?;
+    let first_error = rows.iter().find_map(|row| {
+        let record: &str = row.get(0);
+        let record: FailedTaskRecord = serde_json::from_str(record).ok()?;
+        let message = record.progress?.message;
+        (!message.trim().is_empty()).then_some(message)
+    });
     let first_error = first_error.unwrap_or_else(|| "transfer task failed".to_string());
     Ok(format!(
         "{} transfer task(s) failed: {}",
@@ -2057,9 +2077,9 @@ impl TransferStore for PostgresTransferStore {
             .map_err(postgres_err)
     }
 
-    /// Counts come from the `(job_id, run_id, state)` index and only failed
-    /// rows are parsed for the message, so a multi-million-task run is not
-    /// read row by row.
+    /// Counts come from the `(job_id, run_id, state)` index; the failure
+    /// message is parsed from a bounded sample of failed records, so a
+    /// multi-million-task run is not read row by row.
     fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskOutcome> {
         let run_id = db_u64(run_id)?;
         let conn = self.conn()?;

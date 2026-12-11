@@ -1927,3 +1927,76 @@ fn postgres_batches_probe_the_primary_key_of_a_job_the_statistics_do_not_know() 
         "the batches read {other_rows} task rows through another index: a probe scanned the job"
     );
 }
+
+/// A failed record that is not JSON used to fail `task_outcome` in SQL
+/// (`record_json::jsonb` raises); it must be skipped now. The message comes
+/// from a bounded sample of failed records, so neither a corrupt nor an
+/// empty sample can keep the job out of a terminal state.
+#[test]
+fn postgres_task_outcome_tolerates_corrupt_failed_records() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!(
+            "CURVINE_TRANSFER_POSTGRES_URL is not set; skipping PostgreSQL corrupt-outcome test"
+        );
+        return;
+    };
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        curvine_runtime::common::LocalTime::mills()
+    );
+    let job = transfer_job(&suffix, &format!("/postgres-outcome-corrupt/{suffix}"));
+    let store = TransferStoreBackend::Postgres(AsyncPostgresWorker::open(&url).unwrap());
+    store
+        .create_or_get_by_request_id_checked(job.clone())
+        .unwrap();
+    let failed_row = |id: &str, message: &str| {
+        let mut task = transfer_task(&job);
+        task.task_id = id.to_string();
+        task.state = TransferTaskState::Failed;
+        task.progress.message = message.to_string();
+        task
+    };
+    store
+        .insert_tasks(vec![
+            failed_row("task-1", ""),
+            failed_row("task-2", "disk full"),
+        ])
+        .unwrap();
+    admin_client(&url)
+        .unwrap()
+        .execute(
+            "update transfer_tasks set record_json = 'not json'
+              where job_id = $1 and task_id = 'task-1'",
+            &[&job.job_id],
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        TransferTaskOutcome {
+            completed: 0,
+            failed: 2,
+            failure_message: "2 transfer task(s) failed: disk full".to_string(),
+        }
+    );
+
+    // No parsable message left in the sample: the generic summary still
+    // comes back instead of an error.
+    admin_client(&url)
+        .unwrap()
+        .execute(
+            "update transfer_tasks set record_json = '{}'
+              where job_id = $1 and task_id = 'task-2'",
+            &[&job.job_id],
+        )
+        .unwrap();
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        TransferTaskOutcome {
+            completed: 0,
+            failed: 2,
+            failure_message: "2 transfer task(s) failed: transfer task failed".to_string(),
+        }
+    );
+}
