@@ -283,7 +283,9 @@ impl NodeState {
         let cache_hit = record && dir.get_inode(parent, Some(name)).is_some();
         let before = dir.inode_lens();
         let status = dir
-            .lookup(parent, name, caller_status, true)?
+            .lookup_with_open_check(parent, name, caller_status, true, |ino| {
+                self.has_open_handles(ino)
+            })?
             .status
             .clone();
         let after = dir.inode_lens();
@@ -291,11 +293,7 @@ impl NodeState {
 
         let attr = FuseUtils::status_to_attr(&self.conf, &status)?;
 
-        for _ in 0..after.saturating_sub(before) {
-            FuseMetrics::with(|m| {
-                Self::inc_gauges_lockstep(&m.inode_num, &m.inode_count);
-            });
-        }
+        Self::sync_inode_gauges(before, after);
 
         if record {
             let result = if cache_hit {
@@ -1110,6 +1108,78 @@ impl NodeState {
         alias.dec();
     }
 
+    fn sync_inode_gauges(before: usize, after: usize) {
+        if after > before {
+            FuseMetrics::with(|m| {
+                for _ in 0..(after - before) {
+                    Self::inc_gauges_lockstep(&m.inode_num, &m.inode_count);
+                }
+            });
+        } else if before > after {
+            FuseMetrics::with(|m| {
+                for _ in 0..(before - after) {
+                    Self::dec_gauges_lockstep(&m.inode_num, &m.inode_count);
+                }
+            });
+        }
+    }
+
+    fn invalidate_stale_entry(&self, parent: u64, name: &str, expected_ino: Option<u64>) {
+        let Some(expected_ino) = expected_ino else {
+            return;
+        };
+        let mut dir = self.dir_write();
+        let before = dir.inode_lens();
+        let detached =
+            dir.detach_stale_entry(parent, name, expected_ino, |ino| self.has_open_handles(ino));
+        let after = dir.inode_lens();
+        drop(dir);
+        if detached {
+            Self::sync_inode_gauges(before, after);
+        }
+    }
+
+    fn materialize_created_inode(
+        &self,
+        parent: u64,
+        name: &str,
+        created_ino: u64,
+        status: &FileStatus,
+        master_id: i64,
+    ) -> FuseResult<fuse_attr> {
+        let mut caller_status = status.clone();
+        caller_status.id = created_ino as i64;
+
+        let mut dir = self.dir_write();
+        let before = dir.inode_lens();
+        if let Some(existing_ino) = dir.get_ino(parent, Some(name)) {
+            if existing_ino != created_ino {
+                let detached = dir.detach_stale_entry(parent, name, existing_ino, |ino| {
+                    self.has_open_handles(ino)
+                });
+                if !detached {
+                    return err_fuse!(
+                        libc::EBUSY,
+                        "cannot replace protected inode {}",
+                        existing_ino
+                    );
+                }
+            }
+        }
+        let status = dir
+            .lookup_with_open_check(parent, name, caller_status, true, |ino| {
+                self.has_open_handles(ino)
+            })?
+            .status
+            .clone();
+        dir.set_master_id(created_ino, master_id);
+        let after = dir.inode_lens();
+        drop(dir);
+
+        Self::sync_inode_gauges(before, after);
+        FuseUtils::status_to_attr(&self.conf, &status)
+    }
+
     pub fn writers_len(&self) -> usize {
         self.writers.len()
     }
@@ -1226,17 +1296,26 @@ impl NodeState {
             return FuseUtils::status_to_attr(&self.conf, &status);
         }
 
-        let path = {
+        let (path, stale_ino) = {
             let dir = self.dir_read();
 
             if self.enable_meta_cache && dir.dir_scan_valid(ino, self.meta_cache_ttl) {
                 return err_fuse!(libc::ENOENT, "inode {} {} not found", ino, name);
             }
 
-            dir.get_path_name(ino, name)?
+            (dir.get_path_name(ino, name)?, dir.get_ino(ino, Some(name)))
         };
 
-        let status = self.fs.get_status(&path).await?;
+        let status = match self.fs.get_status(&path).await {
+            Ok(status) => status,
+            Err(e) => {
+                let fuse_err: FuseError = e.into();
+                if fuse_err.is_enoent() {
+                    self.invalidate_stale_entry(ino, name, stale_ino);
+                }
+                return Err(fuse_err);
+            }
+        };
         // Real FUSE Lookup path: record `node_cache_total{operation=lookup}` via the
         // existing `do_lookup_recorded` hit/miss machinery (is_real_lookup=true).
         let attr = self.do_lookup_recorded(ino, name, &status, true, self.conf.metrics_enabled)?;
@@ -1334,7 +1413,18 @@ impl NodeState {
             StatProbe::Hit(status) => return Ok(status),
             StatProbe::Miss { path, snapshot } => (path, snapshot),
         };
-        let mut status = self.fs.get_status(&path).await?;
+        let mut status = match self.fs.get_status(&path).await {
+            Ok(status) => status,
+            Err(e) => {
+                let fuse_err: FuseError = e.into();
+                if fuse_err.is_enoent() {
+                    if let Some(child_name) = name {
+                        self.invalidate_stale_entry(ino, child_name, snapshot.child);
+                    }
+                }
+                return Err(fuse_err);
+            }
+        };
         self.apply_time_floor(ino, name, &mut status);
 
         self.cache_resolved_status(ino, name, &status, snapshot);
@@ -1439,25 +1529,27 @@ impl NodeState {
                 .open_without_first_block(&path, opts.clone(), flags.set_write_only())
                 .await?;
             let writer = FuseWriter::new(&self.conf, self.fs.clone_runtime(), writer);
-            let mut status = writer.status().clone();
+            let status = writer.status().clone();
             writer.complete(None).await?;
 
             let child_ino = self.next_ino(&status)?;
-            status.id = child_ino as i64;
-            let _ = self.lookup_status(ino, name, &status)?;
-            // The lookup status was re-stamped with the FUSE ino, so an inode
-            // first materialized there would record the ino as its master id;
-            // the writer still carries the true backend id (#2692).
-            self.set_master_id(child_ino, writer.status().id);
+            // The materialized status is re-stamped with `child_ino` so the
+            // writer's backend status supplies the true master id (#2692).
+            self.materialize_created_inode(ino, name, child_ino, &status, writer.status().id)?;
             return self.new_handle(Some(child_ino), &path, flags, opts).await;
         } else {
             self.new_handle(None, &path, flags, opts).await?
         };
-        self.lookup_status(ino, name, &handle.status())?;
-        // Same recording as the read_only branch: `handle.status()` is
-        // re-stamped with the FUSE ino, the handle's writer is not (#2692).
-        if let Some(backend_status) = handle.writer_status() {
-            self.set_master_id(handle.ino(), backend_status.id);
+        let backend_master_id = handle.writer_status().map_or(0, |s| s.id);
+        if let Err(error) = self.materialize_created_inode(
+            ino,
+            name,
+            handle.ino(),
+            &handle.status(),
+            backend_master_id,
+        ) {
+            let _ = self.release_handle(handle.ino(), handle.fh()).await;
+            return Err(error);
         }
         Ok(handle)
     }
@@ -3396,6 +3488,68 @@ mod test {
             assert!(state.find_writer(ino).await.is_none());
 
             let _ = std::fs::remove_file(&local_path);
+        });
+    }
+
+    #[test]
+    fn invalidate_stale_entry_and_materialize_created_inode_stay_consistent() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let mut old_status = FileStatus::with_name(500, "f".to_string(), false);
+            old_status.nlink = 1;
+            state.do_lookup(FUSE_ROOT_ID, "f", &old_status).unwrap();
+            assert_eq!(state.get_ino(FUSE_ROOT_ID, Some("f")), Some(500));
+
+            // Balance lookup ref then detach stale dentry; inode should reclaim with no tombstone.
+            state.forget(500, 1).unwrap();
+            state.invalidate_stale_entry(FUSE_ROOT_ID, "f", Some(999));
+            assert_eq!(
+                state.get_ino(FUSE_ROOT_ID, Some("f")),
+                Some(500),
+                "mismatched expected_ino must not detach"
+            );
+            state.invalidate_stale_entry(FUSE_ROOT_ID, "f", Some(500));
+            assert!(state.get_ino(FUSE_ROOT_ID, Some("f")).is_none());
+            assert!(state
+                .dir_read()
+                .check_deleted_child(FUSE_ROOT_ID, Some("f"))
+                .is_ok());
+            assert!(state.dir_read().get_inode(500, None).is_none());
+
+            // Now create a synthetic handle over an existing stale dentry (e.g. UFS / race):
+            // materialize_created_inode must replace stale 501 with handle 100001 and keep true master id.
+            let mut stale_status = FileStatus::with_name(501, "g".to_string(), false);
+            stale_status.nlink = 1;
+            state.do_lookup(FUSE_ROOT_ID, "g", &stale_status).unwrap();
+            let new_status = FileStatus::with_name(0, "g".to_string(), false);
+            let attr = state
+                .materialize_created_inode(FUSE_ROOT_ID, "g", 100_001, &new_status, 502)
+                .unwrap();
+            assert_eq!(attr.ino, 100_001);
+            assert_eq!(state.get_ino(FUSE_ROOT_ID, Some("g")), Some(100_001));
+            assert_eq!(state.master_id(100_001), Some(502));
+
+            let mut dirty_status = FileStatus::with_name(503, "dirty".to_string(), false);
+            dirty_status.nlink = 1;
+            state
+                .do_lookup(FUSE_ROOT_ID, "dirty", &dirty_status)
+                .unwrap();
+            state
+                .dir_write()
+                .get_inode_mut(503, None)
+                .unwrap()
+                .mark_dirty()
+                .unwrap();
+            let replacement = FileStatus::with_name(504, "dirty".to_string(), false);
+            let err = state
+                .materialize_created_inode(FUSE_ROOT_ID, "dirty", 504, &replacement, 504)
+                .unwrap_err();
+            assert_eq!(err.errno(), libc::EBUSY);
+            assert_eq!(state.get_ino(FUSE_ROOT_ID, Some("dirty")), Some(503));
         });
     }
 }
