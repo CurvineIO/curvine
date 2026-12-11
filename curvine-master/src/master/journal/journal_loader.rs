@@ -682,12 +682,15 @@ impl JournalLoader {
     /// still owes (`(ufs_applied, applied]`). A member that receives this
     /// snapshot over the wire never had those entries; without them its UFS
     /// replay reports a gap and compaction stays pinned at `ufs_applied`.
+    ///
+    /// Returns the payload length, or `None` when this member's log does not
+    /// hold the whole range.
     fn write_owed_entries(
         log_store: &RocksLogStorage,
         dir: &str,
         owed_from: u64,
         owed_to: u64,
-    ) -> RaftResult<u64> {
+    ) -> RaftResult<Option<u64>> {
         let mut writer = OwedEntriesWriter::create(dir)?;
         let mut low = owed_from + 1;
         while low <= owed_to {
@@ -699,18 +702,23 @@ impl JournalLoader {
                     .enumerate()
                     .all(|(offset, entry)| entry.index == low + offset as u64);
             if !contiguous {
-                return err_box!(
-                    "snapshot owed entries: journal range [{}, {}) is not fully readable, \
-                     found {} entries; refusing to publish a snapshot whose UFS backlog cannot be replayed",
+                error!(
+                    "snapshot owes journal entries ({}, {}] to UFS replay, but this member's \
+                     log holds only {} of [{}, {}); publishing the snapshot without {}. A \
+                     member that installs it cannot replay that range and reports the gap",
+                    owed_from,
+                    owed_to,
+                    entries.len(),
                     low,
                     high,
-                    entries.len()
+                    OWED_ENTRIES_FILE
                 );
+                return Ok(None);
             }
             writer.append(&entries)?;
             low = high;
         }
-        writer.finish()
+        writer.finish().map(Some)
     }
 
     fn attach_owed_entries(
@@ -726,11 +734,20 @@ impl JournalLoader {
 
         let path = RaftUtils::owed_entries_path(dir);
         let len = match Self::write_owed_entries(log_store, dir, owed_from, owed_to) {
-            Ok(len) => len,
+            Ok(Some(len)) => len,
+            Ok(None) => {
+                // This member installed a snapshot that did not carry the
+                // range, so it cannot hand it on either. Failing the snapshot
+                // is not an option: a failed generation job takes the raft
+                // node down. Publish the checkpoint alone; compaction stays
+                // below `ufs_applied`, so nothing a peer still holds is lost.
+                let _ = fs::remove_file(&path);
+                if let Some(files) = data.files_data.as_mut() {
+                    files.files.retain(|file| file.path != OWED_ENTRIES_FILE);
+                }
+                return Ok(());
+            }
             Err(e) => {
-                // Compaction never passes `ufs_applied`, so this range must be
-                // complete. Never publish a snapshot without it: a member that
-                // cannot read the range locally could never install it.
                 let _ = fs::remove_file(&path);
                 return Err(e);
             }
@@ -1984,6 +2001,40 @@ mod tests {
         Ok(())
     }
 
+    // A member that installed a snapshot without its owed range leads with a
+    // hole in `(ufs_applied, applied]`. The replayer must stop in front of the
+    // missing entry: skipping it would mark UFS effects done that never ran.
+    #[test]
+    fn ufs_replayer_does_not_pass_a_hole_in_the_owed_range() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("ufs-hole", true);
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let rt = conf.journal.create_runtime();
+
+        // Entry 1 is the hole; entry 2 is on disk behind it.
+        loader.log_store.set_entries(&[valid_entry(2, 5)])?;
+        loader.fsm_state()?.applied = AppliedIndex {
+            term: 5,
+            index: 2,
+            ..Default::default()
+        };
+
+        let error = rt
+            .block_on(loader.ufs_loader.drain_replay_for_test())
+            .expect_err("the replayer must not drain past a missing entry");
+        assert!(
+            error.to_string().contains("made no progress at index 0"),
+            "unexpected error: {}",
+            error
+        );
+        assert_eq!(loader.get_fsm_state().ufs_applied.index, 0);
+
+        drop(loader);
+        js.shutdown();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
     #[test]
     fn ufs_replayer_owes_a_release_writer_export() -> FsResult<()> {
         let (conf, root) = ignore_reply_error_conf("ufs-release-writer", true);
@@ -2708,8 +2759,10 @@ mod tests {
         assert_eq!(published(UFS_SNAPSHOT_OWED_ENTRIES), 0);
         assert_eq!(published(UFS_SNAPSHOT_OWED_BYTES), 0);
 
-        // A range the log cannot fully produce must fail the snapshot instead of
-        // publishing one that no member without the local log can install.
+        // A member whose log lost part of the range (it installed a snapshot
+        // that did not carry it) still publishes its snapshots: a failed
+        // generation job stops the raft node. The snapshot goes out without a
+        // payload and its receiver reports the gap if it ever has to replay it.
         let gap_dir = Utils::test_sub_dir(format!("owed-gap-{}", Utils::rand_id()));
         std::fs::create_dir_all(&gap_dir)?;
         let mut gap = RaftUtils::create_file_snapshot(
@@ -2728,8 +2781,18 @@ mod tests {
                 },
             },
         )?;
-        assert!(JournalLoader::attach_owed_entries(&log_store, &gap_dir, &mut gap).is_err());
+        JournalLoader::attach_owed_entries(&log_store, &gap_dir, &mut gap)?;
+        assert!(gap
+            .files_data
+            .as_ref()
+            .unwrap()
+            .files
+            .iter()
+            .all(|file| file.path != OWED_ENTRIES_FILE));
         assert!(!RaftUtils::owed_entries_path(&gap_dir).exists());
+        JournalLoader::publish_owed_payload(&gauge, &gap);
+        assert_eq!(published(UFS_SNAPSHOT_OWED_ENTRIES), 0);
+        assert_eq!(published(UFS_SNAPSHOT_OWED_BYTES), 0);
 
         let _ = FileUtils::delete_path(&path, false);
         let _ = FileUtils::delete_path(&dir, true);

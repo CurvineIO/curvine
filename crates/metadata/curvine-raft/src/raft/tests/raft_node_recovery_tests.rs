@@ -1410,7 +1410,7 @@ fn snapshot_payload_restores_the_ufs_backlog_on_the_receiver() {
     snapshot.mut_metadata().term = 1;
     snapshot.data = data.encode_to_vec();
     node.storage.log_store.apply_snapshot(snapshot).unwrap();
-    node.storage.restore_owed_entries(&data).unwrap();
+    assert!(node.storage.restore_owed_entries(&data).unwrap());
 
     assert_eq!(node.storage.first_index().unwrap(), 11);
     assert_eq!(
@@ -1435,22 +1435,317 @@ fn snapshot_payload_restores_the_ufs_backlog_on_the_receiver() {
         })
         .collect();
     local.storage.append(&local_entries).unwrap();
-    local
+    assert!(local
         .storage
         .restore_owed_entries(&data_without_payload(&data))
-        .unwrap();
+        .unwrap());
 
-    // Without the payload and without the range in the local log, install must
-    // fail closed instead of starting with an un-replayable gap.
+    // Without the payload and without the range in the local log the install
+    // still goes through, and says that the range is not replayable here.
     let other = test_rocks_node_with_conf(rt, 1, &mut conf);
     let missing = data_without_payload(&data);
-    let err = other
-        .storage
-        .restore_owed_entries(&missing)
-        .expect_err("missing payload must not install a snapshot with a UFS hole");
-    assert!(err.to_string().contains(OWED_ENTRIES_FILE));
+    assert!(!other.storage.restore_owed_entries(&missing).unwrap());
+    assert!(other.storage.scan_entries(5, 11).unwrap().is_empty());
 
     let _ = FileUtils::delete_path(&dir, true);
+}
+
+/// The watermark every snapshot below was taken at: it owes
+/// `(OWED_FROM, applied]` to UFS replay.
+const OWED_FROM: u64 = 4;
+
+fn owed_entries(indexes: std::ops::RangeInclusive<u64>, term: u64, data: &[u8]) -> Vec<Entry> {
+    indexes
+        .map(|index| Entry {
+            index,
+            term,
+            data: data.to_vec(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// A real metadata checkpoint owned by `node_id` whose snapshot still owes
+/// `(OWED_FROM, applied]`. `payload` is what the version that created it wrote
+/// next to the checkpoint; `None` is a snapshot from a version without one.
+fn owed_checkpoint(
+    rt: &Arc<Runtime>,
+    node_id: u64,
+    applied: u64,
+    payload: Option<&[Entry]>,
+) -> SnapshotData {
+    let source_dir = Utils::test_sub_dir(format!("owed-source-{}", Utils::rand_id()));
+    let source: RocksAppStorage<String, String> = RocksAppStorage::new(&source_dir);
+    let dir = rt.block_on(source.create_snapshot()).unwrap().data_dir();
+    if let Some(entries) = payload {
+        let mut writer = OwedEntriesWriter::create(&dir).unwrap();
+        writer.append(entries).unwrap();
+        writer.finish().unwrap();
+    }
+
+    RaftUtils::create_file_snapshot(
+        &dir,
+        node_id,
+        FsmState {
+            applied: AppliedIndex {
+                term: 1,
+                index: applied,
+                ..Default::default()
+            },
+            ufs_applied: AppliedIndex {
+                term: 1,
+                index: OWED_FROM,
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap()
+}
+
+fn raft_snapshot_of(data: &SnapshotData) -> Snapshot {
+    let mut snapshot = Snapshot::default();
+    snapshot.mut_metadata().index = data.fsm_state.applied.index;
+    snapshot.mut_metadata().term = 1;
+    snapshot.data = data.encode_to_vec();
+    snapshot
+}
+
+/// Restart member 1 with `data` as its registered snapshot and `local` as the
+/// journal entries its log store kept, through the production constructor.
+fn restart_on_registered_snapshot(
+    rt: &Arc<Runtime>,
+    data: &SnapshotData,
+    local: &[Entry],
+) -> RaftResult<RaftNode<RocksLogStorage, RocksAppStorage<String, String>>> {
+    let mut conf = JournalConf::with_test();
+    conf.rpc_retry_max_duration_ms = 0;
+    conf.conn_retry_max_duration_ms = 0;
+    conf.journal_dir = Utils::test_sub_dir(format!("owed-restart-{}", Utils::rand_id()));
+    conf.journal_addrs = vec![1, 2, 3]
+        .into_iter()
+        .map(|peer_id| {
+            let port = if peer_id == 1 {
+                conf.rpc_port
+            } else {
+                NetUtils::get_available_port()
+            };
+            RaftPeer::new(peer_id, &conf.hostname, port)
+        })
+        .collect();
+    let group = RaftGroup::from_conf(&conf);
+
+    let log_store = RocksLogStorage::from_conf(&conf, true);
+    log_store
+        .set_conf_state(&raft::eraftpb::ConfState {
+            voters: group.voters(),
+            ..Default::default()
+        })
+        .unwrap();
+    log_store.append(local).unwrap();
+    log_store.apply_snapshot(raft_snapshot_of(data)).unwrap();
+
+    let app_dir = Utils::test_sub_dir(format!("owed-restart-app-{}", Utils::rand_id()));
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(&app_dir);
+    let (sender, receiver) = mpsc::channel(conf.message_size);
+    rt.block_on(RaftNode::new_candidate(
+        rt.clone(),
+        &conf,
+        log_store,
+        app,
+        RoleMonitor::new(),
+        receiver,
+        sender,
+        Arc::new(
+            CacheBuilder::new(1024)
+                .time_to_live(Duration::from_secs(600))
+                .build(),
+        ),
+        &slog::Logger::root(slog::Discard, slog::o!()),
+    ))
+}
+
+fn scanned_indexes<A: LogStorage, B: AppStorage>(
+    node: &RaftNode<A, B>,
+    low: u64,
+    high: u64,
+) -> Vec<u64> {
+    node.storage
+        .scan_entries(low, high)
+        .unwrap()
+        .iter()
+        .map(|entry| entry.index)
+        .collect()
+}
+
+/// A member that installed a snapshot from a version without the payload holds
+/// a registered snapshot that owes a range its log never had. It must still
+/// start: a member that cannot boot costs the group a voter, while the hole
+/// only matters if this member leads before the range is replayed elsewhere,
+/// and UFS replay reports that gap itself.
+#[test]
+fn a_member_starts_on_a_registered_snapshot_whose_owed_range_is_gone() {
+    let rt = JournalConf::with_test().create_runtime();
+    let data = owed_checkpoint(&rt, 1, 10, None);
+
+    let node = restart_on_registered_snapshot(&rt, &data, &[])
+        .expect("a snapshot without its owed range must not keep the member from starting");
+
+    assert_eq!(node.storage.get_fsm_state().applied.index, 10);
+    assert_eq!(node.storage.first_index().unwrap(), 11);
+    assert!(
+        scanned_indexes(&node, OWED_FROM + 1, 11).is_empty(),
+        "the hole stays a hole, so UFS replay finds and reports it"
+    );
+}
+
+/// Bytes that are no payload at all, in a file as long as the manifest says.
+#[test]
+fn a_member_starts_on_a_registered_snapshot_whose_owed_payload_is_corrupt() {
+    let rt = JournalConf::with_test().create_runtime();
+    let data = owed_checkpoint(&rt, 1, 10, Some(&owed_entries(5..=10, 1, b"owed")));
+    let path = RaftUtils::owed_entries_path(data.data_dir());
+    let len = std::fs::metadata(&path).unwrap().len() as usize;
+    std::fs::write(&path, vec![0xff_u8; len]).unwrap();
+
+    let node = restart_on_registered_snapshot(&rt, &data, &[])
+        .expect("a corrupt owed payload must not keep the member from starting");
+
+    assert_eq!(node.storage.get_fsm_state().applied.index, 10);
+    assert!(scanned_indexes(&node, OWED_FROM + 1, 11).is_empty());
+}
+
+/// A payload cut inside its second page: the first page is still restored, and
+/// the hole starts where the readable payload stops.
+#[test]
+fn a_member_starts_on_a_registered_snapshot_whose_owed_payload_is_truncated() {
+    let rt = JournalConf::with_test().create_runtime();
+    let page = OWED_ENTRIES_PAGE as u64;
+    let applied = OWED_FROM + page + 10;
+    let data = owed_checkpoint(
+        &rt,
+        1,
+        applied,
+        Some(&owed_entries(OWED_FROM + 1..=applied, 1, b"owed")),
+    );
+    let path = RaftUtils::owed_entries_path(data.data_dir());
+    let len = std::fs::metadata(&path).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(len - 3)
+        .unwrap();
+
+    let node = restart_on_registered_snapshot(&rt, &data, &[])
+        .expect("a truncated owed payload must not keep the member from starting");
+
+    assert_eq!(node.storage.get_fsm_state().applied.index, applied);
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, applied + 1),
+        (OWED_FROM + 1..=OWED_FROM + page).collect::<Vec<_>>(),
+        "only the pages read before the cut are restored"
+    );
+}
+
+/// The usual restart: the snapshot is this member's own and its log still holds
+/// the owed range. A damaged payload must then cost nothing.
+#[test]
+fn a_lost_owed_payload_falls_back_to_the_range_in_the_local_log() {
+    let rt = JournalConf::with_test().create_runtime();
+    let data = owed_checkpoint(&rt, 1, 10, Some(&owed_entries(5..=10, 1, b"owed")));
+    std::fs::remove_file(RaftUtils::owed_entries_path(data.data_dir())).unwrap();
+
+    let node = restart_on_registered_snapshot(&rt, &data, &owed_entries(1..=10, 1, b"local"))
+        .expect("a lost owed payload must not keep the member from starting");
+
+    assert_eq!(node.storage.first_index().unwrap(), 11);
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 11),
+        vec![5, 6, 7, 8, 9, 10]
+    );
+
+    // The registration now describes what is on disk: a follower sent this
+    // snapshot is not asked to download a file the owner no longer has.
+    let registered = node.storage.log_store.latest_snapshot().unwrap().unwrap();
+    let registered = SnapshotData::decode(registered.data.as_ref()).unwrap();
+    let files = registered.files_data.unwrap().files;
+    assert!(!files.is_empty());
+    assert!(files.iter().all(|file| file.path != OWED_ENTRIES_FILE));
+}
+
+/// The runtime install: a failed job stops the node (the Ready is never
+/// advanced), and by then the log store already registered the snapshot. A
+/// leader that sends no payload must therefore not fail the install.
+#[test]
+fn a_follower_installs_a_snapshot_whose_owed_range_was_not_sent() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let app_dir = Utils::test_sub_dir(format!("owed-install-app-{}", Utils::rand_id()));
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(&app_dir);
+    let node = test_rocks_node_with_app(rt.clone(), 1, &mut conf, app, RoleMonitor::new());
+    let data = owed_checkpoint(&rt, 2, 10, None);
+
+    let done = node
+        .storage
+        .gen_apply_snapshot_job(raft_snapshot_of(&data))
+        .unwrap();
+    done.blocking_recv()
+        .unwrap()
+        .expect("a snapshot without its owed range must not fail the install job");
+
+    assert_eq!(node.storage.get_fsm_state().applied.index, 10);
+    assert_eq!(node.storage.first_index().unwrap(), 11);
+    assert!(scanned_indexes(&node, OWED_FROM + 1, 11).is_empty());
+}
+
+/// An entry is identified by (index, term). Pages of the payload the log store
+/// already holds are left alone, so reinstalling a local snapshot on restart or
+/// step-down does not rewrite the whole backlog; anything else on disk at those
+/// indexes is a stale tail and is replaced by the committed entries.
+#[test]
+fn owed_entries_the_local_log_already_holds_are_not_rewritten() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let data = owed_checkpoint(&rt, 1, 10, Some(&owed_entries(5..=10, 2, b"payload")));
+    let data_of = |node: &RaftNode<RocksLogStorage, HashAppStorage<String, String>>| {
+        node.storage
+            .scan_entries(OWED_FROM + 1, 11)
+            .unwrap()
+            .iter()
+            .map(|entry| (entry.index, entry.term, entry.data.to_vec()))
+            .collect::<Vec<_>>()
+    };
+    let expected = |term: u64, data: &[u8]| {
+        (5..=10)
+            .map(|index| (index, term, data.to_vec()))
+            .collect::<Vec<_>>()
+    };
+
+    let local = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    local
+        .storage
+        .append(&owed_entries(1..=10, 2, b"local"))
+        .unwrap();
+    local.storage.restore_owed_entries(&data).unwrap();
+    assert_eq!(
+        data_of(&local),
+        expected(2, b"local"),
+        "entries with the payload's index and term must not be written again"
+    );
+
+    let stale = test_rocks_node_with_conf(rt, 1, &mut conf);
+    stale
+        .storage
+        .append(&owed_entries(1..=10, 1, b"stale"))
+        .unwrap();
+    stale.storage.restore_owed_entries(&data).unwrap();
+    assert_eq!(
+        data_of(&stale),
+        expected(2, b"payload"),
+        "a stale tail at the owed indexes must be replaced by the payload"
+    );
 }
 
 /// The leader must not persist a restart dependency on another member's
