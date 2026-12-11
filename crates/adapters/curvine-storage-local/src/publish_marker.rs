@@ -176,7 +176,10 @@ mod tests {
         };
         let _ = fs::remove_file(&block);
         let _ = fs::remove_file(&sidecar);
+        // Self-heal against a killed earlier run: the create-failure test can
+        // leave either a marker file or a directory at the marker path.
         let _ = fs::remove_file(path_of(&sidecar));
+        let _ = fs::remove_dir_all(path_of(&sidecar));
         (block, sidecar)
     }
 

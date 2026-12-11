@@ -1438,6 +1438,65 @@ mod test {
     }
 
     #[test]
+    fn restart_retries_a_promote_that_failed() -> CommonResult<()> {
+        let name = "publish-promote-retry";
+        let data = vec![7u8; 64];
+        let (staging_sidecar, active) = {
+            let mut ds = checksum_data_set(true, name);
+            let finalized = finalize_checksummed(&mut ds, 1, &data)?;
+            let dir = ds.find_dir(finalized.dir_id())?;
+            let active = FileLayout::block_path(dir, &finalized)?;
+
+            // The interrupted-publish crash state with its marker proving the
+            // pairing, but a directory sits where the sidecar must land, so
+            // the promote rename fails like a transient active-dir error.
+            let staging = FileLayout::block_path(dir, &BlockMeta::new(1, 64, dir))?;
+            let staging_sidecar = FileLayout::checksum_path_of(&staging);
+            std::fs::rename(FileLayout::checksum_path_of(&active), &staging_sidecar)?;
+            publish_marker::write(&staging_sidecar, &active)?;
+            std::fs::create_dir(FileLayout::checksum_path_of(&active))?;
+            (staging_sidecar, active)
+        };
+
+        // Recovery keeps the proven pair for a retry instead of discarding it.
+        let ds = checksum_data_set(false, name);
+        assert!(
+            staging_sidecar.exists(),
+            "a proven sidecar stays when its promote fails"
+        );
+        assert!(
+            publish_marker::path_of(&staging_sidecar).exists(),
+            "its marker stays with it"
+        );
+        assert!(active.exists(), "the block is untouched");
+        drop(ds);
+
+        // Once the transient obstruction is gone, the next scan completes the
+        // promotion: the block verifies again.
+        std::fs::remove_dir(FileLayout::checksum_path_of(&active))?;
+        let ds = checksum_data_set(false, name);
+        assert!(!staging_sidecar.exists());
+        assert!(FileLayout::checksum_path_of(&active).exists());
+
+        let recovered = ds.get_block(1).unwrap().clone();
+        let dir = ds.find_dir(recovered.dir_id())?;
+        let mut reader = FileLayout.open_reader(
+            dir,
+            &recovered,
+            0,
+            recovered.len(),
+            ChecksumVerify::RequireSidecar,
+        )?;
+        assert!(
+            reader.is_verified(),
+            "the retried promote verifies the block"
+        );
+        let read = reader.read_region(false, 64)?;
+        assert_eq!(read.as_slice(), &data[..]);
+        Ok(())
+    }
+
+    #[test]
     fn restart_keeps_committed_pair_when_publish_never_started() -> CommonResult<()> {
         let name = "publish-never-started";
         let committed = vec![1u8; 48];
