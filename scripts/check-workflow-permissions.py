@@ -30,6 +30,27 @@ WRITE = 2
 WRITE_ONLY_SCOPES = {"copilot-requests", "id-token"}
 READ_ONLY_SCOPES = {"models", "vulnerability-alerts"}
 
+# Scopes GitHub documents for the `permissions` block. Only used to decide
+# whether an explicit caller grant is equivalent to `read-all` / `write-all`:
+# if GitHub adds a scope, a grant that omits it is accepted here (a missed
+# violation) rather than turning complete grants into false ones.
+ALL_SCOPES = WRITE_ONLY_SCOPES | READ_ONLY_SCOPES | {
+    "actions",
+    "artifact-metadata",
+    "attestations",
+    "checks",
+    "code-quality",
+    "contents",
+    "deployments",
+    "discussions",
+    "issues",
+    "packages",
+    "pages",
+    "pull-requests",
+    "security-events",
+    "statuses",
+}
+
 
 def level_name(level):
     return {WRITE: "write", READ: "read", 0: "none"}[level]
@@ -167,13 +188,23 @@ def check(root):
                     continue
                 request = effective(callee, callee_job, caller_grant)
                 if isinstance(request, Shorthand):
-                    # An all-scope request needs an all-scope grant of at least
-                    # the same level; an explicit list always leaves some scope unset.
-                    if not (isinstance(caller_grant, Shorthand) and caller_grant.level >= request.level):
+                    # An all-scope request is satisfied by a shorthand grant of
+                    # at least the same level, or by an explicit grant that
+                    # covers every documented scope at its requested level.
+                    if isinstance(caller_grant, Shorthand):
+                        missing = [] if caller_grant.level >= request.level else ["all scopes"]
+                    else:
+                        missing = [
+                            scope
+                            for scope in sorted(ALL_SCOPES)
+                            if granted_level(caller_grant, scope) < request.level_for(scope)
+                        ]
+                    if missing:
+                        detail = ", ".join(missing[:6]) + (" ..." if len(missing) > 6 else "")
                         errors.append(
                             f"{path.name}: job {job_id!r} grants {grant_text(caller_grant)} "
                             f"but {callee_path.name} job {callee_job_id!r} requests "
-                            f"{level_name(request.level)}-all"
+                            f"{level_name(request.level)}-all; below it: {detail}"
                         )
                     continue
                 for scope, need in request.items():

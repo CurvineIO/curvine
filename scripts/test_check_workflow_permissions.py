@@ -148,7 +148,7 @@ class CheckerTest(unittest.TestCase):
             "caller.yml: job 'call' grants copilot-requests: none",
         )
 
-    def test_shorthand_callee_needs_shorthand_caller(self):
+    def test_partial_explicit_grant_cannot_cover_shorthand_callee(self):
         self.write("caller.yml", """\
             on: push
             jobs:
@@ -168,6 +168,118 @@ class CheckerTest(unittest.TestCase):
         self.assert_fails(
             "caller.yml: job 'call' grants an explicit scope list",
             "leaf.yml job 'any' requests write-all",
+        )
+
+    def test_complete_explicit_grant_covers_shorthand_callee(self):
+        # Every documented scope at its supported level is equivalent to
+        # write-all, so a shorthand callee must not be rejected for it.
+        self.write("caller.yml", """\
+            on: push
+            jobs:
+              call:
+                permissions:
+                  actions: write
+                  artifact-metadata: write
+                  attestations: write
+                  checks: write
+                  code-quality: write
+                  contents: write
+                  copilot-requests: write
+                  deployments: write
+                  discussions: write
+                  id-token: write
+                  issues: write
+                  models: read
+                  packages: write
+                  pages: write
+                  pull-requests: write
+                  security-events: write
+                  statuses: write
+                  vulnerability-alerts: read
+                uses: ./.github/workflows/leaf.yml
+            """)
+        self.write("leaf.yml", """\
+            on: workflow_call
+            permissions: write-all
+            jobs:
+              any:
+                runs-on: ubuntu-latest
+                steps: []
+            """)
+        self.assert_passes()
+
+    def test_complete_explicit_grant_covers_read_all_callee(self):
+        # write-only scopes are not part of a read-all request, so a complete
+        # readable-scope list is equivalent to read-all.
+        self.write("caller.yml", """\
+            on: push
+            jobs:
+              call:
+                permissions:
+                  actions: read
+                  artifact-metadata: read
+                  attestations: read
+                  checks: read
+                  code-quality: read
+                  contents: read
+                  deployments: read
+                  discussions: read
+                  issues: read
+                  models: read
+                  packages: read
+                  pages: read
+                  pull-requests: read
+                  security-events: read
+                  statuses: read
+                  vulnerability-alerts: read
+                uses: ./.github/workflows/leaf.yml
+            """)
+        self.write("leaf.yml", """\
+            on: workflow_call
+            permissions: read-all
+            jobs:
+              any:
+                runs-on: ubuntu-latest
+                steps: []
+            """)
+        self.assert_passes()
+
+    def test_explicit_grant_missing_one_scope_fails_shorthand_request(self):
+        # Equivalent to read-all except `contents`: the one missing scope must
+        # still be reported, so the comparison cannot degrade to "list is long
+        # enough".
+        self.write("caller.yml", """\
+            on: push
+            jobs:
+              call:
+                permissions:
+                  actions: read
+                  artifact-metadata: read
+                  attestations: read
+                  checks: read
+                  code-quality: read
+                  deployments: read
+                  discussions: read
+                  issues: read
+                  models: read
+                  packages: read
+                  pages: read
+                  pull-requests: read
+                  security-events: read
+                  statuses: read
+                  vulnerability-alerts: read
+                uses: ./.github/workflows/leaf.yml
+            """)
+        self.write("leaf.yml", """\
+            on: workflow_call
+            permissions: read-all
+            jobs:
+              any:
+                runs-on: ubuntu-latest
+                steps: []
+            """)
+        self.assert_fails(
+            "requests read-all; below it: contents",
         )
 
     def test_yaml_caller_workflow_is_discovered(self):
