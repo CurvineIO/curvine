@@ -27,7 +27,8 @@ use curvine_fs_api::{FileSystem, Path};
 use curvine_fuse::fs::operator::{Lookup, MkDir, OpenDir, ReadDirPlus, SetAttr};
 use curvine_fuse::fs::{CurvineFileSystem as FuseFs, FileSystem as FuseOps};
 use curvine_fuse::raw::fuse_abi::{
-    fuse_entry_out, fuse_in_header, fuse_mkdir_in, fuse_open_in, fuse_read_in, fuse_setattr_in,
+    fuse_dirent, fuse_direntplus, fuse_entry_out, fuse_in_header, fuse_mkdir_in, fuse_open_in,
+    fuse_read_in, fuse_setattr_in,
 };
 use curvine_fuse::{FuseError, FATTR_MODE, FUSE_ROOT_ID};
 use curvine_model::{AccessMode, MountOptionsBuilder, SetAttrOptsBuilder, WriteType, UFS_INODE_ID};
@@ -194,7 +195,7 @@ fn views_of_one_directory_keep_their_own_fuse_nodes() {
 }
 
 /// A READDIRPLUS of the parent fills the dcache from the listing statuses, before any lookup.
-async fn readdirplus(fuse: &FuseFs, ino: u64) -> Result<(), FuseError> {
+async fn readdirplus(fuse: &FuseFs, ino: u64) -> Result<Vec<u8>, FuseError> {
     let header = header(ino);
     let open = fuse_open_in::default();
     let handle = fuse
@@ -214,7 +215,40 @@ async fn readdirplus(fuse: &FuseFs, ino: u64) -> Result<(), FuseError> {
         arg: &arg,
     })
     .await
-    .map(|_| ())
+    .map(|list| list.take().to_vec())
+}
+
+/// Decode the `(name, ino)` pairs of a READDIRPLUS reply: `fuse_direntplus` entries, each
+/// followed by the name and padded to eight bytes. It is the same encoding the kernel parses.
+fn listed_entries(buf: &[u8]) -> Vec<(String, u64)> {
+    const PLUS: usize = std::mem::size_of::<fuse_direntplus>();
+    const ENTRY: usize = std::mem::size_of::<fuse_entry_out>();
+    const DIRENT: usize = std::mem::size_of::<fuse_dirent>();
+    let mut entries = Vec::new();
+    let mut off = 0;
+    while off + PLUS <= buf.len() {
+        let dirent = off + ENTRY;
+        let ino = u64::from_ne_bytes(buf[dirent..dirent + 8].try_into().unwrap());
+        let namelen =
+            u32::from_ne_bytes(buf[dirent + 16..dirent + 20].try_into().unwrap()) as usize;
+        let name_at = dirent + DIRENT;
+        if name_at + namelen > buf.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&buf[name_at..name_at + namelen]).into_owned();
+        entries.push((name, ino));
+        off += (name_at + namelen - off).next_multiple_of(8);
+    }
+    entries
+}
+
+/// The inode number a listing gave `name`; panics when the listing omitted it.
+fn listed_ino(entries: &[(String, u64)], name: &str) -> u64 {
+    entries
+        .iter()
+        .find(|(entry, _)| entry == name)
+        .map(|(_, ino)| *ino)
+        .unwrap_or_else(|| panic!("{name} is missing from the listing: {entries:?}"))
 }
 
 /// Mount a source at `/{name}` and bind a read-only and a read-write view of its `ds`
@@ -300,15 +334,19 @@ fn listing_the_parent_does_not_merge_two_cache_mode_views() {
 
         let conf = testing.get_active_cluster_conf().unwrap();
         let fuse = FuseFs::new(conf, fuse_rt).unwrap();
-        readdirplus(&fuse, FUSE_ROOT_ID).await.unwrap();
+        let listed = listed_entries(&readdirplus(&fuse, FUSE_ROOT_ID).await.unwrap());
+        let ro_listed = listed_ino(&listed, &ro_name);
+        let rw_listed = listed_ino(&listed, &rw_name);
+        assert_ne!(
+            ro_listed, rw_listed,
+            "a listing must not merge the two views"
+        );
 
         // The lookups a path walk issues after the listing resolve the listed entries.
         let ro = lookup(&fuse, &ro_name).await;
         let rw = lookup(&fuse, &rw_name).await;
-        assert_ne!(
-            ro.nodeid, rw.nodeid,
-            "a listing must not merge the two views"
-        );
+        assert_eq!(ro.nodeid, ro_listed);
+        assert_eq!(rw.nodeid, rw_listed);
         assert_eq!(path_of(&fuse, ro.nodeid), ro_path.path());
         assert_eq!(path_of(&fuse, rw.nodeid), rw_path.path());
 
@@ -325,9 +363,9 @@ fn listing_the_parent_does_not_merge_two_cache_mode_views() {
     });
 }
 
-/// The same for an fs_mode source, whose mount roots are master inodes: `ls` of the parent, the
-/// lookups after it, and the unified `setattr` report each view root without the shared inode
-/// id, so the dcache keeps them apart and a write through the read-only view is refused.
+/// The same for an fs_mode source, whose mount roots are master inodes: `ls` of the parent and
+/// the lookups after it give each view root a node of its own, so a write through the read-only
+/// view is refused.
 #[test]
 fn listing_the_parent_does_not_merge_two_fs_mode_views() {
     let testing = Testing::builder().workers(1).build().unwrap();
@@ -341,25 +379,20 @@ fn listing_the_parent_does_not_merge_two_fs_mode_views() {
         let (ro_name, rw_name, ro_path, rw_path, _ufs_dir) =
             two_views(&fs, &ufs_base, "bind-listing-fs", WriteType::FsMode).await;
 
-        // The unified status of a view root carries the shared mode and owner but not the id.
-        let status = fs
-            .fuse_set_attr(&rw_path, SetAttrOptsBuilder::new().mode(0o750).build())
-            .await
-            .unwrap()
-            .expect("an fs_mode mount root takes setattr");
-        assert_eq!(status.id, UFS_INODE_ID);
-        assert_eq!(status.mode & 0o7777, 0o750);
-
         let conf = testing.get_active_cluster_conf().unwrap();
         let fuse = FuseFs::new(conf, fuse_rt).unwrap();
-        readdirplus(&fuse, FUSE_ROOT_ID).await.unwrap();
+        let listed = listed_entries(&readdirplus(&fuse, FUSE_ROOT_ID).await.unwrap());
+        let ro_listed = listed_ino(&listed, &ro_name);
+        let rw_listed = listed_ino(&listed, &rw_name);
+        assert_ne!(
+            ro_listed, rw_listed,
+            "a listing must not merge the two views"
+        );
 
         let ro = lookup(&fuse, &ro_name).await;
         let rw = lookup(&fuse, &rw_name).await;
-        assert_ne!(
-            ro.nodeid, rw.nodeid,
-            "a listing must not merge the two views"
-        );
+        assert_eq!(ro.nodeid, ro_listed);
+        assert_eq!(rw.nodeid, rw_listed);
         assert_eq!(path_of(&fuse, ro.nodeid), ro_path.path());
         assert_eq!(path_of(&fuse, rw.nodeid), rw_path.path());
 
@@ -372,5 +405,41 @@ fn listing_the_parent_does_not_merge_two_fs_mode_views() {
         mkdir(&fuse, rw.nodeid, "made-rw").await.unwrap();
         let created = Path::from_str(format!("/{rw_name}/made-rw")).unwrap();
         assert!(fs.get_status(&created).await.unwrap().is_dir);
+    });
+}
+
+/// `chmod` of an fs_mode view root, as FUSE sends it, reports the shared mode and owner without
+/// the shared inode id: the same identity rule `getattr` follows, so a consumer keying by id
+/// cannot merge the root with another view.
+#[test]
+fn fs_mode_view_root_setattr_keeps_no_shared_id() {
+    let testing = Testing::builder().workers(1).build().unwrap();
+    let _cluster = testing.start_cluster().unwrap();
+    let rt = Arc::new(AsyncRuntime::single());
+    let fs = testing.get_unified_fs_with_rt(rt.clone()).unwrap();
+    let ufs_base = testing.ufs_path.clone();
+
+    rt.block_on(async move {
+        let (_, _, _, rw, _) =
+            two_views(&fs, &ufs_base, "bind-setattr-fs", WriteType::FsMode).await;
+
+        let attrs = SetAttrOptsBuilder::new()
+            .mode(0o750)
+            .owner("120964")
+            .build();
+        let status = fs
+            .fuse_set_attr(&rw, attrs)
+            .await
+            .unwrap()
+            .expect("an fs_mode mount root takes setattr");
+        assert_eq!(status.id, UFS_INODE_ID);
+        assert_eq!(status.mode & 0o7777, 0o750);
+        assert_eq!(status.owner, "120964");
+
+        // Both views report the same attributes, and neither reports the id.
+        let got = fs.get_status(&rw).await.unwrap();
+        assert_eq!(got.id, UFS_INODE_ID);
+        assert_eq!(got.mode & 0o7777, 0o750);
+        assert_eq!(got.owner, "120964");
     });
 }
