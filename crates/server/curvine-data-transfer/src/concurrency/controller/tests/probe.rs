@@ -336,3 +336,69 @@ fn congestion_errors_cut_the_budget_and_the_connections() {
     let now = run_windows(&controller, now, 80, 0, link);
     assert_eq!(controller.snapshot(now).connection_cap, UNLIMITED_STREAMS);
 }
+
+/// The budget after one probe window in which two workers hold all of it
+/// with 128 requests each, at the given goodput per request (bytes per
+/// second). `min_stream_rate` is 1 MiB/s and the budget starts at 1024 MiB.
+fn budget_after_a_window_at(stream_rates: [i64; 2]) -> i64 {
+    const STREAMS: i64 = 128;
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(
+        ControllerConf {
+            min_stream_rate: MIB as u64,
+            ..conf()
+        },
+        "c1",
+        t0,
+    );
+    for worker_id in 1..=2 {
+        controller.sync(usage(worker_id, 1), t0);
+    }
+    controller.override_target(1024 * MIB, t0).unwrap();
+    for second in 1..=10u64 {
+        // The last reports arrive just before the window closes.
+        let now = t0 + Duration::from_secs(second) - Duration::from_millis(1);
+        for (worker_id, rate) in (1..=2u32).zip(stream_rates) {
+            controller.sync(
+                WorkerUsage {
+                    used_bytes: 512 * MIB,
+                    peak_bytes: 512 * MIB,
+                    used_streams: STREAMS,
+                    completed_bytes_total: rate * STREAMS * second as i64,
+                    ..usage(worker_id, 1 + second)
+                },
+                now,
+            );
+        }
+    }
+    let end = t0 + Duration::from_secs(10);
+    controller.tick(end);
+    controller.snapshot(end).target_bytes
+}
+
+/// `min_stream_rate` is compared with the goodput of the cluster divided by
+/// its requests in flight. It is a floor under that average, not under the
+/// streams of each worker.
+#[test]
+fn the_stream_rate_floor_reads_the_cluster_average_not_each_worker() {
+    let floor = MIB;
+    let budget = 1024 * MIB;
+
+    // At the floor everywhere: nothing to cut.
+    assert_eq!(budget_after_a_window_at([floor, floor]), budget);
+    // Below it everywhere: the budget shrinks in proportion.
+    let slow = floor * 9 / 10;
+    assert_eq!(budget_after_a_window_at([slow, slow]), 1024 * slow);
+
+    // The streams of worker 2 crawl at a tenth of the floor. Those of worker
+    // 1 are fast enough to keep the average above it, so the budget stays:
+    // the floor does not see the starved worker.
+    assert_eq!(budget_after_a_window_at([3 * floor, floor / 10]), budget);
+    // The streams of worker 1 are above the floor, but no longer make up for
+    // worker 2's slow source. The budget is cut for both, by a quarter: the
+    // most one window takes.
+    assert_eq!(
+        budget_after_a_window_at([floor * 6 / 5, floor / 10]),
+        budget / 4 * 3
+    );
+}
