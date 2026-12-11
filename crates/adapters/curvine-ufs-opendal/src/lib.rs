@@ -690,9 +690,8 @@ impl OpendalWriter {
         Ok(())
     }
 
-    // Object stores without append need a new object version after each
-    // flush. Replaying the local spool avoids downloading the old version,
-    // but each resumed write still uploads the entire committed prefix.
+    // On the first resumed write, seed the spool from the committed object.
+    // Later resumes avoid downloads, but still upload the committed prefix.
     async fn reopen_after_flush(&mut self) -> FsResult<()> {
         let object_path = self.object_path.clone();
         if self.supports_in_place_append() {
@@ -710,9 +709,52 @@ impl OpendalWriter {
             self.commit_timeout,
             "flush-replay",
             &object_path,
-            self.replay_spool(),
+            async {
+                if self.spool.is_none() {
+                    self.seed_spool().await?;
+                }
+                self.replay_spool().await
+            },
         )
         .await
+    }
+
+    async fn seed_spool(&mut self) -> FsResult<()> {
+        let total = u64::try_from(self.committed_pos)
+            .map_err(|_| FsError::common("invalid committed UFS position"))?;
+        let file = tempfile::tempfile()
+            .map_err(|e| FsError::common(format!("failed to create UFS write spool: {}", e)))?;
+        let mut spool = tokio::fs::File::from_std(file);
+        let mut offset = 0;
+        while offset < total {
+            let end = offset
+                .saturating_add(self.chunk_size.max(1) as u64)
+                .min(total);
+            let path = self.object_path.clone();
+            let data = with_deadline(self.operation_timeout, "flush-seed-read", &path, async {
+                self.operator
+                    .read_with(&path)
+                    .range(offset..end)
+                    .await
+                    .map_err(|e| opendal_error("Failed to read committed prefix", &path, e))
+            })
+            .await?
+            .to_bytes();
+            if data.len() != (end - offset) as usize {
+                return err_box!("committed UFS prefix has an unexpected length");
+            }
+            spool
+                .write_all(&data)
+                .await
+                .map_err(|e| FsError::common(format!("failed to write UFS write spool: {}", e)))?;
+            offset = end;
+        }
+        spool
+            .flush()
+            .await
+            .map_err(|e| FsError::common(format!("failed to flush UFS write spool: {}", e)))?;
+        self.spool = Some(spool);
+        Ok(())
     }
 
     async fn replay_spool(&mut self) -> FsResult<()> {
@@ -810,14 +852,7 @@ impl OpendalWriter {
         let data = chunk.to_bytes();
         let len = data.len();
 
-        if !self.supports_in_place_append() {
-            if self.spool.is_none() {
-                let file = tempfile::tempfile().map_err(|e| {
-                    FsError::common(format!("failed to create UFS write spool: {}", e))
-                })?;
-                self.spool = Some(tokio::fs::File::from_std(file));
-            }
-            let spool = self.spool.as_mut().unwrap();
+        if let Some(spool) = self.spool.as_mut() {
             spool
                 .write_all(&data)
                 .await
@@ -1863,6 +1898,42 @@ fn bound_stream_by_idle(
 mod range_read_tests {
     use super::*;
     use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+
+    #[test]
+    fn streaming_writer_does_not_create_spool_until_resume() {
+        let rt = AsyncRuntime::single();
+        rt.block_on(async {
+            let operator = Operator::new(Memory::default()).unwrap().finish();
+            let path = Path::new("file:///data").unwrap();
+            let mut writer = OpendalWriter {
+                operator,
+                path,
+                object_path: "data".to_string(),
+                status: FileStatus::default(),
+                pos: 0,
+                chunk: BytesMut::new(),
+                chunk_size: 4,
+                writer: None,
+                committed_pos: 0,
+                spool: None,
+                operation_timeout: Duration::from_secs(30),
+                commit_timeout: Duration::from_secs(30),
+                failed: None,
+            };
+            writer.write(b"12345678").await.unwrap();
+            assert!(writer.spool.is_none());
+            writer.flush().await.unwrap();
+            assert!(writer.spool.is_none());
+            writer.write(b"next").await.unwrap();
+            writer.flush().await.unwrap();
+            assert!(writer.spool.is_some());
+            writer.complete().await.unwrap();
+            assert_eq!(
+                writer.operator.read("data").await.unwrap().to_bytes(),
+                &b"12345678next"[..]
+            );
+        });
+    }
 
     #[test]
     fn local_writer_can_continue_after_flush() {

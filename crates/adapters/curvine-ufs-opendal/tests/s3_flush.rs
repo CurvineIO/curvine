@@ -463,13 +463,42 @@ fn writes_after_flush_preserve_committed_prefix() {
         assert!(
             server.state.lock().unwrap().requests[requests_before_resume..]
                 .iter()
-                .all(|request| !request.starts_with("GET ")),
-            "resuming a write must not download the committed prefix"
+                .any(|request| request.starts_with("GET ")),
+            "the first resumed write seeds the spool from the committed prefix"
         );
         assert_eq!(read_all(&fs, &path).await, b"first second");
+        let requests_before_second_resume = server.state.lock().unwrap().requests.len();
         writer.write(b" third").await.unwrap();
         writer.complete().await.unwrap();
+        assert!(
+            server.state.lock().unwrap().requests[requests_before_second_resume..]
+                .iter()
+                .all(|request| !request.starts_with("GET ")),
+            "subsequent resumed writes must use the local spool"
+        );
         assert_eq!(read_all(&fs, &path).await, b"first second third");
+    });
+}
+
+#[test]
+fn failed_spool_seed_is_reported_and_sticky() {
+    let (port, server) = TestS3Server::start();
+    let fs = server.fs_for(port, "s3://my-bucket/");
+    let path = Path::new("s3://my-bucket/test/missing-prefix").unwrap();
+    let rt = AsyncRuntime::single();
+    rt.block_on(async {
+        let mut writer = fs.create(&path, true).await.unwrap();
+        writer.write(b"first").await.unwrap();
+        writer.flush().await.unwrap();
+        server
+            .state
+            .lock()
+            .unwrap()
+            .objects
+            .remove("my-bucket/test/missing-prefix");
+        writer.write(b"second").await.unwrap();
+        assert!(writer.flush().await.is_err());
+        assert!(writer.complete().await.is_err());
     });
 }
 
