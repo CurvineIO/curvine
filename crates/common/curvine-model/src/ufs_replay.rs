@@ -46,3 +46,38 @@ pub struct UfsReplayStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failing: Option<UfsReplayFailing>,
 }
+
+/// One journal entry a skip request named, and what skipping it gives up.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UfsReplayEntry {
+    pub index: u64,
+    /// The UFS operations the entry carries; empty when it owes the UFS
+    /// nothing, or when `error` is set.
+    pub ops: Vec<UfsReplayOp>,
+    /// Why the operations are unknown: the entry could not be read or decoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Answer to a skip request.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UfsReplaySkipResult {
+    /// The status right after the registration.
+    pub status: UfsReplayStatus,
+    /// The entries the request named, in ascending index order. Empty when
+    /// the master predates the field.
+    pub entries: Vec<UfsReplayEntry>,
+}
+
+/// Answer to an unskip request.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UfsReplayUnskipResult {
+    /// The status right after the withdrawal.
+    pub status: UfsReplayStatus,
+    /// Registrations removed before the replayer used them: these entries are
+    /// replayed as usual.
+    pub withdrawn: Vec<u64>,
+    /// Indexes that had no registration left. The replayer is already past
+    /// the ones at or below `status.ufs_applied`.
+    pub not_registered: Vec<u64>,
+}

@@ -101,6 +101,7 @@ pub enum RpcCode {
     BindMount = 71,
     UfsReplayStatus = 72,
     UfsReplaySkip = 73,
+    UfsReplayUnskip = 74,
 
     // block interface.
     WriteBlock = 80,

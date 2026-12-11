@@ -1342,12 +1342,29 @@ impl FsClient {
     }
 
     /// Registers journal indexes whose UFS side effects the active master's
-    /// replayer must skip, and returns the status after the registration.
-    pub async fn ufs_replay_skip(&self, indexes: Vec<u64>) -> FsResult<UfsReplayStatus> {
-        let rep: UfsReplaySkipResponse = self
-            .rpc(RpcCode::UfsReplaySkip, UfsReplaySkipRequest { indexes })
+    /// replayer must skip. Without `force` the master only accepts the entry
+    /// its replayer is failing on. Returns the status after the registration
+    /// and what each named entry would have done on UFS.
+    pub async fn ufs_replay_skip(
+        &self,
+        indexes: Vec<u64>,
+        force: bool,
+    ) -> FsResult<UfsReplaySkipResult> {
+        let req = UfsReplaySkipRequest {
+            indexes,
+            force: Some(force),
+        };
+        let rep: UfsReplaySkipResponse = self.rpc(RpcCode::UfsReplaySkip, req).await?;
+        ProtoUtils::ufs_replay_skip_result_from_pb(rep)
+    }
+
+    /// Withdraws skip registrations the replayer has not consumed yet, and
+    /// reports which of them were still there to withdraw.
+    pub async fn ufs_replay_unskip(&self, indexes: Vec<u64>) -> FsResult<UfsReplayUnskipResult> {
+        let rep: UfsReplayUnskipResponse = self
+            .rpc(RpcCode::UfsReplayUnskip, UfsReplayUnskipRequest { indexes })
             .await?;
-        ProtoUtils::ufs_replay_status_from_pb(rep.status)
+        ProtoUtils::ufs_replay_unskip_result_from_pb(rep)
     }
 
     pub async fn rpc<T, R>(&self, code: RpcCode, header: T) -> FsResult<R>
@@ -2187,7 +2204,7 @@ mod tests {
         let keep_context_runtimes_for_test = keep_context_runtimes.clone();
 
         runtime.block_on(async move {
-            // The fake leader answers both codes with a successful empty body,
+            // The fake leader answers every code with a successful empty body,
             // which decodes as a response that carries no status.
             let leader_addr = start_fake_rpc_server(FakeRpcState::new(FAKE_LEADER)).await;
             let (context, context_runtime) = follower_route_context(false, 250, &leader_addr);
@@ -2205,7 +2222,13 @@ mod tests {
             let error = client.ufs_replay_status().await.unwrap_err().to_string();
             assert!(error.contains("field `status` is missing"), "{}", error);
             let error = client
-                .ufs_replay_skip(vec![1])
+                .ufs_replay_skip(vec![1], false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("field `status` is missing"), "{}", error);
+            let error = client
+                .ufs_replay_unskip(vec![1])
                 .await
                 .unwrap_err()
                 .to_string();

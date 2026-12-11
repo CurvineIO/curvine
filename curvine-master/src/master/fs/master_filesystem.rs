@@ -2675,9 +2675,25 @@ impl MasterFilesystem {
     }
 
     /// Makes the UFS replayer step over `indexes` without running their UFS
-    /// effects. Returns the status after the registration.
-    pub fn ufs_replay_skip(&self, indexes: &[u64]) -> FsResult<UfsReplayStatus> {
-        self.ufs_replay()?.skip(indexes)
+    /// effects; see `UfsReplayControl::skip`. `origin` names the caller in
+    /// the master log.
+    pub fn ufs_replay_skip(
+        &self,
+        indexes: &[u64],
+        force: bool,
+        origin: &str,
+    ) -> FsResult<UfsReplaySkipResult> {
+        self.ufs_replay()?.skip(indexes, force, origin)
+    }
+
+    /// Withdraws skip registrations the replayer has not consumed yet; see
+    /// `UfsReplayControl::unskip`.
+    pub fn ufs_replay_unskip(
+        &self,
+        indexes: &[u64],
+        origin: &str,
+    ) -> FsResult<UfsReplayUnskipResult> {
+        self.ufs_replay()?.unskip(indexes, origin)
     }
 
     // Add a test worker and unit tests will use it.
