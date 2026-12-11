@@ -1902,27 +1902,31 @@ mod range_read_tests {
     use super::*;
     use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 
+    /// A writer on the in-memory backend, which cannot append, so it takes the
+    /// spool-and-replay path after a flush.
+    fn memory_writer(chunk_size: usize) -> OpendalWriter {
+        OpendalWriter {
+            operator: Operator::new(Memory::default()).unwrap().finish(),
+            path: Path::new("file:///data").unwrap(),
+            object_path: "data".to_string(),
+            status: FileStatus::default(),
+            pos: 0,
+            chunk: BytesMut::new(),
+            chunk_size,
+            writer: None,
+            committed_pos: 0,
+            spool: None,
+            operation_timeout: Duration::from_secs(30),
+            commit_timeout: Duration::from_secs(30),
+            failed: None,
+        }
+    }
+
     #[test]
     fn streaming_writer_does_not_create_spool_until_resume() {
         let rt = AsyncRuntime::single();
         rt.block_on(async {
-            let operator = Operator::new(Memory::default()).unwrap().finish();
-            let path = Path::new("file:///data").unwrap();
-            let mut writer = OpendalWriter {
-                operator,
-                path,
-                object_path: "data".to_string(),
-                status: FileStatus::default(),
-                pos: 0,
-                chunk: BytesMut::new(),
-                chunk_size: 4,
-                writer: None,
-                committed_pos: 0,
-                spool: None,
-                operation_timeout: Duration::from_secs(30),
-                commit_timeout: Duration::from_secs(30),
-                failed: None,
-            };
+            let mut writer = memory_writer(4);
             writer.write(b"12345678").await.unwrap();
             assert!(writer.spool.is_none());
             writer.flush().await.unwrap();
@@ -1934,6 +1938,48 @@ mod range_read_tests {
             assert_eq!(
                 writer.operator.read("data").await.unwrap().to_bytes(),
                 &b"12345678next"[..]
+            );
+        });
+    }
+
+    /// A full temp filesystem must fail the write that hit it. Tokio's
+    /// `write_all` returns once the blocking write is dispatched, so only the
+    /// spool `flush` sees its `ENOSPC`; without it the chunk would be uploaded
+    /// and committed while the spool silently lacks it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_spool_fails_the_write_and_keeps_the_committed_object() {
+        let rt = AsyncRuntime::single();
+        rt.block_on(async {
+            let mut writer = memory_writer(4);
+            writer.write(b"12345678").await.unwrap();
+            writer.flush().await.unwrap();
+            // Resume: seed the spool, replay "12345678" and send "next" into a
+            // new upload that is not committed yet; "more" stays buffered.
+            writer.write(b"nextmore").await.unwrap();
+            assert!(writer.spool.is_some() && writer.writer.is_some());
+
+            // Every write to /dev/full fails with ENOSPC.
+            let full = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            writer.spool = Some(tokio::fs::File::from_std(full));
+
+            let err = writer
+                .flush()
+                .await
+                .expect_err("a chunk the spool cannot store must fail the flush");
+            assert!(err.to_string().contains("UFS write spool"), "{}", err);
+            assert!(
+                writer.complete().await.is_err(),
+                "the spool failure must stay sticky"
+            );
+            assert_eq!(
+                writer.operator.read("data").await.unwrap().to_bytes(),
+                &b"12345678"[..],
+                "the aborted upload must leave the last committed object in place"
             );
         });
     }
