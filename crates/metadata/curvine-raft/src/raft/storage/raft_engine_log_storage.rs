@@ -154,6 +154,14 @@ impl LogStorage for RaftEngineLogStorage {
         store.set_entries(entries)
     }
 
+    fn put_covered_entries(&self, entries: &[Entry]) -> RaftResult<()> {
+        self.write().put_covered_entries(entries)
+    }
+
+    fn replace_snapshot_data(&self, data: SnapshotData) -> RaftResult<Option<SnapshotData>> {
+        self.write().replace_snapshot_data(data)
+    }
+
     fn scan_entries(&self, low: u64, high: u64) -> RaftResult<Vec<Entry>> {
         let store = self.read();
         store.scan_entries(low, high)
@@ -547,19 +555,35 @@ impl RaftEngineCore {
         Ok(())
     }
 
-    // Allocate a fresh segment group inside `batch` and record the map update.
-    // The caller must add the entries to the returned group in the same batch.
-    fn new_segment(&self, batch: &mut LogBatch) -> RaftResult<u64> {
+    fn segment_span(&self, group: u64) -> Option<(u64, u64)> {
+        match (
+            self.engine.first_index(group),
+            self.engine.last_index(group),
+        ) {
+            (Some(first), Some(last)) => Some((first, last)),
+            _ => None,
+        }
+    }
+
+    // Allocate a segment group id inside `batch`. The caller adds the entries
+    // and writes the segment map itself, so a caller that may trim other
+    // segments writes the map once with the final list.
+    fn allocate_group(&self, batch: &mut LogBatch) -> RaftResult<u64> {
         let group = self.next_group;
-        let mut segments = self.segments.clone();
-        segments.push(group);
-        Self::put_segments(batch, &segments)?;
         Self::put_meta(
             batch,
             Self::NEXT_GROUP_KEY,
             (group + 1).to_be_bytes().to_vec(),
         )?;
         Ok(group)
+    }
+
+    fn entry_in_group(&self, group: u64, index: u64) -> RaftResult<Entry> {
+        match self.engine.get_entry::<EntryEnvelope>(group, index) {
+            Ok(Some(value)) => decode_entry(&value),
+            Ok(None) => err_box!("entry {} not exists in segment {}", index, group),
+            Err(e) => Err(engine_error(e)),
+        }
     }
 
     pub fn append(&mut self, entries: &[Entry]) -> RaftResult<()> {
@@ -595,13 +619,13 @@ impl RaftEngineCore {
                 if entries[0].index <= active_last + 1 {
                     active
                 } else {
-                    let group = self.new_segment(&mut batch)?;
+                    let group = self.allocate_group(&mut batch)?;
                     created_segment = Some(group);
                     group
                 }
             }
             None => {
-                let group = self.new_segment(&mut batch)?;
+                let group = self.allocate_group(&mut batch)?;
                 created_segment = Some(group);
                 group
             }
@@ -616,6 +640,11 @@ impl RaftEngineCore {
         }
         let new_last = entries[entries.len() - 1].index;
         Self::put_index_range(&mut batch, self.first_index(), new_last)?;
+        if let Some(group) = created_segment {
+            let mut segments = self.segments.clone();
+            segments.push(group);
+            Self::put_segments(&mut batch, &segments)?;
+        }
         self.write_batch(&mut batch)?;
 
         if let Some(group) = created_segment {
@@ -625,6 +654,158 @@ impl RaftEngineCore {
         self.last_index = Some(new_last);
 
         Ok(())
+    }
+
+    /// Persist entries a snapshot covers but that lie below `first_index`,
+    /// mirroring `RocksStorageCore::put_covered_entries`: raft must not see
+    /// them (the stored index range is untouched), but `scan_entries` must,
+    /// because they are the only copy of the `(ufs_applied, snapshot]` range a
+    /// member received over the wire.
+    ///
+    /// raft-engine cannot write a hole into a group, so a page that does not
+    /// continue a segment opens a new one, inserted into the map by index. A
+    /// page that overlaps an existing segment is written there, and the
+    /// overlapped range is compacted out of every other segment, so each index
+    /// is stored exactly once.
+    pub fn put_covered_entries(&mut self, entries: &[Entry]) -> RaftResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        for pair in entries.windows(2) {
+            if pair[1].index != pair[0].index + 1 {
+                return err_box!(
+                    "covered journal entries must be consecutive: {} then {}",
+                    pair[0].index,
+                    pair[1].index
+                );
+            }
+        }
+
+        let lo = entries[0].index;
+        let hi = entries[entries.len() - 1].index;
+
+        let mut batch = LogBatch::default();
+        let mut segments = self.segments.clone();
+
+        // A page that starts inside a segment or continues its tail is written
+        // there: raft-engine truncates the suffix from the first appended
+        // index, so the entries above the page are re-appended below.
+        let existing = segments.iter().copied().find(|&group| {
+            self.segment_span(group)
+                .is_some_and(|(first, last)| first <= lo && lo <= last + 1)
+        });
+
+        let mut created = false;
+        let target = match existing {
+            Some(group) => group,
+            None => {
+                let group = self.allocate_group(&mut batch)?;
+                let pos = segments
+                    .iter()
+                    .position(|&g| self.engine.first_index(g).is_some_and(|first| first > lo))
+                    .unwrap_or(segments.len());
+                segments.insert(pos, group);
+                created = true;
+                group
+            }
+        };
+
+        let mut to_write: Vec<Entry> = entries.to_vec();
+        if let Some((_, last)) = self.segment_span(target) {
+            if last > hi {
+                for index in hi + 1..=last {
+                    to_write.push(self.entry_in_group(target, index)?);
+                }
+            }
+        }
+        let envelopes: Vec<BytesValue> = to_write.iter().map(envelope).collect();
+        batch
+            .add_entries::<EntryEnvelope>(target, &envelopes)
+            .map_err(engine_error)?;
+
+        // Drop the page's range from every other segment, so `scan_entries`
+        // returns each index once. A segment that starts after the page keeps
+        // its suffix; one fully covered is dropped.
+        let mut kept = Vec::with_capacity(segments.len());
+        for &group in &segments {
+            if group == target {
+                kept.push(group);
+                continue;
+            }
+            match self.segment_span(group) {
+                Some((first, last)) if first <= hi && last >= lo => {
+                    if hi >= last {
+                        batch.add_command(group, Command::Clean);
+                    } else {
+                        batch.add_command(group, Command::Compact { index: hi + 1 });
+                        kept.push(group);
+                    }
+                }
+                Some(_) => kept.push(group),
+                None => {
+                    batch.add_command(group, Command::Clean);
+                }
+            }
+        }
+        // A new segment exists only in `segments`, never in the persisted map,
+        // so the map must be written even when no existing segment is trimmed.
+        if created || kept != self.segments {
+            Self::put_segments(&mut batch, &kept)?;
+        }
+        self.write_batch(&mut batch)?;
+
+        self.segments = kept;
+        if created {
+            self.next_group = target + 1;
+        }
+        Ok(())
+    }
+
+    /// Swap the registered snapshot payload while keeping its raft metadata,
+    /// mirroring `RocksStorageCore::replace_snapshot_data`. Returns the
+    /// previous payload, or `None` when `data` is older than the registration.
+    pub fn replace_snapshot_data(
+        &mut self,
+        data: SnapshotData,
+    ) -> RaftResult<Option<SnapshotData>> {
+        let Some(value) = self.engine.get(Self::META_GROUP, Self::SNAP_KEY) else {
+            self.create_snapshot(data)?;
+            return Ok(Some(SnapshotData::default()));
+        };
+
+        let mut snapshot = Snapshot::decode(&value[..])
+            .map_err(|e| RaftError::from(format!("failed to decode raft snapshot: {e}")))?;
+        let registered_index = snapshot.get_metadata().index;
+        let new_index = data.fsm_state.applied.index;
+        if new_index < registered_index {
+            return Ok(None);
+        }
+
+        let previous = SnapshotData::decode(snapshot.get_data()).ok();
+        if new_index > registered_index {
+            // Never register a payload the log has not committed, same as the
+            // RocksDB backend.
+            if new_index > self.raft_state.hard_state.commit {
+                return err_box!(
+                    "snapshot temporarily unavailable: request_index {}, hard_state {:?}",
+                    new_index,
+                    self.raft_state.hard_state
+                );
+            }
+
+            let term = self.get_check(new_index)?.term;
+            let meta = snapshot.mut_metadata();
+            meta.index = new_index;
+            meta.term = term;
+            meta.set_conf_state(self.raft_state.conf_state.clone());
+        }
+
+        snapshot.data = data.encode_to_vec();
+        let mut batch = LogBatch::default();
+        Self::put_index_range(&mut batch, self.first_index(), self.last_index())?;
+        Self::put_meta(&mut batch, Self::SNAP_KEY, snapshot.encode_to_vec())?;
+        self.write_batch(&mut batch)?;
+        Ok(Some(previous.unwrap_or_default()))
     }
 
     // Test-only: replace the whole log, mirroring RocksStorageCore::set_entries.

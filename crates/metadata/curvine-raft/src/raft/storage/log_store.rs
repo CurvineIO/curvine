@@ -83,6 +83,20 @@ impl LogStorage for LogStore {
         }
     }
 
+    fn put_covered_entries(&self, entries: &[Entry]) -> RaftResult<()> {
+        match self {
+            Self::Rocks(store) => store.put_covered_entries(entries),
+            Self::Engine(store) => store.put_covered_entries(entries),
+        }
+    }
+
+    fn replace_snapshot_data(&self, data: SnapshotData) -> RaftResult<Option<SnapshotData>> {
+        match self {
+            Self::Rocks(store) => store.replace_snapshot_data(data),
+            Self::Engine(store) => store.replace_snapshot_data(data),
+        }
+    }
+
     fn scan_entries(&self, low: u64, high: u64) -> RaftResult<Vec<Entry>> {
         match self {
             Self::Rocks(store) => store.scan_entries(low, high),

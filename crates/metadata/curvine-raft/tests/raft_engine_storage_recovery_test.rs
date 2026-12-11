@@ -22,6 +22,7 @@
 use curvine_config::LogBackend;
 use curvine_core_error::CommonResult;
 use curvine_raft::conf::{JournalConf, JournalConfExt};
+use curvine_raft::proto::raft::SnapshotData;
 use curvine_raft::raft::storage::{LogStorage, LogStore, RaftEngineCore, RaftEngineLogStorage};
 use curvine_raft::raft::RaftError;
 use curvine_runtime::common::{FileUtils, Utils};
@@ -695,6 +696,212 @@ fn log_backend_config_selects_the_store() {
     rocks_conf.log_backend = LogBackend::Rocksdb;
     let store = LogStore::from_conf(&rocks_conf, true);
     assert_eq!(store.backend(), LogBackend::Rocksdb);
+}
+
+// A member that downloaded a snapshot never had the entries the snapshot
+// covers, so the payload restores them below first_index: UFS replay can read
+// them, raft must not. Mirrors the RocksDB backend's test of the same name.
+#[test]
+fn put_covered_entries_restores_the_ufs_backlog_of_a_remote_snapshot() -> CommonResult<()> {
+    let conf = test_conf("covered-entries");
+    let mut storage = RaftEngineCore::new(&conf, true);
+    storage.apply_snapshot(snapshot_at(10, 2))?;
+    assert_eq!(storage.first_index(), 11);
+
+    storage.put_covered_entries(
+        &(4..=10)
+            .map(|index| Entry {
+                index,
+                term: 2,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>(),
+    )?;
+
+    assert_eq!(
+        storage.scan_entries(4, 11)?,
+        (4..=10)
+            .map(|index| Entry {
+                index,
+                term: 2,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>(),
+        "the owed (ufs_applied, snapshot] range must be replayable"
+    );
+    assert_eq!(
+        storage.first_index(),
+        11,
+        "covered entries must not move the raft floor"
+    );
+    assert_eq!(storage.last_index(), 10);
+    drop(storage);
+
+    let store = RaftEngineLogStorage::new(RaftEngineCore::new(&conf, false));
+    assert!(
+        Storage::entries(&store, 4, 11, None, GetEntriesContext::empty(false)).is_err(),
+        "raft must not serve entries a snapshot covers"
+    );
+    drop(store);
+
+    // The restored range survives a reopen and is still invisible to raft.
+    let mut storage = RaftEngineCore::new(&conf, false);
+    storage.init_state()?;
+    assert_eq!(storage.scan_entries(4, 11)?.len(), 7);
+    assert_eq!(storage.first_index(), 11);
+    Ok(())
+}
+
+// Covered entries can overlap a stale tail the member still holds. The page
+// replaces that range inside its segment and the entries above it survive, so
+// scan_entries returns every index exactly once.
+#[test]
+fn put_covered_entries_replaces_a_stale_tail_without_duplicates() -> CommonResult<()> {
+    let conf = test_conf("covered-stale-tail");
+    let mut storage = RaftEngineCore::new(&conf, true);
+    storage.append(&indexed_entries(1, 12))?;
+    storage.compact(4)?;
+    storage.apply_snapshot(snapshot_at(10, 2))?;
+    assert_eq!(storage.first_index(), 11);
+    assert_eq!(storage.last_index(), 12);
+
+    let page: Vec<Entry> = (4..=10)
+        .map(|index| Entry {
+            index,
+            term: 5,
+            ..Default::default()
+        })
+        .collect();
+    storage.put_covered_entries(&page)?;
+
+    let stored = storage.scan_entries(4, 13)?;
+    assert_eq!(
+        stored.iter().map(|e| e.index).collect::<Vec<_>>(),
+        (4..=12).collect::<Vec<_>>(),
+        "each index must be stored once"
+    );
+    assert_eq!(stored[0].term, 5, "the payload replaces index 4");
+    assert_eq!(stored[6].term, 5, "the payload replaces index 10");
+    assert_eq!(stored[7].term, 1, "retained raft entries above survive");
+    assert_eq!(stored[8].term, 1);
+    assert_eq!(storage.first_index(), 11);
+    assert_eq!(storage.last_index(), 12);
+
+    drop(storage);
+    let mut storage = RaftEngineCore::new(&conf, false);
+    storage.init_state()?;
+    assert_eq!(
+        storage
+            .scan_entries(4, 13)?
+            .iter()
+            .map(|e| e.index)
+            .collect::<Vec<_>>(),
+        (4..=12).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+// replace_snapshot_data keeps the registration's raft metadata, swaps the
+// payload, and reports the previous payload; an older payload changes nothing.
+#[test]
+fn replace_snapshot_data_keeps_metadata_and_returns_the_previous_payload() -> CommonResult<()> {
+    let conf = test_conf("replace-snapshot");
+    let mut storage = RaftEngineCore::new(&conf, true);
+    storage.append(&indexed_entries(1, 5))?;
+    storage.set_hard_state(HardState {
+        term: 2,
+        commit: 5,
+        ..Default::default()
+    })?;
+
+    let mut first = SnapshotData::default();
+    first.fsm_state.applied.index = 3;
+    first.fsm_state.ufs_applied.index = 2;
+    first.snapshot_id = 3;
+    storage.create_snapshot(first)?;
+    assert_eq!(storage.last_snapshot()?.get_metadata().index, 3);
+
+    let mut second = SnapshotData::default();
+    second.fsm_state.applied.index = 5;
+    second.fsm_state.ufs_applied.index = 4;
+    second.snapshot_id = 5;
+    let previous = storage
+        .replace_snapshot_data(second)?
+        .expect("the newer payload is registered");
+    assert_eq!(previous.snapshot_id, 3);
+
+    let snapshot = storage.last_snapshot()?;
+    assert_eq!(snapshot.get_metadata().index, 5);
+    assert_eq!(
+        snapshot.get_metadata().term,
+        1,
+        "the term still comes from the log"
+    );
+    let payload = SnapshotData::decode(snapshot.get_data())?;
+    assert_eq!(payload.snapshot_id, 5);
+
+    let mut older = SnapshotData::default();
+    older.fsm_state.applied.index = 4;
+    assert!(
+        storage.replace_snapshot_data(older)?.is_none(),
+        "an older payload must not replace the registration"
+    );
+
+    drop(storage);
+    let mut storage = RaftEngineCore::new(&conf, false);
+    storage.init_state()?;
+    assert_eq!(storage.last_snapshot()?.get_metadata().index, 5);
+    Ok(())
+}
+
+// The master runs on `LogStore`, so both backends must forward the snapshot
+// hooks main added; before this fix they resolved to the erroring defaults and
+// every snapshot install failed.
+#[test]
+fn log_store_forwards_the_snapshot_covered_entry_and_payload_hooks() -> CommonResult<()> {
+    for backend in [LogBackend::Rocksdb, LogBackend::RaftEngine] {
+        let mut conf = test_conf(&format!("log-store-hooks-{:?}", backend));
+        conf.log_backend = backend;
+        let store = LogStore::from_conf(&conf, true);
+        store.append(&indexed_entries(1, 10))?;
+        store.set_hard_state(&HardState {
+            term: 1,
+            commit: 10,
+            ..Default::default()
+        })?;
+
+        let mut registered = SnapshotData::default();
+        registered.fsm_state.applied.index = 3;
+        registered.snapshot_id = 3;
+        store.create_snapshot(registered)?;
+
+        let mut replacement = SnapshotData::default();
+        replacement.fsm_state.applied.index = 5;
+        replacement.snapshot_id = 5;
+        let previous = store
+            .replace_snapshot_data(replacement)?
+            .expect("replace_snapshot_data must work through LogStore");
+        assert_eq!(
+            previous.snapshot_id, 3,
+            "{backend:?}: the previous payload is returned"
+        );
+
+        store.apply_snapshot(snapshot_at(10, 2))?;
+        assert_eq!(store.first_index()?, 11);
+        store.put_covered_entries(&indexed_entries(4, 10))?;
+        assert_eq!(
+            store.scan_entries(4, 11)?.len(),
+            7,
+            "{backend:?}: owed entries must be replayable through LogStore"
+        );
+        assert_eq!(store.first_index()?, 11);
+        assert_eq!(store.last_index()?, 10);
+        assert!(
+            Storage::entries(&store, 4, 11, None, GetEntriesContext::empty(false)).is_err(),
+            "{backend:?}: raft must not serve covered entries"
+        );
+    }
+    Ok(())
 }
 
 // Drive a real raft-rs leader over the engine backend: entries replicate to a
