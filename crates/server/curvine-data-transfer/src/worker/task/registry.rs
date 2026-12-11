@@ -43,8 +43,15 @@ impl JobRegistry {
     where
         P: JobPlugin + 'static,
     {
-        for task_kind in plugin.task_kinds() {
-            if self.plugins.contains_key(&task_kind) {
+        let task_kinds = plugin.task_kinds();
+        if task_kinds.is_empty() {
+            return Err(FsError::common(format!(
+                "job plugin {} must declare at least one kind",
+                plugin.name()
+            )));
+        }
+        for task_kind in &task_kinds {
+            if self.plugins.contains_key(task_kind) {
                 return Err(FsError::common(format!(
                     "job plugin already registered for task kind {:?}",
                     task_kind
@@ -52,7 +59,7 @@ impl JobRegistry {
             }
         }
         let plugin = Arc::new(plugin);
-        for task_kind in plugin.task_kinds() {
+        for task_kind in task_kinds {
             self.plugins.insert(task_kind, plugin.clone());
         }
         Ok(())
@@ -179,6 +186,44 @@ mod tests {
             .unwrap();
         let outcome = rt.block_on(async { tokio::spawn(future).await.unwrap().unwrap() });
         assert_eq!(outcome.outcome, TaskOutcome::Canceled);
+    }
+
+    struct EmptyPlugin;
+
+    impl JobPlugin for EmptyPlugin {
+        fn task_kinds(&self) -> Vec<TransferKind> {
+            Vec::new()
+        }
+
+        fn name(&self) -> &'static str {
+            "empty-test-plugin"
+        }
+
+        fn resource_class(&self) -> ResourceClass {
+            ResourceClass::Cpu
+        }
+
+        fn create_executor(
+            &self,
+            _task: Arc<crate::worker::task::TaskContext>,
+            _reporter: ProgressReporter,
+        ) -> FsResult<Box<dyn JobExecutor>> {
+            Ok(Box::new(TestExecutor))
+        }
+    }
+
+    #[test]
+    fn registry_rejects_a_plugin_that_declares_no_kinds() {
+        let mut registry = JobRegistry::new();
+        let error = registry
+            .register(EmptyPlugin)
+            .expect_err("a plugin with no kinds must not register silently");
+        assert!(
+            error.to_string().contains("empty-test-plugin"),
+            "the error must name the plugin: {error}"
+        );
+        assert!(error.to_string().contains("must declare at least one kind"));
+        assert!(registry.is_empty());
     }
 
     #[test]

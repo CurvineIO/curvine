@@ -13,11 +13,15 @@
 // limitations under the License.
 
 use super::TaskManager;
+use crate::worker::task::{
+    JobExecutor, JobFuture, JobPlugin, JobRegistry, ProgressReporter, ResourceClass, TaskContext,
+    TaskExecCtx, TaskOutcome,
+};
 use curvine_config::ClusterConf;
 use curvine_error::{FsError, FsResult};
 use curvine_fs_api::RpcCode;
 use curvine_model::{
-    TransferJobInfo, TransferTaskInfo, TransferTaskReportInfo, TransferTaskResult,
+    TransferJobInfo, TransferKind, TransferTaskInfo, TransferTaskReportInfo, TransferTaskResult,
     WorkerTaskProgress, WorkerTaskState,
 };
 use curvine_net::net::{ConnState, NetUtils};
@@ -28,6 +32,7 @@ use curvine_rpc::handler::{HandlerService, MessageHandler};
 use curvine_rpc::message::{Builder, Message};
 use curvine_rpc::server::{RpcServer, ServerConf};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -248,4 +253,345 @@ async fn oversize_inline_result_is_rejected_on_worker() {
         .unwrap();
     assert_eq!(progress.state, WorkerTaskState::Pending);
     assert_eq!(result, None);
+}
+
+struct ErroringExecutor;
+
+impl JobExecutor for ErroringExecutor {
+    fn run(self: Box<Self>, _: TaskExecCtx) -> JobFuture {
+        Box::pin(async { Err(FsError::common("plugin executor crashed")) })
+    }
+}
+
+struct ErroringPlugin;
+
+impl JobPlugin for ErroringPlugin {
+    fn task_kinds(&self) -> Vec<TransferKind> {
+        vec![TransferKind::Load]
+    }
+
+    fn name(&self) -> &'static str {
+        "erroring-result-test-plugin"
+    }
+
+    fn resource_class(&self) -> ResourceClass {
+        ResourceClass::Cpu
+    }
+
+    fn create_executor(
+        &self,
+        _task: Arc<TaskContext>,
+        _reporter: ProgressReporter,
+    ) -> FsResult<Box<dyn JobExecutor>> {
+        Ok(Box::new(ErroringExecutor))
+    }
+}
+
+#[test]
+fn executor_error_is_reported_as_a_failed_attempt() {
+    let rt = Arc::new(Runtime::single());
+    let port = NetUtils::hold_available_port();
+    let recorder = ReportRecorder::default();
+    let server = RpcServer::with_rt(
+        rt.clone(),
+        ServerConf::with_hostname("127.0.0.1", port),
+        recorder.clone(),
+    );
+    let mut listener = server.new_state_listener();
+    let server_task = rt.spawn(async move { server.run().await });
+
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), listener.wait_startup())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut conf = ClusterConf::default();
+        conf.transfer.endpoints = vec![format!("127.0.0.1:{port}")];
+        let mut manager = TaskManager::with_rt(rt.clone(), &conf, "session").unwrap();
+        let mut registry = JobRegistry::new();
+        registry.register(ErroringPlugin).unwrap();
+        manager.registry = Arc::new(registry);
+
+        let submitted = manager.submit_task(sample_task()).unwrap();
+        assert!(
+            submitted.accepted,
+            "submit rejected: {}",
+            submitted.reject_reason
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while recorder.0.lock().unwrap().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the failed attempt must be reported instead of dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    server_task.abort();
+    let _ = rt.block_on(server_task);
+
+    let reports = recorder.0.lock().unwrap();
+    assert_eq!(reports.len(), 1);
+    let report = &reports[0];
+    assert_eq!(report.job_id, "job");
+    assert_eq!(report.run_id, 1);
+    assert_eq!(report.attempt_id, 2);
+    assert_eq!(
+        report.state,
+        TransferTaskStateProto::TransferTaskFailed as i32
+    );
+    assert!(
+        report.progress.message.contains("plugin executor crashed"),
+        "unexpected message: {}",
+        report.progress.message
+    );
+}
+
+#[test]
+fn unconfirmed_failure_report_keeps_the_failed_attempt_queryable() {
+    let rt = Arc::new(Runtime::single());
+    let dead_port = NetUtils::get_available_port();
+    let mut conf = ClusterConf::default();
+    conf.transfer.endpoints = vec![format!("127.0.0.1:{dead_port}")];
+    let mut manager = TaskManager::with_rt(rt.clone(), &conf, "session").unwrap();
+    let mut registry = JobRegistry::new();
+    registry.register(ErroringPlugin).unwrap();
+    manager.registry = Arc::new(registry);
+
+    let submitted = manager.submit_task(sample_task()).unwrap();
+    assert!(
+        submitted.accepted,
+        "submit rejected: {}",
+        submitted.reject_reason
+    );
+    rt.block_on(async {
+        // Run past the bounded initial delivery attempts (three tries with
+        // backoff). No acknowledgement can arrive on a closed port, so the
+        // attempt must be retained for scheduler probes instead of removed.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+    });
+
+    let (progress, result) = manager
+        .query_transfer_task("job", "task", 1, 2, "session")
+        .expect("an unacknowledged failure report must keep the attempt queryable");
+    assert_eq!(progress.state, WorkerTaskState::Failed);
+    assert!(
+        progress.message.contains("plugin executor crashed"),
+        "unexpected message: {}",
+        progress.message
+    );
+    assert_eq!(result, None);
+}
+
+struct CancelThenErrorExecutor {
+    started: Arc<AtomicBool>,
+}
+
+impl JobExecutor for CancelThenErrorExecutor {
+    fn run(self: Box<Self>, ctx: TaskExecCtx) -> JobFuture {
+        Box::pin(async move {
+            self.started.store(true, Ordering::Release);
+            while !ctx.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(FsError::common(
+                "plugin executor stopped after cancellation",
+            ))
+        })
+    }
+}
+
+struct CancelThenErrorPlugin(Arc<AtomicBool>);
+
+impl JobPlugin for CancelThenErrorPlugin {
+    fn task_kinds(&self) -> Vec<TransferKind> {
+        vec![TransferKind::Load]
+    }
+
+    fn name(&self) -> &'static str {
+        "cancel-then-error-test-plugin"
+    }
+
+    fn resource_class(&self) -> ResourceClass {
+        ResourceClass::Cpu
+    }
+
+    fn create_executor(
+        &self,
+        _task: Arc<TaskContext>,
+        _reporter: ProgressReporter,
+    ) -> FsResult<Box<dyn JobExecutor>> {
+        Ok(Box::new(CancelThenErrorExecutor {
+            started: self.0.clone(),
+        }))
+    }
+}
+
+#[test]
+fn executor_error_after_cancellation_reports_canceled() {
+    let rt = Arc::new(Runtime::single());
+    let dead_port = NetUtils::get_available_port();
+    let mut conf = ClusterConf::default();
+    conf.transfer.endpoints = vec![format!("127.0.0.1:{dead_port}")];
+    let mut manager = TaskManager::with_rt(rt.clone(), &conf, "session").unwrap();
+    let started = Arc::new(AtomicBool::new(false));
+    let mut registry = JobRegistry::new();
+    registry
+        .register(CancelThenErrorPlugin(started.clone()))
+        .unwrap();
+    manager.registry = Arc::new(registry);
+
+    let submitted = manager.submit_task(sample_task()).unwrap();
+    assert!(
+        submitted.accepted,
+        "submit rejected: {}",
+        submitted.reject_reason
+    );
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !started.load(Ordering::Acquire) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the plugin executor did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    manager.cancel_job("job").unwrap();
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = manager
+                .query_transfer_task("job", "task", 1, 2, "session")
+                .map(|(progress, _)| progress.state);
+            if state == Some(WorkerTaskState::Canceled) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the canceled attempt was never recorded: state={state:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    let (progress, result) = manager
+        .query_transfer_task("job", "task", 1, 2, "session")
+        .expect("the canceled attempt stays queryable while its report is unacknowledged");
+    assert_eq!(progress.state, WorkerTaskState::Canceled);
+    assert!(
+        !progress.message.contains("task executor failed"),
+        "a canceled attempt must not be reported as failed: {}",
+        progress.message
+    );
+    assert_eq!(result, None);
+}
+
+struct PublishThenErrorExecutor {
+    task: Arc<TaskContext>,
+    reporter: ProgressReporter,
+}
+
+impl JobExecutor for PublishThenErrorExecutor {
+    fn run(self: Box<Self>, _: TaskExecCtx) -> JobFuture {
+        Box::pin(async move {
+            let progress = WorkerTaskProgress {
+                state: WorkerTaskState::Completed,
+                ..self.task.progress()
+            };
+            let result = TransferTaskResult::Reference {
+                reference: "cv:///results/task".into(),
+                size: 11,
+            };
+            // The recorder rejects reference results, so the plugin's own
+            // final report fails after it has published the result locally.
+            self.reporter.report(progress, Some(result)).await?;
+            Ok(TaskOutcome::Completed.into())
+        })
+    }
+}
+
+struct PublishThenErrorPlugin;
+
+impl JobPlugin for PublishThenErrorPlugin {
+    fn task_kinds(&self) -> Vec<TransferKind> {
+        vec![TransferKind::Load]
+    }
+
+    fn name(&self) -> &'static str {
+        "publish-then-error-test-plugin"
+    }
+
+    fn resource_class(&self) -> ResourceClass {
+        ResourceClass::Cpu
+    }
+
+    fn create_executor(
+        &self,
+        task: Arc<TaskContext>,
+        reporter: ProgressReporter,
+    ) -> FsResult<Box<dyn JobExecutor>> {
+        Ok(Box::new(PublishThenErrorExecutor { task, reporter }))
+    }
+}
+
+#[test]
+fn completed_result_survives_a_failed_final_report() {
+    let rt = Arc::new(Runtime::single());
+    let port = NetUtils::hold_available_port();
+    let recorder = ReportRecorder::default();
+    let server = RpcServer::with_rt(
+        rt.clone(),
+        ServerConf::with_hostname("127.0.0.1", port),
+        recorder.clone(),
+    );
+    let mut listener = server.new_state_listener();
+    let server_task = rt.spawn(async move { server.run().await });
+
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), listener.wait_startup())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut conf = ClusterConf::default();
+        conf.transfer.endpoints = vec![format!("127.0.0.1:{port}")];
+        let mut manager = TaskManager::with_rt(rt.clone(), &conf, "session").unwrap();
+        let mut registry = JobRegistry::new();
+        registry.register(PublishThenErrorPlugin).unwrap();
+        manager.registry = Arc::new(registry);
+
+        let submitted = manager.submit_task(sample_task()).unwrap();
+        assert!(
+            submitted.accepted,
+            "submit rejected: {}",
+            submitted.reject_reason
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while recorder.0.lock().unwrap().len() < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the fallback terminal report was not delivered"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    server_task.abort();
+    let _ = rt.block_on(server_task);
+
+    let reports = recorder.0.lock().unwrap();
+    assert_eq!(
+        reports.len(),
+        2,
+        "the plugin report and the fallback terminal report"
+    );
+    assert_eq!(
+        reports[1].state,
+        TransferTaskStateProto::TransferTaskCompleted as i32
+    );
+    assert_eq!(
+        reports[1].result_ref.as_deref(),
+        Some("cv:///results/task"),
+        "the fallback report must carry the result the plugin published"
+    );
+    assert_eq!(reports[1].result_size, Some(11));
 }

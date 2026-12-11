@@ -487,7 +487,12 @@ impl TaskManager {
             let before_start = |outcome: TaskOutcome, progress| super::TaskExecution {
                 terminal_report: reporter.client().map(|client| TaskTerminalReport {
                     progress,
-                    result: None,
+                    // A plugin can publish a Completed result and still return
+                    // an error (e.g. its own final report failed). The context
+                    // keeps the frozen result, so carry it like
+                    // TransferTaskRunner::run does; otherwise the fallback
+                    // report would drop the payload the plugin committed.
+                    result: context.progress_with_result().1,
                     client: Some(client),
                 }),
                 ..outcome.into()
@@ -518,8 +523,33 @@ impl TaskManager {
                     let result = match runner.run(super::TaskExecCtx::new(context.clone())).await {
                         Ok(result) => Some(result),
                         Err(e) => {
-                            log::error!("task {} failed: {}", task_id, e);
-                            None
+                            // A plugin error must leave a recorded failure behind:
+                            // dropping the attempt here would make the scheduler
+                            // wait out the stale timeout and read the task as a
+                            // vanished worker instead of one failed attempt.
+                            // Cancellation wins: the plugin may return an error
+                            // after the store flipped the flag, and the attempt
+                            // must be reported as canceled, not failed.
+                            if context.is_cancel() {
+                                log::info!(
+                                    "task {task_id}: executor returned after cancellation: {e}"
+                                );
+                                Some(before_start(
+                                    TaskOutcome::Canceled,
+                                    context.set_canceled("task canceled after executor error"),
+                                ))
+                            } else {
+                                let message = format!("task executor failed: {e}");
+                                log::error!("task {task_id}: {message}");
+                                let progress = context.set_failed(&message);
+                                Some(before_start(
+                                    TaskOutcome::Failed {
+                                        retryable: progress.loaded_size > 0,
+                                        message,
+                                    },
+                                    progress,
+                                ))
+                            }
                         }
                     };
                     if let Some(gate) = &gate {
@@ -1142,6 +1172,74 @@ mod tests {
         ) -> FsResult<Box<dyn JobExecutor>> {
             failing_factory()
         }
+    }
+
+    struct ErroringExecutor;
+
+    impl JobExecutor for ErroringExecutor {
+        fn run(self: Box<Self>, _: super::super::TaskExecCtx) -> JobFuture {
+            Box::pin(async { Err(FsError::common("plugin executor crashed")) })
+        }
+    }
+
+    struct ErroringPlugin;
+
+    impl JobPlugin for ErroringPlugin {
+        fn task_kinds(&self) -> Vec<TransferKind> {
+            vec![TransferKind::Load]
+        }
+
+        fn name(&self) -> &'static str {
+            "erroring-test-plugin"
+        }
+
+        fn resource_class(&self) -> ResourceClass {
+            ResourceClass::Cpu
+        }
+
+        fn create_executor(
+            &self,
+            _task: Arc<TaskContext>,
+            _reporter: ProgressReporter,
+        ) -> FsResult<Box<dyn JobExecutor>> {
+            Ok(Box::new(ErroringExecutor))
+        }
+    }
+
+    #[test]
+    fn executor_error_records_a_failed_attempt_instead_of_dropping_it() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let conf = ClusterConf::default();
+        let mut manager = TaskManager::with_rt(rt.clone(), &conf, "session").unwrap();
+        let mut registry = JobRegistry::new();
+        registry.register(ErroringPlugin).unwrap();
+        manager.registry = Arc::new(registry);
+
+        manager.submit_task(task(1, 1)).unwrap();
+        let context = manager
+            .tasks
+            .map()
+            .get("task")
+            .expect("submission publishes the attempt")
+            .value()
+            .clone();
+        rt.block_on(async {
+            for _ in 0..300 {
+                if context.get_state() == WorkerTaskState::Failed {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        assert_eq!(context.get_state(), WorkerTaskState::Failed);
+        assert!(
+            context
+                .progress()
+                .message
+                .contains("plugin executor crashed"),
+            "unexpected message: {}",
+            context.progress().message
+        );
     }
 
     #[test]
