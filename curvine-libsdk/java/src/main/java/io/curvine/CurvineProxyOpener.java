@@ -29,8 +29,14 @@ import java.util.Optional;
 
 /**
  * Read path shared by the transparent proxy filesystems ({@link S3aProxyFileSystem},
- * {@link CosnProxyFileSystem}, {@link HdfsProxyFileSystem}): a UFS path that is mounted in
+ * {@link CosnProxyFileSystem}, {@link HdfsProxyFileSystem}): a UFS path on a CacheMode mount in
  * Curvine is served from Curvine; anything else is left to the native filesystem.
+ *
+ * <p>Only CacheMode mounts are accelerated. The proxies answer metadata calls
+ * ({@code getFileStatus}, {@code listStatus}) from the UFS, which is the authority only in
+ * CacheMode. On an FsMode mount Curvine is the authority and the UFS holds a write-back copy
+ * that may lag, so serving bytes from Curvine could disagree with the length the caller got
+ * from the UFS; those files are read natively.
  */
 final class CurvineProxyOpener {
     private static final Logger LOGGER = LoggerFactory.getLogger(CurvineProxyOpener.class);
@@ -41,42 +47,80 @@ final class CurvineProxyOpener {
         FSDataInputStream open() throws IOException;
     }
 
+    /**
+     * Checks through the native filesystem that the caller may read the file, e.g. HDFS
+     * {@code access(path, READ)}. A Curvine cache hit never reaches the UFS, so without this
+     * check it would skip the UFS authorization.
+     */
+    @FunctionalInterface
+    interface ReadAuthorizer {
+        void checkRead() throws IOException;
+
+        ReadAuthorizer NONE = () -> { };
+    }
+
     private CurvineProxyOpener() {
+    }
+
+    /** {@link #tryOpen(CurvineFileSystem, Path, int, ReadAuthorizer, UfsOpener)} with no read check. */
+    static FSDataInputStream tryOpen(CurvineFileSystem fs, Path ufsPath, int bufferSize,
+                                     UfsOpener ufsOpener) {
+        return tryOpen(fs, ufsPath, bufferSize, ReadAuthorizer.NONE, ufsOpener);
     }
 
     /**
      * Try to open {@code ufsPath} through Curvine.
      *
-     * @param fs        the Curvine filesystem, or {@code null} when the proxy is disabled
-     * @param ufsPath   fully qualified UFS path (e.g. {@code hdfs://ns/warehouse/a.parquet})
-     * @param ufsOpener reopens the file natively when a Curvine read fails mid-stream; never
-     *                  used for an FsMode mount (see {@link #allowMidStreamFallback})
-     * @return a stream served by Curvine, or {@code null} when the caller must use the
-     *         native filesystem (proxy disabled, path not mounted, or Curvine open failed)
+     * @param fs         the Curvine filesystem, or {@code null} when the proxy is disabled
+     * @param ufsPath    fully qualified UFS path (e.g. {@code hdfs://ns/warehouse/a.parquet})
+     * @param authorizer checks the caller may read the file natively, before Curvine serves it
+     * @param ufsOpener  reopens the file natively when a Curvine read fails mid-stream
+     * @return a stream served by Curvine, or {@code null} when the caller must use the native
+     *         filesystem (proxy disabled, path not on a CacheMode mount, read check failed, or
+     *         Curvine open failed)
      */
     static FSDataInputStream tryOpen(CurvineFileSystem fs, Path ufsPath, int bufferSize,
-                                     UfsOpener ufsOpener) {
+                                     ReadAuthorizer authorizer, UfsOpener ufsOpener) {
         if (fs == null) {
             return null;
         }
 
-        Path cvPath = null;
+        Path cvPath;
         try {
             cvPath = fs.togglePath(ufsPath, true).orElse(null);
             if (cvPath == null) {
                 return null;
             }
+            // Resolved once, at open: the stream keeps the mode of the mount it was opened
+            // from, and a mid-stream fallback needs no further lookup.
+            if (!isCacheMode(fs.getMountInfo(cvPath))) {
+                LOGGER.debug("{} is not on a CacheMode mount, reading it natively", ufsPath);
+                return null;
+            }
+        } catch (Exception e) {
+            LOGGER.warn("Failed to look up the curvine mount of {}: {}", ufsPath, e.getMessage());
+            return null;
+        }
 
+        try {
+            authorizer.checkRead();
+        } catch (Exception e) {
+            // The native open runs the same check and reports the denial to the caller.
+            LOGGER.debug("Native read check of {} failed, reading it natively: {}", ufsPath, e.getMessage());
+            return null;
+        }
+
+        try {
             FSInputStream inputStream = (FSInputStream) fs.open(cvPath, bufferSize).getWrappedStream();
             if (fs.getFilesystemConf().enable_fallback_read_ufs) {
-                Path mountedPath = cvPath;
+                // CacheMode: the UFS is the authority, so a failed read may continue from it.
                 inputStream = new CurvineFallbackInputStream(inputStream, () -> {
                     try {
                         return ufsOpener.open();
                     } catch (IOException e) {
                         throw new UncheckedIOException(e);
                     }
-                }, () -> allowMidStreamFallback(fs.getMountInfo(mountedPath)));
+                });
             }
             return new FSDataInputStream(inputStream);
         } catch (Exception e) {
@@ -90,15 +134,8 @@ final class CurvineProxyOpener {
         }
     }
 
-    /**
-     * Whether a read that failed mid-stream may continue from the UFS. Only a CacheMode mount
-     * (UFS authoritative) allows it. On an FsMode mount Curvine is the authority and the UFS
-     * copy is only a write-back that may be older or not yet flushed, so continuing from it
-     * could splice two versions of the file into one read; the Curvine error is returned
-     * instead. A path that is no longer mounted is refused too, because the mode of the mount
-     * the stream was opened from is no longer known.
-     */
-    static boolean allowMidStreamFallback(Optional<MountInfoProto> mountInfo) {
+    /** Whether the mount is in CacheMode; a path that is not mounted is not. */
+    static boolean isCacheMode(Optional<MountInfoProto> mountInfo) {
         return mountInfo
                 .map(info -> info.getWriteType() == WriteTypeProto.WRITE_TYPE_PROTO_CACHE_MODE)
                 .orElse(false);

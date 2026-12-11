@@ -136,7 +136,9 @@ public class CurvineFilesystemProvider implements Closeable {
         // Double-checked locking to avoid race condition when creating CurvineFileSystem
         if (fs.get() == null) {
             synchronized (this) {
-                if (fs.get() == null && !closed) {
+                // Re-check enabled: threads queued here while a creation failed must not
+                // retry it, each blocking for up to the proxy timeout.
+                if (fs.get() == null && !closed && enabled.get()) {
                     try {
                         fs.set(createCurvineFileSystem());
                     } catch (Exception e) {
