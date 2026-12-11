@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::probe::Driver;
 use super::*;
 
 #[test]
@@ -179,6 +180,53 @@ fn a_budget_resumed_at_the_low_end_starts_with_the_ramp() {
     assert_eq!(
         (snapshot.target_bytes, snapshot.phase),
         (80 * MIB, "steady")
+    );
+}
+
+/// The budget after ten windows of a link that carries whatever it is
+/// given, on a controller that a worker has just found with a quota of
+/// another controller: one at the low end.
+fn ramp_after_starting_over(controller: &ConcurrencyController, now: Instant) -> i64 {
+    controller.sync(
+        WorkerUsage {
+            controller_id: "c0".to_string(),
+            quota_bytes: 64 * MIB,
+            ..usage(1, 9_999)
+        },
+        now,
+    );
+    let snapshot = controller.snapshot(now);
+    assert_eq!(
+        (snapshot.target_bytes, snapshot.phase),
+        (64 * MIB, "startup")
+    );
+    assert_eq!(snapshot.connection_cap, UNLIMITED_STREAMS);
+    let now = Driver::new(now).run(controller, 10, 0, |target| target / 4);
+    controller.snapshot(now).target_bytes
+}
+
+/// A controller has cut its budget for retried requests, loses every
+/// worker for longer than a quota lasts, and is found again by a worker of
+/// another controller. It starts over, and what the cut had left goes with
+/// the budget it was about: the ramp is the ramp of a new controller, not
+/// one that waits out a hold and stops where the cut was.
+#[test]
+fn a_controller_that_starts_over_forgets_its_last_congestion_cut() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c1", t0);
+    controller.sync(usage(1, 1), t0);
+    let mut worker = Driver::new(t0);
+    worker.run(&controller, 14, 0, |target| target / 4);
+    let now = worker.run(&controller, 1, 5000, |target| target / 4);
+    let cut = controller.snapshot(now);
+    assert!(cut.congestion_cuts >= 1);
+    assert_ne!(cut.connection_cap, UNLIMITED_STREAMS);
+
+    let later = now + Duration::from_secs(6);
+    let fresh = ConcurrencyController::new(conf(), "c1", later);
+    assert_eq!(
+        ramp_after_starting_over(&controller, later),
+        ramp_after_starting_over(&fresh, later)
     );
 }
 
