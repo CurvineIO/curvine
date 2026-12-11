@@ -59,10 +59,12 @@ and mode, or stay visible after another client removed it, for up to
 `meta_cache_timeout + attr_timeout` (and `+ entry_timeout` for the name). That
 is about 2 s with the defaults and about 120 s with both timeouts at 60 s.
 
-Names this mount has not seen yet are not affected: `negative_timeout`
-defaults to 0, so a missing name is asked again on every lookup and a file
-created by another client is found on the next lookup. Directory listings are
-read from the backend on every `opendir`.
+Names this mount has not seen yet are not cached by the kernel: `negative_timeout`
+defaults to 0, so the kernel asks again on every lookup. The daemon still
+answers from its own directory scan while that is valid, so a name created by
+another client appears within `meta_cache_timeout` (immediately when
+`enable_meta_cache` is off). Directory listings are read from the backend on
+every `opendir`.
 
 Raise the timeouts only for mounts whose content other clients do not modify
 (a read-only dataset cache, for example), and say so explicitly:
