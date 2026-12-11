@@ -25,6 +25,7 @@ use crate::master::{Master, MasterMetrics, MountManager, SyncFsDir};
 use curvine_config::{ClusterConf, JournalConf};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_error::FsError;
+use curvine_metrics::GaugeVec;
 use curvine_model::RenameFlags;
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::proto::raft::{AppliedIndex, FsmState, SnapshotData, SnapshotFileInfo};
@@ -46,6 +47,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(test)]
 use std::time::Duration;
 use std::{fs, mem};
+
+/// `journal_ufs` kinds for the journal range the last snapshot created on this
+/// member carries for UFS replay: its entries and the bytes of its payload file.
+const UFS_SNAPSHOT_OWED_ENTRIES: &str = "snapshot_owed_entries";
+const UFS_SNAPSHOT_OWED_BYTES: &str = "snapshot_owed_bytes";
 
 // Replay the master metadata operation log.
 #[derive(Clone)]
@@ -654,6 +660,7 @@ impl JournalLoader {
 
         let mut data = RaftUtils::create_file_snapshot(&dir, self.node_id, fsm_state)?;
         Self::attach_owed_entries(&self.log_store, &dir, &mut data)?;
+        Self::publish_owed_payload(&self.metrics.journal_ufs, &data);
 
         if let Err(e) = self.purge_checkpoint(&dir) {
             warn!("purge checkpoint: {}", e);
@@ -740,13 +747,39 @@ impl JournalLoader {
             });
         }
         info!(
-            "snapshot {} carries {} owed journal entries ({}, {}]",
+            "snapshot {} carries {} owed journal entries ({}, {}], {} bytes",
             data.snapshot_id,
             owed_to - owed_from,
             owed_from,
-            owed_to
+            owed_to,
+            len
         );
         Ok(())
+    }
+
+    /// Publish what `data` carries for UFS replay. The payload is as large as
+    /// the backlog `(ufs_applied, applied]`, which nothing bounds while UFS
+    /// replay is stalled, and every retained checkpoint holds a copy: this is
+    /// where that growth shows on the member that creates the snapshots.
+    fn publish_owed_payload(journal_ufs: &GaugeVec, data: &SnapshotData) {
+        let payload = data
+            .files_data
+            .as_ref()
+            .and_then(|files| files.files.iter().find(|f| f.path == OWED_ENTRIES_FILE));
+        let (entries, bytes) = match payload {
+            Some(file) => {
+                let state = &data.fsm_state;
+                let entries = state.applied.index.saturating_sub(state.ufs_applied.index);
+                (entries, file.len)
+            }
+            None => (0, 0),
+        };
+        journal_ufs
+            .with_label_values(&[UFS_SNAPSHOT_OWED_ENTRIES])
+            .set(entries as i64);
+        journal_ufs
+            .with_label_values(&[UFS_SNAPSHOT_OWED_BYTES])
+            .set(bytes as i64);
     }
 
     /// Discard the local metadata store so the journal can rebuild it.
@@ -2425,6 +2458,18 @@ mod tests {
         let path = RaftUtils::owed_entries_path(&dir);
         assert_eq!(payload.len, std::fs::metadata(&path)?.len());
 
+        // What the snapshot carries is published, so a growing UFS backlog
+        // shows as a growing snapshot.
+        let gauge = curvine_metrics::Metrics::new_gauge_vec(
+            "journal_ufs_owed_payload_test",
+            "private to this test",
+            &["kind"],
+        )?;
+        let published = |kind| gauge.with_label_values(&[kind]).get();
+        JournalLoader::publish_owed_payload(&gauge, &data);
+        assert_eq!(published(UFS_SNAPSHOT_OWED_ENTRIES), 2);
+        assert_eq!(published(UFS_SNAPSHOT_OWED_BYTES), payload.len as i64);
+
         let mut seen = Vec::new();
         let total = RaftUtils::read_owed_entries(&dir, |page| {
             seen.extend(page.iter().map(|entry| entry.index));
@@ -2456,6 +2501,9 @@ mod tests {
             .files
             .iter()
             .all(|file| file.path != OWED_ENTRIES_FILE));
+        JournalLoader::publish_owed_payload(&gauge, &clean);
+        assert_eq!(published(UFS_SNAPSHOT_OWED_ENTRIES), 0);
+        assert_eq!(published(UFS_SNAPSHOT_OWED_BYTES), 0);
 
         // A range the log cannot fully produce must fail the snapshot instead of
         // publishing one that no member without the local log can install.
