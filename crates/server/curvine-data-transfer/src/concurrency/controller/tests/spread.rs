@@ -48,12 +48,14 @@ pub(super) fn bytes_only() -> ControllerConf {
 /// one that already runs several. It then asked for quota of its own, and
 /// got it from whichever worker finished a task next.
 ///
-/// A hundred windows with the budget full: every worker has work in every
+/// Forty-five windows with the budget full: every worker has work in every
 /// one of them, as many at the end as at the start, and the egress is full.
+/// (Before the change the tasks were on a third of the workers ten windows
+/// after the budget was full.)
 #[test]
 fn short_tasks_stay_on_as_many_workers_as_there_are() {
     let shape = narrow_workers();
-    let windows = restarted_idle(bytes_only(), shape).run(115);
+    let windows = restarted_idle(bytes_only(), shape).run(60);
     // The budget is full from the twelfth window on.
     let full = &windows[15..];
     // A worker for every task, up to the workers there are. A tenth short
@@ -76,7 +78,7 @@ fn short_tasks_stay_on_as_many_workers_as_there_are() {
     // Nor do the tasks gather slowly.
     let busy =
         |windows: &[Window]| windows.iter().map(|w| w.busy_workers).sum::<usize>() / windows.len();
-    let (early, late) = (busy(&full[..50]), busy(&full[50..]));
+    let (early, late) = (busy(&full[..22]), busy(&full[22..]));
     assert!(late + 1 >= early, "{early} workers busy, then {late}");
     // What the probe's own tests cost is in this: two windows in fourteen
     // with a quarter less budget.

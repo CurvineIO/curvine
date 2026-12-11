@@ -123,17 +123,22 @@ impl Default for ProbePolicy {
 /// A budget of fewer tasks than this holds a few tasks: a window copies
 /// what those tasks happened to copy, a fifth more or less than the window
 /// before with three or four of them, and the best of the last ten windows
-/// is that much above their mean.
-pub const FEW_TASKS: i64 = 8;
+/// is that much above their mean. The tasks are counted in the largest
+/// permit of the window, which for the cluster-wide budget is the largest
+/// task that any worker reports, running or queued.
+const FEW_TASKS: i64 = 8;
 
 /// Windows an up test that won at a budget of a few tasks ([`FEW_TASKS`])
-/// may take to show that the budget is below the knee. One window with a
-/// third more budget clears the best of the last ten less than half of the
-/// time there, and one of three does four times in five. The budget stays
-/// where the test won meanwhile, which is where it would be held anyway.
-/// With more tasks one window says it, and more would be three chances for
-/// a window that is lucky near the knee.
-pub const UP_TEST_WINDOWS: u32 = 3;
+/// may take to show that the budget is below the knee. With three tasks
+/// and one more, one window clears the best of the last ten less than half
+/// of the time, and one of three does four times in five. From four tasks
+/// to seven the step is smaller against the same noise and three windows
+/// help less: the ramp is resumed after two or three probe cycles more
+/// often than after one. The budget stays where the test won meanwhile,
+/// which is where it would be held anyway. With more tasks one window says
+/// it, and more would be three chances for a window that is lucky near the
+/// knee.
+const UP_TEST_WINDOWS: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbePhase {
@@ -713,23 +718,28 @@ mod tests {
         assert_eq!(prober.phase(), ProbePhase::Steady);
     }
 
-    /// The up test of the tests above with tasks of 50, ten of which the
-    /// larger budget holds: one window says what there is to say.
+    /// The up test of the tests above with tasks of which the larger
+    /// budget holds eight: one window says what there is to say. With
+    /// tasks a little larger it holds seven, which is a few.
     #[test]
-    fn an_up_test_at_more_than_a_few_tasks_has_one_window() {
-        let mut prober = BudgetProber::new(ProbePolicy {
-            ramp_after_gain: true,
-            ..policy()
-        });
-        let small = |target: i64, delta: i64| WindowSample {
-            max_permit: 50,
-            ..sample(target, delta)
+    fn an_up_test_at_eight_tasks_has_one_window() {
+        let after_one_window = |permit: i64| {
+            let mut prober = BudgetProber::new(ProbePolicy {
+                ramp_after_gain: true,
+                ..policy()
+            });
+            let small = |target: i64, delta: i64| WindowSample {
+                max_permit: permit,
+                ..sample(target, delta)
+            };
+            prober.rebase(400);
+            assert_eq!(target_of(prober.on_window(small(400, 400))), Some(300));
+            assert_eq!(target_of(prober.on_window(small(300, 300))), Some(500));
+            let decided = target_of(prober.on_window(small(500, 430)));
+            (decided, prober.phase())
         };
-        prober.rebase(400);
-        assert_eq!(target_of(prober.on_window(small(400, 400))), Some(300));
-        assert_eq!(target_of(prober.on_window(small(300, 300))), Some(500));
-        assert_eq!(target_of(prober.on_window(small(500, 430))), Some(500));
-        assert_eq!(prober.phase(), ProbePhase::Steady);
+        assert_eq!(after_one_window(62), (Some(500), ProbePhase::Steady));
+        assert_eq!(after_one_window(63), (None, ProbePhase::ProbeUp));
     }
 
     /// The ramp goes from one task to two, which copy a tenth more, and
