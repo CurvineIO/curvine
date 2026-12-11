@@ -786,84 +786,26 @@ where
             std::thread::Builder::new()
                 .name(format!("transfer-report-{lane}-{index}"))
                 .spawn(move || {
-                    while let Ok(envelope) = receiver.recv() {
-                        if lane == "progress" {
-                            let mut reports = HashMap::new();
-                            reports.insert(ProgressReportKey::new(&envelope), envelope);
-                            for _ in 1..PROGRESS_REPORT_COALESCE_BATCH {
-                                match receiver.try_recv() {
-                                    Ok(envelope) => {
-                                        reports.insert(ProgressReportKey::new(&envelope), envelope);
-                                    }
-                                    Err(channel::TryRecvError::Empty) => break,
-                                    Err(channel::TryRecvError::Disconnected) => return,
-                                }
-                            }
-                            for envelope in reports.into_values() {
-                                Self::handle_report_envelope(
-                                    &store,
-                                    task_stale_timeout_ms,
-                                    envelope,
-                                );
-                            }
-                        } else {
-                            Self::handle_report_envelope(&store, task_stale_timeout_ms, envelope);
-                        }
+                    // Nobody waits for a progress report, so that lane drains a
+                    // whole window to coalesce. A terminal reporter waits for
+                    // its batch, so that lane takes no more than the store
+                    // applies in one transaction.
+                    let coalesce = lane == "progress";
+                    let batch_size = if coalesce {
+                        PROGRESS_REPORT_COALESCE_BATCH
+                    } else {
+                        store.report_batch_size()
+                    };
+                    while let Ok(first) = receiver.recv() {
+                        let envelopes = drain_report_batch(&receiver, first, batch_size, coalesce);
+                        apply_reports_by_job(envelopes, task_stale_timeout_ms, |reports| {
+                            store.update_task_reports(reports)
+                        });
                     }
                 })
                 .map_err(|_| FsError::common("Unable to start the transfer report processor"))?;
         }
         Ok(())
-    }
-
-    fn handle_report_envelope(
-        store: &S,
-        task_stale_timeout_ms: i64,
-        envelope: TransferReportEnvelope,
-    ) {
-        let now_ms = now_ms();
-        let state = envelope.state;
-        let report = TransferTaskReport {
-            job_id: envelope.req.job_id,
-            run_id: envelope.req.run_id,
-            task_id: envelope.req.task_id,
-            attempt_id: envelope.req.attempt_id,
-            worker_id: envelope.req.worker_id,
-            worker_session_id: envelope.req.worker_session_id,
-            state,
-            progress: progress_from_proto(envelope.req.progress),
-            result_inline: envelope.req.result_inline,
-            result_ref: envelope.req.result_ref,
-            result_size: envelope.req.result_size,
-            now_ms,
-            stale_deadline_at: now_ms.saturating_add(task_stale_timeout_ms),
-        };
-        let queue_ms = envelope.queued_at.elapsed().as_millis();
-        let store_started = std::time::Instant::now();
-        let result = store.update_task_report(report);
-        log::debug!(
-            "transfer report processed: state={:?} queue_ms={} store_ms={}",
-            state,
-            queue_ms,
-            store_started.elapsed().as_millis()
-        );
-        match envelope.reply {
-            Some(reply) => {
-                let _ = reply.send(result);
-            }
-            None => match result {
-                Ok(true) => record_report_metric("accepted_async"),
-                Ok(false) => record_report_metric("rejected_async"),
-                Err(err) => {
-                    record_report_metric("failure_async");
-                    log::warn!(
-                        "async transfer task report update failed: state={:?}, err={}",
-                        state,
-                        err
-                    );
-                }
-            },
-        }
     }
 
     fn report_task(
@@ -945,6 +887,121 @@ fn record_submit_metric(kind: TransferKind, result: &str) {
 fn record_report_metric(result: &str) {
     if let Ok(metrics) = TransferMetrics::get() {
         metrics.inc_report(result);
+    }
+}
+
+/// Take `first` and whatever else is already queued, up to `batch_size`
+/// reports. A writer never waits for a batch to fill, so an idle queue adds no
+/// latency and a backlog is drained in few store transactions. With
+/// `coalesce`, only the newest queued report of each attempt is kept.
+fn drain_report_batch(
+    receiver: &channel::Receiver<TransferReportEnvelope>,
+    first: TransferReportEnvelope,
+    batch_size: usize,
+    coalesce: bool,
+) -> Vec<TransferReportEnvelope> {
+    let mut envelopes = vec![first];
+    while envelopes.len() < batch_size {
+        let Ok(envelope) = receiver.try_recv() else {
+            break;
+        };
+        envelopes.push(envelope);
+    }
+    if !coalesce {
+        return envelopes;
+    }
+    envelopes
+        .into_iter()
+        .map(|envelope| (ProgressReportKey::new(&envelope), envelope))
+        .collect::<HashMap<_, _>>()
+        .into_values()
+        .collect()
+}
+
+/// Apply drained reports one job at a time, in arrival order, and answer the
+/// reporters of a job as soon as its reports are applied. A job therefore
+/// waits for no transaction but its own, and a failing job fails alone.
+fn apply_reports_by_job(
+    envelopes: Vec<TransferReportEnvelope>,
+    task_stale_timeout_ms: i64,
+    mut apply: impl FnMut(Vec<TransferTaskReport>) -> Vec<FsResult<bool>>,
+) {
+    let mut jobs: Vec<Vec<TransferReportEnvelope>> = Vec::new();
+    for envelope in envelopes {
+        match jobs
+            .iter_mut()
+            .find(|job| job[0].req.job_id == envelope.req.job_id)
+        {
+            Some(job) => job.push(envelope),
+            None => jobs.push(vec![envelope]),
+        }
+    }
+    for job in jobs {
+        apply_report_batch(job, task_stale_timeout_ms, &mut apply);
+    }
+}
+
+/// Apply one drained batch through `apply`, which returns one result per
+/// report in the order given, and answer every envelope with its own result.
+fn apply_report_batch(
+    envelopes: Vec<TransferReportEnvelope>,
+    task_stale_timeout_ms: i64,
+    apply: impl FnOnce(Vec<TransferTaskReport>) -> Vec<FsResult<bool>>,
+) {
+    let now_ms = now_ms();
+    let batch = envelopes.len();
+    let mut waiting = Vec::with_capacity(batch);
+    let mut reports = Vec::with_capacity(batch);
+    for envelope in envelopes {
+        waiting.push((
+            envelope.state,
+            envelope.queued_at.elapsed().as_millis(),
+            envelope.reply,
+        ));
+        reports.push(TransferTaskReport {
+            job_id: envelope.req.job_id,
+            run_id: envelope.req.run_id,
+            task_id: envelope.req.task_id,
+            attempt_id: envelope.req.attempt_id,
+            worker_id: envelope.req.worker_id,
+            worker_session_id: envelope.req.worker_session_id,
+            state: envelope.state,
+            progress: progress_from_proto(envelope.req.progress),
+            result_inline: envelope.req.result_inline,
+            result_ref: envelope.req.result_ref,
+            result_size: envelope.req.result_size,
+            now_ms,
+            stale_deadline_at: now_ms.saturating_add(task_stale_timeout_ms),
+        });
+    }
+    let store_started = std::time::Instant::now();
+    let results = apply(reports);
+    let store_ms = store_started.elapsed().as_millis();
+    for ((state, queue_ms, reply), result) in waiting.into_iter().zip(results) {
+        log::debug!(
+            "transfer report processed: state={:?} batch={} queue_ms={} store_ms={}",
+            state,
+            batch,
+            queue_ms,
+            store_ms
+        );
+        match reply {
+            Some(reply) => {
+                let _ = reply.send(result);
+            }
+            None => match result {
+                Ok(true) => record_report_metric("accepted_async"),
+                Ok(false) => record_report_metric("rejected_async"),
+                Err(err) => {
+                    record_report_metric("failure_async");
+                    log::warn!(
+                        "async transfer task report update failed: state={:?}, err={}",
+                        state,
+                        err
+                    );
+                }
+            },
+        }
     }
 }
 
@@ -1272,4 +1329,180 @@ pub fn encode_transfer_command(command: &TransferCommand) -> FsResult<Vec<u8>> {
 
 fn decode_transfer_command(bytes: &[u8]) -> FsResult<TransferCommand> {
     serde_json::from_slice(bytes).map_err(|_| FsError::common("Invalid transfer command payload"))
+}
+
+#[cfg(test)]
+mod report_batch_tests {
+    use super::*;
+
+    fn envelope(
+        job_id: &str,
+        task_id: &str,
+        loaded_size: i64,
+    ) -> (TransferReportEnvelope, mpsc::Receiver<FsResult<bool>>) {
+        let (reply, answer) = mpsc::channel();
+        let envelope = TransferReportEnvelope {
+            queued_at: std::time::Instant::now(),
+            req: TransferTaskReportRequest {
+                job_id: job_id.to_string(),
+                run_id: 1,
+                task_id: task_id.to_string(),
+                attempt_id: 1,
+                worker_session_id: "session".to_string(),
+                progress: TransferProgressProto {
+                    loaded_size,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            state: TransferTaskState::Completed,
+            reply: Some(reply),
+        };
+        (envelope, answer)
+    }
+
+    /// A queue of `tasks` reports. Its sender stays open, so a writer that
+    /// waited for more reports would hang.
+    fn queue(
+        tasks: usize,
+    ) -> (
+        channel::Sender<TransferReportEnvelope>,
+        channel::Receiver<TransferReportEnvelope>,
+    ) {
+        let (sender, receiver) = channel::bounded(tasks);
+        for index in 0..tasks {
+            sender
+                .send(envelope("job", &index.to_string(), 0).0)
+                .unwrap();
+        }
+        (sender, receiver)
+    }
+
+    fn drain_task_ids(
+        receiver: &channel::Receiver<TransferReportEnvelope>,
+        batch_size: usize,
+    ) -> Vec<String> {
+        let first = receiver.recv().unwrap();
+        drain_report_batch(receiver, first, batch_size, false)
+            .into_iter()
+            .map(|item| item.req.task_id)
+            .collect()
+    }
+
+    #[test]
+    fn a_writer_takes_what_is_queued_up_to_the_batch_size_of_the_store() {
+        let (_open, receiver) = queue(7);
+        assert_eq!(drain_task_ids(&receiver, 4), ["0", "1", "2", "3"]);
+        assert_eq!(drain_task_ids(&receiver, 4), ["4", "5", "6"]);
+
+        // A store that applies one report per transaction gets one report, so
+        // no reporter waits behind another report's transaction.
+        let (_open, receiver) = queue(3);
+        assert_eq!(drain_task_ids(&receiver, 1), ["0"]);
+        assert_eq!(receiver.len(), 2);
+    }
+
+    #[test]
+    fn coalescing_keeps_the_newest_report_of_each_attempt() {
+        let (sender, receiver) = channel::bounded(4);
+        for (task_id, loaded_size) in [("a", 1), ("b", 5), ("a", 2), ("a", 3)] {
+            sender
+                .send(envelope("job", task_id, loaded_size).0)
+                .unwrap();
+        }
+
+        let first = receiver.recv().unwrap();
+        let mut kept: Vec<_> = drain_report_batch(&receiver, first, 4, true)
+            .into_iter()
+            .map(|item| (item.req.task_id, item.req.progress.loaded_size))
+            .collect();
+        kept.sort();
+        assert_eq!(kept, [("a".to_string(), 3), ("b".to_string(), 5)]);
+    }
+
+    #[test]
+    fn every_reporter_gets_the_answer_of_its_own_report() {
+        let (envelopes, answers): (Vec<_>, Vec<_>) = ["a", "b", "c"]
+            .into_iter()
+            .map(|task_id| envelope("job", task_id, 0))
+            .unzip();
+
+        apply_report_batch(envelopes, 60_000, |reports| {
+            reports
+                .into_iter()
+                .map(|report| match report.task_id.as_str() {
+                    "a" => Ok(true),
+                    "b" => Err(FsError::common("report b cannot be stored")),
+                    _ => Ok(false),
+                })
+                .collect()
+        });
+
+        assert!(answers[0].try_recv().unwrap().unwrap());
+        let failed = answers[1].try_recv().unwrap().unwrap_err();
+        assert!(failed.to_string().contains("report b cannot be stored"));
+        assert!(!answers[2].try_recv().unwrap().unwrap());
+    }
+
+    #[test]
+    fn a_job_is_answered_before_the_next_job_is_applied() {
+        let (envelopes, answers): (Vec<_>, Vec<_>) =
+            [("first", "1"), ("second", "2"), ("first", "3")]
+                .into_iter()
+                .map(|(job_id, task_id)| envelope(job_id, task_id, 0))
+                .unzip();
+        let mut received: Vec<Option<FsResult<bool>>> = answers.iter().map(|_| None).collect();
+        let collect_answers = |received: &mut Vec<Option<FsResult<bool>>>| {
+            for (slot, answer) in received.iter_mut().zip(&answers) {
+                if slot.is_none() {
+                    *slot = answer.try_recv().ok();
+                }
+            }
+        };
+
+        let mut calls = Vec::new();
+        apply_reports_by_job(envelopes, 60_000, |reports| {
+            collect_answers(&mut received);
+            let answered: Vec<bool> = received.iter().map(Option::is_some).collect();
+            let task_ids: Vec<String> = reports.iter().map(|item| item.task_id.clone()).collect();
+            let job_id = reports[0].job_id.clone();
+            // The first job fails as a whole.
+            let results = reports
+                .iter()
+                .map(|_| match job_id.as_str() {
+                    "first" => Err(FsError::transfer_store_unavailable("first job is locked")),
+                    _ => Ok(true),
+                })
+                .collect();
+            calls.push((job_id, task_ids, answered));
+            results
+        });
+
+        assert_eq!(
+            calls,
+            [
+                (
+                    "first".to_string(),
+                    vec!["1".to_string(), "3".to_string()],
+                    vec![false, false, false]
+                ),
+                (
+                    "second".to_string(),
+                    vec!["2".to_string()],
+                    vec![true, false, true]
+                ),
+            ],
+            "one store call per job, and a job is answered before the next one is applied"
+        );
+        collect_answers(&mut received);
+        let received: Vec<_> = received.into_iter().map(Option::unwrap).collect();
+        for failed in [&received[0], &received[2]] {
+            let err = failed.as_ref().unwrap_err();
+            assert_eq!(
+                err.kind() as i32,
+                curvine_error::ErrorKind::TransferStoreUnavailable as i32
+            );
+        }
+        assert!(matches!(received[1], Ok(true)), "the other job is applied");
+    }
 }

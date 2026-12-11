@@ -26,7 +26,7 @@ use curvine_model::{
 use curvine_proto::ComponentInfoProto;
 use curvine_runtime::common::{ByteUnit, LocalTime};
 use log::{info, warn};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 
 pub struct WorkerManager {
@@ -579,6 +579,31 @@ impl WorkerManager {
                 worker.settle_scheduled_block(block_id, 0);
             }
         }
+    }
+
+    pub fn quarantine_block(&mut self, worker_id: u32, block_id: i64) -> bool {
+        self.block_map.quarantine_block(worker_id, block_id)
+    }
+
+    pub fn release_quarantine(&mut self, worker_id: u32, block_id: i64) {
+        self.block_map.release_quarantine(worker_id, block_id)
+    }
+
+    pub fn quarantined_workers(&self, block_id: i64) -> Vec<u32> {
+        self.block_map.quarantined_workers(block_id)
+    }
+
+    #[cfg(test)]
+    pub fn quarantined_blocks(&self) -> Vec<(i64, Vec<u32>)> {
+        self.block_map.quarantined_blocks()
+    }
+
+    pub fn clear_worker_quarantine(&mut self, worker_id: u32) {
+        self.block_map.clear_worker_quarantine(worker_id)
+    }
+
+    pub fn retain_worker_quarantine(&mut self, worker_id: u32, reported: &HashSet<i64>) {
+        self.block_map.retain_worker_quarantine(worker_id, reported)
     }
 
     pub fn get_worker(&self, id: u32) -> Option<&WorkerInfo> {

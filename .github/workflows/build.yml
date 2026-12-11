@@ -46,7 +46,7 @@ jobs:
   #   meta           fmt + dependency-boundary guards
   #   clippy         clippy (deny), own cache key
   #   build          link every binary, guardrail, POSIX smoke
-  #   test-unit      codec/error, runtime, master, oss-hdfs
+  #   test-unit      codec/error, runtime, openraft, raft, master, cancellation/lifecycle, oss-hdfs
   #   test-services  etcd, transfer, s3 gateway, cli, ufs, script tests
   #   cluster-tests  follower reads, journal rebuild, replication
   #
@@ -447,6 +447,13 @@ jobs:
         run: |
           cargo test -p curvine-openraft --jobs ${{ env.CARGO_BUILD_JOBS }}
 
+      # `clippy --all-targets` only compiles this crate's tests, so without
+      # this step they run only in the daily coverage workflow: two recovery
+      # tests stayed red on main from #2482 until #2857 with every PR green.
+      - name: Run curvine-raft unit tests
+        run: |
+          cargo test --locked -p curvine-raft --lib --jobs ${{ env.CARGO_BUILD_JOBS }}
+
       # `clippy --all-targets` only compiles these tests, so without this step
       # they run only in the daily coverage workflow.
       - name: Run curvine-runtime and curvine-transfer-client unit tests
@@ -554,7 +561,7 @@ jobs:
       # with `ps -ef`, and this image has no procps.
       - name: Launch and packaging script tests
         run: |
-          for name in launch_process_start systemd_units curvine_fuse package_version; do
+          for name in launch_process_start launch_process_stop systemd_units curvine_fuse package_version local_cluster_stop; do
             echo "== build/tests/test_${name}.sh"
             bash "build/tests/test_${name}.sh"
           done
@@ -607,3 +614,10 @@ jobs:
           # Exercise the real Master/Worker submit, dropped-report, reaper and
           # destination-fencing chain; these tests require the explicit feature.
           cargo test -p curvine-tests --features fault-injection --test replication_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
+
+      # The only end-to-end proof of `cv fs mv` into a directory. It reuses the
+      # replication step's feature set so only one small test binary is linked;
+      # the fault hooks stay dormant because this test arms none.
+      - name: CLI mv into-directory tests
+        run: |
+          cargo test -p curvine-tests --features fault-injection --test cli_mv_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1

@@ -2261,6 +2261,7 @@ dependencies = [
  "log",
  "regex",
  "serde",
+ "serde_json",
  "toml",
 ]
 
@@ -2394,6 +2395,8 @@ dependencies = [
  "curvine-metrics",
  "curvine-model",
  "curvine-net",
+ "curvine-proto",
+ "curvine-rpc",
  "curvine-runtime",
  "curvine-sys",
  "dashmap 5.5.3",

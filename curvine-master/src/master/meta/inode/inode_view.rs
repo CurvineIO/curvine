@@ -466,8 +466,30 @@ impl InodeView {
         }
     }
 
+    /// Trash entries are governed by trash retention, not by TTL cleanup.
+    ///
+    /// `FileEntry` is a directory edge rather than a stored inode, so it never
+    /// carries the marker and is reported as a non-trash entry.
+    pub fn is_trash_entry(&self) -> bool {
+        if self.is_file_entry() {
+            return false;
+        }
+        self.x_attr()
+            .map(|x_attr| x_attr.contains_key(crate::master::meta::trash::TRASH_XATTR_ORIGIN))
+            .unwrap_or(false)
+    }
+
     pub fn expiration_ms(&self) -> CommonResult<Option<i64>> {
+        if self.is_trash_entry() {
+            return Ok(None);
+        }
         let sp = self.storage_policy()?;
+        // Releasing a `Free` file drops its Curvine copy, so an UFS-only file
+        // has no TTL work left. Keep indexing it until the release completes,
+        // otherwise a cached file would be evicted from the scan too early.
+        if matches!(self, File(_)) && sp.ttl_action == TtlAction::Free && !sp.cv_exists() {
+            return Ok(None);
+        }
         if sp.ttl_ms > 0 && sp.ttl_action != TtlAction::None {
             Ok(Some(self.mtime().saturating_add(sp.ttl_ms)))
         } else {
@@ -476,12 +498,10 @@ impl InodeView {
     }
 
     pub fn is_expired(&self) -> CommonResult<bool> {
-        let sp = self.storage_policy()?;
-        if sp.ttl_action != TtlAction::None && sp.ttl_ms > 0 {
-            Ok(LocalTime::mills() as i64 > self.mtime().saturating_add(sp.ttl_ms))
-        } else {
-            Ok(false)
-        }
+        Ok(match self.expiration_ms()? {
+            Some(expiration_ms) => LocalTime::mills() as i64 > expiration_ms,
+            None => false,
+        })
     }
 
     pub fn x_attr(&self) -> CommonResult<&HashMap<String, Vec<u8>>> {
