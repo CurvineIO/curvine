@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::MasterFilesystem;
+use crate::master::fs::worker_manager::WorkerManager;
 use crate::master::replication::master_replication_manager::{
     DrainRequest, MasterReplicationManager,
 };
@@ -348,9 +349,11 @@ impl DecommissionMonitor {
                         scan.pass.blocked(DrainBlocker::NoSafeWitness);
                     }
                 } else if !workers.worker_map.workers().values().any(|target| {
+                    let limit = workers.conf.master.replication_max_inflight_per_target;
                     target.is_live()
                         && !target.worker_session_id.is_empty()
                         && target.can_allocate(state.len)
+                        && WorkerManager::accepts_replication_reservation(target, block_id, limit)
                         && !state
                             .locations
                             .iter()

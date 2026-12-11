@@ -45,6 +45,7 @@ use tokio::time::{sleep, timeout, Instant};
 pub type BlockId = i64;
 type WorkerId = u32;
 
+const MOVE_CONCURRENCY: usize = 1;
 const UNCERTAIN_RECONCILIATION_BATCH_SIZE: usize = 128;
 const UNCERTAIN_RECONCILIATION_MAX_BACKOFF_MULTIPLIER: u32 = 64;
 
@@ -53,8 +54,9 @@ pub struct MasterReplicationManager {
     fs: MasterFilesystem,
     worker_manager: SyncWorkerManager,
 
-    replication_semaphore: Arc<Semaphore>,
-    staging_queue_sender: Arc<Sender<ReplicationRequest>>,
+    repair_sender: Sender<ReplicationRequest>,
+    drain_sender: Sender<ReplicationRequest>,
+    move_sender: Sender<ReplicationRequest>,
     drain_requests: Arc<FastMutex<HashMap<BlockId, DrainRequest>>>,
     tracker: Arc<ReplicationTracker>,
 
@@ -100,16 +102,77 @@ impl RepairQueue {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DrainRequest {
     pub worker_id: u32,
     pub session: String,
     pub epoch: (u64, u64),
 }
 
+/// Caller-selected endpoints, with the sessions observed at selection time.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MoveRequest {
+    pub source: WorkerId,
+    pub source_session: String,
+    pub target: WorkerId,
+    pub target_session: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ReplicationReason {
+    Repair,
+    Drain(DrainRequest),
+    Move {
+        request: MoveRequest,
+        epoch: (u64, u64),
+    },
+}
+
+impl ReplicationReason {
+    pub(super) fn is_move(&self) -> bool {
+        self.move_request().is_some()
+    }
+
+    fn move_request(&self) -> Option<&MoveRequest> {
+        match self {
+            Self::Move { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    pub(super) fn fence_epoch(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Repair => None,
+            Self::Drain(request) => Some(request.epoch),
+            Self::Move { epoch, .. } => Some(*epoch),
+        }
+    }
+
+    pub(super) fn drain(&self) -> Option<&DrainRequest> {
+        match self {
+            Self::Drain(request) => Some(request),
+            _ => None,
+        }
+    }
+}
+
 struct ReplicationRequest {
     block_id: BlockId,
-    drain: Option<DrainRequest>,
+    reason: ReplicationReason,
+}
+
+struct QueuedCopy<'a> {
+    manager: &'a MasterReplicationManager,
+    block_id: BlockId,
+    promoted: bool,
+}
+
+impl Drop for QueuedCopy<'_> {
+    fn drop(&mut self) {
+        if !self.promoted && self.manager.tracker.cancel_queued(self.block_id) {
+            self.manager.metrics.replication_staging_number.dec();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -135,14 +198,19 @@ impl MasterReplicationManager {
         worker_manager: &SyncWorkerManager,
     ) -> CommonResult<Arc<Self>> {
         let async_runtime = rt.clone();
-        let semaphore = Semaphore::new(conf.master.block_replication_concurrency_limit);
-        let (send, recv) = tokio::sync::mpsc::channel(Semaphore::MAX_PERMITS);
+        let (repair_limit, drain_limit) = Self::admission_limits(conf)?;
+        // Repair demand persists in RepairQueue if its staging queue fills.
+        // Drain candidates can be rediscovered by the bounded monitor scan.
+        let (repair_sender, repair_receiver) = tokio::sync::mpsc::channel(1024);
+        let (drain_sender, drain_receiver) = tokio::sync::mpsc::channel(drain_limit);
+        let (move_sender, move_receiver) = tokio::sync::mpsc::channel(MOVE_CONCURRENCY);
 
         let manager = Self {
             fs: fs.clone(),
             worker_manager: worker_manager.clone(),
-            replication_semaphore: Arc::new(semaphore),
-            staging_queue_sender: Arc::new(send),
+            repair_sender,
+            drain_sender,
+            move_sender,
             drain_requests: Arc::new(FastMutex::new(HashMap::new())),
             tracker: Arc::new(ReplicationTracker::new(
                 conf.master.block_replication_job_timeout_ms(),
@@ -163,36 +231,65 @@ impl MasterReplicationManager {
             repairs: Arc::new(FastMutex::new(RepairQueue::default())),
         };
         let manager = Arc::new(manager);
-        Self::handle(async_runtime.clone(), manager.clone(), recv);
+        for (receiver, limit) in [
+            (repair_receiver, repair_limit),
+            (drain_receiver, drain_limit),
+            (move_receiver, MOVE_CONCURRENCY),
+        ] {
+            Self::handle(
+                async_runtime.clone(),
+                manager.clone(),
+                receiver,
+                Arc::new(Semaphore::new(limit)),
+            );
+        }
         Self::start_reaper(async_runtime, manager.clone());
 
         info!("Master replication manager is initialized");
         Ok(manager)
     }
 
+    fn admission_limits(conf: &ClusterConf) -> CommonResult<(usize, usize)> {
+        let repair_limit = conf.master.block_replication_concurrency_limit;
+        let drain_limit = conf.master.decommission_max_inflight;
+        if !(1..=Semaphore::MAX_PERMITS).contains(&repair_limit)
+            || !(1..=Semaphore::MAX_PERMITS).contains(&drain_limit)
+        {
+            return err_box!("Invalid Master replication or drain concurrency limit");
+        }
+        Ok((repair_limit, drain_limit))
+    }
+
+    async fn next_admitted_request(
+        recv: &mut Receiver<ReplicationRequest>,
+        budget: Arc<Semaphore>,
+    ) -> Option<(ReplicationRequest, OwnedSemaphorePermit)> {
+        let request = recv.recv().await?;
+        let permit = budget.clone().acquire_owned().await.ok()?;
+        Some((request, permit))
+    }
+
     fn handle(
         async_runtime: Arc<AsyncRuntime>,
         me: Arc<Self>,
         mut recv: Receiver<ReplicationRequest>,
+        budget: Arc<Semaphore>,
     ) {
         async_runtime.spawn(async move {
-            while let Some(request) = recv.recv().await {
+            while let Some((request, permit)) =
+                Self::next_admitted_request(&mut recv, budget.clone()).await
+            {
                 let block_id = request.block_id;
-                let permit = match me.replication_semaphore.clone().acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(e) => {
-                        error!("Block replication loop stopped: semaphore closed: {}", e);
-                        break;
-                    }
+                let mut queued = QueuedCopy {
+                    manager: &me,
+                    block_id,
+                    promoted: false,
                 };
                 if let Err(e) = me
-                    .replicate_block(block_id, request.drain.as_ref(), permit)
+                    .replicate_block(&mut queued, &request.reason, permit)
                     .await
                 {
-                    if me.tracker.cancel_queued(block_id) {
-                        me.metrics.replication_staging_number.dec();
-                    }
-                    if request.drain.is_some() {
+                    if request.reason.drain().is_some() {
                         me.metrics.decommission_failed_total.inc();
                     }
                     error!("Failed to replicate block: {}. err: {}", block_id, e);
@@ -227,6 +324,53 @@ impl MasterReplicationManager {
         worker_manager
             .get_worker(worker_id)
             .map(WorkerEndpoint::from_worker)
+    }
+
+    fn eligible_move(
+        state: &ReplicationBlockState,
+        workers: &WorkerManager,
+        block_id: BlockId,
+        request: &MoveRequest,
+    ) -> bool {
+        state.complete
+            && state.replicas > 0
+            && workers.counted_replicas(block_id, &state.locations) == usize::from(state.replicas)
+            && workers.drain_witness(block_id, request.source)
+                == Some(request.source_session.as_str())
+            && workers.drain_witness(block_id, request.target)
+                == Some(request.target_session.as_str())
+            && state
+                .locations
+                .iter()
+                .any(|loc| loc.worker_id == request.source)
+            && !state.locations.iter().any(|loc| {
+                loc.worker_id == request.target
+                    || workers.has_replica_release(block_id, loc.worker_id)
+            })
+    }
+
+    fn source_for_copy(
+        &self,
+        block_id: BlockId,
+        reason: &ReplicationReason,
+    ) -> CommonResult<Option<WorkerEndpoint>> {
+        let fs_dir = self.fs.fs_dir.read();
+        let Some(state) = fs_dir.replication_block_state(block_id)? else {
+            return Ok(None);
+        };
+        let workers = self.worker_manager.read();
+        if let Some(request) = reason.move_request() {
+            if !Self::eligible_move(&state, &workers, block_id, request) {
+                return Ok(None);
+            }
+            return Ok(workers
+                .get_worker(request.source)
+                .map(WorkerEndpoint::from_worker));
+        }
+        if !state.needs_replica(block_id, &workers) {
+            return Ok(None);
+        }
+        Self::source_endpoint(&workers, block_id, &state.locations).map(Some)
     }
 
     fn source_endpoint(
@@ -325,7 +469,7 @@ impl MasterReplicationManager {
 
     fn account_removed(&self, state: ReplicationState) {
         match state {
-            ReplicationState::Queued => self.metrics.replication_staging_number.dec(),
+            ReplicationState::Queued(_) => self.metrics.replication_staging_number.dec(),
             ReplicationState::Inflight(_) => self.metrics.replication_inflight_number.dec(),
             ReplicationState::Uncertain(_) => self.metrics.replication_uncertain_number.dec(),
             ReplicationState::Completing(_) | ReplicationState::Quarantined { .. } => {}
@@ -450,11 +594,14 @@ impl MasterReplicationManager {
             return Ok(());
         };
         // Obsolete metadata is not evidence that the target stopped writing.
-        // Count only eligible replicas: a decommissioning source does not make
-        // the block healthy (#2433).
-        let obsolete = self.under_replicated_block(item.block_id)?.is_none()
+        // An uncertain Move cannot authorize deletion. Reconcile and release
+        // its token; ordinary inventory can recover a finalized extra copy.
+        // Otherwise count only eligible replicas: a decommissioning source
+        // does not make the block healthy (#2433).
+        let obsolete = attempt.reason.is_move()
+            || self.under_replicated_block(item.block_id)?.is_none()
             || attempt
-                .drain_epoch
+                .fence_epoch()
                 .is_some_and(|epoch| !self.fs.can_dispatch_drain_deletes(epoch));
         // Missing heartbeats do not prove termination. A *different live session* plus
         // destination-issued tokens does: old tokens cannot survive the target's restart.
@@ -512,35 +659,22 @@ impl MasterReplicationManager {
 
     async fn replicate_block(
         &self,
-        block_id: BlockId,
-        drain: Option<&DrainRequest>,
+        queued: &mut QueuedCopy<'_>,
+        reason: &ReplicationReason,
         permit: OwnedSemaphorePermit,
     ) -> CommonResult<()> {
-        let Some(block_state) = self.under_replicated_block(block_id)? else {
-            if self.tracker.cancel_queued(block_id) {
-                self.metrics.replication_staging_number.dec();
-            }
-            info!(
-                "Skip obsolete or already satisfied replication request for block {}",
-                block_id
-            );
+        let block_id = queued.block_id;
+        let drain = reason.drain();
+        let move_request = reason.move_request();
+        if reason
+            .fence_epoch()
+            .is_some_and(|epoch| !self.fs.can_dispatch_drain_deletes(epoch))
+        {
+            return Ok(());
+        }
+        let Some(source) = self.source_for_copy(block_id, reason)? else {
             return Ok(());
         };
-        if block_state.locations.is_empty() {
-            return err_box!("missing source location for block {}", block_id);
-        }
-        if !replication_length_is_stable(block_state.len) {
-            // Worker-finalized bytes are not yet represented by a committed
-            // Master block length. Keep the repair demand queued until the
-            // namespace commit publishes a stable positive length.
-            return err_box!("block {} has no committed replication length", block_id);
-        }
-
-        let source = Self::source_endpoint(
-            &self.worker_manager.read(),
-            block_id,
-            &block_state.locations,
-        )?;
         let submit_deadline = Instant::now() + self.submit_timeout;
         let source_addr = target_duration(submit_deadline)?;
         let source_worker_addr = source.address.inet_addr();
@@ -573,13 +707,18 @@ impl MasterReplicationManager {
             let fs_dir = self.fs.fs_dir.read();
             let block_state = fs_dir.replication_block_state(block_id)?;
             let mut workers = self.worker_manager.write();
-            let Some(block_state) = block_state.filter(|s| s.needs_replica(block_id, &workers))
-            else {
-                if self.tracker.cancel_queued(block_id) {
-                    self.metrics.replication_staging_number.dec();
-                }
+            let Some(block_state) = block_state.filter(|state| match move_request {
+                Some(request) => Self::eligible_move(state, &workers, block_id, request),
+                None => state.needs_replica(block_id, &workers),
+            }) else {
                 return Ok(());
             };
+            if move_request.is_none() && !replication_length_is_stable(block_state.len) {
+                // Worker-finalized bytes are not yet represented by a committed
+                // Master block length. Keep the repair demand queued until the
+                // namespace commit publishes a stable positive length.
+                return err_box!("block {} has no committed replication length", block_id);
+            }
             // Namespace before WorkerManager, as in foreground placement. Do not
             // reserve from a stale block length or location list after connecting.
             if !block_state
@@ -626,26 +765,42 @@ impl MasterReplicationManager {
                     return Ok(());
                 }
             }
-            let mut excluded: Vec<_> = block_state
-                .locations
-                .iter()
-                .map(|loc| loc.worker_id)
-                .collect();
-            if drain.is_some() {
-                excluded.extend(workers.worker_map.workers().values().filter_map(|worker| {
-                    worker
-                        .worker_session_id
-                        .is_empty()
-                        .then_some(worker.worker_id())
-                }));
+            if let Some(request) = move_request {
+                let (address, session_id) = workers.reserve_move_target(
+                    block_id,
+                    &attempt_id,
+                    block_state.len,
+                    request.target,
+                    &request.target_session,
+                )?;
+                WorkerEndpoint {
+                    address,
+                    session_id,
+                }
+            } else {
+                let mut excluded: Vec<_> = block_state
+                    .locations
+                    .iter()
+                    .map(|loc| loc.worker_id)
+                    .collect();
+                if drain.is_some() {
+                    excluded.extend(
+                        workers
+                            .worker_map
+                            .workers()
+                            .values()
+                            .filter(|worker| worker.worker_session_id.is_empty())
+                            .map(WorkerInfo::worker_id),
+                    );
+                }
+                Self::assign(
+                    &mut workers,
+                    block_id,
+                    &attempt_id,
+                    block_state.len,
+                    excluded,
+                )?
             }
-            Self::assign(
-                &mut workers,
-                block_id,
-                &attempt_id,
-                block_state.len,
-                excluded,
-            )?
         };
         let mut attempt = ReplicationAttempt::new(
             attempt_id.clone(),
@@ -654,7 +809,7 @@ impl MasterReplicationManager {
             target.address.clone(),
             target.session_id.clone(),
         );
-        attempt.drain_epoch = drain.map(|request| request.epoch);
+        attempt.reason = reason.clone();
         let deadline_ms = self.monotonic_millis().saturating_add(self.job_timeout_ms);
         if !self
             .tracker
@@ -663,6 +818,7 @@ impl MasterReplicationManager {
             self.settle_target(block_id, &attempt, false);
             return err_box!("Replication block {} is no longer queued", block_id);
         }
+        queued.promoted = true;
         self.metrics.replication_staging_number.dec();
         self.metrics.replication_inflight_number.inc();
 
@@ -707,8 +863,13 @@ impl MasterReplicationManager {
             }
         };
         if attempt
-            .drain_epoch
+            .fence_epoch()
             .is_some_and(|epoch| !self.fs.can_dispatch_drain_deletes(epoch))
+            || (move_request.is_some()
+                && !self.worker_session_matches(
+                    source.address.worker_id,
+                    &attempt.source_worker_session_id,
+                ))
         {
             self.cancel_known_inactive_attempt(block_id, &attempt);
             return Ok(());
@@ -764,13 +925,18 @@ impl MasterReplicationManager {
             );
         }
         if attempt
-            .drain_epoch
+            .fence_epoch()
             .is_some_and(|epoch| !self.fs.can_dispatch_drain_deletes(epoch))
+            || (move_request.is_some()
+                && !self.worker_session_matches(
+                    source.address.worker_id,
+                    &attempt.source_worker_session_id,
+                ))
         {
             self.transition_to_uncertain(
                 block_id,
                 &attempt_id,
-                "drain leadership changed after Prepare",
+                "replication fence changed after Prepare",
             );
             return Ok(());
         }
@@ -915,8 +1081,26 @@ impl MasterReplicationManager {
     fn queue_block(&self, block_id: BlockId) {
         self.queue_request(ReplicationRequest {
             block_id,
-            drain: None,
+            reason: ReplicationReason::Repair,
         });
+    }
+
+    /// Stage an explicitly selected Move. `true` means queued, not committed.
+    /// T5 guarded release must be enabled to fence its deletion acknowledgement.
+    pub fn try_queue_move(&self, block_id: BlockId, request: MoveRequest) -> bool {
+        let epoch = self.fs.drain_delete_epoch();
+        if !self.fs.conf.decommission_drain_enabled
+            || !self.fs.can_dispatch_drain_deletes(epoch)
+            || request.source == request.target
+            || request.source_session.is_empty()
+            || request.target_session.is_empty()
+        {
+            return false;
+        }
+        self.queue_request(ReplicationRequest {
+            block_id,
+            reason: ReplicationReason::Move { request, epoch },
+        })
     }
 
     pub(crate) fn try_queue_drain(&self, block_id: BlockId, request: DrainRequest) -> bool {
@@ -926,7 +1110,7 @@ impl MasterReplicationManager {
             return false;
         }
         let mut pending = self.drain_requests.lock();
-        pending.retain(|&block_id, _| self.tracker.has_active(block_id));
+        pending.retain(|&block_id, request| self.tracker.has_drain(block_id, request));
         if pending.len() >= self.fs.conf.decommission_max_inflight
             || pending
                 .values()
@@ -938,7 +1122,7 @@ impl MasterReplicationManager {
         }
         if self.queue_request(ReplicationRequest {
             block_id,
-            drain: Some(request.clone()),
+            reason: ReplicationReason::Drain(request.clone()),
         }) {
             pending.insert(block_id, request);
             self.metrics.decommission_admitted_total.inc();
@@ -950,7 +1134,7 @@ impl MasterReplicationManager {
 
     pub(crate) fn drain_inflight(&self, worker_id: u32) -> usize {
         let mut pending = self.drain_requests.lock();
-        pending.retain(|&block_id, _| self.tracker.has_active(block_id));
+        pending.retain(|&block_id, request| self.tracker.has_drain(block_id, request));
         pending
             .values()
             .filter(|request| request.worker_id == worker_id)
@@ -958,18 +1142,23 @@ impl MasterReplicationManager {
     }
 
     fn queue_request(&self, request: ReplicationRequest) -> bool {
+        let sender = match request.reason {
+            ReplicationReason::Repair => &self.repair_sender,
+            ReplicationReason::Drain(_) => &self.drain_sender,
+            ReplicationReason::Move { .. } => &self.move_sender,
+        };
+        let Ok(slot) = sender.try_reserve() else {
+            return false;
+        };
         let block_id = request.block_id;
-        if !self.tracker.queue(block_id, self.monotonic_millis()) {
+        if !self
+            .tracker
+            .queue_for(block_id, self.monotonic_millis(), request.reason.clone())
+        {
             return false;
         }
         self.metrics.replication_staging_number.inc();
-        if let Err(e) = self.staging_queue_sender.try_send(request) {
-            if self.tracker.cancel_queued(block_id) {
-                self.metrics.replication_staging_number.dec();
-            }
-            error!("Failed to queue replication block {}: {}", block_id, e);
-            return false;
-        }
+        slot.send(request);
         true
     }
 
@@ -1000,17 +1189,35 @@ impl MasterReplicationManager {
         // accept_report atomically claimed this attempt by moving it to Completing. Account the
         // previous state now so its permit and gauge are released exactly once, even if metadata
         // validation below fails.
+        let move_deadline_ms = match &previous_state {
+            ReplicationState::Inflight(job) if snapshot.attempt.reason.is_move() => {
+                Some(job.deadline_ms)
+            }
+            _ => None,
+        };
+        let move_result_current = match &previous_state {
+            ReplicationState::Inflight(job) => self.monotonic_millis() < job.deadline_ms,
+            _ => false,
+        };
         self.account_removed(previous_state);
 
         let mut metadata_result = Ok(());
-        let mut success = req.success;
+        let mut success =
+            req.success && (!snapshot.attempt.reason.is_move() || move_result_current);
         if success {
             let location = BlockLocation::new(
                 snapshot.attempt.target_worker.worker_id,
                 req.storage_type.into(),
             );
             metadata_result = self
-                .commit_replication_location(block_id, location, &snapshot.attempt.target_worker_session_id, req.attempt_id.is_some(), snapshot.attempt.drain_epoch)
+                .commit_replication_location(
+                    block_id,
+                    location,
+                    &snapshot.attempt.target_worker_session_id,
+                    req.attempt_id.is_some(),
+                    &snapshot.attempt.reason,
+                    move_deadline_ms,
+                )
                 .map(|added| match added {
                     Some(true) => info!("Successfully replicated {}", block_id),
                     Some(false) => info!(
@@ -1019,7 +1226,7 @@ impl MasterReplicationManager {
                     ),
                     None => {
                         success = false;
-                        warn!("Ignoring replication result for block {} because target worker {} session is no longer current", block_id, snapshot.attempt.target_worker.worker_id);
+                        warn!("Ignoring replication result for block {} because its registration or leadership fence changed (target {})", block_id, snapshot.attempt.target_worker.worker_id);
                     }
                 });
         }
@@ -1033,7 +1240,9 @@ impl MasterReplicationManager {
 
         let now_ms = self.monotonic_millis();
         if metadata_result.is_err() || !success {
-            if snapshot.attempt.drain_epoch.is_some() {
+            // Like the admission path above: the metric is drain-only, so a
+            // Move attempt (also fenced by an epoch) must not count here.
+            if snapshot.attempt.reason.drain().is_some() {
                 self.metrics.decommission_failed_total.inc();
             }
             // Reconciliation rechecks destination evidence before retrying metadata.
@@ -1066,16 +1275,18 @@ impl MasterReplicationManager {
         Ok(metadata_result?)
     }
 
-    /// `None` means the target session or drain epoch is no longer current,
-    /// so the attempt needs reconciliation rather than normal completion.
+    /// `None` means the result's registration or leadership fence is no longer
+    /// current, so the attempt needs reconciliation rather than normal completion.
     fn commit_replication_location(
         &self,
         block_id: BlockId,
         location: BlockLocation,
         target_session: &str,
         fenced_result: bool,
-        drain_epoch: Option<(u64, u64)>,
+        reason: &ReplicationReason,
+        deadline_ms: Option<u64>,
     ) -> curvine_error::FsResult<Option<bool>> {
+        let fence_epoch = reason.fence_epoch();
         crate::fault_point! {
             sync,
             name: "master.replication.before_metadata_commit",
@@ -1083,9 +1294,57 @@ impl MasterReplicationManager {
             context: { "block_id" => block_id },
             return_error: |fault| Err(curvine_error::FsError::common(fault.message)),
         }
-        let mut fs_dir = self.fs.fs_dir.write();
-        if drain_epoch.is_some_and(|epoch| !self.fs.can_dispatch_drain_deletes(epoch)) {
+        let expired = || deadline_ms.is_some_and(|deadline| self.monotonic_millis() >= deadline);
+        if expired() {
             return Ok(None);
+        }
+        let mut fs_dir = self.fs.fs_dir.write();
+        if expired() {
+            return Ok(None);
+        }
+        if fence_epoch.is_some_and(|epoch| !self.fs.can_dispatch_drain_deletes(epoch)) {
+            return Ok(None);
+        }
+        if let ReplicationReason::Move { request, epoch } = reason {
+            let mut workers = self.worker_manager.write();
+            if expired() {
+                return Ok(None);
+            }
+            if !fenced_result
+                || !self.fs.conf.decommission_drain_enabled
+                || location.worker_id != request.target
+                || target_session != request.target_session
+                || !self.fs.can_dispatch_drain_deletes(*epoch)
+                || workers.drain_witness(block_id, request.source)
+                    != Some(request.source_session.as_str())
+                || workers.drain_witness(block_id, request.target) != Some(target_session)
+            {
+                return Ok(None);
+            }
+            let Some(mut state) = fs_dir.replication_block_state(block_id)? else {
+                return Ok(Some(false));
+            };
+            if !Self::eligible_move(&state, &workers, block_id, request) {
+                return Ok(Some(false));
+            }
+            if expired() {
+                return Ok(None);
+            }
+            fs_dir.add_block_location(block_id, location.clone())?;
+            state.locations.push(location);
+            if expired() {
+                return Ok(None);
+            }
+            if self.fs.can_dispatch_drain_deletes(*epoch) {
+                workers.queue_move_release(
+                    block_id,
+                    request.source,
+                    &state,
+                    request.target,
+                    *epoch,
+                );
+            }
+            return Ok(Some(true));
         }
         let session_matches = |workers: &WorkerManager| {
             workers
@@ -1103,7 +1362,10 @@ impl MasterReplicationManager {
         }
         let epoch = self.fs.drain_delete_epoch();
         let mut workers = self.worker_manager.write();
-        if drain_epoch.is_some_and(|epoch| !self.fs.can_dispatch_drain_deletes(epoch))
+        if expired() {
+            return Ok(None);
+        }
+        if fence_epoch.is_some_and(|epoch| !self.fs.can_dispatch_drain_deletes(epoch))
             || !session_matches(&workers)
         {
             return Ok(None);
@@ -1191,6 +1453,99 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replication_does_not_admit_uncommitted_worker_length() {
+        assert!(!replication_length_is_stable(0));
+        assert!(!replication_length_is_stable(-1));
+        assert!(replication_length_is_stable(1));
+    }
+
+    #[test]
+    fn admission_limits_reject_zero_and_oversized_budgets() {
+        let mut conf = ClusterConf::default();
+        assert_eq!(
+            MasterReplicationManager::admission_limits(&conf).unwrap(),
+            (
+                conf.master.block_replication_concurrency_limit,
+                conf.master.decommission_max_inflight
+            )
+        );
+
+        conf.master.block_replication_concurrency_limit = 0;
+        assert!(MasterReplicationManager::admission_limits(&conf).is_err());
+
+        let mut conf = ClusterConf::default();
+        conf.master.decommission_max_inflight = 0;
+        assert!(MasterReplicationManager::admission_limits(&conf).is_err());
+
+        conf.master.decommission_max_inflight = Semaphore::MAX_PERMITS + 1;
+        assert!(MasterReplicationManager::admission_limits(&conf).is_err());
+    }
+
+    #[tokio::test]
+    async fn independent_admission_budgets_do_not_block_repair() {
+        let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel(1);
+        let (repair_tx, mut repair_rx) = tokio::sync::mpsc::channel(1);
+        let drain_budget = Arc::new(Semaphore::new(1));
+        let repair_budget = Arc::new(Semaphore::new(1));
+        let held_drain = drain_budget.clone().acquire_owned().await.unwrap();
+
+        drain_tx
+            .send(ReplicationRequest {
+                block_id: 1,
+                reason: ReplicationReason::Drain(DrainRequest {
+                    worker_id: 7,
+                    session: "drain-session".into(),
+                    epoch: (1, 1),
+                }),
+            })
+            .await
+            .unwrap();
+        repair_tx
+            .send(ReplicationRequest {
+                block_id: 2,
+                reason: ReplicationReason::Repair,
+            })
+            .await
+            .unwrap();
+
+        let (repair, repair_permit) =
+            MasterReplicationManager::next_admitted_request(&mut repair_rx, repair_budget)
+                .await
+                .unwrap();
+        assert_eq!(repair.block_id, 2);
+        assert!(matches!(repair.reason, ReplicationReason::Repair));
+        drop(repair_permit);
+
+        let blocked_drain = tokio::time::timeout(
+            Duration::from_millis(10),
+            MasterReplicationManager::next_admitted_request(&mut drain_rx, drain_budget.clone()),
+        )
+        .await;
+        assert!(blocked_drain.is_err());
+        assert_eq!(drain_budget.available_permits(), 0);
+
+        drop(held_drain);
+        drain_tx
+            .send(ReplicationRequest {
+                block_id: 3,
+                reason: ReplicationReason::Drain(DrainRequest {
+                    worker_id: 7,
+                    session: "drain-session".into(),
+                    epoch: (1, 1),
+                }),
+            })
+            .await
+            .unwrap();
+        let (drain, drain_permit) =
+            MasterReplicationManager::next_admitted_request(&mut drain_rx, drain_budget)
+                .await
+                .unwrap();
+        assert_eq!(drain.block_id, 3);
+        assert!(matches!(drain.reason, ReplicationReason::Drain(_)));
+        drop(drain_permit);
+    }
+
+    #[test]
     fn replication_source_prefers_live_and_skips_unusable_locations() -> CommonResult<()> {
         use curvine_model::WorkerStatus;
 
@@ -1230,13 +1585,6 @@ mod tests {
         assert!(workers.get_known_worker(4).is_some());
         assert!(MasterReplicationManager::source_endpoint(&workers, 1, &locations[..5]).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn replication_does_not_admit_uncommitted_worker_length() {
-        assert!(!replication_length_is_stable(0));
-        assert!(!replication_length_is_stable(-1));
-        assert!(replication_length_is_stable(1));
     }
 
     #[test]

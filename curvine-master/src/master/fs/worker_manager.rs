@@ -43,6 +43,7 @@ pub(super) struct DrainDelete {
     pub witnesses: Arc<HashMap<u32, String>>,
     pub delete_id: Option<String>,
     pub retry: bool,
+    pub source_status: WorkerStatus,
 }
 
 impl DrainDelete {
@@ -417,6 +418,16 @@ impl WorkerManager {
         }
     }
 
+    /// Whether a Worker may take another replication reservation for `block_id`.
+    pub(crate) fn accepts_replication_reservation(
+        worker: &WorkerInfo,
+        block_id: i64,
+        limit: usize,
+    ) -> bool {
+        worker.replication_reservations.len() < limit
+            && !worker.replication_reservations.contains_key(&block_id)
+    }
+
     /// Select and charge capacity under the same Worker write guard used by
     /// foreground placement. No anonymous credit is left for another caller.
     pub(crate) fn reserve_replication_target(
@@ -427,24 +438,55 @@ impl WorkerManager {
         mut exclude: Vec<u32>,
     ) -> CommonResult<(WorkerAddress, String)> {
         self.expire_scheduled_bytes();
+        let limit = self.conf.master.replication_max_inflight_per_target;
         exclude.extend(self.worker_map.workers.iter().filter_map(|(&id, worker)| {
-            worker
-                .replication_reservations
-                .contains_key(&block_id)
-                .then_some(id)
+            // The reservation belongs to this registration and remains charged
+            // through an uncertain result, until reconciliation proves cleanup.
+            (!Self::accepts_replication_reservation(worker, block_id, limit)).then_some(id)
         }));
         let ctx = ChooseContext::with_num(1, block_len, exclude);
         let chosen = self.worker_policy.choose(self.worker_map.workers(), ctx)?;
         let [address] = chosen.as_slice() else {
             return err_box!("Expected one replication target, chose {}", chosen.len());
         };
+        self.charge_replication_target(address, block_id, attempt_id, block_len)
+    }
+
+    pub(crate) fn reserve_move_target(
+        &mut self,
+        block_id: i64,
+        attempt_id: &str,
+        block_len: i64,
+        target_id: u32,
+        target_session: &str,
+    ) -> CommonResult<(WorkerAddress, String)> {
+        self.expire_scheduled_bytes();
+        let Some(worker) = self.get_worker(target_id).filter(|worker| {
+            !target_session.is_empty() && worker.worker_session_id == target_session
+        }) else {
+            return err_box!("Move target {} session is no longer current", target_id);
+        };
+        let address = worker.address.clone();
+        self.charge_replication_target(&address, block_id, attempt_id, block_len)
+    }
+
+    fn charge_replication_target(
+        &mut self,
+        address: &WorkerAddress,
+        block_id: i64,
+        attempt_id: &str,
+        block_len: i64,
+    ) -> CommonResult<(WorkerAddress, String)> {
         let Some(worker) = self.worker_map.workers.get_mut(&address.worker_id) else {
             return err_box!(
                 "Selected replication target {} is not registered",
                 address.worker_id
             );
         };
-        if !worker.reserve_replication(block_id, attempt_id, block_len) {
+        if worker.replication_reservations.len()
+            >= self.conf.master.replication_max_inflight_per_target
+            || !worker.reserve_replication(block_id, attempt_id, block_len)
+        {
             return err_box!(
                 "Cannot reserve {} bytes on replication target {}",
                 block_len,
@@ -796,6 +838,7 @@ impl WorkerManager {
                     witnesses: witnesses.clone(),
                     delete_id: None,
                     retry: true,
+                    source_status: WorkerStatus::Decommission,
                 },
             );
         }
@@ -858,8 +901,71 @@ impl WorkerManager {
         }
     }
 
-    /// Session that witnessed this block for `epoch`, when the worker is a
-    /// drained source whose deletion may be sent.
+    /// Queue releasing the source replica after this Move's target commit.
+    ///
+    /// The caller holds the namespace lock and has just committed this target.
+    pub(crate) fn queue_move_release(
+        &mut self,
+        block_id: i64,
+        source_id: u32,
+        state: &ReplicationBlockState,
+        replacement_id: u32,
+        epoch: (u64, u64),
+    ) {
+        let Some(source_session) = self.live_witness(block_id, source_id).map(str::to_owned) else {
+            return;
+        };
+        if !self.conf.master.decommission_drain_enabled
+            || !state.complete
+            || !state.locations.iter().any(|loc| loc.worker_id == source_id)
+        {
+            return;
+        }
+        let witnesses: HashMap<_, _> = state
+            .locations
+            .iter()
+            .filter(|loc| loc.worker_id != source_id)
+            .filter_map(|loc| {
+                self.live_witness(block_id, loc.worker_id)
+                    .map(|session| (loc.worker_id, session.to_owned()))
+            })
+            .collect();
+        if witnesses.len() < usize::from(state.replicas) || !witnesses.contains_key(&replacement_id)
+        {
+            return;
+        }
+        let pending = self.drain_deletes.entry(source_id).or_default();
+        if pending.len() < MAX_DRAIN_DELETES_PER_WORKER {
+            pending.entry(block_id).or_insert_with(|| DrainDelete {
+                source_session,
+                epoch,
+                replacement_id,
+                witnesses: Arc::new(witnesses),
+                delete_id: None,
+                retry: true,
+                source_status: WorkerStatus::Live,
+            });
+        }
+    }
+
+    pub(crate) fn has_replica_release(&self, block_id: i64, worker_id: u32) -> bool {
+        self.drain_deletes
+            .get(&worker_id)
+            .is_some_and(|blocks| blocks.contains_key(&block_id))
+    }
+
+    /// Session that currently holds this block on a Live worker, without
+    /// requiring drain inventory evidence. Move releases need the session, not
+    /// a decommission observation.
+    pub(crate) fn live_witness(&self, block_id: i64, worker_id: u32) -> Option<&str> {
+        let worker = self.get_worker(worker_id)?;
+        (worker.is_live()
+            && !worker.worker_session_id.is_empty()
+            && !self.block_map.is_pending(worker_id, block_id)
+            && !self.drain_delete_sent(block_id, worker_id))
+        .then_some(worker.worker_session_id.as_str())
+    }
+
     /// Session that witnessed this block, when the worker is a Live replica
     /// whose inventory this drain observed and that owes no pending release.
     ///
@@ -988,6 +1094,15 @@ impl WorkerManager {
         let mut fallback = Vec::new();
         let mut fallback_has_spdk = false;
         for loc in locs {
+            // A Live Move source is no longer routable once deletion is sent.
+            if self
+                .drain_deletes
+                .get(&loc.worker_id)
+                .and_then(|blocks| blocks.get(&block.id))
+                .is_some_and(|entry| entry.sent() && entry.source_status == WorkerStatus::Live)
+            {
+                continue;
+            }
             let is_spdk = loc.storage_type == StorageType::SpdkDisk;
             match self.get_worker(loc.worker_id) {
                 Some(info) if info.is_live() => {
@@ -1424,6 +1539,79 @@ mod tests {
             .unwrap();
         assert_eq!(target.worker_id, 3);
         assert_eq!(manager.available_bytes(), 2 * 4096);
+    }
+
+    #[test]
+    fn move_target_uses_shared_capacity_and_session_fence() {
+        let mut conf = ClusterConf::default();
+        conf.master.replication_max_inflight_per_target = 1;
+        let mut workers = WorkerManager::new(&conf).unwrap();
+        let mut target = worker_with_available(1, 64);
+        target.worker_session_id = "current".into();
+        workers.add_test_worker(target);
+
+        assert!(workers
+            .reserve_move_target(10, "move", 64, 1, "old")
+            .is_err());
+        assert!(workers
+            .reserve_move_target(10, "move", 65, 1, "current")
+            .is_err());
+        workers
+            .reserve_move_target(10, "move", 64, 1, "current")
+            .unwrap();
+        assert!(workers
+            .reserve_replication_target(11, "repair", 1, vec![])
+            .is_err());
+        assert!(workers
+            .reserve_move_target(11, "other", 0, 1, "current")
+            .is_err());
+        workers.settle_replication_target(1, "current", 10, "move", false);
+        workers
+            .reserve_replication_target(11, "repair", 1, vec![])
+            .unwrap();
+        assert!(workers
+            .reserve_move_target(12, "other", 1, 1, "current")
+            .is_err());
+    }
+
+    #[test]
+    fn replication_target_cap_skips_saturated_workers_until_attempt_settlement() {
+        let mut manager = robin_manager();
+        manager.conf.master.replication_max_inflight_per_target = 1;
+        for id in [1, 2] {
+            let mut worker = worker_with_available(id, 4096);
+            worker.worker_session_id = format!("session-{id}");
+            manager.add_test_worker(worker);
+        }
+        let (first, session) = manager
+            .reserve_replication_target(1, "first", 1, vec![2])
+            .unwrap();
+        assert_eq!(first.worker_id, 1);
+        let (second, _) = manager
+            .reserve_replication_target(2, "second", 1, vec![])
+            .unwrap();
+        assert_eq!(second.worker_id, 2);
+        assert!(manager
+            .reserve_replication_target(3, "third", 1, vec![])
+            .is_err());
+        manager.settle_replication_target(1, "old-session", 1, "first", false);
+        manager.settle_replication_target(1, &session, 1, "old-attempt", false);
+        assert!(manager
+            .reserve_replication_target(3, "third", 1, vec![])
+            .is_err());
+        manager.settle_replication_target(1, &session, 1, "first", true);
+        assert_eq!(
+            manager
+                .reserve_replication_target(3, "third", 1, vec![])
+                .unwrap()
+                .0
+                .worker_id,
+            1
+        );
+        manager.settle_replication_target(1, &session, 1, "first", false);
+        assert!(manager
+            .reserve_replication_target(4, "fourth", 1, vec![])
+            .is_err());
     }
 
     #[test]

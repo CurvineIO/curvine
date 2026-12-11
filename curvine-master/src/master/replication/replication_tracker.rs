@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::master_replication_manager::BlockId;
+use super::master_replication_manager::{BlockId, ReplicationReason};
 use curvine_model::WorkerAddress;
 use curvine_proto::ReportBlockReplicationRequest;
 use curvine_runtime::sync::{FastDashMap, FastMutex};
@@ -38,7 +38,7 @@ pub(super) struct ReplicationAttempt {
     pub(super) source_worker_session_id: String,
     pub(super) target_worker: WorkerAddress,
     pub(super) target_worker_session_id: String,
-    pub(super) drain_epoch: Option<(u64, u64)>,
+    pub(super) reason: ReplicationReason,
     report_protocol: ReportProtocol,
     pending_legacy_report: Option<ReportBlockReplicationRequest>,
 }
@@ -57,10 +57,14 @@ impl ReplicationAttempt {
             source_worker_session_id,
             target_worker,
             target_worker_session_id,
-            drain_epoch: None,
+            reason: ReplicationReason::Repair,
             report_protocol: ReportProtocol::AwaitingAck,
             pending_legacy_report: None,
         }
+    }
+
+    pub(super) fn fence_epoch(&self) -> Option<(u64, u64)> {
+        self.reason.fence_epoch()
     }
 }
 
@@ -81,7 +85,7 @@ pub(super) struct CompletingReplicationJob {
 }
 
 pub(super) enum ReplicationState {
-    Queued,
+    Queued(ReplicationReason),
     Inflight(InflightReplicationJob),
     Uncertain(UncertainReplicationJob),
     Completing(CompletingReplicationJob),
@@ -159,15 +163,25 @@ impl ReplicationTracker {
         }
     }
 
-    pub(super) fn queue(&self, block_id: BlockId, now_ms: u64) -> bool {
+    #[cfg(test)]
+    fn queue(&self, block_id: BlockId, now_ms: u64) -> bool {
+        self.queue_for(block_id, now_ms, ReplicationReason::Repair)
+    }
+
+    pub(super) fn queue_for(
+        &self,
+        block_id: BlockId,
+        now_ms: u64,
+        reason: ReplicationReason,
+    ) -> bool {
         match self.active.entry(block_id) {
             Entry::Vacant(entry) => {
-                entry.insert(ReplicationState::Queued);
+                entry.insert(ReplicationState::Queued(reason));
                 true
             }
             Entry::Occupied(mut entry) => match entry.get() {
                 ReplicationState::Quarantined { until_ms } if now_ms >= *until_ms => {
-                    entry.insert(ReplicationState::Queued);
+                    entry.insert(ReplicationState::Queued(reason));
                     true
                 }
                 _ => false,
@@ -175,16 +189,27 @@ impl ReplicationTracker {
         }
     }
 
-    pub(super) fn has_active(&self, block_id: BlockId) -> bool {
-        self.active
-            .get(&block_id)
-            .is_some_and(|state| !matches!(*state, ReplicationState::Quarantined { .. }))
+    pub(super) fn has_drain(
+        &self,
+        block_id: BlockId,
+        request: &super::master_replication_manager::DrainRequest,
+    ) -> bool {
+        self.active.get(&block_id).is_some_and(|state| {
+            let reason = match state.value() {
+                ReplicationState::Queued(reason) => reason,
+                ReplicationState::Inflight(job) => &job.attempt.reason,
+                ReplicationState::Uncertain(job) => &job.attempt.reason,
+                ReplicationState::Completing(job) => &job.attempt.reason,
+                ReplicationState::Quarantined { .. } => return false,
+            };
+            reason.drain() == Some(request)
+        })
     }
 
     pub(super) fn cancel_queued(&self, block_id: BlockId) -> bool {
         self.active
             .remove_if(&block_id, |_, state| {
-                matches!(state, ReplicationState::Queued)
+                matches!(state, ReplicationState::Queued(_))
             })
             .is_some()
     }
@@ -197,7 +222,8 @@ impl ReplicationTracker {
         permit: OwnedSemaphorePermit,
     ) -> bool {
         match self.active.entry(block_id) {
-            Entry::Occupied(mut entry) if matches!(entry.get(), ReplicationState::Queued) => {
+            Entry::Occupied(mut entry) if matches!(entry.get(), ReplicationState::Queued(reason) if reason == &attempt.reason) =>
+            {
                 entry.insert(ReplicationState::Inflight(InflightReplicationJob {
                     attempt,
                     deadline_ms,
@@ -243,6 +269,7 @@ impl ReplicationTracker {
                 AckDisposition::Accepted(None)
             }
             Some(_) => AckDisposition::Mismatch,
+            None if attempt.reason.is_move() => AckDisposition::Mismatch,
             None => {
                 attempt.report_protocol = ReportProtocol::Legacy;
                 AckDisposition::Accepted(attempt.pending_legacy_report.take())
@@ -262,7 +289,7 @@ impl ReplicationTracker {
         let (attempt, kind) = match entry.get_mut() {
             ReplicationState::Inflight(job) => (&mut job.attempt, TrackedStateKind::Inflight),
             ReplicationState::Uncertain(job) => (&mut job.attempt, TrackedStateKind::Uncertain),
-            ReplicationState::Queued
+            ReplicationState::Queued(_)
             | ReplicationState::Completing(_)
             | ReplicationState::Quarantined { .. } => {
                 return ReportDisposition::Ignore;
@@ -276,6 +303,9 @@ impl ReplicationTracker {
             attempt.report_protocol = ReportProtocol::AttemptAware;
             attempt.pending_legacy_report = None;
         } else {
+            if attempt.reason.is_move() {
+                return ReportDisposition::Ignore;
+            }
             match attempt.report_protocol {
                 ReportProtocol::AwaitingAck => {
                     // accept_job sends its ACK immediately after queueing, but the worker task may
@@ -384,7 +414,7 @@ impl ReplicationTracker {
             .remove_if(&block_id, |_, state| match state {
                 ReplicationState::Inflight(job) => job.attempt.attempt_id == attempt_id,
                 ReplicationState::Uncertain(job) => job.attempt.attempt_id == attempt_id,
-                ReplicationState::Queued
+                ReplicationState::Queued(_)
                 | ReplicationState::Completing(_)
                 | ReplicationState::Quarantined { .. } => false,
             })
@@ -576,6 +606,7 @@ impl ReplicationTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::master::replication::master_replication_manager::DrainRequest;
     use curvine_proto::StorageTypeProto;
     use std::sync::Arc;
     use tokio::sync::{Barrier, Semaphore};
@@ -601,6 +632,88 @@ mod tests {
             message: None,
             attempt_id: attempt_id.map(str::to_string),
         }
+    }
+
+    #[tokio::test]
+    async fn move_ignores_legacy_and_stale_results_and_completes_once() {
+        use super::super::master_replication_manager::MoveRequest;
+
+        let tracker = ReplicationTracker::new(100);
+        let budget = Arc::new(Semaphore::new(1));
+        let mut job = attempt("move-2");
+        job.reason = ReplicationReason::Move {
+            request: MoveRequest {
+                source: job.source_worker_id,
+                source_session: job.source_worker_session_id.clone(),
+                target: job.target_worker.worker_id,
+                target_session: job.target_worker_session_id.clone(),
+            },
+            epoch: (2, 3),
+        };
+        assert!(tracker.queue_for(1, 0, job.reason.clone()));
+        assert!(tracker.promote(
+            1,
+            job,
+            u64::MAX,
+            budget.clone().acquire_owned().await.unwrap()
+        ));
+        assert!(matches!(
+            tracker.acknowledge(1, "move-2", None),
+            AckDisposition::Mismatch
+        ));
+        for stale in [None, Some("move-1")] {
+            assert!(matches!(
+                tracker.accept_report(report(stale)),
+                ReportDisposition::Ignore
+            ));
+        }
+        assert_eq!(budget.available_permits(), 0);
+        let ReportDisposition::Process(accepted) = tracker.accept_report(report(Some("move-2")))
+        else {
+            panic!("current Move result should claim completion");
+        };
+        assert_eq!(accepted.snapshot.attempt.fence_epoch(), Some((2, 3)));
+        assert!(matches!(
+            tracker.accept_report(report(Some("move-2"))),
+            ReportDisposition::Ignore
+        ));
+        drop(accepted);
+        assert!(tracker.finish_completing(1, "move-2", 1));
+        assert!(matches!(
+            tracker.accept_report(report(Some("move-2"))),
+            ReportDisposition::Ignore
+        ));
+        assert_eq!(budget.available_permits(), 1);
+    }
+
+    fn drain_request(worker_id: u32, session: &str, epoch: (u64, u64)) -> DrainRequest {
+        DrainRequest {
+            worker_id,
+            session: session.to_string(),
+            epoch,
+        }
+    }
+
+    #[test]
+    fn has_drain_matches_only_the_queued_drain_request() {
+        let tracker = ReplicationTracker::new(100);
+        let request = drain_request(7, "drain-session", (1, 2));
+        assert!(tracker.queue_for(
+            1,
+            0,
+            ReplicationReason::Drain(drain_request(7, "drain-session", (1, 2)))
+        ));
+
+        assert!(tracker.has_drain(1, &request));
+        assert!(!tracker.has_drain(1, &drain_request(7, "drain-session", (1, 3))));
+        assert!(!tracker.has_drain(1, &drain_request(8, "drain-session", (1, 2))));
+        assert!(!tracker.has_drain(2, &request));
+
+        assert!(tracker.queue_for(2, 0, ReplicationReason::Repair));
+        assert!(!tracker.has_drain(2, &request));
+
+        assert!(tracker.cancel_queued(1));
+        assert!(!tracker.has_drain(1, &request));
     }
 
     #[test]
