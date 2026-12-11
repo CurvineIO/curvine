@@ -449,6 +449,7 @@ impl BlockWriter {
 
         let is_fresh = rollback_on_failure(&locate.block, pos);
         let allow_degrade = is_fresh && locate.locs.len() >= 2;
+        let mut failed_addrs = Vec::new();
         let inners = open_all(
             locate.locs.len(),
             is_fresh,
@@ -462,7 +463,11 @@ impl BlockWriter {
                 }
             },
             |idx, _| {
-                fs_context.add_failed_worker(&locate.locs[idx]);
+                let addr = &locate.locs[idx];
+                fs_context.add_failed_worker(addr);
+                if allow_degrade {
+                    failed_addrs.push(addr.clone());
+                }
             },
         )
         .await?;
@@ -475,6 +480,9 @@ impl BlockWriter {
             allow_degrade,
             fatal_err: None,
         };
+        for addr in failed_addrs {
+            writer.spawn_best_effort_cancel(addr);
+        }
         Ok(writer)
     }
 
@@ -574,15 +582,7 @@ impl BlockWriter {
                 let result = remote.write_group(chunks, bytes).await;
                 cancel_latch.disarm();
                 metrics.write_backend_us.observe(started.used_us() as f64);
-                if let Err(e) = result {
-                    let addr = remote.worker_address().clone();
-                    self.fs_context.add_failed_worker(&addr);
-                    self.inners.clear();
-                    let err = e.ctx(format!("failed to write block on {}", addr));
-                    self.fatal_err = Some(err.to_string());
-                    return Err(err);
-                }
-                return Ok(());
+                return self.reconcile_op(vec![result], "write");
             }
         }
         for chunk in chunks {
