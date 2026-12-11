@@ -1028,15 +1028,103 @@ impl InodeStore {
         Ok((dirs, files))
     }
 
+    /// For every directory inode that more than one edge points at, pick the
+    /// single `(parent_id, name)` edge to keep; the others are dropped by the
+    /// restore. A directory cannot have several parents, so which edge survives
+    /// decides which path the directory is reachable under.
+    ///
+    /// The keeper is the edge the directory's own inode record names (same
+    /// parent and name), because a rename rewrites that record together with
+    /// its edge. A stale second edge, for example `_temporary` left behind next
+    /// to the committed `dayno=...`, then loses regardless of scan order. When
+    /// no edge matches, prefer one under the recorded parent, then the smallest
+    /// `(parent_id, name)`, so the result never depends on hash or scan order.
+    /// Edges under a parent that is not a known directory are only used when
+    /// nothing else is left, since the tree could not attach them anyway.
+    ///
+    /// The inode record is the best available signal, not an invariant: its
+    /// name can lag behind the edge name after older bugs or a checkpoint
+    /// restore (see `apply_rename`). When it does, the first rule matches
+    /// nothing and the fallbacks still give a deterministic, but possibly
+    /// stale, choice.
+    ///
+    /// Out of scope: this only chooses the surviving edge. It does not
+    /// recompute the parents' `nlink`, and it cannot recover a directory whose
+    /// record an earlier restore already rewrote to the stale name; for those,
+    /// restore an older checkpoint.
+    fn canonical_directory_edges(data: &SnapshotData) -> HashMap<i64, (i64, String)> {
+        let is_dir = |id: i64| data.dirs.contains_key(&id);
+
+        let mut seen: HashSet<i64> = HashSet::new();
+        let mut duplicated: HashSet<i64> = HashSet::new();
+        for children in data.edges.values() {
+            for (_, child_id) in children {
+                if is_dir(*child_id) && !seen.insert(*child_id) {
+                    duplicated.insert(*child_id);
+                }
+            }
+        }
+
+        let mut canonical = HashMap::new();
+        if duplicated.is_empty() {
+            return canonical;
+        }
+
+        let mut candidates: HashMap<i64, Vec<(i64, &str)>> = HashMap::new();
+        for (parent_id, children) in &data.edges {
+            for (name, child_id) in children {
+                if duplicated.contains(child_id) {
+                    candidates
+                        .entry(*child_id)
+                        .or_default()
+                        .push((*parent_id, name.as_str()));
+                }
+            }
+        }
+
+        for (child_id, mut edges) in candidates {
+            let Some(inode) = data.dirs.get(&child_id) else {
+                continue;
+            };
+            edges.sort_unstable();
+            let attachable: Vec<(i64, &str)> = edges
+                .iter()
+                .copied()
+                .filter(|&(parent_id, _)| parent_id == ROOT_INODE_ID || is_dir(parent_id))
+                .collect();
+            let edges = if attachable.is_empty() {
+                edges
+            } else {
+                attachable
+            };
+
+            let recorded_parent = inode.as_dir_ref().ok().map(|dir| dir.parent_id());
+            let recorded_name = inode.name();
+            let keep = edges
+                .iter()
+                .find(|edge| Some(edge.0) == recorded_parent && edge.1 == recorded_name)
+                .or_else(|| edges.iter().find(|edge| Some(edge.0) == recorded_parent))
+                .unwrap_or(&edges[0]);
+            canonical.insert(child_id, (keep.0, keep.1.to_string()));
+        }
+        canonical
+    }
+
     /// Phase 2 + 3: Assemble the in-memory directory tree from bulk-loaded data.
     ///
-    /// Repair logic (orphaned edges, duplicate directory edges, name/parent
-    /// mismatches) is preserved exactly from the previous implementation.
+    /// Repair logic: orphaned edges, duplicate directory edges and name/parent
+    /// mismatches. Duplicate directory edges are resolved up front by
+    /// `canonical_directory_edges`; the rest is unchanged from the previous
+    /// implementation.
     fn build_tree_from_data(
         &self,
         data: SnapshotData,
         timer: &mut RestoreTimer,
     ) -> CommonResult<(i64, InodeView)> {
+        // Decide which edge survives for every directory with more than one,
+        // before the BFS consumes `data`. Empty in the common case.
+        let canonical_dir_edges = Self::canonical_directory_edges(&data);
+
         let SnapshotData {
             mut edges,
             mut dirs,
@@ -1053,7 +1141,6 @@ impl InodeStore {
         queue.push_back((root.as_ptr(), ROOT_INODE_ID));
 
         let mut last_inode_id = ROOT_INODE_ID;
-        let mut dir_edges: HashMap<i64, (i64, String)> = HashMap::new();
         let mut ttl_batch: Vec<(i64, FileTtl)> = Vec::with_capacity(RESTORE_TTL_BATCH);
         let mut repair_batch = self.store.new_batch();
         let mut has_repairs = false;
@@ -1068,22 +1155,25 @@ impl InodeStore {
             for (edge_name, child_id) in parent_edges {
                 last_inode_id = last_inode_id.max(child_id);
 
-                // A directory can only have one parent; if we've already seen this
-                // directory id, the current edge is a duplicate and must be deleted.
-                if let Some((old_parent_id, old_name)) = dir_edges.get(&child_id) {
-                    warn!(
-                        "create_tree: directory inode {} has multiple parent edges: keeping parent {} name '{}', dropping parent {} name '{}'",
-                        child_id, old_parent_id, old_name, parent_id, edge_name
-                    );
-                    repair_batch.delete_child(parent_id, &edge_name)?;
-                    has_repairs = true;
-                    timer.repair_count += 1;
-                    continue;
+                // A directory reached by several edges keeps only the canonical
+                // one, chosen from the directory's own inode record rather than
+                // from whichever edge the scan meets first (#1717).
+                if let Some((keep_parent, keep_name)) = canonical_dir_edges.get(&child_id) {
+                    if *keep_parent != parent_id || *keep_name != edge_name {
+                        warn!(
+                            "create_tree: directory inode {} has multiple parent edges: keeping parent {} name '{}', dropping parent {} name '{}'",
+                            child_id, keep_parent, keep_name, parent_id, edge_name
+                        );
+                        repair_batch.delete_child(parent_id, &edge_name)?;
+                        has_repairs = true;
+                        timer.repair_count += 1;
+                        continue;
+                    }
                 }
 
+                // `canonical_directory_edges` leaves exactly one edge per
+                // directory, so a directory is attached at most once here.
                 if let Some(mut dir) = dirs.remove(&child_id) {
-                    dir_edges.insert(child_id, (parent_id, edge_name.clone()));
-
                     // Name / parent_id mismatch repair
                     if dir.name() != edge_name.as_str()
                         || dir.as_dir_ref()?.parent_id() != parent_id
@@ -1709,6 +1799,172 @@ mod tests {
         assert_eq!(edge_count, 1);
 
         Ok(())
+    }
+
+    /// #1717: `_temporary` sorts before `dayno=...`, so keeping the first edge
+    /// scanned kept the stale name, dropped the committed partition and renamed
+    /// the directory to match. The directory's own record names the keeper.
+    #[test]
+    fn create_tree_keeps_the_edge_the_directory_inode_names() -> CommonResult<()> {
+        let store = new_store("keep-recorded-dir-edge")?;
+        let root = FsDir::create_root();
+        let mut dir = InodeView::new_dir("dayno=20260917".to_string(), InodeDir::new(2101, 0));
+        dir.set_parent_id(ROOT_INODE_ID);
+
+        {
+            let mut batch = store.new_batch();
+            batch.write_inode(&root)?;
+            batch.write_inode(&dir)?;
+            batch.add_child(ROOT_INODE_ID, "_temporary", dir.id())?;
+            batch.add_child(ROOT_INODE_ID, "dayno=20260917", dir.id())?;
+            batch.commit()?;
+        }
+
+        // The repair is durable: a second restart sees the same namespace.
+        for _ in 0..2 {
+            let (_, restored) = store.create_tree()?;
+            let names: Vec<&str> = restored.children().into_iter().map(|c| c.name()).collect();
+            assert_eq!(names, vec!["dayno=20260917"]);
+        }
+
+        assert_eq!(store.store.edges_iter(ROOT_INODE_ID)?.count(), 1);
+        let persisted = store
+            .store
+            .get_inode(dir.id())?
+            .expect("directory inode should still exist");
+        assert_eq!(persisted.name(), "dayno=20260917");
+
+        Ok(())
+    }
+
+    /// Two edges under different parents: the one under the directory's
+    /// recorded parent survives, even though the other parent is scanned first.
+    #[test]
+    fn create_tree_keeps_the_edge_under_the_recorded_parent() -> CommonResult<()> {
+        let store = new_store("keep-recorded-dir-parent")?;
+        let root = FsDir::create_root();
+        let mut a = InodeView::new_dir("a".to_string(), InodeDir::new(2201, 0));
+        a.set_parent_id(ROOT_INODE_ID);
+        let mut b = InodeView::new_dir("b".to_string(), InodeDir::new(2202, 0));
+        b.set_parent_id(ROOT_INODE_ID);
+        let mut x = InodeView::new_dir("x".to_string(), InodeDir::new(2203, 0));
+        x.set_parent_id(b.id());
+
+        {
+            let mut batch = store.new_batch();
+            batch.write_inode(&root)?;
+            batch.write_inode(&a)?;
+            batch.write_inode(&b)?;
+            batch.write_inode(&x)?;
+            batch.add_child(ROOT_INODE_ID, "a", a.id())?;
+            batch.add_child(ROOT_INODE_ID, "b", b.id())?;
+            batch.add_child(a.id(), "x", x.id())?;
+            batch.add_child(b.id(), "x", x.id())?;
+            batch.commit()?;
+        }
+
+        // The repair is durable: a second restart sees the same namespace.
+        for _ in 0..2 {
+            let (_, restored) = store.create_tree()?;
+            let kept_a = restored.get_child("a").expect("directory a should exist");
+            assert!(kept_a.children().is_empty());
+            let kept_b = restored.get_child("b").expect("directory b should exist");
+            assert!(kept_b.get_child("x").is_some());
+        }
+
+        assert_eq!(store.store.edges_iter(a.id())?.count(), 0);
+        assert_eq!(store.store.edges_iter(b.id())?.count(), 1);
+
+        Ok(())
+    }
+
+    /// No edge matches the record exactly: prefer one under the recorded
+    /// parent, so the directory is not moved to an unrelated parent.
+    #[test]
+    fn create_tree_prefers_the_recorded_parent_when_no_edge_matches_the_name() -> CommonResult<()> {
+        let store = new_store("prefer-recorded-dir-parent")?;
+        let root = FsDir::create_root();
+        let mut a = InodeView::new_dir("a".to_string(), InodeDir::new(2301, 0));
+        a.set_parent_id(ROOT_INODE_ID);
+        let mut b = InodeView::new_dir("b".to_string(), InodeDir::new(2302, 0));
+        b.set_parent_id(ROOT_INODE_ID);
+        let mut x = InodeView::new_dir("x".to_string(), InodeDir::new(2303, 0));
+        x.set_parent_id(b.id());
+
+        {
+            let mut batch = store.new_batch();
+            batch.write_inode(&root)?;
+            batch.write_inode(&a)?;
+            batch.write_inode(&b)?;
+            batch.write_inode(&x)?;
+            batch.add_child(ROOT_INODE_ID, "a", a.id())?;
+            batch.add_child(ROOT_INODE_ID, "b", b.id())?;
+            batch.add_child(a.id(), "y", x.id())?;
+            batch.add_child(b.id(), "z", x.id())?;
+            batch.commit()?;
+        }
+
+        // The repair is durable: a second restart sees the same namespace.
+        for _ in 0..2 {
+            let (_, restored) = store.create_tree()?;
+            let kept_a = restored.get_child("a").expect("directory a should exist");
+            assert!(kept_a.children().is_empty());
+            let kept_b = restored.get_child("b").expect("directory b should exist");
+            assert!(kept_b.get_child("z").is_some());
+        }
+
+        assert_eq!(store.store.edges_iter(a.id())?.count(), 0);
+        assert_eq!(store.store.edges_iter(b.id())?.count(), 1);
+
+        Ok(())
+    }
+
+    /// Every edge to the directory sits under a parent that is not a directory,
+    /// so none can be attached. The choice must still be deterministic: no edge
+    /// matches the record, so the smallest `(parent_id, name)` is kept.
+    #[test]
+    fn canonical_directory_edges_keeps_smallest_when_no_parent_is_attachable() {
+        let mut x = InodeView::new_dir("x".to_string(), InodeDir::new(7003, 0));
+        x.set_parent_id(9999);
+        let mut data = SnapshotData {
+            edges: HashMap::new(),
+            dirs: HashMap::new(),
+            files: Vec::new(),
+        };
+        data.dirs.insert(x.id(), x);
+        // 7001 and 7002 are not in `dirs`, i.e. they are not directories.
+        data.edges.insert(7002, vec![("x".to_string(), 7003)]);
+        data.edges.insert(7001, vec![("x".to_string(), 7003)]);
+
+        let canonical = InodeStore::canonical_directory_edges(&data);
+        assert_eq!(canonical.len(), 1);
+        assert_eq!(canonical.get(&7003), Some(&(7001, "x".to_string())));
+    }
+
+    /// The record names a parent that is not a directory, while another edge
+    /// sits under the root. The attachable edge must win, so the directory
+    /// stays reachable.
+    #[test]
+    fn canonical_directory_edges_skips_a_recorded_parent_that_is_not_a_directory() {
+        let mut x = InodeView::new_dir("x".to_string(), InodeDir::new(7103, 0));
+        x.set_parent_id(7101);
+        let mut data = SnapshotData {
+            edges: HashMap::new(),
+            dirs: HashMap::new(),
+            files: Vec::new(),
+        };
+        data.dirs.insert(x.id(), x);
+        // 7101 is not in `dirs`; the root edge is the only one that can attach.
+        data.edges.insert(7101, vec![("x".to_string(), 7103)]);
+        data.edges
+            .insert(ROOT_INODE_ID, vec![("y".to_string(), 7103)]);
+
+        let canonical = InodeStore::canonical_directory_edges(&data);
+        assert_eq!(canonical.len(), 1);
+        assert_eq!(
+            canonical.get(&7103),
+            Some(&(ROOT_INODE_ID, "y".to_string()))
+        );
     }
 
     #[test]
