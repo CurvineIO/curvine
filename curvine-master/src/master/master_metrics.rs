@@ -374,7 +374,8 @@ impl MasterMetrics {
             journal_ufs: m::new_gauge_vec(
                 "journal_ufs",
                 "UFS replay progress by kind: pending backlog, stalled flag, failed attempts, \
-                 entries skipped on operator request",
+                 entries skipped on operator request, and the owed journal range the last \
+                 snapshot created here carries (snapshot_owed_entries, snapshot_owed_bytes)",
                 &["kind"],
             )?,
 
