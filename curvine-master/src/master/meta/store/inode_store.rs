@@ -245,7 +245,8 @@ impl InodeStore {
     }
 
     /// Record one ownership hint. Used by the rebuild path (the lock table is the
-    /// source of truth) and by the apply paths above.
+    /// source of truth); the apply paths above ride in the same batch through
+    /// [`InodeWriteBatch::add_client_owner`].
     pub fn add_client_owner(&self, client_id: &str, kind: OwnerKind, ino: i64) -> CommonResult<()> {
         self.store.add_client_owner(client_id, kind, ino)
     }
