@@ -308,9 +308,19 @@ impl State {
     /// measured at. At the low end it has no smaller budget to compare with,
     /// and all it does there is wait ten windows before it tries one task
     /// more: minutes, for a cluster that a budget of three tasks holds back.
+    ///
+    /// What a congestion cut left goes with the budget it was about: the
+    /// bound on the ramp, the hold, the connection cap, and the wait for
+    /// the cluster to drain to the cut. They were measured on workers that
+    /// are no longer in the ledger, and a ramp that stopped at that bound
+    /// would be the wait again.
     fn start_over(&mut self) {
         self.target = self.conf.min_bytes;
         self.prober.restart();
+        self.ramp_ceiling = None;
+        self.conn_backoff = None;
+        self.hold_windows = 0;
+        self.settling = None;
     }
 
     /// Whether enough time has passed since the quotas were last recomputed;

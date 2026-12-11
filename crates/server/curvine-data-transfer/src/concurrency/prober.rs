@@ -288,14 +288,10 @@ impl BudgetProber {
     }
 
     /// Start over at the low end of the range, as a new probe does: the
-    /// caller knows of no budget that goodput was measured at. Bounds set
-    /// by the caller stay.
+    /// caller knows of no budget that goodput was measured at, and of no
+    /// bound on one.
     pub fn restart(&mut self) {
-        *self = Self {
-            ceiling: self.ceiling,
-            ramp_ceiling: self.ramp_ceiling,
-            ..Self::new(self.policy)
-        };
+        *self = Self::new(self.policy);
     }
 
     /// The caller changed the budget on its own (a guard cut it, or it was
@@ -783,12 +779,12 @@ mod tests {
         prober.set_ceiling(800);
         prober.restart();
         assert_eq!(prober.phase(), ProbePhase::Startup);
-        // The ramp of a new probe, under the ceiling the caller had set.
+        // The ramp of a new probe. The ceiling was a bound on the budget
+        // that the probe had then.
         assert_eq!(target_of(prober.on_window(sample(100, 100))), Some(200));
         assert_eq!(target_of(prober.on_window(sample(200, 200))), Some(400));
         assert_eq!(target_of(prober.on_window(sample(400, 400))), Some(800));
-        assert_eq!(target_of(prober.on_window(sample(800, 800))), Some(800));
-        assert_eq!(prober.phase(), ProbePhase::Steady);
+        assert_eq!(target_of(prober.on_window(sample(800, 800))), Some(1600));
     }
 
     #[test]
