@@ -18,6 +18,7 @@ use crate::session::FuseResponse;
 use bytes::Bytes;
 use curvine_client::unified::UnifiedWriter;
 use curvine_config::FuseConf;
+use curvine_core_error::err_ext;
 use curvine_error::FsResult;
 use curvine_error::{ErrorKind, FsError};
 use curvine_fs_api::{Path, Writer};
@@ -242,6 +243,10 @@ impl FuseWriter {
     }
 
     pub async fn resize(&self, opts: FileAllocOpts) -> FsResult<FileStatus> {
+        if self.is_ufs {
+            return err_ext!(FsError::unsupported("resize"));
+        }
+
         let fun = async {
             let (rx, tx) = CallChannel::channel();
             {
@@ -1238,7 +1243,9 @@ mod tests {
         use curvine_config::FuseConf;
         use curvine_error::FsError;
         use curvine_fs_api::local::LocalWriter;
+        use curvine_fs_api::Path;
         use curvine_metrics::Metrics as m;
+        use curvine_model::FileAllocOpts;
         use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
         use curvine_runtime::sync::channel::AsyncChannel;
         use std::sync::Arc;
@@ -1534,6 +1541,58 @@ mod tests {
                 let _ = task.await;
             }
             let _ = fuse_writer.complete(None).await;
+            let _ = std::fs::remove_file(&path_buf);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ufs_fuse_writer_resize_returns_enosys_without_flushing_or_bumping_write_ver() {
+            let path_buf = std::env::temp_dir().join(format!(
+                "fw_ufs_resize_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_file(&path_buf);
+            let path = Path::from_str(format!("file://{}", path_buf.display())).unwrap();
+
+            let conf = FuseConf {
+                metrics_enabled: false,
+                ..Default::default()
+            };
+            let writer = UnifiedWriter::Local(LocalWriter::new(&path, 4096).unwrap());
+            let rt2 = Arc::new(AsyncRuntime::single());
+            let fuse_writer = FuseWriter::new(&conf, rt2.clone(), writer);
+            assert!(fuse_writer.is_ufs());
+            std::mem::forget(rt2);
+
+            fuse_writer
+                .write(0, Bytes::from_static(b"buffered"), None)
+                .await
+                .unwrap();
+            let ver_before = fuse_writer.write_ver.get();
+            assert_eq!(std::fs::metadata(&path_buf).unwrap().len(), 0);
+
+            let err = fuse_writer
+                .resize(FileAllocOpts::with_truncate(100))
+                .await
+                .expect_err("UFS FuseWriter resize must fail immediately");
+            assert!(matches!(err, FsError::Unsupported(_)), "got: {:?}", err);
+            assert_eq!(crate::fuse_error::errno_of(&err), libc::ENOSYS);
+            assert_eq!(fuse_writer.write_ver.get(), ver_before);
+            assert_eq!(
+                fuse_writer
+                    .publish_dirty_read_snapshot(ver_before)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                std::fs::metadata(&path_buf).unwrap().len(),
+                0,
+                "failed UFS resize must not trigger flush or publish buffered writes"
+            );
+
+            fuse_writer.complete(None).await.unwrap();
+            assert_eq!(std::fs::read(&path_buf).unwrap(), b"buffered");
             let _ = std::fs::remove_file(&path_buf);
         }
     }

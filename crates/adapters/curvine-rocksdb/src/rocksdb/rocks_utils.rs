@@ -184,6 +184,18 @@ impl RocksUtils {
     }
 
     pub fn link_dir<P: AsRef<std::path::Path>>(src: P, dst: P) -> IOResult<()> {
+        Self::link_dir_skipping(src, dst, &[])
+    }
+
+    /// Same as [`link_dir`], but files whose name is listed in `skip` are left
+    /// out. A snapshot directory may carry payload files next to the RocksDB
+    /// checkpoint that are not part of the database and must not be restored
+    /// into it.
+    pub fn link_dir_skipping<P: AsRef<std::path::Path>>(
+        src: P,
+        dst: P,
+        skip: &[&str],
+    ) -> IOResult<()> {
         let src = src.as_ref();
         let dst = dst.as_ref();
         if !dst.exists() {
@@ -192,10 +204,15 @@ impl RocksUtils {
 
         for entry in fs::read_dir(src)? {
             let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|name| skip.contains(&name)) {
+                continue;
+            }
+
             let src_path = entry.path();
-            let dst_path = dst.join(entry.file_name());
+            let dst_path = dst.join(&name);
             if src_path.is_dir() {
-                Self::link_dir(&src_path, &dst_path)?;
+                Self::link_dir_skipping(&src_path, &dst_path, skip)?;
             } else if Self::is_sst_file(&src_path) {
                 fs::hard_link(&src_path, &dst_path)?;
             } else {
@@ -382,6 +399,34 @@ mod tests {
                 assert_copied(&nested_txt, &dst_nested_txt);
             }
             // Cleanup.
+            let _ = fs::remove_dir_all(&src_root);
+            let _ = fs::remove_dir_all(&dst_root);
+        }
+
+        #[test]
+        fn link_dir_skipping_leaves_snapshot_payload_files_out_of_the_database() {
+            let src_root = unique_test_dir("src_skip");
+            let dst_root = unique_test_dir("dst_skip");
+            write_file(&src_root.join("000001.sst"), "sst data");
+            write_file(&src_root.join("MANIFEST-000001"), "manifest");
+            // Payload file carried by a snapshot directory but not part of the
+            // RocksDB checkpoint.
+            write_file(&src_root.join("journal-owed-entries"), "entries");
+            write_file(
+                &src_root.join("nested").join("journal-owed-entries"),
+                "nested entries",
+            );
+
+            RocksUtils::link_dir_skipping(&src_root, &dst_root, &["journal-owed-entries"]).unwrap();
+
+            assert!(dst_root.join("000001.sst").is_file());
+            assert!(dst_root.join("MANIFEST-000001").is_file());
+            assert!(!dst_root.join("journal-owed-entries").exists());
+            assert!(!dst_root
+                .join("nested")
+                .join("journal-owed-entries")
+                .exists());
+
             let _ = fs::remove_dir_all(&src_root);
             let _ = fs::remove_dir_all(&dst_root);
         }
