@@ -371,6 +371,17 @@ impl FsError {
         Self::InvalidFileSize(ErrorImpl::with_source(msg.into()))
     }
 
+    // A block length above u32::MAX is a different constraint than the file
+    // size limit, so the message must name it or clients chase the wrong cap.
+    pub fn block_too_large(len: i64) -> Self {
+        let msg = format!(
+            "block length {} exceeds maximum supported block length {}",
+            len,
+            u32::MAX
+        );
+        Self::InvalidFileSize(ErrorImpl::with_source(msg.into()))
+    }
+
     pub fn parent_not_dir(path: impl AsRef<str>) -> Self {
         let msg = format!("{} is not a directory", path.as_ref());
         Self::ParentNotDir(ErrorImpl::with_source(msg.into()))
