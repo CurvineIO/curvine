@@ -62,7 +62,10 @@ check() {
   if [ -f "${PID_FILE}" ]; then
     local PID
     PID=$(cat "${PID_FILE}")
-    if kill -0 "${PID}" > /dev/null 2>&1; then
+    # A pid file that survived a reboot or container restart can name a live
+    # reused pid. Only a process that still runs this service blocks a start;
+    # anything else is stale, exactly like the stop path treats it.
+    if pid_is_safe "${PID}" && kill -0 "${PID}" > /dev/null 2>&1 && pid_runs_service "${PID}"; then
       echo "${SERVICE_NAME} running, pid=${PID}. Please execute stop first"
       exit 1
     fi
@@ -140,14 +143,15 @@ pid_is_safe() {
 }
 
 # Process name of SERVICE_NAME as `ps -o comm` reports it on Linux (truncated
-# to TASK_COMM_LEN). Empty for an unknown service, whose pid is not checked.
+# to TASK_COMM_LEN). Derived from resolve_service_cmd so the service-to-binary
+# mapping lives in one place. Empty for an unknown service, whose pid is not
+# checked.
 service_process_name() {
   case "${SERVICE_NAME}" in
-    master|worker|mds|transfer) echo "curvine-server" ;;
-    s3-gateway) echo "curvine-s3-gateway" ;;
-    fuse) echo "curvine-fuse" ;;
-    *) echo "" ;;
+    master|worker|mds|transfer|s3-gateway|fuse) ;;
+    *) echo ""; return 0 ;;
   esac
+  ( resolve_service_cmd; printf '%s\n' "${SERVICE_PROC}" )
 }
 
 # Whether pid still runs the service binary. A pid file that survived a
@@ -201,8 +205,14 @@ stop() {
       waitPid "$PID";
 
       if kill -0 "$PID" > /dev/null 2>&1; then
-        echo "${SERVICE_NAME} did not stop gracefully after ${GRACEFULLY_TIMEOUT} seconds; sending SIGKILL"
-        kill -9 "$PID"
+        # The identity was proven before the wait; the pid may have exited
+        # and been reused since. Re-check before the ungraceful signal.
+        if pid_runs_service "$PID"; then
+          echo "${SERVICE_NAME} did not stop gracefully after ${GRACEFULLY_TIMEOUT} seconds; sending SIGKILL"
+          kill -9 "$PID"
+        else
+          echo "pid=${PID} exited during the graceful wait; not sending SIGKILL"
+        fi
       else
         echo "${SERVICE_NAME} stop gracefully"
       fi
@@ -241,12 +251,14 @@ reload() {
   if [ -f "${PID_FILE}" ]; then
     local OLD_PID=`cat ${PID_FILE}`
     if ! pid_is_safe "$OLD_PID"; then
-      echo "pid file ${PID_FILE} holds an invalid pid; refusing to reload"
+      echo "pid file ${PID_FILE} holds an invalid pid; dropping it and refusing to reload"
+      rm -f "${PID_FILE}"
       exit 1
     fi
     if kill -0 $OLD_PID > /dev/null 2>&1; then
       if ! pid_runs_service "$OLD_PID"; then
-        echo "pid=${OLD_PID} in ${PID_FILE} no longer runs ${SERVICE_NAME}; refusing to reload"
+        echo "pid=${OLD_PID} in ${PID_FILE} no longer runs ${SERVICE_NAME}; dropping the stale pid file and refusing to reload"
+        rm -f "${PID_FILE}"
         exit 1
       fi
       echo "reloading ${SERVICE_NAME} (sending SIGUSR1 to pid ${OLD_PID})"
