@@ -84,6 +84,8 @@ pub(super) struct Window {
     pub(super) running: usize,
     /// Workers with a task running.
     pub(super) busy_workers: usize,
+    /// The most tasks that one worker runs.
+    pub(super) busiest: usize,
     pub(super) goodput: i64,
     pub(super) phase: &'static str,
     /// Congestion cuts so far.
@@ -291,6 +293,12 @@ impl Cluster {
                         .iter()
                         .filter(|w| !w.running.is_empty())
                         .count(),
+                    busiest: self
+                        .workers
+                        .iter()
+                        .map(|w| w.running.len())
+                        .max()
+                        .unwrap_or(0),
                     goodput: (after - before) / 10,
                     phase: snapshot.phase,
                     cuts: snapshot.congestion_cuts,

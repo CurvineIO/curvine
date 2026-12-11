@@ -17,9 +17,10 @@
 //! others are from it. Run by hand:
 //! `cargo test -p curvine-data-transfer --lib measure -- --ignored --nocapture`
 
-use super::climb::{large_objects, wide_range};
+use super::climb::{capped, large_objects, small_objects, wide_range};
 use super::cluster::{Cluster, Shape, Window};
 use super::lowend::{large_cluster, restarted_idle, wide_open};
+use super::spread::{bytes_only, narrow_workers};
 use super::*;
 
 const SEEDS: u64 = 20;
@@ -161,4 +162,96 @@ fn the_large_cluster_after_a_restart_window_by_window() {
     cluster.retry_requests(4);
     windows.extend(cluster.run(68));
     println!("{}", super::climb::trace(&windows));
+}
+
+/// Where the tasks run once the budget is full, and what they copy: the
+/// large cluster with workers that carry three or four tasks each, the
+/// same with 200 workers, and the clusters of `climb`.
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn where_the_tasks_run() {
+    type Run = (&'static str, usize, Box<dyn Fn() -> Vec<Window> + Sync>);
+    let runs: Vec<Run> = vec![
+        (
+            "six-second tasks, 78 workers of four tasks, egress of 165",
+            30,
+            Box::new(|| {
+                let shape = Shape {
+                    worker_rate: 192 * MIB,
+                    ..large_cluster()
+                };
+                restarted_idle(wide_open(), shape).run(130)
+            }),
+        ),
+        (
+            "six-second tasks, 78 workers of three tasks, egress of 110",
+            15,
+            Box::new(|| restarted_idle(bytes_only(), narrow_workers()).run(115)),
+        ),
+        (
+            "six-second tasks, 200 workers of three tasks, egress of 110",
+            15,
+            Box::new(|| {
+                let shape = Shape {
+                    workers: 200,
+                    ..narrow_workers()
+                };
+                restarted_idle(bytes_only(), shape).run(75)
+            }),
+        ),
+        (
+            "22-second tasks, 44 workers",
+            60,
+            Box::new(|| Cluster::new(capped(), large_objects()).run(240)),
+        ),
+        (
+            "ten-minute tasks, 44 workers",
+            60,
+            Box::new(|| {
+                let shape = Shape {
+                    task_len: 8192 * MIB,
+                    ..large_objects()
+                };
+                Cluster::new(capped(), shape).run(240)
+            }),
+        ),
+        (
+            "22-second tasks, 200 workers",
+            20,
+            Box::new(|| {
+                let shape = Shape {
+                    workers: 200,
+                    ..large_objects()
+                };
+                Cluster::new(capped(), shape).run(60)
+            }),
+        ),
+        (
+            "half-second tasks, 8 workers",
+            120,
+            Box::new(|| small_objects().run(240)),
+        ),
+    ];
+    let results: Vec<Vec<Window>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = runs.iter().map(|(_, _, run)| scope.spawn(run)).collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    });
+    for ((name, skip, _), windows) in runs.iter().zip(&results) {
+        let windows = &windows[*skip..];
+        let count = windows.len() as i64;
+        let half = windows.len() / 2;
+        let fewest = |windows: &[Window]| windows.iter().map(|w| w.busy_workers).min().unwrap();
+        println!(
+            "{name}: {} MiB/s, {} tasks, {} workers busy on average, at least {} in the first half and {} in the second, at most {} tasks on one",
+            windows.iter().map(|w| w.goodput).sum::<i64>() / count / MIB,
+            windows.iter().map(|w| w.running as i64).sum::<i64>() / count,
+            windows.iter().map(|w| w.busy_workers as i64).sum::<i64>() / count,
+            fewest(&windows[..half]),
+            fewest(&windows[half..]),
+            windows.iter().map(|w| w.busiest).max().unwrap(),
+        );
+    }
 }

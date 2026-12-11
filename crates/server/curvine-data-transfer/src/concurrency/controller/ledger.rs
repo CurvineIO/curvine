@@ -18,11 +18,17 @@
 use super::allocation::need;
 use super::types::{TaskPrice, WorkerUsage};
 use super::State;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// A worker keeps this many sync intervals of work queued behind what is in
 /// flight, so a slot freed between two syncs does not sit idle.
 const HORIZON_SYNC_INTERVALS: f64 = 2.0;
+/// A task that went out on the dispatch allowance waits for room that its
+/// own worker frees, for up to this many sync intervals: three times what
+/// the worker was expected to take. A task that still waits then is a
+/// queued task like any other, and is given quota when there is some.
+const ALLOWANCE_PATIENCE_SYNC_INTERVALS: u32 = 6;
 
 /// A task charged to a worker whose reports may not include it yet.
 pub(super) struct Unacked {
@@ -31,6 +37,26 @@ pub(super) struct Unacked {
     /// The worker's sync sequence when it took the task. Until then the
     /// task is on its way and no report can include it.
     pub(super) taken_at_seq: Option<u64>,
+    /// It went out on the dispatch allowance; see [`OnAllowance`].
+    pub(super) on_allowance: bool,
+}
+
+/// A task that went out on the dispatch allowance: the budget was taken,
+/// and the task was queued behind a worker whose running tasks make room
+/// for it. That room is what it was sent out for, and until it has waited
+/// for it for [`ALLOWANCE_PATIENCE_SYNC_INTERVALS`] it asks for no quota.
+///
+/// Without this the task is a queue like any other as soon as the worker's
+/// drain rate, which is an estimate, says that the running tasks do not
+/// cover it: a need, which is served before headroom, with the quota of
+/// whichever worker finishes a task next. The allowance goes to workers
+/// that finish a whole task within two sync intervals, which are those
+/// that already run several, so every such task moved a slot from a worker
+/// with one or two tasks to one with many, and with tasks of a few seconds
+/// the budget gathered on a third of the workers within a minute.
+pub(super) struct OnAllowance {
+    pub(super) price: TaskPrice,
+    pub(super) since: Instant,
 }
 
 pub(super) struct WorkerEntry {
@@ -61,6 +87,8 @@ pub(super) struct WorkerEntry {
     pub(super) allocated_queue: i64,
     /// What the worker needed when the quotas were last recomputed.
     pub(super) allocated_need: i64,
+    /// The queued tasks that went out on the allowance, oldest first.
+    pub(super) on_allowance: VecDeque<OnAllowance>,
 }
 
 /// A worker's load in one dimension of the budget.
@@ -74,6 +102,9 @@ pub(super) struct Demand {
     /// Price of the worker's largest task. A task dispatched since the last
     /// report may be larger than anything the worker has told us about.
     pub(super) unit: i64,
+    /// Price of the queued tasks that went out on the allowance, and wait
+    /// for the running tasks to make room.
+    pub(super) waiting: i64,
 }
 
 impl Demand {
@@ -81,8 +112,14 @@ impl Demand {
         self.used.saturating_add(self.queued)
     }
 
+    /// The queue that asks for no quota: what the running tasks make room
+    /// for by the next sync, or what was sent out to wait for them.
+    pub(super) fn covered(&self) -> i64 {
+        self.horizon.max(self.waiting)
+    }
+
     pub(super) fn need(&self) -> i64 {
-        need(self.used, self.queued, self.horizon, self.unit)
+        need(self.used, self.queued, self.covered(), self.unit)
     }
 
     /// What the running tasks release within the horizon, in whole tasks.
@@ -130,6 +167,7 @@ impl WorkerEntry {
                 .iter()
                 .map(|task| task.price.bytes)
                 .fold(self.usage.max_task_bytes, i64::max),
+            waiting: self.waiting().bytes,
         }
     }
 
@@ -153,6 +191,44 @@ impl WorkerEntry {
                 .iter()
                 .map(|task| task.price.streams)
                 .fold(self.usage.max_task_streams, i64::max),
+            waiting: self.waiting().streams,
+        }
+    }
+
+    /// Price of the queued tasks that wait on the allowance, as often as
+    /// what is outstanding counts them. A task the worker has taken stays
+    /// charged to it until two of its reports have had time to include it,
+    /// and those reports may include it already: it is outstanding twice,
+    /// and the second time is not a task that waits for quota either.
+    fn waiting(&self) -> TaskPrice {
+        let twice = self
+            .unacked
+            .iter()
+            .filter(|task| task.on_allowance && task.taken_at_seq.is_some())
+            .map(|task| task.price);
+        self.on_allowance
+            .iter()
+            .map(|task| task.price)
+            .chain(twice)
+            .fold(TaskPrice::default(), |sum, price| TaskPrice {
+                bytes: sum.bytes.saturating_add(price.bytes),
+                streams: sum.streams.saturating_add(price.streams),
+            })
+    }
+
+    /// Forget the tasks on the allowance that have started, and those that
+    /// have waited for longer than they were sent out to wait.
+    fn settle_allowance(&mut self, now: Instant, patience: Duration) {
+        self.on_allowance
+            .retain(|task| now.saturating_duration_since(task.since) <= patience);
+        // What is not queued any more has started. The oldest go first.
+        let queued = self.outstanding_bytes() - self.usage.used_bytes;
+        let mut waiting: i64 = self.on_allowance.iter().map(|task| task.price.bytes).sum();
+        while waiting > queued {
+            match self.on_allowance.pop_front() {
+                Some(task) => waiting -= task.price.bytes,
+                None => break,
+            }
         }
     }
 }
@@ -211,6 +287,7 @@ impl State {
                     starved_since: None,
                     allocated_queue: 0,
                     allocated_need: 0,
+                    on_allowance: VecDeque::new(),
                 },
             );
             return;
@@ -262,6 +339,7 @@ impl State {
         entry.interval_peak_streams = entry.interval_peak_streams.max(usage.used_streams);
         entry.last_sync = now;
         entry.usage = usage;
+        entry.settle_allowance(now, sync_interval * ALLOWANCE_PATIENCE_SYNC_INTERVALS);
         // Tasks are waiting and nothing runs: unless that ends by itself the
         // worker goes to the front of the next allocations.
         let waiting = entry.usage.used_bytes <= 0 && entry.outstanding_bytes() > 0;
