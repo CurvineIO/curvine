@@ -258,7 +258,7 @@ pub unsafe extern "C" fn Java_io_curvine_CurvineNative_globStatus(
     path: JString,
 ) -> jarray {
     let fs = &*fs_ptr;
-    java_err2!(env, fs.glob_status(&mut env, path))
+    java_err2!(env, fs.glob_entries(&mut env, path))
 }
 
 #[no_mangle]
