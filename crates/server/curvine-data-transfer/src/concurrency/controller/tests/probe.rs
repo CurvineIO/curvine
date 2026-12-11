@@ -75,6 +75,11 @@ impl Driver {
         }
         self.now
     }
+
+    /// The worker's next report has `count` more retried requests.
+    pub(super) fn retry(&mut self, count: u64) {
+        self.errors += count;
+    }
 }
 
 /// Drive `windows` probe windows with a [`Driver`] that starts at `start`.

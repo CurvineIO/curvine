@@ -27,17 +27,33 @@ const CONGESTION_CHECK_SYNC_INTERVALS: u32 = 2;
 /// failing and retrying for a while; cutting again on their errors would
 /// undershoot.
 const CONGESTION_COOLDOWN_CHECKS: u32 = 2;
-/// Budget and connection cut when retried requests exceed 1% of an interval's
+/// Budget and connection cut when retried requests exceed 1% of a sample's
 /// requests, and when they exceed 10%.
 const CONGESTION_CUT_PERCENT: i64 = 70;
 const CONGESTION_SEVERE_CUT_PERCENT: i64 = 50;
 /// Windows without growth after a congestion cut.
 const CONGESTION_HOLD_WINDOWS: u32 = 3;
-/// Fewer retried requests than this in an interval are noise.
-const CONGESTION_MIN_ERRORS: u64 = 3;
+/// Fewer retried requests than this are not a rate. They come several at a
+/// time: one connection that is reset fails every range a task was reading
+/// over it. At the low end of the range a check sees a hundred requests,
+/// and four that were retried once are 4% of them, and no reason to cut
+/// a budget of three tasks.
+const CONGESTION_MIN_ERRORS: u64 = 10;
+/// The requests of several checks are judged together, until a cut or until
+/// they are this many: enough for 1% of them to be
+/// [`CONGESTION_MIN_ERRORS`]. A cluster that makes that many between two
+/// checks is judged at every check, as before; one that makes a hundred
+/// is judged on up to ten checks' worth.
+const CONGESTION_SAMPLE_REQUESTS: u64 = 100 * CONGESTION_MIN_ERRORS;
+/// A sample is not gathered over more checks than this: a request that was
+/// retried a minute ago says nothing about the requests made now.
+const CONGESTION_SAMPLE_CHECKS: u32 = 30;
 /// Congestion cuts stop at this many connections. Requests that still fail
 /// there are not failing because of concurrency (a broken endpoint, a bad
 /// credential), and one connection for the whole cluster would not help.
+/// They stop as well at the connections that the low end of the budget
+/// range holds, see [`State::connections_of`]: the budget does not go below
+/// that end, and a cap below its connections would take it there.
 const CONGESTION_MIN_CONNECTIONS: i64 = 8;
 /// The ramp does not go past the budget the last congestion cut left: it
 /// would be back where the requests failed within a few windows, and be cut
@@ -117,9 +133,6 @@ impl State {
     /// retried requests. More goodput per byte of budget is not on offer then;
     /// back off the budget and the connections. Returns whether it cut.
     fn check_congestion(&mut self) -> bool {
-        let completed = std::mem::take(&mut self.congestion_completed);
-        let tasks = std::mem::take(&mut self.congestion_tasks);
-        let errors = std::mem::take(&mut self.congestion_new_errors);
         let mut peak_streams = 0i64;
         for entry in self.workers.values_mut() {
             peak_streams = peak_streams.saturating_add(entry.interval_peak_streams);
@@ -127,15 +140,23 @@ impl State {
         }
         if self.congestion_skip > 0 {
             self.congestion_skip -= 1;
+            self.forget_congestion_sample();
             return false;
         }
+        self.congestion_checks += 1;
         // A task makes at least one request; a large one makes one per range.
-        let requests = tasks
-            .saturating_add((completed / self.conf.read_chunk_bytes.max(1)) as u64)
-            .max(1);
+        let ranges = self.congestion_completed / self.conf.read_chunk_bytes.max(1);
+        let requests = self.congestion_tasks.saturating_add(ranges as u64).max(1);
+        let errors = self.congestion_new_errors;
         if errors < CONGESTION_MIN_ERRORS || errors.saturating_mul(100) <= requests {
+            if requests >= CONGESTION_SAMPLE_REQUESTS
+                || self.congestion_checks >= CONGESTION_SAMPLE_CHECKS
+            {
+                self.forget_congestion_sample();
+            }
             return false;
         }
+        self.forget_congestion_sample();
         let percent = if errors.saturating_mul(10) > requests {
             CONGESTION_SEVERE_CUT_PERCENT
         } else {
@@ -146,9 +167,9 @@ impl State {
         let in_flight = peak_streams.max(1);
         let cap = self.connection_cap();
         let base = cap.map_or(in_flight, |cap| cap.min(in_flight));
-        let floor = cap.map_or(CONGESTION_MIN_CONNECTIONS, |cap| {
-            cap.min(CONGESTION_MIN_CONNECTIONS)
-        });
+        let floor = self
+            .connections_of(self.conf.min_bytes)
+            .max(CONGESTION_MIN_CONNECTIONS);
         self.conn_backoff = Some((base * percent / 100).max(floor));
         self.hold_windows = CONGESTION_HOLD_WINDOWS;
         self.ramp_ceiling = (self.target > self.conf.min_bytes).then_some(self.target);
@@ -161,9 +182,23 @@ impl State {
             target,
             self.target,
             base,
-            self.conn_backoff.unwrap_or(0)
+            self.connection_cap().unwrap_or(0)
         );
         true
+    }
+
+    fn forget_congestion_sample(&mut self) {
+        self.congestion_completed = 0;
+        self.congestion_tasks = 0;
+        self.congestion_new_errors = 0;
+        self.congestion_checks = 0;
+    }
+
+    /// Connections that `bytes` of budget hold when ranged reads of large
+    /// objects fill it. That is the fewest a full budget holds: tasks of
+    /// objects smaller than a range hold more for their bytes.
+    fn connections_of(&self, bytes: i64) -> i64 {
+        bytes / self.conf.read_chunk_bytes.max(1)
     }
 
     /// The budget was `previous` a moment ago. Running tasks are never
@@ -345,6 +380,17 @@ impl State {
                 if let Some(decided) = decided {
                     self.target = decided.clamp(self.conf.min_bytes, self.conf.max_bytes);
                     self.settle_after(target);
+                    if self.target > target {
+                        // The cap that a congestion cut left recovers by a
+                        // tenth per window and the ramp grows the budget by
+                        // half: left to itself the cap is soon what limits
+                        // the cluster, the windows are no longer the
+                        // budget's, and the climb goes at the pace of the
+                        // cap. A budget the probe has raised keeps the
+                        // connections that it holds.
+                        let held = self.connections_of(self.target);
+                        self.conn_backoff = self.conn_backoff.map(|cap| cap.max(held));
+                    }
                 }
             }
         }
