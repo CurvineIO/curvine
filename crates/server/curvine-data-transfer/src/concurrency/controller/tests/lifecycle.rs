@@ -150,6 +150,38 @@ fn a_restarted_controller_resumes_from_the_quotas_workers_hold() {
     assert!(!snapshot.conflict);
 }
 
+/// An idle cluster holds what the controller before this one shared out
+/// of a budget at the low end, where it was waiting for work. Nothing was
+/// measured there, and nothing is lost by starting as a new controller
+/// does: with the ramp.
+#[test]
+fn a_budget_resumed_at_the_low_end_starts_with_the_ramp() {
+    let t0 = Instant::now();
+    let controller = ConcurrencyController::new(conf(), "c2", t0);
+    let held = |id: u32| WorkerUsage {
+        controller_id: "c1".to_string(),
+        quota_bytes: 16 * MIB,
+        ..usage(id, 77)
+    };
+    for id in 1..=4 {
+        controller.sync(held(id), t0);
+    }
+    let snapshot = controller.snapshot(t0);
+    assert_eq!(
+        (snapshot.target_bytes, snapshot.phase),
+        (64 * MIB, "startup")
+    );
+
+    // With a fifth worker the quotas add up to more than the low end: a
+    // budget the probe had arrived at, and it goes on from there.
+    controller.sync(held(5), t0);
+    let snapshot = controller.snapshot(t0);
+    assert_eq!(
+        (snapshot.target_bytes, snapshot.phase),
+        (80 * MIB, "steady")
+    );
+}
+
 #[test]
 fn two_live_controllers_are_reported_as_a_conflict() {
     let t0 = Instant::now();
