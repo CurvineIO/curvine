@@ -18,9 +18,12 @@
 
 use bytes::BytesMut;
 use curvine_client::unified::{UfsFileSystem, UnifiedFileSystem, UnifiedReader};
+use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path, Reader, RpcCode, Writer};
 use curvine_io::DataSlice;
-use curvine_model::{AccessMode, MountOptionsBuilder, WriteType};
+use curvine_model::{
+    AccessMode, CreateFileOptsBuilder, FileAllocOpts, MountOptionsBuilder, OpenFlags, WriteType,
+};
 use curvine_runtime::common::Utils;
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_server::test::MiniCluster;
@@ -53,6 +56,118 @@ fn get_fs_with_trash() -> UnifiedFileSystem {
     testing.start_cluster().unwrap();
     let rt = Arc::new(AsyncRuntime::single());
     testing.get_unified_fs_with_rt(rt.clone()).unwrap()
+}
+
+#[test]
+fn failed_resize_does_not_flush_or_discard_write_cache() {
+    let testing = Testing::builder().workers(1).build().unwrap();
+    let ufs_base = testing.ufs_path.clone();
+    testing.start_cluster().unwrap();
+    let rt = Arc::new(AsyncRuntime::single());
+    let fs = testing.get_unified_fs_with_rt(rt.clone()).unwrap();
+    rt.block_on(async move {
+        let ufs_dir = Path::from_str(format!("{ufs_base}/resize-cache")).unwrap();
+        let mount_path = Path::from_str("/resize-cache").unwrap();
+        let path = Path::from_str("/resize-cache/file").unwrap();
+        let opts = MountOptionsBuilder::new()
+            .write_type(WriteType::CacheMode)
+            .access_mode(AccessMode::ReadWrite)
+            .auto_cache(false)
+            .write_cache(true)
+            .build();
+        let ufs = UfsFileSystem::new(&ufs_dir, opts.add_properties.clone(), None).unwrap();
+        ufs.mkdir(&ufs_dir, true).await.unwrap();
+        fs.mount(&ufs_dir, &mount_path, opts).await.unwrap();
+        let (ufs_path, _) = fs
+            .get_mount(&path, RpcCode::GetMountInfo)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut writer = fs.create(&path, true).await.unwrap();
+        assert!(matches!(
+            writer,
+            curvine_client::unified::UnifiedWriter::WriteCache(_)
+        ));
+        writer.write(b"pending bytes").await.unwrap();
+        let err = writer
+            .resize(FileAllocOpts::with_truncate(100))
+            .await
+            .expect_err("UFS write cache resize must fail");
+        assert!(
+            matches!(err, FsError::Unsupported(_)),
+            "expected Unsupported error, got: {:?}",
+            err
+        );
+        assert_eq!(
+            ufs.open(&ufs_path).await.unwrap().len(),
+            0,
+            "failed resize must not publish buffered data"
+        );
+        writer.complete().await.unwrap();
+        assert_eq!(
+            fs.cv().get_status(&path).await.unwrap().len,
+            b"pending bytes".len() as i64,
+            "mirror must remain intact in CV immediately after complete"
+        );
+        assert!(
+            matches!(fs.open(&path).await.unwrap(), UnifiedReader::Fallback(_)),
+            "read after complete must hit the CV write-cache mirror even with auto_cache disabled"
+        );
+        verify_read_data(&fs, &path, b"pending bytes").await;
+        verify_cv_ufs_consistency(&fs, &path).await;
+    });
+}
+
+#[test]
+fn failed_ufs_open_preserves_existing_cv_cache() {
+    let testing = Testing::builder().workers(1).build().unwrap();
+    let ufs_base = testing.ufs_path.clone();
+    testing.start_cluster().unwrap();
+    let rt = Arc::new(AsyncRuntime::single());
+    let fs = testing.get_unified_fs_with_rt(rt.clone()).unwrap();
+    rt.block_on(async move {
+        let ufs_dir = Path::from_str(format!("{ufs_base}/open-preserve")).unwrap();
+        let mount_path = Path::from_str("/open-preserve").unwrap();
+        let path = Path::from_str("/open-preserve/file").unwrap();
+        let opts = MountOptionsBuilder::new()
+            .write_type(WriteType::CacheMode)
+            .access_mode(AccessMode::ReadWrite)
+            .auto_cache(true)
+            .write_cache(true)
+            .build();
+        let ufs = UfsFileSystem::new(&ufs_dir, opts.add_properties.clone(), None).unwrap();
+        ufs.mkdir(&ufs_dir, true).await.unwrap();
+        fs.mount(&ufs_dir, &mount_path, opts).await.unwrap();
+
+        let payload = b"cached-existing-data";
+        let mut writer = fs.create(&path, true).await.unwrap();
+        writer.write(payload).await.unwrap();
+        writer.complete().await.unwrap();
+        verify_cv_ufs_consistency(&fs, &path).await;
+
+        for flags in [OpenFlags::new_read_write(), OpenFlags::new_write_only()] {
+            let err = match fs
+                .open_with_opts(&path, CreateFileOptsBuilder::new().build(), flags)
+                .await
+            {
+                Ok(_) => panic!("non-truncating open must fail when UFS target already exists"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, FsError::FileAlreadyExists(_)),
+                "expected FileAlreadyExists error, got: {:?}",
+                err
+            );
+            assert_eq!(
+                fs.cv().get_status(&path).await.unwrap().len,
+                payload.len() as i64,
+                "failed UFS open must preserve existing CV cache entry"
+            );
+        }
+
+        verify_cv_ufs_consistency(&fs, &path).await;
+        verify_read_data(&fs, &path, payload).await;
+    });
 }
 
 #[test]

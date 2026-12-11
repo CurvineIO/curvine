@@ -436,10 +436,15 @@ public class CurvineFileSystem extends FileSystem {
     }
 
     /**
-     * Expands a glob pattern server-side and returns the matched entries
-     * (Hadoop's {@code globStatus} contract backed by the {@code GlobStatus}
-     * RPC, so clients do not need to list the whole parent directory to
-     * filter locally). A literal path behaves like {@link #listStatus(Path)}.
+     * Expands a glob pattern server-side and returns the matched entries themselves (Hadoop's
+     * {@code globStatus} contract backed by the {@code GlobStatus} RPC with {@code entries_only}):
+     * a matched directory is returned as a directory entry, not as its children, and a literal
+     * path returns that path's own status.
+     *
+     * <p>Deliberate deviations from Hadoop: a pattern without matches returns an empty array
+     * (Hadoop returns {@code null}); a missing literal path raises an {@link IOException}
+     * (Hadoop returns {@code null}); and a pattern under a {@code cache_mode} mount is treated
+     * as a literal name and is not expanded, matching {@code listStatus} for that mount.
      */
     @Override
     public FileStatus[] globStatus(Path pathPattern) throws IOException {
