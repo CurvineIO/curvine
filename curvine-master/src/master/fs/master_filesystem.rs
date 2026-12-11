@@ -1608,6 +1608,14 @@ impl MasterFilesystem {
                     });
                 status.name = name.to_string();
                 status.path = format!("{}{}{}", display_dir, PATH_SEPARATOR, name);
+                // A mount root is a name the mount table owns, an alias of the inode the mount
+                // resolves to. Its identity on the client is local: two bind views of one
+                // directory resolve to the same inode, and a consumer that keys nodes by this
+                // id (the FUSE dcache) would merge them into one node and let a request
+                // through a read-only view travel the writable view's path. Report the entry
+                // without an id, as an unmaterialized mount root already is, so a listing
+                // numbers each mount point on its own.
+                status.id = UFS_INODE_ID;
                 Some(status)
             })
             .collect();
@@ -1830,6 +1838,20 @@ impl MasterFilesystem {
             )));
         }
         Ok(())
+    }
+
+    /// Whether `path` — a resolved namespace path — is the root of a cache-mode mount.
+    ///
+    /// `FsDir::is_mount_root` owns "is a mount root"; the mount table adds the write type, read
+    /// from the snapshot that resolved the path. A bind view always carries its source's.
+    fn is_cache_mode_mount_root(&self, fs_dir: &FsDir, path: &str) -> FsResult<bool> {
+        if !fs_dir.is_mount_root(path)? {
+            return Ok(false);
+        }
+        let mount = self
+            .mount_table
+            .covering_mount(&curvine_fs_api::Path::from_str(path)?)?;
+        Ok(mount.is_some_and(|mount| mount.is_cache_mode()))
     }
 
     fn check_not_staging_path(path: &str) -> FsResult<()> {
@@ -4336,9 +4358,28 @@ impl MasterFilesystem {
         self.check_mount_write(path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
         self.check_mount_write(path.as_ref())?;
-        let inp = self.resolve_path(&fs_dir, path.as_ref())?;
+        let mut inp = self.resolve_path(&fs_dir, path.as_ref())?;
         Self::check_not_reserved_path(inp.path())?;
         Self::check_not_internal_x_attr(&opts)?;
+        if !inp.is_full() && self.is_cache_mode_mount_root(&fs_dir, inp.path())? {
+            // A mount point is a directory the mount owns. A normal mount creates its root inode
+            // with the mount; a bind view aliases a source directory, and a cache-mode source may
+            // hold that directory only in the UFS. `stat` of such a view answers from the UFS, so
+            // setting its mode or owner records the directory in the namespace instead of failing
+            // with FileNotFound.
+            //
+            // The record is metadata only, here and when the journal is replayed onto the UFS:
+            // `UfsLoader` has no side effect for a cache-mode mount. An fs_mode view is left out
+            // for that reason. Its namespace is authoritative, so a missing source directory does
+            // not exist (`stat` of the view fails too), and creating it here would export a new
+            // directory to the UFS as a side effect of a chmod; `mkdir` creates it explicitly.
+            //
+            // The UFS is not consulted: a remote call does not belong under the namespace lock,
+            // and an object store has no directory to find under a prefix without keys. Where a
+            // hierarchical UFS lacks the target, the mount point reports these attributes while
+            // listing it still returns the UFS's error.
+            inp = fs_dir.mkdir(inp, MkdirOpts::with_create(true))?;
+        }
         let status = fs_dir.set_attr(inp, opts)?;
         let completion = if self.conf.read_cache_reservation_enabled {
             let eligible = self
@@ -10935,11 +10976,11 @@ mod tests {
         let view = views[0];
         assert!(view.is_dir);
         assert_eq!(view.path, "/view");
-        assert_eq!(
-            view.id,
-            fs.file_status("/data/ds").unwrap().id,
-            "the entry carries the source's inode"
-        );
+        // The entry is an alias of a real inode, but it does not carry that inode's id: a
+        // consumer that keys nodes by id must give each mount point a node of its own, or two
+        // bind views of one directory merge and a read-only view travels the writable path.
+        assert_eq!(view.id, UFS_INODE_ID);
+        assert_ne!(fs.file_status("/data/ds").unwrap().id, UFS_INODE_ID);
 
         // The source's parent does not gain a second name for the view.
         let source_listing = fs.list_status("/data").unwrap();
@@ -11092,6 +11133,139 @@ mod tests {
                 .map(|status| status.name.as_str()),
             Some("zzz")
         );
+
+        mount_manager.umount("/view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    /// A mount point takes chmod/chown: the mode and owner belong to the inode the mount aliases,
+    /// and a bind view over a source that nothing materialized yet creates that directory on the
+    /// first attribute change (metadata only — the files under it stay in the UFS).
+    #[test]
+    fn a_bind_view_root_takes_mode_and_owner() {
+        let fs = test_fs("bind-view-attr");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-attr-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(root.join("ds")).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+        assert!(
+            fs.file_status("/view").is_err(),
+            "nothing has materialized the mounted subdirectory yet"
+        );
+
+        let opts = SetAttrOptsBuilder::new()
+            .mode(0o750)
+            .owner("120964")
+            .group("120964")
+            .build();
+        let status = fs.set_attr("/view", opts.clone()).unwrap();
+        assert_eq!(status.path, "/view");
+        assert_eq!(status.mode, 0o750);
+        assert_eq!(status.owner, "120964");
+
+        // One shared inode: the source path carries the same mode and owner.
+        let source = fs.file_status("/data/ds").unwrap();
+        assert_eq!(source.id, status.id);
+        assert_eq!(source.mode, 0o750);
+        assert_eq!(source.owner, "120964");
+        assert_eq!(source.path, "/data/ds");
+
+        // A path inside the mounted tree is not a mount point, so it keeps no inode of its own.
+        let err = fs.set_attr("/view/a-file", opts).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::FileNotFound), "{err}");
+
+        // Unmounting drops the mount-table row, not the shared inode: the directory stays where
+        // the view resolved to, as the root of any mount does. Nothing is left at the view path.
+        mount_manager.umount("/view").unwrap();
+        let left = fs.file_status("/data/ds").unwrap();
+        assert_eq!(left.id, status.id);
+        assert!(fs.file_status("/view").is_err());
+        mount_manager.umount("/data").unwrap();
+    }
+
+    /// chmod/chown never creates a directory that would be exported. Under an fs_mode source the
+    /// namespace is authoritative: a view over a subdirectory nobody created has nothing to take
+    /// the attributes, and materializing it would journal a mkdir that the UFS replay turns into
+    /// a directory in the UFS.
+    #[test]
+    fn set_attr_does_not_create_an_fs_mode_view_root() {
+        let fs = test_fs("bind-view-attr-fs-mode");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root =
+            std::env::temp_dir().join(format!("curvine-bind-attr-fs-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::FsMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "ds", &view_opts)
+            .unwrap();
+
+        let opts = SetAttrOptsBuilder::new()
+            .mode(0o750)
+            .owner("120964")
+            .build();
+        let err = fs.set_attr("/view", opts.clone()).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::FileNotFound), "{err}");
+        assert!(
+            !fs.exists("/data/ds").unwrap(),
+            "a refused chmod must not leave the source directory behind"
+        );
+
+        // Creating the directory is an explicit namespace operation; the view root then takes
+        // the attributes like any directory of an fs_mode mount, on the shared inode.
+        fs.mkdir("/view", false).unwrap();
+        let status = fs.set_attr("/view", opts).unwrap();
+        assert_eq!(status.mode, 0o750);
+        let source = fs.file_status("/data/ds").unwrap();
+        assert_eq!(source.id, status.id);
+        assert_eq!(source.owner, "120964");
 
         mount_manager.umount("/view").unwrap();
         mount_manager.umount("/data").unwrap();
