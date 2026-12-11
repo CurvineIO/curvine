@@ -149,16 +149,21 @@ impl NodeState {
         }
     }
 
-    /// The dcache link count for a master-backed inode. `None` for entries
-    /// that only exist in a UFS listing: those statuses may legitimately carry
-    /// nlink 0, which `status_to_attr` must keep clamping to 1.
+    /// The dcache link count for an inode materialized from a backend status.
+    /// `None` for entries that only exist in a UFS listing: those statuses may
+    /// legitimately carry nlink 0, which `status_to_attr` must keep clamping to
+    /// 1.
     pub fn master_backed_nlink(&self, ino: u64) -> Option<u32> {
         self.dir_read()
             .get_inode(ino, None)
             // A buffered UFS open rewrites `status.id` to the FUSE ino before
-            // `keep_cache`, which records that synthetic id as `master_id`.
+            // `keep_cache`, so `backend_id_recorded` is what separates a
+            // dcache-managed entry from a bare UFS listing row. It stays true
+            // even after `set_master_id` clears the master identity for
+            // non-positive backend ids (#2692), so POSIX nlink 0 is preserved
+            // for files created through a UFS/cache-mode mount.
             // Only an actually unlinked inode may override the UFS nlink clamp.
-            .filter(|inode| inode.master_id.is_some() && inode.is_unlinked())
+            .filter(|inode| inode.backend_id_recorded && inode.is_unlinked())
             .map(|inode| inode.nlink)
     }
 
@@ -2921,12 +2926,13 @@ mod test {
                 "the true master id recorded by create must verify"
             );
 
-            // Recording is a no-op for an unknown ino and ignores id-less
-            // backend statuses.
+            // Recording is a no-op for an unknown ino; an id-less backend
+            // status (UFS_INODE_ID = 0 on cache-mode mounts) clears the
+            // previously recorded id instead of leaving the synthetic ino.
             state.set_master_id(999999, 42);
             assert_eq!(state.master_id(999999), None);
             state.set_master_id(child_ino, 0);
-            assert_eq!(state.master_id(child_ino), Some(42));
+            assert_eq!(state.master_id(child_ino), None);
         });
     }
 

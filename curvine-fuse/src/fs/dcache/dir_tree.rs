@@ -765,13 +765,12 @@ impl DirTree {
     /// the FUSE ino, so an inode first materialized by that lookup records the
     /// ino instead of the backend file id. The create caller passes the id from
     /// the backend status it just opened, which is authoritative for that
-    /// path.
+    /// path: a positive id replaces the recorded one, and a non-positive id
+    /// (`UFS_INODE_ID` on cache-mode mounts) clears it, since there is no
+    /// master-side id to record in that case.
     pub fn set_master_id(&mut self, ino: u64, master_id: i64) {
-        if master_id <= 0 {
-            return;
-        }
         if let Some(inode) = self.inodes.get_mut(&ino) {
-            inode.master_id = Some(master_id);
+            inode.master_id = (master_id > 0).then_some(master_id);
         }
     }
 
@@ -792,7 +791,11 @@ impl DirTree {
         let inodes_count = reader.read_len()?;
         self.inodes.reserve(inodes_count as usize);
         for _ in 0..inodes_count {
-            let inode: Inode = reader.read_struct()?;
+            let mut inode: Inode = reader.read_struct()?;
+            // State files written before `backend_id_recorded` existed keyed
+            // the nlink discriminator on `master_id.is_some()`, so derive the
+            // flag from that for a pre-upgrade restore (#2692).
+            inode.backend_id_recorded |= inode.master_id.is_some();
             self.inodes.insert(inode.ino, inode);
         }
 
