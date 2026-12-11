@@ -39,7 +39,54 @@ pub struct PeerStorage<A, B> {
     pub(crate) conf: JournalConf,
     pub(crate) executor: Arc<GroupExecutor>,
     snap_state: Arc<Mutex<SnapshotState>>,
+    adoption_in_flight: AdoptionSlots,
     pub(crate) client: RaftClient,
+}
+
+/// Admission of peer snapshot adoptions, keyed by (index, owner). Ownership
+/// travels with the admitted job: the slot is cleared when that job ends, and
+/// only while it still names that job, so a newer report supersedes an older
+/// adoption without being cleared by it.
+#[derive(Clone, Default)]
+struct AdoptionSlots {
+    key: Arc<Mutex<Option<(u64, u64)>>>,
+}
+
+impl AdoptionSlots {
+    /// Admit an adoption for `key`; `None` means the same key is already in
+    /// flight and the report should be treated as accepted.
+    fn begin(&self, key: (u64, u64)) -> Option<AdoptionSlot> {
+        let mut slot = self.lock();
+        if *slot == Some(key) {
+            return None;
+        }
+        *slot = Some(key);
+        Some(AdoptionSlot {
+            slots: self.clone(),
+            key,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(u64, u64)>> {
+        match self.key.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+struct AdoptionSlot {
+    slots: AdoptionSlots,
+    key: (u64, u64),
+}
+
+impl Drop for AdoptionSlot {
+    fn drop(&mut self) {
+        let mut slot = self.slots.lock();
+        if *slot == Some(self.key) {
+            *slot = None;
+        }
+    }
 }
 
 impl<A, B> PeerStorage<A, B>
@@ -65,6 +112,7 @@ where
             conf: conf.clone(),
             executor: Arc::new(executor),
             snap_state: Arc::new(Mutex::new(SnapshotState::Relax)),
+            adoption_in_flight: AdoptionSlots::default(),
             client,
         }
     }
@@ -415,9 +463,9 @@ where
         // this member from starting and from serving a joining member. Take a
         // private copy and register that instead.
         if snapshot.node_id != self.id && snapshot.files_data.is_some() {
+            let reported_index = snapshot.fsm_state.applied.index;
             if let Some(latest) = self.log_store.latest_snapshot()? {
                 let registered_index = latest.get_metadata().index;
-                let reported_index = snapshot.fsm_state.applied.index;
                 if reported_index < registered_index {
                     return Ok(false);
                 }
@@ -433,12 +481,27 @@ where
                 }
             }
 
-            let ps = self.clone();
             let snapshot_id = snapshot.snapshot_id;
             let owner = snapshot.node_id;
+            // A report for a checkpoint already being adopted (an RPC retry,
+            // a re-report) must not start a second full copy: the executor is
+            // still fetching the first, and two installs would race
+            // `replace_snapshot_data`. Answer like the first report.
+            let Some(adopted) = self.adoption_in_flight.begin((reported_index, owner)) else {
+                info!(
+                    "adopt snapshot {} from node {} is already in flight",
+                    snapshot_id, owner
+                );
+                return Ok(true);
+            };
+
+            let ps = self.clone();
             // The adoption can take as long as the checkpoint is large; never
-            // block the raft driver on a full executor queue.
+            // block the raft driver on a full executor queue. The slot guard
+            // travels with the job and is cleared when the adoption ends;
+            // a failed try_spawn drops the job, which clears it too.
             let spawned = self.executor.try_spawn(move || {
+                let _adopted = adopted;
                 if let Err(e) = ps.adopt_peer_snapshot(snapshot, min_commit) {
                     warn!(
                         "adopt snapshot {} from node {} failed: {}",
@@ -714,5 +777,45 @@ where
         }
 
         self.log_store.snapshot(request_index, to)
+    }
+}
+
+#[cfg(test)]
+mod adoption_slots_tests {
+    use super::AdoptionSlots;
+
+    #[test]
+    fn a_duplicate_report_is_not_admitted_twice() {
+        let slots = AdoptionSlots::default();
+        let _first = slots.begin((7, 2)).expect("first report admitted");
+        assert!(slots.begin((7, 2)).is_none());
+    }
+
+    #[test]
+    fn the_slot_clears_when_the_adoption_ends() {
+        let slots = AdoptionSlots::default();
+        drop(slots.begin((7, 2)).expect("first report admitted"));
+        assert!(slots.begin((7, 2)).is_some());
+    }
+
+    #[test]
+    fn a_newer_report_supersedes_without_being_cleared_by_the_older_one() {
+        let slots = AdoptionSlots::default();
+        let older = slots.begin((7, 2)).expect("older report admitted");
+        let newer = slots.begin((8, 2)).expect("newer report admitted");
+        drop(older);
+        assert!(
+            slots.begin((8, 2)).is_none(),
+            "the older guard must not clear the newer key"
+        );
+        drop(newer);
+        assert!(slots.begin((8, 2)).is_some());
+    }
+
+    #[test]
+    fn a_report_from_another_owner_is_admitted() {
+        let slots = AdoptionSlots::default();
+        let _first = slots.begin((7, 2)).expect("first report admitted");
+        assert!(slots.begin((7, 3)).is_some());
     }
 }
