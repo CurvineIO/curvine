@@ -401,7 +401,17 @@ mod recovery_metrics_tests {
             vote: 1,
             commit: 12,
         })?;
+        // Creating a snapshot publishes the journal range it carries for UFS
+        // replay. The gauges are process-wide and other tests create
+        // snapshots too, so only "published" is asserted here; the values are
+        // asserted on a private gauge next to `attach_owed_entries`.
+        let journal_ufs = &Master::get_metrics()?.journal_ufs;
+        let carried = |kind: &str| journal_ufs.with_label_values(&[kind]);
+        carried("snapshot_owed_entries").set(-1);
+        carried("snapshot_owed_bytes").set(-1);
         let mut snapshot = js.rt.block_on(loader.create_snapshot())?;
+        assert!(carried("snapshot_owed_entries").get() >= 0);
+        assert!(carried("snapshot_owed_bytes").get() >= 0);
         snapshot.snapshot_id = 10;
         snapshot.fsm_state.applied = AppliedIndex {
             index: 10,

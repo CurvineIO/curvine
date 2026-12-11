@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{MemoryTransferStore, TransferPlanBatch, TransferStore, TransferTaskStateUpdate};
+use super::{
+    MemoryTransferStore, TransferPlanBatch, TransferStore, TransferTaskOutcome,
+    TransferTaskStateUpdate,
+};
 use curvine_model::{
     TransferCommand, TransferJobRecord, TransferKind, TransferListFilter, TransferProgress,
     TransferState, TransferTaskRecord, TransferTaskState,
@@ -290,11 +293,61 @@ fn failed_scan_query_filters_by_watermark() {
     completed.updated_at = 30;
     store.insert_tasks(vec![old, new, completed]).unwrap();
 
-    let tasks = store
+    let scan = store
         .list_failed_tasks_updated_after(&job.job_id, job.run_id, 10, 10)
         .unwrap();
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].task_id, "new");
+    assert_eq!(scan.tasks.len(), 1);
+    assert_eq!(scan.tasks[0].task_id, "new");
+    assert_eq!(scan.through_ms, 20);
+}
+
+#[test]
+fn bulk_requeue_scan_resumes_from_cursor() {
+    let mut job = job(TransferKind::Load);
+    job.state = TransferState::Running;
+    job.owner = "owner".into();
+    job.lease_epoch = 1;
+    job.lease_expire_at = 10_000;
+    let store = MemoryTransferStore::new();
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let mut skipped = task(&job);
+    skipped.task_id = "task-a".into();
+    skipped.state = TransferTaskState::Failed;
+    let mut retryable = task(&job);
+    retryable.task_id = "task-b".into();
+    retryable.state = TransferTaskState::Failed;
+    retryable.progress.loaded_size = 5;
+    let mut tail = task(&job);
+    tail.task_id = "task-c".into();
+    tail.state = TransferTaskState::Failed;
+    store.insert_tasks(vec![skipped, retryable, tail]).unwrap();
+
+    let page = store
+        .requeue_failed_tasks_with_progress(&job.job_id, job.run_id, "owner", 1, 1, 100, "", 2)
+        .unwrap();
+    assert_eq!(page.requeued, 1);
+    assert_eq!(page.resume_after.as_deref(), Some("task-b"));
+
+    let page = store
+        .requeue_failed_tasks_with_progress(
+            &job.job_id,
+            job.run_id,
+            "owner",
+            1,
+            1,
+            100,
+            page.resume_after.as_deref().unwrap(),
+            2,
+        )
+        .unwrap();
+    assert_eq!(page.requeued, 0);
+    assert_eq!(page.resume_after, None, "the second chunk is exhausted");
+
+    let pending = store
+        .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].task_id, "task-b");
 }
 
 #[test]
@@ -405,6 +458,64 @@ fn memory_progress_page_walk() {
     verify_progress_page_walk(&MemoryTransferStore::new());
 }
 
+/// Every store reports the same outcome for the same rows: the completed and
+/// failed counts, and the summary message built from the first failed task
+/// that has an error. Without a failed task the message is empty, whatever the
+/// other tasks reported.
+pub(super) fn verify_task_outcome(store: &impl TransferStore) {
+    let job = job(TransferKind::Load);
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let row = |id: &str, state: TransferTaskState, message: &str| {
+        let mut record = task(&job);
+        record.task_id = id.to_string();
+        record.state = state;
+        record.progress.message = message.to_string();
+        record
+    };
+    let outcome = || store.task_outcome(&job.job_id, job.run_id).unwrap();
+    let projected_summary =
+        || TransferTaskOutcome::from(store.task_summary(&job.job_id, job.run_id).unwrap());
+
+    store
+        .insert_tasks(vec![row(
+            "task-1",
+            TransferTaskState::Completed,
+            "task completed successfully",
+        )])
+        .unwrap();
+    assert_eq!(
+        outcome(),
+        TransferTaskOutcome {
+            completed: 1,
+            failed: 0,
+            failure_message: String::new(),
+        }
+    );
+    assert_eq!(outcome(), projected_summary());
+
+    store
+        .insert_tasks(vec![
+            row("task-2", TransferTaskState::Failed, ""),
+            row("task-3", TransferTaskState::Failed, "disk  full\nagain"),
+            row("task-4", TransferTaskState::Canceled, "transfer canceled"),
+        ])
+        .unwrap();
+    assert_eq!(
+        outcome(),
+        TransferTaskOutcome {
+            completed: 1,
+            failed: 2,
+            failure_message: "2 transfer task(s) failed: disk full again".to_string(),
+        }
+    );
+    assert_eq!(outcome(), projected_summary());
+}
+
+#[test]
+fn memory_task_outcome() {
+    verify_task_outcome(&MemoryTransferStore::new());
+}
+
 #[cfg(feature = "transfer-store-sqlite")]
 mod sqlite {
     use super::*;
@@ -440,6 +551,12 @@ mod sqlite {
     fn sqlite_progress_page_walk() {
         let db = TestDb::new();
         verify_progress_page_walk(&db.open());
+    }
+
+    #[test]
+    fn sqlite_task_outcome() {
+        let db = TestDb::new();
+        verify_task_outcome(&db.open());
     }
 
     #[test]

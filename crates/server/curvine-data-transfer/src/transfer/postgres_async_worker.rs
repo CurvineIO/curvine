@@ -33,10 +33,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::pg_compat::CancelHandle;
+use super::postgres_store::repeat_store_error;
 use super::SchedulingPriority;
 use super::{
-    PostgresTransferStore, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
-    TransferStore, TransferTaskStateUpdate,
+    FailedRequeuePage, FailedTaskScan, PostgresTransferStore, TransferPlanBatch,
+    TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 
 struct Job {
@@ -468,7 +469,7 @@ impl TransferStore for AsyncPostgresWorker {
         run_id: u64,
         after_ms: i64,
         limit: usize,
-    ) -> FsResult<Vec<TransferTaskRecord>> {
+    ) -> FsResult<FailedTaskScan> {
         let job_id = job_id.to_owned();
         self.call(move |store| {
             store.list_failed_tasks_updated_after(&job_id, run_id, after_ms, limit)
@@ -485,6 +486,56 @@ impl TransferStore for AsyncPostgresWorker {
         self.call(move |store| store.has_recoverable_tasks(&job_id, run_id))
     }
 
+    fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<super::TransferTaskOutcome> {
+        let job_id = job_id.to_owned();
+        self.call(move |store| store.task_outcome(&job_id, run_id))
+    }
+
+    fn requeue_failed_tasks_with_progress(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        max_retries: usize,
+        now_ms: i64,
+        after_task_id: &str,
+        limit: usize,
+    ) -> FsResult<FailedRequeuePage> {
+        let job_id = job_id.to_owned();
+        let owner = owner.to_owned();
+        let after_task_id = after_task_id.to_owned();
+        self.call(move |store| {
+            store.requeue_failed_tasks_with_progress(
+                &job_id,
+                run_id,
+                &owner,
+                lease_epoch,
+                max_retries,
+                now_ms,
+                &after_task_id,
+                limit,
+            )
+        })
+    }
+
+    fn cancel_recoverable_tasks(
+        &self,
+        job_id: &str,
+        run_id: u64,
+        owner: &str,
+        lease_epoch: u64,
+        message: &str,
+        now_ms: i64,
+    ) -> FsResult<Vec<(u32, String)>> {
+        let job_id = job_id.to_owned();
+        let owner = owner.to_owned();
+        let message = message.to_owned();
+        self.call(move |store| {
+            store.cancel_recoverable_tasks(&job_id, run_id, &owner, lease_epoch, &message, now_ms)
+        })
+    }
+
     fn start_task_attempt(&self, start: TaskAttemptStart) -> FsResult<bool> {
         self.call(move |store| store.start_task_attempt(start))
     }
@@ -492,6 +543,23 @@ impl TransferStore for AsyncPostgresWorker {
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool> {
         self.call(move |store| store.update_task_report(report))
     }
+
+    fn start_task_attempts(&self, starts: Vec<TaskAttemptStart>) -> Vec<FsResult<bool>> {
+        let count = starts.len();
+        self.call(move |store| Ok(store.start_task_attempts(starts)))
+            .unwrap_or_else(|err| repeat_store_error(&err, count))
+    }
+
+    fn report_batch_size(&self) -> usize {
+        PostgresTransferStore::REPORT_BATCH_SIZE
+    }
+
+    fn update_task_reports(&self, reports: Vec<TransferTaskReport>) -> Vec<FsResult<bool>> {
+        let count = reports.len();
+        self.call(move |store| Ok(store.update_task_reports(reports)))
+            .unwrap_or_else(|err| repeat_store_error(&err, count))
+    }
+
     fn acquire_runnable_transfer_with_priority(
         &self,
         owner: &str,
