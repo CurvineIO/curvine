@@ -3069,6 +3069,7 @@ dependencies = [
  "futures",
  "log",
  "opendal",
+ "tempfile",
  "tokio",
 ]
 

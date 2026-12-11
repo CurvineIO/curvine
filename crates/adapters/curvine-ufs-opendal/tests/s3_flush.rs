@@ -457,8 +457,15 @@ fn writes_after_flush_preserve_committed_prefix() {
         writer.write(b"first").await.unwrap();
         writer.flush().await.unwrap();
         assert_eq!(read_all(&fs, &path).await, b"first");
+        let requests_before_resume = server.state.lock().unwrap().requests.len();
         writer.write(b" second").await.unwrap();
         writer.flush().await.unwrap();
+        assert!(
+            server.state.lock().unwrap().requests[requests_before_resume..]
+                .iter()
+                .all(|request| !request.starts_with("GET ")),
+            "resuming a write must not download the committed prefix"
+        );
         assert_eq!(read_all(&fs, &path).await, b"first second");
         writer.write(b" third").await.unwrap();
         writer.complete().await.unwrap();

@@ -35,6 +35,7 @@ use opendal::{
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::time::error::Elapsed;
 
 fn storage_error(
@@ -580,6 +581,9 @@ pub struct OpendalWriter {
     /// Used when more bytes are written after a `flush()` so non-append
     /// object stores preserve `[0..committed_pos)` instead of overwriting from 0.
     committed_pos: i64,
+    // Anonymous local copy of bytes sent to an object-store writer. This
+    // avoids downloading the entire committed object on every later write.
+    spool: Option<tokio::fs::File>,
     /// Hard upper bound for one chunk upload or abort, including opendal's own
     /// retries.
     operation_timeout: Duration,
@@ -686,6 +690,9 @@ impl OpendalWriter {
         Ok(())
     }
 
+    // Object stores without append need a new object version after each
+    // flush. Replaying the local spool avoids downloading the old version,
+    // but each resumed write still uploads the entire committed prefix.
     async fn reopen_after_flush(&mut self) -> FsResult<()> {
         let object_path = self.object_path.clone();
         if self.supports_in_place_append() {
@@ -698,46 +705,40 @@ impl OpendalWriter {
             .await;
         }
 
+        with_named_deadline(
+            OpendalConf::COMMIT_TIMEOUT,
+            self.commit_timeout,
+            "flush-replay",
+            &object_path,
+            self.replay_spool(),
+        )
+        .await
+    }
+
+    async fn replay_spool(&mut self) -> FsResult<()> {
+        let object_path = self.object_path.clone();
         let total = u64::try_from(self.committed_pos).map_err(|_| {
             FsError::common(format!("Invalid committed_pos {}", self.committed_pos))
         })?;
+        let spool = self.spool.as_mut().ok_or_else(|| {
+            FsError::common("missing local spool for committed UFS data".to_string())
+        })?;
+        spool
+            .seek(std::io::SeekFrom::Start(0))
+            .await
+            .map_err(|e| FsError::common(format!("failed to seek UFS write spool: {}", e)))?;
         let chunk_size = self.chunk_size.max(1) as u64;
         let mut offset = 0u64;
         while offset < total {
             let end = offset.saturating_add(chunk_size).min(total);
             let expected_len = (end - offset) as usize;
-            let op = self.operator.clone();
-            let read_path = object_path.clone();
-            let buf = with_deadline(
-                self.operation_timeout,
-                "flush-replay-read",
-                &object_path,
-                async move {
-                    op.read_with(&read_path)
-                        .range(offset..end)
-                        .await
-                        .map_err(|e| {
-                            opendal_error(
-                                "Failed to read committed prefix before post-flush write",
-                                &read_path,
-                                e,
-                            )
-                        })
-                },
-            )
-            .await?;
-
-            let bytes = buf.to_bytes();
-            if bytes.len() != expected_len {
-                return err_box!(
-                    "Committed UFS object {} shrank during post-flush reopen: expected {} bytes for {}..{}, got {}",
-                    self.object_path,
-                    expected_len,
-                    offset,
-                    end,
-                    bytes.len()
-                );
-            }
+            let mut bytes = vec![0; expected_len];
+            self.spool
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut bytes)
+                .await
+                .map_err(|e| FsError::common(format!("failed to read UFS write spool: {}", e)))?;
 
             let timeout = self.operation_timeout;
             let write_path = object_path.clone();
@@ -745,7 +746,7 @@ impl OpendalWriter {
                 self.init_writer(false).await?;
                 let writer = try_option_mut!(self.writer);
                 writer
-                    .write(bytes)
+                    .write(bytes::Bytes::from(bytes))
                     .await
                     .map_err(|e| opendal_error("Failed to replay committed prefix", &write_path, e))
             })
@@ -753,6 +754,13 @@ impl OpendalWriter {
 
             offset = end;
         }
+
+        self.spool
+            .as_mut()
+            .unwrap()
+            .seek(std::io::SeekFrom::End(0))
+            .await
+            .map_err(|e| FsError::common(format!("failed to seek UFS write spool: {}", e)))?;
 
         Ok(())
     }
@@ -798,10 +806,29 @@ impl OpendalWriter {
 
     /// Upload one chunk without the outer deadline; see [`Writer::write_chunk`].
     async fn write_chunk_inner(&mut self, chunk: DataSlice) -> FsResult<i64> {
-        self.init_writer(false).await?;
-
         let data = chunk.to_bytes();
         let len = data.len();
+
+        if !self.supports_in_place_append() {
+            if self.spool.is_none() {
+                let file = tempfile::tempfile().map_err(|e| {
+                    FsError::common(format!("failed to create UFS write spool: {}", e))
+                })?;
+                self.spool = Some(tokio::fs::File::from_std(file));
+            }
+            let spool = self.spool.as_mut().unwrap();
+            spool
+                .write_all(&data)
+                .await
+                .map_err(|e| FsError::common(format!("failed to write UFS write spool: {}", e)))?;
+            // Tokio may complete a file write on a blocking worker after
+            // write_all returns. Surface disk errors before accepting data.
+            spool
+                .flush()
+                .await
+                .map_err(|e| FsError::common(format!("failed to flush UFS write spool: {}", e)))?;
+        }
+        self.init_writer(false).await?;
 
         let writer = try_option_mut!(self.writer);
         writer
@@ -1468,6 +1495,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
             chunk_size: 8 * 1024 * 1024,
             writer: None,
             committed_pos: 0,
+            spool: None,
             operation_timeout: self.operation_timeout,
             commit_timeout: self.commit_timeout,
             failed: None,
@@ -1506,6 +1534,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
                         chunk_size: 8 * 1024 * 1024,
                         writer: None,
                         committed_pos: 0,
+                        spool: None,
                         operation_timeout: self.operation_timeout,
                         commit_timeout: self.commit_timeout,
                         failed: None,
