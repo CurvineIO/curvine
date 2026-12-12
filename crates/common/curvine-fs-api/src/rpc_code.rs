@@ -99,6 +99,11 @@ pub enum RpcCode {
 
     CreateLeaderSnapshot = 70,
     BindMount = 71,
+    // Resolve a file handle's backend inode id to its current live namespace
+    // entry inside one export scope (NFS export, issue #782). Read-only and
+    // leader-served: a follower may hold namespaces that lag the leader, and a
+    // stale verdict must come from the authoritative tree.
+    ResolveInode = 72,
 
     // block interface.
     WriteBlock = 80,

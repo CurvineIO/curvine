@@ -1239,6 +1239,14 @@ impl InodeStore {
         Ok(inode_view)
     }
 
+    /// The child id a directory currently stores under `name`, if any.
+    ///
+    /// Export handle recovery compares this with the child's own id to prove the
+    /// edge is live; see `RocksInodeStore::get_child_id`.
+    pub fn get_child_id(&self, parent_id: i64, name: &str) -> CommonResult<Option<i64>> {
+        self.store.get_child_id(parent_id, name)
+    }
+
     pub fn batched_get_inodes(
         &self,
         inp: &InodePath,

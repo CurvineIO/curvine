@@ -95,6 +95,20 @@ impl RocksInodeStore {
         Ok(InodeChildrenIter { inner: iter })
     }
 
+    /// The inode a directory currently names under `name`, without scanning.
+    ///
+    /// A file handle resolves to a node id, not a name. Recovering the live path
+    /// for that id means proving each `(parent, name) -> id` edge is still the
+    /// edge the parent directory holds; comparing this value with the child's
+    /// own id is that proof, and a point read keeps it O(depth).
+    pub fn get_child_id(&self, parent_id: i64, child_name: &str) -> CommonResult<Option<i64>> {
+        let key = RocksUtils::i64_str_to_bytes(parent_id, child_name);
+        match self.db.get_cf(Self::CF_EDGES, key)? {
+            Some(bytes) => Ok(Some(RocksUtils::i64_from_bytes(&bytes)?)),
+            None => Ok(None),
+        }
+    }
+
     // Get all location information for all block ids.
     pub fn get_locations(&self, block_id: i64) -> CommonResult<Vec<BlockLocation>> {
         let prefix = RocksUtils::i64_to_bytes(block_id);

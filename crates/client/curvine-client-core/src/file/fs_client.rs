@@ -371,6 +371,44 @@ impl FsClient {
         Ok(status)
     }
 
+    /// Resolve a file handle's backend inode id to its live namespace chain
+    /// inside one export scope (NFS export, issue #782).
+    ///
+    /// The returned chain runs from the export root down to the inode and is
+    /// only produced when every `(parent, name) -> id` edge is still live.
+    pub async fn resolve_export_inode(
+        &self,
+        inode_id: i64,
+        scope_id: Option<i64>,
+        scope_path: Option<&str>,
+    ) -> FsResult<Vec<FileStatus>> {
+        let header = ResolveInodeRequest {
+            inode_id,
+            scope_id,
+            scope_path: scope_path.map(|v| v.to_string()),
+        };
+        let rep_header: ResolveInodeResponse = self.rpc(RpcCode::ResolveInode, header).await?;
+        Ok(rep_header
+            .chain
+            .into_iter()
+            .map(ProtoUtils::file_status_from_pb)
+            .collect())
+    }
+
+    /// Block locations pinned to one inode, for export reads.
+    pub async fn get_block_locations_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+    ) -> FsResult<FileBlocks> {
+        let header = GetBlockLocationsRequest {
+            path: path.encode(),
+            inode_id: Some(inode_id),
+        };
+        let rep: GetBlockLocationsResponse = self.rpc(RpcCode::GetBlockLocations, header).await?;
+        Ok(ProtoUtils::file_blocks_from_pb(rep.blocks))
+    }
+
     pub async fn file_status_bytes(&self, path: &Path) -> FsResult<BytesMut> {
         let header = GetFileStatusRequest {
             path: path.encode(),
@@ -891,6 +929,7 @@ impl FsClient {
     pub async fn get_block_locations(&self, path: &Path) -> FsResult<FileBlocks> {
         let header = GetBlockLocationsRequest {
             path: path.encode(),
+            inode_id: None,
         };
 
         let rep: GetBlockLocationsResponse = self.rpc(RpcCode::GetBlockLocations, header).await?;

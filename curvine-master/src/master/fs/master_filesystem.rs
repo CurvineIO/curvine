@@ -197,6 +197,11 @@ struct PreAllocBlock {
 /// no-op, which leaves the same empty block an unwritten AddBlock leaves.
 const PRE_ALLOC_PRUNE_THRESHOLD: usize = 65536;
 
+/// Upper bound on the depth of the live ancestor chain rebuilt for one export
+/// file handle. Deep enough for any real dataset and small enough that a
+/// corrupted parent link cannot spin.
+pub const MAX_EXPORT_CHAIN_DEPTH: usize = 1024;
+
 #[derive(Default)]
 pub struct BlockReportResult {
     pub delete_blocks: Vec<i64>,
@@ -1529,6 +1534,143 @@ impl MasterFilesystem {
         Ok(inode.to_file_status(path)?)
     }
 
+    /// Resolve the namespace entry a file handle names, for the NFS export
+    /// profile.
+    ///
+    /// A file handle carries only `(fsid, nodeid, generation)`; the kernel asks
+    /// the daemon for `LOOKUP(nodeid, ".")` whenever its dentry cache is cold,
+    /// and the daemon needs the *current* path of that inode. This resolver
+    /// answers that question and nothing else:
+    ///
+    /// * The chain is rebuilt from the inode's parent links and every
+    ///   `(parent, name) -> id` edge is proven live, so an unlinked name can
+    ///   never resolve to a replacement entry that happens to reuse the path
+    ///   ([`FsDir::resolve_live_inode_path`]).
+    /// * `scope_path`/`scope_id` pin the export root. A path that no longer
+    ///   resolves to the pinned inode means the dataset behind the export was
+    ///   replaced, and an inode outside that root is out of scope; both fail
+    ///   with the stale verdict (`FsError::file_expired`).
+    /// * The returned chain runs from the export root down to the inode, with
+    ///   view-mapped (client-usable) paths, so the daemon can rebuild the
+    ///   ancestor chain without a second round trip.
+    ///
+    /// The whole answer is produced under one namespace read lock, so the
+    /// edges it proves cannot move between the proof and the statuses.
+    pub fn resolve_export_inode(
+        &self,
+        inode_id: i64,
+        scope_id: Option<i64>,
+        scope_path: Option<&str>,
+    ) -> FsResult<Vec<FileStatus>> {
+        if inode_id <= 0 {
+            return err_ext!(FsError::file_expired(format!(
+                "inode_id={} is not a backend inode id",
+                inode_id
+            )));
+        }
+        if scope_id.is_some_and(|id| id <= 0) {
+            return err_ext!(FsError::file_expired(format!(
+                "scope_id must be a backend inode id, got {:?}",
+                scope_id
+            )));
+        }
+
+        let fs_dir = self.fs_dir.read();
+
+        let (scope_inode_id, alias) = match (scope_id, scope_path) {
+            (Some(scope_id), Some(scope_path)) => {
+                let (canonical, alias) = self.canonical_for(scope_path)?;
+                let inp = InodePath::resolve(fs_dir.root_ptr(), &canonical, &fs_dir.store)?;
+                // An unresolved tail leaves a prefix of the path here, and its
+                // last inode is an ancestor of the pinned root, not the root.
+                if inp.inodes.len() != inp.components.len() {
+                    return err_ext!(FsError::file_expired(format!(
+                        "export root {} no longer exists",
+                        scope_path
+                    )));
+                }
+                let Some(root) = inp.get_last_inode() else {
+                    return err_ext!(FsError::file_expired(format!(
+                        "export root {} no longer exists",
+                        scope_path
+                    )));
+                };
+                if root.id() != scope_id {
+                    return err_ext!(FsError::file_expired(format!(
+                        "export root {} now resolves to inode {} (pinned {})",
+                        scope_path,
+                        root.id(),
+                        scope_id
+                    )));
+                }
+                (Some(scope_id), alias)
+            }
+            (scope_id, None) => (scope_id, None),
+            (None, Some(_)) => {
+                return err_ext!(FsError::invalid_argument(
+                    "export scope_path requires scope_id"
+                ))
+            }
+        };
+
+        // Rebuild and prove the live ancestry by id, then resolve the same path
+        // through the authoritative in-memory tree so the statuses (including
+        // directory child counts) come from the live nodes.
+        let canonical = fs_dir.resolve_live_inode_path(inode_id, MAX_EXPORT_CHAIN_DEPTH)?;
+        let inp = InodePath::resolve(fs_dir.root_ptr(), &canonical, &fs_dir.store)?;
+        let Some(target) = inp.get_last_inode() else {
+            return err_ext!(FsError::file_expired(format!(
+                "inode_id={} resolved to {} but the path is empty",
+                inode_id, canonical
+            )));
+        };
+        if target.id() != inode_id {
+            return err_ext!(FsError::file_expired(format!(
+                "inode_id={} resolved to inode {} through {}",
+                inode_id,
+                target.id(),
+                canonical
+            )));
+        }
+
+        let ids: Vec<i64> = inp.inodes.iter().map(|inode| inode.id()).collect();
+        let start = match scope_inode_id {
+            Some(scope_id) => match ids.iter().position(|id| *id == scope_id) {
+                Some(pos) => pos,
+                None => {
+                    return err_ext!(FsError::file_expired(format!(
+                        "inode_id={} is outside export scope inode {}",
+                        inode_id, scope_id
+                    )));
+                }
+            },
+            None => 0,
+        };
+
+        let mut chain = Vec::with_capacity(ids.len() - start);
+        let mut canonical_path = String::new();
+        for (idx, inode) in inp.inodes.iter().enumerate() {
+            let inode = inode.as_ref();
+            if idx == 0 {
+                canonical_path.push_str(PATH_SEPARATOR);
+            } else {
+                if canonical_path != PATH_SEPARATOR {
+                    canonical_path.push_str(PATH_SEPARATOR);
+                }
+                canonical_path.push_str(inode.name());
+            }
+            if idx < start {
+                continue;
+            }
+            let path = match &alias {
+                Some(alias) => alias.display_path(&canonical_path),
+                None => canonical_path.clone(),
+            };
+            chain.push(inode.to_file_status(&path)?);
+        }
+        Ok(chain)
+    }
+
     pub fn exists<T: AsRef<str>>(&self, path: T) -> FsResult<bool> {
         let fs_dir = self.fs_dir.read();
         let inp = self.resolve_path_raw(&fs_dir, path.as_ref())?;
@@ -2399,13 +2541,36 @@ impl MasterFilesystem {
     }
 
     pub fn get_block_locations<T: AsRef<str>>(&self, path: T) -> FsResult<FileBlocks> {
+        self.get_block_locations_by_id(path, None)
+    }
+
+    /// Block locations for reads, optionally pinned to the inode a file handle
+    /// names.
+    ///
+    /// Export reads resolve the handle to a path first, and a rename or a
+    /// create at the same name can land between that resolution and this call.
+    /// Passing `inode_id` makes the master hand back the blocks of *that* inode
+    /// (or fail when it is gone) instead of whatever currently occupies the
+    /// path.
+    pub fn get_block_locations_by_id<T: AsRef<str>>(
+        &self,
+        path: T,
+        inode_id: Option<i64>,
+    ) -> FsResult<FileBlocks> {
         let fs_dir = self.fs_dir.read();
         let path = path.as_ref();
-        let inp = self.resolve_path(&fs_dir, path)?;
-
-        let inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => return err_ext!(FsError::file_not_found(path)),
+        // `InodePath` owns the inodes it loaded from the store and `InodePtr` is
+        // a raw pointer into that owner, so the binding must outlive `inode`.
+        let path_inodes;
+        let inode = match inode_id {
+            Some(id) if id > 0 => self.resolve_file_inode_at(&fs_dir, path, Some(id))?,
+            _ => {
+                path_inodes = self.resolve_path(&fs_dir, path)?;
+                match path_inodes.get_last_inode() {
+                    Some(v) => v,
+                    None => return err_ext!(FsError::file_not_found(path)),
+                }
+            }
         };
         let file = inode.as_file_ref()?;
         let block_locs = self.get_block_locs(path, &fs_dir, file)?;
@@ -7671,6 +7836,307 @@ mod tests {
         let sync_fs_dir = fs.fs_dir();
         let fs_dir = sync_fs_dir.read();
         assert_eq!(fs_dir.get_inode_path(status.id).unwrap(), "/dir/new.log");
+    }
+
+    fn export_chain_paths(chain: &[FileStatus]) -> Vec<String> {
+        chain.iter().map(|status| status.path.clone()).collect()
+    }
+
+    fn assert_expired(err: &FsError) {
+        assert!(
+            matches!(err.kind(), ErrorKind::Expired),
+            "expected Expired (the export's stale verdict), got {:?}: {}",
+            err.kind(),
+            err
+        );
+        // The verdict must survive the RPC encode/decode the daemon answers with.
+        assert!(
+            matches!(FsError::decode(err.encode()).kind(), ErrorKind::Expired),
+            "Expired collapsed on the wire: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn resolve_export_inode_returns_the_chain_from_the_scope_root() {
+        let fs = test_fs("export-resolve-live-file");
+        let scope = fs.mkdir("/data", true).unwrap();
+        fs.mkdir("/data/projects", true).unwrap();
+        let file = fs.create("/data/projects/a.log", true).unwrap();
+
+        let chain = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap();
+
+        assert_eq!(
+            export_chain_paths(&chain),
+            vec!["/data", "/data/projects", "/data/projects/a.log"]
+        );
+        assert_eq!(chain[0].id, scope.id);
+        assert_eq!(chain[2].id, file.id);
+        assert_eq!(chain[2].name, "a.log");
+        assert!(chain[0].is_dir && chain[1].is_dir);
+        assert!(!chain[2].is_dir);
+    }
+
+    #[test]
+    fn resolve_export_inode_resolves_the_scope_inode_itself() {
+        let fs = test_fs("export-resolve-scope-self");
+        let scope = fs.mkdir("/data", true).unwrap();
+        fs.create("/data/f.log", true).unwrap();
+
+        let chain = fs
+            .resolve_export_inode(scope.id, Some(scope.id), Some("/data"))
+            .unwrap();
+
+        assert_eq!(export_chain_paths(&chain), vec!["/data"]);
+        assert_eq!(chain[0].id, scope.id);
+        assert!(chain[0].is_dir);
+    }
+
+    #[test]
+    fn resolve_export_inode_follows_a_cross_directory_rename() {
+        let fs = test_fs("export-resolve-rename");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let file = fs.create("/data/old.log", true).unwrap();
+        fs.mkdir("/data/sub", true).unwrap();
+        fs.rename("/data/old.log", "/data/sub/old.log", RenameFlags::empty())
+            .unwrap();
+
+        let chain = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap();
+
+        // The handle names the inode, so it follows the inode to its new path
+        // instead of echoing the path the handle was minted from.
+        assert_eq!(
+            export_chain_paths(&chain),
+            vec!["/data", "/data/sub", "/data/sub/old.log"]
+        );
+        assert_eq!(chain.last().unwrap().id, file.id);
+    }
+
+    #[test]
+    fn resolve_export_inode_returns_the_canonical_name_of_a_live_hard_link() {
+        let fs = test_fs("export-resolve-hardlink");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let file = fs.create("/data/a.log", true).unwrap();
+        fs.link("/data/a.log", "/data/b.log").unwrap();
+
+        let chain = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap();
+
+        assert_eq!(
+            export_chain_paths(&chain),
+            vec!["/data", "/data/a.log"],
+            "both names share one inode; the canonical edge is the recoverable one"
+        );
+        assert_eq!(chain.last().unwrap().nlink, 2);
+    }
+
+    #[test]
+    fn resolve_export_inode_rejects_an_inode_whose_canonical_edge_was_removed() {
+        // A surviving in-scope hard link keeps the inode alive, but the master
+        // does not repoint the canonical edge on unlink, so the chain cannot be
+        // proven. Rejecting is the conservative verdict: recovering through the
+        // alias needs its own reverse lookup and lands with hard-link recovery.
+        let fs = test_fs("export-resolve-hardlink-unlinked");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let file = fs.create("/data/a.log", true).unwrap();
+        fs.link("/data/a.log", "/data/b.log").unwrap();
+        fs.delete("/data/a.log", false).unwrap();
+        assert!(fs.exists("/data/b.log").unwrap());
+
+        let err = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap_err();
+        assert_expired(&err);
+    }
+
+    #[test]
+    fn resolve_export_inode_rejects_a_purged_inode() {
+        let fs = test_fs("export-resolve-purged");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let file = fs.create("/data/gone.log", true).unwrap();
+        fs.delete("/data/gone.log", false).unwrap();
+
+        let err = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap_err();
+        assert_file_not_found_roundtrip(&err);
+    }
+
+    #[test]
+    fn resolve_export_inode_rejects_a_path_recreated_with_a_new_inode() {
+        let fs = test_fs("export-resolve-recreated");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let old = fs.create("/data/f.log", true).unwrap();
+        fs.delete("/data/f.log", false).unwrap();
+        let new = fs.create("/data/f.log", true).unwrap();
+        assert_ne!(old.id, new.id, "a recreate must allocate a new inode");
+
+        let err = fs
+            .resolve_export_inode(old.id, Some(scope.id), Some("/data"))
+            .unwrap_err();
+        assert_file_not_found_roundtrip(&err);
+
+        // The new inode resolves, and only to itself.
+        let chain = fs
+            .resolve_export_inode(new.id, Some(scope.id), Some("/data"))
+            .unwrap();
+        assert_eq!(export_chain_paths(&chain), vec!["/data", "/data/f.log"]);
+        assert_eq!(chain.last().unwrap().id, new.id);
+    }
+
+    #[test]
+    fn resolve_export_inode_rejects_an_inode_trashed_outside_the_scope() {
+        let fs = test_fs_with_trash("export-resolve-trashed");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let file = fs.create("/data/f.log", true).unwrap();
+        let deleted = fs
+            .delete_with_mode("/data/f.log", false, DeleteMode::Default)
+            .unwrap();
+        assert!(deleted.trashed, "the recycle bin must hold the inode");
+
+        let err = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap_err();
+        assert_expired(&err);
+        assert!(
+            err.to_string().contains("outside export scope"),
+            "expected an out-of-scope verdict, got: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_export_inode_rejects_a_replaced_export_root() {
+        let fs = test_fs("export-resolve-replaced-root");
+        let old_scope = fs.mkdir("/data", true).unwrap();
+        fs.create("/data/f.log", true).unwrap();
+        fs.delete("/data", true).unwrap();
+        let new_scope = fs.mkdir("/data", true).unwrap();
+        let new_file = fs.create("/data/f.log", true).unwrap();
+        assert_ne!(old_scope.id, new_scope.id);
+
+        // A handle minted against the previous dataset must not resolve into the
+        // one that replaced it, even for an inode that exists in the new tree.
+        let err = fs
+            .resolve_export_inode(new_file.id, Some(old_scope.id), Some("/data"))
+            .unwrap_err();
+        assert_expired(&err);
+        assert!(
+            err.to_string().contains("now resolves to inode"),
+            "expected a dataset-replacement verdict, got: {err}"
+        );
+
+        // Nor may the old root resolve.
+        let err = fs
+            .resolve_export_inode(old_scope.id, Some(old_scope.id), Some("/data"))
+            .unwrap_err();
+        assert_expired(&err);
+    }
+
+    #[test]
+    fn resolve_export_inode_rejects_a_scope_path_that_no_longer_exists() {
+        let fs = test_fs("export-resolve-missing-scope");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let file = fs.create("/data/f.log", true).unwrap();
+
+        // Resolution stops at the deepest existing ancestor, so `/data` must not
+        // stand in for the pinned `/data/sub` just because it carries the pinned
+        // inode: the dataset is the path and the inode together.
+        let err = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data/sub"))
+            .unwrap_err();
+        assert_expired(&err);
+        assert!(err.to_string().contains("no longer exists"), "{err}");
+    }
+
+    #[test]
+    fn resolve_export_inode_rejects_a_sibling_that_shares_the_scope_prefix() {
+        let fs = test_fs("export-resolve-prefix-sibling");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let sibling = fs.create("/data2/f.log", true).unwrap();
+
+        // `/data2` is not under `/data`; a prefix comparison would wrongly admit it.
+        let err = fs
+            .resolve_export_inode(sibling.id, Some(scope.id), Some("/data"))
+            .unwrap_err();
+        assert_expired(&err);
+        assert!(err.to_string().contains("outside export scope"), "{err}");
+    }
+
+    #[test]
+    fn resolve_export_inode_rejects_malformed_ids() {
+        let fs = test_fs("export-resolve-malformed");
+        let scope = fs.mkdir("/data", true).unwrap();
+        fs.create("/data/f.log", true).unwrap();
+
+        for inode_id in [0, -7] {
+            let err = fs
+                .resolve_export_inode(inode_id, Some(scope.id), Some("/data"))
+                .unwrap_err();
+            assert_expired(&err);
+        }
+
+        let err = fs
+            .resolve_export_inode(scope.id, Some(0), Some("/data"))
+            .unwrap_err();
+        assert_expired(&err);
+
+        // Pinning a path without the inode it must resolve to is a caller bug.
+        let err = fs
+            .resolve_export_inode(scope.id, None, Some("/data"))
+            .unwrap_err();
+        assert!(
+            matches!(err.kind(), ErrorKind::InvalidArgument),
+            "expected InvalidArgument, got {:?}: {}",
+            err.kind(),
+            err
+        );
+
+        let err = fs
+            .resolve_export_inode(9_999_999, Some(scope.id), Some("/data"))
+            .unwrap_err();
+        assert_file_not_found_roundtrip(&err);
+    }
+
+    #[test]
+    fn resolve_export_inode_checks_ancestry_when_no_scope_path_is_pinned() {
+        let fs = test_fs("export-resolve-scope-id-only");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let inside = fs.create("/data/f.log", true).unwrap();
+        let outside = fs.create("/elsewhere/g.log", true).unwrap();
+
+        let chain = fs
+            .resolve_export_inode(inside.id, Some(scope.id), None)
+            .unwrap();
+        assert_eq!(export_chain_paths(&chain), vec!["/data", "/data/f.log"]);
+
+        let err = fs
+            .resolve_export_inode(outside.id, Some(scope.id), None)
+            .unwrap_err();
+        assert_expired(&err);
+    }
+
+    #[test]
+    fn get_block_locations_by_id_pins_the_inode_over_the_path() {
+        let fs = test_fs("export-blocks-by-id");
+        fs.create("/data/a.log", true).unwrap();
+        let other = fs.create("/data/b.log", true).unwrap();
+
+        // The path and the inode disagree; the pin must win, so a path renamed
+        // or replaced between resolution and open cannot redirect the read.
+        let blocks = fs
+            .get_block_locations_by_id("/data/a.log", Some(other.id))
+            .unwrap();
+        assert_eq!(blocks.status.id, other.id);
+
+        let err = fs
+            .get_block_locations_by_id("/data/a.log", Some(9_999_999))
+            .unwrap_err();
+        assert_file_not_found_roundtrip(&err);
     }
 
     #[test]

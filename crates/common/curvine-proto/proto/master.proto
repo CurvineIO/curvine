@@ -201,6 +201,34 @@ message GetFileStatusResponse {
     required FileStatusProto status = 1;
 }
 
+// Resolve a file handle's backend inode id back to the live namespace entry it
+// currently names inside one export scope.
+//
+// This exists for the NFS file-handle export profile (issue #782): when the
+// kernel decodes a file handle it holds only (fsid, nodeid, generation), and it
+// asks the daemon for `LOOKUP(nodeid, ".")` whenever its own inode cache is
+// cold. Reusing `GetFileStatus{path, inode_id}` cannot answer that: it echoes
+// the caller's path and never proves the inode still has a live edge.
+message ResolveInodeRequest {
+    // Backend (master) inode id the file handle names.
+    required int64 inode_id = 1;
+    // Backend inode id of the export root. The resolver fails with a stale
+    // verdict when the inode is no longer an ancestor-or-self of this root.
+    optional int64 scope_id = 2;
+    // Current path of the export root. Pins the dataset identity: when the
+    // path no longer resolves to `scope_id` the export was replaced and every
+    // handle minted against it is stale.
+    optional string scope_path = 3;
+}
+
+message ResolveInodeResponse {
+    // The live chain from the export root down to the resolved inode,
+    // inclusive; `status.path` is a client-usable (view-mapped) path. A
+    // resolver that cannot prove every edge of this chain returns an error
+    // instead of a partial chain.
+    repeated FileStatusProto chain = 1;
+}
+
 message ExistsRequest {
     required string path = 1;
 }
@@ -304,6 +332,10 @@ message CompleteFileResponse {
 // Get the block of the file.
 message GetBlockLocationsRequest {
     required string path = 1;
+    // Resolve the blocks of this inode instead of the path alone. Export reads
+    // (file-handle recovery) pass it so a path that was renamed or replaced
+    // between resolution and open can never redirect the read to another file.
+    optional int64 inode_id = 2;
 }
 
 message GetBlockLocationsResponse {

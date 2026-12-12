@@ -232,6 +232,95 @@ impl FsDir {
         Ok(format!("/{}", components.join("/")))
     }
 
+    /// Rebuild the current absolute path of an inode by walking parent links and
+    /// proving every edge is still the edge its parent directory stores.
+    ///
+    /// [`Self::get_inode_path`] trusts the parent links recorded on the inodes.
+    /// An unlink removes the parent's edge but leaves the child's own
+    /// `parent_id`/`name` pointing at the deleted entry, so a later rename or
+    /// create at that name can make the recorded path describe a *different*
+    /// inode. A file handle must never follow that: this variant reads the
+    /// parent's live edge for each step and fails instead of guessing.
+    ///
+    /// Errors distinguish the two export verdicts:
+    /// * `FsError::file_not_found` when an inode or ancestor no longer exists.
+    /// * `FsError::file_expired` when the chain cannot be proven — a dangling
+    ///   edge (unlinked, trashed out of scope or re-parented by a bind view),
+    ///   a cycle, or a chain longer than `max_depth`.
+    pub fn resolve_live_inode_path(&self, inode_id: i64, max_depth: usize) -> FsResult<String> {
+        if inode_id == ROOT_INODE_ID {
+            return Ok("/".to_string());
+        }
+
+        let mut current_id = inode_id;
+        let mut components = Vec::new();
+        let mut visited = HashSet::new();
+
+        for _ in 0..=max_depth {
+            if current_id == ROOT_INODE_ID {
+                components.reverse();
+                return Ok(format!("/{}", components.join("/")));
+            }
+
+            if !visited.insert(current_id) {
+                return err_ext!(FsError::file_expired(format!(
+                    "inode_id={} (cycle in parent chain)",
+                    inode_id
+                )));
+            }
+
+            let inode_view = match self.store.get_inode(current_id, None)? {
+                Some(inode_view) => inode_view,
+                None => {
+                    return err_ext!(FsError::file_not_found(format!(
+                        "inode_id={} (missing ancestor {})",
+                        inode_id, current_id
+                    )));
+                }
+            };
+
+            // `InodeView` carries the parent link in its payload, and a FileEntry
+            // placeholder is a link edge rather than a node with ancestry.
+            let parent_id = match &inode_view {
+                Dir(dir) => dir.parent_id(),
+                File(file) => file.parent_id(),
+                FileEntry(_) => {
+                    return err_ext!(FsError::file_expired(format!(
+                        "inode_id={} (unexpected FileEntry '{}')",
+                        inode_id,
+                        inode_view.name()
+                    )))
+                }
+            };
+            if parent_id <= 0 {
+                return err_ext!(FsError::file_expired(format!(
+                    "inode_id={} (no live parent edge)",
+                    inode_id
+                )));
+            }
+
+            // Proof that the parent still names this inode: a hard link that was
+            // never removed satisfies it under its own name, and an unlinked
+            // canonical name does not.
+            if self.store.get_child_id(parent_id, inode_view.name())? != Some(current_id) {
+                return err_ext!(FsError::file_expired(format!(
+                    "inode_id={} (edge {}/{} no longer names it)",
+                    inode_id,
+                    parent_id,
+                    inode_view.name()
+                )));
+            }
+
+            components.push(inode_view.name().to_string());
+            current_id = parent_id;
+        }
+
+        err_ext!(FsError::file_expired(format!(
+            "inode_id={} (ancestor chain exceeds {} levels)",
+            inode_id, max_depth
+        )))
+    }
+
     pub fn update_op_id(&self, op_id: u64) {
         if op_id > self.op_id.get() {
             self.op_id.set(op_id);
