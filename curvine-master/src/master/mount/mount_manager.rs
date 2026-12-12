@@ -76,6 +76,26 @@ impl MountManager {
         }
 
         let path = Path::from_str(&mount.ufs_path)?;
+
+        // The data endpoint is only honoured by the S3 adapter, so a mount on any other scheme
+        // must not carry it: the reads would silently stay on the primary endpoint. Validation
+        // also catches a typo in the group itself.
+        let data_endpoint = curvine_ufs_api::DataEndpoint::from_properties(&mount.properties)
+            .map_err(|err| {
+                FsError::common(format!(
+                    "Invalid data endpoint configuration for {}: {}",
+                    mount.ufs_path, err
+                ))
+            })?;
+        if data_endpoint.is_some() && !matches!(path.scheme(), Some("s3" | "s3a")) {
+            return err_box!(
+                "{} is only supported for s3:// and s3a:// mounts; {} is a {}:// mount",
+                curvine_ufs_api::URL,
+                mount.ufs_path,
+                path.scheme().unwrap_or("unknown")
+            );
+        }
+
         if !matches!(path.scheme(), Some("s3" | "s3a")) {
             return Ok(());
         }
@@ -130,6 +150,19 @@ impl MountManager {
         Self::normalize_mount_config(mount, self.master_fs.conf.s3_allow_env_credentials)
     }
 
+    /// A new mount has no stored properties to delete from, so a create that names some is a
+    /// caller passing the wrong mode. Every transport reaches [`Self::add_mount`], which applies
+    /// this; the web route calls it first to answer HTTP 400.
+    pub(crate) fn check_create_removals(remove_properties: &[String]) -> FsResult<()> {
+        if remove_properties.is_empty() {
+            return Ok(());
+        }
+        Err(FsError::invalid_argument(
+            "remove_properties requires update=true: a new mount has no stored properties to \
+             remove",
+        ))
+    }
+
     /// same baseuri of ufs can only mount once
     ///
     /// ufs_uri maybe scheme://authority/xxxx/yyy,
@@ -141,6 +174,7 @@ impl MountManager {
         ufs_path: &str,
         mnt_opt: &MountOptions,
     ) -> FsResult<()> {
+        Self::check_create_removals(&mnt_opt.remove_properties)?;
         // The mount table keys on the exact stored string (`mountpath2id`, the
         // `is_mount_root` delete guard, and the umount lookup all compare it),
         // so every mount enters storage canonicalized, whatever the caller
@@ -603,5 +637,42 @@ mod tests {
         let mut info = mount_info(WriteType::CacheMode, AccessMode::ReadOnly, false);
 
         MountManager::normalize_mount_config(&mut info, false).unwrap();
+    }
+
+    // The data endpoint group is validated when a mount is created or updated, so a header HTTP
+    // cannot carry is refused here instead of failing every read of the stored mount.
+    #[test]
+    fn normalize_mount_config_rejects_an_invalid_data_endpoint_header() {
+        let props = [
+            ("s3.endpoint_url", "http://s3.example.com"),
+            ("s3.region_name", "cn-test-1"),
+            ("s3.credentials.access", "access-key"),
+            ("s3.credentials.secret", "secret-key"),
+            ("ufs.data_endpoint", "https://cdn.example.com"),
+        ];
+
+        let mut valid = s3_mount_info(&props);
+        valid.properties.insert(
+            "ufs.data_endpoint.header.x-cache-tag".to_string(),
+            "datasets".to_string(),
+        );
+        MountManager::normalize_mount_config(&mut valid, false).unwrap();
+
+        let mut bad_name = s3_mount_info(&props);
+        bad_name.properties.insert(
+            "ufs.data_endpoint.header.bad name".to_string(),
+            "v".to_string(),
+        );
+        let err = MountManager::normalize_mount_config(&mut bad_name, false).unwrap_err();
+        assert!(err.to_string().contains("valid HTTP header"), "{err}");
+
+        let mut bad_value = s3_mount_info(&props);
+        bad_value.properties.insert(
+            "ufs.data_endpoint.header.authorization".to_string(),
+            "secret\r\nx-injected: 1".to_string(),
+        );
+        let err = MountManager::normalize_mount_config(&mut bad_value, false).unwrap_err();
+        assert!(err.to_string().contains("valid HTTP header value"), "{err}");
+        assert!(!err.to_string().contains("secret"), "{err}");
     }
 }
