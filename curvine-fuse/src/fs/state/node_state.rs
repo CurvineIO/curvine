@@ -3280,6 +3280,129 @@ mod test {
         (ino, status)
     }
 
+    /// Same eviction as [`cached_then_forgotten_file`], for a directory handle.
+    /// The kernel reconnects a directory with `LOOKUP(nodeid, "..")`, so the
+    /// directory case is the `..` twin of the file case.
+    fn cached_then_forgotten_dir(state: &NodeState, name: &str, id: i64) -> u64 {
+        let mut status = FileStatus::with_name(id, name.to_string(), true);
+        status.path = format!("/{}", name);
+        let ino = {
+            let mut tree = state.dir_write();
+            let ino = tree.lookup(FUSE_ROOT_ID, name, status, true).unwrap().ino;
+            tree.forget(ino, 1).unwrap();
+            tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+            ino
+        };
+        state.clear().unwrap();
+        assert!(state.get_path(ino).is_err(), "ancestor must be evicted");
+        ino
+    }
+
+    /// Export-relevant cache settings: the meta-cache gates `.` lookups and the
+    /// metrics singleton is irrelevant here.
+    fn export_meta_cache_conf() -> ClusterConf {
+        let mut conf = ClusterConf::default();
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        conf
+    }
+
+    /// The baseline the recovery cases are compared against: a live inode still
+    /// has its dcache entry, so `.` resolves without any reconstruction.
+    #[test]
+    fn export_dot_lookup_of_a_live_file_returns_the_same_inode() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_meta_cache_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut status = FileStatus::with_name(420, "live.log".to_string(), false);
+                status.path = "/live.log".to_string();
+                let mut tree = state.dir_write();
+                tree.lookup(FUSE_ROOT_ID, "live.log", status, true)
+                    .unwrap()
+                    .ino
+            };
+
+            let attr = state.fs_lookup(ino, crate::FUSE_CURRENT_DIR).await.unwrap();
+            assert_eq!(attr.ino, ino);
+        });
+    }
+
+    /// The kernel decodes a file handle with `LOOKUP(nodeid, ".")` whenever its
+    /// own inode cache is cold, and an NFS export asks for it again on every
+    /// request. A node the daemon has forgotten must therefore be rehydrated
+    /// from the backend; today `.` reports ENOENT, which `exportfs` maps to a
+    /// stale handle (#782 T0). This is the regression case the rehydration work
+    /// has to flip.
+    #[test]
+    fn export_dot_lookup_of_a_forgotten_inode_returns_enoent() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_meta_cache_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            let (ino, _) = cached_then_forgotten_file(&state, "forgotten", 421);
+
+            let error = state
+                .fs_lookup(ino, crate::FUSE_CURRENT_DIR)
+                .await
+                .unwrap_err();
+            assert_eq!(error.errno(), libc::ENOENT);
+        });
+    }
+
+    /// The idle-TTL route into the same state: the kernel never sent FORGET, the
+    /// dcache simply aged the entry out. Recovery must not depend on how the
+    /// node was dropped.
+    #[test]
+    fn export_dot_lookup_of_a_ttl_evicted_inode_returns_enoent() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_meta_cache_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut status = FileStatus::with_name(422, "idle.log".to_string(), false);
+                status.path = "/idle.log".to_string();
+                let mut tree = state.dir_write();
+                // No lookup reference: only the TTL decides this entry's fate.
+                let ino = tree
+                    .lookup(FUSE_ROOT_ID, "idle.log", status, false)
+                    .unwrap()
+                    .ino;
+                tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+                ino
+            };
+            let stats = state.clear().unwrap();
+            assert_eq!(stats.evicted, 1, "the idle entry must age out");
+
+            let error = state
+                .fs_lookup(ino, crate::FUSE_CURRENT_DIR)
+                .await
+                .unwrap_err();
+            assert_eq!(error.errno(), libc::ENOENT);
+        });
+    }
+
+    /// Directory reconnection uses `..`, and it starts from the cached inode the
+    /// same way `.` does, so a forgotten directory is unreachable too.
+    #[test]
+    fn export_dotdot_lookup_of_a_forgotten_directory_returns_enoent() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_meta_cache_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            let ino = cached_then_forgotten_dir(&state, "gone", 423);
+
+            let error = state
+                .fs_lookup(ino, crate::FUSE_PARENT_DIR)
+                .await
+                .unwrap_err();
+            assert_eq!(error.errno(), libc::ENOENT);
+        });
+    }
+
     #[test]
     fn release_without_dcache_path_still_releases_handle() {
         let rt = Arc::new(AsyncRuntime::single());

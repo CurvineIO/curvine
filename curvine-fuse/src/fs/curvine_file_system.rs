@@ -2776,6 +2776,122 @@ mod tests {
         }
     }
 
+    /// Build a minimal header for one nodeid. Permission checks read uid/gid and
+    /// the target nodeid only.
+    fn hdr_for(nodeid: u64, uid: u32, gid: u32) -> fuse_in_header {
+        fuse_in_header {
+            nodeid,
+            ..hdr(uid, gid, 0)
+        }
+    }
+
+    /// Permission checking on, metrics singleton off: what the export cases need.
+    fn export_permission_conf() -> curvine_config::ClusterConf {
+        let mut conf = curvine_config::ClusterConf::default();
+        conf.fuse.check_permission = true;
+        conf.fuse.metrics_enabled = false;
+        conf
+    }
+
+    /// `LOOKUP(nodeid, ".")` is how the kernel decodes a cold file handle, and
+    /// `nfsd` does that per NFS request. `lookup` checks search permission on the
+    /// target itself before it can rehydrate anything, so a readable file
+    /// without an execute bit is unrecoverable for every caller, owner included
+    /// (#782 T0). The check belongs on the resolved object once `.` rehydrates.
+    #[test]
+    fn export_dot_lookup_on_a_readable_file_is_denied_by_the_execute_gate() {
+        use super::CurvineFileSystem;
+        use crate::fs::operator::Lookup;
+        use crate::fs::FileSystem;
+        use crate::FUSE_ROOT_ID;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::ffi::OsStr;
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = CurvineFileSystem::new(export_permission_conf(), rt.clone()).unwrap();
+            let mut status = FileStatus::with_name(2, "data.log".to_string(), false);
+            status.path = "/data.log".to_string();
+            status.mode = 0o644;
+            status.owner = "1001".to_string();
+            status.group = "1001".to_string();
+            let ino = {
+                let mut tree = fs.state().dir_write();
+                tree.lookup(FUSE_ROOT_ID, "data.log", status, true)
+                    .unwrap()
+                    .ino
+            };
+
+            // The owner reads/writes but does not search; everyone else only
+            // reads. Neither has X, and both are refused.
+            for uid in [1001_u32, 2002] {
+                let header = hdr_for(ino, uid, uid);
+                let err = FileSystem::lookup(
+                    &fs,
+                    Lookup {
+                        header: &header,
+                        name: OsStr::new(crate::FUSE_CURRENT_DIR),
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.errno(),
+                    libc::EACCES,
+                    "uid {uid} must be refused by the execute gate, not by recovery"
+                );
+            }
+        });
+    }
+
+    /// The gate stats the incoming nodeid before `resolve_dot` runs, so a node
+    /// the daemon has forgotten fails there with ENOENT and never reaches the
+    /// rehydration path (#782 T0).
+    #[test]
+    fn export_dot_lookup_of_a_forgotten_inode_fails_at_the_permission_gate() {
+        use super::CurvineFileSystem;
+        use crate::fs::operator::Lookup;
+        use crate::fs::FileSystem;
+        use crate::FUSE_ROOT_ID;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::ffi::OsStr;
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = CurvineFileSystem::new(export_permission_conf(), rt.clone()).unwrap();
+            let mut status = FileStatus::with_name(2, "gone.log".to_string(), false);
+            status.path = "/gone.log".to_string();
+            status.mode = 0o755;
+            status.owner = "1001".to_string();
+            status.group = "1001".to_string();
+            let ino = {
+                let mut tree = fs.state().dir_write();
+                let ino = tree
+                    .lookup(FUSE_ROOT_ID, "gone.log", status, true)
+                    .unwrap()
+                    .ino;
+                tree.forget(ino, 1).unwrap();
+                tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+                ino
+            };
+            fs.state().clear().unwrap();
+
+            let header = hdr_for(ino, 1001, 1001);
+            let err = FileSystem::lookup(
+                &fs,
+                Lookup {
+                    header: &header,
+                    name: OsStr::new(crate::FUSE_CURRENT_DIR),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.errno(), libc::ENOENT);
+        });
+    }
+
     #[test]
     fn statfs_block_counts_normalize_invalid_values() {
         use super::CurvineFileSystem;
