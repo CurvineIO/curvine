@@ -224,6 +224,7 @@ async fn marked_file_blocks(conf: &ClusterConf, index: usize, path: &Path) -> Op
         RpcCode::GetBlockLocations,
         GetBlockLocationsRequest {
             path: path.encode(),
+            inode_id: None,
         },
         true,
     )
@@ -449,7 +450,8 @@ fn run_cluster(mirror_reports: bool) {
                     follower_index,
                     RpcCode::GetBlockLocations,
                     GetBlockLocationsRequest {
-                        path: path.encode()
+                        path: path.encode(),
+                        inode_id: None
                     },
                     true
                 )
@@ -707,6 +709,7 @@ fn run_cluster(mirror_reports: bool) {
                     RpcCode::GetBlockLocations,
                     GetBlockLocationsRequest {
                         path: path.encode(),
+                        inode_id: None,
                     },
                     false,
                 )
@@ -818,6 +821,7 @@ fn run_cluster(mirror_reports: bool) {
                     RpcCode::GetBlockLocations,
                     GetBlockLocationsRequest {
                         path: path.encode(),
+                        inode_id: None,
                     },
                     false,
                 )
