@@ -739,6 +739,11 @@ impl FsDir {
                 let x_attr = new_inode.x_attr_mut()?;
                 x_attr.remove(trash::TRASH_XATTR_ORIGIN);
                 x_attr.remove(trash::TRASH_XATTR_DELETE_MS);
+                // Leaving the trash re-enters the TTL index, and the deadline
+                // derives from `mtime + ttl_ms`: keeping the pre-trash mtime
+                // can leave it already past due, so the next cleanup would
+                // delete the just-restored file with SkipTrash.
+                new_inode.update_mtime(mtime);
             }
         }
 
