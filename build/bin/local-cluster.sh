@@ -66,7 +66,7 @@ check_service_status() {
     
     if [ -f "$pid_file" ]; then
         local pid=$(cat "$pid_file")
-        if kill -0 "$pid" > /dev/null 2>&1; then
+        if pid_is_service "$service" "$pid"; then
             echo "$service is running (PID: $pid)"
             return 0
         else
@@ -126,7 +126,7 @@ wait_service_ready() {
     while [ $elapsed -lt $timeout ]; do
         if [ -f "$pid_file" ]; then
             local pid=$(cat "$pid_file")
-            if ! kill -0 "$pid" > /dev/null 2>&1; then
+            if ! pid_is_service "$service" "$pid"; then
                 print_error "$service exited before RPC port $port became ready"
                 tail -80 "$LOG_DIR/${service}.out" 2>/dev/null || true
                 return 1
@@ -255,9 +255,11 @@ start_all() {
     for service in $(active_services); do
         if [ -f "$LOG_DIR/${service}.pid" ]; then
             local pid=$(cat "$LOG_DIR/${service}.pid")
-            if kill -0 "$pid" > /dev/null 2>&1; then
+            if pid_is_service "$service" "$pid"; then
                 print_warn "$service is already running (PID: $pid)"
                 running=true
+            else
+                print_warn "$LOG_DIR/${service}.pid does not name a running $service process (PID: $pid); ignoring it"
             fi
         fi
     done
@@ -307,12 +309,12 @@ service_process_name() {
     esac
 }
 
-# Whether the PID recorded for a service may be SIGKILLed. It must be an
-# integer above 1 (`kill -9 0` signals our own process group, `kill -9 -1`
-# every process we own), it must be alive, and when ps is available it must
-# still run the service's binary: a pid file left from before a reboot or a
-# container restart can name a reused PID. Without ps (minimal images) the
-# name check is skipped.
+# Whether the PID recorded for a service may be treated as a live instance of
+# it. It must be an integer above 1 (`kill -0 0` signals our own process group,
+# `kill -0 -1` every process we own), it must be alive, and when ps is
+# available it must still run the service's binary: a pid file left from before
+# a reboot or a container restart can name a reused PID. Without ps (minimal
+# images) the name check is skipped.
 pid_is_service() {
     local service=$1 pid=$2 expected comm
     case "$pid" in
@@ -348,7 +350,7 @@ stop_all() {
     for service in "${services[@]}"; do
         if [ -f "$LOG_DIR/${service}.pid" ]; then
             local pid=$(cat "$LOG_DIR/${service}.pid")
-            if kill -0 "$pid" > /dev/null 2>&1; then
+            if pid_is_service "$service" "$pid"; then
                 print_warn "$service is still running (PID: $pid)"
                 still_running=true
             fi
