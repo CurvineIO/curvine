@@ -307,28 +307,32 @@ impl JournalSystem {
         .with_applied_term(applied_term.clone());
         let parts = Self::build_fs_parts(conf, rt.clone(), master_monitor.clone())?;
 
+        let journal_loader = JournalLoader::new(
+            rt.clone(),
+            parts.fs_dir.clone(),
+            parts.mount_manager.clone(),
+            &conf.journal,
+            conf,
+            log_store.clone(),
+            parts.journal_writer.clone(),
+            follower_readiness,
+            term,
+            applied_term,
+        )?;
+        let mut fs = parts.fs;
+        fs.ufs_replay = Some(journal_loader.ufs_loader().control().clone());
+
         let raft_journal = MetaRaftJournal::new(
             rt.clone(),
-            log_store.clone(),
-            JournalLoader::new(
-                rt.clone(),
-                parts.fs_dir.clone(),
-                parts.mount_manager.clone(),
-                &conf.journal,
-                conf,
-                log_store,
-                parts.journal_writer.clone(),
-                follower_readiness,
-                term,
-                applied_term,
-            )?,
+            log_store,
+            journal_loader,
             conf.journal.clone(),
             role_monitor,
         );
 
         let js = Self::new(
             rt,
-            parts.fs,
+            fs,
             parts.worker_manager,
             raft_journal,
             master_monitor,

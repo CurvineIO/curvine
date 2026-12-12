@@ -33,7 +33,9 @@ use curvine_proto::{
     EmptyTrashRequest, EmptyTrashResponse, GetFilesystemInfoRequest, ListTrashRequest,
     ListTrashResponse, MkdirOptsProto, MkdirRequest, MountRequest, OpenFileRequest,
     OpenFileResponse, RenameRequest, RestoreTrashRequest, RestoreTrashResponse,
-    WorkerHeartbeatRequest, WorkerHeartbeatResponse,
+    UfsReplaySkipRequest, UfsReplaySkipResponse, UfsReplayStatusRequest, UfsReplayStatusResponse,
+    UfsReplayUnskipRequest, UfsReplayUnskipResponse, WorkerHeartbeatRequest,
+    WorkerHeartbeatResponse,
 };
 use curvine_raft::conf::JournalConf;
 use curvine_raft::raft::storage::{AppStorage, ApplyMsg};
@@ -57,6 +59,7 @@ use curvine_server::master::replication::master_replication_manager::MasterRepli
 use curvine_server::master::{Master, MasterHandler, RpcContext};
 use prost::Message as ProtoMessage;
 use raft::eraftpb::Entry;
+use raft::StateRole;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -254,6 +257,15 @@ fn new_handler_with_role(
     configure: impl FnOnce(&mut ClusterConf),
     active: bool,
 ) -> MasterHandler {
+    new_handler_and_journal(test_name, configure, active).0
+}
+
+// Also hands out the journal system, for tests that feed the raft log.
+fn new_handler_and_journal(
+    test_name: &str,
+    configure: impl FnOnce(&mut ClusterConf),
+    active: bool,
+) -> (MasterHandler, JournalSystem) {
     Master::init_test_metrics();
 
     let test_id = Utils::rand_str(8);
@@ -283,7 +295,7 @@ fn new_handler_with_role(
         MasterReplicationManager::new(&fs, &conf, &rt, &journal_system.worker_manager())
             .expect("test master replication manager should initialize");
     let control_rpc_executor = Arc::new(GroupExecutor::new("master-handler-test", 1, 16));
-    MasterHandler::new(
+    let handler = MasterHandler::new(
         &conf,
         fs,
         retry_cache,
@@ -293,7 +305,8 @@ fn new_handler_with_role(
         replication_manager,
         rt,
         Master::get_metrics().expect("test master metrics should initialize"),
-    )
+    );
+    (handler, journal_system)
 }
 
 #[cfg(feature = "fault-injection")]
@@ -2796,6 +2809,172 @@ fn create_leader_snapshot_rpc_is_rejected_on_a_standby_master() -> CommonResult<
         "unexpected error: {}",
         rep.to_error_msg()
     );
+
+    Ok(())
+}
+
+#[test]
+fn ufs_replay_status_rpc_is_dispatched() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let handler = new_handler_with_active_master("ufs-replay-status", |_| {});
+
+    let msg = Builder::new_rpc(RpcCode::UfsReplayStatus)
+        .proto_header(UfsReplayStatusRequest {})
+        .build();
+    let rep = handler.handle(&msg)?;
+    assert!(rep.is_success(), "{}", rep.to_error_msg());
+
+    // Read the way the client does, which also refuses a response that leaves
+    // out a field the master must always set.
+    let rep: UfsReplayStatusResponse = rep.parse_header()?;
+    let status = ProtoUtils::ufs_replay_status_from_pb(rep.status)?;
+    assert_eq!(status.applied, 0);
+    assert_eq!(status.ufs_applied, 0);
+    assert!(status.skip_indexes.is_empty());
+    assert!(status.failing.is_none());
+
+    Ok(())
+}
+
+#[test]
+fn ufs_replay_skip_rpc_is_dispatched_and_validates_the_request() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let handler = new_handler_with_active_master("ufs-replay-skip", |_| {});
+
+    // The index list is `repeated`, so it can arrive empty. The replayer
+    // refuses that as an invalid argument, which also proves the code reached
+    // it instead of the unsupported-operation fallback.
+    let skip = Builder::new_rpc(RpcCode::UfsReplaySkip)
+        .proto_header(UfsReplaySkipRequest {
+            indexes: vec![],
+            force: None,
+        })
+        .build();
+    let unskip = Builder::new_rpc(RpcCode::UfsReplayUnskip)
+        .proto_header(UfsReplayUnskipRequest { indexes: vec![] })
+        .build();
+    for msg in [skip, unskip] {
+        let rep = handler.handle(&msg)?;
+
+        assert!(!rep.is_success());
+        let err = rep.check_error_ext::<FsError>().unwrap_err();
+        assert!(
+            matches!(err, FsError::InvalidArgument(_)),
+            "unexpected error: {:?}",
+            err
+        );
+        assert!(
+            err.to_string().contains("no journal index given"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ufs_replay_skip_rpc_guards_registers_and_withdraws_an_owed_index() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (handler, js) = new_handler_and_journal("ufs-replay-skip-owed", |_| {}, true);
+    let loader = js.journal_loader();
+
+    // One committed entry stays owed, (ufs_applied, applied] = (0, 1]: the
+    // background replayer is retired first, or it would consume the entry.
+    loader.ufs_loader().stop();
+    js.append_committed_entry_for_test(Entry {
+        index: 1,
+        term: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    AsyncRuntime::single()
+        .block_on(loader.role_change(StateRole::Leader))
+        .unwrap();
+
+    let skip = |force: Option<bool>| {
+        let msg = Builder::new_rpc(RpcCode::UfsReplaySkip)
+            .proto_header(UfsReplaySkipRequest {
+                indexes: vec![1],
+                force,
+            })
+            .build();
+        handler.handle(&msg)
+    };
+
+    // A client that predates `force` does not send it. It gets the guarded
+    // skip: entry 1 is owed, but the replayer is not failing on it.
+    for unforced in [None, Some(false)] {
+        let rep = skip(unforced)?;
+        assert!(!rep.is_success());
+        let err = rep.check_error_ext::<FsError>().unwrap_err();
+        assert!(
+            matches!(err, FsError::InvalidArgument(_)),
+            "unexpected error: {:?}",
+            err
+        );
+        assert!(
+            err.to_string().contains("not failing on any entry"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    let rep = skip(Some(true))?;
+    assert!(rep.is_success(), "{}", rep.to_error_msg());
+    let rep: UfsReplaySkipResponse = rep.parse_header()?;
+    let result = ProtoUtils::ufs_replay_skip_result_from_pb(rep)?;
+    assert!(result.status.is_leader);
+    assert_eq!(result.status.applied, 1);
+    assert_eq!(result.status.ufs_applied, 0);
+    assert_eq!(result.status.skip_indexes, vec![1]);
+    // The named entry is described: this one owes the UFS nothing.
+    assert_eq!(result.entries.len(), 1);
+    assert_eq!(result.entries[0].index, 1);
+    assert!(result.entries[0].ops.is_empty());
+    assert_eq!(result.entries[0].error, None);
+
+    let msg = Builder::new_rpc(RpcCode::UfsReplayUnskip)
+        .proto_header(UfsReplayUnskipRequest {
+            indexes: vec![1, 9],
+        })
+        .build();
+    let rep = handler.handle(&msg)?;
+    assert!(rep.is_success(), "{}", rep.to_error_msg());
+    let rep: UfsReplayUnskipResponse = rep.parse_header()?;
+    let result = ProtoUtils::ufs_replay_unskip_result_from_pb(rep)?;
+    assert_eq!(result.withdrawn, vec![1]);
+    assert_eq!(result.not_registered, vec![9]);
+    assert!(result.status.skip_indexes.is_empty());
+    assert_eq!(result.status.ufs_applied, 0);
+
+    Ok(())
+}
+
+#[test]
+fn ufs_replay_skip_and_unskip_rpcs_are_rejected_on_a_standby_master() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let handler = new_standby_handler("ufs-replay-skip-standby");
+
+    let skip = Builder::new_rpc(RpcCode::UfsReplaySkip)
+        .proto_header(UfsReplaySkipRequest {
+            indexes: vec![1],
+            force: Some(true),
+        })
+        .build();
+    let unskip = Builder::new_rpc(RpcCode::UfsReplayUnskip)
+        .proto_header(UfsReplayUnskipRequest { indexes: vec![1] })
+        .build();
+    for msg in [skip, unskip] {
+        let rep = handler.handle(&msg)?;
+
+        assert!(!rep.is_success());
+        assert!(
+            rep.to_error_msg().contains("Not a leader master"),
+            "unexpected error: {}",
+            rep.to_error_msg()
+        );
+    }
 
     Ok(())
 }
