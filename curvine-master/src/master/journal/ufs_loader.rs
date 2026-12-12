@@ -95,6 +95,46 @@ struct FailingEntry {
     ops: Vec<UfsReplayOp>,
 }
 
+/// How long `replay_one` has been retrying its entry, and the stall it has
+/// already announced for that streak.
+///
+/// One value, because the two must restart together. A withdrawn registration
+/// restarts the clock (the entry was not being retried under the
+/// registration), and the stall announced for the streak that just ended must
+/// not silence the one the next streak earns: with a standalone flag the gauge
+/// would flip to stalled again while the log stayed quiet about an incident
+/// that reopened.
+#[derive(Default)]
+struct FailingStreak {
+    since: Option<Instant>,
+    /// The `since` whose stall was announced. Keyed by the streak so an
+    /// announcement cannot outlive it, even if only the clock is reset.
+    announced: Option<Instant>,
+}
+
+impl FailingStreak {
+    /// The instant the current streak started.
+    fn failed_at(&mut self, now: Instant) -> Instant {
+        *self.since.get_or_insert(now)
+    }
+
+    /// The entry is owed again after a withdrawn registration: the clock and
+    /// the announcement both start over.
+    fn withdrew(&mut self) {
+        *self = Self::default();
+    }
+
+    /// True the first time a streak that has been failing for `elapsed` is
+    /// announced as long-running.
+    fn announce(&mut self, since: Instant, elapsed: Duration) -> bool {
+        if elapsed < STALL_AFTER || self.announced == Some(since) {
+            return false;
+        }
+        self.announced = Some(since);
+        true
+    }
+}
+
 #[derive(Default)]
 struct ReplayState {
     skips: BTreeSet<u64>,
@@ -837,8 +877,7 @@ impl UfsLoader {
 
     /// Apply one raft entry's UFS effects.
     async fn replay_one(&self, entry: &Entry) -> Step {
-        let mut failing_since: Option<Instant> = None;
-        let mut stall_logged = false;
+        let mut streak = FailingStreak::default();
 
         loop {
             if !self.is_leader.load(Ordering::Acquire) {
@@ -859,9 +898,10 @@ impl UfsLoader {
                     // retried while the registration stood, so counting that
                     // time would report the first failure after a withdrawal as
                     // long-running (and raise `stalled`) although it just
-                    // resumed.
+                    // resumed. The announced stall restarts with it, or a
+                    // second stall on this entry would only show on the gauge.
                     Ok(Skip::Withdrawn) => {
-                        failing_since = None;
+                        streak.withdrew();
                         continue;
                     }
                     Err(e) => Err(e),
@@ -891,22 +931,20 @@ impl UfsLoader {
                     self.note_replay_failure();
                     let _ = self.owed_range();
 
-                    let since = *failing_since.get_or_insert_with(Instant::now);
+                    let since = streak.failed_at(Instant::now());
                     self.control
                         .record_failure(entry.index, since, e.to_string(), || {
                             self.control.describe_entry(entry).unwrap_or_default()
                         });
-                    if since.elapsed() >= STALL_AFTER {
+                    let elapsed = since.elapsed();
+                    if elapsed >= STALL_AFTER {
                         self.set_stalled(true);
-                        if !stall_logged {
-                            stall_logged = true;
+                        if streak.announce(since, elapsed) {
                             error!(
                                 "ufs replay: entry {} has been failing for {:?}, the UFS \
                                  backlog cannot drain and journal compaction stays pinned at \
                                  ufs_applied: {}",
-                                entry.index,
-                                since.elapsed(),
-                                e
+                                entry.index, elapsed, e
                             );
                         }
                     }
@@ -2039,6 +2077,44 @@ mod tests {
         assert!(matches!(env.rt.block_on(task).unwrap(), Step::Stop));
         env.shutdown();
         Ok(())
+    }
+
+    // A withdrawal restarts the entry's attempts, and the stall announced for
+    // the streak that just ended must not silence the one the next streak
+    // earns: with a standalone "already logged" flag the gauge would flip back
+    // to stalled while the log stayed quiet.
+    #[test]
+    fn a_restarted_failing_streak_announces_its_stall_again() {
+        let mut streak = FailingStreak::default();
+        let first = Instant::now();
+
+        let since = streak.failed_at(first);
+        assert_eq!(since, first, "the first failure starts the clock");
+        assert!(
+            !streak.announce(since, STALL_AFTER / 2),
+            "a fresh failure is not long-running yet"
+        );
+        assert!(
+            streak.announce(since, STALL_AFTER),
+            "the stall is announced"
+        );
+        assert!(
+            !streak.announce(since, STALL_AFTER * 2),
+            "one announcement per streak, however long it lasts"
+        );
+
+        streak.withdrew();
+        let second = first + Duration::from_millis(1);
+        assert_eq!(
+            streak.failed_at(second),
+            second,
+            "a withdrawal restarts the clock instead of keeping the old start"
+        );
+        assert!(
+            streak.announce(second, STALL_AFTER),
+            "the stall of the streak after a withdrawal is announced again"
+        );
+        assert!(!streak.announce(second, STALL_AFTER));
     }
 
     // Consuming a registration and moving the watermark are one step for a
