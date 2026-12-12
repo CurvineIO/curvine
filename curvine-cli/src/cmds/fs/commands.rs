@@ -246,7 +246,7 @@ pub enum FsSubCommand {
     Chmod {
         #[clap(
             allow_hyphen_values = true,
-            help = "Permissions to set: octal (755, 0755, 0o755) or symbolic \
+            help = "Permissions to set: octal, at most 7777 (755, 0755, 0o755) or symbolic \
                     [ugoa]*[+-=][rwx]*, comma-separated (u+x, go-w, a=r,u+w)"
         )]
         mode: String,

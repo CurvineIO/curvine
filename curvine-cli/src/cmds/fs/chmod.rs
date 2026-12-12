@@ -9,7 +9,7 @@ pub enum ChmodCommand {
     Chmod {
         #[clap(
             allow_hyphen_values = true,
-            help = "Permissions to set: octal (755, 0755, 0o755) or symbolic \
+            help = "Permissions to set: octal, at most 7777 (755, 0755, 0o755) or symbolic \
                     [ugoa]*[+-=][rwx]*, comma-separated (u+x, go-w, a=r,u+w)"
         )]
         mode: String,
@@ -175,11 +175,9 @@ impl Mode {
         if !s.is_empty() && s.bytes().all(|b| matches!(b, b'0'..=b'7')) {
             return match u32::from_str_radix(s, 8) {
                 Ok(m) if m <= 0o7777 => Ok(Mode::Octal(m)),
-                _ => Err(format!(
-                    "Invalid mode '{}': an octal mode is at most 7777",
-                    mode_str
-                )
-                .into()),
+                _ => Err(
+                    format!("Invalid mode '{}': an octal mode is at most 7777", mode_str).into(),
+                ),
             };
         }
 
