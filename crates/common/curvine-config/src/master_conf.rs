@@ -526,7 +526,7 @@ impl Default for MasterConf {
 
             web_write_enabled: false,
 
-            block_replication_enabled: false,
+            block_replication_enabled: true,
             block_replication_concurrency_limit: 1000,
             block_replication_retry_interval: "5s".to_string(),
             block_replication_retry_interval_unit: Default::default(),

@@ -161,9 +161,9 @@ pub struct WorkerConf {
     /// the worker (Submits and task reports then wait for the whole
     /// `rpc_timeout_ms` before they fail).
     ///
-    /// `0` (default) keeps the legacy behaviour of sharing the RPC runtime; a
-    /// worker that runs many concurrent transfers should opt in with 8-32
-    /// threads.
+    /// `0` keeps the legacy behaviour of sharing the RPC runtime. The default
+    /// is 32: a transfer task that writes blocks synchronously otherwise
+    /// starves Submit/report handling on the same runtime.
     pub transfer_io_threads: usize,
 
     /// Blocking-pool cap (`max_blocking_threads`) of the data-plane runtime.
@@ -425,7 +425,7 @@ impl Default for WorkerConf {
             io_slow_threshold: "100ms".to_string(),
             io_threads: 32,
             worker_threads: Utils::worker_threads(32),
-            transfer_io_threads: 0,
+            transfer_io_threads: 32,
             transfer_blocking_threads: Utils::worker_threads(64),
             io_timeout: "10m".to_string(),
             io_close_idle: false,
@@ -641,18 +641,16 @@ mod transfer_runtime_conf_tests {
     use super::WorkerConf;
 
     #[test]
-    fn transfer_runtime_is_opt_in() {
+    fn transfer_runtime_is_isolated_by_default() {
         let conf = WorkerConf::default();
-        // Sharing the RPC runtime stays the default so existing deployments are
-        // unchanged; isolation is enabled by setting transfer_io_threads.
-        assert_eq!(conf.transfer_io_threads, 0);
+        assert_eq!(conf.transfer_io_threads, 32);
         assert_eq!(conf.transfer_blocking_threads, conf.worker_threads.max(64));
     }
 
     #[test]
     fn transfer_runtime_keys_parse_and_allow_legacy_sharing() {
         let partial: WorkerConf = toml::from_str("data_dir = [\"/data/data1\"]").unwrap();
-        assert_eq!(partial.transfer_io_threads, 0);
+        assert_eq!(partial.transfer_io_threads, 32);
 
         let explicit: WorkerConf = toml::from_str(
             "data_dir = [\"/data/data1\"]\ntransfer_io_threads = 4\ntransfer_blocking_threads = 32",
