@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::proto::raft::SnapshotData;
+use crate::raft::storage::log_storage::VerifiedOwedRange;
 use crate::raft::{RaftError, RaftResult, LOG_START_INDEX};
 use crate::rocksdb::{DBConf, DBEngine, RocksUtils, WriteBatch};
 use curvine_core_error::{err_box, err_ext, CommonResult, ErrorExt};
@@ -47,6 +48,10 @@ impl RocksStorageCore {
     pub const STATE_KEY: &'static [u8] = &[0x03u8];
     pub const CONF_STATE_KEY: &'static [u8] = &[0x04u8];
     pub const RECOVERY_KEY: &'static [u8] = &[0x05u8];
+    pub const OWED_KEY: &'static [u8] = &[0x06u8];
+    // The verified owed range of a snapshot still being created; promoted to
+    // OWED_KEY in the batch that registers the snapshot.
+    pub const OWED_PENDING_KEY: &'static [u8] = &[0x07u8];
 
     pub fn new(conf: DBConf, format: bool) -> Self {
         let conf = conf
@@ -93,6 +98,18 @@ impl RocksStorageCore {
         {
             self.first_index = Some(first);
             self.last_index = Some(last);
+            // A journal written before `append` retired overwritten suffixes
+            // can keep physical entries above the persisted tail: after a
+            // term-2 overwrite of 5..=7 in a term-1 log 1..=10, rows 8..=10
+            // survive behind a persisted range of 1-7. Snapshot installation
+            // raises the tail to the snapshot index, and the fallback
+            // owed-range probe would then accept the mixed history as one
+            // continuous log. The stale suffix is attributable only until
+            // this reopen, so drop it before anything can raise the
+            // boundary.
+            self.retire_entries_above(last).map_err(|error| {
+                error.ctx("failed to retire journal entries above the persisted tail")
+            })?;
         }
 
         if let Some(data) = self
@@ -141,6 +158,34 @@ impl RocksStorageCore {
             }
         }
 
+        Ok(())
+    }
+
+    /// Durably remove physical entries above the persisted tail. Only
+    /// journals written before `append` retired overwritten suffixes can
+    /// hold such rows; the requested log never does, so they are stale by
+    /// construction and must not become probeable again when snapshot
+    /// installation raises `last_index`. Removal is one range tombstone
+    /// behind a single seek: the stale bytes are never read into recovery,
+    /// and an interrupted cleanup cannot leave a probeable hole because the
+    /// tombstone is one atomic write.
+    fn retire_entries_above(&mut self, last: u64) -> RaftResult<()> {
+        let low = last.saturating_add(1);
+        // Skip the tombstone when the reopen has nothing to retire.
+        let leftover = {
+            let mut iter = self.db.range_scan(
+                Self::CF_ENTRIES,
+                RocksUtils::u64_to_bytes(low),
+                RocksUtils::u64_to_bytes(u64::MAX),
+            )?;
+            iter.next().transpose()?
+        };
+        if leftover.is_none() {
+            return Ok(());
+        }
+        let mut batch = StoreWriteBatch::new(&self.db);
+        batch.delete_entries_above(low)?;
+        batch.commit()?;
         Ok(())
     }
 
@@ -313,6 +358,26 @@ impl RocksStorageCore {
     }
 
     pub fn create_snapshot(&self, data: SnapshotData) -> RaftResult<Snapshot> {
+        self.create_snapshot_inner(data, None, true)
+    }
+
+    /// [`Self::create_snapshot`] with an already validated owed-range record.
+    /// The record goes into the registration batch itself: an adoption
+    /// registering the first snapshot must not stage its record in the shared
+    /// pending slot, where it would replace - and then consume - a concurrent
+    /// creation's stage, leaving that creation's snapshot registered without
+    /// its evidence.
+    ///
+    /// `promote_pending` is true only for creations. A creation stages its
+    /// record before registering and promotes it here; an adoption publishes
+    /// the record it validated through `verified` and must leave the shared
+    /// staging slot to whichever creation owns it.
+    fn create_snapshot_inner(
+        &self,
+        data: SnapshotData,
+        verified: Option<VerifiedOwedRange>,
+        promote_pending: bool,
+    ) -> RaftResult<Snapshot> {
         let request_index = data.fsm_state.applied.index;
 
         let mut snapshot = Snapshot::default();
@@ -345,9 +410,46 @@ impl RocksStorageCore {
 
         meta.set_conf_state(self.raft_state.conf_state.clone());
 
+        // The snapshot this batch registers carries the staged record only
+        // now: promoting it earlier would let a creation that never reaches
+        // registration replace the record of the snapshot still on disk, and
+        // a restart from that snapshot would reject its own owed range. The
+        // staged record is promoted only when it belongs to this very snapshot
+        // - same applied index and term - so a leftover from a creation that
+        // crashed before registering cannot misdescribe another snapshot.
+        let pending = if promote_pending {
+            self.pending_verified_owed_range()?
+                .filter(|r| r.snapshot_index == meta.index && r.snapshot_term == meta.term)
+        } else {
+            None
+        };
+
         let mut batch = StoreWriteBatch::new(&self.db);
         batch.append_index_range(self.first_index(), self.last_index())?;
         batch.append_snapshot(&snapshot)?;
+        if let Some(record) = pending {
+            // A creation whose payload write failed stages what its own rows
+            // verified; when the published record already covers more of the
+            // same snapshot identity, publishing the staged prefix would
+            // shrink the evidence a later payload loss depends on. Consume the
+            // stage without replacing the wider record instead.
+            match self.merged_owed_record(record)? {
+                Some(record) => batch.promote_staged_owed_range(record)?,
+                None => batch.discard_staged_owed_range()?,
+            }
+        }
+        // The caller's record names the payload this batch registers; the
+        // covered end may be a strict prefix (a partial payload), so only the
+        // identity is checked.
+        if let Some(record) = verified {
+            if record.snapshot_index == request_index
+                && record.snapshot_term == data.fsm_state.applied.term
+            {
+                if let Some(record) = self.merged_owed_record(record)? {
+                    batch.append_verified_owed_range(record)?;
+                }
+            }
+        }
         batch.commit()?;
 
         Ok(snapshot)
@@ -360,15 +462,29 @@ impl RocksStorageCore {
     /// `first_index` and make it uninstallable. When nothing is registered yet,
     /// the snapshot is created exactly like a reported one.
     ///
-    /// Returns the previous payload (empty when there was none), or `None` when
-    /// `data` is older than the registered snapshot.
-    pub fn replace_snapshot_data(
+    /// `verified` is the range the caller validated for `data` (an adopted
+    /// payload verifies its own coverage); it is recorded in the same batch
+    /// that registers the snapshot, and only when it names the registered
+    /// snapshot's applied identity. The covered end may lie below that
+    /// identity: a partial payload verifies a strict prefix, and the record
+    /// must still publish so a later install of the same snapshot can keep
+    /// the rows this adoption just persisted. A registration of the same
+    /// snapshot identity never shrinks a published coverage: overlapping
+    /// adoptions of one checkpoint can carry different payload prefixes, and
+    /// the wider evidence must win regardless of which copy registers last.
+    pub fn replace_snapshot_data_with_verified(
         &mut self,
         data: SnapshotData,
+        verified: Option<VerifiedOwedRange>,
     ) -> RaftResult<Option<SnapshotData>> {
         let kv = self.db.get_cf(Self::CF_META, Self::SNAP_KEY)?;
         let Some(v) = kv else {
-            self.create_snapshot(data)?;
+            // Nothing is registered yet: register `data` with its record in
+            // the same batch. The adoption never touches the shared pending
+            // slot - a concurrent creation stages its own record there, and
+            // consuming it would leave that creation's snapshot registered
+            // without the evidence a later payload loss depends on.
+            self.create_snapshot_inner(data, verified, false)?;
             return Ok(Some(SnapshotData::default()));
         };
 
@@ -376,6 +492,15 @@ impl RocksStorageCore {
         let registered_index = snapshot.get_metadata().index;
         let new_index = data.fsm_state.applied.index;
         if new_index < registered_index {
+            return Ok(None);
+        }
+        // Equal indexes do not identify a checkpoint: two histories can reach
+        // the same index at different terms. Only the registered term may be
+        // replaced, otherwise the registration would keep the old raft
+        // metadata while publishing another history's checkpoint data.
+        if new_index == registered_index
+            && data.fsm_state.applied.term != snapshot.get_metadata().term
+        {
             return Ok(None);
         }
 
@@ -396,12 +521,96 @@ impl RocksStorageCore {
             meta.set_conf_state(self.raft_state.conf_state.clone());
         }
 
+        let applied_index = data.fsm_state.applied.index;
+        let applied_term = data.fsm_state.applied.term;
         snapshot.data = data.encode_to_vec();
         let mut batch = StoreWriteBatch::new(&self.db);
         batch.append_index_range(self.first_index(), self.last_index())?;
         batch.append_snapshot(&snapshot)?;
+        // The range is recorded only when it names the snapshot this batch
+        // registers: a record whose identity described any other index or term
+        // would let a later restore attribute rows this snapshot's history
+        // never verified. The covered end itself may be a strict prefix (a
+        // partial payload), so it is not part of this check. Overlapping
+        // adoptions of the same checkpoint can publish different prefixes;
+        // the narrower payload must not overwrite the wider evidence.
+        if let Some(record) = verified {
+            if record.snapshot_index == applied_index && record.snapshot_term == applied_term {
+                if let Some(record) = self.merged_owed_record(record)? {
+                    batch.append_verified_owed_range(record)?;
+                }
+            }
+        }
         batch.commit()?;
         Ok(Some(previous.unwrap_or_default()))
+    }
+
+    /// [`Self::replace_snapshot_data_with_verified`] without a verified range:
+    /// the original one-argument registration API for callers that carry no
+    /// record.
+    pub fn replace_snapshot_data(
+        &mut self,
+        data: SnapshotData,
+    ) -> RaftResult<Option<SnapshotData>> {
+        self.replace_snapshot_data_with_verified(data, None)
+    }
+
+    /// The record to publish in place of `record`, or `None` when the
+    /// published coverage already contains what it verified. A record for
+    /// another snapshot identity replaces the published one as before. The
+    /// same checkpoint can be registered at different UFS watermarks - a
+    /// leader recreating an unchanged applied state advances only
+    /// `ufs_applied` - and its rows are one history: a copy whose coverage is
+    /// contiguous with the published range publishes the coverage of both,
+    /// because a registration that names a watermark must not discard rows an
+    /// earlier copy verified. Ranges are `(from, covered_to]`, so an index
+    /// between the two ends stays unverified and forbids the merge; a copy
+    /// whose disjoint range cannot join the published one replaces it
+    /// instead, because the record must describe the copy installations now
+    /// serve. An empty range - a no-debt registration verifies no rows -
+    /// publishes nothing and replaces nothing, whatever its bounds.
+    fn merged_owed_record(
+        &self,
+        record: VerifiedOwedRange,
+    ) -> RaftResult<Option<VerifiedOwedRange>> {
+        let Some(current) = self.verified_owed_range()? else {
+            return Ok(Some(record));
+        };
+        if current.snapshot_index != record.snapshot_index
+            || current.snapshot_term != record.snapshot_term
+        {
+            return Ok(Some(record));
+        }
+        // An empty incoming range verified no rows: it must not displace a
+        // copy's verified coverage just because the two ranges cannot join.
+        if record.covered_to <= record.from {
+            return Ok(None);
+        }
+        // An empty published range holds no rows: it must not displace a
+        // copy's verified coverage just because the two ranges cannot join.
+        if current.covered_to <= current.from {
+            return Ok(Some(record));
+        }
+        // Both lower bounds are exclusive: the ranges touch only when neither
+        // one leaves a gap at the other's covered end.
+        let touches = record.from <= current.covered_to && current.from <= record.covered_to;
+        if !touches {
+            // A disjoint range cannot join the published one, and the
+            // registration replaces the copy the record described: the
+            // incoming range is the one applicable at the watermark now
+            // registered, so it replaces the published record. Keeping the
+            // published range instead would strand the rows this copy
+            // verified below it - losing the payload would then delete them
+            // and stall replay below its own start.
+            return Ok(Some(record));
+        }
+        let merged = VerifiedOwedRange {
+            from: current.from.min(record.from),
+            covered_to: current.covered_to.max(record.covered_to),
+            ..record
+        };
+        let widens = merged.from < current.from || merged.covered_to > current.covered_to;
+        Ok(widens.then_some(merged))
     }
 
     // Get the latest snapshot.
@@ -451,9 +660,22 @@ impl RocksStorageCore {
 
         let new_floor = first_index.max(compact_index);
 
+        // The verified record must never outlive the rows it claims: retire
+        // the coverage of every row this compaction deletes in the same
+        // batch, so a later probe cannot trust an evicted row.
+        let shrunk = self.verified_owed_range()?.and_then(|record| {
+            (record.from + 1 < compact_index).then(|| VerifiedOwedRange {
+                from: (compact_index - 1).min(record.covered_to),
+                ..record
+            })
+        });
+
         let mut batch = StoreWriteBatch::new(&self.db);
         // delete_entry(start, end) deletes [start, end); remove all index < compact_index
         batch.delete_entry(start, compact_index)?;
+        if let Some(record) = shrunk {
+            batch.append_verified_owed_range(record)?;
+        }
         if new_floor > first_index {
             batch.append_index_range(new_floor, last_index)?;
         }
@@ -505,6 +727,13 @@ impl RocksStorageCore {
         }
 
         let mut batch = StoreWriteBatch::new(&self.db);
+        // Appending over a suffix of the retained log retires the entries the
+        // new range does not cover. Raft never serves them again, but
+        // `scan_entries` would, and a snapshot probe must never accept such a
+        // mixed history as one continuous committed log.
+        if let Some(last) = entries.last() {
+            batch.delete_entry(last.index + 1, self.last_index() + 1)?;
+        }
         batch.append_entry(entries)?;
 
         if self.first_index.is_none() {
@@ -591,6 +820,85 @@ impl RocksStorageCore {
         Ok(())
     }
 
+    /// Drop covered entries that must not stay probeable: a range the
+    /// installing snapshot could not verify, or entries its UFS watermark has
+    /// exhausted. `[low, high)` must lie entirely below `first_index`: the API
+    /// only exists to retract what `put_covered_entries` wrote or what a
+    /// previous history left behind, never the requested log.
+    pub fn delete_covered_entries(&mut self, low: u64, high: u64) -> RaftResult<()> {
+        if low >= high {
+            return Ok(());
+        }
+        let first_index = self.first_index();
+        if high > first_index {
+            return err_box!(
+                "covered entry range [{}, {}) reaches the retained log starting at {}",
+                low,
+                high,
+                first_index
+            );
+        }
+        let mut batch = StoreWriteBatch::new(&self.db);
+        batch.delete_entry(low, high)?;
+        batch.commit()?;
+        Ok(())
+    }
+
+    /// The covered range the current snapshot's evidence verified, as recorded
+    /// by snapshot creation or an install/adoption with a payload.
+    pub fn verified_owed_range(&self) -> RaftResult<Option<VerifiedOwedRange>> {
+        self.read_owed_range(Self::OWED_KEY, "verified owed range")
+    }
+
+    /// The covered range a snapshot still being created verified. It is
+    /// promoted to [`Self::verified_owed_range`] only when the snapshot is
+    /// registered, so a creation that never publishes cannot leave its record
+    /// behind for the registered snapshot's restore to judge by.
+    pub fn pending_verified_owed_range(&self) -> RaftResult<Option<VerifiedOwedRange>> {
+        self.read_owed_range(Self::OWED_PENDING_KEY, "pending verified owed range")
+    }
+
+    pub fn set_verified_owed_range(&mut self, range: VerifiedOwedRange) -> RaftResult<()> {
+        let mut batch = StoreWriteBatch::new(&self.db);
+        batch.append_verified_owed_range(range)?;
+        batch.commit()?;
+        Ok(())
+    }
+
+    pub fn stage_verified_owed_range(&mut self, range: VerifiedOwedRange) -> RaftResult<()> {
+        let mut batch = StoreWriteBatch::new(&self.db);
+        batch.append_staged_owed_range(range)?;
+        batch.commit()?;
+        Ok(())
+    }
+
+    fn read_owed_range(
+        &self,
+        key: &'static [u8],
+        what: &str,
+    ) -> RaftResult<Option<VerifiedOwedRange>> {
+        let Some(data) = self
+            .db
+            .get_cf(Self::CF_META, key)
+            .map_err(|error| RaftError::from(error).ctx("failed to read verified owed range"))?
+        else {
+            return Ok(None);
+        };
+        if data.len() != 32 {
+            return err_box!(
+                "corrupt {} in storage: expected 32 bytes, got {}",
+                what,
+                data.len()
+            );
+        }
+        Ok(Some(VerifiedOwedRange {
+            from: RocksUtils::u64_from_bytes(&data[0..8])?,
+            covered_to: RocksUtils::u64_from_bytes(&data[8..16])?,
+            snapshot_index: RocksUtils::u64_from_bytes(&data[16..24])?,
+            snapshot_term: RocksUtils::u64_from_bytes(&data[24..32])?,
+        }))
+    }
+
     pub fn scan_entries(&self, low: u64, high: u64) -> RaftResult<Vec<Entry>> {
         let iter = self.db.range_scan(
             Self::CF_ENTRIES,
@@ -654,6 +962,16 @@ impl<'a> StoreWriteBatch<'a> {
         )
     }
 
+    fn delete_entries_above(&mut self, start: u64) -> CommonResult<()> {
+        // Entry keys are 8-byte big-endian, so a 9-byte all-ones bound sorts
+        // after every stored key.
+        self.0.delete_range_cf(
+            RocksStorageCore::CF_ENTRIES,
+            RocksUtils::u64_to_bytes(start).to_vec(),
+            vec![0xFF; 9],
+        )
+    }
+
     fn append_entry(&mut self, entries: &[Entry]) -> CommonResult<()> {
         for entry in entries {
             let key = RocksUtils::u64_to_bytes(entry.index);
@@ -672,6 +990,40 @@ impl<'a> StoreWriteBatch<'a> {
             bytes,
         )?;
         Ok(())
+    }
+
+    fn append_verified_owed_range(&mut self, range: VerifiedOwedRange) -> CommonResult<()> {
+        self.put_owed_range(RocksStorageCore::OWED_KEY, range)
+    }
+
+    fn append_staged_owed_range(&mut self, range: VerifiedOwedRange) -> CommonResult<()> {
+        self.put_owed_range(RocksStorageCore::OWED_PENDING_KEY, range)
+    }
+
+    fn promote_staged_owed_range(&mut self, range: VerifiedOwedRange) -> CommonResult<()> {
+        self.put_owed_range(RocksStorageCore::OWED_KEY, range)?;
+        self.0.delete_cf(
+            RocksStorageCore::CF_META,
+            RocksStorageCore::OWED_PENDING_KEY,
+        )
+    }
+
+    /// Consume the staged record without publishing it. Used when promotion
+    /// would narrow evidence the published record already covers.
+    fn discard_staged_owed_range(&mut self) -> CommonResult<()> {
+        self.0.delete_cf(
+            RocksStorageCore::CF_META,
+            RocksStorageCore::OWED_PENDING_KEY,
+        )
+    }
+
+    fn put_owed_range(&mut self, key: &'static [u8], range: VerifiedOwedRange) -> CommonResult<()> {
+        let mut bytes = [0u8; 32];
+        bytes[0..8].copy_from_slice(&RocksUtils::u64_to_bytes(range.from));
+        bytes[8..16].copy_from_slice(&RocksUtils::u64_to_bytes(range.covered_to));
+        bytes[16..24].copy_from_slice(&RocksUtils::u64_to_bytes(range.snapshot_index));
+        bytes[24..32].copy_from_slice(&RocksUtils::u64_to_bytes(range.snapshot_term));
+        self.0.put_cf(RocksStorageCore::CF_META, key, bytes)
     }
 
     fn append_snapshot(&mut self, snapshot: &Snapshot) -> CommonResult<()> {

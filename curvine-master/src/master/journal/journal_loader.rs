@@ -29,7 +29,9 @@ use curvine_metrics::GaugeVec;
 use curvine_model::RenameFlags;
 use curvine_raft::conf::JournalConfExt;
 use curvine_raft::proto::raft::{AppliedIndex, FsmState, SnapshotData, SnapshotFileInfo};
-use curvine_raft::raft::storage::{AppStorage, ApplyMsg, LogStorage, RocksLogStorage};
+use curvine_raft::raft::storage::{
+    AppStorage, ApplyMsg, LogStorage, RocksLogStorage, VerifiedOwedRange,
+};
 use curvine_raft::raft::{
     FollowerReadinessMonitor, OwedEntriesWriter, RaftClient, RaftResult, RaftUtils,
     OWED_ENTRIES_FILE, OWED_ENTRIES_PAGE,
@@ -423,17 +425,14 @@ impl JournalLoader {
 
         if let Some(e) = snapshot {
             let spent = TimeSpent::new();
-            let snap_data = self.create_snapshot0(Some(e.dir.to_string()))?;
-
-            self.log_store.create_snapshot(snap_data.clone())?;
-            self.log_store.compact(snap_data.fsm_state.compact())?;
-
-            info!(
-                "create leader snapshot, dir={}, cost={}ms, fsm_state={:?}",
-                e.dir,
-                spent.used_ms(),
-                snap_data.fsm_state
-            );
+            if let Some(snap_data) = self.register_leader_snapshot(e.dir.to_string().as_str())? {
+                info!(
+                    "create leader snapshot, dir={}, cost={}ms, fsm_state={:?}",
+                    e.dir,
+                    spent.used_ms(),
+                    snap_data.fsm_state
+                );
+            }
         }
 
         Ok(())
@@ -642,6 +641,43 @@ impl JournalLoader {
         }
     }
 
+    /// Create the snapshot a committed `Snapshot` entry names and register
+    /// it. The evidence collection inside [`Self::create_snapshot0`] scans the
+    /// covered rows, the registration that follows publishes what it saw, and
+    /// the compaction prunes behind the registered checkpoint; all of it runs
+    /// under the shared snapshot-install lock so an adoption or an install
+    /// cannot rewrite those rows in between - or land between registration and
+    /// compaction, only for this snapshot's watermark to delete rows it just
+    /// restored. The lock is tried, never awaited: a follower snapshot job can
+    /// hold it while waiting for this very apply worker to produce a snapshot,
+    /// and a blocking wait here would deadlock a node that stepped down
+    /// mid-entry. A busy lock skips this entry's local snapshot; the next
+    /// snapshot entry retries.
+    fn register_leader_snapshot(&self, dir: &str) -> RaftResult<Option<SnapshotData>> {
+        let Some(_registration) = self.log_store.try_lock_snapshot_install() else {
+            warn!(
+                "snapshot install lock is busy; skipping the local snapshot, dir={}",
+                dir
+            );
+            return Ok(None);
+        };
+        let snap_data = self.create_snapshot0(Some(dir.to_string()))?;
+        self.log_store.create_snapshot(snap_data.clone())?;
+        // The section keeps registrations and installs out, not pending
+        // application restores: a pinned checkpoint's owed rows must survive
+        // this compaction just as they survive the adoption and queued
+        // registration ones.
+        let compact_index = match self.log_store.snapshot_pins() {
+            Some(pins) => pins
+                .lock()
+                .unwrap()
+                .compact_bound(snap_data.fsm_state.compact()),
+            None => snap_data.fsm_state.compact(),
+        };
+        self.log_store.compact(compact_index)?;
+        Ok(Some(snap_data))
+    }
+
     fn create_snapshot0(&self, dir_option: Option<String>) -> RaftResult<SnapshotData> {
         crate::fault_point! {
             sync,
@@ -721,6 +757,24 @@ impl JournalLoader {
         writer.finish().map(Some)
     }
 
+    /// Stage which covered range the snapshot's history verified, so the
+    /// no-payload fallback probe only ever serves a range some snapshot
+    /// creation or install actually checked. The record is published by the
+    /// batch that registers this snapshot: a creation that never registers
+    /// must not replace the registered snapshot's record, or a restart from
+    /// that snapshot without its payload would reject its own owed range.
+    /// Degrades to a warning: the record only backs that fallback, and failing
+    /// the generation job for it would take the raft node down.
+    fn stage_verified_owed_range(log_store: &RocksLogStorage, range: VerifiedOwedRange) {
+        if let Err(e) = log_store.stage_verified_owed_range(range) {
+            warn!(
+                "cannot stage the verified owed range ({}, {}]: {}; a member that loses \
+                 the {} will report the range as a gap instead of restoring it",
+                range.from, range.covered_to, e, OWED_ENTRIES_FILE
+            );
+        }
+    }
+
     fn attach_owed_entries(
         log_store: &RocksLogStorage,
         dir: &str,
@@ -728,7 +782,15 @@ impl JournalLoader {
     ) -> RaftResult<()> {
         let owed_from = data.fsm_state.ufs_applied.index;
         let owed_to = data.fsm_state.applied.index;
+        let applied_term = data.fsm_state.applied.term;
+        let record = |covered_to| VerifiedOwedRange {
+            from: owed_from,
+            covered_to,
+            snapshot_index: owed_to,
+            snapshot_term: applied_term,
+        };
         if owed_from >= owed_to {
+            Self::stage_verified_owed_range(log_store, record(owed_to));
             return Ok(());
         }
 
@@ -741,6 +803,9 @@ impl JournalLoader {
                 // is not an option: a failed generation job takes the raft
                 // node down. Publish the checkpoint alone; compaction stays
                 // below `ufs_applied`, so nothing a peer still holds is lost.
+                // The record shrinks to nothing: no probe may serve a range
+                // this creation did not verify.
+                Self::stage_verified_owed_range(log_store, record(owed_from));
                 let _ = fs::remove_file(&path);
                 if let Some(files) = data.files_data.as_mut() {
                     files.files.retain(|file| file.path != OWED_ENTRIES_FILE);
@@ -748,8 +813,23 @@ impl JournalLoader {
                 return Ok(());
             }
             Err(e) => {
+                // The payload is an optional enhancement: publishing the
+                // checkpoint without it degrades an installer to the
+                // pre-payload behavior (UFS replay reports the gap), while
+                // failing the generation job takes the raft node down on the
+                // next snapshot attempt. Treat a payload write failure like
+                // the "range not held" case above.
+                warn!(
+                    "snapshot {} cannot carry the owed journal range: {}; publishing the \
+                     checkpoint without {}",
+                    data.snapshot_id, e, OWED_ENTRIES_FILE
+                );
+                Self::stage_verified_owed_range(log_store, record(owed_from));
                 let _ = fs::remove_file(&path);
-                return Err(e);
+                if let Some(files) = data.files_data.as_mut() {
+                    files.files.retain(|file| file.path != OWED_ENTRIES_FILE);
+                }
+                return Ok(());
             }
         };
 
@@ -763,6 +843,7 @@ impl JournalLoader {
                 len,
             });
         }
+        Self::stage_verified_owed_range(log_store, record(owed_to));
         info!(
             "snapshot {} carries {} owed journal entries ({}, {}], {} bytes",
             data.snapshot_id,
@@ -1348,6 +1429,19 @@ impl JournalLoader {
 
         for (_, path) in vec.iter().take(del_num) {
             let path = path.as_path();
+            // An install registers its checkpoint and then hands the directory
+            // to the application store, which reads the files outside the
+            // install lock; the pin outlives this purge's critical section. A
+            // purged directory would fail that restore on missing files with
+            // the registration already moved on, so keep pinned copies and let
+            // a later purge reclaim them once the restore released its pin.
+            if self.log_store.checkpoint_is_pinned(&path.to_string_lossy()) {
+                info!(
+                    "keep checkpoint still serving an application restore: {}",
+                    path.to_string_lossy()
+                );
+                continue;
+            }
             FileUtils::delete_path(path, true)?;
             info!("delete expired checkpoint: {}", path.to_string_lossy());
         }
@@ -2702,6 +2796,42 @@ mod tests {
         )?;
 
         JournalLoader::attach_owed_entries(&log_store, &dir, &mut data)?;
+        assert_eq!(
+            log_store.pending_verified_owed_range().unwrap(),
+            Some(VerifiedOwedRange {
+                from: 1,
+                covered_to: 3,
+                snapshot_index: 3,
+                snapshot_term: 1,
+            }),
+            "creation stages the range it scanned"
+        );
+        assert_eq!(
+            log_store.verified_owed_range().unwrap(),
+            None,
+            "the record must not replace the registered snapshot's record before \
+             this snapshot is registered"
+        );
+
+        // Registration publishes the staged record atomically with the
+        // snapshot, so a later no-payload install can trust the member's own
+        // log.
+        log_store.set_hard_state_commit(3)?;
+        log_store.create_snapshot(data.clone())?;
+        assert_eq!(
+            log_store.verified_owed_range().unwrap(),
+            Some(VerifiedOwedRange {
+                from: 1,
+                covered_to: 3,
+                snapshot_index: 3,
+                snapshot_term: 1,
+            })
+        );
+        assert_eq!(
+            log_store.pending_verified_owed_range().unwrap(),
+            None,
+            "registration consumes the staged record"
+        );
 
         let files = data.files_data.as_ref().unwrap();
         let payload = files
@@ -2748,6 +2878,16 @@ mod tests {
             },
         )?;
         JournalLoader::attach_owed_entries(&log_store, &clean_dir, &mut clean)?;
+        assert_eq!(
+            log_store.pending_verified_owed_range().unwrap(),
+            Some(VerifiedOwedRange {
+                from: 3,
+                covered_to: 3,
+                snapshot_index: 3,
+                snapshot_term: 1,
+            }),
+            "a snapshot that owes nothing stages an empty range"
+        );
         assert!(clean
             .files_data
             .as_ref()
@@ -2782,6 +2922,17 @@ mod tests {
             },
         )?;
         JournalLoader::attach_owed_entries(&log_store, &gap_dir, &mut gap)?;
+        assert_eq!(
+            log_store.pending_verified_owed_range().unwrap(),
+            Some(VerifiedOwedRange {
+                from: 3,
+                covered_to: 3,
+                snapshot_index: 5,
+                snapshot_term: 1,
+            }),
+            "a creation that could not scan the range must not leave an older \
+             staged record behind"
+        );
         assert!(gap
             .files_data
             .as_ref()
@@ -2798,6 +2949,330 @@ mod tests {
         let _ = FileUtils::delete_path(&dir, true);
         let _ = FileUtils::delete_path(&clean_dir, true);
         let _ = FileUtils::delete_path(&gap_dir, true);
+        Ok(())
+    }
+
+    // A payload that cannot be written (disk full, EIO, or a path that is not
+    // a regular file) must not fail snapshot generation: a failed job stops the
+    // raft node on its next snapshot attempt, while the checkpoint without the
+    // payload is exactly what a pre-payload version produces.
+    #[test]
+    fn an_unwritable_owed_payload_does_not_fail_the_snapshot() -> CommonResult<()> {
+        let conf = JournalConf {
+            journal_dir: Utils::test_sub_dir(format!("owed-unwritable-{}", Utils::rand_id())),
+            ..Default::default()
+        };
+        let log_store = RocksLogStorage::from_conf(&conf, true);
+        let entries: Vec<Entry> = (1..=3)
+            .map(|index| Entry {
+                index,
+                term: 1,
+                ..Default::default()
+            })
+            .collect();
+        log_store.append(&entries)?;
+
+        let dir = Utils::test_sub_dir(format!("owed-unwritable-snapshot-{}", Utils::rand_id()));
+        std::fs::create_dir_all(&dir)?;
+        let mut data = RaftUtils::create_file_snapshot(
+            &dir,
+            1,
+            FsmState {
+                applied: AppliedIndex {
+                    term: 1,
+                    index: 3,
+                    ..Default::default()
+                },
+                ufs_applied: AppliedIndex {
+                    term: 1,
+                    index: 1,
+                    ..Default::default()
+                },
+            },
+        )?;
+        // A directory where the payload file belongs makes the payload write
+        // fail deterministically.
+        std::fs::create_dir_all(RaftUtils::owed_entries_path(&dir))?;
+
+        JournalLoader::attach_owed_entries(&log_store, &dir, &mut data)?;
+
+        assert_eq!(
+            log_store.pending_verified_owed_range().unwrap(),
+            Some(VerifiedOwedRange {
+                from: 1,
+                covered_to: 1,
+                snapshot_index: 3,
+                snapshot_term: 1,
+            }),
+            "the degraded creation stages no range it did not verify"
+        );
+        assert_eq!(
+            log_store.verified_owed_range().unwrap(),
+            None,
+            "staging alone must not publish a record for the registered snapshot"
+        );
+        assert!(data
+            .files_data
+            .as_ref()
+            .unwrap()
+            .files
+            .iter()
+            .all(|file| file.path != OWED_ENTRIES_FILE));
+
+        let _ = FileUtils::delete_path(&dir, true);
+        Ok(())
+    }
+
+    fn entries_with_term(indexes: std::ops::RangeInclusive<u64>, term: u64) -> Vec<Entry> {
+        indexes
+            .map(|index| Entry {
+                index,
+                term,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    // The apply worker registers the snapshot a committed `Snapshot` entry
+    // names, and the evidence that registration publishes is collected by
+    // scanning the covered rows. An adoption or install rewrites those rows
+    // under the same lock, so the worker must take it - and must never block
+    // on it, because the writer may itself be waiting for this worker. A busy
+    // lock skips the entry's local snapshot; the next entry retries.
+    #[test]
+    fn a_leader_snapshot_registration_skips_while_the_install_lock_is_held() -> CommonResult<()> {
+        let (conf, root) = ignore_reply_error_conf("snapshot-lock-f4", false);
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+
+        loader.log_store.append(&entries_with_term(1..=12, 1))?;
+        loader.log_store.set_hard_state_commit(12)?;
+        {
+            let mut state = loader.fsm_state()?;
+            state.applied = AppliedIndex {
+                term: 1,
+                index: 12,
+                ..Default::default()
+            };
+            state.ufs_applied = AppliedIndex {
+                term: 1,
+                index: 4,
+                ..Default::default()
+            };
+        }
+
+        // An adoption/install rewriting rows 5..=12 as one critical section,
+        // split in halves so the worker's scan would observe the middle if it
+        // ran unlocked.
+        let (first_half_done, first_half) = std::sync::mpsc::channel();
+        let writer = {
+            let store = loader.log_store.clone();
+            std::thread::spawn(move || {
+                let _critical = store.lock_snapshot_install();
+                store
+                    .put_covered_entries(&entries_with_term(5..=8, 2))
+                    .unwrap();
+                first_half_done.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(400));
+                store
+                    .put_covered_entries(&entries_with_term(9..=12, 2))
+                    .unwrap();
+            })
+        };
+        first_half
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the writer never entered its critical section");
+
+        let racy_dir = Utils::test_sub_dir(format!("f4-racy-{}/snapshot", Utils::rand_id()));
+        std::fs::create_dir_all(&racy_dir)?;
+        let skipped = loader.register_leader_snapshot(&racy_dir)?;
+        writer.join().unwrap();
+        assert!(
+            skipped.is_none(),
+            "the busy lock must skip the local snapshot instead of scanning a half-rewritten range"
+        );
+
+        // Once the writer finished, the next entry registers normally and its
+        // payload carries the complete new history.
+        let done_dir = Utils::test_sub_dir(format!("f4-done-{}/snapshot", Utils::rand_id()));
+        std::fs::create_dir_all(&done_dir)?;
+        let registered = loader
+            .register_leader_snapshot(&done_dir)?
+            .expect("an unreserved lock must let the snapshot register");
+        assert_eq!(registered.fsm_state.applied.index, 12);
+
+        let mut terms = Vec::new();
+        RaftUtils::read_owed_entries(&done_dir, |page| {
+            terms.extend(page.iter().map(|entry| (entry.index, entry.term)));
+            Ok(())
+        })?;
+        assert_eq!(
+            terms,
+            (5..=12).map(|index| (index, 2)).collect::<Vec<_>>(),
+            "the published payload must describe the rows once the writer finished"
+        );
+
+        drop(loader);
+        js.shutdown();
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// The registration compacts behind the reported watermark before it
+    /// releases its section. Compacting after the release would let an install
+    /// land in between: its restored rows would then be deleted by this
+    /// watermark, under a record that still vouches for them.
+    #[test]
+    fn a_leader_snapshot_registration_compacts_inside_its_section() -> CommonResult<()> {
+        let (mut conf, root) = ignore_reply_error_conf("snapshot-compact-f5", false);
+        // Without a retention window the compact below the watermark trims.
+        conf.journal.retain_checkpoint_num = 0;
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+
+        loader.log_store.append(&entries_with_term(1..=12, 1))?;
+        loader.log_store.set_hard_state_commit(12)?;
+        {
+            let mut state = loader.fsm_state()?;
+            state.applied = AppliedIndex {
+                term: 1,
+                index: 12,
+                ..Default::default()
+            };
+            state.ufs_applied = AppliedIndex {
+                term: 1,
+                index: 4,
+                ..Default::default()
+            };
+        }
+        assert_eq!(loader.log_store.read().first_index(), 1);
+
+        let dir = Utils::test_sub_dir(format!("f5-compact-{}/snapshot", Utils::rand_id()));
+        std::fs::create_dir_all(&dir)?;
+        let registered = loader
+            .register_leader_snapshot(&dir)?
+            .expect("an unreserved lock must let the snapshot register");
+
+        let compact_index = registered.fsm_state.compact();
+        assert_eq!(compact_index, 3);
+        assert_eq!(
+            loader.log_store.read().first_index(),
+            compact_index,
+            "the registration must compact before it returns"
+        );
+        assert!(
+            loader.log_store.scan_entries(1, compact_index)?.is_empty(),
+            "the trimmed entries must be gone when the section ends"
+        );
+        assert!(
+            loader.log_store.try_lock_snapshot_install().is_some(),
+            "the section must be released by the time the registration returns"
+        );
+
+        drop(loader);
+        js.shutdown();
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// A checkpoint directory pinned by an install still being restored must
+    /// survive the purge: deleting it would fail the restore on missing files
+    /// with the registration already moved on. The pin is released only after
+    /// the application restore finishes, so a later purge reclaims it.
+    #[test]
+    fn purge_keeps_a_checkpoint_pinned_by_a_pending_restore() -> FsResult<()> {
+        let (mut conf, root) = ignore_reply_error_conf("purge-pinned", false);
+        conf.journal.retain_checkpoint_num = 1;
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+
+        let ck_dir = root.join("checkpoints");
+        std::fs::create_dir_all(&ck_dir)?;
+        let old = ck_dir.join("snapshot-old");
+        let pinned = ck_dir.join("snapshot-pinned");
+        let current = ck_dir.join("snapshot-current");
+        std::fs::create_dir_all(&old)?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir_all(&pinned)?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir_all(&current)?;
+
+        loader
+            .log_store
+            .pin_checkpoint(&pinned.to_string_lossy(), 5, 1);
+        loader.purge_checkpoint(current.to_string_lossy())?;
+
+        assert!(
+            !old.exists(),
+            "the unpinned oldest checkpoint must be purged"
+        );
+        assert!(
+            pinned.exists(),
+            "the checkpoint serving a pending restore must survive the purge"
+        );
+        assert!(current.exists());
+
+        drop(loader);
+        js.shutdown();
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// The local registration's compaction must also honor pending restore
+    /// pins: holding the install lock says nothing about whether the
+    /// application has finished restoring a pinned checkpoint, and the rows
+    /// its restore still owes UFS replay must survive this compaction.
+    #[test]
+    fn a_leader_snapshot_compaction_stays_above_a_pinned_restores_replay_floor() -> CommonResult<()>
+    {
+        let (mut conf, root) = ignore_reply_error_conf("snapshot-compact-pin", false);
+        conf.journal.retain_checkpoint_num = 0;
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+
+        loader.log_store.append(&entries_with_term(1..=14, 1))?;
+        loader.log_store.set_hard_state_commit(14)?;
+        {
+            let mut state = loader.fsm_state()?;
+            state.applied = AppliedIndex {
+                term: 1,
+                index: 14,
+                ..Default::default()
+            };
+            state.ufs_applied = AppliedIndex {
+                term: 1,
+                index: 8,
+                ..Default::default()
+            };
+        }
+        // A pending restore at applied 12 / watermark 4 still owes (4, 12].
+        let pinned = root.join("pinned-checkpoint");
+        std::fs::create_dir_all(&pinned)?;
+        loader
+            .log_store
+            .pin_checkpoint(&pinned.to_string_lossy(), 12, 4);
+
+        let dir = Utils::test_sub_dir(format!("f5-compact-pin-{}/snapshot", Utils::rand_id()));
+        std::fs::create_dir_all(&dir)?;
+        let registered = loader
+            .register_leader_snapshot(&dir)?
+            .expect("an unreserved lock must let the snapshot register");
+
+        assert_eq!(registered.fsm_state.compact(), 7);
+        assert_eq!(
+            loader.log_store.read().first_index(),
+            5u64,
+            "the pinned replay floor min(12, 4) + 1 bounds the registration's compaction"
+        );
+        assert_eq!(
+            loader.log_store.scan_entries(5, 15)?.len(),
+            10,
+            "the rows the pending restore still owes survive"
+        );
+
+        drop(loader);
+        js.shutdown();
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 }
