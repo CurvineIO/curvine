@@ -13,7 +13,7 @@ marked *arithmetic* are computed from the configuration and were not measured.
 
 | Key | Default | Tuned value | Cost of the tuned value |
 | --- | --- | --- | --- |
-| `fuse.max_background` | 1024 | — | Up to 1024 background (readahead/writeback) requests reach the daemon at once. |
+| `fuse.max_background` | 1024 | — | Up to 1024 background (readahead/writeback) requests reach the daemon at once; each can carry up to `max_write` (~1 MiB, 256 pages), so the worst case is ~1 GiB of kernel-side request buffers per mount. |
 | `fuse.congestion_threshold` | 768 | — | Keep it at or below `max_background`; 75% is the usual ratio. |
 | `client.read_chunk_size` | 128KB | 256KB | Larger read RPCs and larger RPC buffers for every connection of that client. |
 | `client.read_chunk_num` | 8 | 12 | The per-open-file read window is `read_chunk_size × read_chunk_num`: 1 MiB by default, 3 MiB tuned. |
@@ -57,7 +57,8 @@ to expire, and the kernel then trusts the answer for its own timeout. A file
 that this mount has already looked up or listed can therefore keep its old size, mtime
 and mode, or stay visible after another client removed it, for up to
 `meta_cache_timeout + attr_timeout` (and `+ entry_timeout` for the name). That
-is about 2 s with the defaults and about 120 s with both timeouts at 60 s.
+is about 2 s with the defaults and 120 s for attributes (180 s for a name) with
+both timeouts at 60 s.
 
 Names this mount has not seen yet are not cached by the kernel: `negative_timeout`
 defaults to 0, so the kernel asks again on every lookup. The daemon still
@@ -169,6 +170,11 @@ on their own async runtime. With `0` they share the RPC runtime, where the
 synchronous block writes of a transfer task can stall request handling until
 task submissions and reports time out.
 
+The runtime is built at startup by every worker that has a non-zero value,
+whether or not it ever runs a transfer, so a worker's thread count grows by 32
+plus `transfer_blocking_threads` unconditionally. Deployments that want the
+previous footprint set `transfer_io_threads = 0` (still supported).
+
 `transfer_blocking_threads` (default `max(64, 2 × CPUs)`) bounds concurrent
 local block I/O of that runtime. A write that finds the pool full waits; it
 does not fail.
@@ -187,8 +193,12 @@ away longer than `worker_lost_interval` has its blocks copied elsewhere, so
 keep planned restarts shorter than that or raise the interval for the
 maintenance window. Whether the surplus replicas are removed when that worker
 comes back with its blocks has not been verified; assume they keep occupying
-cache space until the files are freed or expire. With `false` a lost replica
-is never replenished.
+cache space until the files are freed or expire.
+
+An upgrade turns this on for an existing cluster: on a deployment that already
+runs `replicas > 1`, the master starts copying any missing replica as soon as
+it notices one, with no other change. To keep the previous behaviour — a lost
+replica is never replenished — set `master.block_replication_enabled = false`.
 
 ## Transfer jobs (`[transfer]`)
 
