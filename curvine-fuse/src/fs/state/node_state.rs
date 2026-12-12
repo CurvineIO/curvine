@@ -3280,6 +3280,192 @@ mod test {
         (ino, status)
     }
 
+    fn export_mode_conf() -> ClusterConf {
+        let mut conf = ClusterConf::default();
+        conf.fuse.export_mode = true;
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        conf
+    }
+
+    /// The export profile names a node by its backend inode id, so the nodeid a
+    /// file handle carries is the id the master allocates.
+    #[test]
+    fn export_mode_names_nodes_by_backend_id() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "a.log",
+                    FileStatus::with_name(5000, "a.log".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino
+            };
+            assert_eq!(ino, 5000);
+        });
+    }
+
+    /// A node id the daemon invents would name whatever file holds it after the
+    /// next eviction or restart, and the kernel cannot tell the reuse apart
+    /// (generations are always zero here). Export mode must refuse, while the
+    /// default profile keeps the fallback it has always had.
+    #[test]
+    fn export_mode_refuses_to_invent_a_node_id() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "a.log",
+                    FileStatus::with_name(5000, "a.log".to_string(), false),
+                    true,
+                )
+                .unwrap();
+            }
+
+            // 0 is not a backend inode id, and 5000 is already this tree's own
+            // node: neither may be papered over with a synthetic id.
+            for cv_id in [0, 5000] {
+                let err = state.dir_read().next_id(cv_id).unwrap_err();
+                assert_eq!(err.errno(), libc::EIO, "cv_id {cv_id}");
+            }
+
+            // Default profile: the same call still falls back to a local id.
+            let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
+            let plain_fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+            let plain = NodeState::new(plain_fs).unwrap();
+            {
+                let mut tree = plain.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "a.log",
+                    FileStatus::with_name(5000, "a.log".to_string(), false),
+                    true,
+                )
+                .unwrap();
+            }
+            let synthetic = plain.dir_read().next_id(5000).unwrap();
+            assert_ne!(synthetic, 5000, "the default profile keeps its fallback");
+        });
+    }
+
+    /// Namespace churn: drop the entry, re-add it, restart from a snapshot. The
+    /// node id is the backend id every time, so no id is ever handed to a second
+    /// file and a handle minted before the eviction still names the same inode.
+    #[test]
+    fn export_mode_node_ids_survive_eviction_and_restart() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            for round in 0..3 {
+                {
+                    let mut tree = state.dir_write();
+                    let ino = tree
+                        .lookup(
+                            FUSE_ROOT_ID,
+                            "churn.log",
+                            FileStatus::with_name(5100, "churn.log".to_string(), false),
+                            true,
+                        )
+                        .unwrap()
+                        .ino;
+                    assert_eq!(ino, 5100, "round {round}");
+                    // Kernel FORGET, then the entry ages out entirely.
+                    tree.forget(ino, 1).unwrap();
+                    tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+                }
+                let stats = state.clear().unwrap();
+                assert!(stats.evicted >= 1, "round {round}: entry must age out");
+            }
+
+            let state_path = Utils::temp_file();
+            let _ = std::fs::remove_file(&state_path);
+            {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "kept.log",
+                    FileStatus::with_name(5200, "kept.log".to_string(), false),
+                    true,
+                )
+                .unwrap();
+            }
+            let mut writer = StateWriter::new(&state_path).unwrap();
+            state.persist(&mut writer).await.unwrap();
+            writer.flush().unwrap();
+            drop(writer);
+
+            let restored_fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let restored = NodeState::new(restored_fs).unwrap();
+            let mut reader = StateReader::new(&state_path).unwrap();
+            restored.restore(&mut reader).await.unwrap();
+
+            // Same backend inode, same node id, after a restart.
+            let ino = restored
+                .dir_read()
+                .get_inode(5200, None)
+                .map(|inode| inode.ino)
+                .unwrap();
+            assert_eq!(ino, 5200);
+            let _ = std::fs::remove_file(&state_path);
+        });
+    }
+
+    /// A snapshot written outside export mode carries ids the daemon invented.
+    /// Restoring it would put one backend inode under two node ids, so export
+    /// mode refuses to start rather than serve ambiguous handles.
+    #[test]
+    fn export_mode_refuses_to_restore_a_non_export_snapshot() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
+            let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            // A backend id inside the reserved range forces the synthetic
+            // fallback, which is exactly the id shape export mode cannot accept.
+            let ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "legacy.log",
+                    FileStatus::with_name(FUSE_ROOT_ID as i64, "legacy.log".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino
+            };
+            assert_ne!(ino, FUSE_ROOT_ID);
+
+            let state_path = Utils::temp_file();
+            let _ = std::fs::remove_file(&state_path);
+            let mut writer = StateWriter::new(&state_path).unwrap();
+            state.persist(&mut writer).await.unwrap();
+            writer.flush().unwrap();
+            drop(writer);
+
+            let export_fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let export_state = NodeState::new(export_fs).unwrap();
+            let mut reader = StateReader::new(&state_path).unwrap();
+            let err = export_state.restore(&mut reader).await.unwrap_err();
+            assert_eq!(err.errno(), libc::EIO);
+            let _ = std::fs::remove_file(&state_path);
+        });
+    }
+
     #[test]
     fn release_without_dcache_path_still_releases_handle() {
         let rt = Arc::new(AsyncRuntime::single());

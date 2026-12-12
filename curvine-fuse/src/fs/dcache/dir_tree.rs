@@ -181,6 +181,19 @@ impl DirTree {
             return Ok(cv_id);
         }
 
+        if self.conf.export_mode {
+            // A file handle carries the node id, and the kernel compares it with
+            // the inode it finds: generations are always zero here, so an id the
+            // daemon mints itself would name whatever file happens to hold it
+            // after the next eviction or restart. Fail instead of inventing an
+            // identity the handle cannot survive.
+            return err_fuse!(
+                libc::EIO,
+                "export mode requires the backend inode id as the node id, got {}",
+                cv_id
+            );
+        }
+
         loop {
             let id = self.id_creator.next();
             if id == FUSE_ROOT_ID || id == FUSE_UNKNOWN_INO || self.inodes.contains_key(&id) {
@@ -793,6 +806,22 @@ impl DirTree {
         self.inodes.reserve(inodes_count as usize);
         for _ in 0..inodes_count {
             let inode: Inode = reader.read_struct()?;
+            // Export handles name nodes by id, so a snapshot from a non-export
+            // run is unusable: it carries ids the daemon invented, and restoring
+            // them would let one backend inode appear under two node ids, one of
+            // which the kernel may still hold. Refuse to start instead.
+            if self.conf.export_mode
+                && inode.ino != FUSE_ROOT_ID
+                && inode.master_id != Some(inode.ino as i64)
+            {
+                return err_fuse!(
+                    libc::EIO,
+                    "export mode cannot restore the dcache entry for node {} \
+                     (backend inode {:?}): the snapshot was written outside export mode",
+                    inode.ino,
+                    inode.master_id
+                );
+            }
             self.inodes.insert(inode.ino, inode);
         }
 
