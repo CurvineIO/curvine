@@ -24,6 +24,170 @@ git diff
 
 Only stage files changed in the current task/session. Confirm with user before commit.
 
+## Resolve the PR identity
+
+Resolve every variable the blocks below use **before** the first block that
+reads one; a later block must never redefine them. Pick exactly one of the
+two blocks below - a new PR or an existing PR - so the values always come
+from that PR's actual base and head.
+
+New PR:
+
+```bash
+# The remote that holds the target branch (origin unless this is a fork)
+BASE_REMOTE=origin
+# The branch the PR targets; not main for a stacked PR
+BASE_BRANCH=main
+# Cleared so the shared fetch below always resolves it for this target branch,
+# even if a previous invocation exported a value.
+BASE_SHA=
+# The remote that will hold the head branch
+HEAD_REMOTE=origin
+HEAD_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+# "branch", or "owner:branch" when the head repository differs from the base
+PR_HEAD="$HEAD_BRANCH"
+```
+
+Existing PR:
+
+```bash
+# Every identity value comes from the PR itself; nothing stays at a default.
+# The REST payload carries the full base/head repository names, so bootstrap
+# checkouts and forks resolve against the right repository rather than a
+# same-owner neighbour.
+IFS=$'\t' read -r HEAD_BRANCH BASE_BRANCH BASE_SHA BASE_REPO HEAD_REPO < <(
+  gh api "repos/{owner}/{repo}/pulls/<number>" \
+    --jq '[.head.ref, .base.ref, .base.sha, .base.repo.full_name, .head.repo.full_name] | @tsv'
+)
+# The host serving this repository; remote URLs must match it as well, so a
+# same-path mirror on another host is never mistaken for the PR repository.
+HOST=$(gh repo view --json url --jq '.url' | sed -E 's#^[a-z]+://##; s#/.*$##') || {
+  echo "cannot resolve the host of this repository" >&2; exit 1
+}
+# Normalize a remote URL to host/owner/repository: drop the scheme, user,
+# default URI port, .git suffix and case; scp-style "host:path" colons
+# become slashes. Each scheme strips only its own default port, so a
+# non-default endpoint keeps its port in the path and never matches a
+# hosted repository. Only transports that reach the hosted repository over
+# the network count: file:// and any other scheme are rejected outright,
+# and a filesystem path or relative mirror has neither a scheme nor an scp
+# colon, so neither can match the hosted identity.
+normalize_remote_url() {
+  local url="$1" scheme="" host_part authority rest
+  case "$url" in
+    *://*)
+      scheme="${url%%://*}"
+      url="${url#*://}"
+      case "$scheme" in
+        https | http | ssh | git | git+ssh | ssh+git) ;;
+        *)
+          printf '%s' "__unsupported_scheme__"
+          return 0
+          ;;
+      esac
+      # Userinfo lives only in the authority; an '@' in the path is data.
+      authority="${url%%/*}"
+      if [[ "$authority" == *@* ]]; then
+        rest=""
+        [[ "$url" == */* ]] && rest="/${url#*/}"
+        url="${authority##*@}${rest}"
+      fi
+      ;;
+    *)
+      host_part="${url%%:*}"
+      # scp-style [user@]host:path keeps its colon before the first slash;
+      # anything else is a local path that must not impersonate the host.
+      if [[ "$url" == *:* && "$host_part" != */* ]]; then
+        # An '@' after the colon belongs to the path, not to the host.
+        [[ "$host_part" == *@* ]] && url="${url#*@}"
+      else
+        printf '%s' "__filesystem_remote__"
+        return 0
+      fi
+      ;;
+  esac
+  case "$scheme" in
+    https) url=$(printf '%s' "$url" | sed -E 's#^([^/:]+):443/#\1/#') ;;
+    http) url=$(printf '%s' "$url" | sed -E 's#^([^/:]+):80/#\1/#') ;;
+    ssh | git+ssh | ssh+git) url=$(printf '%s' "$url" | sed -E 's#^([^/:]+):22/#\1/#') ;;
+    git) url=$(printf '%s' "$url" | sed -E 's#^([^/:]+):9418/#\1/#') ;;
+  esac
+  printf '%s' "$url" | sed -E 's#:#/#; s#\.git$##' | tr '[:upper:]' '[:lower:]'
+}
+
+# First remote (origin first) whose URL matches the full host/repository
+# identity. Base selection matches the fetch URL; head selection requires
+# the fetch URL and every push URL to match, because remote.<name>.pushurl
+# may publish elsewhere and the head is fetched and pushed through it.
+remote_for() {
+  local repo="$1" mode="${2:-fetch}" name url want urls fetch_url ok
+  want=$(printf '%s/%s' "$HOST" "$repo" | tr '[:upper:]' '[:lower:]')
+  for name in origin $(git remote | grep -vx origin); do
+    fetch_url=$(git remote get-url "$name" 2>/dev/null) || continue
+    if [[ "$mode" == push ]]; then
+      # A remote that fetches upstream but pushes to a fork would verify
+      # upstream's commits and then publish the checkout to the fork.
+      urls=$(printf '%s\n%s' "$fetch_url" \
+        "$(git remote get-url --push --all "$name" 2>/dev/null)")
+    else
+      urls=$fetch_url
+    fi
+    ok=1
+    for url in $urls; do
+      if [[ "$(normalize_remote_url "$url")" != "$want" ]]; then ok=0; fi
+    done
+    if (( ok )); then echo "$name"; return 0; fi
+  done
+  return 1
+}
+BASE_REMOTE=$(remote_for "$BASE_REPO") || {
+  echo "no remote points at the PR base repository $BASE_REPO" >&2; exit 1
+}
+HEAD_REMOTE=$(remote_for "$HEAD_REPO" push) || {
+  echo "no remote fetches from and only pushes to the PR head repository $HEAD_REPO" >&2; exit 1
+}
+HEAD_OWNER="${HEAD_REPO%%/*}"
+if [[ "$HEAD_REPO" == "$BASE_REPO" ]]; then
+  PR_HEAD="$HEAD_BRANCH"
+else
+  PR_HEAD="$HEAD_OWNER:$HEAD_BRANCH"
+fi
+# The gates read HEAD, so they must run on the PR's head content: a
+# same-named stale branch (or the base repository's `main` for a fork PR
+# named `main`) would scan an empty or unrelated range and still pass.
+git fetch "$HEAD_REMOTE" "$HEAD_BRANCH" || {
+  echo "cannot fetch the PR head $HEAD_BRANCH from $HEAD_REMOTE" >&2; exit 1
+}
+CURRENT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+if [[ "$CURRENT_BRANCH" != "$HEAD_BRANCH" ]]; then
+  echo "worktree is on $CURRENT_BRANCH, not the PR head $HEAD_BRANCH; check it out before running the gates" >&2; exit 1
+fi
+PR_TIP=$(git rev-parse FETCH_HEAD)
+if ! git merge-base --is-ancestor "$PR_TIP" HEAD; then
+  # Authorized history rewrites (DCO repair) are the only exception; they
+  # state the intent explicitly and use the lease in the recovery guide.
+  if [[ "${ALLOW_HEAD_REWRITE:-0}" != 1 ]]; then
+    echo "HEAD does not contain the fetched PR head $PR_TIP; update the branch, or set ALLOW_HEAD_REWRITE=1 for an authorized rewrite" >&2; exit 1
+  fi
+fi
+```
+
+Then fetch the resolved base before the gate. The fetch block also fills in
+`BASE_SHA` when the selected block above did not set it, and verifies the
+commit is actually available before the gates read their range:
+
+```bash
+git fetch "$BASE_REMOTE" "$BASE_BRANCH" || {
+  echo "cannot fetch $BASE_BRANCH from $BASE_REMOTE" >&2; exit 1
+}
+# FETCH_HEAD names the branch tip that was just fetched, even when the
+# remote's fetch refspec does not map this branch (single-branch clones).
+: "${BASE_SHA:=$(git rev-parse FETCH_HEAD)}"
+git cat-file -e "$BASE_SHA^{commit}" || {
+  echo "base commit $BASE_SHA is not in this clone after fetching $BASE_REMOTE/$BASE_BRANCH" >&2; exit 1
+}
+```
+
 ## Sensitive data gate (mandatory)
 
 Every push and every PR body must pass [cv-sensitive-review](../cv-sensitive-review/SKILL.md).
@@ -64,7 +228,6 @@ bash "$SCAN" /tmp/commit-message.md
 git add <confirmed-files>
 bash "$SCAN" --staged
 git commit -s -F /tmp/commit-message.md
-# Set BASE_SHA to the fetched target commit for this PR.
 python3 .agents/skills/cv-create-pr/scripts/check-dco.py "$BASE_SHA" HEAD
 ```
 
@@ -136,14 +299,14 @@ gh pr create --draft --base "$BASE_BRANCH" --head "$PR_HEAD" \
   --body-file /tmp/pr_body.md
 ```
 
-Specify `HEAD_REMOTE`, `HEAD_BRANCH`, and `BASE_BRANCH` from the intended PR.
-Set `PR_HEAD` to the branch name, or `owner:branch` for a fork. Omit `--draft`
+The variables come from **Resolve the PR identity** above. Omit `--draft`
 only if the user asks for a ready PR.
 
 ## Update Existing PR
 
 After the checks pass, push the approved commits to the PR's head branch.
-For a DCO-only history rewrite, use the explicit lease in the recovery guide.
+For a DCO-only history rewrite (the identity gate only allows it with
+`ALLOW_HEAD_REWRITE=1`), use the explicit lease in the recovery guide.
 To update the PR title or body:
 
 ```bash
