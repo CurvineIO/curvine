@@ -171,9 +171,15 @@ fn format_status(status: &UfsReplayStatus) -> String {
 
 /// What was registered and, per entry, the UFS operations given up.
 fn format_skip(indexes: &[u64], result: &UfsReplaySkipResult) -> String {
+    // The registry is a set and `entries` describes each index once, so the
+    // request is printed deduped and sorted too: naming an index twice
+    // registers it once.
+    let mut named = indexes.to_vec();
+    named.sort_unstable();
+    named.dedup();
     let mut out = format!(
         "registered for skipping: {} (UFS effects of these entries will NOT be performed)\n",
-        join(indexes)
+        join(&named)
     );
     for entry in &result.entries {
         match &entry.error {
@@ -192,13 +198,11 @@ fn format_skip(indexes: &[u64], result: &UfsReplaySkipResult) -> String {
         }
     }
     // A master that predates the field describes nothing.
-    let mut undescribed: Vec<u64> = indexes
+    let undescribed: Vec<u64> = named
         .iter()
         .copied()
         .filter(|index| result.entries.iter().all(|entry| entry.index != *index))
         .collect();
-    undescribed.sort_unstable();
-    undescribed.dedup();
     if !undescribed.is_empty() {
         out.push_str(&format!(
             "the master did not describe: {} (it runs an older build; its log names the \
@@ -208,7 +212,7 @@ fn format_skip(indexes: &[u64], result: &UfsReplaySkipResult) -> String {
     }
     out.push_str(&format!(
         "to withdraw before the replay consumes it: cv ufs-replay unskip {}\n",
-        indexes
+        named
             .iter()
             .map(u64::to_string)
             .collect::<Vec<_>>()
@@ -357,7 +361,12 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("did not describe"), "{text}");
-        assert!(text.contains("cv ufs-replay unskip 12 10 11\n"), "{text}");
+        assert!(text.contains("cv ufs-replay unskip 10 11 12\n"), "{text}");
+        // The registry is a set, so the header names each index once, sorted.
+        assert!(
+            text.starts_with("registered for skipping: 10, 11, 12 "),
+            "{text}"
+        );
     }
 
     // A master built before the response carried `entries` registers the skip
@@ -369,6 +378,10 @@ mod tests {
             entries: vec![],
         };
         let text = format_skip(&[10, 10], &result);
+        assert!(
+            text.starts_with("registered for skipping: 10 "),
+            "a duplicate index is registered once: {text}"
+        );
         assert!(
             text.contains("the master did not describe: 10 (it runs an older build"),
             "{text}"

@@ -108,9 +108,12 @@ struct ReplayState {
 /// The skip registry is deliberately in memory only, and replay is
 /// leader-local: a registration the replayer has not consumed is dropped as
 /// soon as this master stops leading, and the new leader retries that entry
-/// itself. A consumed registration is a different matter. The replayer moved
-/// `ufs_applied` past the entry and journaled that watermark, so no master
-/// ever attempts the entry again, on a leader change or a restart.
+/// itself. A consumed registration is a different matter: the replayer moved
+/// `ufs_applied` past the entry and journals that watermark (`record_watermark`,
+/// which runs after `consume_skip`), so a master that reads the marker never
+/// attempts the entry again, on a leader change or a restart. If that append is
+/// lost, the entry is owed again and its effects run once after all;
+/// `docs/ufs-replay-skip.md` states that window.
 #[derive(Clone)]
 pub struct UfsReplayControl {
     is_leader: Arc<AtomicBool>,
@@ -773,8 +776,12 @@ impl UfsLoader {
     }
 
     /// One marker per replayed entry: a follower only needs the latest
-    /// watermark to resume from. Losing a marker is harmless because a follower
-    /// that promotes replays the unmarked suffix, which is idempotent.
+    /// watermark to resume from. Losing the marker of a replayed entry is
+    /// harmless because a follower that promotes replays the unmarked suffix,
+    /// which is idempotent. A skipped entry is the exception: replaying it runs
+    /// the effects the operator gave up, so it is the one case where a lost
+    /// marker changes what the UFS sees. The skip itself was logged, with its
+    /// operations, when it was consumed.
     fn record_watermark(&self, reached: Option<AppliedIndex>) {
         if !self.is_leader.load(Ordering::Acquire) {
             return;
@@ -847,8 +854,16 @@ impl UfsLoader {
                 match self.skip_entry(entry) {
                     Ok(Skip::Done(reached)) => Ok(reached),
                     // Start over: the entry is owed again, and leadership and
-                    // shutdown are re-read before it is attempted.
-                    Ok(Skip::Withdrawn) => continue,
+                    // shutdown are re-read before it is attempted. The failing
+                    // clock restarts with the attempt: the entry was not being
+                    // retried while the registration stood, so counting that
+                    // time would report the first failure after a withdrawal as
+                    // long-running (and raise `stalled`) although it just
+                    // resumed.
+                    Ok(Skip::Withdrawn) => {
+                        failing_since = None;
+                        continue;
+                    }
                     Err(e) => Err(e),
                 }
             } else {

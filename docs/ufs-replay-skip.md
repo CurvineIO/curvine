@@ -26,18 +26,29 @@ diverge from the Curvine namespace for the paths that entry touched. The skip
 command prints the operations of every entry it names; keep that list, and
 re-export or fix those paths by hand afterwards.
 
-**A consumed skip is permanent.** A skip goes through two states:
+**A consumed skip is permanent as far as its journaled watermark reaches.** A
+skip goes through two states:
 
 - *Registered*: the request is in the memory of the active master and the
   replayer has not reached the entry, or has not retried it yet. Nothing is
   given up so far. `unskip` withdraws the registration, and a change of the
   active master drops it: the new leader retries the entry itself, and the skip
   has to be issued again if the entry still fails there.
-- *Consumed*: the replayer stepped over the entry. The new watermark is
-  journaled like the watermark of a replayed entry, so it reaches every master
-  and survives restarts. No master, current or future, attempts the entry
-  again, and its UFS effects are never performed unless you perform them by
-  hand.
+- *Consumed*: the replayer stepped over the entry and moved `ufs_applied` past
+  it. The new watermark is journaled like the watermark of a replayed entry, so
+  it reaches every master and survives restarts. Once that marker is in the
+  journal, no master, current or future, attempts the entry again, and its UFS
+  effects are not performed unless you perform them by hand.
+
+  The exception is the window every watermark has: if appending the marker
+  fails, or this master stops leading between stepping over the entry and
+  appending it, the marker is lost. A replayed entry is then simply replayed,
+  which is harmless because its UFS operations are idempotent; a skipped entry
+  is replayed as well, so the effects you gave up do run once after all, on the
+  master that takes over. `unskip` cannot help there — the registration is
+  already gone. After a leader change, check that `status` shows `ufs_applied`
+  at or past the index: if the entry is `failing` again instead, its marker was
+  lost and the skip has to be issued again.
 
 What is logged:
 
@@ -57,7 +68,7 @@ Rules:
 
 - Only the active master serves a skip. Every index must still be owed, that is
   inside `(ufs_applied, applied]`; one index outside that range rejects the
-  whole request. At most 64 indexes per request.
+  whole request. At most 64 indexes per request, duplicates included.
 - By default the only index accepted is the entry the replayer is failing on,
   the one `status` shows as `failing`. A mistyped index is refused instead of
   giving up another entry. The master applies this rule to the CLI, the RPC and
@@ -181,8 +192,9 @@ Status response:
 
 `failing` is absent when no entry is failing.
 
-Skip response, with the status taken right after the registration and one
-element of `entries` per named index, in ascending order:
+Skip response, with the status taken right after the registration, one element
+of `entries` per named index, in ascending order, and `registered` listing the
+same indexes once each (the registry is a set):
 
 ```json
 {

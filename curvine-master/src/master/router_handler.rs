@@ -1141,9 +1141,12 @@ async fn ufs_replay_skip(
         ),
     );
     let result = result?;
-    // "registered", not "skipped": the replayer steps over them later.
+    // "registered", not "skipped": the replayer steps over them later. Taken
+    // from `entries` so the two lists agree: the registry is a set, and a
+    // request that names an index twice registers and gets described once.
+    let registered: Vec<u64> = result.entries.iter().map(|entry| entry.index).collect();
     Ok(Json(json!({
-        "registered": req.indexes,
+        "registered": registered,
         "entries": result.entries,
         "status": result.status,
     })))
@@ -1655,6 +1658,14 @@ worker_num{tag=\"lost\"} 1
         // The entry carries no UFS operation, and the answer says so.
         assert_eq!(rep["entries"], json!([{ "index": 1, "ops": [] }]));
         assert_eq!(rep["status"]["skip_indexes"], json!([1]));
+
+        // Naming an index twice registers it once, and the answer says so: the
+        // registry is a set, and `entries` describes the index once.
+        let dup = r#"{"indexes":[1,1],"force":true}"#;
+        let (code, rep) = rt.block_on(json_call(&router, Method::POST, SKIP, dup));
+        assert_eq!(code, StatusCode::OK, "{rep}");
+        assert_eq!(rep["registered"], json!([1]), "{rep}");
+        assert_eq!(rep["entries"], json!([{ "index": 1, "ops": [] }]), "{rep}");
 
         let (code, status) = rt.block_on(json_call(&router, Method::GET, STATUS, ""));
         assert_eq!(code, StatusCode::OK, "{status}");
