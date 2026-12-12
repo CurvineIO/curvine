@@ -235,4 +235,58 @@ echo 'export CURVINE_ENABLE_S3_GATEWAY=${CURVINE_ENABLE_S3_GATEWAY:-1}' >> "$SAN
 FAKE_S3_GATEWAY_UNIT_ACTIVE=1 run_stop
 grep -qF 'curvine-s3-gateway.sh' "$SANDBOX/calls.log" && fail "stop managed a gateway that systemd runs"
 
-echo "PASS: local-cluster.sh stop force kills only the services in its pid files"
+# --- scenario 8: status must not trust a pid file that names another program --
+
+if command -v ps > /dev/null 2>&1; then
+  setup_sandbox stale-status
+  echo "$UNRELATED_PID" > "$SANDBOX/logs/master.pid"
+  env -u CURVINE_CONF_FILE -u CURVINE_CONF_DIR -u CURVINE_LOG_DIR -u CURVINE_ENABLE_S3_GATEWAY \
+    bash "$SANDBOX/bin/local-cluster.sh" status > "$SANDBOX/run.log" 2>&1 ||
+    fail "local-cluster.sh status exited non-zero"
+  grep -qF 'master is running' "$SANDBOX/run.log" &&
+    fail "status reported a reused PID as the running master"
+  grep -qF 'master is not running (stale PID file exists)' "$SANDBOX/run.log" ||
+    fail "status did not flag the stale master pid file"
+  grep -qF 'Some services are not running' "$SANDBOX/run.log" ||
+    fail "status did not report the cluster as down"
+else
+  echo "SKIP scenario 8: ps is not installed, so the identity check is skipped too"
+fi
+
+# --- scenario 9: the stop verification ignores pids that name another program --
+
+if command -v ps > /dev/null 2>&1; then
+  setup_sandbox stale-verify
+  echo "$UNRELATED_PID" > "$SANDBOX/logs/worker.pid"
+  run_stop
+  grep -qF 'master is still running' "$SANDBOX/run.log" ||
+    fail "stop did not report the master that survived the graceful stop"
+  grep -qF 'worker is still running' "$SANDBOX/run.log" &&
+    fail "stop reported a reused-pid worker as still running"
+else
+  echo "SKIP scenario 9: ps is not installed, so the identity check is skipped too"
+fi
+
+# --- scenario 10: start proceeds when the only "running" pid is another program --
+# The master stub writes no pid file, so wait_service_ready must reject the
+# stale master.pid immediately instead of polling its RPC port.
+
+if command -v ps > /dev/null 2>&1; then
+  setup_sandbox stale-start
+  rm -f "$SANDBOX/logs/worker.pid"
+  echo "$UNRELATED_PID" > "$SANDBOX/logs/master.pid"
+  env -u CURVINE_CONF_FILE -u CURVINE_CONF_DIR -u CURVINE_LOG_DIR -u CURVINE_ENABLE_S3_GATEWAY \
+    bash "$SANDBOX/bin/local-cluster.sh" start > "$SANDBOX/run.log" 2>&1 || true
+  grep -qF 'Some services are already running' "$SANDBOX/run.log" &&
+    fail "start refused to run: a reused PID was taken as the running master"
+  grep -qF 'ignoring it' "$SANDBOX/run.log" ||
+    fail "start did not report the ignored stale master pid file"
+  grep -qF 'curvine-master.sh start' "$SANDBOX/calls.log" ||
+    fail "start never invoked the master start script"
+  grep -qF 'master exited before RPC port 18895 became ready' "$SANDBOX/run.log" ||
+    fail "wait_service_ready did not reject the stale master pid"
+else
+  echo "SKIP scenario 10: ps is not installed, so the identity check is skipped too"
+fi
+
+echo "PASS: local-cluster.sh only acts on pid files that name the service"
