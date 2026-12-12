@@ -15,7 +15,8 @@
 use super::*;
 use crate::proto::raft::{SnapshotFileInfo, SnapshotFileList};
 use crate::raft::storage::{
-    ApplyMsg, HashAppStorage, MemLogStorage, RocksAppStorage, RocksLogStorage,
+    AdoptionGate, ApplyMsg, HashAppStorage, LogStorage, MemLogStorage, OwedPayloadProblem,
+    OwedRestoreMode, RocksAppStorage, RocksLogStorage, VerifiedOwedRange,
 };
 use curvine_config::RaftPeer;
 use curvine_net::net::{InetAddr, NetUtils};
@@ -381,13 +382,23 @@ fn test_rocks_node_with_app<B: AppStorage>(
         peer_ids.push(id);
     }
     peer_ids.sort_unstable();
+    // `get_available_port` releases the probe socket before returning, so an
+    // unrelated peer can receive this node's own port back; two peers sharing
+    // a port resolve to the wrong node id.
+    let mut used_ports = std::collections::HashSet::new();
+    used_ports.insert(conf.rpc_port);
     conf.journal_addrs = peer_ids
         .into_iter()
         .map(|peer_id| {
             let port = if peer_id == id {
                 conf.rpc_port
             } else {
-                NetUtils::get_available_port()
+                loop {
+                    let port = NetUtils::get_available_port();
+                    if used_ports.insert(port) {
+                        break port;
+                    }
+                }
             };
             RaftPeer::new(peer_id, &conf.hostname, port)
         })
@@ -449,6 +460,67 @@ fn test_rocks_node_with_app<B: AppStorage>(
                 .time_to_live(Duration::from_secs(600))
                 .build(),
         ),
+    }
+}
+
+/// An application store double whose FSM state the test sets: the compaction
+/// clamp reads the running application's replay floor, which the in-memory
+/// stores otherwise never advance. Everything else is delegated.
+#[derive(Clone)]
+struct StatedApp<B> {
+    inner: B,
+    state: FsmState,
+}
+
+impl<B> StatedApp<B> {
+    fn new(inner: B, applied: u64, applied_term: u64, ufs_applied: u64, ufs_term: u64) -> Self {
+        Self {
+            inner,
+            state: FsmState {
+                applied: AppliedIndex {
+                    term: applied_term,
+                    index: applied,
+                    ..Default::default()
+                },
+                ufs_applied: AppliedIndex {
+                    term: ufs_term,
+                    index: ufs_applied,
+                    ..Default::default()
+                },
+            },
+        }
+    }
+}
+
+impl<B: AppStorage> AppStorage for StatedApp<B> {
+    async fn apply(&self, wait: bool, msg: ApplyMsg) -> RaftResult<()> {
+        self.inner.apply(wait, msg).await
+    }
+
+    fn get_fsm_state(&self) -> FsmState {
+        self.state.clone()
+    }
+
+    async fn reset(&self) -> RaftResult<()> {
+        self.inner.reset().await
+    }
+
+    async fn role_change(&self, role: StateRole) -> RaftResult<()> {
+        self.inner.role_change(role).await
+    }
+
+    async fn create_snapshot(&self) -> RaftResult<SnapshotData> {
+        let mut snapshot = self.inner.create_snapshot().await?;
+        snapshot.fsm_state = self.state.clone();
+        Ok(snapshot)
+    }
+
+    async fn apply_snapshot(&self, snapshot: SnapshotData) -> RaftResult<()> {
+        self.inner.apply_snapshot(snapshot).await
+    }
+
+    fn snapshot_dir(&self, snapshot_id: u64) -> RaftResult<String> {
+        self.inner.snapshot_dir(snapshot_id)
     }
 }
 
@@ -1425,7 +1497,8 @@ fn snapshot_payload_restores_the_ufs_backlog_on_the_receiver() {
     );
 
     // A local restart has the range in its own log, so an older snapshot
-    // without the payload is still installable.
+    // without the payload is still installable; the snapshot was created
+    // here, so its creation recorded the range as verified.
     let local = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
     let local_entries: Vec<Entry> = (1..=10)
         .map(|index| Entry {
@@ -1435,6 +1508,21 @@ fn snapshot_payload_restores_the_ufs_backlog_on_the_receiver() {
         })
         .collect();
     local.storage.append(&local_entries).unwrap();
+    local
+        .storage
+        .log_store
+        .set_verified_owed_range(owed_record(
+            OWED_FROM,
+            applied.index,
+            applied.index,
+            applied.term,
+        ))
+        .unwrap();
+    local
+        .storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&data_without_payload(&data)))
+        .unwrap();
     assert!(local
         .storage
         .restore_owed_entries(&data_without_payload(&data))
@@ -1444,6 +1532,11 @@ fn snapshot_payload_restores_the_ufs_backlog_on_the_receiver() {
     // still goes through, and says that the range is not replayable here.
     let other = test_rocks_node_with_conf(rt, 1, &mut conf);
     let missing = data_without_payload(&data);
+    other
+        .storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&missing))
+        .unwrap();
     assert!(!other.storage.restore_owed_entries(&missing).unwrap());
     assert!(other.storage.scan_entries(5, 11).unwrap().is_empty());
 
@@ -1474,6 +1567,43 @@ fn owed_checkpoint(
     applied: u64,
     payload: Option<&[Entry]>,
 ) -> SnapshotData {
+    owed_checkpoint_with(rt, node_id, applied, OWED_FROM, payload)
+}
+
+/// `owed_checkpoint` with an explicit UFS watermark; `ufs_applied == applied`
+/// makes the snapshot owe nothing.
+fn owed_checkpoint_with(
+    rt: &Arc<Runtime>,
+    node_id: u64,
+    applied: u64,
+    ufs_applied: u64,
+    payload: Option<&[Entry]>,
+) -> SnapshotData {
+    owed_checkpoint_at(rt, node_id, applied, 1, ufs_applied, payload)
+}
+
+/// `owed_checkpoint_with` with an explicit applied term.
+fn owed_checkpoint_at(
+    rt: &Arc<Runtime>,
+    node_id: u64,
+    applied: u64,
+    applied_term: u64,
+    ufs_applied: u64,
+    payload: Option<&[Entry]>,
+) -> SnapshotData {
+    owed_checkpoint_full(rt, node_id, applied, applied_term, ufs_applied, 1, payload)
+}
+
+/// `owed_checkpoint_at` with an explicit term for the UFS watermark entry.
+fn owed_checkpoint_full(
+    rt: &Arc<Runtime>,
+    node_id: u64,
+    applied: u64,
+    applied_term: u64,
+    ufs_applied: u64,
+    ufs_term: u64,
+    payload: Option<&[Entry]>,
+) -> SnapshotData {
     let source_dir = Utils::test_sub_dir(format!("owed-source-{}", Utils::rand_id()));
     let source: RocksAppStorage<String, String> = RocksAppStorage::new(&source_dir);
     let dir = rt.block_on(source.create_snapshot()).unwrap().data_dir();
@@ -1488,13 +1618,13 @@ fn owed_checkpoint(
         node_id,
         FsmState {
             applied: AppliedIndex {
-                term: 1,
+                term: applied_term,
                 index: applied,
                 ..Default::default()
             },
             ufs_applied: AppliedIndex {
-                term: 1,
-                index: OWED_FROM,
+                term: ufs_term,
+                index: ufs_applied,
                 ..Default::default()
             },
         },
@@ -1505,29 +1635,39 @@ fn owed_checkpoint(
 fn raft_snapshot_of(data: &SnapshotData) -> Snapshot {
     let mut snapshot = Snapshot::default();
     snapshot.mut_metadata().index = data.fsm_state.applied.index;
-    snapshot.mut_metadata().term = 1;
+    snapshot.mut_metadata().term = data.fsm_state.applied.term;
     snapshot.data = data.encode_to_vec();
     snapshot
 }
 
 /// Restart member 1 with `data` as its registered snapshot and `local` as the
 /// journal entries its log store kept, through the production constructor.
+/// `verified` records the range as snapshot creation would have before the
+/// payload was lost.
 fn restart_on_registered_snapshot(
     rt: &Arc<Runtime>,
     data: &SnapshotData,
     local: &[Entry],
+    verified: bool,
 ) -> RaftResult<RaftNode<RocksLogStorage, RocksAppStorage<String, String>>> {
     let mut conf = JournalConf::with_test();
     conf.rpc_retry_max_duration_ms = 0;
     conf.conn_retry_max_duration_ms = 0;
     conf.journal_dir = Utils::test_sub_dir(format!("owed-restart-{}", Utils::rand_id()));
+    let mut used_ports = std::collections::HashSet::new();
+    used_ports.insert(conf.rpc_port);
     conf.journal_addrs = vec![1, 2, 3]
         .into_iter()
         .map(|peer_id| {
             let port = if peer_id == 1 {
                 conf.rpc_port
             } else {
-                NetUtils::get_available_port()
+                loop {
+                    let port = NetUtils::get_available_port();
+                    if used_ports.insert(port) {
+                        break port;
+                    }
+                }
             };
             RaftPeer::new(peer_id, &conf.hostname, port)
         })
@@ -1543,6 +1683,16 @@ fn restart_on_registered_snapshot(
         .unwrap();
     log_store.append(local).unwrap();
     log_store.apply_snapshot(raft_snapshot_of(data)).unwrap();
+    if verified {
+        log_store
+            .set_verified_owed_range(owed_record(
+                data.fsm_state.ufs_applied.index,
+                data.fsm_state.applied.index,
+                data.fsm_state.applied.index,
+                data.fsm_state.applied.term,
+            ))
+            .unwrap();
+    }
 
     let app_dir = Utils::test_sub_dir(format!("owed-restart-app-{}", Utils::rand_id()));
     let app: RocksAppStorage<String, String> = RocksAppStorage::new(&app_dir);
@@ -1562,6 +1712,20 @@ fn restart_on_registered_snapshot(
         ),
         &slog::Logger::root(slog::Discard, slog::o!()),
     ))
+}
+
+fn owed_record(
+    from: u64,
+    covered_to: u64,
+    snapshot_index: u64,
+    snapshot_term: u64,
+) -> VerifiedOwedRange {
+    VerifiedOwedRange {
+        from,
+        covered_to,
+        snapshot_index,
+        snapshot_term,
+    }
 }
 
 fn scanned_indexes<A: LogStorage, B: AppStorage>(
@@ -1587,7 +1751,7 @@ fn a_member_starts_on_a_registered_snapshot_whose_owed_range_is_gone() {
     let rt = JournalConf::with_test().create_runtime();
     let data = owed_checkpoint(&rt, 1, 10, None);
 
-    let node = restart_on_registered_snapshot(&rt, &data, &[])
+    let node = restart_on_registered_snapshot(&rt, &data, &[], false)
         .expect("a snapshot without its owed range must not keep the member from starting");
 
     assert_eq!(node.storage.get_fsm_state().applied.index, 10);
@@ -1607,7 +1771,7 @@ fn a_member_starts_on_a_registered_snapshot_whose_owed_payload_is_corrupt() {
     let len = std::fs::metadata(&path).unwrap().len() as usize;
     std::fs::write(&path, vec![0xff_u8; len]).unwrap();
 
-    let node = restart_on_registered_snapshot(&rt, &data, &[])
+    let node = restart_on_registered_snapshot(&rt, &data, &[], false)
         .expect("a corrupt owed payload must not keep the member from starting");
 
     assert_eq!(node.storage.get_fsm_state().applied.index, 10);
@@ -1636,7 +1800,7 @@ fn a_member_starts_on_a_registered_snapshot_whose_owed_payload_is_truncated() {
         .set_len(len - 3)
         .unwrap();
 
-    let node = restart_on_registered_snapshot(&rt, &data, &[])
+    let node = restart_on_registered_snapshot(&rt, &data, &[], false)
         .expect("a truncated owed payload must not keep the member from starting");
 
     assert_eq!(node.storage.get_fsm_state().applied.index, applied);
@@ -1644,6 +1808,114 @@ fn a_member_starts_on_a_registered_snapshot_whose_owed_payload_is_truncated() {
         scanned_indexes(&node, OWED_FROM + 1, applied + 1),
         (OWED_FROM + 1..=OWED_FROM + page).collect::<Vec<_>>(),
         "only the pages read before the cut are restored"
+    );
+}
+
+/// A transient read failure can stop the validation pass early while the write
+/// pass, reading the same file again, gets past the failure. Entries beyond the
+/// last validated one were never checked - a decreasing term, a conflict with
+/// committed history - and must not be written or recorded as verified
+/// coverage.
+#[test]
+fn a_transient_read_error_does_not_write_unvalidated_entries() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    let last_validated = OWED_FROM + 2;
+    let validated = owed_entries(OWED_FROM + 1..=last_validated, 3, b"owed");
+    // A decreasing term: never checked by the validation pass, so only the
+    // validated-prefix bound keeps it out of the log.
+    let unchecked = owed_entries(OWED_FROM + 3..=OWED_FROM + 4, 2, b"unchecked");
+    let mut pass = 0;
+    let (restored, problem) = node
+        .storage
+        .restore_owed_payload_with(
+            OWED_FROM,
+            1,
+            OWED_FROM + 4,
+            3,
+            OwedRestoreMode::Install,
+            &mut |apply: &mut dyn FnMut(&[Entry]) -> RaftResult<()>| {
+                pass += 1;
+                apply(&validated)?;
+                if pass == 1 {
+                    return Err("transient read error after the first page"
+                        .to_string()
+                        .into());
+                }
+                apply(&unchecked)?;
+                Ok((validated.len() + unchecked.len()) as u64)
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        restored, last_validated,
+        "the write pass must stop at the last entry the validation pass checked"
+    );
+    assert!(matches!(problem, Some(OwedPayloadProblem::Unusable(_))));
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, OWED_FROM + 5),
+        (OWED_FROM + 1..=last_validated).collect::<Vec<_>>(),
+        "entries the validation pass never saw must not reach the log"
+    );
+}
+
+/// The rejected payload is what makes an adoption safe to register: a restart
+/// revalidates whatever stays beside the checkpoint in install mode, which
+/// cannot see the committed evidence that refused it. When the file cannot be
+/// removed the adoption must fail instead of registering a checkpoint whose
+/// payload would later verify itself.
+#[test]
+#[cfg(unix)]
+fn a_rejected_payload_that_cannot_be_removed_aborts_the_adoption() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    let mut local = owed_entries(1..=7, 1, b"committed");
+    local.extend(owed_entries(8..=10, 3, b"committed"));
+    node.storage.append(&local).unwrap();
+    node.storage.set_hard_state_commit(10).unwrap();
+
+    let mut adopted = owed_checkpoint_at(
+        &rt,
+        1,
+        10,
+        3,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=7, 3, b"foreign")),
+    );
+    adopted.node_id = 1;
+    let dir = adopted.data_dir();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = std::path::Path::new(&dir).join("write-probe");
+    if std::fs::write(&probe, b"x").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipping: this environment can write to a 0o555 directory");
+        return;
+    }
+
+    let result = node.storage.install_adopted_snapshot(adopted, 2, None);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        result.is_err(),
+        "an adoption must abort when the rejected payload cannot be removed"
+    );
+    assert!(
+        node.storage.log_store.latest_snapshot().unwrap().is_none(),
+        "the checkpoint whose payload survived must not register"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        None,
+        "an aborted adoption must not publish a record"
     );
 }
 
@@ -1655,7 +1927,7 @@ fn a_lost_owed_payload_falls_back_to_the_range_in_the_local_log() {
     let data = owed_checkpoint(&rt, 1, 10, Some(&owed_entries(5..=10, 1, b"owed")));
     std::fs::remove_file(RaftUtils::owed_entries_path(data.data_dir())).unwrap();
 
-    let node = restart_on_registered_snapshot(&rt, &data, &owed_entries(1..=10, 1, b"local"))
+    let node = restart_on_registered_snapshot(&rt, &data, &owed_entries(1..=10, 1, b"local"), true)
         .expect("a lost owed payload must not keep the member from starting");
 
     assert_eq!(node.storage.first_index().unwrap(), 11);
@@ -1671,6 +1943,3309 @@ fn a_lost_owed_payload_falls_back_to_the_range_in_the_local_log() {
     let files = registered.files_data.unwrap().files;
     assert!(!files.is_empty());
     assert!(files.iter().all(|file| file.path != OWED_ENTRIES_FILE));
+}
+
+/// Without a payload the fallback probe must not accept a log that merely has
+/// the indexes: an entry is identified by (index, term), and a stale tail from
+/// another term is exactly what the log of a snapshot receiver holds below the
+/// leader's first index. A verified-range record matching the indexes alone is
+/// no evidence either, so the probe must also match the ending term. The
+/// rejected tail is removed durably, so a promoted receiver reports the gap
+/// instead of replaying foreign UFS side effects.
+#[test]
+fn a_lost_owed_payload_is_not_restored_from_a_stale_log_of_another_term() {
+    let rt = JournalConf::with_test().create_runtime();
+    let data = owed_checkpoint(&rt, 1, 10, Some(&owed_entries(5..=10, 1, b"payload")));
+    std::fs::remove_file(RaftUtils::owed_entries_path(data.data_dir())).unwrap();
+
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt, 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=10, 2, b"stale"))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 10, 10, 1))
+        .unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&data))
+        .unwrap();
+
+    assert!(
+        !node.storage.restore_owed_entries(&data).unwrap(),
+        "a log whose entries come from another term does not hold the owed range"
+    );
+    assert!(
+        node.storage
+            .scan_entries(OWED_FROM + 1, 11)
+            .unwrap()
+            .is_empty(),
+        "the stale tail must be removed so UFS replay reports the gap"
+    );
+}
+
+/// A partially usable payload keeps what it verified and the unverified
+/// remainder is removed: UFS replay resumes at the verified prefix and then
+/// reports the gap instead of executing the stale tail.
+#[test]
+fn a_partial_owed_payload_keeps_its_prefix_and_drops_the_stale_tail() {
+    let rt = JournalConf::with_test().create_runtime();
+    // The snapshot owes (4, 10] but its payload only covers (4, 7].
+    let data = owed_checkpoint(&rt, 1, 10, Some(&owed_entries(5..=7, 1, b"verified")));
+
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt, 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=10, 2, b"stale"))
+        .unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&data))
+        .unwrap();
+
+    assert!(
+        !node.storage.restore_owed_entries(&data).unwrap(),
+        "a payload that ends early does not hold the whole owed range"
+    );
+    assert_eq!(
+        node.storage
+            .scan_entries(OWED_FROM + 1, 11)
+            .unwrap()
+            .iter()
+            .map(|entry| (entry.index, entry.term))
+            .collect::<Vec<_>>(),
+        vec![(5, 1), (6, 1), (7, 1)],
+        "the verified prefix stays and the unverified stale tail is removed"
+    );
+}
+
+/// A later install of the same snapshot without its payload must keep the
+/// prefix an earlier partial install verified: the record still names that
+/// prefix, so the rows remain attributable, and dropping them would stall UFS
+/// replay at the first index of a range whose beginning is replayable.
+#[test]
+fn a_verified_prefix_survives_a_reinstall_without_the_payload() {
+    let rt = JournalConf::with_test().create_runtime();
+    // The snapshot owes (4, 10], but its first install's payload only covers
+    // (4, 7], so the install records (4, 7].
+    let data = owed_checkpoint(&rt, 1, 10, Some(&owed_entries(5..=7, 1, b"verified")));
+
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt, 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=10, 2, b"stale"))
+        .unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&data))
+        .unwrap();
+    assert!(!node.storage.restore_owed_entries(&data).unwrap());
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 10, 1)),
+        "the partial install records the prefix it verified"
+    );
+
+    // The payload is gone when the same snapshot is installed again, e.g.
+    // after a restart of its owner that lost the optional file.
+    std::fs::remove_file(RaftUtils::owed_entries_path(data.data_dir())).unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&data))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&data).unwrap(),
+        "the prefix is a strict part of the owed range, not all of it"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 11),
+        vec![5, 6, 7],
+        "the verified prefix must survive the reinstall without the payload"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 10, 1)),
+        "the record must keep naming the prefix"
+    );
+}
+
+/// A reinstall's payload can verify further than the prefix an earlier
+/// partial install recorded. The larger prefix must be kept and recorded;
+/// deleting back to the recorded end would discard rows this install just
+/// verified and stall UFS replay at the first dropped index.
+#[test]
+fn a_partial_payload_extends_the_recorded_prefix() {
+    let rt = JournalConf::with_test().create_runtime();
+    // The snapshot owes (4, 12], but the first install's payload covers only
+    // (4, 7], so it records (4, 7].
+    let first = owed_checkpoint(&rt, 1, 12, Some(&owed_entries(5..=7, 1, b"first")));
+
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 2, b"stale"))
+        .unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(!node.storage.restore_owed_entries(&first).unwrap());
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 12, 1))
+    );
+
+    // The reinstalled payload verifies further, (4, 9], but is still
+    // incomplete: the probe rejects and the prefix branch runs.
+    let second = owed_checkpoint(&rt, 1, 12, Some(&owed_entries(5..=9, 1, b"second")));
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&second))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&second).unwrap(),
+        "the payload verified only a strict prefix of the owed range"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 8, 9],
+        "the larger verified prefix must survive"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 9, 12, 1)),
+        "the record must name the larger prefix"
+    );
+}
+
+/// An adopted snapshot records the range its own payload verified in the
+/// same batch that registers it. Without the record, a later install of the
+/// same snapshot after the optional payload is lost rejects the owed range
+/// and deletes rows UFS replay still needs.
+#[test]
+fn an_adopted_snapshot_records_its_verified_range_with_registration() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // This member has an older registered snapshot and its record.
+    let previous = owed_checkpoint(&rt, 1, 10, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&previous))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 10, 10, 1))
+        .unwrap();
+
+    // A peer's checkpoint at (12, 1) whose payload covers (4, 12].
+    let mut adopted = owed_checkpoint(&rt, 2, 12, Some(&owed_entries(5..=12, 1, b"adopted")));
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted.clone(), 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "registration must publish the range the adopted payload verified"
+    );
+
+    // The optional payload is lost before the member restarts.
+    std::fs::remove_file(RaftUtils::owed_entries_path(adopted.data_dir())).unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&adopted))
+        .unwrap();
+    assert!(
+        node.storage.restore_owed_entries(&adopted).unwrap(),
+        "the recorded range must survive the payload loss"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 8, 9, 10, 11, 12],
+        "the adopted range stays readable for UFS replay"
+    );
+}
+
+/// Adopting on a member that never registered a snapshot goes through
+/// `create_snapshot`; the record is staged and promoted there in the
+/// registration batch, so the payload-loss restart keeps the range too.
+#[test]
+fn a_first_adopted_snapshot_records_its_verified_range_too() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    let mut adopted = owed_checkpoint(&rt, 2, 12, Some(&owed_entries(5..=12, 1, b"adopted")));
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted.clone(), 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "the first adoption promotes its staged record with the registration"
+    );
+
+    std::fs::remove_file(RaftUtils::owed_entries_path(adopted.data_dir())).unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&adopted))
+        .unwrap();
+    assert!(node.storage.restore_owed_entries(&adopted).unwrap());
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 8, 9, 10, 11, 12]
+    );
+}
+
+/// An adoption records coverage for the rows it persisted, never for a log it
+/// did not check. A member whose log lost rows inside the owed range keeps
+/// the smaller prefix a previous partial install recorded; the adopted
+/// payload restores the missing rows before the record publishes, so losing
+/// the optional file afterwards costs nothing.
+#[test]
+fn an_adopted_snapshot_restores_its_owed_rows_over_a_local_gap() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A previous partial install of a (10, 1) snapshot kept 5..=7 and
+    // recorded the prefix; the rows above it never survived.
+    let previous = owed_checkpoint(&rt, 1, 10, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&previous))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 7, 10, 1))
+        .unwrap();
+    node.storage
+        .log_store
+        .delete_covered_entries(8, 11)
+        .unwrap();
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 11, 12]
+    );
+
+    // The adopted (12, 1) payload covers the whole owed range, gap included.
+    let mut adopted = owed_checkpoint(&rt, 2, 12, Some(&owed_entries(5..=12, 1, b"adopted")));
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted.clone(), 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "the adoption records the range its payload persisted"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 8, 9, 10, 11, 12],
+        "the payload rows fill the gap before the record publishes"
+    );
+
+    // The optional payload is lost before the member restarts; the record and
+    // the rows it covers are already on disk.
+    std::fs::remove_file(RaftUtils::owed_entries_path(adopted.data_dir())).unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&adopted))
+        .unwrap();
+    assert!(node.storage.restore_owed_entries(&adopted).unwrap());
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 8, 9, 10, 11, 12],
+        "the adopted range stays readable after the payload loss"
+    );
+}
+
+/// A partial adopted payload verifies a strict prefix of the snapshot's owed
+/// range, and the record must publish anyway: its identity names the
+/// snapshot, not the covered end. Without it a later install of the same
+/// snapshot after the payload is lost finds no matching record and drops the
+/// rows the adoption persisted.
+#[test]
+fn a_partial_adopted_snapshot_publishes_its_verified_prefix() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    let previous = owed_checkpoint(&rt, 1, 10, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&previous))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 10, 10, 1))
+        .unwrap();
+
+    // The adopted payload covers only (4, 7] of (4, 12].
+    let mut adopted = owed_checkpoint(&rt, 2, 12, Some(&owed_entries(5..=7, 1, b"adopted")));
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted.clone(), 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 12, 1)),
+        "a partial adoption publishes the prefix under the adopting snapshot's identity"
+    );
+
+    // The payload is lost; the reinstall must keep the persisted prefix and
+    // drop the unverified tail.
+    std::fs::remove_file(RaftUtils::owed_entries_path(adopted.data_dir())).unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&adopted))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&adopted).unwrap(),
+        "the payload verified only a strict prefix of the owed range"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7],
+        "the prefix the adoption persisted must survive the payload loss"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 12, 1)),
+        "the record still names the prefix"
+    );
+}
+
+/// The first registration path stages the partial adoption's record and
+/// promotes it inside `create_snapshot`'s batch, gated on the same identity.
+#[test]
+fn a_first_adopted_snapshot_publishes_a_partial_verified_prefix_too() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    let mut adopted = owed_checkpoint(&rt, 2, 12, Some(&owed_entries(5..=7, 1, b"adopted")));
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted.clone(), 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 12, 1)),
+        "the staged record is promoted by the first registration's batch"
+    );
+
+    std::fs::remove_file(RaftUtils::owed_entries_path(adopted.data_dir())).unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&adopted))
+        .unwrap();
+    assert!(!node.storage.restore_owed_entries(&adopted).unwrap());
+    assert_eq!(scanned_indexes(&node, OWED_FROM + 1, 13), vec![5, 6, 7]);
+}
+
+/// A prefix record names the snapshot that verified it. Without a payload,
+/// installing a newer snapshot cannot borrow an older snapshot's record even
+/// though the terms match: nothing attributes those rows to the new
+/// snapshot's history, so the range is rejected and dropped (fail closed).
+#[test]
+fn a_prefix_record_of_another_snapshot_is_not_kept() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    let previous = owed_checkpoint(&rt, 1, 10, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&previous))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 7, 10, 1))
+        .unwrap();
+
+    // A payload-free (12, 1) snapshot arrives; the only record left names
+    // the older (10, 1) snapshot.
+    let newer = owed_checkpoint(&rt, 1, 12, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&newer))
+        .unwrap();
+    assert!(!node.storage.restore_owed_entries(&newer).unwrap());
+    assert!(
+        node.storage
+            .scan_entries(OWED_FROM + 1, 13)
+            .unwrap()
+            .is_empty(),
+        "a record of another snapshot attributes nothing"
+    );
+}
+
+/// Adoptions of different keys run concurrently, and the copy that loses the
+/// race must be discarded before it writes a single payload row: a stale
+/// copy's divergent payload would otherwise overwrite committed entries - or
+/// the verified range of the snapshot registered meanwhile - while its
+/// registration is rejected and the writes stay behind.
+#[test]
+fn a_stale_adoption_does_not_touch_the_registered_range() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A (12, 1) snapshot is registered with its full verified range.
+    let registered = owed_checkpoint(&rt, 1, 12, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 12, 12, 1))
+        .unwrap();
+
+    // A delayed adoption of an older (10, 2) checkpoint arrives last, with a
+    // divergent payload covering (4, 10].
+    let mut stale = owed_checkpoint_at(
+        &rt,
+        2,
+        10,
+        2,
+        OWED_FROM,
+        Some(&owed_entries(5..=10, 2, b"divergent")),
+    );
+    stale.node_id = 1;
+    let stale_dir = stale.data_dir();
+    node.storage
+        .install_adopted_snapshot(stale, 2, None)
+        .unwrap();
+
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "the registered snapshot's record must survive a stale adoption"
+    );
+    let scanned = node.storage.scan_entries(OWED_FROM + 1, 13).unwrap();
+    assert!(
+        scanned.iter().all(|entry| entry.term == 1),
+        "the stale payload must not overwrite the registered range, got {:?}",
+        scanned
+            .iter()
+            .map(|entry| (entry.index, entry.term))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !std::path::Path::new(&stale_dir).exists(),
+        "the discarded copy is reclaimed"
+    );
+}
+
+/// Overlapping adoptions of one checkpoint can carry different payload
+/// prefixes. Whichever copy registers last, a narrower payload must not
+/// shrink the coverage a wider one already published - on restart the
+/// shrunken record would delete the rows the wider payload restored.
+#[test]
+fn an_overlapping_adoption_never_shrinks_the_verified_range() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // One owner's copy registers the full (4, 12] coverage.
+    let mut full = owed_checkpoint(&rt, 2, 12, Some(&owed_entries(5..=12, 1, b"full")));
+    full.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(full.clone(), 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1))
+    );
+
+    // Another owner's copy of the same checkpoint (12, 1) carries only the
+    // partial payload (4, 7] and registers last.
+    let mut partial = owed_checkpoint(&rt, 3, 12, Some(&owed_entries(5..=7, 1, b"partial")));
+    partial.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(partial.clone(), 3, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "a partial payload of the same checkpoint must not shrink the published coverage"
+    );
+
+    // The last registered copy loses its payload before a restart.
+    std::fs::remove_file(RaftUtils::owed_entries_path(partial.data_dir())).unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&partial))
+        .unwrap();
+    assert!(node.storage.restore_owed_entries(&partial).unwrap());
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 8, 9, 10, 11, 12],
+        "the wider coverage must keep every restored row readable"
+    );
+}
+
+/// Equal indexes do not identify a checkpoint: a delayed (12, 2) adoption can
+/// arrive after (12, 1) is registered. It must be discarded before restoring a
+/// single row - registering it would keep the term-1 raft metadata while
+/// publishing term-2 checkpoint data and coverage.
+#[test]
+fn a_same_index_adoption_with_a_different_term_is_discarded() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    let registered = owed_checkpoint(&rt, 1, 12, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 12, 12, 1))
+        .unwrap();
+
+    let mut stale = owed_checkpoint_at(
+        &rt,
+        2,
+        12,
+        2,
+        OWED_FROM,
+        Some(&owed_entries(5..=12, 2, b"foreign")),
+    );
+    assert!(
+        node.storage
+            .log_store
+            .replace_snapshot_data_with_verified(stale.clone(), None)
+            .unwrap()
+            .is_none(),
+        "the registration itself must reject another term at the same index"
+    );
+
+    stale.node_id = 1;
+    let stale_dir = stale.data_dir();
+    node.storage
+        .install_adopted_snapshot(stale, 2, None)
+        .unwrap();
+
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "the registered snapshot's record must survive the discarded adoption"
+    );
+    let scanned = node.storage.scan_entries(OWED_FROM + 1, 13).unwrap();
+    assert!(
+        scanned.iter().all(|entry| entry.term == 1),
+        "a same-index term-2 payload must not restore a single row, got {:?}",
+        scanned
+            .iter()
+            .map(|entry| (entry.index, entry.term))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !std::path::Path::new(&stale_dir).exists(),
+        "the discarded copy is reclaimed"
+    );
+}
+
+/// A runtime install and an adoption both rewrite the covered rows and the
+/// verified record. The install must wait for an adoption's critical section:
+/// an adoption whose payload rows are still being written would otherwise
+/// overwrite the rows the install just restored - or keep writing after the
+/// install dropped the unverified tail - and its rows would stay replayable
+/// under the winner's record.
+#[test]
+fn an_install_does_not_interleave_with_an_adoption() {
+    const BIG: u64 = 60_000;
+    const HALF: u64 = BIG / 2;
+
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    // The local history shares the adopted checkpoint's term so the adoption
+    // passes the endpoint rule; the install below diverges at term 3.
+    node.storage
+        .append(&owed_entries(1..=BIG, 2, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(BIG).unwrap();
+
+    // The adoption re-registers the checkpoint the member already holds, with
+    // a large payload, so its critical section spans the install's start.
+    let registered = owed_checkpoint_at(&rt, 1, HALF, 2, OWED_FROM, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    // Free the range the adoption's payload covers: the adoption must write
+    // it, not skip it against identical held rows. Deletion only works below
+    // the registered snapshot's floor, hence after the registration above.
+    node.storage
+        .log_store
+        .delete_covered_entries(OWED_FROM + 1, HALF + 1)
+        .unwrap();
+    let mut adopted = owed_checkpoint_at(
+        &rt,
+        2,
+        HALF,
+        2,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=HALF, 2, b"adopted")),
+    );
+    adopted.node_id = 1;
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    node.storage.set_adoption_gate(AdoptionGate {
+        entered,
+        release: release_rx,
+    });
+    let storage = node.storage.clone();
+    let adoption = std::thread::spawn(move || storage.install_adopted_snapshot(adopted, 2, None));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the adoption never entered its critical section");
+
+    // The adoption is parked inside its critical section. The newer (BIG, 3)
+    // install must wait for the serialization lock: its payload verifies a
+    // short prefix only, so an interleaved adoption would leave a tail above
+    // that prefix - rows the install's cleanup never accounted for, under the
+    // install's record.
+    let installed = owed_checkpoint_at(
+        &rt,
+        3,
+        BIG,
+        3,
+        OWED_FROM,
+        Some(&owed_entries(
+            OWED_FROM + 1..=OWED_FROM + 6,
+            3,
+            b"installed",
+        )),
+    );
+    let storage = node.storage.clone();
+    let to_install = installed.clone();
+    let (started, started_rx) = std::sync::mpsc::channel();
+    let install = std::thread::spawn(move || {
+        let _ = started.send(());
+        storage.install_snapshot_payload(
+            raft_snapshot_of(&to_install),
+            &to_install,
+            &to_install.data_dir(),
+        )
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the install never started");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !install.is_finished(),
+        "the install entered the adoption's critical section instead of waiting for it"
+    );
+    release.send(()).unwrap();
+    adoption.join().unwrap().unwrap();
+    install.join().unwrap().unwrap();
+
+    assert_eq!(
+        node.storage
+            .log_store
+            .latest_snapshot()
+            .unwrap()
+            .unwrap()
+            .get_metadata()
+            .index,
+        BIG,
+        "the install always wins the registration"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, OWED_FROM + 6, BIG, 3)),
+        "the install's record covers only the prefix its payload verified"
+    );
+    let scanned = node.storage.scan_entries(OWED_FROM + 1, BIG + 1).unwrap();
+    assert_eq!(
+        scanned.iter().map(|entry| entry.index).collect::<Vec<_>>(),
+        (OWED_FROM + 1..=OWED_FROM + 6).collect::<Vec<_>>(),
+        "the adoption's payload beyond the install's coverage must not survive"
+    );
+    assert!(
+        scanned.iter().all(|entry| entry.term == 3),
+        "the covered rows must come from the install's payload, got {:?}",
+        scanned
+            .iter()
+            .map(|entry| (entry.index, entry.term))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A payload whose terms could never be the claimed checkpoint's committed
+/// history is foreign: UFS replay would execute its rows as this log's
+/// entries. The history must be validated on its own - rows above the
+/// verified coverage have no on-disk twin to contradict - and a rejected
+/// payload must not move the threshold that separates verified rows from the
+/// stale tail.
+#[test]
+fn an_adopted_payload_with_a_conflicting_term_history_is_rejected() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A previous partial payload verified only (4, 7]; the rows above it were
+    // dropped as the unverified tail.
+    let registered = owed_checkpoint(&rt, 1, 12, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 7, 12, 1))
+        .unwrap();
+    node.storage
+        .log_store
+        .delete_covered_entries(8, 13)
+        .unwrap();
+
+    // Both splices land above the verified coverage, where no held row can
+    // expose them: a future term, then a decreasing one, under the (12, 1)
+    // checkpoint whose history is flat term 1.
+    let splices: Vec<Vec<Entry>> = vec![
+        owed_entries(5..=10, 1, b"committed")
+            .into_iter()
+            .chain(owed_entries(11..=12, 5, b"foreign"))
+            .collect(),
+        owed_entries(5..=10, 1, b"committed")
+            .into_iter()
+            .chain(owed_entries(11..=12, 0, b"foreign"))
+            .collect(),
+    ];
+    for (page, splice) in splices.iter().enumerate() {
+        let mut adopted = owed_checkpoint_at(&rt, 40 + page as u64, 12, 1, OWED_FROM, Some(splice));
+        adopted.node_id = 1;
+        node.storage
+            .install_adopted_snapshot(adopted, 2, None)
+            .unwrap();
+
+        assert_eq!(
+            node.storage.log_store.verified_owed_range().unwrap(),
+            Some(owed_record(OWED_FROM, 7, 12, 1)),
+            "a rejected payload must not move the verified threshold"
+        );
+        let scanned = node.storage.scan_entries(OWED_FROM + 1, 13).unwrap();
+        assert_eq!(
+            scanned
+                .iter()
+                .map(|entry| (entry.index, entry.term))
+                .collect::<Vec<_>>(),
+            (OWED_FROM + 1..=7)
+                .map(|index| (index, 1))
+                .collect::<Vec<_>>(),
+            "the spliced payload must not write any row"
+        );
+    }
+}
+
+/// A payload can be internally consistent and still contradict what this
+/// member already verified for the very same checkpoint. Rows inside the
+/// snapshot's own record are committed history, so a payload that disagrees
+/// with them is foreign and must be rejected instead of replacing them.
+#[test]
+fn an_adopted_payload_contradicting_verified_rows_is_rejected() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=6, 1, b"one"))
+        .unwrap();
+    node.storage
+        .append(&owed_entries(7..=9, 2, b"two"))
+        .unwrap();
+    node.storage
+        .append(&owed_entries(10..=12, 3, b"three"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    let registered = owed_checkpoint_at(&rt, 1, 12, 3, OWED_FROM, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 12, 12, 3))
+        .unwrap();
+
+    // The payload is internally consistent but claims the same (12, 3)
+    // checkpoint with another history.
+    let mut adopted = owed_checkpoint_at(
+        &rt,
+        2,
+        12,
+        3,
+        OWED_FROM,
+        Some(&owed_entries(5..=12, 3, b"foreign")),
+    );
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 3))
+    );
+    let scanned = node.storage.scan_entries(OWED_FROM + 1, 13).unwrap();
+    assert_eq!(
+        scanned.iter().map(|entry| entry.term).collect::<Vec<_>>(),
+        vec![1, 1, 2, 2, 2, 3, 3, 3],
+        "the payload must not replace rows this member verified for the same checkpoint"
+    );
+}
+
+/// A first adoption must not stage its record in the pending slot: a
+/// concurrent creation stages its own record there, and consuming it would
+/// leave the creation's snapshot registered without the evidence a later
+/// payload loss depends on.
+#[test]
+fn an_adoption_does_not_consume_a_creations_staged_record() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A creation staged the record of its (12, 1) snapshot...
+    node.storage
+        .log_store
+        .stage_verified_owed_range(owed_record(OWED_FROM, 12, 12, 1))
+        .unwrap();
+
+    // ...while a first adoption of an older (10, 1) checkpoint registers and
+    // publishes its own record.
+    let mut adopted = owed_checkpoint(&rt, 2, 10, Some(&owed_entries(5..=10, 1, b"adopted")));
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 10, 10, 1)),
+        "the adoption publishes its own record with its registration"
+    );
+    assert_eq!(
+        node.storage
+            .log_store
+            .pending_verified_owed_range()
+            .unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "the adoption must not consume the creation's staged record"
+    );
+
+    // The creation now registers its (12, 1) snapshot with its record.
+    let creation = owed_checkpoint(&rt, 1, 12, None);
+    node.storage
+        .log_store
+        .create_snapshot(creation.clone())
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "the creation's registration promotes its own record"
+    );
+
+    // A restart from the creation's snapshot without its payload keeps the
+    // rows the creation verified instead of dropping them.
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&creation))
+        .unwrap();
+    assert!(node.storage.restore_owed_entries(&creation).unwrap());
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 8, 9, 10, 11, 12]
+    );
+}
+
+/// Snapshot creation stages its record and only registration publishes it, in
+/// the same batch that registers the snapshot. A creation that crashes before
+/// registering must leave the registered snapshot's record intact: otherwise
+/// a restart from that snapshot without its payload rejects its own owed
+/// range and drops rows UFS replay still needs.
+#[test]
+fn a_staged_record_does_not_replace_the_registered_snapshots_record() {
+    let rt = JournalConf::with_test().create_runtime();
+    let registered = owed_checkpoint(&rt, 1, 10, Some(&owed_entries(5..=10, 1, b"owed")));
+    std::fs::remove_file(RaftUtils::owed_entries_path(registered.data_dir())).unwrap();
+
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt, 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    // The registered snapshot's creation published its record...
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 10, 10, 1))
+        .unwrap();
+    // ...and the next creation staged its own and crashed before registering.
+    node.storage
+        .log_store
+        .stage_verified_owed_range(owed_record(OWED_FROM, 12, 12, 1))
+        .unwrap();
+
+    assert!(
+        node.storage.restore_owed_entries(&registered).unwrap(),
+        "a restart from the registered snapshot must still accept its own range"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 11),
+        vec![5, 6, 7, 8, 9, 10]
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 10, 10, 1)),
+        "the staged record must not have replaced the published one"
+    );
+
+    // A later registration of a different snapshot must not adopt the
+    // leftover staged record either.
+    node.storage.log_store.set_hard_state_commit(12).unwrap();
+    node.storage
+        .log_store
+        .create_snapshot(registered.clone())
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 10, 10, 1)),
+        "a staged record belonging to another snapshot is never promoted"
+    );
+    assert_eq!(
+        node.storage
+            .log_store
+            .pending_verified_owed_range()
+            .unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1))
+    );
+}
+
+/// An adoption must not replace rows another snapshot's own evidence verified,
+/// even though its payload is internally consistent and its registration is
+/// judged against the snapshot it names - not the one that verified those
+/// rows. UFS replay would execute the payload's foreign operations as this
+/// log's entries.
+#[test]
+fn an_adoption_payload_must_not_replace_rows_another_snapshots_record_verified() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    // The member installed a (8, 1) checkpoint whose own payload restored
+    // rows 5..=8 and recorded them; it committed up to the adopted index so
+    // only the verified rows can expose the payload as foreign.
+    let registered = owed_checkpoint(&rt, 1, 8, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    node.storage
+        .log_store
+        .put_covered_entries(&owed_entries(OWED_FROM + 1..=8, 1, b"verified"))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 8, 8, 1))
+        .unwrap();
+    node.storage.set_hard_state_commit(10).unwrap();
+
+    // A (10, 2) adoption is newer than the registered copy and its payload is
+    // internally consistent; replacing rows 5..=8 would publish another
+    // history under the checkpoint UFS replay trusts.
+    let mut adopted = owed_checkpoint_at(
+        &rt,
+        2,
+        10,
+        2,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=10, 2, b"foreign")),
+    );
+    adopted.node_id = 1;
+    let _ = node.storage.install_adopted_snapshot(adopted, 2, None);
+
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 8, 8, 1)),
+        "the rejected payload must not replace the verified record"
+    );
+    let scanned = node.storage.scan_entries(OWED_FROM + 1, 11).unwrap();
+    assert_eq!(
+        scanned
+            .iter()
+            .map(|entry| (entry.index, entry.term))
+            .collect::<Vec<_>>(),
+        (5..=8).map(|index| (index, 1)).collect::<Vec<_>>(),
+        "the adoption payload must not overwrite rows the registered snapshot verified"
+    );
+}
+
+/// Rows at or below the local commit index are committed entries of the one
+/// true history. An adoption payload that disagrees with them describes an
+/// internally consistent foreign history and must be rejected before writing
+/// even when its registration would succeed.
+#[test]
+fn an_adoption_payload_must_not_replace_committed_rows() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 3, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // The registered (8, 1) checkpoint verified nothing above its watermark.
+    let registered = owed_checkpoint(&rt, 1, 8, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, OWED_FROM, 8, 1))
+        .unwrap();
+
+    // The adoption is newer than the registration and its endpoint carries
+    // the committed term, so it passes eligibility; only the committed rows
+    // below the endpoint can expose the payload as foreign history.
+    let mut payload = owed_entries(OWED_FROM + 1..=9, 2, b"foreign");
+    payload.extend(owed_entries(10..=10, 3, b"foreign"));
+    let mut adopted = owed_checkpoint_at(&rt, 2, 10, 3, OWED_FROM, Some(&payload));
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, OWED_FROM, 8, 1)),
+        "the rejected payload must not publish its coverage"
+    );
+    // The registration compacts through the checkpoint's watermark, which may
+    // trim the rows below it; the payload's range must keep its history.
+    let scanned = node.storage.scan_entries(OWED_FROM + 1, 13).unwrap();
+    assert_eq!(
+        scanned
+            .iter()
+            .map(|entry| (entry.index, entry.term))
+            .collect::<Vec<_>>(),
+        (5..=12).map(|index| (index, 3)).collect::<Vec<_>>(),
+        "the adoption payload must not overwrite committed entries"
+    );
+}
+
+/// The applied term is the term of the last applied entry: a payload whose
+/// entry at the snapshot's applied index carries another term cannot be that
+/// checkpoint's history, even when every other check passes. It must not be
+/// recorded as fully verified.
+#[test]
+fn an_installed_payload_whose_endpoint_term_mismatches_is_rejected() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    // The (12, 3) checkpoint's payload claims the whole range in term 1 - a
+    // monotonic history below the applied term, so no term ordering exposes
+    // it; only the endpoint's term shows that it is not this checkpoint's
+    // history. An install has no held evidence to catch it first.
+    let checkpoint = owed_checkpoint_at(
+        &rt,
+        2,
+        12,
+        3,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=12, 1, b"foreign")),
+    );
+    let snapshot = raft_snapshot_of(&checkpoint);
+    node.storage
+        .install_snapshot_payload(snapshot, &checkpoint, &checkpoint.data_dir())
+        .unwrap();
+
+    assert_eq!(
+        node.storage
+            .log_store
+            .verified_owed_range()
+            .unwrap()
+            .map(|record| record.covered_to),
+        Some(OWED_FROM),
+        "an endpoint that cannot belong to the checkpoint must not be recorded as verified"
+    );
+    assert_eq!(
+        node.storage
+            .log_store
+            .latest_snapshot()
+            .unwrap()
+            .unwrap()
+            .get_metadata()
+            .index,
+        12
+    );
+    assert!(
+        scanned_indexes(&node, OWED_FROM + 1, 13).is_empty(),
+        "a rejected payload must leave no rows behind"
+    );
+}
+
+/// The payload's history starts at the UFS watermark's entry, which is part
+/// of the snapshot's own log: no entry after it can carry a lower term. A
+/// payload starting below that term contradicts the checkpoint no matter how
+/// well its own terms ascend, and writing it would let UFS replay execute
+/// foreign operations as this log's entries.
+#[test]
+fn an_install_payload_must_not_start_below_the_ufs_watermark_term() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    // The snapshot's own log committed (4, 5): its next entry cannot drop to
+    // term 2 and climb back to the applied term 6.
+    let mut payload = owed_entries(OWED_FROM + 1..=OWED_FROM + 1, 2, b"foreign");
+    payload.extend(owed_entries(OWED_FROM + 2..=12, 6, b"foreign"));
+    let checkpoint = owed_checkpoint_full(&rt, 2, 12, 6, OWED_FROM, 5, Some(&payload));
+    let snapshot = raft_snapshot_of(&checkpoint);
+    node.storage
+        .install_snapshot_payload(snapshot, &checkpoint, &checkpoint.data_dir())
+        .unwrap();
+
+    assert_eq!(
+        node.storage
+            .log_store
+            .verified_owed_range()
+            .unwrap()
+            .map(|record| record.covered_to),
+        Some(OWED_FROM),
+        "a payload below the watermark's term must not be recorded as verified"
+    );
+    assert!(
+        scanned_indexes(&node, OWED_FROM + 1, 13).is_empty(),
+        "a rejected payload must leave no rows behind"
+    );
+}
+
+/// A checkpoint past the local commit can never be registered, so an adoption
+/// of it must be discarded before its payload writes a single row: restoring
+/// first and failing the registration would leave rows no record describes
+/// and no later install accounts for.
+#[test]
+fn an_adoption_above_the_local_commit_is_discarded_before_writing() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=8, 3, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(8).unwrap();
+
+    let mut adopted = owed_checkpoint_at(
+        &rt,
+        2,
+        12,
+        3,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=12, 3, b"foreign")),
+    );
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .expect(
+            "a checkpoint past the local commit must be discarded, not fail after writing rows",
+        );
+
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        None,
+        "a discarded adoption must not publish a record"
+    );
+    assert!(
+        node.storage.log_store.latest_snapshot().unwrap().is_none(),
+        "a checkpoint past the local commit must not register"
+    );
+    assert!(
+        scanned_indexes(&node, 9, 13).is_empty(),
+        "rows the registration would refuse must never be written"
+    );
+}
+
+/// The applied term is the term of the last applied entry: when this member
+/// itself committed an entry at the checkpoint's applied index, its term
+/// identifies the checkpoint's endpoint. A payload whose readable prefix
+/// agrees with the held rows can still belong to a history reaching that
+/// endpoint at another term, so the whole checkpoint must be discarded.
+#[test]
+fn an_adoption_contradicting_the_committed_endpoint_is_discarded() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // The readable prefix agrees with the held rows and stops before the
+    // endpoint, so no payload-level rule catches it; only the local committed
+    // entry at 12 shows the endpoint is term 1, not the claimed term 3.
+    let mut adopted = owed_checkpoint_at(
+        &rt,
+        2,
+        12,
+        3,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=8, 1, b"foreign")),
+    );
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+
+    assert!(
+        node.storage.log_store.latest_snapshot().unwrap().is_none(),
+        "a checkpoint contradicting the committed endpoint must not register"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        None,
+        "a discarded adoption must not publish a record"
+    );
+}
+
+/// A payload an adoption rejected for contradicting held history must not be
+/// left beside the registered checkpoint: the next startup revalidates it in
+/// install mode, which cannot see committed-row evidence, and would verify
+/// and publish the very rows the adoption refused.
+#[test]
+fn a_rejected_adoption_payload_does_not_verify_itself_on_restart() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    let mut local = owed_entries(1..=7, 1, b"committed");
+    local.extend(owed_entries(8..=10, 3, b"committed"));
+    node.storage.append(&local).unwrap();
+    node.storage.set_hard_state_commit(10).unwrap();
+
+    // The adoption's endpoint names the committed term 3, but its readable
+    // prefix would overwrite rows 5..=7 this member committed in term 1.
+    let mut adopted = owed_checkpoint_at(
+        &rt,
+        1,
+        10,
+        3,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=7, 3, b"foreign")),
+    );
+    adopted.node_id = 1;
+    let dir = adopted.data_dir();
+    node.storage
+        .install_adopted_snapshot(adopted.clone(), 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        None,
+        "the rejected payload must not publish its coverage"
+    );
+    assert!(
+        !RaftUtils::owed_entries_path(&dir).is_file(),
+        "the rejected payload must not stay beside the registered checkpoint"
+    );
+    let registered = node
+        .storage
+        .log_store
+        .latest_snapshot()
+        .unwrap()
+        .expect("the adoption registers the checkpoint");
+    let registered = SnapshotData::decode(registered.data.as_ref()).unwrap();
+    let files = registered
+        .files_data
+        .expect("a file checkpoint keeps its manifest")
+        .files;
+    assert!(!files.is_empty());
+    assert!(
+        files.iter().all(|file| file.path != OWED_ENTRIES_FILE),
+        "the registered manifest must not list the payload the adoption deleted"
+    );
+
+    let node = restart_on_registered_snapshot(&rt, &adopted, &local, false)
+        .expect("a rejected payload must not keep the member from starting");
+    assert_eq!(
+        node.storage
+            .log_store
+            .verified_owed_range()
+            .unwrap()
+            .map(|record| record.covered_to),
+        Some(OWED_FROM),
+        "a rejected payload must not become verified coverage on restart"
+    );
+    assert!(
+        scanned_indexes(&node, OWED_FROM + 1, 11).is_empty(),
+        "restart must not restore rows the adoption rejected"
+    );
+}
+
+/// The same checkpoint can be reinstalled after its UFS watermark advanced:
+/// a leader recreating an unchanged applied state only moves `ufs_applied`.
+/// The record published at the earlier watermark still names rows this member
+/// verified, and the install at the later watermark must not overwrite them
+/// with a payload from another history. Evidence follows the snapshot's
+/// identity, not the watermark it was recorded at.
+#[test]
+fn a_reinstall_at_a_later_watermark_does_not_overwrite_verified_rows() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    // (12, 3) first installed at watermark (4, 1): rows 5..=12 carry term 3.
+    let first = owed_checkpoint_at(
+        &rt,
+        1,
+        12,
+        3,
+        OWED_FROM,
+        Some(&owed_entries(5..=12, 3, b"first")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(node.storage.restore_owed_entries(&first).unwrap());
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 3))
+    );
+
+    // The same checkpoint reinstalled at watermark (8, 2), with a payload
+    // claiming term 2 for 9..=11. It passes the history and endpoint checks,
+    // and install mode sees no committed rows, but 9..=12 were verified as
+    // term 3 under the earlier record.
+    let mut foreign = owed_entries(9..=11, 2, b"foreign");
+    foreign.extend(owed_entries(12..=12, 3, b"foreign"));
+    let second = owed_checkpoint_full(&rt, 1, 12, 3, 8, 2, Some(&foreign));
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&second))
+        .unwrap();
+    assert!(
+        node.storage.restore_owed_entries(&second).unwrap(),
+        "the rows the earlier record verified still hold the range"
+    );
+    assert_eq!(
+        node.storage
+            .scan_entries(OWED_FROM + 1, 13)
+            .unwrap()
+            .iter()
+            .map(|entry| (entry.index, entry.term))
+            .collect::<Vec<_>>(),
+        vec![(9, 3), (10, 3), (11, 3), (12, 3)],
+        "a payload from another history must not overwrite rows this snapshot verified"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(8, 12, 12, 3)),
+        "the accepted subrange is normalized to the new watermark"
+    );
+}
+
+/// An installation that refuses a payload must retract it the way an
+/// adoption does: the registered manifest stops listing the file and the file
+/// disappears. A joining member never holds the verified rows that produced
+/// the rejection, so its own install of the advertised payload would verify
+/// and replay the refused rows.
+#[test]
+fn an_install_rejecting_a_payload_retracts_it_from_the_registered_manifest() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    // (12, 3) installed at watermark (4, 1): rows 5..=11 carry term 1, row 12
+    // carries the applied term 3.
+    let mut local = owed_entries(5..=11, 1, b"first");
+    local.extend(owed_entries(12..=12, 3, b"first"));
+    let first = owed_checkpoint_at(&rt, 1, 12, 3, OWED_FROM, Some(&local));
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(node.storage.restore_owed_entries(&first).unwrap());
+
+    // The same checkpoint reinstalled with a payload claiming term 3 for the
+    // whole range: it contradicts the term-1 rows this snapshot verified.
+    let second = owed_checkpoint_at(
+        &rt,
+        1,
+        12,
+        3,
+        OWED_FROM,
+        Some(&owed_entries(5..=12, 3, b"foreign")),
+    );
+    let dir = second.data_dir();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&second))
+        .unwrap();
+    assert!(
+        node.storage.restore_owed_entries(&second).unwrap(),
+        "the rejected payload keeps the local range"
+    );
+    assert_eq!(
+        node.storage
+            .scan_entries(OWED_FROM + 1, 13)
+            .unwrap()
+            .iter()
+            .map(|entry| (entry.index, entry.term))
+            .collect::<Vec<_>>(),
+        vec![
+            (5, 1),
+            (6, 1),
+            (7, 1),
+            (8, 1),
+            (9, 1),
+            (10, 1),
+            (11, 1),
+            (12, 3)
+        ],
+        "the refused rows must not replace the verified history"
+    );
+    assert!(
+        !RaftUtils::owed_entries_path(&dir).is_file(),
+        "the refused payload must not stay beside the registered checkpoint"
+    );
+    let registered = node
+        .storage
+        .log_store
+        .latest_snapshot()
+        .unwrap()
+        .expect("the install registers the checkpoint");
+    let registered = SnapshotData::decode(registered.data.as_ref()).unwrap();
+    let files = registered
+        .files_data
+        .expect("a file checkpoint keeps its manifest")
+        .files;
+    assert!(!files.is_empty());
+    assert!(
+        files.iter().all(|file| file.path != OWED_ENTRIES_FILE),
+        "the registered manifest must stop advertising the refused payload"
+    );
+}
+
+/// A partial adoption at a later watermark of the same checkpoint must not
+/// shrink the published coverage: a full (4, 12] record survives a partial
+/// (8, 9] copy of the same (12, 1) snapshot. A later payload-loss reinstall
+/// at the new watermark then keeps the rows the wider record verified instead
+/// of deleting them, and the record normalizes to the watermark it is owed
+/// at.
+#[test]
+fn a_partial_adoption_at_a_later_watermark_keeps_the_wider_record() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A full (4, 12] record for (12, 1), as an earlier install published it.
+    let registered = owed_checkpoint(&rt, 1, 12, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 12, 12, 1))
+        .unwrap();
+
+    // A peer copy of the same checkpoint at the later watermark (8, 1) whose
+    // payload verifies only row 9.
+    let mut adopted = owed_checkpoint_full(
+        &rt,
+        2,
+        12,
+        1,
+        8,
+        1,
+        Some(&owed_entries(9..=9, 1, b"partial")),
+    );
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted.clone(), 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "a partial copy of the same checkpoint must not shrink the published coverage"
+    );
+
+    // The optional payload is lost; the reinstall at watermark (8, 1) must
+    // accept the applicable subrange of the wide record.
+    std::fs::remove_file(RaftUtils::owed_entries_path(adopted.data_dir())).unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&adopted))
+        .unwrap();
+    assert!(
+        node.storage.restore_owed_entries(&adopted).unwrap(),
+        "the wide record covers the range at the new watermark"
+    );
+    assert_eq!(
+        scanned_indexes(&node, 9, 13),
+        vec![9, 10, 11, 12],
+        "the reinstall keeps the rows the earlier record verified"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(8, 12, 12, 1)),
+        "the applicable subrange is normalized to the new watermark"
+    );
+}
+
+/// `from` is exclusive: (4, 7] and (8, 12] leave index 8 unverified and must
+/// not merge into (4, 12]. A payload-free reinstall at the earlier watermark
+/// would otherwise treat the unverified row at 8 as evidence the record
+/// vouches for.
+#[test]
+fn a_same_checkpoint_merge_leaves_a_one_index_gap_unverified() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A prefix (4, 7] record for (12, 1): rows 5..=7 verified, row 8 still
+    // unverified (the payload stopped there).
+    let registered = owed_checkpoint(&rt, 1, 12, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 7, 12, 1))
+        .unwrap();
+
+    // A later adoption at watermark (8, 1) verifies 9..=12: the two ranges
+    // are contiguous in coverage except for index 8.
+    let mut adopted = owed_checkpoint_full(
+        &rt,
+        2,
+        12,
+        1,
+        8,
+        1,
+        Some(&owed_entries(9..=12, 1, b"adopted")),
+    );
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(8, 12, 12, 1)),
+        "a merged record must not vouch for the unverified index 8"
+    );
+
+    // A payload-free reinstall at the earlier watermark (4, 1) cannot lean on
+    // a record that skips index 8: it must drop the unverified tail instead
+    // of claiming the whole range as readable.
+    let plain = owed_checkpoint_full(&rt, 1, 12, 1, OWED_FROM, 1, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&plain))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&plain).unwrap(),
+        "the reinstall must not treat the unverified index 8 as covered"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, OWED_FROM, 12, 1)),
+        "the unverified tail is dropped, not vouched for"
+    );
+}
+
+/// A recovery selection made outside the install lock must not re-register
+/// over a newer adoption: the adoption may already have removed the older
+/// checkpoint's directory, and every later restart would fail on it.
+#[test]
+fn a_recovery_install_does_not_reregister_over_a_newer_adoption() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // The adoption registers (12, 1) and restores its payload.
+    let mut adopted = owed_checkpoint_full(
+        &rt,
+        2,
+        12,
+        1,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=12, 1, b"adopted")),
+    );
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage
+            .log_store
+            .latest_snapshot()
+            .unwrap()
+            .unwrap()
+            .get_metadata()
+            .index,
+        12
+    );
+
+    // A recovery that selected (10, 1) before the adoption must not
+    // re-register the stale selection over the newer registration.
+    let stale = owed_checkpoint_full(
+        &rt,
+        1,
+        10,
+        1,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=10, 1, b"stale")),
+    );
+    let result =
+        node.storage
+            .install_snapshot_payload(raft_snapshot_of(&stale), &stale, &stale.data_dir());
+    assert!(
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.is_snapshot_out_of_date()),
+        "the stale selection must be reported out of date"
+    );
+    let registered = node.storage.log_store.latest_snapshot().unwrap().unwrap();
+    assert_eq!(
+        registered.get_metadata().index,
+        12,
+        "the newer adoption stays registered"
+    );
+    assert_eq!(registered.get_metadata().term, 1);
+}
+
+/// A payload may verify a prefix of the range while the published record of
+/// the same checkpoint holds the suffix. The two are one range when the
+/// suffix still reads as one history - deleting it would stall UFS replay.
+#[test]
+fn a_payload_prefix_and_the_recorded_suffix_complete_the_range() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // (12, 1) installed at watermark (8, 1): its payload verifies 9..=12 and
+    // publishes an (8, 12] record.
+    let first = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        1,
+        8,
+        1,
+        Some(&owed_entries(9..=12, 1, b"first")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(node.storage.restore_owed_entries(&first).unwrap());
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(8, 12, 12, 1))
+    );
+
+    // The same checkpoint reinstalled at the earlier watermark (4, 1) carries
+    // a valid partial payload 5..=8: the prefix plus the recorded suffix
+    // complete (4, 12] instead of dropping 9..=12.
+    let second = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        1,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=8, 1, b"second")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&second))
+        .unwrap();
+    assert!(
+        node.storage.restore_owed_entries(&second).unwrap(),
+        "the payload prefix and the recorded suffix are one range"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 8, 9, 10, 11, 12],
+        "the suffix the record verified must survive the reinstall"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "the completed range is recorded at the incoming watermark"
+    );
+}
+
+/// A record that verified a suffix short of the owed end must survive a
+/// reinstall whose payload verifies the prefix: only the coverage neither
+/// part verified is dropped, not the rows the record already vouched for.
+#[test]
+fn a_partial_record_merges_with_the_payload_prefix() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // (12, 1) installed at watermark (8, 1) with a truncated payload 9..=10
+    // verifies only those rows and publishes a partial (8, 10] record.
+    let first = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        1,
+        8,
+        1,
+        Some(&owed_entries(9..=10, 1, b"first")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(!node.storage.restore_owed_entries(&first).unwrap());
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(8, 10, 12, 1))
+    );
+
+    // The same checkpoint reinstalled at the earlier watermark (4, 1) carries
+    // a valid payload 5..=8: the prefix and the record's partial suffix merge
+    // to (4, 10] instead of dropping the verified rows 9..=10. The coverage
+    // is still incomplete, so the reinstall reports a hole.
+    let second = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        1,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=8, 1, b"second")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&second))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&second).unwrap(),
+        "the merged range still stops short of the owed end"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 8, 9, 10],
+        "the rows below the merged end survive; only the unverified tail is dropped"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 10, 12, 1)),
+        "the merged coverage is recorded at the incoming watermark"
+    );
+}
+
+/// Two locally sound halves can still splice two histories at their join: a
+/// payload ending at a higher term than the recorded row behind it must not
+/// publish one range. The join is checked before a single row is written and
+/// the conflicting payload is quarantined.
+#[test]
+fn a_payload_that_lowers_the_term_at_the_recorded_join_is_rejected() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // (12, 3) installed at watermark (8, 2): its payload verifies 9..=11 at
+    // term 2 and row 12 at the applied term 3, published as (8, 12].
+    let mut first_payload = owed_entries(9..=11, 2, b"first");
+    first_payload.extend(owed_entries(12..=12, 3, b"first"));
+    let first = owed_checkpoint_full(&rt, 1, 12, 3, 8, 2, Some(&first_payload));
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(node.storage.restore_owed_entries(&first).unwrap());
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(8, 12, 12, 3))
+    );
+
+    // The same checkpoint reinstalled at the earlier watermark (4, 1) carries
+    // a payload 5..=8 at term 3. Each half reads as a sound history, but the
+    // join at 8 -> 9 lowers the term from 3 back to 2: the rows describe two
+    // different histories and must not be published as one range.
+    let second = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        3,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=8, 3, b"foreign")),
+    );
+    let dir = second.data_dir();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&second))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&second).unwrap(),
+        "a payload that cannot join the recorded suffix must not complete the range"
+    );
+    assert!(
+        scanned_indexes(&node, OWED_FROM + 1, 13).is_empty(),
+        "no row of the spliced history may survive"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, OWED_FROM, 12, 3)),
+        "the record must not vouch for the rejected range"
+    );
+    assert!(
+        !RaftUtils::owed_entries_path(&dir).is_file(),
+        "the conflicting payload is quarantined, not retried on every restart"
+    );
+}
+
+/// A record that stops before the owed end still fixes the terms of the rows
+/// behind the payload prefix: a payload that would splice a foreign history
+/// onto it must be rejected whole, before a single row is written.
+#[test]
+fn a_payload_that_cannot_join_a_partial_record_is_rejected_whole() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // (12, 3) installed at watermark (8, 2) with a truncated payload 9..=10
+    // at term 2 publishes a partial (8, 10] record.
+    let first = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        3,
+        8,
+        2,
+        Some(&owed_entries(9..=10, 2, b"first")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(!node.storage.restore_owed_entries(&first).unwrap());
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(8, 10, 12, 3))
+    );
+    assert_eq!(scanned_indexes(&node, OWED_FROM + 1, 13), vec![9, 10]);
+
+    // The same checkpoint reinstalled at the earlier watermark (4, 1) carries
+    // a payload 5..=8 at term 3. The record does not reach 12, but the row it
+    // verified at 9 sits behind the payload prefix and carries term 2: the
+    // payload describes a foreign history and must not be written at all.
+    let second = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        3,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=8, 3, b"foreign")),
+    );
+    let dir = second.data_dir();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&second))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&second).unwrap(),
+        "a payload that cannot join the partial record must not be published"
+    );
+    assert!(
+        scanned_indexes(&node, OWED_FROM + 1, 13).is_empty(),
+        "no row of the spliced history may survive"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, OWED_FROM, 12, 3)),
+        "the record must not vouch for the rejected range"
+    );
+    assert!(
+        !RaftUtils::owed_entries_path(&dir).is_file(),
+        "the conflicting payload is quarantined, not retried on every restart"
+    );
+}
+
+/// The UFS watermark term is the term of the row at that index in the
+/// checkpoint's own history. When a record of the very same checkpoint covers
+/// the watermark, a payload announced under a different watermark term would
+/// start from a term the verified row behind it does not carry: the adoption
+/// must reject it whole, before a single row is written.
+#[test]
+fn an_adoption_cannot_splice_a_payload_onto_a_verified_row_of_another_term() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 2, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // (12, 3) installed at watermark (4, 1) with a truncated payload 5..=7 at
+    // term 3 verifies those rows and publishes a (4, 7] record.
+    let first = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        3,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=7, 3, b"first")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(!node.storage.restore_owed_entries(&first).unwrap());
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 12, 3))
+    );
+    assert_eq!(scanned_indexes(&node, OWED_FROM + 1, 13), vec![5, 6, 7]);
+
+    // The same checkpoint adopted at the advanced watermark (7, 2) would start
+    // its payload 8..=12 from term 2 while the verified row at 7 keeps term 3:
+    // the two halves describe different histories. The payload must be
+    // refused whole, not spliced onto the row.
+    let mut payload = owed_entries(8..=10, 2, b"adopted");
+    payload.extend(owed_entries(11..=12, 3, b"adopted"));
+    let mut adopted = owed_checkpoint_full(&rt, 2, 12, 3, 7, 2, Some(&payload));
+    adopted.node_id = 1;
+    let dir = adopted.data_dir();
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+    assert!(
+        scanned_indexes(&node, 8, 13).is_empty(),
+        "no row of the spliced history may survive"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 12, 3)),
+        "the record keeps the verified prefix"
+    );
+    assert!(
+        !RaftUtils::owed_entries_path(&dir).is_file(),
+        "the conflicting payload is quarantined, not retried on every restart"
+    );
+}
+
+/// A join row that zero-retention compaction removed cannot contradict the
+/// payload of a later reinstall: absence only makes the suffix unprovable, so
+/// the payload's own verified prefix is kept and only the merge is refused.
+#[test]
+fn a_payload_whose_join_row_is_compacted_away_is_kept() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 2, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // (12, 3) installed at watermark (4, 1) with the full payload 5..=12
+    // publishes (4, 12].
+    let mut payload = owed_entries(OWED_FROM + 1..=10, 2, b"first");
+    payload.extend(owed_entries(11..=12, 3, b"first"));
+    let first = owed_checkpoint_full(&rt, 1, 12, 3, OWED_FROM, 1, Some(&payload));
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(node.storage.restore_owed_entries(&first).unwrap());
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 3))
+    );
+
+    // Zero-retention compaction removes the join row at 8, and the rows below
+    // it, while 9..=12 survive.
+    node.storage
+        .log_store
+        .delete_covered_entries(OWED_FROM + 1, 9)
+        .unwrap();
+
+    // The same checkpoint reinstalled at (4, 1) carries a valid prefix 5..=7.
+    // Its last row and the surviving suffix cannot be proven to join - row 8
+    // is gone - so only the merge is refused; the payload's rows are kept.
+    let second = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        3,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=7, 2, b"second")),
+    );
+    let dir = second.data_dir();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&second))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&second).unwrap(),
+        "the range still has a hole above the verified prefix"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7],
+        "the payload's verified prefix is kept"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 12, 3)),
+        "the record shrinks to what is actually held"
+    );
+    assert!(
+        RaftUtils::owed_entries_path(&dir).is_file(),
+        "a payload that only stops short is not quarantined"
+    );
+}
+
+/// (index, term) identify the checkpoint, not the copy: an adoption can
+/// register its own copy of the very checkpoint a recovery selection names
+/// and reclaim the selected directory. A recovery install of the replaced
+/// copy must stand down even though index and term still match.
+#[test]
+fn a_recovery_install_does_not_reregister_over_a_replaced_copy() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // Copy A of (12, 1) was registered here first.
+    let copy_a = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        1,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=12, 1, b"a")),
+    );
+    let dir_a = copy_a.data_dir();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&copy_a))
+        .unwrap();
+
+    // An adoption registers copy B of the same (12, 1) and reclaims A.
+    let mut copy_b = owed_checkpoint_full(
+        &rt,
+        2,
+        12,
+        1,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=12, 1, b"b")),
+    );
+    copy_b.node_id = 1;
+    let dir_b = copy_b.data_dir();
+    node.storage
+        .install_adopted_snapshot(copy_b, 2, None)
+        .unwrap();
+    assert!(
+        !std::path::Path::new(&dir_a).exists(),
+        "the adoption reclaims the superseded copy"
+    );
+
+    // The recovery selection of A rechecks (12, 1) under the lock; the
+    // directory it names is no longer registered, so it must stand down.
+    let result = node.storage.install_snapshot_payload(
+        raft_snapshot_of(&copy_a),
+        &copy_a,
+        &copy_a.data_dir(),
+    );
+    assert!(
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.is_snapshot_out_of_date()),
+        "a selection whose copy was replaced is out of date"
+    );
+    let registered = node.storage.log_store.latest_snapshot().unwrap().unwrap();
+    let registered = SnapshotData::decode(registered.data.as_ref()).unwrap();
+    assert_eq!(
+        registered.data_dir(),
+        dir_b,
+        "the replacement copy stays registered"
+    );
+}
+
+/// Recovery selects the registered snapshot outside the install lock. An
+/// adoption may register a newer copy - and reclaim the selected directory -
+/// while that selection is being fetched, so the fetch fails before the
+/// install's under-lock recheck can report it out of date. Recovery must
+/// retry from the registration that is now current instead of stopping the
+/// member.
+#[test]
+fn a_fetch_failing_against_a_replaced_registration_retries_from_the_current_one() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(Utils::test_sub_dir(format!(
+        "owed-retry-app-{}",
+        Utils::rand_id()
+    )));
+    let node = test_rocks_node_with_app(rt.clone(), 1, &mut conf, app, RoleMonitor::new());
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // The selection names (10, 1) with its own copy, which an adoption
+    // superseded: the registration moved to (12, 1) and the selected
+    // directory was reclaimed.
+    let stale = owed_checkpoint_full(
+        &rt,
+        1,
+        10,
+        1,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=10, 1, b"stale")),
+    );
+    let stale_dir = stale.data_dir();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&stale))
+        .unwrap();
+    let current = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        1,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=12, 1, b"current")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&current))
+        .unwrap();
+    let _ = FileUtils::delete_path(&stale_dir, true);
+
+    rt.block_on(RaftNode::install_registered_snapshot(
+        &node.storage,
+        vec![1, 2, 3],
+        raft_snapshot_of(&stale),
+    ))
+    .expect("recovery must retry from the registered snapshot instead of failing the fetch");
+
+    let registered = node.storage.log_store.latest_snapshot().unwrap().unwrap();
+    let registered = SnapshotData::decode(registered.data.as_ref()).unwrap();
+    assert_eq!(
+        registered.fsm_state.applied.index, 12,
+        "the newer registration is installed"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        (OWED_FROM + 1..=12).collect::<Vec<_>>(),
+        "the newer snapshot's payload is restored"
+    );
+}
+
+/// A registration may still name another member as its owner: recovery reads
+/// the copy locally and materializes a private one before installing it. The
+/// recheck under the install lock must compare the registration's original
+/// directory, not the fetched copy's, or every restart stands down as stale.
+#[test]
+fn a_recovery_install_of_a_peer_owned_registration_starts() {
+    let rt = JournalConf::with_test().create_runtime();
+
+    // (12, 1) is registered with node 2 as its owner; its checkpoint is
+    // readable on this host, so recovery materializes a local copy.
+    let peer_owned = owed_checkpoint_full(
+        &rt,
+        2,
+        12,
+        1,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=12, 1, b"peer")),
+    );
+    let peer_dir = peer_owned.data_dir();
+
+    let node = restart_on_registered_snapshot(&rt, &peer_owned, &[], true)
+        .expect("a peer-owned registration must not fail the install as out of date");
+    let registered = node.storage.log_store.latest_snapshot().unwrap().unwrap();
+    let registered = SnapshotData::decode(registered.data.as_ref()).unwrap();
+    assert_ne!(
+        registered.data_dir(),
+        peer_dir,
+        "the member installs and registers its own copy"
+    );
+    assert!(
+        std::path::Path::new(&registered.data_dir()).exists(),
+        "the registered copy is materialized on this host"
+    );
+}
+
+/// The install lock covers the payload restore but not the application
+/// restore that follows it: an adoption superseding the copy in between must
+/// not reclaim the directory the running restore still reads.
+#[test]
+fn a_pending_application_restore_defers_the_superseded_copy_reclaim() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A runtime install registers copy A of (12, 1) and pins it for the
+    // application store, which restores from its files after the lock is
+    // released.
+    let copy_a = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        1,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=12, 1, b"a")),
+    );
+    let dir_a = copy_a.data_dir();
+    node.storage
+        .install_snapshot_payload(raft_snapshot_of(&copy_a), &copy_a, &copy_a.data_dir())
+        .unwrap();
+
+    // An adoption of copy B for the same checkpoint supersedes A while the
+    // restore is still reading A's files.
+    let mut copy_b = owed_checkpoint_full(
+        &rt,
+        2,
+        12,
+        1,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=12, 1, b"b")),
+    );
+    copy_b.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(copy_b, 2, None)
+        .unwrap();
+    assert!(
+        std::path::Path::new(&dir_a).exists(),
+        "the pinned copy must survive the adoption's reclaim"
+    );
+
+    // Releasing the pin after the restore reclaims the deferred copy.
+    node.storage.release_checkpoint_pin(&dir_a);
+    assert!(
+        !std::path::Path::new(&dir_a).exists(),
+        "the deferred copy is reclaimed once the restore ends"
+    );
+}
+
+/// A runtime install registers a checkpoint below the local log's end: the
+/// member replays the committed entries above it once the application restore
+/// finishes. An adoption registering a newer checkpoint meanwhile must not
+/// compact that replay range away, or replay stalls on a gap under the
+/// restored index.
+#[test]
+fn a_pending_install_keeps_its_replay_range_from_a_newer_adoption() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    // The running application has caught up past the checkpoint, so its
+    // replay floor (13) never binds: the register-time bound must do the
+    // clamping on its own.
+    let node = test_rocks_node_with_app(
+        rt.clone(),
+        1,
+        &mut conf,
+        StatedApp::new(HashAppStorage::<String, String>::new(), 14, 2, 14, 2),
+        RoleMonitor::new(),
+    );
+    node.storage
+        .append(&owed_entries(1..=14, 2, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(14).unwrap();
+
+    // A runtime install registers (10, 2) and pins it for the application
+    // restore; entries 11..=14 above it are its replay range.
+    let installed = owed_checkpoint_at(
+        &rt,
+        1,
+        10,
+        2,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=10, 2, b"installed")),
+    );
+    let installed_dir = installed.data_dir();
+    node.storage
+        .install_snapshot_payload(
+            raft_snapshot_of(&installed),
+            &installed,
+            &installed.data_dir(),
+        )
+        .unwrap();
+
+    // An adoption registers (14, 2) while the pin is held. With zero
+    // retention it would compact through 12; the pending replay from 10
+    // bounds it.
+    let mut adopted = owed_checkpoint_at(&rt, 2, 14, 2, 14, None);
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage
+            .log_store
+            .latest_snapshot()
+            .unwrap()
+            .unwrap()
+            .get_metadata()
+            .index,
+        14,
+        "the adoption is registered"
+    );
+    assert_eq!(
+        scanned_indexes(&node, 11, 15),
+        vec![11, 12, 13, 14],
+        "the replay range above the pending restore survives the compaction"
+    );
+
+    // Releasing the pin leaves later registrations free to trim again.
+    node.storage.release_checkpoint_pin(&installed_dir);
+}
+
+/// A runtime install pins a checkpoint whose UFS replay still owes
+/// `(watermark, applied]`: those rows live in the log the install restored
+/// and the pending application restore installs the watermark that owes
+/// them. An adoption of a same-checkpoint copy at a higher UFS watermark
+/// registers meanwhile and would compact through the owed prefix by its own
+/// watermark; the pending restore's floor must bound it.
+#[test]
+fn a_pending_restore_keeps_its_owed_ufs_rows_from_a_newer_adoption() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    // The running application has caught up past the checkpoint, so its
+    // replay floor (13) never binds: the register-time bound must do the
+    // clamping on its own.
+    let node = test_rocks_node_with_app(
+        rt.clone(),
+        1,
+        &mut conf,
+        StatedApp::new(HashAppStorage::<String, String>::new(), 14, 2, 14, 2),
+        RoleMonitor::new(),
+    );
+    node.storage
+        .append(&owed_entries(1..=14, 2, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(14).unwrap();
+
+    // The runtime install registers (12, 2) at UFS watermark (4, 1): its UFS
+    // replay range is 5..=12 and those rows are in the log it restored.
+    let installed = owed_checkpoint_at(
+        &rt,
+        1,
+        12,
+        2,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=12, 2, b"installed")),
+    );
+    let installed_dir = installed.data_dir();
+    node.storage
+        .install_snapshot_payload(
+            raft_snapshot_of(&installed),
+            &installed,
+            &installed.data_dir(),
+        )
+        .unwrap();
+
+    // An adoption of a same-checkpoint copy at UFS watermark 8 registers
+    // while the restore is pending. With zero retention its watermark would
+    // compact through 7, deleting owed rows 5..=6 the restore still owes.
+    let mut adopted = owed_checkpoint_at(&rt, 2, 12, 2, 8, None);
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage
+            .log_store
+            .latest_snapshot()
+            .unwrap()
+            .unwrap()
+            .get_metadata()
+            .index,
+        12,
+        "the adoption is registered"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 15),
+        (OWED_FROM + 1..=14).collect::<Vec<_>>(),
+        "the owed UFS replay rows survive the adoption's compaction"
+    );
+
+    // Releasing the pin leaves later registrations free to trim again.
+    node.storage.release_checkpoint_pin(&installed_dir);
+}
+
+/// Startup recovery applies a checkpoint and then scans the committed entries
+/// above it. The scan's replay range must stay pinned until the scan itself
+/// has read it: releasing the pin when the checkpoint apply finishes lets an
+/// adoption compact the range away before the scan gets to it.
+#[test]
+fn a_recovery_holds_its_replay_range_until_the_catch_up_scan() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(Utils::test_sub_dir(format!(
+        "owed-recovery-app-{}",
+        Utils::rand_id()
+    )));
+    let node = test_rocks_node_with_app(rt.clone(), 1, &mut conf, app, RoleMonitor::new());
+    node.storage
+        .append(&owed_entries(1..=14, 2, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(14).unwrap();
+
+    // A previous run left (10, 2) registered; the recovery install restores
+    // its payload and its replay range is 11..=14.
+    let registered = owed_checkpoint_at(
+        &rt,
+        1,
+        10,
+        2,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=10, 2, b"installed")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+
+    // Park the catch-up scan; an adoption registering (14, 2) while it waits
+    // would compact through 12 with zero retention.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    node.storage.set_recovery_scan_gate(AdoptionGate {
+        entered: entered_tx,
+        release: release_rx,
+    });
+    let storage = node.storage.clone();
+    let install_rt = rt.clone();
+    let install = std::thread::spawn(move || {
+        install_rt.block_on(RaftNode::install_snapshot(&storage, vec![1, 2, 3]))
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the recovery reached its catch-up scan");
+    let mut adopted = owed_checkpoint_at(&rt, 2, 14, 2, 14, None);
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+    release_tx.send(()).unwrap();
+
+    install
+        .join()
+        .expect("the recovery thread finished")
+        .expect("the recovery install succeeds");
+    assert_eq!(
+        scanned_indexes(&node, 11, 15),
+        vec![11, 12, 13, 14],
+        "the replay range survived the adoption's compaction until the scan read it"
+    );
+}
+
+/// The watermark must agree with every piece of evidence this member already
+/// holds at that index, not only with the incoming checkpoint's own record: a
+/// record published for another checkpoint covers the same log rows, and a
+/// lower-term payload spliced onto its higher-term prefix makes foreign
+/// operations replayable.
+#[test]
+fn an_adoption_cannot_splice_a_payload_onto_another_checkpoints_verified_prefix() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 3, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A (10, 3) checkpoint installed at watermark (4, 1) with a truncated
+    // payload 5..=7 at term 3 verifies those rows and publishes a (4, 7]
+    // record of *its own* identity.
+    let first = owed_checkpoint_full(
+        &rt,
+        1,
+        10,
+        3,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=7, 3, b"first")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(!node.storage.restore_owed_entries(&first).unwrap());
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 10, 3))
+    );
+    // The rows the adoption's payload would fill are missing from the log.
+    node.storage
+        .log_store
+        .delete_covered_entries(8, 11)
+        .unwrap();
+
+    // A (12, 3) checkpoint adopted at watermark (7, 2) carries term-2 rows
+    // 8..=10. It has no record of its own, but the published (4, 7] record
+    // fixes the term-3 row at 7: the payload must be refused whole.
+    let mut payload = owed_entries(8..=10, 2, b"adopted");
+    payload.extend(owed_entries(11..=12, 3, b"adopted"));
+    let mut adopted = owed_checkpoint_full(&rt, 2, 12, 3, 7, 2, Some(&payload));
+    adopted.node_id = 1;
+    let dir = adopted.data_dir();
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+    assert_eq!(
+        scanned_indexes(&node, 8, 13),
+        vec![11, 12],
+        "the term-2 rows may not splice onto the term-3 prefix another record verified"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 10, 3)),
+        "the record keeps the verified prefix"
+    );
+    assert!(
+        !RaftUtils::owed_entries_path(&dir).is_file(),
+        "the conflicting payload is quarantined, not retried on every restart"
+    );
+}
+
+/// A compaction queued by an earlier registration must re-derive its bound
+/// from the checkpoint registered when it runs: an install in between can
+/// restore the rows of its owed range, and those rows are trimmed by their own
+/// UFS watermark, not by the bound captured when the job was queued.
+#[test]
+fn a_queued_registration_compaction_re_derives_its_bound_from_the_current_checkpoint() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    // The running application has caught up past the checkpoint, so its
+    // replay floor (13) never binds: the register-time bound must do the
+    // clamping on its own.
+    let node = test_rocks_node_with_app(
+        rt.clone(),
+        1,
+        &mut conf,
+        StatedApp::new(HashAppStorage::<String, String>::new(), 14, 2, 14, 2),
+        RoleMonitor::new(),
+    );
+    node.storage
+        .append(&owed_entries(1..=14, 2, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(14).unwrap();
+
+    // An install registers (14, 2) at UFS watermark (4, 1) and restores the
+    // owed rows 5..=13: below the applied index, still owed to UFS.
+    let installed = owed_checkpoint_full(
+        &rt,
+        1,
+        14,
+        2,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=13, 2, b"installed")),
+    );
+    node.storage
+        .install_snapshot_payload(
+            raft_snapshot_of(&installed),
+            &installed,
+            &installed.data_dir(),
+        )
+        .unwrap();
+
+    // A job queued when the log looked flushed past the owed range would
+    // carry a bound of 11 and delete the rows; the job must use the
+    // checkpoint registered now, whose watermark keeps them.
+    node.storage.compact_queued_registration(Some(12));
+
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 14),
+        vec![5, 6, 7, 8, 9, 10, 11, 12, 13],
+        "the restored owed rows survive a compaction queued before the install"
+    );
+    assert_eq!(
+        node.storage
+            .log_store
+            .latest_snapshot()
+            .unwrap()
+            .unwrap()
+            .get_metadata()
+            .index,
+        14
+    );
+}
+
+/// A failed removal of a refused install payload must abort the install
+/// before the fallback cleanup: that cleanup keeps only what the payload
+/// verified and shrinks the record, and the next install reads a surviving
+/// file straight from disk without consulting the manifest, so the refused
+/// rows would pass validation against the cleared evidence.
+#[test]
+fn a_rejected_install_payload_that_cannot_be_removed_aborts_before_the_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    // (12, 3) installed at watermark (8, 2): rows 9..=11 carry term 2, row 12
+    // the applied term 3, published as an (8, 12] record.
+    let mut first_payload = owed_entries(9..=11, 2, b"first");
+    first_payload.extend(owed_entries(12..=12, 3, b"first"));
+    let first = owed_checkpoint_full(&rt, 1, 12, 3, 8, 2, Some(&first_payload));
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(node.storage.restore_owed_entries(&first).unwrap());
+
+    // The same checkpoint reinstalled at the earlier watermark (4, 1) with a
+    // payload claiming term 3 for 9..=12: it contradicts the verified rows.
+    let second = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        3,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(5..=12, 3, b"foreign")),
+    );
+    let dir = second.data_dir();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&second))
+        .unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = std::path::Path::new(&dir).join("write-probe");
+    if std::fs::write(&probe, b"x").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipping: this environment can write to a 0o555 directory");
+        return;
+    }
+
+    let result = node.storage.restore_owed_entries(&second);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        result.is_err(),
+        "a refused payload that cannot be removed must abort before the fallback cleanup"
+    );
+    assert_eq!(
+        scanned_indexes(&node, 9, 13),
+        vec![9, 10, 11, 12],
+        "the verified rows must survive the aborted install"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(8, 12, 12, 3)),
+        "the published evidence must not shrink to empty coverage"
+    );
+    assert!(
+        RaftUtils::owed_entries_path(&dir).is_file(),
+        "the install must stop while the refused payload is still on disk"
+    );
+}
+
+/// A prefix record published at an earlier watermark still names a strict
+/// prefix of the owed range when the same checkpoint is reinstalled at a
+/// later watermark. The prefix branch must accept its applicable subrange,
+/// keep the verified rows and drop only the unverified tail.
+#[test]
+fn a_prefix_record_is_accepted_at_a_later_watermark() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A partial install at watermark (4, 1) verified (4, 9] and dropped the
+    // unverified tail.
+    let registered = owed_checkpoint(&rt, 1, 12, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 9, 12, 1))
+        .unwrap();
+    node.storage
+        .log_store
+        .delete_covered_entries(10, 13)
+        .unwrap();
+
+    // The payload is gone when the same checkpoint is reinstalled at the
+    // later watermark (8, 1).
+    let missing = owed_checkpoint_full(&rt, 1, 12, 1, 8, 1, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&missing))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&missing).unwrap(),
+        "the record names a strict prefix of the owed range"
+    );
+    assert_eq!(
+        scanned_indexes(&node, 9, 13),
+        vec![9],
+        "the verified prefix survives the reinstall at the new watermark"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(8, 9, 12, 1)),
+        "the prefix record is normalized to the new watermark"
+    );
+}
+
+/// Verified evidence is exactly the rows the record covers: an adoption at a
+/// later watermark leaves the rows below it in the adopter's log, and a
+/// reinstall of the same checkpoint at an earlier watermark replaces them -
+/// they were never verified by the record, however the local history looks.
+#[test]
+fn a_reinstall_below_the_recorded_coverage_is_judged_only_inside_it() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    // The local log holds a diverged tail: row 6 reached term 2.
+    let mut local = owed_entries(1..=5, 1, b"local");
+    local.extend(owed_entries(6..=6, 2, b"diverged"));
+    local.extend(owed_entries(7..=12, 1, b"verified"));
+    node.storage.append(&local).unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // An adoption at watermark (8, 1) published (8, 12] over rows 9..=12.
+    let registered = owed_checkpoint_full(&rt, 1, 12, 1, 8, 1, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(8, 12, 12, 1))
+        .unwrap();
+
+    // The same checkpoint reinstalled at watermark (4, 1): its payload agrees
+    // with the verified rows, and row 6 lies below the record's coverage.
+    let first = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        1,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(5..=12, 1, b"payload")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(
+        node.storage.restore_owed_entries(&first).unwrap(),
+        "a row outside the recorded coverage must not veto the installation"
+    );
+    assert_eq!(
+        node.storage
+            .scan_entries(OWED_FROM + 1, 13)
+            .unwrap()
+            .iter()
+            .map(|entry| (entry.index, entry.term))
+            .collect::<Vec<_>>(),
+        (5..=12).map(|index| (index, 1)).collect::<Vec<_>>(),
+        "the installation replaces the diverged row the record never covered"
+    );
+}
+
+/// A semantic failure in a later payload page must reject the whole payload
+/// before anything is written: writing the pages read before the failure and
+/// recording them as verified coverage would expose foreign operations to
+/// UFS replay. Only a structural truncation keeps its prefix.
+#[test]
+fn a_semantic_rejection_in_a_later_payload_page_leaves_no_rows_behind() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    // The checkpoint is already registered; the adoption only replaces its
+    // payload. Nothing in the covered range is held, so the first payload
+    // page passes every check on its own.
+    let registered = owed_checkpoint_at(&rt, 1, 2054, 3, OWED_FROM, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+
+    let payload: Vec<Entry> = owed_entries(OWED_FROM + 1..=2052, 2, b"foreign")
+        .into_iter()
+        .chain(owed_entries(2053..=2053, 1, b"foreign"))
+        .chain(owed_entries(2054..=2054, 3, b"foreign"))
+        .collect();
+    let mut adopted = owed_checkpoint_at(&rt, 2, 2054, 3, OWED_FROM, Some(&payload));
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        None,
+        "a payload rejected in its second page must not record its first page as verified"
+    );
+    assert!(
+        node.storage
+            .scan_entries(OWED_FROM + 1, 2055)
+            .unwrap()
+            .is_empty(),
+        "no row of a semantically rejected payload may stay behind"
+    );
+}
+
+/// A first adoption must leave the creation's staged record alone even when
+/// both name the same snapshot identity: their UFS watermarks differ, so the
+/// staged record verifies a different range. Consuming the stage would leave
+/// the creation registered without its evidence, and a payload-free restart
+/// would then drop the valid rows the creation verified.
+#[test]
+fn a_same_identity_adoption_does_not_consume_a_creations_staged_record() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A creation scanning with UFS watermark 4 staged its record...
+    node.storage
+        .log_store
+        .stage_verified_owed_range(owed_record(OWED_FROM, 12, 12, 1))
+        .unwrap();
+
+    // ...while a first adoption of the same (12, 1) checkpoint carries
+    // watermark 8 and publishes a record for its own range.
+    let mut adopted =
+        owed_checkpoint_with(&rt, 2, 12, 8, Some(&owed_entries(9..=12, 1, b"adopted")));
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(8, 12, 12, 1)),
+        "the adoption publishes its own record with its registration"
+    );
+    assert_eq!(
+        node.storage
+            .log_store
+            .pending_verified_owed_range()
+            .unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "the adoption must not consume the creation's staged record"
+    );
+
+    // The creation registers next and its staged record promotes over the
+    // adoption's narrower watermark. Consuming the stage in the adoption had
+    // left the creation registered without its evidence: the published record
+    // stayed the watermark-8 one, and a later payload-free install of the
+    // creation's snapshot would reject the locally held range it describes.
+    let creation = owed_checkpoint(&rt, 1, 12, None);
+    node.storage
+        .log_store
+        .create_snapshot(creation.clone())
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "the creation's registration promotes its own record"
+    );
+    assert_eq!(
+        node.storage
+            .log_store
+            .pending_verified_owed_range()
+            .unwrap(),
+        None
+    );
+}
+
+/// A creation can stage a record narrower than what is already published for
+/// the same snapshot identity - a payload write can fail after the scan. Its
+/// registration must consume the stage without replacing the wider evidence;
+/// publishing the empty coverage would make a payload-free restart delete
+/// rows an earlier creation verified.
+#[test]
+fn a_staged_promotion_does_not_shrink_the_published_record() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // The published record already covers the whole range for (12, 1)...
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 12, 12, 1))
+        .unwrap();
+    // ...while a later creation whose payload write failed staged an empty
+    // coverage for the same identity.
+    node.storage
+        .log_store
+        .stage_verified_owed_range(owed_record(OWED_FROM, OWED_FROM, 12, 1))
+        .unwrap();
+
+    let creation = owed_checkpoint(&rt, 1, 12, None);
+    node.storage
+        .log_store
+        .create_snapshot(creation.clone())
+        .unwrap();
+
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 12, 12, 1)),
+        "a narrower staged record must not replace the published evidence"
+    );
+    assert_eq!(
+        node.storage
+            .log_store
+            .pending_verified_owed_range()
+            .unwrap(),
+        None,
+        "the staged record is consumed with the registration"
+    );
+
+    // Without this, a payload-free restart would delete the valid rows.
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&creation))
+        .unwrap();
+    assert!(node.storage.restore_owed_entries(&creation).unwrap());
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 8, 9, 10, 11, 12]
+    );
+}
+
+/// An overwrite in the middle of the log retires the suffix it does not
+/// cover, so a payload-free snapshot cannot probe the dead term-1 tail as
+/// one continuous history behind its term-2 head.
+#[test]
+fn a_snapshot_cannot_borrow_an_overwritten_suffix_as_its_owed_range() {
+    let rt = JournalConf::with_test().create_runtime();
+    let data = owed_checkpoint(&rt, 1, 10, None);
+
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt, 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=10, 1, b"old"))
+        .unwrap();
+    node.storage
+        .append(&owed_entries(5..=7, 2, b"new"))
+        .unwrap();
+    assert!(
+        node.storage.scan_entries(8, 11).unwrap().is_empty(),
+        "the suffix above the overwrite is retired when it is overwritten"
+    );
+
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&data))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&data).unwrap(),
+        "the overwritten prefix and the retired suffix never formed one history"
+    );
+    assert!(
+        node.storage
+            .scan_entries(OWED_FROM + 1, 11)
+            .unwrap()
+            .is_empty(),
+        "the mixed history must not stay replayable"
+    );
+}
+
+/// Even a range whose record claims it was verified must read as one history.
+/// A pre-fix overwrite leaves term-2 rows 5..=7 over term-1 1..=4 with the
+/// term-1 rows 8..=10 re-planted above them, and the history then continues
+/// with term-3 11..=12: a payload-free (12, 3) snapshot with UFS watermark 4
+/// sees contiguous 5..=12 ending at its own term, so only the decreasing term
+/// pairs expose the splice.
+#[test]
+fn a_probed_range_cannot_splice_two_histories_with_a_decreasing_term() {
+    let rt = JournalConf::with_test().create_runtime();
+    let data = owed_checkpoint_at(&rt, 1, 12, 3, OWED_FROM, None);
+
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt, 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=10, 1, b"old"))
+        .unwrap();
+    // Re-plant the pre-fix overwrite: the term-2 rows replace 5..=7 in place
+    // and the term-1 rows 8..=10 stay, so the range never crosses append.
+    node.storage
+        .log_store
+        .put_covered_entries(&owed_entries(5..=7, 2, b"new"))
+        .unwrap();
+    node.storage
+        .log_store
+        .put_covered_entries(&owed_entries(11..=12, 3, b"residue"))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 12, 12, 3))
+        .unwrap();
+
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&data))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&data).unwrap(),
+        "a range whose terms go 2, 1, 3 is not one history, whatever its ends claim"
+    );
+    assert!(
+        node.storage
+            .scan_entries(OWED_FROM + 1, 13)
+            .unwrap()
+            .is_empty(),
+        "the spliced history must not stay replayable"
+    );
+}
+
+/// The record requirement catches what terms cannot: a pre-marker install can
+/// leave a foreign term-1 prefix 1..=10 behind, this very log appends term-3
+/// 11..=12, and a payload-free (12, 3) snapshot with UFS watermark 0 then sees
+/// a contiguous, non-decreasing history ending at its own term. Only the
+/// absence of a verified-range record identifies the prefix as a replaced
+/// history.
+#[test]
+fn a_pre_marker_journal_never_serves_its_covered_rows() {
+    let rt = JournalConf::with_test().create_runtime();
+    let data = owed_checkpoint_at(&rt, 1, 12, 3, 0, None);
+
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt, 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=10, 1, b"old"))
+        .unwrap();
+    node.storage
+        .append(&owed_entries(11..=12, 3, b"new"))
+        .unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&data))
+        .unwrap();
+
+    assert!(
+        !node.storage.restore_owed_entries(&data).unwrap(),
+        "a range no creation or install verified is not this snapshot's history"
+    );
+    assert!(
+        node.storage.scan_entries(1, 13).unwrap().is_empty(),
+        "the unverified rows must be dropped so UFS replay reports the gap"
+    );
+}
+
+/// A no-debt install must drop the entries it covers: otherwise a later
+/// snapshot with a lower UFS watermark probes the old history as its own.
+#[test]
+fn a_no_debt_install_leaves_no_covered_entries_for_a_later_snapshot() {
+    let rt = JournalConf::with_test().create_runtime();
+    let first = owed_checkpoint_with(&rt, 1, 10, 10, None);
+
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    node.storage
+        .append(&owed_entries(1..=10, 4, b"old"))
+        .unwrap();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(node.storage.restore_owed_entries(&first).unwrap());
+    assert!(
+        node.storage.scan_entries(1, 11).unwrap().is_empty(),
+        "a snapshot that owes nothing still covers the entries below it"
+    );
+
+    // The history continues, and a later snapshot owes from below all of it.
+    node.storage
+        .append(&owed_entries(11..=12, 5, b"new"))
+        .unwrap();
+    let mut later = owed_checkpoint_with(&rt, 1, 12, 0, None);
+    later.fsm_state.applied.term = 5;
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&later))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&later).unwrap(),
+        "the replaced history must not satisfy a later snapshot's probe"
+    );
+    assert!(
+        node.storage.scan_entries(1, 13).unwrap().is_empty(),
+        "the unverified remainder is removed from the log store"
+    );
 }
 
 /// The runtime install: a failed job stops the node (the Ready is never
@@ -1708,7 +5283,14 @@ fn owed_entries_the_local_log_already_holds_are_not_rewritten() {
     let rt = JournalConf::with_test().create_runtime();
     let mut conf = JournalConf::with_test();
     conf.snapshot_entries = 0;
-    let data = owed_checkpoint(&rt, 1, 10, Some(&owed_entries(5..=10, 2, b"payload")));
+    let data = owed_checkpoint_at(
+        &rt,
+        1,
+        10,
+        2,
+        OWED_FROM,
+        Some(&owed_entries(5..=10, 2, b"payload")),
+    );
     let data_of = |node: &RaftNode<RocksLogStorage, HashAppStorage<String, String>>| {
         node.storage
             .scan_entries(OWED_FROM + 1, 11)
@@ -1728,6 +5310,11 @@ fn owed_entries_the_local_log_already_holds_are_not_rewritten() {
         .storage
         .append(&owed_entries(1..=10, 2, b"local"))
         .unwrap();
+    local
+        .storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&data))
+        .unwrap();
     local.storage.restore_owed_entries(&data).unwrap();
     assert_eq!(
         data_of(&local),
@@ -1739,6 +5326,11 @@ fn owed_entries_the_local_log_already_holds_are_not_rewritten() {
     stale
         .storage
         .append(&owed_entries(1..=10, 1, b"stale"))
+        .unwrap();
+    stale
+        .storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&data))
         .unwrap();
     stale.storage.restore_owed_entries(&data).unwrap();
     assert_eq!(
@@ -1923,6 +5515,429 @@ fn reported_peer_snapshot_is_registered_from_a_local_copy() {
     let _ = FileUtils::delete_path(&app_dir, true);
     let _ = FileUtils::delete_path(&source2, true);
     let _ = FileUtils::delete_path(&source3, true);
+}
+
+/// A partial adoption verifies only the payload prefix it can attribute;
+/// the rows above it stay missing. The registered copy being this member's
+/// own must not refuse a later report of the same checkpoint: its payload
+/// carries the rows the earlier copy could not restore, and without them
+/// UFS replay keeps reporting the gap.
+#[test]
+fn a_matching_index_report_repairs_a_partially_adopted_checkpoint() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let app_dir = Utils::test_sub_dir(format!("rocks-app-adopt-{}", Utils::rand_id()));
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(&app_dir);
+    let node = test_rocks_node_with_app(rt.clone(), 1, &mut conf, app, RoleMonitor::new());
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // An earlier partial install of a (10, 1) checkpoint kept the rows up to
+    // 7 and recorded the prefix; the rows above it never survived.
+    let previous = owed_checkpoint(&rt, 1, 10, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&previous))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 7, 10, 1))
+        .unwrap();
+    node.storage
+        .log_store
+        .delete_covered_entries(8, 11)
+        .unwrap();
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 11, 12]
+    );
+
+    // The first (12, 1) report carries only the payload prefix (4, 7]: the
+    // adoption registers this member's own copy, and the record still stops
+    // at 7.
+    let partial = owed_checkpoint(&rt, 2, 12, Some(&owed_entries(5..=7, 1, b"committed")));
+    assert!(node.storage.register_snapshot(partial, None).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.storage.log_store.verified_owed_range().unwrap()
+        != Some(owed_record(OWED_FROM, 7, 12, 1))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the partial adoption never published its verified prefix"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 11, 12],
+        "the unverified rows above the prefix stay missing"
+    );
+
+    // Equal indexes do not identify a checkpoint: a report of another
+    // history at the registered index must not be fetched under the repair
+    // admission.
+    let foreign = owed_checkpoint_at(
+        &rt,
+        4,
+        12,
+        2,
+        OWED_FROM,
+        Some(&owed_entries(5..=12, 2, b"foreign")),
+    );
+    assert!(
+        !node.storage.register_snapshot(foreign, None).unwrap(),
+        "a foreign-history report at the registered index must be refused"
+    );
+
+    // A healthy report of the same checkpoint is admitted despite the
+    // matching index; its payload restores the missing rows.
+    let full = owed_checkpoint(&rt, 3, 12, Some(&owed_entries(5..=12, 1, b"committed")));
+    assert!(
+        node.storage.register_snapshot(full, None).unwrap(),
+        "a matching-index report must be admitted while the coverage is incomplete"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.storage.log_store.verified_owed_range().unwrap()
+        != Some(owed_record(OWED_FROM, 12, 12, 1))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the healthy report never completed the verified range"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 13),
+        vec![5, 6, 7, 8, 9, 10, 11, 12],
+        "the full payload repairs the gap the partial adoption left"
+    );
+
+    // Once the coverage is complete, re-reporting the index is not worth a
+    // transfer and must be refused again.
+    let again = owed_checkpoint(&rt, 3, 12, Some(&owed_entries(5..=12, 1, b"committed")));
+    assert!(!node.storage.register_snapshot(again, None).unwrap());
+
+    let _ = FileUtils::delete_path(&app_dir, true);
+}
+
+/// A verified record must describe the copy installations now serve. When a
+/// partial (4, 7] copy registers after a full (8, 12] one, the record must
+/// switch to (4, 7]: if that copy loses its payload before a healthy report
+/// arrives, the record is the only evidence for the rows it verified, and
+/// keeping the disjoint (8, 12] record instead deletes rows 5..=7 and stalls
+/// UFS replay at 5. Completion still requires the record to cover the owed
+/// range, so the healthy report is admitted either way.
+#[test]
+fn a_disjoint_verified_range_does_not_mark_the_owed_range_complete() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let app_dir = Utils::test_sub_dir(format!("rocks-app-adopt-{}", Utils::rand_id()));
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(&app_dir);
+    let node = test_rocks_node_with_app(rt.clone(), 1, &mut conf, app, RoleMonitor::new());
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // The first (12, 1) report carries only (8, 12]: the adoption records
+    // the upper range and registers this member's copy at watermark 8.
+    let upper = owed_checkpoint_with(&rt, 2, 12, 8, Some(&owed_entries(9..=12, 1, b"committed")));
+    assert!(node.storage.register_snapshot(upper, None).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.storage.log_store.verified_owed_range().unwrap() != Some(owed_record(8, 12, 12, 1)) {
+        assert!(
+            Instant::now() < deadline,
+            "the upper adoption never published its verified range"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A partial (4, 7] copy of the same checkpoint registers afterwards - an
+    // out-of-order adoption the registration lock cannot order against an
+    // already-completed one. The registration switches the served copy to
+    // the watermark-4 one, so the record follows that copy's evidence.
+    let mut lower =
+        owed_checkpoint_with(&rt, 2, 12, 4, Some(&owed_entries(5..=7, 1, b"committed")));
+    lower.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(lower, 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(4, 7, 12, 1)),
+        "the record must describe the copy installations now serve"
+    );
+    let registered = node
+        .storage
+        .log_store
+        .latest_snapshot()
+        .unwrap()
+        .expect("the lower copy is registered");
+    let registered_data = SnapshotData::decode(registered.data.as_ref()).unwrap();
+    assert_eq!(registered_data.fsm_state.ufs_applied.index, 4);
+
+    // A restart reinstalls the registered snapshot before restoring its owed
+    // range - the apply is what moves the log floor past the watermark. If
+    // the lower copy's optional payload is then lost, the record is the only
+    // evidence for the rows it verified: the payload-free restore keeps 5..=7
+    // instead of deleting them and stalling UFS replay at 5.
+    node.storage.log_store.apply_snapshot(registered).unwrap();
+    assert!(
+        !node
+            .storage
+            .restore_owed_entries(&data_without_payload(&registered_data))
+            .unwrap(),
+        "the range stays owed while the verified prefix is all the log holds"
+    );
+    assert_eq!(
+        scanned_indexes(&node, 5, 13),
+        vec![5, 6, 7],
+        "the rows the payload verified survive its loss"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(4, 7, 12, 1)),
+        "the record keeps naming the verified prefix"
+    );
+
+    // The healthy (4, 12] report must be admitted: the record stops below
+    // the owed end, so the rows above it are still owed.
+    let full = owed_checkpoint(&rt, 3, 12, Some(&owed_entries(5..=12, 1, b"committed")));
+    assert!(
+        node.storage.register_snapshot(full, None).unwrap(),
+        "a healthy report must be admitted while the record stops below the owed end"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.storage.log_store.verified_owed_range().unwrap() != Some(owed_record(4, 12, 12, 1)) {
+        assert!(
+            Instant::now() < deadline,
+            "the healthy report never widened the verified range to the watermark"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        scanned_indexes(&node, 5, 13),
+        vec![5, 6, 7, 8, 9, 10, 11, 12],
+        "the payload rows below the disjoint record are verified again"
+    );
+
+    // With the record spanning the whole owed range, re-reporting the index
+    // is refused again.
+    let again = owed_checkpoint(&rt, 3, 12, Some(&owed_entries(5..=12, 1, b"committed")));
+    assert!(!node.storage.register_snapshot(again, None).unwrap());
+
+    let _ = FileUtils::delete_path(&app_dir, true);
+}
+
+/// The verified record must never outlive its rows. Compaction shrinks the
+/// record in the same batch that deletes the entries below it, so the probe
+/// stays a single record read: a record that no longer spans the owed range
+/// admits the repair instead of vouching for evicted rows.
+#[test]
+fn a_record_whose_rows_compacted_away_does_not_suppress_the_repair() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let app_dir = Utils::test_sub_dir(format!("rocks-app-adopt-{}", Utils::rand_id()));
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(&app_dir);
+    let node = test_rocks_node_with_app(rt.clone(), 1, &mut conf, app, RoleMonitor::new());
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A full adoption at watermark 4 registers this member's copy and
+    // publishes the whole owed range.
+    let full = owed_checkpoint(&rt, 2, 12, Some(&owed_entries(5..=12, 1, b"committed")));
+    assert!(node.storage.register_snapshot(full, None).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.storage.log_store.verified_owed_range().unwrap()
+        != Some(owed_record(OWED_FROM, 12, 12, 1))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the full adoption never published its verified range"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Zero-retention compaction trims the rows at and below index 5 and
+    // retires their coverage in the same batch.
+    node.storage.log_store.compact(6).unwrap();
+    assert_eq!(
+        scanned_indexes(&node, 5, 13),
+        vec![6, 7, 8, 9, 10, 11, 12],
+        "the compacted row is gone"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(5, 12, 12, 1)),
+        "the record shrinks to the rows the log can still serve"
+    );
+
+    // The healthy report must be admitted: the record no longer reaches the
+    // owed start, so the repair is still owed.
+    let repair = owed_checkpoint(&rt, 3, 12, Some(&owed_entries(5..=12, 1, b"committed")));
+    assert!(
+        node.storage.register_snapshot(repair, None).unwrap(),
+        "a retired record must not suppress the repair"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scanned_indexes(&node, 5, 13) != (5..=12).collect::<Vec<u64>>() {
+        assert!(
+            Instant::now() < deadline,
+            "the repair never restored the compacted row"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // The repair's records merge back to the full coverage, and re-reporting
+    // the index is refused.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.storage.log_store.verified_owed_range().unwrap()
+        != Some(owed_record(OWED_FROM, 12, 12, 1))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the repair never restored the full verified range"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let again = owed_checkpoint(&rt, 3, 12, Some(&owed_entries(5..=12, 1, b"committed")));
+    assert!(!node.storage.register_snapshot(again, None).unwrap());
+
+    let _ = FileUtils::delete_path(&app_dir, true);
+}
+
+/// An empty published range vouches for no rows. Adopting a verified
+/// (4, 7] prefix of the same checkpoint must publish that coverage even
+/// though it cannot join the empty (8, 8] record; otherwise losing the
+/// payload later deletes the rows the adoption verified, and UFS replay
+/// stalls below them.
+#[test]
+fn an_empty_record_does_not_displace_a_copies_verified_range() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let app_dir = Utils::test_sub_dir(format!("rocks-app-adopt-{}", Utils::rand_id()));
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(&app_dir);
+    let node = test_rocks_node_with_app(rt.clone(), 1, &mut conf, app, RoleMonitor::new());
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A full adoption of (12, 1) at watermark 4 registers this member's
+    // own copy of the checkpoint.
+    let full = owed_checkpoint(&rt, 2, 12, Some(&owed_entries(5..=12, 1, b"committed")));
+    assert!(node.storage.register_snapshot(full, None).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.storage.log_store.verified_owed_range().unwrap()
+        != Some(owed_record(OWED_FROM, 12, 12, 1))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the full adoption never published its verified range"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // The checkpoint's record was replaced by an empty (8, 8] range of the
+    // same identity, as a no-debt registration leaves behind.
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(8, 8, 12, 1))
+        .unwrap();
+
+    // A partial copy of the same checkpoint adopts a verified (4, 7] prefix.
+    // The empty range holds no rows and must not displace that coverage.
+    let mut lower =
+        owed_checkpoint_with(&rt, 2, 12, 4, Some(&owed_entries(5..=7, 1, b"committed")));
+    lower.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(lower, 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 12, 1)),
+        "the adopted coverage must replace the empty range"
+    );
+
+    // The healthy report completes the record back to the owed end.
+    let repair = owed_checkpoint(&rt, 3, 12, Some(&owed_entries(5..=12, 1, b"committed")));
+    assert!(node.storage.register_snapshot(repair, None).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.storage.log_store.verified_owed_range().unwrap()
+        != Some(owed_record(OWED_FROM, 12, 12, 1))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the healthy report never completed the verified range"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = FileUtils::delete_path(&app_dir, true);
+}
+
+/// An empty incoming range is what a no-debt registration publishes: it
+/// verified no rows. It must not replace a copy's published coverage of the
+/// same checkpoint just because the ranges are disjoint; losing the payload
+/// later would then delete the rows that coverage verified and stall UFS
+/// replay below them.
+#[test]
+fn an_empty_incoming_record_does_not_replace_published_coverage() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let app_dir = Utils::test_sub_dir(format!("rocks-app-adopt-{}", Utils::rand_id()));
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(&app_dir);
+    let node = test_rocks_node_with_app(rt.clone(), 1, &mut conf, app, RoleMonitor::new());
+    node.storage
+        .append(&owed_entries(1..=12, 1, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(12).unwrap();
+
+    // A full adoption of (12, 1) at watermark 4 registers this member's
+    // own copy of the checkpoint.
+    let full = owed_checkpoint(&rt, 2, 12, Some(&owed_entries(5..=12, 1, b"committed")));
+    assert!(node.storage.register_snapshot(full, None).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.storage.log_store.verified_owed_range().unwrap()
+        != Some(owed_record(OWED_FROM, 12, 12, 1))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the full adoption never published its verified range"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A copy's verified (4, 7] prefix is the coverage on record.
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(OWED_FROM, 7, 12, 1))
+        .unwrap();
+
+    // A no-debt copy of the same checkpoint registers an empty (12, 12]
+    // record. It holds no rows and must not displace the coverage.
+    let mut no_debt =
+        owed_checkpoint_with(&rt, 2, 12, 12, Some(&owed_entries(5..=12, 1, b"committed")));
+    no_debt.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(no_debt, 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 12, 1)),
+        "an empty incoming record must keep the published coverage"
+    );
+
+    let _ = FileUtils::delete_path(&app_dir, true);
 }
 
 #[test]
@@ -3880,5 +7895,490 @@ fn uncommitted_propose_in_a_dead_term_still_gets_a_retryable_error() {
         retry_cache.get(&req_id),
         Some(RetryState::InFlight),
         "an uncommitted proposal must stay in-flight, never committed"
+    );
+}
+
+/// An adoption's own log is where another checkpoint's verified rows sit
+/// behind a truncated payload. The payload proves the adoption is eligible
+/// for its snapshot, not that the held rows above it agree: a payload ending
+/// at a higher term than a row the published coverage of another checkpoint -
+/// or the commit - fixes there would record a term decrease as one continuous
+/// verified range. The payload must be refused whole, not spliced onto the
+/// row.
+#[test]
+fn an_adoption_payload_cannot_join_the_verified_rows_of_another_checkpoint() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+    // Rows 1..=4 carry the term of the watermark entry, 5..=8 the adoption
+    // payload's term, and 9..=12 name another checkpoint's history (term 2).
+    node.storage
+        .append(&owed_entries(1..=4, 1, b"local"))
+        .unwrap();
+    node.storage
+        .append(&owed_entries(5..=8, 3, b"local"))
+        .unwrap();
+    node.storage
+        .append(&owed_entries(9..=12, 2, b"local"))
+        .unwrap();
+    node.storage
+        .append(&owed_entries(13..=14, 3, b"local"))
+        .unwrap();
+    node.storage.set_hard_state_commit(14).unwrap();
+    node.storage
+        .log_store
+        .set_verified_owed_range(owed_record(8, 12, 12, 3))
+        .unwrap();
+
+    // The adoption (14, 3) at watermark (4, 1) carries only rows 5..=8 at
+    // term 3: its payload passes every per-entry window (5..=8 already carry
+    // that term), and the record of the other checkpoint starts at 8 - the
+    // join row 9 is held at term 2, a decrease.
+    let mut adopted = owed_checkpoint_at(
+        &rt,
+        2,
+        14,
+        3,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=8, 3, b"adopted")),
+    );
+    adopted.node_id = 1;
+    let dir = adopted.data_dir();
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage
+            .log_store
+            .latest_snapshot()
+            .unwrap()
+            .unwrap()
+            .get_metadata()
+            .index,
+        14,
+        "the adoption is registered"
+    );
+    assert!(
+        !RaftUtils::owed_entries_path(&dir).is_file(),
+        "the payload that cannot join the held rows is quarantined"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 9),
+        vec![5, 6, 7, 8],
+        "the held rows are untouched"
+    );
+}
+
+/// An installation deletes the rows at and below its UFS watermark because
+/// they can never be owed again - but the row at the watermark is exactly the
+/// evidence a reinstall's payload must join. Deleting before validating lets a
+/// payload starting below that row's term splice onto the missing boundary.
+#[test]
+fn a_reinstall_payload_must_join_the_watermark_row_it_replaces() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    // (12, 3) first installed at watermark (4, 1) with a truncated payload
+    // 5..=7 at term 3 verifies those rows and publishes a (4, 7] record.
+    let first = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        3,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=7, 3, b"first")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(!node.storage.restore_owed_entries(&first).unwrap());
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 12, 3))
+    );
+    assert_eq!(scanned_indexes(&node, OWED_FROM + 1, 8), vec![5, 6, 7]);
+
+    // The same checkpoint reinstalled at watermark (7, 2): its payload starts
+    // at 8 in term 2, below the term-3 row at the watermark the record still
+    // covers. Deleting that row first would hide the contradiction.
+    let mut payload = owed_entries(8..=10, 2, b"foreign");
+    payload.extend(owed_entries(11..=12, 3, b"foreign"));
+    let second = owed_checkpoint_full(&rt, 1, 12, 3, 7, 2, Some(&payload));
+    let dir = second.data_dir();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&second))
+        .unwrap();
+    assert!(
+        !node.storage.restore_owed_entries(&second).unwrap(),
+        "the payload cannot join the watermark row and must be refused"
+    );
+    assert!(
+        !RaftUtils::owed_entries_path(&dir).is_file(),
+        "the conflicting payload is quarantined"
+    );
+    assert_eq!(
+        scanned_indexes(&node, 8, 13),
+        Vec::<u64>::new(),
+        "no row of the spliced history may land"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(7, 7, 12, 3)),
+        "the record does not vouch for the refused rows"
+    );
+}
+
+/// A directory pin only outlives the restore it serves: the application
+/// releases it after `apply_snapshot`, and a later adoption of a
+/// same-checkpoint copy at an advanced watermark must then still keep the
+/// rows the running application owes. Its own replay floor - not the pin -
+/// bounds the compaction.
+#[test]
+fn an_adoption_compaction_stays_below_the_running_applications_replay_floor() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    // The application applied the (12, 2) checkpoint at watermark (4, 1): its
+    // own floor is min(12, 4) - 1 = 3.
+    let node = test_rocks_node_with_app(
+        rt.clone(),
+        1,
+        &mut conf,
+        StatedApp::new(HashAppStorage::<String, String>::new(), 12, 2, OWED_FROM, 1),
+        RoleMonitor::new(),
+    );
+    node.storage
+        .append(&owed_entries(1..=14, 2, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(14).unwrap();
+
+    let installed = owed_checkpoint_at(
+        &rt,
+        1,
+        12,
+        2,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=12, 2, b"installed")),
+    );
+    let installed_dir = installed.data_dir();
+    node.storage
+        .install_snapshot_payload(
+            raft_snapshot_of(&installed),
+            &installed,
+            &installed.data_dir(),
+        )
+        .unwrap();
+    // The restore finished: the pin is gone, the owed rows here.
+    node.storage.release_checkpoint_pin(&installed_dir);
+
+    // An adoption of a same-checkpoint copy at watermark 8 would compact
+    // through 7 by its own watermark, deleting rows 5..=6 the application
+    // still owes.
+    let mut adopted = owed_checkpoint_at(&rt, 2, 12, 2, 8, None);
+    adopted.node_id = 1;
+    node.storage
+        .install_adopted_snapshot(adopted, 2, None)
+        .unwrap();
+    assert_eq!(
+        node.storage
+            .log_store
+            .latest_snapshot()
+            .unwrap()
+            .unwrap()
+            .get_metadata()
+            .index,
+        12,
+        "the adoption is registered"
+    );
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 15),
+        (OWED_FROM + 1..=14).collect::<Vec<_>>(),
+        "the owed rows survive the adoption's compaction without a pin"
+    );
+}
+
+/// The queued registration compaction reads the checkpoint registered when
+/// the job runs, and must also stay below the running application's replay
+/// floor: the application may not have restored that checkpoint yet, and a
+/// released pin no longer marks its owed rows.
+#[test]
+fn a_queued_registration_compaction_stays_below_the_running_applications_replay_floor() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    // The application restored (12, 2) at watermark (4, 1): its floor is 3.
+    let node = test_rocks_node_with_app(
+        rt.clone(),
+        1,
+        &mut conf,
+        StatedApp::new(HashAppStorage::<String, String>::new(), 12, 2, OWED_FROM, 1),
+        RoleMonitor::new(),
+    );
+    node.storage
+        .append(&owed_entries(1..=14, 2, b"committed"))
+        .unwrap();
+    node.storage.set_hard_state_commit(14).unwrap();
+
+    // A checkpoint registered at watermark (14, 1) owes nothing and its own
+    // bound compacts through 13. The running application still owes everything
+    // above its floor, so the job may compact only through 3.
+    let registered = owed_checkpoint_full(&rt, 1, 14, 2, 14, 1, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    node.storage.compact_queued_registration(None);
+
+    assert_eq!(
+        scanned_indexes(&node, OWED_FROM + 1, 15),
+        (OWED_FROM + 1..=14).collect::<Vec<_>>(),
+        "the rows above the application's floor survive the queued compaction"
+    );
+}
+
+/// A selection superseded while the payload downloaded leaves the fetched
+/// copy in its own directory, registered by nobody. Adoptions only reclaim
+/// the registration they replace, so the install path must reclaim the
+/// rejected copy itself instead of leaking it.
+#[test]
+fn a_superseded_install_reclaims_the_fetched_copy() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    // A newer checkpoint is registered first; the delayed install selected an
+    // older one and fetched its own copy of it.
+    let newer = owed_checkpoint_at(
+        &rt,
+        1,
+        12,
+        2,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=12, 2, b"newer")),
+    );
+    node.storage
+        .install_snapshot_payload(raft_snapshot_of(&newer), &newer, &newer.data_dir())
+        .unwrap();
+
+    let stale = owed_checkpoint_at(
+        &rt,
+        1,
+        10,
+        1,
+        OWED_FROM,
+        Some(&owed_entries(OWED_FROM + 1..=10, 1, b"stale")),
+    );
+    let stale_dir = stale.data_dir();
+    assert!(std::path::Path::new(&stale_dir).exists());
+    let error = node
+        .storage
+        .install_snapshot_payload(raft_snapshot_of(&stale), &stale, &stale_dir)
+        .unwrap_err();
+    assert!(
+        error.is_snapshot_out_of_date(),
+        "the older selection must stand down, got {:?}",
+        error
+    );
+    assert!(
+        !std::path::Path::new(&stale_dir).exists(),
+        "the rejected copy's directory is reclaimed under the install lock"
+    );
+    assert_eq!(
+        node.storage
+            .log_store
+            .latest_snapshot()
+            .unwrap()
+            .unwrap()
+            .get_metadata()
+            .index,
+        12,
+        "the newer registration is untouched"
+    );
+}
+
+/// The quarantine must complete before the watermark rows are deleted: when
+/// the payload removal fails, the row that rejected the payload is the only
+/// evidence a restart has to reject the surviving file again.
+#[test]
+fn a_failed_quarantine_keeps_the_watermark_row_that_rejects_the_payload() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.snapshot_entries = 0;
+    let node = test_rocks_node_with_conf(rt.clone(), 1, &mut conf);
+
+    // (12, 3) first installed at watermark (4, 1) with a truncated payload
+    // 5..=7 at term 3 verifies those rows and publishes a (4, 7] record.
+    let first = owed_checkpoint_full(
+        &rt,
+        1,
+        12,
+        3,
+        OWED_FROM,
+        1,
+        Some(&owed_entries(OWED_FROM + 1..=7, 3, b"first")),
+    );
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&first))
+        .unwrap();
+    assert!(!node.storage.restore_owed_entries(&first).unwrap());
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 12, 3))
+    );
+
+    // The reinstall at watermark (7, 2) contradicts the term-3 row at 7.
+    let mut payload = owed_entries(8..=10, 2, b"foreign");
+    payload.extend(owed_entries(11..=12, 3, b"foreign"));
+    let second = owed_checkpoint_full(&rt, 1, 12, 3, 7, 2, Some(&payload));
+    let dir = second.data_dir();
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&second))
+        .unwrap();
+
+    // A read-only directory makes the payload removal fail, so the quarantine
+    // cannot complete and the install must abort before deleting its
+    // evidence.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = std::path::Path::new(&dir).join("write-probe");
+    if std::fs::write(&probe, b"x").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipping: this environment can write to a 0o555 directory");
+        return;
+    }
+
+    let result = node.storage.restore_owed_entries(&second);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        result.is_err(),
+        "the install must abort when the rejected payload cannot be removed"
+    );
+    assert_eq!(
+        scanned_indexes(&node, 7, 8),
+        vec![7],
+        "the watermark row survives the failed quarantine"
+    );
+    assert_eq!(
+        node.storage.log_store.verified_owed_range().unwrap(),
+        Some(owed_record(OWED_FROM, 7, 12, 3)),
+        "the record still names the range the surviving evidence verified"
+    );
+}
+
+#[test]
+#[allow(clippy::await_holding_lock)] // the holder deliberately keeps the lock across an await
+fn a_recovery_lock_wait_does_not_park_a_single_threaded_runtime() {
+    // Snapshot generation holds the install lock while its application
+    // snapshot waits on the apply worker - a task this very runtime must
+    // keep polling. Recovery waiting for that lock with a blocking
+    // acquisition on a single-threaded runtime deadlocked against it; the
+    // wait must leave the worker schedulable.
+    let rt = Arc::new(Runtime::current_thread("recovery-lock-wait"));
+    let mut conf = JournalConf::with_test();
+    let app: RocksAppStorage<String, String> = RocksAppStorage::new(Utils::test_sub_dir(format!(
+        "recovery-lock-wait-app-{}",
+        Utils::rand_id()
+    )));
+    let node = test_rocks_node_with_app(rt.clone(), 1, &mut conf, app, RoleMonitor::new());
+    let registered = owed_checkpoint_at(&rt, 1, 10, 2, 4, None);
+    node.storage
+        .log_store
+        .apply_snapshot(raft_snapshot_of(&registered))
+        .unwrap();
+    let snapshot = raft_snapshot_of(&registered);
+
+    let storage = node.storage.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        // A raw single-threaded runtime so the LocalSet can spawn the
+        // non-Send install guard holder; recovery runs on this same thread,
+        // as the raft driver task does in the master.
+        let single = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&single, async move {
+            let holder_storage = storage.clone();
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_local(async move {
+                let _install = holder_storage.lock_snapshot_install_async().await;
+                locked_tx.send(()).unwrap();
+                // Stands in for create_snapshot's round trip to the apply
+                // worker: it can only finish while the runtime still polls
+                // tasks with the install lock held.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            });
+            locked_rx.await.unwrap();
+
+            let result = RaftNode::install_registered_snapshot(&storage, vec![1], snapshot).await;
+            done_tx.send(result.map(|_| ())).unwrap();
+        });
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("recovery parked the runtime while the install lock was held")
+        .expect("the recovery install succeeds");
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_queued_snapshot_generation_keeps_a_pinned_restores_replay_floor() {
+    let rt = JournalConf::with_test().create_runtime();
+    let mut conf = JournalConf::with_test();
+    conf.retain_checkpoint_num = 0;
+    let node = test_rocks_node_with_app(
+        rt.clone(),
+        1,
+        &mut conf,
+        StatedApp::new(HashAppStorage::<String, String>::new(), 10, 1, 10, 1),
+        RoleMonitor::new(),
+    );
+    node.storage
+        .log_store
+        .append(&owed_entries(1..=14, 1, b"committed"))
+        .unwrap();
+    node.storage
+        .log_store
+        .set_hard_state(&HardState {
+            term: 1,
+            commit: 14,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // A restore still owes (4, 12]: the queued generation would compact to 9
+    // with zero retention, and must stop at the pin's replay floor instead.
+    let pinned = std::env::temp_dir().join("generation-pinned-restore");
+    node.storage
+        .log_store
+        .pin_checkpoint(&pinned.to_string_lossy(), 12, 4);
+
+    node.storage.gen_create_snapshot_job().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !node.storage.can_generate_snapshot() {
+        assert!(
+            Instant::now() < deadline,
+            "the snapshot generation did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        node.storage.log_store.first_index().unwrap(),
+        5,
+        "the generation compaction must stop at the pinned restore's replay floor"
     );
 }

@@ -14,7 +14,7 @@
 
 use crate::conf::JournalConf;
 use crate::proto::raft::SnapshotData;
-use crate::raft::storage::{LogStorage, RocksStorageCore};
+use crate::raft::storage::{LogStorage, RocksStorageCore, SnapshotPins, VerifiedOwedRange};
 use crate::raft::{LibRaftResult, RaftError, RaftResult};
 use curvine_core_error::CommonResult;
 use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
@@ -22,12 +22,19 @@ use raft::util::limit_size;
 use raft::{GetEntriesContext, RaftState, Storage};
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[derive(Clone)]
 pub struct RocksLogStorage {
     core: Arc<RwLock<RocksStorageCore>>,
     compact_retain_entries: u64,
+    // Every clone of the store shares this lock, so the application layer that
+    // collects snapshot evidence, the adoption jobs and the install paths all
+    // serialize against the same critical section.
+    snapshot_install_lock: Arc<Mutex<()>>,
+    // Shared with the application layer as well: a checkpoint an install is
+    // still restoring from must survive the checkpoint purges that layer runs.
+    snapshot_pins: Arc<Mutex<SnapshotPins>>,
 }
 
 impl RocksLogStorage {
@@ -35,6 +42,8 @@ impl RocksLogStorage {
         Self {
             core: Arc::new(RwLock::new(core)),
             compact_retain_entries: 0,
+            snapshot_install_lock: Arc::new(Mutex::new(())),
+            snapshot_pins: Arc::new(Mutex::new(SnapshotPins::default())),
         }
     }
 
@@ -44,6 +53,8 @@ impl RocksLogStorage {
             core: Arc::new(RwLock::new(core)),
             compact_retain_entries: (conf.retain_checkpoint_num as u64)
                 .saturating_mul(conf.snapshot_entries),
+            snapshot_install_lock: Arc::new(Mutex::new(())),
+            snapshot_pins: Arc::new(Mutex::new(SnapshotPins::default())),
         }
     }
 
@@ -55,11 +66,38 @@ impl RocksLogStorage {
         self.core.write().unwrap()
     }
 
+    /// Pin a checkpoint directory while an application restore reads it. The
+    /// application layer sees the same registry, so its checkpoint purges
+    /// keep the directory.
+    pub fn pin_checkpoint(&self, dir: &str, applied: u64, ufs_floor: u64) {
+        self.snapshot_pins
+            .lock()
+            .unwrap()
+            .pin(dir, applied, ufs_floor);
+    }
+
+    /// Whether `dir` still serves a pending application restore and must not
+    /// be purged.
+    pub fn checkpoint_is_pinned(&self, dir: &str) -> bool {
+        self.snapshot_pins.lock().unwrap().is_pinned(dir)
+    }
+
     pub fn lib_error(error: RaftError) -> raft::Error {
         match error {
             RaftError::Raft(e) => e.source,
             e => raft::Error::Io(io::Error::other(e)),
         }
+    }
+
+    /// The owed range of a snapshot still being created. Snapshot creation
+    /// stages it here and registration promotes it atomically, so a creation
+    /// that never publishes cannot corrupt the registered snapshot's record.
+    pub fn stage_verified_owed_range(&self, range: VerifiedOwedRange) -> RaftResult<()> {
+        self.write().stage_verified_owed_range(range)
+    }
+
+    pub fn pending_verified_owed_range(&self) -> RaftResult<Option<VerifiedOwedRange>> {
+        self.read().pending_verified_owed_range()
     }
 
     pub fn clone_store(&self) -> Arc<RwLock<RocksStorageCore>> {
@@ -68,6 +106,28 @@ impl RocksLogStorage {
 
     pub fn hard_state(&self) -> HardState {
         self.core.read().unwrap().hard_state().clone()
+    }
+
+    /// Serialize snapshot evidence collection, staging, registration, adoption
+    /// and installation. Every clone of this store waits on the same lock, so
+    /// a creation's evidence scan cannot observe an adoption's or an install's
+    /// rows halfway through being rewritten.
+    pub fn lock_snapshot_install(&self) -> std::sync::MutexGuard<'_, ()> {
+        match self.snapshot_install_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// [`Self::lock_snapshot_install`] without waiting. The apply worker uses
+    /// it so it never blocks on a lock whose holder may be waiting for that
+    /// very worker to produce a snapshot.
+    pub fn try_lock_snapshot_install(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        match self.snapshot_install_lock.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     // RocksDB metrics of the journal DB. Takes only the read lock: a scrape runs
@@ -99,9 +159,36 @@ impl LogStorage for RocksLogStorage {
         store.put_covered_entries(entries)
     }
 
+    fn delete_covered_entries(&self, low: u64, high: u64) -> RaftResult<()> {
+        let mut store = self.write();
+        store.delete_covered_entries(low, high)
+    }
+
+    fn verified_owed_range(&self) -> RaftResult<Option<VerifiedOwedRange>> {
+        let store = self.read();
+        store.verified_owed_range()
+    }
+
+    fn set_verified_owed_range(&self, range: VerifiedOwedRange) -> RaftResult<()> {
+        let mut store = self.write();
+        store.set_verified_owed_range(range)
+    }
+
     fn set_hard_state(&self, hard_state: &HardState) -> RaftResult<()> {
         let mut store = self.write();
         store.set_hard_state(hard_state.clone())
+    }
+
+    fn hard_state(&self) -> RaftResult<HardState> {
+        Ok(RocksLogStorage::hard_state(self))
+    }
+
+    fn snapshot_install_lock(&self) -> Option<Arc<Mutex<()>>> {
+        Some(self.snapshot_install_lock.clone())
+    }
+
+    fn snapshot_pins(&self) -> Option<Arc<Mutex<SnapshotPins>>> {
+        Some(self.snapshot_pins.clone())
     }
 
     fn set_hard_state_commit(&self, commit: u64) -> RaftResult<HardState> {
@@ -121,7 +208,16 @@ impl LogStorage for RocksLogStorage {
     }
 
     fn replace_snapshot_data(&self, data: SnapshotData) -> RaftResult<Option<SnapshotData>> {
-        self.write().replace_snapshot_data(data)
+        self.replace_snapshot_data_with_verified(data, None)
+    }
+
+    fn replace_snapshot_data_with_verified(
+        &self,
+        data: SnapshotData,
+        verified: Option<VerifiedOwedRange>,
+    ) -> RaftResult<Option<SnapshotData>> {
+        self.write()
+            .replace_snapshot_data_with_verified(data, verified)
     }
 
     fn apply_snapshot(&self, snapshot: Snapshot) -> RaftResult<()> {
@@ -352,6 +448,105 @@ mod tests {
             replay.iter().map(|e| e.index).collect::<Vec<_>>(),
             vec![5, 6, 7],
             "entries covered by the snapshot must stay replayable"
+        );
+    }
+
+    // Appending over a suffix of the log must retire the entries the new range
+    // does not cover: raft never serves them again, but a snapshot probe reads
+    // `scan_entries` and must not see a mixed history as one continuous log.
+    #[test]
+    fn appending_over_a_suffix_retires_the_obsolete_entries() {
+        let store = test_store("overwrite-retires-suffix", 10, 1);
+        store.append(&indexed_entries(1, 10)).unwrap();
+
+        let mut conflicting = indexed_entries(5, 7);
+        for entry in &mut conflicting {
+            entry.term = 2;
+        }
+        store.append(&conflicting).unwrap();
+
+        assert_eq!(store.last_index().unwrap(), 7);
+        let kept = store.scan_entries(1, 11).unwrap();
+        assert_eq!(
+            kept.iter().map(|e| (e.index, e.term)).collect::<Vec<_>>(),
+            vec![(1, 1), (2, 1), (3, 1), (4, 1), (5, 2), (6, 2), (7, 2)],
+            "the obsolete suffix above the overwrite must be gone"
+        );
+    }
+
+    // A journal written before append retired overwritten suffixes can hold
+    // rows above the persisted tail: the persisted range stops at the new
+    // last index, but the old history's rows survive on disk. Reopening must
+    // durably drop them before a snapshot installation raises the tail over
+    // them and the owed-range probe accepts the mixed history.
+    #[test]
+    fn reopening_retires_entries_above_the_persisted_tail() {
+        let conf = JournalConf {
+            journal_dir: Utils::test_sub_dir(format!(
+                "rocks-reopen-stale-tail-{}",
+                Utils::rand_id()
+            )),
+            ..Default::default()
+        };
+        FileUtils::delete_path(&conf.journal_dir, true).unwrap();
+        {
+            let store = RocksLogStorage::from_conf(&conf, true);
+            store.append(&indexed_entries(1, 10)).unwrap();
+
+            let mut conflicting = indexed_entries(5, 7);
+            for entry in &mut conflicting {
+                entry.term = 2;
+            }
+            store.append(&conflicting).unwrap();
+            assert_eq!(store.last_index().unwrap(), 7);
+
+            // Re-plant what the pre-fix append left behind: the persisted
+            // tail stays 7 while rows 8..=10 of the term-1 history remain
+            // physically present.
+            store.put_covered_entries(&indexed_entries(8, 10)).unwrap();
+            assert_eq!(store.scan_entries(8, 11).unwrap().len(), 3);
+        }
+
+        let reopened = RocksLogStorage::from_conf(&conf, false);
+        assert_eq!(reopened.last_index().unwrap(), 7);
+        assert_eq!(reopened.scan_entries(1, 8).unwrap().len(), 7);
+        assert!(
+            reopened.scan_entries(8, 11).unwrap().is_empty(),
+            "reopen must durably retire entries above the persisted tail"
+        );
+    }
+
+    // A cleanup interrupted after deleting its first page leaves a hole: the
+    // next reopen must seek past it instead of stopping at the empty page,
+    // or the surviving rows stay probeable by a later snapshot.
+    #[test]
+    fn reopening_retires_a_stale_suffix_behind_an_interrupted_cleanup_hole() {
+        let conf = JournalConf {
+            journal_dir: Utils::test_sub_dir(format!(
+                "rocks-reopen-cleanup-hole-{}",
+                Utils::rand_id()
+            )),
+            ..Default::default()
+        };
+        FileUtils::delete_path(&conf.journal_dir, true).unwrap();
+        {
+            let store = RocksLogStorage::from_conf(&conf, true);
+            store.append(&indexed_entries(1, 7)).unwrap();
+            assert_eq!(store.last_index().unwrap(), 7);
+
+            // A previous reopen deleted [8, 1032) and crashed; the rows
+            // beyond the hole are still on disk.
+            store
+                .put_covered_entries(&indexed_entries(1032, 1200))
+                .unwrap();
+        }
+
+        let reopened = RocksLogStorage::from_conf(&conf, false);
+        assert_eq!(reopened.last_index().unwrap(), 7);
+        assert_eq!(reopened.scan_entries(1, 8).unwrap().len(), 7);
+        assert!(
+            reopened.scan_entries(8, 1201).unwrap().is_empty(),
+            "the sweep must seek past the interrupted-cleanup hole"
         );
     }
 
@@ -712,5 +907,47 @@ mod tests {
 
     fn kinds(msgs: &[raft::eraftpb::Message]) -> Vec<raft::eraftpb::MessageType> {
         msgs.iter().map(|m| m.get_msg_type()).collect()
+    }
+
+    fn payload(snapshot_id: u64) -> SnapshotData {
+        let applied = crate::proto::raft::AppliedIndex {
+            index: 10,
+            term: 1,
+            ..Default::default()
+        };
+        SnapshotData {
+            snapshot_id,
+            fsm_state: crate::proto::raft::FsmState {
+                applied: applied.clone(),
+                ufs_applied: applied,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_one_argument_replacement_still_registers_the_payload() {
+        let store = test_store("one-arg-replace", 0, 0);
+        store.append(&indexed_entries(1, 10)).unwrap();
+        store.set_hard_state_commit(10).unwrap();
+
+        store.replace_snapshot_data(payload(7)).unwrap();
+
+        let snapshot = store.snapshot(0, 0).unwrap();
+        let registered = SnapshotData::decode(snapshot.data.as_ref()).unwrap();
+        assert_eq!(registered.snapshot_id, 7);
+    }
+
+    #[test]
+    fn the_core_one_argument_replacement_still_registers_the_payload() {
+        let store = test_store("core-one-arg-replace", 0, 0);
+        store.append(&indexed_entries(1, 10)).unwrap();
+        store.set_hard_state_commit(10).unwrap();
+
+        store.write().replace_snapshot_data(payload(8)).unwrap();
+
+        let snapshot = store.snapshot(0, 0).unwrap();
+        let registered = SnapshotData::decode(snapshot.data.as_ref()).unwrap();
+        assert_eq!(registered.snapshot_id, 8);
     }
 }

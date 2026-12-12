@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::proto::raft::SnapshotData;
-use crate::raft::storage::LogStorage;
+use crate::raft::storage::{LogStorage, VerifiedOwedRange};
 use crate::raft::{LibRaftResult, RaftResult};
 use curvine_core_error::err_box;
 use prost::Message;
@@ -92,6 +92,14 @@ impl LogStorage for MemLogStorage {
     }
 
     fn replace_snapshot_data(&self, data: SnapshotData) -> RaftResult<Option<SnapshotData>> {
+        self.replace_snapshot_data_with_verified(data, None)
+    }
+
+    fn replace_snapshot_data_with_verified(
+        &self,
+        data: SnapshotData,
+        _verified: Option<VerifiedOwedRange>,
+    ) -> RaftResult<Option<SnapshotData>> {
         let mut snapshot = self.snapshot.lock().unwrap();
         let registered_index = snapshot.get_metadata().index;
         if data.fsm_state.applied.index < registered_index {
@@ -186,5 +194,53 @@ impl Storage for MemLogStorage {
 
     fn snapshot(&self, _request_index: u64, _to: u64) -> LibRaftResult<Snapshot> {
         Ok(self.snapshot.lock().unwrap().clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::raft::{AppliedIndex, FsmState};
+
+    fn snapshot_data(snapshot_id: u64, index: u64) -> SnapshotData {
+        let applied = AppliedIndex {
+            index,
+            term: 1,
+            ..Default::default()
+        };
+        SnapshotData {
+            snapshot_id,
+            fsm_state: FsmState {
+                applied: applied.clone(),
+                ufs_applied: applied,
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_one_argument_replacement_still_updates_the_memory_store() {
+        let store = MemLogStorage::new();
+        let entries: Vec<Entry> = (1..=8)
+            .map(|index| Entry {
+                index,
+                term: 1,
+                ..Default::default()
+            })
+            .collect();
+        store.append(&entries).unwrap();
+        store.set_hard_state_commit(8).unwrap();
+
+        store.replace_snapshot_data(snapshot_data(3, 5)).unwrap();
+        let previous = store.replace_snapshot_data(snapshot_data(4, 8)).unwrap();
+        assert_eq!(previous.unwrap().snapshot_id, 3);
+
+        let snapshot = store.snapshot(0, 0).unwrap();
+        assert_eq!(
+            SnapshotData::decode(snapshot.data.as_ref())
+                .unwrap()
+                .snapshot_id,
+            4
+        );
     }
 }
