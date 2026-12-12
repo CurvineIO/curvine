@@ -2007,6 +2007,190 @@ fn postgres_task_outcome_tolerates_corrupt_failed_records() {
     );
 }
 
+/// The failure message must be reproducible: the bounded sample is ordered by
+/// the earliest failure (`updated_at`, then `task_id`) instead of whatever
+/// order the planner happens to read. The task id order is deliberately
+/// reversed here, so a task-id-ordered read would pick the younger failure.
+#[test]
+fn postgres_task_outcome_reports_the_earliest_failure() {
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!(
+            "CURVINE_TRANSFER_POSTGRES_URL is not set; skipping PostgreSQL earliest-failure test"
+        );
+        return;
+    };
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        curvine_runtime::common::LocalTime::mills()
+    );
+    let job = transfer_job(&suffix, &format!("/postgres-outcome-earliest/{suffix}"));
+    let store = TransferStoreBackend::Postgres(AsyncPostgresWorker::open(&url).unwrap());
+    store
+        .create_or_get_by_request_id_checked(job.clone())
+        .unwrap();
+    let failed_row = |id: &str, message: &str| {
+        let mut task = transfer_task(&job);
+        task.task_id = id.to_string();
+        task.state = TransferTaskState::Failed;
+        task.progress.message = message.to_string();
+        task
+    };
+    store
+        .insert_tasks(vec![
+            failed_row("task-a", "younger failure"),
+            failed_row("task-z", "earliest failure"),
+        ])
+        .unwrap();
+    let mut admin = admin_client(&url).unwrap();
+    admin
+        .execute(
+            "update transfer_tasks set updated_at = 2000
+              where job_id = $1 and task_id = 'task-a'",
+            &[&job.job_id],
+        )
+        .unwrap();
+    admin
+        .execute(
+            "update transfer_tasks set updated_at = 1000
+              where job_id = $1 and task_id = 'task-z'",
+            &[&job.job_id],
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        TransferTaskOutcome {
+            completed: 0,
+            failed: 2,
+            failure_message: "2 transfer task(s) failed: earliest failure".to_string(),
+        }
+    );
+}
+
+/// `actual rows` of each plan node in text-format EXPLAIN ANALYZE output.
+fn explain_actual_rows(line: &str) -> Option<u64> {
+    line.split("(actual")
+        .nth(1)?
+        .split("rows=")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// A batch failure stamps every task with the same `updated_at`, so the
+/// tie-break must come from the index key. A thousand candidates must still
+/// stop at the sample limit and report the lowest task id, and opening the
+/// store must replace the older four-column index in place.
+#[test]
+fn postgres_task_outcome_bounds_an_equal_timestamp_sample() {
+    const SAMPLE_LIMIT: i64 = 100;
+    let Some((url, _schema)) = test_store_url() else {
+        eprintln!(
+            "CURVINE_TRANSFER_POSTGRES_URL is not set; skipping PostgreSQL equal-timestamp test"
+        );
+        return;
+    };
+    let suffix = format!(
+        "{}-{}",
+        std::process::id(),
+        curvine_runtime::common::LocalTime::mills()
+    );
+    let job = transfer_job(&suffix, &format!("/postgres-outcome-equal/{suffix}"));
+    let store = TransferStoreBackend::Postgres(AsyncPostgresWorker::open(&url).unwrap());
+    store
+        .create_or_get_by_request_id_checked(job.clone())
+        .unwrap();
+    let tasks = (0..1000)
+        .map(|index| {
+            let mut task = transfer_task(&job);
+            task.task_id = format!("task-{index:04}");
+            task.state = TransferTaskState::Failed;
+            task.progress.message = format!("failure {index:04}");
+            task
+        })
+        .collect();
+    store.insert_tasks(tasks).unwrap();
+    let mut admin = admin_client(&url).unwrap();
+    admin
+        .execute(
+            "update transfer_tasks set updated_at = 1000 where job_id = $1",
+            &[&job.job_id],
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.task_outcome(&job.job_id, job.run_id).unwrap(),
+        TransferTaskOutcome {
+            completed: 0,
+            failed: 1000,
+            failure_message: "1000 transfer task(s) failed: failure 0000".to_string(),
+        }
+    );
+
+    let plan = admin
+        .query(
+            "explain (analyze)
+             select record_json
+               from transfer_tasks
+              where job_id = $1 and run_id = $2 and state = 4
+              order by updated_at asc, task_id asc
+              limit $3",
+            &[&job.job_id, &(job.run_id as i64), &SAMPLE_LIMIT],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !plan.contains("Sort"),
+        "the sample reads the equal-timestamp group before the limit applies:\n{plan}"
+    );
+    for line in plan.lines() {
+        if let Some(rows) = explain_actual_rows(line) {
+            assert!(
+                rows <= SAMPLE_LIMIT as u64,
+                "a plan node read more than the sample limit:\n{plan}"
+            );
+        }
+    }
+
+    admin
+        .batch_execute(
+            "drop index transfer_tasks_job_state_updated_task_idx;
+             create index transfer_tasks_job_state_updated_idx
+                 on transfer_tasks(job_id, run_id, state, updated_at);",
+        )
+        .unwrap();
+    AsyncPostgresWorker::open(&url).unwrap();
+    let indexes = admin
+        .query(
+            "select indexname || ': ' || indexdef
+               from pg_indexes
+              where schemaname = current_schema()
+                and indexname like 'transfer_tasks_job_state_updated%'",
+            &[],
+        )
+        .unwrap();
+    let indexes = indexes
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        indexes.len(),
+        1,
+        "schema init left stale ordering indexes: {indexes:?}"
+    );
+    assert!(
+        indexes[0].contains("updated_at, task_id"),
+        "existing databases did not acquire the task-id ordering key: {:?}",
+        indexes[0]
+    );
+}
+
 /// The scheduler's retry paths must tolerate the same corrupt failed row as
 /// the terminal check: the watermark listing skips it and the bulk requeue
 /// parses candidates in Rust, so one malformed record cannot abort the tick
