@@ -24,6 +24,7 @@ fault-injection = [
     "curvine-data-transfer/fault-injection",
 ]
 write-bench-profile = ["curvine-storage-local/write-bench-profile"]
+test-util = ["curvine-storage-local/test-util"]
 
 [dependencies]
 curvine-core-error = { workspace = true }

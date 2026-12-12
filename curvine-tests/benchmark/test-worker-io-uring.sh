@@ -47,7 +47,7 @@ if "$probe"; then
     real_tests 4 "$@" -p curvine-server --test worker_test real_io_uring::
     real_tests 1 "$@" -p curvine-worker --lib real_owned_read_dispatch_preserves_cursor_and_blocking_seek
     real_tests 3 "$@" -p curvine-storage-local --lib real_
-    real_tests 2 "$@" -p curvine-worker --lib block_store::tests::real_staged_session_
+    real_tests 3 "$@" -p curvine-worker --lib block_store::tests::real_staged_session_
     real_tests 2 "$@" -p curvine-worker --lib block_store::tests::remote_ring_
     record_summary "**Passed** real io_uring worker, storage, and staged-write tests."
 else

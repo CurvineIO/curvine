@@ -106,10 +106,11 @@ impl BlockStore {
             else {
                 return Ok(None);
             };
-            let (meta, writer) =
+            let (meta, mut writer) =
                 store.finish_file_open_with(block.id, reservation, |reserved| {
                     reserved.prepare_staged(block, &store.file_io_backend)
                 })?;
+            writer.share_visibility(Arc::clone(&visible));
             (store, lease, meta, writer)
         };
         let path = writer.path().to_string_lossy().into_owned();
@@ -134,7 +135,8 @@ impl StagedWriteSession {
         &self.meta
     }
 
-    /// Acknowledge only after the completed range has a readable view.
+    /// Acknowledge once the writer has queued or completed the range. Readers
+    /// wait for acknowledged ring appends; a failed one fails the next call.
     pub fn write_all_at(&mut self, offset: u64, payload: &[u8]) -> CommonResult<()> {
         self.write_payload_at(offset, StagedPayload::Borrowed(payload))
     }
@@ -160,8 +162,6 @@ impl StagedWriteSession {
                 writer.write_payload_at(offset, payload)?;
             }
             if len != 0 {
-                let view = writer.read_view()?;
-                *self.visible.lock() = Some(view);
                 self.extent = self.extent.max(end);
             }
             Ok(())
@@ -178,7 +178,7 @@ impl StagedWriteSession {
         let Some(writer) = self.writer.as_mut() else {
             return err_box!("staged block {} has no active writer", self.block.id);
         };
-        if self.checkpointed && self.visible.lock().is_none() {
+        if self.checkpointed && !self.visible.is_exposed() {
             return Ok(self.extent);
         }
         #[cfg(test)]
@@ -192,7 +192,7 @@ impl StagedWriteSession {
         match result {
             Ok(len) => {
                 self.checkpointed = true;
-                self.visible.lock().take();
+                self.visible.clear();
                 Ok(len)
             }
             Err(error) => {
@@ -225,6 +225,13 @@ impl StagedWriteSession {
             let Some(writer) = &mut self.writer else {
                 return err_box!("staged block {} has no active writer", self.block.id);
             };
+            // Wait for acknowledged appends before finalize takes the block
+            // lock. A failed one can never be published, so release the block.
+            if let Err(error) = writer.finish_writes() {
+                self.abandon();
+                return Err(error.into());
+            }
+            let writer = self.writer.as_mut().expect("drained writer");
             // Match the existing buffered Complete contract. No durable
             // checkpoint can be overwritten: the private inode only becomes
             // recoverable when the generation is published as finalized.
@@ -272,7 +279,7 @@ impl StagedWriteSession {
     }
 
     fn discard_writer(&mut self) {
-        self.visible.lock().take();
+        self.visible.clear();
         self.writer.take();
     }
 

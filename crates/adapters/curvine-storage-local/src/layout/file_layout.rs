@@ -505,10 +505,14 @@ impl FileLayout {
         {
             return err_box!("block {} is not a writable staging file", meta.id());
         }
-        crate::StagedFileWriter::with_payload_writer(
+        let mut writer = crate::StagedFileWriter::with_payload_writer(
             Self::block_path(dir, meta)?,
             backend.staged_write_at()?,
-        )
+        )?;
+        if let Some(submit) = backend.staged_write_behind() {
+            writer.enable_write_behind(submit);
+        }
+        Ok(writer)
     }
 
     fn allocate_file(
@@ -550,7 +554,10 @@ impl FileLayout {
         match opened {
             Ok(file) => {
                 // Allocation verified the checkpoint fence before create_new.
-                let writer = crate::StagedFileWriter::from_open_file(path, file, write_at);
+                let mut writer = crate::StagedFileWriter::from_open_file(path, file, write_at);
+                if let Some(submit) = backend.staged_write_behind() {
+                    writer.enable_write_behind(submit);
+                }
                 Ok((meta, writer))
             }
             Err(error) => {

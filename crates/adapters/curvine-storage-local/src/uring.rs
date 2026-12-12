@@ -27,6 +27,8 @@ use futures::{stream::FuturesUnordered, StreamExt};
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, ErrorKind};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 #[cfg(feature = "write-bench-profile")]
@@ -203,9 +205,35 @@ impl Completion {
 
 type Completed = io::Result<Completion>;
 
+/// Reports one write-behind result exactly once: from the ring thread after
+/// the whole write completes or fails, or with an error if the request is
+/// dropped without completing (for example, when it cannot be queued).
+pub(crate) struct WriteCallback(Option<Box<dyn FnOnce(io::Result<()>) + Send>>);
+
+impl WriteCallback {
+    pub(crate) fn new(done: impl FnOnce(io::Result<()>) + Send + 'static) -> Self {
+        Self(Some(Box::new(done)))
+    }
+
+    pub(crate) fn finish(mut self, result: io::Result<()>) {
+        if let Some(done) = self.0.take() {
+            done(result);
+        }
+    }
+}
+
+impl Drop for WriteCallback {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done(Err(stopped()));
+        }
+    }
+}
+
 enum Reply {
     Blocking(mpsc::SyncSender<Completed>),
     Async(oneshot::Sender<Completed>),
+    Callback(WriteCallback),
 }
 
 struct Request {
@@ -219,6 +247,7 @@ struct Request {
 }
 
 type CompletionObserver = Box<dyn Fn(usize, usize) + Send + Sync>;
+type CachedReadObserver = Box<dyn Fn(usize) + Send + Sync>;
 
 struct Ring {
     requests: Option<Sender<Request>>,
@@ -252,7 +281,9 @@ impl Ring {
 
 impl Drop for Ring {
     fn drop(&mut self) {
-        // Closing the sender lets serve drain all accepted requests.
+        // Closing the sender lets serve drain all accepted requests. The join
+        // has no deadline: admission bounds the drain to MAX_OPERATIONS units
+        // across all rings, but each one waits for the kernel to complete it.
         drop(self.requests.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -265,6 +296,9 @@ struct Executor {
     admission: Arc<Admission>,
     completed: Arc<OnceLock<CompletionObserver>>,
     read_buffers: Arc<ReadBuffers>,
+    // Cleared once a data filesystem rejects nonblocking buffered reads.
+    cached_reads: AtomicBool,
+    cached_read: OnceLock<CachedReadObserver>,
 }
 
 /// Shared Linux executor for buffered, positional worker file I/O.
@@ -289,11 +323,25 @@ impl UringExecutor {
             rings,
             completed,
             read_buffers: Arc::default(),
+            cached_reads: AtomicBool::new(true),
+            cached_read: OnceLock::new(),
         })))
     }
 
     pub fn observe_completed_bytes(&self, observer: impl Fn(usize, usize) + Send + Sync + 'static) {
         let _ = self.0.completed.set(Box::new(observer));
+    }
+
+    /// Register once for owned-read bytes served from the page cache on the
+    /// caller, without a ring operation. Ring bytes are reported separately.
+    pub fn observe_cached_read_bytes(&self, observer: impl Fn(usize) + Send + Sync + 'static) {
+        let _ = self.0.cached_read.set(Box::new(observer));
+    }
+
+    /// Force the ring for benchmarks that expect completed ring reads.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn disable_cached_reads_for_test(&self) {
+        self.0.cached_reads.store(false, Ordering::Relaxed);
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -337,6 +385,9 @@ impl UringExecutor {
                 "owned io_uring read must fit one non-empty chunk",
             ));
         }
+        if let Some(bytes) = self.read_cached(&file, offset, len) {
+            return Ok(bytes);
+        }
         let permit = self.0.admission.acquire_async().await;
         let (reply, completed) = oneshot::channel();
         self.enqueue(Request {
@@ -352,6 +403,66 @@ impl UringExecutor {
         Ok(completed.buffer)
     }
 
+    /// Copy a range that is already in the page cache on the calling thread.
+    /// `RWF_NOWAIT` returns `EAGAIN` instead of waiting for storage, so the
+    /// caller never blocks on a device. It also returns a short count when
+    /// only a prefix is cached or the range crosses end of file. Any result
+    /// other than the whole range leaves the read, and its errors, to the ring.
+    fn read_cached(&self, file: &File, offset: u64, len: usize) -> Option<Bytes> {
+        if !self.0.cached_reads.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Transfer::Read {
+            mut buffer,
+            recycle,
+            ..
+        } = self.read_transfer(len)
+        else {
+            unreachable!("read_transfer returns a read")
+        };
+        let iov = libc::iovec {
+            iov_base: buffer.as_mut_ptr().cast(),
+            iov_len: len,
+        };
+        // SAFETY: the iovec covers `len` bytes of the buffer's spare capacity,
+        // which stays allocated for the call. check_range bounds the offset.
+        let read = unsafe {
+            libc::preadv2(
+                file.as_raw_fd(),
+                &iov,
+                1,
+                offset as libc::off_t,
+                libc::RWF_NOWAIT,
+            )
+        };
+        let complete = usize::try_from(read).is_ok_and(|read| read == len);
+        if !complete {
+            if read < 0 {
+                let error = io::Error::last_os_error();
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS)
+                ) && self.0.cached_reads.swap(false, Ordering::Relaxed)
+                {
+                    log::warn!("worker io_uring stops trying nonblocking cached reads: {error}");
+                }
+            }
+            if let Some(available) = recycle {
+                drop(RecycledRead { buffer, available });
+            }
+            return None;
+        }
+        // SAFETY: the kernel initialized all `len` requested bytes.
+        unsafe { buffer.set_len(len) };
+        if let Some(observe) = self.0.cached_read.get() {
+            observe(len);
+        }
+        Some(match recycle {
+            Some(available) => Bytes::from_owner(RecycledRead { buffer, available }),
+            None => Bytes::from(buffer),
+        })
+    }
+
     fn read_transfer(&self, len: usize) -> Transfer {
         if len != CHUNK_BYTES {
             return Transfer::read(len);
@@ -362,6 +473,38 @@ impl UringExecutor {
             len,
             recycle: Some(Arc::downgrade(&self.0.read_buffers)),
         }
+    }
+
+    /// Submit one shared write of at most one chunk without waiting for it.
+    /// `done` runs exactly once, on the ring thread after the buffer and its
+    /// admission are released, or before an error is returned here.
+    pub(crate) fn write_behind(
+        &self,
+        file: &Arc<File>,
+        offset: u64,
+        bytes: &Bytes,
+        done: WriteCallback,
+    ) -> io::Result<()> {
+        check_range(offset, bytes.len())?;
+        if !(1..=CHUNK_BYTES).contains(&bytes.len()) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "write-behind must fit one non-empty chunk",
+            ));
+        }
+        let permit = self.0.admission.acquire();
+        self.enqueue(Request {
+            file: file.clone(),
+            offset,
+            op: Transfer::Write(bytes.clone()),
+            reply: Reply::Callback(done),
+            permit,
+            #[cfg(feature = "write-bench-profile")]
+            timing: None,
+        })?;
+        #[cfg(feature = "test-util")]
+        SHARED_WRITE_BYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     pub(crate) fn write_all_at(
@@ -579,6 +722,8 @@ async fn serve<F: Future<Output = io::Result<Bytes>>>(
                     match req.reply {
                         Reply::Blocking(reply) => { let _ = reply.send(result); }
                         Reply::Async(reply) => { let _ = reply.send(result); }
+                        // Release the buffer and admission before reporting.
+                        Reply::Callback(done) => done.finish(result.map(drop)),
                     }
                 });
             }
@@ -751,6 +896,8 @@ mod tests {
                 admission: Arc::new(Admission::new(1)),
                 completed: Arc::default(),
                 read_buffers: Arc::default(),
+                cached_reads: AtomicBool::new(false),
+                cached_read: OnceLock::new(),
             }));
             let payload = Bytes::from(vec![7; size]);
             let file = Arc::new(tempfile::tempfile().unwrap());
@@ -880,6 +1027,8 @@ mod tests {
                 admission: admission.clone(),
                 completed: Arc::default(),
                 read_buffers: Arc::default(),
+                cached_reads: AtomicBool::new(false),
+                cached_read: OnceLock::new(),
             }));
             let file = Arc::new(tempfile::tempfile().unwrap());
             let weak_file = Arc::downgrade(&file);
@@ -965,6 +1114,155 @@ mod tests {
         thread.join().unwrap();
         assert!(weak_file.upgrade().is_none());
         assert_eq!(admission.in_flight.lock().unwrap()[0], 0);
+    }
+
+    fn queued_executor(cached_reads: bool) -> (UringExecutor, Receiver<Request>) {
+        let (requests, rx) = channel(MAX_OPERATIONS);
+        let executor = UringExecutor(Arc::new(Executor {
+            rings: vec![Ring {
+                requests: Some(requests),
+                thread: None,
+            }],
+            admission: Arc::new(Admission::new(1)),
+            completed: Arc::default(),
+            read_buffers: Arc::default(),
+            cached_reads: AtomicBool::new(cached_reads),
+            cached_read: OnceLock::new(),
+        }));
+        (executor, rx)
+    }
+
+    fn patterned_file(len: usize) -> (Arc<File>, Vec<u8>) {
+        use std::os::unix::fs::FileExt;
+        let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+        let file = tempfile::tempfile().unwrap();
+        file.write_all_at(&data, 0).unwrap();
+        (Arc::new(file), data)
+    }
+
+    fn nowait_read_supported(file: &File, len: usize) -> bool {
+        let mut probe = vec![0u8; len];
+        let iov = libc::iovec {
+            iov_base: probe.as_mut_ptr().cast(),
+            iov_len: len,
+        };
+        // SAFETY: the iovec covers `probe`, which outlives the call, and the
+        // file is open for reading.
+        let read = unsafe { libc::preadv2(file.as_raw_fd(), &iov, 1, 0, libc::RWF_NOWAIT) };
+        if read == len as isize {
+            return true;
+        }
+        let error = io::Error::last_os_error();
+        eprintln!("skipping page-cache read accounting: RWF_NOWAIT returned {read}: {error}");
+        false
+    }
+
+    #[test]
+    fn page_cache_reads_skip_the_ring_and_are_counted_apart() {
+        let (file, data) = patterned_file(CHUNK_BYTES + 31);
+        // Filesystems such as tmpfs reject RWF_NOWAIT. The executor then
+        // disables cached reads and queues to the ring, which has no thread
+        // in this test, so skip instead of waiting for a completion.
+        if !nowait_read_supported(&file, CHUNK_BYTES) {
+            return;
+        }
+        let (executor, mut rx) = queued_executor(true);
+        let cached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        executor.observe_cached_read_bytes({
+            let cached = cached.clone();
+            move |bytes| {
+                cached.fetch_add(bytes, Ordering::Relaxed);
+            }
+        });
+        let chunk = block_on(executor.read_owned_at(file.clone(), 20, CHUNK_BYTES)).unwrap();
+        assert_eq!(&chunk[..], &data[20..20 + CHUNK_BYTES]);
+        let tail = block_on(executor.read_owned_at(file.clone(), (data.len() - 7) as u64, 7));
+        assert_eq!(&tail.unwrap()[..], &data[data.len() - 7..]);
+        assert!(rx.try_recv().is_err(), "nothing reached the ring");
+        assert_eq!(cached.load(Ordering::Relaxed), CHUNK_BYTES + 7);
+        assert_eq!(executor.0.admission.in_flight.lock().unwrap()[0], 0);
+
+        // A full-size read returns its pooled buffer once the response is released.
+        assert!(executor.0.read_buffers.lock().unwrap().is_empty());
+        drop(chunk);
+        assert_eq!(executor.0.read_buffers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn partial_or_disabled_page_cache_reads_go_to_the_ring() {
+        for (cached_reads, offset, len) in [(true, 90, 20), (false, 10, 20), (true, 100, 4)] {
+            let (executor, mut rx) = queued_executor(cached_reads);
+            let cached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            executor.observe_cached_read_bytes({
+                let cached = cached.clone();
+                move |bytes| {
+                    cached.fetch_add(bytes, Ordering::Relaxed);
+                }
+            });
+            let (file, _) = patterned_file(100);
+            let mut read = Box::pin(executor.read_owned_at(file, offset, len));
+            // A short count or end of file must not be mistaken for a hit.
+            assert!(block_on(async { futures::poll!(&mut read) }).is_pending());
+            let request = rx.try_recv().expect("the read reached the ring");
+            assert_eq!(request.offset, offset);
+            let Transfer::Read { len: queued, .. } = request.op else {
+                panic!("expected read")
+            };
+            assert_eq!(queued, len);
+            assert_eq!(cached.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn write_behind_reports_its_completion_exactly_once() {
+        let (executor, mut rx) = queued_executor(false);
+        let (file, _) = patterned_file(0);
+        let payload = Bytes::from_static(b"payload");
+        let (reported, results) = mpsc::channel();
+        let callback = |reported: &mpsc::Sender<io::Result<()>>| {
+            let reported = reported.clone();
+            WriteCallback::new(move |result| reported.send(result).unwrap())
+        };
+
+        executor
+            .write_behind(&file, 17, &payload, callback(&reported))
+            .unwrap();
+        let request = rx.try_recv().unwrap();
+        assert_eq!((request.offset, request.permit.units), (17, 1));
+        let Request {
+            reply: Reply::Callback(done),
+            permit,
+            ..
+        } = request
+        else {
+            panic!("expected a callback")
+        };
+        assert!(results.try_recv().is_err(), "queued, not completed");
+        // The ring releases admission before it reports the result.
+        drop(permit);
+        done.finish(Ok(()));
+        assert!(results.recv().unwrap().is_ok());
+
+        // A request dropped without a completion still reports, as an error.
+        executor
+            .write_behind(&file, 17, &payload, callback(&reported))
+            .unwrap();
+        drop(rx.try_recv().unwrap());
+        let error = results.recv().unwrap().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+
+        // So does a request that is refused before it is queued.
+        let oversized = Bytes::from(vec![0; CHUNK_BYTES + 1]);
+        let error = executor
+            .write_behind(&file, 0, &oversized, callback(&reported))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            results.recv().unwrap().unwrap_err().kind(),
+            ErrorKind::BrokenPipe
+        );
+        assert!(results.try_recv().is_err());
+        assert_eq!(executor.0.admission.in_flight.lock().unwrap()[0], 0);
     }
 
     #[test]

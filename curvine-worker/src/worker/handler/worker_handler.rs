@@ -1197,6 +1197,11 @@ mod tests {
             },
             enable_io_uring,
         )?;
+        if enable_io_uring {
+            // This control asserts completed ring reads, not the inline
+            // page-cache path that intentionally skips the ring.
+            worker.store.disable_cached_reads_for_test();
+        }
         let data = b"abcdefghijk";
         let mut block = ExtendedBlock::new(74, 128, StorageType::Mem, FileType::File);
         let meta = worker.store.open_block(&block)?;

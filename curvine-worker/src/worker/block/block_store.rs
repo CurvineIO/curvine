@@ -56,7 +56,7 @@ struct BlockUse {
 }
 
 #[cfg(target_os = "linux")]
-type StagedVisibility = Arc<Mutex<Option<StagedReadView>>>;
+type StagedVisibility = Arc<crate::worker::storage::StagedVisibility>;
 
 #[derive(Clone)]
 enum ExclusiveWriter {
@@ -266,6 +266,19 @@ impl BlockStore {
         self.file_io_backend.observe_completed_bytes(observer);
     }
 
+    pub(crate) fn observe_uring_cached_read_bytes(
+        &self,
+        observer: impl Fn(usize) + Send + Sync + 'static,
+    ) {
+        self.file_io_backend.observe_cached_read_bytes(observer);
+    }
+
+    /// Force ring reads in benchmarks that assert completed ring bytes.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn disable_cached_reads_for_test(&self) {
+        self.file_io_backend.disable_cached_reads_for_test();
+    }
+
     /// Wraps a pre-built dataset, bypassing `ClusterConf` (for synthetic
     /// SPDK test datasets, which have no config-string form).
     #[cfg(test)]
@@ -431,6 +444,16 @@ impl BlockStore {
             self.staged_owner(meta.id())
         } else {
             None
+        }
+    }
+
+    /// The completed private bytes of a staged writer, if it exposes any.
+    /// Readers call `settle` first, so that this covers acknowledged bytes.
+    #[cfg(target_os = "linux")]
+    fn staged_view(&self, meta: &BlockMeta) -> CommonResult<Option<StagedReadView>> {
+        match self.staged_visibility(meta) {
+            Some(visible) => Ok(visible.view()?),
+            None => Ok(None),
         }
     }
 
@@ -990,14 +1013,17 @@ impl BlockStore {
         off: i64,
         logical_len: i64,
     ) -> CommonResult<BlockReadContext> {
+        // Wait for acknowledged staged appends before taking the dataset
+        // lock, so pending ring writes cannot hold up dataset writers.
+        #[cfg(target_os = "linux")]
+        if let Some(visible) = self.staged_visibility(meta) {
+            visible.settle()?;
+        }
         // Hold the dataset read lock while opening, so a finalize publish
         // cannot pair the block file with another generation's sidecar.
         let state = self.read()?;
         #[cfg(target_os = "linux")]
-        if let Some(view) = self
-            .staged_visibility(meta)
-            .and_then(|visible| visible.lock().clone())
-        {
+        if let Some(view) = self.staged_view(meta)? {
             return Ok(view.open_reader(off, logical_len)?);
         }
         let (layout, dir) = state.layout_for(meta)?;
@@ -1062,6 +1088,10 @@ impl BlockStore {
         logical_len: Option<i64>,
         path: ReadPath,
     ) -> CommonResult<(BlockMeta, BlockReadContext)> {
+        #[cfg(target_os = "linux")]
+        if let Some(visible) = self.staged_owner(id) {
+            visible.settle()?;
+        }
         let state = self.read()?;
         let meta = state
             .get_readable_block(id)
@@ -1069,10 +1099,7 @@ impl BlockStore {
             .clone();
         let logical_len = logical_len.unwrap_or_else(|| meta.len());
         #[cfg(target_os = "linux")]
-        if let Some(view) = self
-            .staged_visibility(&meta)
-            .and_then(|visible| visible.lock().clone())
-        {
+        if let Some(view) = self.staged_view(&meta)? {
             // Staged views share a pinned open-file description. Keep their
             // ordinary positional reader; they are never owned-read sessions.
             return Ok((meta, view.open_reader(off, logical_len)?));
@@ -1648,6 +1675,67 @@ mod tests {
         assert!(store.try_open_staged_write(&block)?.is_none());
         let (_, mut finalized) = store.open_remote_reader_by_id(block.id, 0, 6)?;
         assert_eq!(read_bytes(&mut finalized, 6)?, b"abXYef");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a Linux host that can execute io_uring; fallback must not pass"]
+    fn real_staged_session_acknowledged_appends_are_readable_and_publish_in_full(
+    ) -> CommonResult<()> {
+        use curvine_io::BlockIO;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const SMALL: usize = 64 * 1024;
+        const LARGE: usize = 1024 * 1024;
+        let mut store = create_checksum_store_with("staged-write-behind", true, true)?;
+        store.file_io_backend = FileIoBackend::start_uring()?;
+        let ring_written = Arc::new(AtomicUsize::new(0));
+        store.observe_uring_bytes({
+            let ring_written = ring_written.clone();
+            move |_, write| {
+                ring_written.fetch_add(write, Ordering::Relaxed);
+            }
+        });
+        let total = 16 * SMALL + 6 * LARGE;
+        let data: Vec<u8> = (0..total)
+            .map(|i| (i.wrapping_mul(7) % 251) as u8)
+            .collect();
+        let block = ExtendedBlock::with_mem(1, "7MB")?;
+        let mut session = store.try_open_staged_write(&block)?.expect("staged writer");
+
+        // Each acknowledged append is readable at once, with no wait of the test's.
+        let mut end = 0;
+        for part in data[..16 * SMALL].chunks(SMALL) {
+            session.write_region(&DataSlice::Bytes(part.to_vec().into()))?;
+            end += part.len();
+            let (_, mut reader) = store.open_remote_reader_by_id(block.id, 0, end as i64)?;
+            assert_eq!(read_bytes(&mut reader, end as i32)?, &data[..end]);
+        }
+        // More than the in-flight limit: appends wait for room, never lose bytes.
+        for part in data[16 * SMALL..].chunks(LARGE) {
+            session.write_region(&DataSlice::Bytes(part.to_vec().into()))?;
+        }
+        assert_eq!(session.len(), total as i64);
+        let (_, mut live) = store.open_remote_reader_by_id(block.id, 0, total as i64)?;
+        assert_eq!(read_bytes(&mut live, total as i32)?, data);
+        // A rewind below the acknowledged extent forks the inode after a drain.
+        session.seek(SMALL as i64)?;
+        session.write_region(&DataSlice::Bytes(vec![0xAB; 16].into()))?;
+        let mut expected = data.clone();
+        expected[SMALL..SMALL + 16].fill(0xAB);
+        let (_, mut rewritten) = store.open_remote_reader_by_id(block.id, 0, total as i64)?;
+        assert_eq!(read_bytes(&mut rewritten, total as i32)?, expected);
+        // The reader pinned before the rewind keeps the inode it opened.
+        live.seek_to(0)?;
+        assert_eq!(read_bytes(&mut live, total as i32)?, data);
+
+        let finalized = session.complete(total as i64)?;
+        assert!(finalized.is_final());
+        let (_, mut reader) = store.open_remote_reader_by_id(block.id, 0, total as i64)?;
+        assert!(reader.is_verified());
+        assert_eq!(read_bytes(&mut reader, total as i32)?, expected);
+        // Every ring write completed before Complete was acknowledged.
+        assert!(ring_written.load(Ordering::Relaxed) >= total);
         Ok(())
     }
 

@@ -269,6 +269,27 @@ mod real_io_uring {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
+    /// Ring writes are acknowledged when queued, so their completion counter
+    /// may lag the RPC reply. Wait briefly for the exact byte count.
+    fn wait_for_ring_writes(read: impl Fn() -> i64, before: i64, expected: i64) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let written = read() - before;
+            assert!(
+                written <= expected,
+                "ring wrote {written} bytes, expected at most {expected}"
+            );
+            if written == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "ring wrote {written} of {expected} bytes before the deadline"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn isolated_worker(
         test: &str,
         restart: bool,
@@ -432,20 +453,20 @@ mod real_io_uring {
             let metrics = Worker::get_metrics()?;
             let before = metrics.io_uring_write_bytes.get();
             writer.rpc_check(running(req_id, 1, 0, false, original))?;
-            assert_eq!(
-                metrics.io_uring_write_bytes.get() - before,
+            wait_for_ring_writes(
+                || metrics.io_uring_write_bytes.get(),
+                before,
                 original.len() as i64,
-                "WriteBlock Running must complete its payload through io_uring before any flush"
             );
             assert_ring_read(conf, block.id, original, 0)?;
             writer.rpc_check(running(req_id, 2, 0, true, &[]))?;
 
             let before = metrics.io_uring_write_bytes.get();
             writer.rpc_check(running(req_id, 3, offset as i64, false, replacement))?;
-            assert_eq!(
-                metrics.io_uring_write_bytes.get() - before,
+            wait_for_ring_writes(
+                || metrics.io_uring_write_bytes.get(),
+                before,
                 replacement.len() as i64,
-                "the backward overwrite must also use io_uring"
             );
             writer.rpc_check(running(req_id, 4, 0, true, &[]))?;
             assert_stale_terminals(conf, 5, control)?;
@@ -527,10 +548,10 @@ mod real_io_uring {
                 let written: FilesBatchWriteResponse =
                     writer.rpc_check(write(1, &contents))?.parse_header()?;
                 assert_eq!(written.results, [true; 3]);
-                assert_eq!(
-                    metrics.io_uring_write_bytes.get() - before,
+                wait_for_ring_writes(
+                    || metrics.io_uring_write_bytes.get(),
+                    before,
                     contents.iter().map(|data| data.len() as i64).sum::<i64>(),
-                    "every WriteBlocksBatch Running payload must complete through io_uring before flush"
                 );
                 for (block, data) in blocks.iter_mut().zip(contents) {
                     assert_ring_read(conf, block.id, data, 0)?;
@@ -561,10 +582,10 @@ mod real_io_uring {
                         !reply.is_success() && reply.to_error_msg().contains("exceeds block size"),
                         "expected middle block write-range error, got {reply:?}"
                     );
-                    assert_eq!(
-                        metrics.io_uring_write_bytes.get() - before,
+                    wait_for_ring_writes(
+                        || metrics.io_uring_write_bytes.get(),
+                        before,
                         extra.len() as i64,
-                        "only the first slot may complete a ring write in the failed Running frame"
                     );
                     let reply = writer.rpc(terminal(4, RequestStatus::Complete))?;
                     assert!(!reply.is_success(), "the failed batch must not commit");
@@ -634,9 +655,10 @@ mod real_io_uring {
                         assert_stale_terminals(conf, 2, control)?;
                     }
                 }
-                assert_eq!(
-                    metrics.io_uring_write_bytes.get() - before,
-                    (payload.len() * 2) as i64
+                wait_for_ring_writes(
+                    || metrics.io_uring_write_bytes.get(),
+                    before,
+                    (payload.len() * 2) as i64,
                 );
                 assert_ring_read(conf, 1, payload, payload.len())
             },
@@ -682,10 +704,10 @@ mod real_io_uring {
                     }
                     Ok::<_, curvine_io::IOError>(writer)
                 })?;
-                assert_eq!(
-                    metrics.io_uring_write_bytes.get() - before,
+                wait_for_ring_writes(
+                    || metrics.io_uring_write_bytes.get(),
+                    before,
                     live.len() as i64,
-                    "both async Running payloads must complete through io_uring"
                 );
                 assert_ring_read(conf, block.id, &live, 0)?;
                 drop(writer);

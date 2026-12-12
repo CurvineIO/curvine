@@ -3021,6 +3021,7 @@ dependencies = [
  "futures",
  "indexmap 2.14.2",
  "io-uring",
+ "libc",
  "log",
  "serde",
  "tempfile",

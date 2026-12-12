@@ -77,9 +77,14 @@ def trial(out, ports, pair, enabled):
                 after = bench.scrape(out, ports, cache + "-after")
                 sizes = {k: paired.counter(after, k) - paired.counter(before, k)
                          for k in ("read_bytes", "read_count", "worker_io_uring_read_bytes")}
+                # Page-cache reads that skip the ring are counted separately.
+                sizes["worker_io_uring_cached_read_bytes"] = (
+                    paired.optional_counter(after, "worker_io_uring_cached_read_bytes")
+                    - paired.optional_counter(before, "worker_io_uring_cached_read_bytes"))
                 if sizes["read_count"] < count or sizes["read_bytes"] != page * sizes["read_count"]:
                     raise ValueError(f"unexpected number of worker reads: {sizes}")
-                if sizes["worker_io_uring_read_bytes"] != enabled * sizes["read_bytes"]:
+                routed = sizes["worker_io_uring_read_bytes"] + sizes["worker_io_uring_cached_read_bytes"]
+                if routed != enabled * sizes["read_bytes"]:
                     raise ValueError(f"unexpected backend routing: {sizes}")
                 yield dict(pair=pair, enabled=enabled, cache=cache, **sizes, input_sha256=digest,
                            application_bytes=count * page, verified_pages=count, wall_ns=elapsed,

@@ -2,7 +2,7 @@
 
 **Sharing the payload helped at one client on both the VM and the NVMe worker.** At 16 clients it reduced worker CPU time on both hosts, but median throughput rose only on the VM. Neither host showed a consistent end-to-end win over `LocalFile`. Keep `worker.enable_io_uring` off by default.
 
-`WriteBlock/Running` arrives with a `BytesMut` on TCP. The synchronous worker handler freezes it without copying. A staged writer can then give Compio a `Bytes` handle to the same allocation. Batch writes can use the `Bytes` made from each decoded protobuf member; this does not eliminate protobuf decoding. Borrowed payloads and frames larger than the 1 MiB admission unit still copy one admitted chunk at a time. Writes still use the blocking pool, explicit offsets and the same staging, short-completion, acknowledgement and durability rules. This removes one userspace copy, not the kernel page-cache copy.
+`WriteBlock/Running` arrives with a `BytesMut` on TCP. The synchronous worker handler freezes it without copying. A staged writer can then give Compio a `Bytes` handle to the same allocation. Batch writes can use the `Bytes` made from each decoded protobuf member; this does not eliminate protobuf decoding. Borrowed payloads and frames larger than the 1 MiB admission unit still copy one admitted chunk at a time. These measurements predate write-behind acknowledgements: an eligible shared tail append now replies when the ring queues it, within a 4 MiB in-flight window per writer (see the [guide](worker-io-uring.md)). Every write still uses explicit offsets and the same staging, short-completion and durability rules. This removes one userspace copy, not the kernel page-cache copy.
 
 ## Matched experiment
 

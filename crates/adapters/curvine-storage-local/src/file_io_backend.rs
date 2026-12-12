@@ -75,6 +75,24 @@ impl FileIoBackend {
         }
     }
 
+    /// Register once for owned-read bytes copied from the page cache without
+    /// a ring operation. These are not included in the ring read bytes.
+    pub fn observe_cached_read_bytes(&self, _observer: impl Fn(usize) + Send + Sync + 'static) {
+        #[cfg(target_os = "linux")]
+        if let Some(uring) = &self.uring {
+            uring.observe_cached_read_bytes(_observer);
+        }
+    }
+
+    /// Force the ring for benchmarks that expect completed ring reads.
+    #[cfg(feature = "test-util")]
+    pub fn disable_cached_reads_for_test(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(uring) = &self.uring {
+            uring.disable_cached_reads_for_test();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[cfg(feature = "test-util")]
     pub fn shared_write_bytes_for_test() -> u64 {
@@ -96,6 +114,15 @@ impl FileIoBackend {
         })?;
         Ok(Box::new(move |file, offset, buf| {
             uring.write_all_at(file, offset, buf)
+        }))
+    }
+
+    /// Queue shared appends without waiting for them, when a ring is active.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn staged_write_behind(&self) -> Option<Box<crate::staged_write::SubmitAt>> {
+        let uring = self.uring.clone()?;
+        Some(Box::new(move |file, offset, bytes, done| {
+            uring.write_behind(file, offset, bytes, done)
         }))
     }
 

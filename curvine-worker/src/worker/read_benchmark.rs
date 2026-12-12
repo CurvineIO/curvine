@@ -409,6 +409,11 @@ fn serve_read_trial(arm: ReadArm, pattern: ReadPattern, blocks: usize) -> Common
     let rt = Arc::new(server_conf.create_runtime());
     let mut worker = WorkerService::with_conf(&conf, rt.clone(), Utils::uuid())?;
     worker.store.blocking_ring_read_control = arm == ReadArm::BlockingRing;
+    if arm != ReadArm::LocalFile {
+        // This benchmark asserts completed ring bytes, so bypass the inline
+        // page-cache path that intentionally skips the ring.
+        worker.store.disable_cached_reads_for_test();
+    }
     CLUSTER_CONF.get_or_init(|| conf);
     seed_blocks(&worker.store, blocks, pattern)?;
     let metrics = WORKER_METRICS.get_or_try_init(|| WorkerMetrics::new(worker.store.clone()))?;

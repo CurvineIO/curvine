@@ -15,7 +15,7 @@ def measurements(row):
         result = row["result"]
         size = result["bytes"]
         if (result["errors"] or size != row["worker_bytes"]
-                or row["ring_bytes"] != size * row["enabled"]
+                or row["ring_bytes"] + row.get("cached_bytes", 0) != size * row["enabled"]
                 or row["rings"] != 2 * row["enabled"]):
             raise ValueError("incomplete or incorrectly routed file operation")
         case, rate = row["cell"], result["value"]
@@ -25,7 +25,8 @@ def measurements(row):
         size = row["application_bytes"]
         if (size != 4096 * row["verified_pages"] or row["verified_pages"] != 256
                 or row["read_bytes"] != row["read_count"] * 4096
-                or row["worker_io_uring_read_bytes"] != row["read_bytes"] * row["enabled"]):
+                or (row["worker_io_uring_read_bytes"]
+                    + row.get("worker_io_uring_cached_read_bytes", 0)) != row["read_bytes"] * row["enabled"]):
             raise ValueError("incomplete or incorrectly routed random read")
         case, rate = row["cache"], row["iops"]
         p95, p99 = row["p95_us"] / 1000, row["p99_us"] / 1000

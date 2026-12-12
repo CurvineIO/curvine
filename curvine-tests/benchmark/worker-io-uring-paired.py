@@ -107,6 +107,14 @@ def counter(metrics, name):
     return sum(map(int, values))
 
 
+def optional_counter(metrics, name):
+    # Builds that predate a counter do not export it. Zero is then the truth.
+    try:
+        return counter(metrics, name)
+    except ValueError:
+        return 0
+
+
 def device_read_bytes(worker):
     return counter(Path(f"/proc/{worker.pid}/io").read_text().replace(": ", " "), "read_bytes")
 
@@ -170,6 +178,12 @@ def measure(args, dest, pair, enabled, cell, ports):
         actual = counter(after, direction + "_bytes") - counter(before, direction + "_bytes")
         requests = counter(after, direction + "_count") - counter(before, direction + "_count")
         ring = bench.ring_deltas(before, after)[direction]["delta_bytes"]
+        # Reads served from the page cache without a ring operation are counted
+        # apart from ring bytes. Together they must account for every worker byte.
+        cached = (optional_counter(after, "worker_io_uring_cached_read_bytes")
+                  - optional_counter(before, "worker_io_uring_cached_read_bytes"))
+        if direction == "write" and cached:
+            raise RuntimeError(f"unexpected cached read bytes during a write in {out}")
         cfg = raw["config"]
         if (cfg["mode"] != mode or cfg["threads"] != int(clients)
                 or cfg["working_set_files"] != 64 or cfg["block_size"] != bench.MIB
@@ -177,13 +191,14 @@ def measure(args, dest, pair, enabled, cell, ports):
             raise RuntimeError(f"unexpected workload settings in {out}")
         if (row["errors"] or row["op"] != direction + "_big" or not requests
                 or row["bytes"] != row["operations"] * 4 * bench.MIB
-                or actual != row["bytes"] or ring != actual * enabled):
+                or actual != row["bytes"] or ring + cached != actual * enabled):
             raise RuntimeError(f"incomplete payload or unexpected routing in {out}")
         cpu = report["worker_cpu"]
         return dict(pair=pair, cell=cell, enabled=enabled, rings=rings, result=row,
                     cpu_seconds=cpu["user_sec"] + cpu["system_sec"],
                     worker_bytes=actual, data_requests=requests, ring_bytes=ring,
-                    non_ring_bytes=actual - ring, process_storage_read_bytes=device)
+                    cached_bytes=cached, non_ring_bytes=actual - ring - cached,
+                    process_storage_read_bytes=device)
 
 
 def main():

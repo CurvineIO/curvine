@@ -90,7 +90,9 @@ were zero in every disabled arm and matched measured transfer bytes in every
 enabled arm: **256/256 MiB** (read/write) for both throughput concurrency
 levels, **252/260 MiB** for mixed at one thread, and **276/296 MiB** for mixed
 at 16 threads. These deltas exclude startup probing and mixed prefill. They
-count successful ring chunks, not committed or durable bytes.
+count successful ring chunks, not committed or durable bytes. The later inline
+`RWF_NOWAIT` page-cache path adds `worker_io_uring_cached_read_bytes`; a rerun
+with that build should compare the sum of the two read counters instead.
 
 This is an **end-to-end feature comparison**, not a syscall-only microbenchmark.
 It includes the executor handoff and the ring writer's extra checkpoint syncs.

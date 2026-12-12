@@ -65,7 +65,7 @@ cargo test --locked -p curvine-server --test worker_test 'real_io_uring::' -- --
 These exercise single and batch writes and restart recovery. The workload
 completion counters must increase, so a fallback run cannot pass. PR CI probes ring creation inside its existing Linux build container, then runs these TCP tests and the worker read-dispatch test. A kernel that denies or lacks ring setup produces a workflow warning and a visible skip in the job summary. Other setup errors and worker test failures fail the step.
 
-At 128 KiB, one SDK writer lost 18% throughput in two earlier VM runs and 20% in the November 30 VM rerun. On physical NVMe it lost 29%. For 4 KiB random-offset FUSE opens with cold advice on that host, throughput fell 44% and median p99 rose from 17.1 to 27.4 ms. Check the workload-specific results before enabling the backend. [November 30 measurements](results/io-uring-791/backend-final/2026-11-30/README.md) · [Same-binary results](results/io-uring-791/backend-final/README.md) · [Worker placement](worker-io-uring-placement.md) · [Owned-write measurements](worker-io-uring-owned-writes.md)
+At 128 KiB, one SDK writer lost 18% throughput in two earlier VM runs and 20% in the November 30 VM rerun. On physical NVMe it lost 29%. For 4 KiB random-offset FUSE opens with cold advice on that host, throughput fell 44% and median p99 rose from 17.1 to 27.4 ms. Those cells describe the earlier head. On the December 12 VM rerun of this head, all four paired cells improved: **+134.8%** for 4 KiB SDK reads, **+9.4%** for 128 KiB SDK reads, **+105.8%** for 4 KiB FUSE streaming reads, and **+18.0%** median for the 128 KiB single writer in a six-pair rerun. The NVMe host and the mounted random-open matrix were not available for that pass and remain unverified on this head. Check the workload-specific results before enabling the backend. [December 12 measurements](results/io-uring-791/backend-final/2026-12-12/README.md) · [November 30 measurements](results/io-uring-791/backend-final/2026-11-30/README.md) · [Same-binary results](results/io-uring-791/backend-final/README.md) · [Worker placement](worker-io-uring-placement.md) · [Owned-write measurements](worker-io-uring-owned-writes.md)
 
 The ring handles positional, page-cache-backed I/O. Buffered remote reads and
 eligible single and batch writes can use it. Ring writers start on **fresh
@@ -74,25 +74,57 @@ writes, splice, and writes on workers configured with SPDK stay on the existing
 backend. `sendfile` still bypasses buffered reads. Headerless remote reads of
 at most 1 MiB from fully physical, finalized file blocks can await a ring
 completion directly and return its buffer if sendfile, checksum verification,
-and read-ahead aren't in use. Synchronous read frames (including seeks) use
-ordinary file I/O, not a blocking wait on the ring. Staging snapshots, sparse
-tails, checksum-verified reads, and read-ahead keep their existing paths.
-Eligible staged writes still wait for ring completion from the blocking pool.
-Single-block TCP payloads and decoded batch members of at most 1 MiB can share
-an owned buffer with the ring; larger and borrowed payloads copy one admitted
-chunk at a time. See the [matched write benchmark](worker-io-uring-owned-writes.md).
+and read-ahead aren't in use. Before queuing an owned read, the worker tries
+a nonblocking `preadv2` with `RWF_NOWAIT` on the calling thread: a page-cache
+hit returns the pooled buffer without a ring operation and is counted by
+`worker_io_uring_cached_read_bytes`, while a miss or a filesystem that rejects
+`RWF_NOWAIT` falls back to the ring. Synchronous read frames (including seeks)
+use ordinary file I/O, not a blocking wait on the ring. Staging snapshots,
+sparse tails, checksum-verified reads, and read-ahead keep their existing paths.
+An eligible shared tail append of at most 1 MiB is acknowledged when the ring
+accepts it, not when it completes, so the next frame can overlap the copy. At
+most 4 MiB per writer may be acknowledged but incomplete; a further append
+waits for room. Rewinds and overwrites, borrowed payloads, larger frames,
+`Flush`, `Complete`, buffered completion, and every reader snapshot first wait
+for the acknowledged appends. A failed append fails one of those waits, and the
+interval can never be checkpointed or published.
+Single-block TCP payloads and decoded batch members can share an owned buffer
+with the ring in one positional write: payloads of at most 1 MiB always do, and
+payloads of up to 4 MiB do when the executor can reserve their whole admission
+charge at once. Payloads above 4 MiB, payloads over 1 MiB that arrive when too
+few units are free, and borrowed payloads are copied 1 MiB at a time, and each
+chunk waits for its completion before the next is submitted. A 16 MiB frame
+therefore costs a 16 MiB copy and 16 serial ring round trips. The default
+client `write_chunk_size` is 128 KB, so only clients configured with larger
+write chunks reach these limits. See the [matched write benchmark](worker-io-uring-owned-writes.md).
 The RPC transport is unchanged.
 
 A ring writer uses a private staging inode and exposes only completed bytes to
-live readers. For a nonempty fresh block with no prior successful checkpoint,
+live readers. A reader that starts after an acknowledgement first waits for the
+appends acknowledged before it opened, so it never sees a pending range or a
+hole. For a nonempty fresh block with no prior successful checkpoint,
 `Complete` can publish that inode without an intermediate durable checkpoint.
 This preserves buffered `Complete`: it acknowledges logical publication, not
 persistence across power loss. Explicit `Flush` still persists a recoverable
 checkpoint; a writer with a prior checkpoint keeps the existing completion
-path. Post-flush writes and overwrites of an exposed prefix may copy the block.
+path. Two kinds of write copy the block into a new scratch file before they
+are submitted, so a failed write cannot change bytes already exposed to
+readers or recorded by a checkpoint. A write that starts below the writer's
+current extent (a rewind or overwrite) copies that whole extent, and the first
+write after each `Flush` copies the whole checkpointed extent, even when it
+appends. One copy can read and write up to the block size (128 MiB by default)
+before the write lands, and the copies repeat: filling a 128 MiB block with a
+`Flush` every 8 MiB copies 960 MiB in total. Appends without an intervening
+`Flush` do not copy. The existing backend writes in place.
 Allow space for scratch files and inodes still pinned by readers. Successful
 ring completions alone are not proof of publication or durability.
 On an I/O error, the worker does not replay submitted writes through `LocalFile`.
+When the last handle to the backend is released, for example as a stopping
+worker drops its block store, the worker closes the rings and waits for every
+operation they already accepted to complete or fail. Admission bounds that
+drain to 64 operations and 64 MiB across both rings, but the wait has no
+deadline: if a data filesystem stops completing I/O, the stop waits as long as
+the kernel holds those operations.
 The block and watermark encodings, client configuration, and RPC transport are
 unchanged. Disabling the flag and restarting the same build still runs recovery
 for any interrupted staging checkpoint.
@@ -182,7 +214,10 @@ client configuration, routing, and workloads so the tracing overhead does not
 enter the performance numbers. Require successful **data-bearing read and write
 completions** before attributing workload results to io_uring. On the worker's
 `/metrics` endpoint, compare `worker_io_uring_read_bytes` and
-`worker_io_uring_write_bytes` before and after the measured phase. These
+`worker_io_uring_write_bytes` before and after the measured phase. A page-cache
+read served inline by `RWF_NOWAIT` never touches the ring and is counted by
+`worker_io_uring_cached_read_bytes`; in the enabled arm the two read counters
+should account for the application read bytes. These
 counters exclude the startup probe and count bytes in successfully completed
 ring chunks; they do not count a partially completed chunk that later errors,
 or establish that a write was flushed or committed. Expect zero deltas in the

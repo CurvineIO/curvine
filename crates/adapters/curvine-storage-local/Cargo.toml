@@ -41,5 +41,6 @@ compio-driver = { version = "0.12.0", default-features = false, features = [
 compio-runtime = "0.12.0"
 futures = { workspace = true }
 io-uring = "0.7"
+libc = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

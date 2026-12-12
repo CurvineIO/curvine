@@ -34,6 +34,7 @@ pub struct WorkerMetrics {
     /// Workload bytes from successful ring I/O, excluding startup probes.
     pub io_uring_read_bytes: Counter,
     pub io_uring_write_bytes: Counter,
+    pub io_uring_cached_read_bytes: Counter,
     pub(crate) read_blocks: CounterVec,
     pub(crate) read_error_count: CounterVec,
     pub(crate) checksum_invalidated_count: Counter,
@@ -97,6 +98,7 @@ impl WorkerMetrics {
             read_count: m::new_counter("read_count", "Number of reads")?,
             io_uring_read_bytes: m::new_counter("worker_io_uring_read_bytes", "Completed worker ring read bytes (excluding startup probe)")?,
             io_uring_write_bytes: m::new_counter("worker_io_uring_write_bytes", "Completed worker ring write bytes (excluding startup probe)")?,
+            io_uring_cached_read_bytes: m::new_counter("worker_io_uring_cached_read_bytes", "Owned-read bytes the io_uring backend copied from the page cache without a ring operation")?,
             read_blocks: m::new_counter_vec("read_blocks", "read_blocks", &["type"])?,
             read_error_count: m::new_counter_vec(
                 "read_error_count",
@@ -173,6 +175,9 @@ impl WorkerMetrics {
                 ring_write.inc_by(write as i64);
             }
         });
+        let cached_read = wm.io_uring_cached_read_bytes.clone();
+        wm.store
+            .observe_uring_cached_read_bytes(move |read| cached_read.inc_by(read as i64));
         Ok(wm)
     }
 

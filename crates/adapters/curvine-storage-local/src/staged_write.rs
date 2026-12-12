@@ -12,16 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::uring::WriteCallback;
 use crate::{write_watermark, BlockReadContext};
 use curvine_io::{IOResult, LocalFile};
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use tempfile::NamedTempFile;
 
 pub(crate) const SCRATCH_PREFIX: &str = ".curvine-uring-staging-";
+// Acknowledged appends that one writer may have in flight. A ring failure
+// loses at most this many acknowledged bytes and is reported to the writer's
+// next request; readers see neither these bytes nor zeros in their place.
+pub(crate) const MAX_WRITE_BEHIND_BYTES: u64 = 4 * 1024 * 1024;
 const ROLLBACK_SUFFIX: &str = ".uring-rollback";
 const RETIRED_SUFFIX: &str = ".uring-retired";
 
@@ -345,6 +351,180 @@ const _: () = assert!(std::mem::size_of::<WriteReceipt>() == 0);
 pub(crate) type WriteAt =
     dyn Fn(&Arc<File>, u64, StagedPayload<'_>) -> io::Result<WriteReceipt> + Send + Sync;
 
+/// Submits a shared append of at most one admission chunk and returns once
+/// it is queued. The callback reports its result exactly once.
+pub(crate) type SubmitAt =
+    dyn Fn(&Arc<File>, u64, &bytes::Bytes, WriteCallback) -> io::Result<()> + Send + Sync;
+
+/// What live readers may pin of a staged writer's private inode, shared by
+/// the writer, the block store and ring completions. An append can be
+/// acknowledged before the ring completes it. A reader first waits for the
+/// appends acknowledged before it opened, then pins completed bytes only.
+#[derive(Default)]
+pub struct StagedVisibility {
+    state: Mutex<Exposed>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Exposed {
+    // The view's physical length is the completed prefix of its inode.
+    view: Option<StagedReadView>,
+    // Acknowledged appends to the view's inode in submission order, as
+    // (end, completed). The completed prefix advances over leading entries.
+    in_flight: VecDeque<(u64, bool)>,
+    failure: Option<(ErrorKind, String)>,
+    // A cleared generation's late completions cannot change a later one.
+    epoch: u64,
+}
+
+impl Exposed {
+    fn completed(&self) -> u64 {
+        self.view
+            .as_ref()
+            .map_or(0, |view| view.physical_len as u64)
+    }
+
+    fn acknowledged(&self) -> u64 {
+        self.in_flight
+            .back()
+            .map_or_else(|| self.completed(), |&(end, _)| end)
+    }
+
+    fn check(&self) -> io::Result<()> {
+        match &self.failure {
+            Some((kind, message)) => Err(io::Error::new(
+                *kind,
+                format!("acknowledged staged write failed: {message}"),
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+impl StagedVisibility {
+    fn lock(&self) -> MutexGuard<'_, Exposed> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Wait until every append acknowledged before this call has completed,
+    /// or fail if any acknowledged append failed. The wait is bounded by
+    /// `MAX_WRITE_BEHIND_BYTES` of ring writes, not by later appends.
+    pub fn settle(&self) -> io::Result<()> {
+        let state = self.lock();
+        let (epoch, target) = (state.epoch, state.acknowledged());
+        let state = self
+            .changed
+            .wait_while(state, |state| {
+                state.epoch == epoch && state.failure.is_none() && state.completed() < target
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.check()
+    }
+
+    /// The completed view, or `None` once the writer checkpointed or
+    /// discarded its private inode. Call `settle` first for read-after-ack.
+    pub fn view(&self) -> io::Result<Option<StagedReadView>> {
+        let state = self.lock();
+        state.check()?;
+        Ok(state.view.clone())
+    }
+
+    pub fn is_exposed(&self) -> bool {
+        self.lock().view.is_some()
+    }
+
+    /// Stop exposing the private inode, for example after a checkpoint or
+    /// when its writer is discarded. Completions still in flight are ignored.
+    pub fn clear(&self) {
+        let mut state = self.lock();
+        state.view = None;
+        state.in_flight.clear();
+        state.failure = None;
+        state.epoch += 1;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    // Wait for all appends in flight. The writer then owns the inode alone.
+    fn drain(&self) -> io::Result<()> {
+        let state = self
+            .changed
+            .wait_while(self.lock(), |state| {
+                state.failure.is_none() && !state.in_flight.is_empty()
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.check()
+    }
+
+    // Expose a synchronously completed write. Nothing may be in flight.
+    fn publish(&self, view: StagedReadView) {
+        let mut state = self.lock();
+        debug_assert!(state.in_flight.is_empty());
+        state.view = Some(view);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    // Record an append before submission, after room under the in-flight
+    // limit. `start` is the completed prefix of a newly exposed inode.
+    fn begin_append(&self, start: StagedReadView, end: u64) -> io::Result<u64> {
+        let len = end.saturating_sub(start.physical_len as u64);
+        let mut state = self
+            .changed
+            .wait_while(self.lock(), |state| {
+                state.failure.is_none()
+                    && !state.in_flight.is_empty()
+                    && state.acknowledged() - state.completed() + len > MAX_WRITE_BEHIND_BYTES
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.check()?;
+        let same_inode = state
+            .view
+            .as_ref()
+            .is_some_and(|view| Arc::ptr_eq(&view.file, &start.file));
+        if !same_inode {
+            debug_assert!(state.in_flight.is_empty());
+            state.view = Some(start);
+        }
+        state.in_flight.push_back((end, false));
+        Ok(state.epoch)
+    }
+
+    fn finish_append(&self, epoch: u64, end: u64, result: io::Result<()>) {
+        let mut state = self.lock();
+        if state.epoch == epoch {
+            match result {
+                Ok(()) => {
+                    if let Some(entry) = state.in_flight.iter_mut().find(|(e, _)| *e == end) {
+                        entry.1 = true;
+                    }
+                    let mut completed = None;
+                    while let Some(&(end, true)) = state.in_flight.front() {
+                        state.in_flight.pop_front();
+                        completed = Some(end);
+                    }
+                    if let (Some(end), Some(view)) = (completed, state.view.as_mut()) {
+                        view.physical_len = end as i64;
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "staged write ending at {end} failed after acknowledgement: {error}"
+                    );
+                    if state.failure.is_none() {
+                        state.failure = Some((error.kind(), error.to_string()));
+                    }
+                }
+            }
+        }
+        drop(state);
+        self.changed.notify_all();
+    }
+}
+
 /// Pinned, completed bytes of a Writing block. This is a read snapshot, not
 /// a durable checkpoint or a finalized block with a checksum sidecar.
 #[derive(Clone)]
@@ -376,7 +556,8 @@ impl StagedReadView {
 struct WorkingFile {
     name: NamedTempFile,
     file: Arc<File>,
-    // The latest view covers the largest prefix exposed on this inode.
+    // The latest view covers the largest prefix exposed on this inode,
+    // including appends acknowledged before they complete.
     view: Option<StagedReadView>,
 }
 
@@ -386,6 +567,20 @@ impl WorkingFile {
         let physical_len = i64::try_from(meta.len()).map_err(|_| {
             io::Error::new(ErrorKind::InvalidData, "staging extent does not fit in i64")
         })?;
+        self.view_with_len(path, physical_len, Some(&meta))
+    }
+
+    // The writer's exposed extent: a pending append starts here.
+    fn extent(&self) -> Option<u64> {
+        self.view.as_ref().map(|view| view.physical_len as u64)
+    }
+
+    fn view_with_len(
+        &mut self,
+        path: &Arc<Path>,
+        physical_len: i64,
+        meta: Option<&fs::Metadata>,
+    ) -> IOResult<StagedReadView> {
         if let Some(view) = &mut self.view {
             view.physical_len = physical_len;
             return Ok(view.clone());
@@ -396,6 +591,10 @@ impl WorkingFile {
         // disturbing io::copy on the writer's working or checkpoint handle.
         let file = File::open(self.name.path())?;
         let read_meta = file.metadata()?;
+        let meta = match meta {
+            Some(meta) => meta.clone(),
+            None => self.file.metadata()?,
+        };
         if (read_meta.dev(), read_meta.ino()) != (meta.dev(), meta.ino()) {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -426,6 +625,9 @@ pub struct StagedFileWriter {
     published: File,
     working: Option<WorkingFile>,
     write_at: Box<WriteAt>,
+    // With a ring, acknowledge a shared tail append once it is queued.
+    submit_at: Option<Box<SubmitAt>>,
+    visible: Arc<StagedVisibility>,
     failed: bool,
     removed_placeholder: bool,
 }
@@ -457,9 +659,26 @@ impl StagedFileWriter {
             published,
             working: None,
             write_at,
+            submit_at: None,
+            visible: Arc::default(),
             failed: false,
             removed_placeholder: false,
         }
+    }
+
+    /// Acknowledge a shared append of at most one admission chunk at the
+    /// end of the exposed extent once `submit_at` queues it. Every other
+    /// write, `checkpoint`, `read_view` and buffered completion first waits
+    /// for the appends in flight, and fails if any of them failed.
+    pub(crate) fn enable_write_behind(&mut self, submit_at: Box<SubmitAt>) {
+        self.submit_at = Some(submit_at);
+    }
+
+    /// Expose completed bytes through `visible`, which the caller shares with
+    /// readers. Call before the first write.
+    pub fn share_visibility(&mut self, visible: Arc<StagedVisibility>) {
+        debug_assert!(self.working.is_none());
+        self.visible = visible;
     }
 
     /// The canonical staging path, used for diagnostics by the writer session.
@@ -496,21 +715,85 @@ impl StagedFileWriter {
         if payload.as_ref().is_empty() {
             return Ok(());
         }
-        let result = self.prepare_working(offset, fresh).and_then(|()| {
-            let working = self.working.as_ref().expect("prepared working file");
-            #[cfg(feature = "write-bench-profile")]
-            let start = crate::write_bench_profile::start_write(payload.as_ref().len());
-            let _receipt = (self.write_at)(&working.file, offset, payload)?;
-            #[cfg(feature = "write-bench-profile")]
-            if let Some(start) = start {
-                crate::write_bench_profile::record_write_call(start.elapsed(), _receipt.ring);
-            }
-            Ok(())
-        });
+        let result = self.write_exposed(offset, payload, fresh);
         if result.is_err() {
             self.poison();
         }
         result
+    }
+
+    // Write one payload and expose it to readers once it completes.
+    fn write_exposed(
+        &mut self,
+        offset: u64,
+        payload: StagedPayload<'_>,
+        fresh: bool,
+    ) -> IOResult<()> {
+        let Some(end) = offset.checked_add(payload.as_ref().len() as u64) else {
+            return Err(
+                io::Error::new(ErrorKind::InvalidInput, "staging write range overflow").into(),
+            );
+        };
+        let behind = match payload {
+            StagedPayload::Shared(bytes)
+                if self.submit_at.is_some() && bytes.len() <= crate::uring::CHUNK_BYTES =>
+            {
+                Some(bytes)
+            }
+            _ => None,
+        };
+        // Only a tail append to the exposed inode may overlap appends in flight.
+        let tail = self.working.as_ref().and_then(WorkingFile::extent) == Some(offset);
+        if behind.is_none() || !tail {
+            self.visible.drain()?;
+        }
+        self.prepare_working(offset, fresh)?;
+        let working = self.working.as_mut().expect("prepared working file");
+        #[cfg(feature = "write-bench-profile")]
+        let start = crate::write_bench_profile::start_write(payload.as_ref().len());
+        let extent = match working.extent() {
+            Some(extent) => extent,
+            None => working.file.metadata()?.len(),
+        };
+        if let (Some(bytes), true) = (behind, offset == extent) {
+            let exposed = working.view_with_len(&self.path, offset as i64, None)?;
+            let epoch = self.visible.begin_append(exposed, end)?;
+            if let Some(view) = &mut working.view {
+                view.physical_len = end as i64;
+            }
+            let visible = Arc::clone(&self.visible);
+            let done = WriteCallback::new(move |result| visible.finish_append(epoch, end, result));
+            (self.submit_at.as_ref().expect("write-behind submitter"))(
+                &working.file,
+                offset,
+                bytes,
+                done,
+            )?;
+            #[cfg(feature = "write-bench-profile")]
+            if let Some(start) = start {
+                crate::write_bench_profile::record_write_call(start.elapsed(), None);
+            }
+            return Ok(());
+        }
+        let _receipt = (self.write_at)(&working.file, offset, payload)?;
+        #[cfg(feature = "write-bench-profile")]
+        if let Some(start) = start {
+            crate::write_bench_profile::record_write_call(start.elapsed(), _receipt.ring);
+        }
+        let view = working.read_view(&self.path)?;
+        self.visible.publish(view);
+        Ok(())
+    }
+
+    /// Wait for every acknowledged append to complete. A failed one poisons
+    /// this writer, whose interval then can never be checkpointed or published.
+    pub fn finish_writes(&mut self) -> IOResult<()> {
+        self.check_healthy()?;
+        let result = self.visible.drain();
+        if result.is_err() {
+            self.poison();
+        }
+        Ok(result?)
     }
 
     /// Capture the completed extent after a successful nonempty `write_all_at`
@@ -518,17 +801,24 @@ impl StagedFileWriter {
     /// needed to open readers after subsequent writes or writer drop.
     pub fn read_view(&mut self) -> IOResult<StagedReadView> {
         self.check_healthy()?;
-        let working = self
-            .working
-            .as_mut()
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "no staging write to expose"))?;
-        // The exclusive writer has no in-flight writes on a healthy inode.
-        // If pinning fails, the attempted generation must not be checkpointed.
-        let result = working.read_view(&self.path);
-        if result.is_err() {
-            self.poison();
+        // Wait for acknowledged appends, so that the view covers them. If
+        // pinning fails, the attempted generation must not be checkpointed.
+        let result = self.visible.drain().map_err(Into::into).and_then(|()| {
+            let working = self.working.as_mut().ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidInput, "no staging write to expose")
+            })?;
+            working.read_view(&self.path)
+        });
+        match result {
+            Ok(view) => {
+                self.visible.publish(view.clone());
+                Ok(view)
+            }
+            Err(error) => {
+                self.poison();
+                Err(error)
+            }
         }
-        result
     }
 
     /// The completed private inode of a fresh, never-checkpointed write.
@@ -536,6 +826,8 @@ impl StagedFileWriter {
     /// finalize must leave it available to this session, not to recovery.
     pub(crate) fn buffered_complete_source(&self, staging_path: &Path) -> IOResult<PathBuf> {
         self.check_healthy()?;
+        // A failure stays recorded, so this writer can never publish it later.
+        self.visible.drain()?;
         let published = self.published.metadata()?;
         let placeholder_matches = match metadata_if_exists(staging_path)? {
             Some(live) => {
@@ -579,6 +871,7 @@ impl StagedFileWriter {
         active: &Path,
     ) -> IOResult<()> {
         self.check_healthy()?;
+        self.visible.drain()?;
         let working = self.working.as_ref().ok_or_else(|| {
             io::Error::new(
                 ErrorKind::InvalidInput,
@@ -621,7 +914,11 @@ impl StagedFileWriter {
         sync_install: impl FnOnce(&Path, u64, &File) -> IOResult<()>,
     ) -> IOResult<u64> {
         self.check_healthy()?;
-        let result = self.checkpoint_inner(sync_install);
+        let result = self
+            .visible
+            .drain()
+            .map_err(Into::into)
+            .and_then(|()| self.checkpoint_inner(sync_install));
         if result.is_err() {
             self.poison();
         }
@@ -1277,6 +1574,198 @@ mod tests {
         drop(view);
         assert_eq!(read_bytes(&mut reader, 10)?, b"XYcdefghij");
         assert_eq!(fs::read(&path)?, b"abcdefghij");
+        Ok(())
+    }
+
+    type Queued = Arc<Mutex<VecDeque<(Arc<File>, u64, bytes::Bytes, WriteCallback)>>>;
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+    const DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    // A ring stand-in that queues appends until the test completes them.
+    fn deferred_writer(
+        path: PathBuf,
+    ) -> IOResult<(StagedFileWriter, Queued, Arc<StagedVisibility>)> {
+        let mut writer =
+            StagedFileWriter::new(path, |file, offset, buf| file.write_all_at(buf, offset))?;
+        let queued = Queued::default();
+        writer.enable_write_behind(Box::new({
+            let queued = queued.clone();
+            move |file, offset, bytes, done| {
+                let request = (file.clone(), offset, bytes.clone(), done);
+                queued.lock().unwrap().push_back(request);
+                Ok(())
+            }
+        }));
+        let visible = Arc::new(StagedVisibility::default());
+        writer.share_visibility(visible.clone());
+        Ok((writer, queued, visible))
+    }
+
+    fn complete(queued: &Queued, index: usize) -> io::Result<()> {
+        let (file, offset, bytes, done) = queued.lock().unwrap().remove(index).unwrap();
+        file.write_all_at(&bytes, offset)?;
+        done.finish(Ok(()));
+        Ok(())
+    }
+
+    #[test]
+    fn write_behind_acknowledges_appends_but_exposes_only_completed_bytes() -> IOResult<()> {
+        let (_dir, path) = fresh_staging_block()?;
+        let (mut writer, queued, visible) = deferred_writer(path.clone())?;
+        let (first, second) = (
+            bytes::Bytes::from_static(b"abcd"),
+            bytes::Bytes::from_static(b"efgh"),
+        );
+        writer.write_fresh_payload_at(0, StagedPayload::Shared(&first))?;
+        writer.write_payload_at(4, StagedPayload::Shared(&second))?;
+        assert_eq!(queued.lock().unwrap().len(), 2);
+        // Without settling, a reader pins only completed bytes: none yet.
+        let early = visible.view()?.expect("exposed inode");
+        assert_eq!(read_view_bytes(&early, 8)?, [0; 8]);
+
+        std::thread::scope(|scope| -> IOResult<()> {
+            let (settled, rx) = std::sync::mpsc::channel();
+            let visible = &visible;
+            scope.spawn(move || {
+                let view = visible.settle().and_then(|()| visible.view());
+                settled.send(view).unwrap();
+            });
+            // The later append completing first does not extend the prefix.
+            complete(&queued, 1)?;
+            assert!(rx.recv_timeout(WAIT).is_err());
+            assert_eq!(visible.view()?.unwrap().physical_len, 0);
+            complete(&queued, 0)?;
+            let view = rx.recv_timeout(DEADLINE).unwrap()?.unwrap();
+            assert_eq!(read_view_bytes(&view, 8)?, b"abcdefgh");
+            Ok(())
+        })?;
+
+        let pinned = visible.view()?.unwrap();
+        let third = bytes::Bytes::from_static(b"ij");
+        writer.write_payload_at(8, StagedPayload::Shared(&third))?;
+        complete(&queued, 0)?;
+        visible.settle()?;
+        assert_eq!(
+            read_view_bytes(&visible.view()?.unwrap(), 10)?,
+            b"abcdefghij"
+        );
+        assert_eq!(read_view_bytes(&pinned, 10)?, b"abcdefgh\0\0");
+        assert!(fs::read(&path)?.is_empty());
+        assert_eq!(writer.checkpoint()?, 10);
+        assert_eq!(fs::read(&path)?, b"abcdefghij");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_write_behind_fails_readers_and_the_next_request() -> IOResult<()> {
+        for (next, dropped) in [("write", false), ("checkpoint", true), ("complete", false)] {
+            let (_dir, path) = fresh_staging_block()?;
+            let (mut writer, queued, visible) = deferred_writer(path.clone())?;
+            let data = bytes::Bytes::from_static(b"abcd");
+            writer.write_fresh_payload_at(0, StagedPayload::Shared(&data))?;
+            let (_, _, _, done) = queued.lock().unwrap().pop_front().unwrap();
+            // A request dropped without a completion also counts as failed.
+            if dropped {
+                drop(done);
+            } else {
+                done.finish(Err(io::Error::other("injected ring failure")));
+            }
+            assert!(visible.settle().is_err());
+            assert!(visible.view().is_err());
+            let error = match next {
+                "write" => writer
+                    .write_payload_at(4, StagedPayload::Shared(&data))
+                    .unwrap_err(),
+                "checkpoint" => writer.checkpoint().unwrap_err(),
+                _ => writer.buffered_complete_source(&path).unwrap_err(),
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("acknowledged staged write failed"),
+                "{next}: {error}"
+            );
+            assert!(queued.lock().unwrap().is_empty());
+            assert!(writer.checkpoint().is_err());
+            assert!(writer.write_all_at(0, b"retry").is_err());
+            assert!(fs::read(&path)?.is_empty());
+            assert_eq!(write_watermark::read(&path), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rewinds_and_checkpoints_wait_for_appends_in_flight() -> IOResult<()> {
+        let (_dir, path) = fresh_staging_block()?;
+        let (mut writer, queued, visible) = deferred_writer(path.clone())?;
+        let data = bytes::Bytes::from_static(b"abcd");
+        writer.write_fresh_payload_at(0, StagedPayload::Shared(&data))?;
+        let overwrite = bytes::Bytes::from_static(b"XY");
+        std::thread::scope(|scope| -> IOResult<()> {
+            let (done, rx) = std::sync::mpsc::channel();
+            let (writer, overwrite) = (&mut writer, &overwrite);
+            scope.spawn(move || {
+                // A shared payload below the exposed extent is not an append.
+                let result = writer.write_payload_at(1, StagedPayload::Shared(overwrite));
+                done.send(result.and_then(|()| writer.checkpoint()))
+                    .unwrap();
+            });
+            assert!(rx.recv_timeout(WAIT).is_err());
+            complete(&queued, 0)?;
+            assert_eq!(rx.recv_timeout(DEADLINE).unwrap()?, 4);
+            Ok(())
+        })?;
+        assert!(queued.lock().unwrap().is_empty());
+        assert!(visible.view()?.is_some(), "the session clears a checkpoint");
+        assert_eq!(fs::read(&path)?, b"aXYd");
+        assert_eq!(write_watermark::read(&path), Some(4));
+        Ok(())
+    }
+
+    #[test]
+    fn write_behind_bounds_acknowledged_bytes_in_flight() -> IOResult<()> {
+        let (_dir, path) = fresh_staging_block()?;
+        let (mut writer, queued, visible) = deferred_writer(path)?;
+        let chunk = bytes::Bytes::from(vec![7; crate::uring::CHUNK_BYTES]);
+        let limit = MAX_WRITE_BEHIND_BYTES as usize / chunk.len();
+        for index in 0..limit {
+            writer.write_payload_at((index * chunk.len()) as u64, StagedPayload::Shared(&chunk))?;
+        }
+        std::thread::scope(|scope| -> IOResult<()> {
+            let (done, rx) = std::sync::mpsc::channel();
+            let (writer, chunk) = (&mut writer, &chunk);
+            scope.spawn(move || {
+                let offset = (limit * chunk.len()) as u64;
+                done.send(writer.write_payload_at(offset, StagedPayload::Shared(chunk)))
+                    .unwrap();
+            });
+            assert!(rx.recv_timeout(WAIT).is_err());
+            assert_eq!(queued.lock().unwrap().len(), limit);
+            complete(&queued, 0)?;
+            rx.recv_timeout(DEADLINE).unwrap()?;
+            Ok(())
+        })?;
+        while !queued.lock().unwrap().is_empty() {
+            complete(&queued, 0)?;
+        }
+        visible.settle()?;
+        let view = visible.view()?.unwrap();
+        assert_eq!(view.physical_len as usize, (limit + 1) * chunk.len());
+        Ok(())
+    }
+
+    #[test]
+    fn cleared_visibility_ignores_late_completions() -> IOResult<()> {
+        let (_dir, path) = fresh_staging_block()?;
+        let (mut writer, queued, visible) = deferred_writer(path.clone())?;
+        let data = bytes::Bytes::from_static(b"abcd");
+        writer.write_fresh_payload_at(0, StagedPayload::Shared(&data))?;
+        visible.clear();
+        drop(writer);
+        complete(&queued, 0)?;
+        visible.settle()?;
+        assert!(visible.view()?.is_none());
+        assert!(fs::read(&path)?.is_empty());
         Ok(())
     }
 }
