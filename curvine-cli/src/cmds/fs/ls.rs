@@ -479,6 +479,12 @@ mod tests {
         let (path, glob) = ls_target("/data/dir").unwrap();
         assert!(!glob);
         assert_eq!(path.path(), "/data/dir");
+
+        // A backslash before an ordinary character is part of the name, not
+        // an escape, so the literal lookup keeps it.
+        let (path, glob) = ls_target("/data/win\\dir").unwrap();
+        assert!(!glob);
+        assert_eq!(path.path(), "/data/win\\dir");
     }
 
     #[test]

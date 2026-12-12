@@ -160,6 +160,14 @@ jobs:
         with:
           path: artifacts
 
+      # Consumers that cannot read the release API digest still need an
+      # expected SHA-256; publish one next to the tarball.
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd artifacts/curvine-rocky9-x86_64
+          sha256sum curvine-*.tar.gz > SHA256SUMS
+
       - name: Create Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
@@ -266,6 +274,8 @@ jobs:
 
           echo "${assets}" | grep -q '^curvine-.*\.tar\.gz$' \
             || { echo "::error::binary tarball missing from release ${TAG}"; exit 1; }
+          echo "${assets}" | grep -q '^SHA256SUMS$' \
+            || { echo "::error::SHA256SUMS missing from release ${TAG}"; exit 1; }
           echo "${assets}" | grep -q '^curvine-hadoop-.*\.jar$' \
             || { echo "::error::curvine-hadoop JAR missing from release ${TAG}"; exit 1; }
           echo "${assets}" | grep -q '^curvine-hadoop-.*-client\.jar$' \

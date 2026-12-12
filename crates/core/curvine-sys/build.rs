@@ -98,8 +98,12 @@ fn emit_git_rerun_if_changed() {
     if let Ok(contents) = fs::read_to_string(&head_path) {
         if let Some(git_ref) = contents.strip_prefix("ref: ") {
             let git_ref = git_ref.trim();
+            // A packed branch has no loose file; its tip updates land in
+            // packed-refs, which is watched below. The first commit after
+            // packing creates a loose ref instead, so fall back to the
+            // nearest existing ancestor directory to notice that creation.
             if let Some(ref_path) = git_path(git_ref) {
-                println!("cargo:rerun-if-changed={}", ref_path.display());
+                watch_ref(&ref_path);
             }
         }
     }
@@ -107,50 +111,84 @@ fn emit_git_rerun_if_changed() {
     // After `git pack-refs`, the loose ref may be absent and tip updates only
     // touch packed-refs; watch it so incremental builds still refresh VERSION.
     if let Some(packed_refs) = git_path("packed-refs") {
-        println!("cargo:rerun-if-changed={}", packed_refs.display());
+        watch_if_exists(&packed_refs);
     }
 
     // `GIT_DESCRIBE` also depends on tags. Loose tags are not covered by the
     // HEAD/packed-refs watches: creating, moving, or deleting a local tag
     // changes `git describe` output without touching those files. Watch the
     // `refs/tags` directory (mtime covers create/move/delete) and every
-    // currently loose tag file (covers `git tag -f` content rewrites).
+    // currently loose tag file (covers `git tag -f` content rewrites). Tags
+    // stored in packed-refs have no loose file and are covered by the
+    // packed-refs watch above.
     if let Some(tags_dir) = git_path("refs/tags") {
-        println!("cargo:rerun-if-changed={}", tags_dir.display());
-    }
-    for tag in list_loose_tags() {
-        if let Some(tag_path) = git_path(&format!("refs/tags/{}", tag)) {
-            println!("cargo:rerun-if-changed={}", tag_path.display());
+        if tags_dir.is_dir() {
+            println!("cargo:rerun-if-changed={}", tags_dir.display());
+            for tag_path in list_loose_tag_files(&tags_dir) {
+                println!("cargo:rerun-if-changed={}", tag_path.display());
+            }
+        } else if let Some(refs_dir) = git_path("refs") {
+            // No tags yet: watch the parent so creating refs/tags is noticed.
+            watch_if_exists(&refs_dir);
         }
     }
+}
+
+/// Watch a loose ref directly, or the nearest existing ancestor directory when
+/// the ref is packed and has no loose file yet. Watching the ancestor is what
+/// makes a later commit that materializes the loose ref trigger a rebuild.
+fn watch_ref(path: &Path) {
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+        return;
+    }
+    let mut ancestor = path.parent();
+    while let Some(dir) = ancestor {
+        if dir.is_dir() {
+            println!("cargo:rerun-if-changed={}", dir.display());
+            return;
+        }
+        ancestor = dir.parent();
+    }
+}
+
+/// Emit `rerun-if-changed` only for paths that exist. Cargo treats a missing
+/// path as permanently stale, so watching a ref that lives in packed-refs (or
+/// a packed-refs file that was never created) would rebuild the workspace on
+/// every invocation.
+fn watch_if_exists(path: &Path) {
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+}
+
+/// Absolute paths of the loose tag files under `refs/tags`, recursing into
+/// namespaces such as `release/v1.0`. Packed tags have no file and are
+/// intentionally absent.
+fn list_loose_tag_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
 }
 
 /// True when a git probe produced a usable value (`unknown`/empty means the
 /// probe did not run, e.g. a source tree without git).
 fn is_known(value: &str) -> bool {
     !value.is_empty() && value != "unknown"
-}
-
-/// Names of the tags currently stored under `refs/tags`. Empty when git is
-/// unavailable or the command fails.
-fn list_loose_tags() -> Vec<String> {
-    let output = match Command::new("git")
-        .args(["for-each-ref", "--format=%(refname:short)", "refs/tags"])
-        .output()
-    {
-        Ok(output) if output.status.success() => output,
-        _ => return Vec::new(),
-    };
-    let stdout = match str::from_utf8(&output.stdout) {
-        Ok(stdout) => stdout,
-        Err(_) => return Vec::new(),
-    };
-    stdout
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 fn git_path(path: &str) -> Option<PathBuf> {

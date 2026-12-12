@@ -48,5 +48,10 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      # Pins API client behaviour (10 s default timeout, #2555) that lint
+      # and the type-check build cannot see.
+      - name: Test
+        run: npm test
+
       - name: Build
         run: npm run build
