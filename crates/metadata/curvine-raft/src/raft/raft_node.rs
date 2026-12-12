@@ -222,6 +222,7 @@ where
             description: "Before startup recovery installs a snapshot or resets the store",
             context: {"node" => ps.id as i64},
         }
+        let mut pinned_checkpoint: Option<String> = None;
         match ps.log_store.latest_snapshot()? {
             None => {
                 // The metadata store is a derived cache. Without a snapshot
@@ -264,55 +265,18 @@ where
                 );
             }
 
-            Some(mut snapshot) => {
-                snapshot.mut_metadata().mut_conf_state().voters = voters;
-                // app store app snapshot.
-                let mut data: SnapshotData = SnapshotData::decode(snapshot.get_data())?;
-
-                info!(
-                    "install snapshot start, node id: {}, node addr {}, dir: {}, fsm_state {:?}",
-                    data.node_id,
-                    ps.client.get_addr_string(data.node_id),
-                    data.data_dir(),
-                    data.fsm_state
-                );
-
-                // The persisted snapshot may reference another member's files
-                // (e.g. a follower snapshot the leader only registered). Fetch it
-                // locally first, then record this member as the owner so a later
-                // restart does not re-download and this member can serve its own
-                // copy if it becomes leader.
-                let fetcher = ps.create_fetcher(data)?;
-                data = fetcher.fetch().await?;
-                data.node_id = ps.id;
-
-                // log store application snapshot.
-                snapshot.data = data.encode_to_vec();
-                ps.log_store.apply_snapshot(snapshot.clone())?;
-                // A snapshot taken while UFS side effects were still owed
-                // carries that journal range in its payload. Restore it below
-                // `first_index` so UFS replay can finish after this member is
-                // promoted. A range that cannot be restored is reported and
-                // left to the UFS replayer's gap detection: failing here would
-                // keep the member from ever starting again.
-                ps.restore_owed_entries(&data)?;
-                crate::fault_point! {
-                    async,
-                    name: "raft.recovery.snapshot.before_apply",
-                    description: "Before startup recovery applies a registered snapshot",
-                    context: {"node" => ps.id as i64, "snapshot_id" => data.snapshot_id as i64},
-                }
-                ps.app_store.apply_snapshot(data).await?;
-                crate::fault_point! {
-                    async,
-                    name: "raft.recovery.snapshot.after_apply",
-                    description: "After startup recovery applied a registered snapshot",
-                    context: {"node" => ps.id as i64},
-                }
-
+            Some(snapshot) => {
+                pinned_checkpoint =
+                    Some(Self::install_registered_snapshot(ps, voters, snapshot).await?);
                 info!("install snapshot end, cost {} ms", spend.used_ms());
             }
         };
+
+        // A registration queued while the checkpoint applies must not compact
+        // the committed entries above it before this scan reads them; the
+        // install pin holds them, and only the end of the scan releases it.
+        #[cfg(test)]
+        ps.wait_on_recovery_scan_gate();
 
         let fsm_state = ps.app_store.get_fsm_state();
         crate::fault_point! {
@@ -321,9 +285,14 @@ where
             description: "Before startup recovery replays committed journal entries",
             context: {"node" => ps.id as i64, "applied" => fsm_state.applied.index as i64},
         }
-        ps.app_store
+        let scanned = ps
+            .app_store
             .apply(true, ApplyMsg::new_scan(fsm_state.applied))
-            .await?;
+            .await;
+        if let Some(dir) = pinned_checkpoint.as_deref() {
+            ps.release_checkpoint_pin_async(dir).await;
+        }
+        scanned?;
         crate::fault_point! {
             async,
             name: "raft.recovery.after_scan",
@@ -331,6 +300,140 @@ where
             context: {"node" => ps.id as i64},
         }
         Ok(ps.get_fsm_state().applied.index)
+    }
+
+    /// Install the snapshot selected by [`Self::install_snapshot`] and apply
+    /// it, retrying from the registered snapshot when the selection is
+    /// superseded while it is fetched. The selection happens outside the
+    /// install lock: an adoption may register its own copy of a newer - or
+    /// the very same - checkpoint and reclaim the selected directory, so the
+    /// fetch can fail before the install's under-lock recheck gets to report
+    /// the selection out of date. A fetch that fails while the registration
+    /// moved is retried within the same bound; against an unchanged
+    /// registration it is a real error. On success the applied checkpoint's
+    /// directory is returned still pinned: the caller releases it after its
+    /// catch-up scan has read the committed entries above the checkpoint.
+    pub(crate) async fn install_registered_snapshot(
+        ps: &PeerStorage<A, B>,
+        voters: Vec<u64>,
+        mut snapshot: Snapshot,
+    ) -> RaftResult<String> {
+        const RECOVERY_ATTEMPTS: u32 = 3;
+        let mut attempt = 1;
+        loop {
+            snapshot.mut_metadata().mut_conf_state().voters = voters.clone();
+            // app store app snapshot.
+            let data: SnapshotData = SnapshotData::decode(snapshot.get_data())?;
+            let selected_index = snapshot.get_metadata().index;
+            let selected_term = snapshot.get_metadata().term;
+
+            info!(
+                "install snapshot start, node id: {}, node addr {}, dir: {}, fsm_state {:?}",
+                data.node_id,
+                ps.client.get_addr_string(data.node_id),
+                data.data_dir(),
+                data.fsm_state
+            );
+
+            // The persisted snapshot may reference another member's files
+            // (e.g. a follower snapshot the leader only registered). Fetch it
+            // locally first, then record this member as the owner so a later
+            // restart does not re-download and this member can serve its own
+            // copy if it becomes leader.
+            // The registration's directory, captured before fetching:
+            // fetching a peer-owned copy materializes it under a new
+            // local directory, which is what gets installed and
+            // pinned, not what identifies the registration.
+            let selected_dir = data.data_dir();
+            let fetched = match ps.create_fetcher(data) {
+                Ok(fetcher) => fetcher.fetch().await,
+                Err(e) => Err(e),
+            };
+            let mut data = match fetched {
+                Ok(data) => data,
+                Err(e) => {
+                    if attempt < RECOVERY_ATTEMPTS
+                        && ps.recovery_selection_was_superseded(
+                            selected_index,
+                            selected_term,
+                            &selected_dir,
+                        )?
+                    {
+                        warn!(
+                            "fetching the selected snapshot at ({}, {}) dir {} failed while the \
+                             registration moved; retrying from the registered snapshot: {}",
+                            selected_index, selected_term, selected_dir, e
+                        );
+                        snapshot = Self::reload_registered_snapshot(ps)?;
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
+            data.node_id = ps.id;
+
+            // log store application snapshot.
+            snapshot.data = data.encode_to_vec();
+            // A snapshot taken while UFS side effects were still owed
+            // carries that journal range in its payload. Restore it below
+            // `first_index` so UFS replay can finish after this member is
+            // promoted. A range that cannot be restored is reported and
+            // left to the UFS replayer's gap detection: failing here would
+            // keep the member from ever starting again.
+            // The install lock may be held by a snapshot-generation job whose
+            // application snapshot waits on the apply worker of this runtime;
+            // waiting for it without parking the worker keeps that job able
+            // to finish. The guarding scope ends before the apply below,
+            // which is async.
+            let installed = {
+                let _install = ps.lock_snapshot_install_async().await;
+                ps.install_snapshot_payload_locked(snapshot, &data, &selected_dir)
+            };
+            match installed {
+                Ok(()) => {
+                    crate::fault_point! {
+                        async,
+                        name: "raft.recovery.snapshot.before_apply",
+                        description: "Before startup recovery applies a registered snapshot",
+                        context: {"node" => ps.id as i64, "snapshot_id" => data.snapshot_id as i64},
+                    }
+                    let dir = data.data_dir();
+                    let applied = ps.app_store.apply_snapshot(data).await;
+                    if let Err(e) = applied {
+                        // Without its catch-up scan the checkpoint alone is no
+                        // base; nothing will replay the range, so drop the pin.
+                        ps.release_checkpoint_pin_async(&dir).await;
+                        return Err(e);
+                    }
+                    crate::fault_point! {
+                        async,
+                        name: "raft.recovery.snapshot.after_apply",
+                        description: "After startup recovery applied a registered snapshot",
+                        context: {"node" => ps.id as i64},
+                    }
+                    return Ok(dir);
+                }
+                Err(e) if e.is_snapshot_out_of_date() && attempt < RECOVERY_ATTEMPTS => {
+                    warn!(
+                        "the recovery selection was superseded while waiting for the \
+                         install lock; retrying from the registered snapshot"
+                    );
+                    snapshot = Self::reload_registered_snapshot(ps)?;
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn reload_registered_snapshot(ps: &PeerStorage<A, B>) -> RaftResult<Snapshot> {
+        match ps.log_store.latest_snapshot()? {
+            Some(current) => Ok(current),
+            None => err_ext!(RaftError::other(
+                "the snapshot registered during recovery vanished".into(),
+            )),
+        }
     }
 
     pub fn is_leader(&self) -> bool {

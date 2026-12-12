@@ -14,7 +14,7 @@
 
 mod log_storage;
 
-pub use self::log_storage::LogStorage;
+pub use self::log_storage::{LogStorage, SnapshotPins, VerifiedOwedRange};
 
 mod mem_log_storage;
 pub use self::mem_log_storage::MemLogStorage;
@@ -33,6 +33,8 @@ pub use self::rocks_log_storage::RocksLogStorage;
 
 mod peer_storage;
 pub use self::peer_storage::PeerStorage;
+#[cfg(test)]
+pub(crate) use self::peer_storage::{AdoptionGate, OwedPayloadProblem, OwedRestoreMode};
 
 mod apply_msg;
 pub use self::apply_msg::*;

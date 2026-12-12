@@ -108,6 +108,20 @@ impl RaftUtils {
         dir.as_ref().join(OWED_ENTRIES_FILE)
     }
 
+    /// Whether the payload file exists, propagating any lookup failure other
+    /// than `NotFound`. `Path::is_file()` folds errors like EACCES or EIO
+    /// into "absent", which would let an adoption register a still-present
+    /// payload without validation and an install drop the evidence that
+    /// rejects it.
+    pub fn owed_entries_file_exists(dir: impl AsRef<Path>) -> RaftResult<bool> {
+        let path = Self::owed_entries_path(dir);
+        match std::fs::metadata(&path) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("inspect {}: {}", path.display(), e).into()),
+        }
+    }
+
     /// Replays [`OWED_ENTRIES_FILE`] in pages, returning the number of entries.
     pub fn read_owed_entries<F>(dir: impl AsRef<Path>, mut apply: F) -> RaftResult<u64>
     where
