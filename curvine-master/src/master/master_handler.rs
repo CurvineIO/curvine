@@ -440,7 +440,7 @@ impl MasterHandler {
         flags: OpenFlags,
     ) -> FsResult<FileBlocks> {
         if flags.read_only() {
-            return self.get_block_locations_for_read(&path);
+            return self.get_block_locations_for_read(&path, None);
         }
 
         if self.check_is_retry(req_id)? {
@@ -451,9 +451,22 @@ impl MasterHandler {
         self.set_req_cache(req_id, res)
     }
 
-    fn get_block_locations_for_read(&self, path: &str) -> FsResult<FileBlocks> {
+    fn get_block_locations_for_read(
+        &self,
+        path: &str,
+        inode_id: Option<i64>,
+    ) -> FsResult<FileBlocks> {
+        // A by-id request must not be served from a follower: the pin exists to
+        // stop a rename or a replace from redirecting the read, and a follower
+        // may not have applied the entry that moved the inode.
+        let pinned = inode_id.is_some_and(|id| id > 0);
         if self.fs.master_monitor.is_active() {
-            return self.fs.get_block_locations(path);
+            return self.fs.get_block_locations_by_id(path, inode_id);
+        }
+        if pinned {
+            return Err(FsError::not_leader(
+                "inode-pinned block locations are leader-only",
+            ));
         }
 
         self.fs
@@ -470,6 +483,35 @@ impl MasterHandler {
             .file_status_by_id(header.path.as_str(), header.inode_id)?;
         let rep_header = GetFileStatusResponse {
             status: ProtoUtils::file_status_to_pb(status),
+        };
+
+        ctx.response(rep_header)
+    }
+
+    /// Export (NFS file-handle) inode resolution. Read-only and leader-served:
+    /// a stale verdict must come from the authoritative tree.
+    pub fn resolve_inode(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        // Leader-only: a follower's tree may not have observed the rename or
+        // unlink that decides this verdict, and answering "stale" from behind a
+        // lagging replica would revoke handles that are still valid.
+        if !self.fs.master_monitor.is_serving() {
+            return Err(FsError::not_leader(
+                "export inode resolution is leader-only",
+            ));
+        }
+        let header: ResolveInodeRequest = ctx.parse_header()?;
+        ctx.set_audit(Some(format!("inode_id={}", header.inode_id)), None);
+
+        let chain = self.fs.resolve_export_inode(
+            header.inode_id,
+            header.scope_id,
+            header.scope_path.as_deref(),
+        )?;
+        let rep_header = ResolveInodeResponse {
+            chain: chain
+                .into_iter()
+                .map(ProtoUtils::file_status_to_pb)
+                .collect(),
         };
 
         ctx.response(rep_header)
@@ -880,7 +922,7 @@ impl MasterHandler {
         let req: GetBlockLocationsRequest = ctx.parse_header()?;
         ctx.set_audit(Some(req.path.to_string()), None);
 
-        let blocks = self.get_block_locations_for_read(&req.path)?;
+        let blocks = self.get_block_locations_for_read(&req.path, req.inode_id)?;
         let rep_header = GetBlockLocationsResponse {
             blocks: ProtoUtils::file_blocks_to_pb(blocks),
         };
@@ -1917,6 +1959,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::AddBlocksBatch => self.add_blocks_batch(ctx),
                 RpcCode::CompleteFilesBatch => self.complete_files_batch(ctx),
                 RpcCode::Exists => self.exists(ctx),
+                RpcCode::ResolveInode => self.resolve_inode(ctx),
                 RpcCode::Delete => self.retry_check_delete(ctx),
                 RpcCode::ListTrash => self.list_trash(ctx),
                 RpcCode::RestoreTrash => self.retry_check_restore_trash(ctx),
@@ -2186,6 +2229,61 @@ mod tests {
                 .as_deref()
                 .is_some_and(|err| err.contains("not serving transfer RPCs")),
             "the write gate must be open: {after:?}"
+        );
+    }
+
+    #[test]
+    fn export_inode_resolution_is_gated_while_the_master_replays_its_term() {
+        use crate::master::meta::inode::ROOT_INODE_ID;
+        use crate::master::Master;
+        use curvine_config::JournalConf;
+        use curvine_raft::raft::RoleState;
+        use curvine_rpc::handler::HandlerService;
+
+        Master::init_test_metrics();
+        let mut conf = ClusterConf {
+            testing: true,
+            format_master: true,
+            ..Default::default()
+        };
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("export-resolve-gate/meta-{}", Utils::rand_str(6)));
+        conf.journal = JournalConf::with_test();
+        conf.journal.journal_dir = Utils::test_sub_dir(format!(
+            "export-resolve-gate/journal-{}",
+            Utils::rand_str(6)
+        ));
+        let master = Master::with_conf(conf).expect("test master must build");
+        let handler = master.service().get_message_handler(None);
+        let monitor = master.service().master_monitor();
+
+        monitor.set_role_for_test(RoleState::Leader);
+        monitor.set_term_for_test(5);
+        monitor.set_applied_term_for_test(4);
+        assert!(!monitor.is_serving());
+
+        // A stale verdict from a partially replayed tree would revoke handles
+        // that are still valid, so the resolver must not answer yet. The request
+        // names the root, which resolves successfully once the gate opens; only
+        // the gate can reject it.
+        let request = ResolveInodeRequest {
+            inode_id: ROOT_INODE_ID,
+            scope_id: None,
+            scope_path: None,
+        };
+        let msg = Builder::new_rpc(RpcCode::ResolveInode as i8)
+            .proto_header(request)
+            .build();
+        let mut ctx = RpcContext::new(&msg);
+        let err = match handler.resolve_inode(&mut ctx) {
+            Ok(_) => panic!("export inode resolution must be refused before the term is applied"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err.kind(), ErrorKind::NotLeaderMaster),
+            "expected NotLeaderMaster, got {:?}: {}",
+            err.kind(),
+            err
         );
     }
 
