@@ -1,0 +1,28 @@
+{
+  "client_sha256": "6483d1be876ea71ba2ca114fd509aaa0666372ec0699e5bd86633c81dacc786d",
+  "worker_kernel": "7.0.0-38-generic",
+  "client_kernel": "7.2.15-76070215-generic",
+  "worker_cpus": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+  ],
+  "client_cpus": "0-11",
+  "pairs": 6,
+  "seconds": 20,
+  "cells": [
+    "client-4-read-64",
+    "client-128-read-64"
+  ],
+  "prefill_threads": 8,
+  "transport": "Native Curvine TCP between hosts. SSH launches the remote CLI."
+}
