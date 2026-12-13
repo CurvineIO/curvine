@@ -278,6 +278,21 @@ pub struct FuseConf {
     /// The first contiguous read restores prefetch up to the file length.
     pub limit_prefetch_on_seek: bool,
 
+    /// How long an open file handle may go without a read before the fuse
+    /// daemon gives back the prefetch state its reader still holds
+    /// (`DurationUnit`, e.g. `"60s"`; the CLI flag is `--reader-idle-ttl`).
+    ///
+    /// A UFS reader keeps an opendal stream window per open handle —
+    /// `opendal.read_chunk_size × opendal.read_concurrent` (1 MiB × 4 by
+    /// default) plus the buffered remainder of the last chunk — and the kernel
+    /// owns open handles, so only the daemon can reclaim that memory. A
+    /// random-access workload that opens one handle per file and never closes it
+    /// would otherwise accumulate the window per file. On reclaim the reader
+    /// drops the window and the buffered chunk; the UFS reader itself is kept
+    /// (Curvine block locations are snapshotted at open). 0 disables the reaper.
+    #[client_cli(long = "reader-idle-ttl")]
+    pub reader_idle_timeout: DurationUnit,
+
     /// The following are some time types, which are initialized only after init is called.
     #[serde(skip_serializing, skip_deserializing)]
     pub attr_ttl: Duration,
@@ -290,6 +305,9 @@ pub struct FuseConf {
 
     #[serde(skip_serializing, skip_deserializing)]
     pub node_cache_ttl: Duration,
+
+    #[serde(skip_serializing, skip_deserializing)]
+    pub reader_idle_ttl: Duration,
 
     #[client_cli]
     pub list_limit: usize,
@@ -371,6 +389,7 @@ impl FuseConf {
         self.entry_ttl = self.entry_timeout.as_duration();
         self.negative_ttl = self.negative_timeout.as_duration();
         self.node_cache_ttl = self.node_cache_timeout.as_duration();
+        self.reader_idle_ttl = self.reader_idle_timeout.as_duration();
 
         // NOTE: `tasks_per_mnt == 0` means "follow io_threads". This is resolved
         // at the consumption point (FuseChannel::new via `effective_tasks_per_mnt`),
@@ -759,6 +778,7 @@ impl Default for FuseConf {
             enable_meta_cache: None,
             meta_cache_timeout: None,
             node_cache_timeout: DurationUnit::new(DurationUnit::HOUR),
+            reader_idle_timeout: DurationUnit::new(DurationUnit::MINUTE),
 
             direct_io: false,
             open_direct_on_stale: false,
@@ -775,6 +795,7 @@ impl Default for FuseConf {
             entry_ttl: Default::default(),
             negative_ttl: Default::default(),
             node_cache_ttl: Default::default(),
+            reader_idle_ttl: Default::default(),
 
             list_limit: 1000,
             enable_splice: false,
@@ -1389,6 +1410,8 @@ node_cache_timeout = "1h"
         assert_eq!(conf.entry_ttl, Duration::from_secs(2));
         assert_eq!(conf.effective_meta_cache_ttl(), Duration::from_secs(90));
         assert_eq!(conf.node_cache_ttl, Duration::from_secs(3600));
+        // Not set in the TOML above: the shipped default reaches the reaper.
+        assert_eq!(conf.reader_idle_ttl, Duration::from_secs(60));
     }
 
     #[test]
