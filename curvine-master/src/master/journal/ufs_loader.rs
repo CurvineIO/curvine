@@ -114,8 +114,9 @@ pub struct UfsLoader {
     /// earlier index to finish: index -> the marker that entry would publish.
     /// Bounded by the window policy (never planned past a persistent hole).
     completed: Arc<Mutex<BTreeMap<u64, (AppliedIndex, bool)>>>,
-    /// First index currently failing in the windowed path and since when, so
-    /// the stall gauge and its log fire once, exactly like `replay_one`.
+    /// Lowest index currently failing in the windowed path and since when, so
+    /// the stall gauge and its log fire once, exactly like `replay_one`. The
+    /// other failing indices of the window are counted and logged per attempt.
     failing_since: Arc<Mutex<Option<(u64, Instant)>>>,
 }
 
@@ -174,6 +175,48 @@ fn window_len(plans: &[EntryPlan], window: usize) -> usize {
     n
 }
 
+/// The window the replayer runs with: `0` is the historical sequential
+/// replayer, and nothing may build a window past
+/// [`JournalConf::MAX_UFS_REPLAY_WINDOW`].
+///
+/// `ClusterConf::validate` rejects an oversized value at load, but a
+/// `JournalConf` can also reach the loader without going through that pipeline
+/// (tests, embedded construction), so the ceiling is applied here too.
+fn replay_window(configured: usize) -> usize {
+    configured.clamp(1, JournalConf::MAX_UFS_REPLAY_WINDOW)
+}
+
+/// One applied window entry: the marker it would publish and whether it owed
+/// a UFS effect.
+type WindowSuccess = (AppliedIndex, bool);
+
+/// One entry that failed in a window: its index and the error of that attempt.
+type WindowFailure = (u64, String);
+
+/// Split one window's results into the successes to remember and the failures
+/// to report.
+///
+/// Every success is kept, including the ones behind a failure: re-applying
+/// them would redo their UFS effect on every retry. Every failure is kept too:
+/// the lowest index pins the watermark, but one window can fail on several
+/// entries at once and an operator has to see all of them.
+fn classify_window_results(
+    batch: &[Entry],
+    results: Vec<CommonResult<(AppliedIndex, bool)>>,
+) -> (BTreeMap<u64, WindowSuccess>, Vec<WindowFailure>) {
+    let mut successes = BTreeMap::new();
+    let mut failures = Vec::new();
+    for (entry, result) in batch.iter().zip(results) {
+        match result {
+            Ok(applied) => {
+                successes.insert(entry.index, applied);
+            }
+            Err(e) => failures.push((entry.index, e.to_string())),
+        }
+    }
+    (successes, failures)
+}
+
 /// Builds the transfer client the journal write-back dispatches through.
 ///
 /// A configured standalone `transfer.endpoints` is used as-is. Otherwise transfer
@@ -216,6 +259,16 @@ impl UfsLoader {
             }
         };
 
+        let window = replay_window(conf.ufs_replay_window);
+        if conf.ufs_replay_window > window {
+            warn!(
+                "journal.ufs_replay_window {} is above the ceiling {}; replaying with {}",
+                conf.ufs_replay_window,
+                JournalConf::MAX_UFS_REPLAY_WINDOW,
+                window
+            );
+        }
+
         Ok(Self {
             mount_manager,
             ufs_factory,
@@ -229,7 +282,7 @@ impl UfsLoader {
             fsm_state,
             retry_interval: Duration::from_secs(conf.retry_interval_secs),
             metrics: Master::get_metrics()?,
-            window: conf.ufs_replay_window.max(1),
+            window,
             completed: Arc::new(Mutex::new(BTreeMap::new())),
             failing_since: Arc::new(Mutex::new(None)),
         })
@@ -441,29 +494,13 @@ impl UfsLoader {
 
         let results =
             futures::future::join_all(batch.iter().map(|entry| self.apply_entry_ufs(entry))).await;
-
-        // Every success is remembered, including the ones behind a failure:
-        // re-applying them would redo their UFS effect on every retry.
-        let mut failure: Option<(u64, String)> = None;
-        for (entry, result) in batch.iter().zip(results) {
-            match result {
-                // Remember every success, including the ones behind a failure:
-                // re-applying them would redo their UFS effect on every retry.
-                Ok(applied) => {
-                    if let Ok(mut completed) = self.completed.lock() {
-                        completed.insert(entry.index, applied);
-                    }
-                }
-                Err(e) => {
-                    if failure.is_none() {
-                        failure = Some((entry.index, e.to_string()));
-                    }
-                }
-            }
+        let (successes, failures) = classify_window_results(&batch, results);
+        if let Ok(mut completed) = self.completed.lock() {
+            completed.extend(successes);
         }
 
         let advanced = self.advance_window(from);
-        if let Some((index, message)) = failure {
+        if let Some((index, _)) = failures.first() {
             // A demotion or a shutdown interrupts an in-flight export; that is
             // not a failing entry and must not be counted or slept on.
             if !self.is_leader.load(Ordering::Acquire) {
@@ -473,7 +510,17 @@ impl UfsLoader {
             if self.stopped.load(Ordering::Acquire) {
                 return false;
             }
-            self.note_window_failure(index, &message);
+            // Count and log every failed entry, not only the lowest: one
+            // window can fail on several entries at once, while only the
+            // lowest one pins the watermark and the stall gauge.
+            for (failed, message) in &failures {
+                self.note_replay_failure();
+                warn!(
+                    "ufs replay failed at index {}, retrying in {:?}: {}",
+                    failed, self.retry_interval, message
+                );
+            }
+            self.note_window_stall(*index);
             return self.sleep_or_stop().await;
         }
 
@@ -486,11 +533,13 @@ impl UfsLoader {
         true
     }
 
-    /// Count a failed windowed attempt and publish the stall after the same
-    /// window the sequential path uses, so `journal_ufs{stalled}` stays honest
-    /// when one entry pins compaction.
-    fn note_window_failure(&self, index: u64, message: &str) {
-        self.note_replay_failure();
+    /// Track the entry that pins the watermark in the windowed path and
+    /// publish the stall after the same window the sequential path uses, so
+    /// `journal_ufs{stalled}` stays honest when one entry pins compaction.
+    ///
+    /// Counting and the per-entry log line belong to the caller: a window can
+    /// fail on several entries at once.
+    fn note_window_stall(&self, index: u64) {
         let mut logged = false;
         if let Ok(mut failing) = self.failing_since.lock() {
             let since = match *failing {
@@ -509,11 +558,6 @@ impl UfsLoader {
                  ufs_replay_window={}; the UFS backlog cannot drain and journal \
                  compaction stays pinned at ufs_applied",
                 index, STALL_AFTER, self.window
-            );
-        } else {
-            warn!(
-                "ufs replay failed at index {} (window {}): {}, retrying in {:?}",
-                index, self.window, message, self.retry_interval
             );
         }
     }
@@ -1392,6 +1436,57 @@ mod tests {
 
     // The mount point maps to the mount's UFS path however that was spelled;
     // a directory below it never does.
+    #[test]
+    fn replay_window_clamps_to_the_sequential_floor_and_the_ceiling() {
+        // `0` keeps meaning the historical one-entry-per-cycle replayer, and a
+        // typo past the ceiling never reaches the join_all in cycle_windowed.
+        assert_eq!(replay_window(0), 1);
+        assert_eq!(replay_window(1), 1);
+        assert_eq!(replay_window(4), 4);
+        assert_eq!(
+            replay_window(JournalConf::MAX_UFS_REPLAY_WINDOW),
+            JournalConf::MAX_UFS_REPLAY_WINDOW
+        );
+        assert_eq!(replay_window(100_000), JournalConf::MAX_UFS_REPLAY_WINDOW);
+    }
+
+    #[test]
+    fn classify_window_results_keeps_every_failure() {
+        let entry = |index: u64| Entry {
+            index,
+            ..Default::default()
+        };
+        let applied = |index: u64| AppliedIndex {
+            index,
+            ..Default::default()
+        };
+        let batch = [entry(7), entry(8), entry(9)];
+        let failure = |message: &str| -> CommonResult<WindowSuccess> { err_box!(message) };
+
+        // A success behind two failures is still remembered (re-applying it
+        // would redo its UFS effect), and both failures survive classification:
+        // an operator has to see every poisoned entry of the window.
+        let (successes, failures) = classify_window_results(
+            &batch,
+            vec![
+                failure("export transfer failed"),
+                Ok((applied(8), true)),
+                failure("mkdir failed"),
+            ],
+        );
+
+        assert_eq!(
+            successes.keys().copied().collect::<Vec<_>>(),
+            vec![8],
+            "a success behind a failure must still be remembered"
+        );
+        assert_eq!(
+            failures.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            vec![7, 9],
+            "every failing index of the window must be reported, not only the first"
+        );
+    }
+
     #[test]
     fn only_the_mount_point_maps_to_the_ufs_mount_root() {
         for ufs in [

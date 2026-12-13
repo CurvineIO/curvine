@@ -60,7 +60,15 @@ only where it matters:
    why the effects below must be idempotent.
 
 Configuration: `[journal] ufs_replay_window` (default `1`). With `1` the
-scheduler degenerates to the current one-entry-per-cycle behaviour.
+scheduler degenerates to the current one-entry-per-cycle behaviour. The window
+is capped at `JournalConf::MAX_UFS_REPLAY_WINDOW` (64) and a larger value is
+rejected when the master loads its configuration: every unit of the window is
+one raft-log point read plus the decoded batch held until the window finishes,
+and an entry that owes an export holds a transfer submission until that export
+completes. The transfer engine runs at most `transfer.max_running_transfers`
+transfers at once (default 64), so a larger window cannot overlap more exports;
+it only queues them behind the running ones and multiplies the log reads and the
+batches of one cycle. `0` is replayed as `1`.
 
 Implemented in `journal/ufs_loader.rs`: `cycle_windowed`, `advance_window`,
 `apply_entry_ufs`, `EntryPlan`/`window_len` (pure, unit-tested), and a drained
@@ -110,7 +118,11 @@ Metrics: `ufs_replay_inflight`, `ufs_replay_window_blocked{reason=barrier|key|wi
 ## Failure and leadership
 
 - A failing index keeps the watermark pinned and is retried with backoff; its
-  neighbours finish, so the backlog drains around it.
+  neighbours finish, so the backlog drains around it. Every entry that failed in
+  the window is counted in `journal_ufs{failed}` and logged once per attempt
+  with its own error, not only the lowest index: one window can be poisoned on
+  several entries at once. `journal_ufs{stalled}` fires on the lowest failing
+  index, the one that gates `ufs_applied`.
 - Losing leadership abandons in-flight entries (their jobs may finish on the
   transfer service; the new leader's submit dedups onto the same job).
 - The `ufs_applied` watermark, the snapshot gap detection (`report_gap`) and
