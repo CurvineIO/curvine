@@ -115,7 +115,8 @@ pub struct FuseConf {
     /// instead, which the master allocates monotonically and never reuses, so a
     /// handle still names the same file after eviction or restart.
     ///
-    /// Off by default. Enable it only for a dedicated export mount: review the
+    /// Off by default. Export-mode mounts reject writes and namespace mutations.
+    /// Enable it only for a dedicated export mount: review the
     /// dataset, access policy and client allowlist before serving handles from
     /// it. See the export tasks in #782 for the FUSE rehydration work this
     /// profile still requires.
@@ -673,6 +674,9 @@ impl FuseConf {
             return err_box!(
                 "FUSE mount option 'rw' conflicts with fuse.readonly=true; remove 'rw' or disable fuse.readonly"
             );
+        }
+        if self.export_mode && opts.iter().any(|option| option == "rw") {
+            return err_box!("FUSE mount option 'rw' conflicts with fuse.export_mode=true");
         }
 
         Ok(())

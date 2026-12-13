@@ -45,6 +45,8 @@ use log::{debug, error, info, warn};
 use std::borrow::Cow;
 use std::sync::Arc;
 
+const READONLY_EXPORT_STATE_VERSION: u64 = 3;
+
 #[derive(Clone, Copy)]
 struct ProbeSnapshot {
     child: Option<u64>,
@@ -556,6 +558,10 @@ impl NodeState {
 
         if mode != OpenFlags::WRONLY && mode != OpenFlags::RDWR {
             return err_fuse!(libc::EINVAL, "Invalid access mode: {:?}", mode);
+        }
+
+        if self.conf.export_mode {
+            return Err(FsError::read_only(path.full_path()).into());
         }
 
         // Resolve inode once so the writer-map key always equals the handle ino.
@@ -1616,9 +1622,13 @@ impl NodeState {
         }
 
         writer.write_all(STATE_FILE_MAGIC)?;
-        // Version 2 identifies snapshots created with backend-derived node IDs.
-        // Ordinary snapshots retain version 1 for compatibility with hot reload.
-        let version = STATE_FILE_VERSION + u64::from(self.conf.export_mode);
+        // Version 3 identifies read-only export snapshots. Version 2 could
+        // contain writers, so it cannot be restored into the read-only profile.
+        let version = if self.conf.export_mode {
+            READONLY_EXPORT_STATE_VERSION
+        } else {
+            STATE_FILE_VERSION
+        };
         writer.write_len(version)?;
 
         {
@@ -1765,7 +1775,11 @@ impl NodeState {
         }
 
         let version: u64 = reader.read_len()?;
-        let expected_version = STATE_FILE_VERSION + u64::from(self.conf.export_mode);
+        let expected_version = if self.conf.export_mode {
+            READONLY_EXPORT_STATE_VERSION
+        } else {
+            STATE_FILE_VERSION
+        };
         if version != expected_version {
             return err_box!(
                 "unsupported version: expected {}, got {}",
@@ -3329,6 +3343,28 @@ mod test {
         });
     }
 
+    #[test]
+    fn export_mode_rejects_writer_before_backend_open() {
+        use curvine_model::{CreateFileOptsBuilder, OpenFlags};
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            let path = Path::from_str("/data/file").unwrap();
+            let opts = CreateFileOptsBuilder::with_conf(state.client_conf()).build();
+            let error = match state
+                .new_handle(Some(42), &path, OpenFlags::new(libc::O_WRONLY as u32), opts)
+                .await
+            {
+                Ok(_) => panic!("export mode accepted a writer"),
+                Err(error) => error,
+            };
+            assert_eq!(error.errno(), libc::EROFS);
+            assert!(state.find_writer(42).await.is_none());
+        });
+    }
+
     /// A node id the daemon invents would name whatever file holds it after the
     /// next eviction or restart, and the kernel cannot tell the reuse apart
     /// (generations are always zero here). Export mode must refuse, while the
@@ -3481,6 +3517,25 @@ mod test {
             let mut reader = StateReader::new(&state_path).unwrap();
             let err = export_state.restore(&mut reader).await.unwrap_err();
             assert_eq!(err.errno(), libc::EIO);
+            let _ = std::fs::remove_file(&state_path);
+        });
+    }
+
+    #[test]
+    fn export_mode_rejects_snapshot_that_may_contain_writers() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            let state_path = Utils::temp_file();
+            let _ = std::fs::remove_file(&state_path);
+            let mut writer = StateWriter::new(&state_path).unwrap();
+            writer.write_all(crate::STATE_FILE_MAGIC).unwrap();
+            writer.write_len(2).unwrap();
+            writer.flush().unwrap();
+            drop(writer);
+            let mut reader = StateReader::new(&state_path).unwrap();
+            assert!(state.restore(&mut reader).await.is_err());
             let _ = std::fs::remove_file(&state_path);
         });
     }

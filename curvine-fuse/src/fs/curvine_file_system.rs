@@ -267,7 +267,7 @@ impl CurvineFileSystem {
     }
 
     fn ensure_writable_path(&self, path: &Path) -> FuseResult<()> {
-        if self.conf.readonly {
+        if self.conf.readonly || self.conf.export_mode {
             return Err(FsError::read_only(path.full_path()).into());
         }
         Ok(())
@@ -2650,6 +2650,24 @@ mod tests {
     };
     use curvine_config::FuseConf;
     use curvine_model::{FileAllocMode, FileStatus, FileType, INTERNAL_CTIME_XATTR};
+
+    #[test]
+    fn export_mode_rejects_namespace_mutations() {
+        use super::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::Path;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let mut conf = ClusterConf::default();
+        conf.fuse.export_mode = true;
+        let fs = CurvineFileSystem::new(conf, Arc::new(AsyncRuntime::single())).unwrap();
+        let path = Path::from_str("/data/file").unwrap();
+        assert_eq!(
+            fs.ensure_writable_path(&path).unwrap_err().errno(),
+            libc::EROFS
+        );
+    }
 
     /// Build a minimal `fuse_in_header` for permission-check tests. Only uid/gid/pid
     /// matter for the checks under test; other fields are zeroed.
