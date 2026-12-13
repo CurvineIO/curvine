@@ -3612,6 +3612,124 @@ mod test {
         });
     }
 
+    /// The object-store arm of RELEASE publishes the length the writer made
+    /// durable, which is what makes the first stat after close report the real
+    /// size (#2881). A flipped `writer_is_ufs()` gate, or a `wrote` that never
+    /// turns true, leaves the old length in place with every other test green.
+    #[test]
+    fn release_publishes_a_ufs_writer_length() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut dir = state.dir_write();
+                let mut status = FileStatus::with_name(303, "ufs.bin".to_string(), false);
+                status.len = 7;
+                dir.lookup(FUSE_ROOT_ID, "ufs.bin", status, true)
+                    .unwrap()
+                    .ino
+            };
+
+            let local_path = Utils::temp_file();
+            let path = Path::from_str(format!("file://{}", local_path)).unwrap();
+            let local_writer = LocalWriter::new(&path, 4096).unwrap();
+            let status = local_writer.status().clone();
+            let fuse_writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(local_writer),
+            ));
+            assert!(fuse_writer.is_ufs(), "a file:// path is an object store");
+            state
+                .writers
+                .insert::<FuseError>(ino, fuse_writer.clone())
+                .await
+                .unwrap();
+            let handle = state
+                .insert_handle_with_writer(ino, None, Some(fuse_writer.clone()), status)
+                .await;
+            fuse_writer
+                .write(0, Bytes::from_static(b"bytes"), None)
+                .await
+                .unwrap();
+
+            let (_, result, written) = state.release_handle(ino, handle.fh()).await.unwrap();
+            assert!(result.is_ok(), "writer complete must succeed: {:?}", result);
+            let (len, mtime) = written.expect("an object-store writer publishes its length");
+            assert_eq!(len, 5, "a UFS write replaces the whole object");
+
+            let dir = state.dir_read();
+            let inode = dir.get_inode(ino, None).expect("the inode stays cached");
+            assert_eq!(inode.status.len, 5, "the committed length wins");
+            assert!(inode.status.is_complete);
+            assert_eq!(inode.status.mtime, mtime);
+            assert!(
+                inode.published_pending,
+                "lookups stay cached until the object is published"
+            );
+            let _ = std::fs::remove_file(&local_path);
+        });
+    }
+
+    /// A stat of a file whose object-store writer has not written yet must report
+    /// the inode's size and mtime: the deferred writer still carries the
+    /// placeholder status (length 0, mtime 0), and applying its mtime would move
+    /// an open-but-unwritten file to 1970.
+    #[test]
+    fn getattr_ignores_an_unwritten_ufs_writer_times() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let local_path = Utils::temp_file();
+            let path = Path::from_str(format!("file://{}", local_path)).unwrap();
+            let local_writer = LocalWriter::new(&path, 4096).unwrap();
+            let fuse_writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(local_writer),
+            ));
+            let ino = 42;
+            state
+                .writers
+                .insert::<FuseError>(ino, fuse_writer.clone())
+                .await
+                .unwrap();
+
+            let mut inode_status = FileStatus::with_name(ino as i64, "f".to_string(), false);
+            inode_status.len = 7;
+            inode_status.mtime = 1_700_000_000_000;
+
+            let mut attr = crate::FuseUtils::status_to_attr(&state.conf, &inode_status).unwrap();
+            state.update_writer_len(&mut attr).await;
+            assert_eq!(attr.size, 7, "an unwritten open keeps the length");
+            assert_eq!(attr.mtime, 1_700_000_000, "and the mtime");
+
+            fuse_writer
+                .write(0, Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+            // The flush is queued behind the write, so the writer's counters have
+            // absorbed it when it returns.
+            fuse_writer.flush(None).await.unwrap();
+            let mut attr = crate::FuseUtils::status_to_attr(&state.conf, &inode_status).unwrap();
+            state.update_writer_len(&mut attr).await;
+            let written_mtime = fuse_writer.mtime();
+            assert!(written_mtime > inode_status.mtime);
+            assert_eq!(attr.mtime as i64, written_mtime / 1000);
+            let _ = std::fs::remove_file(&local_path);
+        });
+    }
+
     /// An O_RDWR open whose reader fails after the writer reference was taken
     /// must give that reference back; otherwise the writer never completes.
     #[test]
