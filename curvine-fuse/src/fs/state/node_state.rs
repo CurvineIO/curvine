@@ -557,7 +557,23 @@ impl NodeState {
     }
 
     pub async fn new_reader(&self, path: &Path) -> FuseResult<FuseReader> {
-        let reader = self.fs.open(path).await?;
+        self.new_reader_for(None, path).await
+    }
+
+    /// Opens a reader for `path`. In the export profile a known `ino` is the
+    /// backend inode id, so the open is pinned to it: the master returns that
+    /// inode's blocks or the stale verdict, never the blocks of whatever
+    /// replaced it at the path since the node was resolved.
+    pub async fn new_reader_for(&self, ino: Option<u64>, path: &Path) -> FuseResult<FuseReader> {
+        let reader = match ino {
+            Some(ino) if self.conf.export_mode => {
+                let Ok(inode_id) = i64::try_from(ino) else {
+                    return err_fuse!(libc::ESTALE, "node {} is not a backend inode id", ino);
+                };
+                self.fs.open_by_id(path, inode_id).await?
+            }
+            _ => self.fs.open(path).await?,
+        };
         let reader = FuseReader::new(&self.conf, self.fs.clone_runtime(), reader);
         Ok(reader)
     }
@@ -580,7 +596,7 @@ impl NodeState {
 
         // Read-only: only a reader, no writer to register in the writers map.
         if mode == OpenFlags::RDONLY {
-            let reader = self.new_reader(path).await?;
+            let reader = self.new_reader_for(ino, path).await?;
             let mut status = reader.status().clone();
             let ino = match ino {
                 Some(ino) => ino,
@@ -4109,6 +4125,23 @@ mod test {
             let error = state
                 .pin_export_root(&export_dir("export", 11))
                 .unwrap_err();
+            assert_eq!(error.errno(), libc::ESTALE);
+        });
+    }
+
+    /// A node id that cannot be a backend inode id is never sent to the master
+    /// as one: the open fails with the stale verdict before any RPC.
+    #[test]
+    fn export_reader_open_refuses_a_node_that_is_not_a_backend_inode() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, _) = export_state(&rt, || Ok(export_chain()));
+            let path = Path::from_str("/a/b/leaf.bin").unwrap();
+
+            let error = match state.new_reader_for(Some(u64::MAX), &path).await {
+                Ok(_) => panic!("opened a reader for a node that is not a backend inode"),
+                Err(error) => error,
+            };
             assert_eq!(error.errno(), libc::ESTALE);
         });
     }

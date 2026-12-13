@@ -1011,6 +1011,32 @@ impl UnifiedFileSystem {
         Ok(())
     }
 
+    /// Opens `path` for reading, pinned to the inode a file handle named.
+    ///
+    /// A path inside a mount can be served by the under-filesystem, which has
+    /// no inode to pin, so it keeps the ordinary open and the caller's identity
+    /// check on the returned status.
+    pub async fn open_by_id(&self, path: &Path, inode_id: i64) -> FsResult<UnifiedReader> {
+        if self.get_mount(path, RpcCode::OpenFile).await?.is_some() {
+            return self.open(path).await;
+        }
+
+        let time = TimeSpent::new();
+        let res = async {
+            let reader = UnifiedReader::Cv(self.cv.open_by_id(path, inode_id).await?);
+            if reader.status().is_expired() {
+                err_ext!(FsError::file_expired(path.path()))
+            } else {
+                Ok(reader)
+            }
+        }
+        .await;
+
+        let used_us = time.used_us();
+        self.op_metric("Open", used_us);
+        self.audit("Open:R", path.path(), "", res, used_us)
+    }
+
     pub async fn open_for_write(&self, path: &Path) -> FsResult<UnifiedWriter> {
         let opts = self.cv().create_opts_builder().create_parent(true).build();
         let flags = OpenFlags::new_write_only().set_create(true);
