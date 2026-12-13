@@ -368,6 +368,144 @@ impl DirTree {
         Ok(status.clone())
     }
 
+    /// Check a master-proven export chain before it touches the tree.
+    ///
+    /// `chain[0]` is the export root, which already lives at `FUSE_ROOT_ID`; every
+    /// later element becomes a node named by its backend id. A malformed chain is
+    /// refused here so [`Self::graft_export_chain`] cannot fail halfway through.
+    fn validate_export_chain(&self, chain: &[FileStatus]) -> FuseResult<()> {
+        if !self.conf.export_mode {
+            return err_fuse!(libc::EINVAL, "export chains require the export profile");
+        }
+        if chain.len() < 2 {
+            return err_fuse!(
+                libc::EIO,
+                "export chain of {} entries names no node",
+                chain.len()
+            );
+        }
+        if chain.len() > FUSE_PATH_MAX_DEPTH {
+            return err_fuse!(libc::ENAMETOOLONG, "export chain is too deep");
+        }
+        if !chain[0].is_dir {
+            return err_fuse!(libc::EIO, "export root {} is not a directory", chain[0].id);
+        }
+
+        let mut seen = std::collections::HashSet::with_capacity(chain.len());
+        seen.insert(chain[0].id);
+        for (idx, status) in chain.iter().enumerate().skip(1) {
+            Self::validate_backend_id(status.id)?;
+            if status.id <= FUSE_ROOT_ID as i64 || status.id as u64 == FUSE_UNKNOWN_INO {
+                return err_fuse!(
+                    libc::EIO,
+                    "export chain carries the reserved backend id {}",
+                    status.id
+                );
+            }
+            if !seen.insert(status.id) {
+                return err_fuse!(libc::EIO, "export chain repeats backend id {}", status.id);
+            }
+            let name = status.name.as_str();
+            if name.is_empty()
+                || name == FUSE_CURRENT_DIR
+                || name == FUSE_PARENT_DIR
+                || name.contains(FUSE_PATH_SEPARATOR)
+            {
+                return err_fuse!(libc::EIO, "export chain carries the name {:?}", name);
+            }
+            if idx + 1 < chain.len() && !status.is_dir {
+                return err_fuse!(
+                    libc::ENOTDIR,
+                    "export chain walks through the non-directory {}",
+                    status.id
+                );
+            }
+            if let Some(cached) = self.inodes.get(&(status.id as u64)) {
+                if cached.status.is_dir != status.is_dir {
+                    return err_fuse!(libc::EIO, "backend identity changed for node {}", status.id);
+                }
+                if cached.is_deleted() {
+                    return err_fuse!(
+                        libc::ENOENT,
+                        "inode {} marked for deletion, suppress lookup revive",
+                        status.id
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop the dentry `(parent, name) -> ino`, the way a rename-over or an
+    /// unlink does: the node survives under its own id until the kernel forgets
+    /// it, but it no longer answers to a name.
+    fn detach_dentry(&mut self, parent: u64, name: &str, ino: u64) {
+        if let Some(dir) = self.inodes.get_mut(&parent).and_then(|n| n.dir.as_mut()) {
+            dir.remove_child(name);
+        }
+        let reclaim = match self.inodes.get_mut(&ino) {
+            Some(inode) => {
+                inode.sub_ref(1);
+                inode.sub_link(1);
+                inode.should_unref() && inode.dir.as_ref().is_none_or(|d| d.children.is_empty())
+            }
+            None => false,
+        };
+        if reclaim {
+            self.remove_inode(ino);
+        }
+    }
+
+    /// Rebuild the cached ancestry of a node the daemon no longer holds, from a
+    /// chain the master proved live (export profile, #782).
+    ///
+    /// The kernel decodes a cold file handle with `LOOKUP(nodeid, ".")`; the
+    /// nodeid is the backend inode id, so the node can be named again without
+    /// inventing any identity. `chain` runs from the export root down to the
+    /// requested node. No node takes a kernel lookup reference: the kernel has
+    /// not been told about any of them yet, and the lookup that follows takes
+    /// its own reference through the ordinary path. A dentry that disagrees with
+    /// the chain is stale by construction (the master is the authority) and is
+    /// detached rather than reused under another identity.
+    ///
+    /// The chain is validated in full before the first mutation, so a refused
+    /// chain leaves the tree untouched.
+    pub fn graft_export_chain(&mut self, chain: &[FileStatus]) -> FuseResult<()> {
+        self.validate_export_chain(chain)?;
+
+        let mut parent = FUSE_ROOT_ID;
+        for status in &chain[1..] {
+            let ino = status.id as u64;
+            let name = status.name.as_str();
+
+            if let Some(occupant) = self.get_ino(parent, Some(name)).filter(|o| *o != ino) {
+                self.detach_dentry(parent, name, occupant);
+            }
+
+            let linked = self.get_ino(parent, Some(name)) == Some(ino);
+            match self.inodes.get_mut(&ino) {
+                Some(inode) => {
+                    inode.update_status(status.clone());
+                    inode.parent = parent;
+                    inode.name = name.to_owned();
+                    if !linked {
+                        inode.add_ref(1);
+                    }
+                }
+                None => {
+                    self.inodes.insert(
+                        ino,
+                        Inode::with_status(ino, parent, name, status.clone(), 0),
+                    );
+                }
+            }
+            self.get_dir_mut_check(parent)?
+                .add_child(name.to_owned(), ino);
+            parent = ino;
+        }
+        Ok(())
+    }
+
     pub fn unlink(
         &mut self,
         parent: u64,
@@ -954,6 +1092,163 @@ impl DirTree {
 impl Default for DirTree {
     fn default() -> Self {
         Self::new(FuseConf::default())
+    }
+}
+
+#[cfg(test)]
+mod graft_tests {
+    use super::DirTree;
+    use crate::FUSE_ROOT_ID;
+    use curvine_config::FuseConf;
+    use curvine_model::FileStatus;
+
+    fn export_tree() -> DirTree {
+        DirTree::new(FuseConf {
+            export_mode: true,
+            ..Default::default()
+        })
+    }
+
+    fn dir(name: &str, id: i64) -> FileStatus {
+        FileStatus::with_name(id, name.to_string(), true)
+    }
+
+    fn file(name: &str, id: i64) -> FileStatus {
+        FileStatus::with_name(id, name.to_string(), false)
+    }
+
+    /// Export root 10 holds `a/b/leaf.bin`.
+    fn deep_chain() -> Vec<FileStatus> {
+        vec![
+            dir("export", 10),
+            dir("a", 20),
+            dir("b", 30),
+            file("leaf.bin", 40),
+        ]
+    }
+
+    #[test]
+    fn graft_names_every_node_by_its_backend_id() {
+        let mut tree = export_tree();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+
+        for (parent, name, ino) in [(FUSE_ROOT_ID, "a", 20), (20, "b", 30), (30, "leaf.bin", 40)] {
+            assert_eq!(tree.get_ino(parent, Some(name)), Some(ino), "{name}");
+        }
+        assert_eq!(tree.get_path(40).unwrap().path(), "/a/b/leaf.bin");
+    }
+
+    #[test]
+    fn graft_takes_no_kernel_reference() {
+        let mut tree = export_tree();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+
+        for ino in [20, 30, 40] {
+            assert_eq!(
+                tree.get_inode(ino, None).unwrap().n_lookup(),
+                0,
+                "ino {ino}"
+            );
+        }
+    }
+
+    #[test]
+    fn graft_is_idempotent() {
+        let mut tree = export_tree();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+        let before = tree.inode_lens();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+
+        assert_eq!(tree.inode_lens(), before);
+        for ino in [20, 30, 40] {
+            assert_eq!(tree.get_inode(ino, None).unwrap().ref_ctr, 1, "ino {ino}");
+        }
+    }
+
+    #[test]
+    fn grafted_nodes_are_released_by_ttl_eviction() {
+        let mut tree = export_tree();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+        // The ordinary lookup that follows takes the kernel reference, and the
+        // kernel's FORGET drops it again.
+        tree.get_inode(40, None).unwrap().add_lookup(1);
+        tree.forget(40, 1).unwrap();
+        for ino in [20, 30, 40] {
+            tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+        }
+
+        // A directory leaves only after its children, one level per sweep.
+        for _ in 0..3 {
+            let candidates = tree.evict_candidates(|_| false);
+            tree.evict(&candidates, |_| false);
+        }
+        assert_eq!(tree.inode_lens(), 1);
+    }
+
+    #[test]
+    fn graft_detaches_a_dentry_the_master_says_is_stale() {
+        let mut tree = export_tree();
+        tree.lookup(FUSE_ROOT_ID, "a", dir("a", 99), true).unwrap();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("a")), Some(20));
+        // The replaced directory survives under its own id while the kernel
+        // still holds it, but no name reaches it any more.
+        let old = tree.get_inode(99, None).unwrap();
+        assert_eq!(old.n_lookup(), 1);
+        assert!(old.is_unlinked());
+    }
+
+    #[test]
+    fn graft_repoints_a_node_that_moved() {
+        let mut tree = export_tree();
+        tree.lookup(FUSE_ROOT_ID, "old", dir("old", 30), true)
+            .unwrap();
+        tree.graft_export_chain(&deep_chain()).unwrap();
+
+        let moved = tree.get_inode(30, None).unwrap();
+        assert_eq!((moved.parent, moved.name.as_str()), (20, "b"));
+        assert_eq!(tree.get_path(40).unwrap().path(), "/a/b/leaf.bin");
+        assert_eq!(moved.ref_ctr, 2, "one count per dentry that names it");
+    }
+
+    #[test]
+    fn refused_chain_leaves_the_tree_untouched() {
+        let mut tree = export_tree();
+        let before = tree.inode_lens();
+
+        let mut repeated = deep_chain();
+        repeated[3] = file("leaf.bin", 20);
+        let mut reserved = deep_chain();
+        reserved[2] = dir("b", FUSE_ROOT_ID as i64);
+        let mut dotted = deep_chain();
+        dotted[1] = dir("..", 20);
+        let mut through_file = deep_chain();
+        through_file[2] = file("b", 30);
+        let mut negative = deep_chain();
+        negative[3] = file("leaf.bin", -4);
+
+        for chain in [repeated, reserved, dotted, through_file, negative] {
+            assert!(tree.graft_export_chain(&chain).is_err());
+            assert_eq!(tree.inode_lens(), before);
+        }
+        assert!(tree.graft_export_chain(&deep_chain()[..1]).is_err());
+        assert!(tree.graft_export_chain(&[]).is_err());
+    }
+
+    #[test]
+    fn graft_refuses_a_cached_node_of_another_type() {
+        let mut tree = export_tree();
+        tree.lookup(FUSE_ROOT_ID, "other", file("other", 30), true)
+            .unwrap();
+        assert!(tree.graft_export_chain(&deep_chain()).is_err());
+        assert!(tree.get_inode(20, None).is_none());
+    }
+
+    #[test]
+    fn graft_requires_the_export_profile() {
+        let mut tree = DirTree::new(FuseConf::default());
+        assert!(tree.graft_export_chain(&deep_chain()).is_err());
     }
 }
 
