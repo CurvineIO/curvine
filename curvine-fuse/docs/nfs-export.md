@@ -181,6 +181,13 @@ leader. That is the cost of the guarantee, not an implementation accident, and i
 is paid once per cold open: the 250 ms cache in front of the resolver keeps a hot
 repeat free, and the qualification run reports 4 RPCs for 5 handle opens.
 
+The resolve and the block-location RPC repeat the liveness proof rather than
+share it. They arrive as separate requests, so the second could only reuse the
+first's answer by trusting a path the caller hands back, which is exactly the
+redirect that pinning the read exists to refuse: the by-id lookup re-walks the
+chain under its own read lock and compares it against the pinned id, and falls
+back to the caller's path only to accept a surviving hard link.
+
 The two walks cannot be folded into one. They answer inverse questions — the
 scope walk goes path → inode to prove the *export root* is still the pinned one,
 the chain walk goes inode → path to prove the *file's edges* are still live — and
