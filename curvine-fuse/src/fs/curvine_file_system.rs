@@ -2816,6 +2816,7 @@ mod tests {
     /// target itself before it can rehydrate anything, so a readable file
     /// without an execute bit is unrecoverable for every caller, owner included
     /// (#782 T0). The check belongs on the resolved object once `.` rehydrates.
+    #[cfg(target_os = "linux")]
     #[test]
     fn export_dot_lookup_on_a_readable_file_is_denied_by_the_execute_gate() {
         use super::CurvineFileSystem;
@@ -2878,7 +2879,9 @@ mod tests {
 
         let rt = Arc::new(AsyncRuntime::single());
         rt.block_on(async {
-            let fs = CurvineFileSystem::new(export_permission_conf(), rt.clone()).unwrap();
+            let mut conf = export_permission_conf();
+            conf.fuse.negative_ttl = std::time::Duration::from_secs(1);
+            let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
             let mut status = FileStatus::with_name(2, "gone.log".to_string(), false);
             status.path = "/gone.log".to_string();
             status.mode = 0o755;
@@ -2907,6 +2910,21 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(err.errno(), libc::ENOENT);
+
+            // Root bypasses the permission gate, exposing the negative entry
+            // returned by fs_lookup for the same forgotten node.
+            let root_header = hdr_for(ino, 0, 0);
+            let entry = FileSystem::lookup(
+                &fs,
+                Lookup {
+                    header: &root_header,
+                    name: OsStr::new(crate::FUSE_CURRENT_DIR),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(entry.nodeid, 0);
+            assert_eq!(entry.entry_valid, 1);
         });
     }
 
