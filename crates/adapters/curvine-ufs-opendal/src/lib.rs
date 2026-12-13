@@ -609,6 +609,9 @@ struct WriterFailure {
 impl OpendalWriter {
     /// Run the object work the open deferred, once.
     async fn ensure_created(&mut self) -> FsResult<()> {
+        // No restore on failure: a failed create marks this writer `failed`, and
+        // `check_not_failed` rejects every later call, so the plan cannot be run
+        // a second time.
         let plan = std::mem::replace(&mut self.plan, CreatePlan::None);
         let res = apply_create_plan(
             &self.operator,
@@ -619,12 +622,6 @@ impl OpendalWriter {
             plan,
         )
         .await;
-        if res.is_err() {
-            // Sticky like every other failure of this writer: a retried
-            // `complete` must retry the create rather than report success with
-            // no object.
-            self.plan = plan;
-        }
         self.record_failure(res).await
     }
 
