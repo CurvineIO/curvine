@@ -113,8 +113,8 @@ need_tools() {
 
 write_conf() { # write_conf <path> <export_mode>
     cat > "$1" <<EOF
-format_master = false
-format_worker = false
+format_master = true
+format_worker = true
 
 [master]
 meta_dir = "$BASE_DIR/meta"
@@ -122,7 +122,7 @@ log = { level = "info", log_dir = "$BASE_DIR/logs", file_name = "master.log" }
 
 [journal]
 journal_addrs = [
-    {id = 1, hostname = "localhost", port = 8996}
+    {id = 1, hostname = "127.0.0.1", port = 8996}
 ]
 journal_dir = "$BASE_DIR/journal"
 
@@ -149,10 +149,16 @@ file_name = "curvine.log"
 EOF
 }
 
+port_open() { # port_open <port>
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0
+    (exec 3<>"/dev/tcp/localhost/$1") 2>/dev/null && return 0
+    return 1
+}
+
 wait_port() { # wait_port <port> <seconds>
     local i
     for i in $(seq 1 $(($2 * 2))); do
-        ss -ltn 2>/dev/null | grep -q ":$1 " && return 0
+        port_open "$1" && return 0
         sleep 0.5
     done
     return 1
@@ -173,19 +179,46 @@ wait_allocatable() { # wait_allocatable <dir> <seconds>
     return 1
 }
 
+# Launch detached when setsid exists (a CI step kills the process group), plain
+# otherwise. Exported hostnames would override the config, so clear them.
+launch() { # launch <log> <binary-args...>
+    local log=$1
+    shift
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$@" >"$log" 2>&1 < /dev/null &
+    else
+        "$@" >"$log" 2>&1 < /dev/null &
+    fi
+}
+
+dump_log() { # dump_log <label> <file>
+    echo "[nfs-export] $1 did not start; last lines of $2:" >&2
+    tail -20 "$2" 2>/dev/null >&2 || echo "(no output)" >&2
+}
+
 start_cluster() {
-    setsid "$BIN_DIR/curvine-server" --service master --conf "$CONF" \
-        >"$BASE_DIR/logs/master.out" 2>&1 < /dev/null &
-    wait_port 8995 30 || return 1
-    setsid "$BIN_DIR/curvine-server" --service worker --conf "$CONF" \
-        >"$BASE_DIR/logs/worker.out" 2>&1 < /dev/null &
-    wait_port 8997 30 || return 1
+    # The server resolves its own hostname from these and requires it to appear in
+    # journal_addrs; an inherited value from the image would abort startup.
+    export CURVINE_MASTER_HOSTNAME=127.0.0.1
+    export CURVINE_WORKER_HOSTNAME=127.0.0.1
+    launch "$BASE_DIR/logs/master.out" \
+        "$BIN_DIR/curvine-server" --service master --conf "$CONF"
+    if ! wait_port 8995 45; then
+        dump_log master "$BASE_DIR/logs/master.out"
+        return 1
+    fi
+    launch "$BASE_DIR/logs/worker.out" \
+        "$BIN_DIR/curvine-server" --service worker --conf "$CONF"
+    if ! wait_port 8997 45; then
+        dump_log worker "$BASE_DIR/logs/worker.out"
+        return 1
+    fi
     sleep 3
 }
 
 mount_fuse() { # mount_fuse <conf> <path>
-    setsid "$BIN_DIR/curvine-fuse" --conf "$1" --mnt-path "$2" \
-        >"$BASE_DIR/logs/fuse-$(basename "$2").out" 2>&1 < /dev/null &
+    launch "$BASE_DIR/logs/fuse-$(basename "$2").out" \
+        "$BIN_DIR/curvine-fuse" --conf "$1" --mnt-path "$2"
     local i
     for i in $(seq 1 60); do
         mountpoint -q "$2" && return 0
