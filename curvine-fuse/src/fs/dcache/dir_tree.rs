@@ -483,6 +483,14 @@ impl DirTree {
             }
 
             let linked = self.get_ino(parent, Some(name)) == Some(ino);
+            // The dentry this inode is currently known by, when the chain says
+            // it lives somewhere else now: a rename drops that name.
+            let moved_from = match self.inodes.get(&ino) {
+                Some(inode) if inode.parent != parent || inode.name != name => {
+                    Some((inode.parent, inode.name.clone()))
+                }
+                _ => None,
+            };
             match self.inodes.get_mut(&ino) {
                 Some(inode) => {
                     inode.update_status(status.clone());
@@ -497,6 +505,25 @@ impl DirTree {
                         ino,
                         Inode::with_status(ino, parent, name, status.clone(), 0),
                     );
+                }
+            }
+            // A rename does not keep the moved-from name (`DirTree::rename`
+            // drops it), so the graft must drop it too. Leaving it behind keeps
+            // serving a name the master no longer resolves, and once that name
+            // is reused the stale entry fails every lookup with EIO. Only the
+            // name goes away: the link itself did not, so `nlink` is untouched.
+            if let Some((old_parent, old_name)) = moved_from {
+                if self.get_ino(old_parent, Some(&old_name)) == Some(ino) {
+                    if let Some(dir) = self
+                        .inodes
+                        .get_mut(&old_parent)
+                        .and_then(|node| node.dir.as_mut())
+                    {
+                        dir.remove_child(&old_name);
+                    }
+                    if let Some(inode) = self.inodes.get_mut(&ino) {
+                        inode.sub_ref(1);
+                    }
                 }
             }
             self.get_dir_mut_check(parent)?
@@ -1209,7 +1236,10 @@ mod graft_tests {
         let moved = tree.get_inode(30, None).unwrap();
         assert_eq!((moved.parent, moved.name.as_str()), (20, "b"));
         assert_eq!(tree.get_path(40).unwrap().path(), "/a/b/leaf.bin");
-        assert_eq!(moved.ref_ctr, 2, "one count per dentry that names it");
+        // The moved-from name is gone: a rename drops it rather than keeping a
+        // second dentry, so the daemon cannot keep answering `/old`.
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("old")), None);
+        assert_eq!(moved.ref_ctr, 1, "one count: the dentry at the new name");
     }
 
     #[test]
