@@ -1,7 +1,18 @@
 # Ordered-parallel UFS replay
 
-Status: draft for review. No code yet; this document proposes the design and the
-invariants an implementation must keep.
+Status: implemented behind `[journal] ufs_replay_window` (default `1`, the
+existing one-entry-per-cycle behaviour). This document holds the design and the
+invariants the implementation keeps.
+
+Implemented: the contiguous-prefix watermark with one marker per contiguous
+run, the per-key window cut, rename/delete/`ReleaseWriter` as barriers that run
+alone, remembered successes behind a failure, the stall gauge for a pinned
+entry, and the no-marker rule for runs without UFS effects.
+
+Not yet implemented (deliberately, so the first change stays reviewable): the
+window is one batch applied with `join_all`, not a sliding pool, so one slow
+export holds its batch; there are no `ufs_replay_*` metrics; and there is no
+integration test that measures two exports actually overlapping.
 
 See #960 (replay blocks apply), #2834 and #2841 (a stuck entry pins compaction;
 operator skip), #2838 (stale delete/rename), #2938 (owed range across terms).
@@ -51,6 +62,11 @@ only where it matters:
 Configuration: `[journal] ufs_replay_window` (default `1`). With `1` the
 scheduler degenerates to the current one-entry-per-cycle behaviour.
 
+Implemented in `journal/ufs_loader.rs`: `cycle_windowed`, `advance_window`,
+`apply_entry_ufs`, `EntryPlan`/`window_len` (pure, unit-tested), and a drained
+windowed path for tests. The sequential `cycle()` is untouched, so `window = 1`
+runs the historical code.
+
 ## Idempotency audit (required before the window is enabled)
 
 A redo after a crash, or a replay by a new leader, must be harmless:
@@ -59,9 +75,9 @@ A redo after a crash, or a replay by a new leader, must be harmless:
 | --- | --- | --- |
 | `Mkdir` | create prefix / marker object | `if-not-exists`: idempotent |
 | `CompleteFile` | submit export job, wait | copy overwrites the same key: idempotent; the job request id derives from `(source, target)`, so a retry lands on the same job |
-| `Rename` | copy src->dst, delete src | must be written as "if src exists, copy; after copy succeeds, delete src": re-entrant |
+| `Rename` | native rename when the store has one; otherwise delete src, then export dst from Curvine | re-entrant: a redo whose src is already gone exports dst instead. The data is still in Curvine, so a crash between the two steps loses nothing |
 | `Delete` | remove key / prefix | deleting an absent key succeeds: idempotent |
-| `ReleaseWriter` | flush/complete pending object work | must be classified at implementation time: barrier if it can overlap a `CompleteFile` on the same key |
+| `ReleaseWriter` | flush/complete pending object work | conservative barrier: it can overlap a `CompleteFile` on the same key |
 
 If an op cannot be made idempotent, it stays a barrier and keeps the watermark
 semantics of today.
@@ -102,13 +118,22 @@ Metrics: `ufs_replay_inflight`, `ufs_replay_window_blocked{reason=barrier|key|wi
 
 ## Tests
 
-- Planner unit tests: barrier stops look-ahead; same-key stops look-ahead;
-  prefix overlap stops a directory delete; contiguous watermark advances in one
-  step for a completed run; a hole in `completed` never advances.
-- Integration: two `CompleteFile` entries in one journal batch overlap (measure
-  the window time), a `Rename` between them serialises, a crash between apply and
-  marker replays harmlessly, a failing entry pins only the watermark.
-- Existing `journal_test` cases must stay green with `window = 1`.
+Implemented:
+
+- `window_cuts_at_barriers_and_shared_keys`: a barrier cuts the window (and runs
+  alone when it leads), a shared key cuts it, the window caps it.
+- `drain_prefix_stops_at_holes_and_marks_only_ufs_effects`: a hole never
+  advances; the marker is the last entry that owed a UFS effect, so a trailing
+  metadata-only entry does not move it; a metadata-only run writes no marker.
+- `drain_windowed_for_test_catches_up_with_a_window`: five committed entries at
+  `ufs_replay_window = 4` drain to `ufs_applied == applied`.
+- The existing `journal_loader` and `journal_test` cases stay green with the
+  default `window = 1`.
+
+Still wanted: two `CompleteFile` entries in one batch overlapping (measured), a
+`Rename` between them serialising, a failing entry in the middle of a batch
+leaving the watermark at `k-1` without redoing `k+1`, and a crash between apply
+and marker.
 
 ## Alternatives considered
 

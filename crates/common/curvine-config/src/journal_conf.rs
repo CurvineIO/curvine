@@ -185,6 +185,13 @@ pub struct JournalConf {
     pub scan_batch_size: u64,
     pub retry_interval_secs: u64,
 
+    /// How many independent UFS replay entries may be applied concurrently.
+    /// 1 keeps the historical one-entry-per-cycle behaviour; entries that
+    /// rename or delete (and entries sharing a UFS key) always run alone,
+    /// because they order the object writes behind them.
+    #[serde(default = "default_ufs_replay_window")]
+    pub ufs_replay_window: usize,
+
     // Max timeout for copying data to UFS, expressed as a duration string (e.g. "20m").
     // Default: 20 minutes.
     pub ufs_copy_timeout: String,
@@ -378,6 +385,10 @@ impl JournalConf {
     }
 }
 
+fn default_ufs_replay_window() -> usize {
+    1
+}
+
 impl Default for JournalConf {
     fn default() -> Self {
         let journal_dir = format!("testing/journal-{}", Utils::rand_id());
@@ -450,6 +461,7 @@ impl Default for JournalConf {
             skip_failed_ufs_replay_after_retry: true,
             scan_batch_size: 1000,
             retry_interval_secs: 10,
+            ufs_replay_window: default_ufs_replay_window(),
             ufs_copy_timeout: "20m".to_owned(), // 20 minutes
 
             rocksdb,
