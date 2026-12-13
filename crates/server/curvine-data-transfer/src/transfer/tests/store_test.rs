@@ -194,6 +194,87 @@ fn assert_path_filter(store: &dyn TransferStore) {
     assert!(list(Some("part_0001")).is_empty());
 }
 
+/// The exclusion hides the jobs Curvine starts on its own and keeps everything
+/// else, also when combined with the explicit submitter filter and a page limit.
+pub(crate) fn assert_excluded_submitters(store: &dyn TransferStore) {
+    let user = job_with_paths(
+        TransferKind::Load,
+        "job-user",
+        "request-user",
+        "s3://bucket/data/user",
+        "/cv/data/user",
+    );
+    let mut internal = job_with_paths(
+        TransferKind::Export,
+        "job-internal",
+        "request-internal",
+        "/cv/data/internal",
+        "s3://bucket/data/internal",
+    );
+    internal.submitter = curvine_model::INTERNAL_SUBMITTERS[0].to_string();
+    store.create_or_get_by_request_id(user).unwrap();
+    store.create_or_get_by_request_id(internal).unwrap();
+
+    let ids = |filter: TransferListFilter| -> Vec<String> {
+        store
+            .list_transfers(filter)
+            .unwrap()
+            .into_iter()
+            .map(|job| job.job_id)
+            .collect()
+    };
+    let excluded = || {
+        curvine_model::INTERNAL_SUBMITTERS
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let mut all = ids(TransferListFilter {
+        limit: 10,
+        ..Default::default()
+    });
+    all.sort();
+    assert_eq!(
+        all,
+        vec!["job-internal".to_string(), "job-user".to_string()]
+    );
+
+    assert_eq!(
+        ids(TransferListFilter {
+            excluded_submitters: excluded(),
+            limit: 10,
+            ..Default::default()
+        }),
+        vec!["job-user".to_string()]
+    );
+
+    // The exclusion is ANDed with an explicit submitter, so asking for the
+    // internal submitter and excluding it is empty rather than contradictory.
+    assert!(ids(TransferListFilter {
+        submitter: Some(curvine_model::INTERNAL_SUBMITTERS[0].to_string()),
+        excluded_submitters: excluded(),
+        limit: 10,
+        ..Default::default()
+    })
+    .is_empty());
+
+    // A page still fills with the filtered rows.
+    assert_eq!(
+        ids(TransferListFilter {
+            excluded_submitters: excluded(),
+            limit: 1,
+            ..Default::default()
+        }),
+        vec!["job-user".to_string()]
+    );
+}
+
+#[test]
+fn memory_list_excludes_internal_submitters() {
+    assert_excluded_submitters(&MemoryTransferStore::new());
+}
+
 #[test]
 fn memory_list_filters_by_path_substring() {
     assert_path_filter(&MemoryTransferStore::new());
@@ -648,6 +729,11 @@ mod sqlite {
             store.get_transfer(&job.job_id).unwrap().unwrap().state,
             TransferState::Dispatching
         );
+    }
+
+    #[test]
+    fn sqlite_list_excludes_internal_submitters() {
+        assert_excluded_submitters(&SqliteTransferStore::open(":memory:").unwrap());
     }
 
     #[test]

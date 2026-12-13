@@ -69,7 +69,7 @@ const EXPORT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Who submits the journal write-back transfers. The transfer store dedups on
 /// `(submitter, client_request_id)`, so this has to stay stable across restarts
 /// for replay retries to keep converging on one job.
-const EXPORT_SUBMITTER: &str = "curvine-master-journal";
+use curvine_model::JOURNAL_EXPORT_SUBMITTER as EXPORT_SUBMITTER;
 
 /// One export transfer the replayer is waiting on.
 struct ExportJob {

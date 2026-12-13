@@ -728,11 +728,24 @@ pub struct TransferTaskReport {
     pub stale_deadline_at: i64,
 }
 
+/// The submitter the master's UFS replayer exports under.
+pub const JOURNAL_EXPORT_SUBMITTER: &str = "curvine-master-journal";
+
+/// Submitters Curvine starts on its own rather than on behalf of a caller.
+///
+/// The UFS replayer exports every completed `fs_mode` file under
+/// `curvine-master-journal`, so a job list flooded by write-back hides the
+/// caller's own work. A list request may exclude these; a submitter a caller
+/// chose (the CLI, the SDK, a board username) is never in this set.
+pub const INTERNAL_SUBMITTERS: &[&str] = &[JOURNAL_EXPORT_SUBMITTER];
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransferListFilter {
     pub kind: Option<TransferKind>,
     pub state: Option<TransferState>,
     pub submitter: Option<String>,
+    /// Submitters to leave out of the result, in addition to the filters above.
+    pub excluded_submitters: Vec<String>,
     pub tenant: Option<String>,
     /// Case-insensitive substring match on target_path.
     pub path: Option<String>,
