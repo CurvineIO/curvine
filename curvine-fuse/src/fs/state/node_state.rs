@@ -544,6 +544,9 @@ impl NodeState {
                 Some(ino) => ino,
                 None => self.next_ino(&status)?,
             };
+            if self.conf.export_mode && status.id != ino as i64 {
+                return err_fuse!(libc::EIO, "backend identity changed for {}", path);
+            }
             status.id = ino as i64;
             let handle = self
                 .insert_handle_with_writer(ino, Some(Arc::new(reader)), None, status)
@@ -1335,6 +1338,13 @@ impl NodeState {
             StatProbe::Miss { path, snapshot } => (path, snapshot),
         };
         let mut status = self.fs.get_status(&path).await?;
+        if self.conf.export_mode
+            && snapshot
+                .child
+                .is_some_and(|id| id != FUSE_ROOT_ID && status.id != id as i64)
+        {
+            return err_fuse!(libc::EIO, "backend identity changed for {}", path);
+        }
         self.apply_time_floor(ino, name, &mut status);
 
         self.cache_resolved_status(ino, name, &status, snapshot);
@@ -1368,6 +1378,9 @@ impl NodeState {
         };
         if let Some(status) = self.unlinked_status(ino) {
             return Ok(status);
+        }
+        if self.conf.export_mode && ino != FUSE_ROOT_ID && status.id != ino as i64 {
+            return err_fuse!(libc::EIO, "backend identity changed for {}", path);
         }
         self.apply_time_floor(ino, None, &mut status);
         // No-op for non-root inodes; the root refresh is required because
@@ -1603,7 +1616,10 @@ impl NodeState {
         }
 
         writer.write_all(STATE_FILE_MAGIC)?;
-        writer.write_len(STATE_FILE_VERSION)?;
+        // Version 2 identifies snapshots created with backend-derived node IDs.
+        // Ordinary snapshots retain version 1 for compatibility with hot reload.
+        let version = STATE_FILE_VERSION + u64::from(self.conf.export_mode);
+        writer.write_len(version)?;
 
         {
             let stage = StateStageTimer::start(metrics_enabled, true, STATE_STAGE_NODE_MAP);
@@ -1749,10 +1765,11 @@ impl NodeState {
         }
 
         let version: u64 = reader.read_len()?;
-        if version != STATE_FILE_VERSION {
+        let expected_version = STATE_FILE_VERSION + u64::from(self.conf.export_mode);
+        if version != expected_version {
             return err_box!(
                 "unsupported version: expected {}, got {}",
-                STATE_FILE_VERSION,
+                expected_version,
                 version
             );
         }
@@ -3435,20 +3452,22 @@ mod test {
             conf.fuse.metrics_enabled = false;
             let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
             let state = NodeState::new(fs).unwrap();
-            // A backend id inside the reserved range forces the synthetic
-            // fallback, which is exactly the id shape export mode cannot accept.
+            // Simulate a UFS open that re-stamps its status with the synthetic
+            // node id, making the old per-inode equality check appear valid.
             let ino = {
                 let mut tree = state.dir_write();
                 tree.lookup(
                     FUSE_ROOT_ID,
                     "legacy.log",
-                    FileStatus::with_name(FUSE_ROOT_ID as i64, "legacy.log".to_string(), false),
+                    FileStatus::with_name(0, "legacy.log".to_string(), false),
                     true,
                 )
                 .unwrap()
                 .ino
             };
-            assert_ne!(ino, FUSE_ROOT_ID);
+            let stamped = FileStatus::with_name(ino as i64, "legacy.log".to_string(), false);
+            state.update_status(ino, None, &stamped);
+            assert_eq!(state.master_id(ino), Some(ino as i64));
 
             let state_path = Utils::temp_file();
             let _ = std::fs::remove_file(&state_path);

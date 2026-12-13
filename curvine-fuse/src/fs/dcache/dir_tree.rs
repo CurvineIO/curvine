@@ -222,6 +222,9 @@ impl DirTree {
         bump_kref: bool,
     ) -> FuseResult<&mut Inode> {
         Self::validate_backend_id(status.id)?;
+        if self.conf.export_mode {
+            self.preview_lookup_status(parent, name, &status)?;
+        }
         // Resolve the parent directory before any mutation. `lookup` bumps `n_lookup` for the
         // child, and callers that batch lookups (READDIRPLUS) bail out on the first error: a
         // failure after that bump would leave a kernel ref for a dirent the kernel never
@@ -345,6 +348,9 @@ impl DirTree {
 
         if let Some(ino) = existing_ino {
             let inode = self.get_inode_check(ino, None)?;
+            if self.conf.export_mode && status.id != ino as i64 {
+                return err_fuse!(libc::EIO, "backend identity changed for node {}", ino);
+            }
             if inode.is_deleted() {
                 return err_fuse!(
                     libc::ENOENT,
@@ -355,6 +361,8 @@ impl DirTree {
             if inode.is_dirty() {
                 return Ok(inode.status.clone());
             }
+        } else if self.conf.export_mode {
+            self.next_id(status.id)?;
         }
 
         Ok(status.clone())
@@ -1927,6 +1935,55 @@ mod preview_tests {
     use crate::FUSE_ROOT_ID;
     use curvine_config::FuseConf;
     use curvine_model::FileStatus;
+
+    #[test]
+    fn export_preflight_rejects_reserved_id_and_replaced_inode() {
+        let conf = FuseConf {
+            export_mode: true,
+            ..Default::default()
+        };
+        let mut tree = DirTree::new(conf);
+        let first = FileStatus::with_name(100, "first".to_string(), false);
+        let reserved = FileStatus::with_name(0, "reserved".to_string(), false);
+        assert!(tree
+            .preview_lookup_status(FUSE_ROOT_ID, "first", &first)
+            .is_ok());
+        assert!(tree
+            .preview_lookup_status(FUSE_ROOT_ID, "reserved", &reserved)
+            .is_err());
+        assert!(tree.get_inode(100, None).is_none());
+
+        tree.lookup(FUSE_ROOT_ID, "first", first, true).unwrap();
+        let replacement = FileStatus::with_name(101, "first".to_string(), false);
+        assert!(tree
+            .preview_lookup_status(FUSE_ROOT_ID, "first", &replacement)
+            .is_err());
+        assert!(tree
+            .lookup(FUSE_ROOT_ID, "first", replacement, true)
+            .is_err());
+        assert_eq!(tree.get_inode(100, None).unwrap().n_lookup(), 1);
+    }
+
+    #[test]
+    fn export_lookup_reuses_cached_inode_for_hard_link() {
+        let conf = FuseConf {
+            export_mode: true,
+            ..Default::default()
+        };
+        let mut tree = DirTree::new(conf);
+        let first = FileStatus::with_name(100, "first".to_string(), false);
+        let second = FileStatus::with_name(100, "second".to_string(), false);
+        assert_eq!(
+            tree.lookup(FUSE_ROOT_ID, "first", first, true).unwrap().ino,
+            100
+        );
+        assert_eq!(
+            tree.lookup(FUSE_ROOT_ID, "second", second, true)
+                .unwrap()
+                .ino,
+            100
+        );
+    }
 
     /// Mirrors the READDIRPLUS flow: entry 1 previews fine, entry 2 is stale.
     /// The failure must happen before entry 1 commits anything to the dcache.
