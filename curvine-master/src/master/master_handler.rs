@@ -459,7 +459,12 @@ impl MasterHandler {
         // A by-id request must not be served from a follower: the pin exists to
         // stop a rename or a replace from redirecting the read, and a follower
         // may not have applied the entry that moved the inode.
-        let pinned = inode_id.is_some_and(|id| id > 0);
+        let pinned = inode_id.is_some();
+        if pinned && !self.fs.master_monitor.is_serving() {
+            return Err(FsError::not_leader(
+                "inode-pinned block locations require a serving leader",
+            ));
+        }
         if self.fs.master_monitor.is_active() {
             return self.fs.get_block_locations_by_id(path, inode_id);
         }

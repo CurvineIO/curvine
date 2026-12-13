@@ -393,6 +393,21 @@ fn run_cluster(mirror_reports: bool) {
             .position(|p| p.id == leader_id)
             .unwrap();
         let follower_index = (leader_index + 1) % 3;
+        let pinned = direct(
+            &confs[0],
+            follower_index,
+            RpcCode::GetBlockLocations,
+            GetBlockLocationsRequest {
+                path: path.encode(),
+                inode_id: Some(leader_blocks.status.id),
+            },
+            true,
+        )
+        .await;
+        assert!(matches!(
+            pinned.check_error_ext::<curvine_error::FsError>(),
+            Err(curvine_error::FsError::NotLeaderMaster(_))
+        ));
         let deadline = Instant::now() + Duration::from_secs(30);
         if mirror_reports {
             let follower_indices: Vec<_> = (0..confs.len())
