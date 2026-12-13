@@ -1406,7 +1406,18 @@ impl NodeState {
     /// taken here: the lookup that follows takes it. The RPC runs outside the
     /// dcache lock; the graft then re-validates and applies under it.
     pub async fn ensure_export_node(&self, ino: u64) -> FuseResult<()> {
-        if !self.conf.export_mode || self.dir_read().get_inode(ino, None).is_some() {
+        self.resolve_export_node(ino, false).await
+    }
+
+    /// [`Self::ensure_export_node`] ignoring the dcache: the node may be present
+    /// under a path the master no longer proves (another client renamed it), and
+    /// only the resolver can say where it lives now.
+    pub async fn reexport_export_node(&self, ino: u64) -> FuseResult<()> {
+        self.resolve_export_node(ino, true).await
+    }
+
+    async fn resolve_export_node(&self, ino: u64, force: bool) -> FuseResult<()> {
+        if !self.conf.export_mode || (!force && self.dir_read().get_inode(ino, None).is_some()) {
             return Ok(());
         }
         if ino <= FUSE_ROOT_ID || ino == FUSE_UNKNOWN_INO || ino > i64::MAX as u64 {
@@ -1423,7 +1434,11 @@ impl NodeState {
         // every name it places is still free or already this node — the master
         // stays the source of truth, and any doubt costs one RPC.
         let now = LocalTime::mills();
-        let cached = self.export_handle_cache.lock().unwrap().get(ino, now);
+        let cached = if force {
+            None
+        } else {
+            self.export_handle_cache.lock().unwrap().get(ino, now)
+        };
         if let Some(chain) = cached {
             if self.cached_chain_places_nothing_else(&chain) {
                 if self.conf.metrics_enabled {
@@ -1484,6 +1499,19 @@ impl NodeState {
                 None => true,
             }
         })
+    }
+
+    /// Answer a stat for `ino` by proving it through the export resolver instead
+    /// of its cached path (#782).
+    ///
+    /// Used when the dcache path disagrees with the inode: in the export profile
+    /// a rename by another client is normal and must not fail the handle. The
+    /// graft installs the live ancestry, so the status returned is the one the
+    /// master just proved, under its current path.
+    async fn export_status_by_id(&self, ino: u64) -> FuseResult<FileStatus> {
+        self.reexport_export_node(ino).await?;
+        let dir = self.dir_read();
+        Ok(dir.get_inode_check(ino, None)?.status.clone())
     }
 
     /// The directory whose search permission governs reaching `ino` by name:
@@ -1644,7 +1672,10 @@ impl NodeState {
                 .child
                 .is_some_and(|id| id != FUSE_ROOT_ID && status.id != id as i64)
         {
-            return err_fuse!(libc::EIO, "backend identity changed for {}", path);
+            // The cached path no longer names this inode — another client renamed
+            // it, which is the case an export handle has to survive. Prove the
+            // inode by id and answer from the chain the master returns.
+            return self.export_status_by_id(ino).await;
         }
         self.apply_time_floor(ino, name, &mut status);
 
@@ -1684,7 +1715,7 @@ impl NodeState {
             self.pin_export_root(&status)?;
         }
         if self.conf.export_mode && ino != FUSE_ROOT_ID && status.id != ino as i64 {
-            return err_fuse!(libc::EIO, "backend identity changed for {}", path);
+            return self.export_status_by_id(ino).await;
         }
         self.apply_time_floor(ino, None, &mut status);
         // No-op for non-root inodes; the root refresh is required because
@@ -4153,6 +4184,35 @@ mod test {
             state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
             assert_eq!(resolver.asked().len(), 1, "the resolution cache answered");
             assert_eq!(state.get_path(40).unwrap().path(), "/a/b/leaf.bin");
+        });
+    }
+
+    /// A stat whose cached path no longer names the inode (another client
+    /// renamed it) proves the inode by id instead of failing, and the graft
+    /// moves the node to the name the master returns.
+    #[test]
+    fn export_status_by_id_reexports_a_node_whose_path_moved() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = moved.clone();
+            let (state, resolver) = export_state(&rt, move || {
+                let mut chain = export_chain();
+                if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    chain[3] = export_file("renamed.bin", 40);
+                }
+                Ok(chain)
+            });
+
+            state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/leaf.bin");
+            assert_eq!(resolver.asked().len(), 1);
+
+            moved.store(true, std::sync::atomic::Ordering::SeqCst);
+            let status = state.export_status_by_id(40).await.unwrap();
+            assert_eq!(status.id, 40);
+            assert_eq!(resolver.asked().len(), 2, "the mismatch is resolved by id");
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
         });
     }
 

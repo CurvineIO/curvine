@@ -49,6 +49,7 @@ CONF_SEED="$BASE_DIR/curvine-cluster-seed.toml"
 EXPORT_OPTS="ro,sync,no_subtree_check,all_squash,fsid=782"
 KEEP=0
 RUN_SUBTREE=1
+ALLOW_SKIP_NFSD=0
 
 TOTAL=0
 PASSED=0
@@ -60,6 +61,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --keep) KEEP=1 ;;
         --skip-subtree) RUN_SUBTREE=0 ;;
+        --allow-skip-nfsd) ALLOW_SKIP_NFSD=1 ;;
         -h|--help) sed -n '25,45p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
@@ -260,6 +262,46 @@ write_exports() { # write_exports <opts>
     exportfs -ra >/dev/null 2>&1
 }
 
+# Returns nonzero when the kernel server is not actually serving. `rpc.nfsd` can
+# exit 0 with no threads, and nfsd resolves export paths in the mount namespace it
+# was handed, which in a container is often not the one holding the FUSE mount.
+start_nfsd() {
+    rpc.nfsd 8 >/dev/null 2>&1
+    local threads
+    threads=$(cat /proc/fs/nfsd/threads 2>/dev/null || echo 0)
+    if [ "${threads:-0}" -lt 1 ]; then
+        echo "[nfs-export] rpc.nfsd started no threads (/proc/fs/nfsd/threads=${threads:-0})" >&2
+        return 1
+    fi
+    return 0
+}
+
+nfsd_diagnostics() { # nfsd_diagnostics <mount error>
+    echo "[nfs-export] nfsd threads: $(cat /proc/fs/nfsd/threads 2>/dev/null || echo n/a)" >&2
+    echo "[nfs-export] exports:" >&2
+    exportfs -v 2>&1 | sed 's/^/[nfs-export]   /' >&2
+    echo "[nfs-export] client mount said: $1" >&2
+}
+
+# The export-profile mount above is the FUSE half and always runs. Everything past
+# the client mount needs a host whose kernel server can resolve the mount path;
+# without --allow-skip-nfsd that absence is a failure, not a skip.
+skip_nfsd_cases() { # skip_nfsd_cases <reason>
+    local reason=$1
+    if [ "$ALLOW_SKIP_NFSD" -ne 1 ]; then
+        record "nfsd exports the mount and a client mounts it" 1
+        echo "[nfs-export] $reason" >&2
+        echo "[nfs-export] re-run with --allow-skip-nfsd where the host cannot serve an export" >&2
+        return 1
+    fi
+    echo "[nfs-export] SKIP the nfsd cases: $reason" >&2
+    echo "[nfs-export] the export-profile mount above still ran; the rest of the matrix"
+    echo "[nfs-export] needs a host whose nfsd can resolve the FUSE mount path."
+    echo
+    echo "nfs-export matrix: $PASSED/$TOTAL passed, nfsd cases skipped ($reason)"
+    return 0
+}
+
 fh_py() {
     cat <<'PY'
 import ctypes, errno, json, os, sys
@@ -390,13 +432,15 @@ main() {
         || record "export profile mounts read-only" 1
 
     command -v systemctl >/dev/null 2>&1 && systemctl start rpcbind >/dev/null 2>&1
-    rpc.nfsd 8 >/dev/null 2>&1
     write_exports "$EXPORT_OPTS"
-    if mount -t nfs -o vers=4.1,proto=tcp 127.0.0.1:"$MOUNT_PATH/data" "$NFS_PATH" 2>/dev/null; then
+    start_nfsd || { skip_nfsd_cases "the kernel server is not running"; return $?; }
+    local mount_err
+    if mount_err=$(mount -t nfs -o vers=4.1,proto=tcp 127.0.0.1:"$MOUNT_PATH/data" "$NFS_PATH" 2>&1); then
         record "nfsd exports the mount and a client mounts it" 0
     else
-        record "nfsd exports the mount and a client mounts it" 1
-        return 1
+        nfsd_diagnostics "$mount_err"
+        skip_nfsd_cases "the kernel server did not serve the export"
+        return $?
     fi
 
     if [ "$(cat "$NFS_PATH/a.log" 2>/dev/null)" = "hello-nfs-782" ]; then

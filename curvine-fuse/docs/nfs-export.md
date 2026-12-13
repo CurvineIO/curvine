@@ -146,6 +146,14 @@ The script skips itself when `nfsd` is unavailable. It asserts on cold client
 state (dropping caches) because NFS clients cache names and attributes, which
 otherwise hides a rename made by another client.
 
+A container usually has `/proc/fs/nfsd` but no server that can resolve the FUSE
+mount path, because `nfsd` looks the export up in the mount namespace it was
+handed rather than the one holding the mount. `--allow-skip-nfsd` treats that as
+a reported skip: the export-profile mount is still asserted, the reason and the
+`exportfs -v` output are printed, and the job passes. Without the flag the same
+condition fails the run, so the full matrix stays a real gate on a real host; CI
+passes the flag because its `cluster-tests` job runs in a container.
+
 Reference numbers from the qualifying host (kernel 7.0, `nfs-utils` 2.6,
 `vers=4.1`, 200 handle opens on a warm cache): p50 0.11 ms with
 `no_subtree_check`, p50 0.15 ms with `subtree_check`. The full matrix costs 4
@@ -154,6 +162,36 @@ that repeat inside the 250 ms window are answered from the cache. The per-decode
 cost that `subtree_check` adds shows up when the dentry is cold, which still needs
 a per-opcode FUSE counter, so the operator decision rests on the design argument
 above rather than on that measurement.
+
+### What a cold open costs on the leader
+
+A cold `ResolveInode` walks the namespace twice under one `fs_dir` read lock:
+
+- the **scope** walk resolves the pinned export-root path and checks it still
+  names the pinned inode, so a replaced dataset cannot be served under the old
+  export;
+- the **chain** walk rebuilds the inode's live ancestry by id (proving every
+  `(parent, name) -> id` edge, with a canonical-name fallback to any surviving
+  hard link) and then resolves that path through the live tree, so the returned
+  statuses and directory child counts come from the authoritative nodes.
+
+Each walk is one or two point reads per path component, so a cold pinned open is
+roughly 5-6 point reads per component of the deeper of the two paths, all on the
+leader. That is the cost of the guarantee, not an implementation accident, and it
+is paid once per cold open: the 250 ms cache in front of the resolver keeps a hot
+repeat free, and the qualification run reports 4 RPCs for 5 handle opens.
+
+The two walks cannot be folded into one. They answer inverse questions — the
+scope walk goes path → inode to prove the *export root* is still the pinned one,
+the chain walk goes inode → path to prove the *file's edges* are still live — and
+neither implies the other: the root can still resolve while the file's chain is
+stale (an unlinked name), and the file's chain can be live while the root path
+was replaced. Merging them would assume the decoded inode descends from the export
+root through names that still resolve to it, which is precisely what a rename from
+another client breaks. The scope walk shortens with the export root's depth, so
+pinning a shallow root is the one operational lever; skipping the scope proof when
+the chain happens to contain the pinned id would drop the replaced-dataset check
+and is deliberately not done.
 
 ## Not covered
 

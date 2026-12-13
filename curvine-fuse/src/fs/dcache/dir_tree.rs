@@ -174,6 +174,20 @@ impl DirTree {
         Ok(())
     }
 
+    /// Whether an incoming backend id is usable as a node id in export mode.
+    ///
+    /// `next_id` refuses an id the tree already caches because it exists to
+    /// *assign* a fresh one. A preflight asks a different question: an id the
+    /// tree caches is already a usable node, so there is nothing to invent. Only
+    /// an unknown id has to pass the non-reuse gate.
+    fn check_export_id_usable(&self, cv_id: i64) -> FuseResult<()> {
+        Self::validate_backend_id(cv_id)?;
+        if self.inodes.contains_key(&(cv_id as u64)) {
+            return Ok(());
+        }
+        self.next_id(cv_id).map(|_| ())
+    }
+
     pub fn next_id(&self, cv_id: i64) -> FuseResult<u64> {
         Self::validate_backend_id(cv_id)?;
         let cv_id = cv_id as u64;
@@ -385,7 +399,7 @@ impl DirTree {
                 && status.id != ino as i64
                 && self.get_ino(parent, Some(name)) == Some(ino);
             if replaced {
-                self.next_id(status.id)?;
+                self.check_export_id_usable(status.id)?;
                 return Ok(status.clone());
             }
             if inode.is_deleted() {
@@ -399,7 +413,7 @@ impl DirTree {
                 return Ok(inode.status.clone());
             }
         } else if self.conf.export_mode {
-            self.next_id(status.id)?;
+            self.check_export_id_usable(status.id)?;
         }
 
         Ok(status.clone())
@@ -2354,6 +2368,46 @@ mod preview_tests {
         let old = tree.get_inode(100, None).unwrap();
         assert!(old.is_unlinked());
         assert_eq!(old.n_lookup(), 1, "the kernel ref is untouched");
+    }
+
+    /// A rename-over whose incoming inode is already cached is the normal case
+    /// after any `ls`: the preflight must accept a node id the tree already
+    /// holds instead of refusing it as "invented".
+    #[test]
+    fn export_lookup_adopts_a_replacement_whose_inode_is_already_cached() {
+        let conf = FuseConf {
+            export_mode: true,
+            ..Default::default()
+        };
+        let mut tree = DirTree::new(conf);
+        // One `ls` warms both names, so both backend ids are cached.
+        tree.lookup(
+            FUSE_ROOT_ID,
+            "dst",
+            FileStatus::with_name(100, "dst".to_string(), false),
+            true,
+        )
+        .unwrap();
+        tree.lookup(
+            FUSE_ROOT_ID,
+            "src",
+            FileStatus::with_name(101, "src".to_string(), false),
+            true,
+        )
+        .unwrap();
+
+        // Another client renames src over dst; the master answers dst -> 101.
+        let moved = FileStatus::with_name(101, "dst".to_string(), false);
+        tree.preview_lookup_status(FUSE_ROOT_ID, "dst", &moved)
+            .expect("a cached backend id is a usable node id");
+
+        let adopted = tree
+            .lookup(FUSE_ROOT_ID, "dst", moved, true)
+            .map(|inode| inode.ino)
+            .unwrap();
+        assert_eq!(adopted, 101);
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("dst")), Some(101));
+        assert_eq!(tree.get_inode(101, None).unwrap().name, "dst");
     }
 
     #[test]

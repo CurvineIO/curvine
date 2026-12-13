@@ -981,6 +981,15 @@ impl FsDir {
         new_inode.adopt_directory_children(detached);
         let _ = dst_parent.add_child(new_inode)?;
 
+        // A moved link entry is a moved alias: the resolver proves the names it
+        // recorded, so a rename that kept the old one would answer `Expired` for
+        // a live file the next time a handle needed the alias.
+        if src_inode.is_file_entry() {
+            let id = src_inode.id();
+            self.forget_link_alias(id, src_parent.as_ref().id(), src_inp.name());
+            self.record_link_alias(id, dst_parent.as_ref().id(), dst_inp.name());
+        }
+
         Ok(del_res)
     }
 

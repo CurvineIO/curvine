@@ -7984,6 +7984,24 @@ mod tests {
     }
 
     #[test]
+    fn resolve_export_inode_follows_a_renamed_hard_link_alias() {
+        // The canonical name is gone and the surviving alias is renamed by
+        // another client: recovery must follow the alias, not its old name.
+        let fs = test_fs("export-resolve-hardlink-alias-renamed");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let file = fs.create("/data/a.log", true).unwrap();
+        fs.link("/data/a.log", "/data/b.log").unwrap();
+        fs.delete("/data/a.log", false).unwrap();
+        fs.rename("/data/b.log", "/data/c.log", RenameFlags::empty())
+            .unwrap();
+
+        let chain = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap();
+        assert_eq!(export_chain_paths(&chain), vec!["/data", "/data/c.log"]);
+    }
+
+    #[test]
     fn resolve_export_inode_names_a_hard_link_in_another_directory() {
         let fs = test_fs("export-resolve-hardlink-cross-dir");
         let scope = fs.mkdir("/data", true).unwrap();
