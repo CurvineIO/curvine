@@ -280,7 +280,7 @@ pub struct FuseConf {
 
     /// How long an open file handle may go without a read before the fuse
     /// daemon gives back the prefetch state its reader still holds
-    /// (`DurationUnit`, e.g. `"60s"`; the CLI flag is `--reader-idle-ttl`).
+    /// (`DurationUnit`, e.g. `"20s"`; the CLI flag is `--reader-idle-ttl`).
     ///
     /// A UFS reader keeps an opendal stream window per open handle —
     /// `opendal.read_chunk_size × opendal.read_concurrent` (1 MiB × 4 by
@@ -778,7 +778,7 @@ impl Default for FuseConf {
             enable_meta_cache: None,
             meta_cache_timeout: None,
             node_cache_timeout: DurationUnit::new(DurationUnit::HOUR),
-            reader_idle_timeout: DurationUnit::new(DurationUnit::MINUTE),
+            reader_idle_timeout: DurationUnit::new(20 * DurationUnit::SECONDS),
 
             direct_io: false,
             open_direct_on_stale: false,
@@ -1411,7 +1411,7 @@ node_cache_timeout = "1h"
         assert_eq!(conf.effective_meta_cache_ttl(), Duration::from_secs(90));
         assert_eq!(conf.node_cache_ttl, Duration::from_secs(3600));
         // Not set in the TOML above: the shipped default reaches the reaper.
-        assert_eq!(conf.reader_idle_ttl, Duration::from_secs(60));
+        assert_eq!(conf.reader_idle_ttl, Duration::from_secs(20));
     }
 
     #[test]
