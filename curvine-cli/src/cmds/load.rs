@@ -38,7 +38,8 @@ pub struct LoadCommand {
     #[arg(long, short = 'w')]
     watch: bool,
 
-    /// Do not overwrite an existing target file
+    /// Do not overwrite a target that already holds Curvine data; a target
+    /// with no cached blocks is refilled instead
     #[arg(long = "no-overwrite", default_value_t = true, action = clap::ArgAction::SetFalse)]
     overwrite: bool,
 
