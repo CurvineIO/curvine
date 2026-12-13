@@ -870,6 +870,11 @@ impl FsDir {
             None => return err_ext!(FsError::file_not_found(src_inp.path())),
             Some(v) => v,
         };
+        // `src_inode` and `src_parent` are raw pointers into the tree, and the
+        // delete and the add below move those nodes. The alias update runs after
+        // them, so read what it needs while the pointers are still live.
+        let src_id = src_inode.id();
+        let src_is_file_entry = src_inode.is_file_entry();
         if flags.exchange_mode() {
             self.unprotected_exchange(src_inp, dst_inp, mtime, exchange_pre_swap_ids)?;
             return Ok(None);
@@ -879,6 +884,7 @@ impl FsDir {
             None => return err_box!("Parent not exists: {}", src_inp.path()),
             Some(v) => v,
         };
+        let src_parent_id = src_parent.as_ref().id();
 
         let del_res = if let Some(dst_inode) = dst_inp.get_last_inode() {
             let src_is_file = src_inode.is_file();
@@ -915,6 +921,7 @@ impl FsDir {
             Some(v) => v,
             None => return err_box!("Parent {} does not exist", dst_inp.get_parent_path()),
         };
+        let dst_parent_id = dst_parent.as_ref().id();
 
         // Modify the time and name of the rename node.
         let mut new_inode = src_inode.as_ref().clone_metadata();
@@ -984,10 +991,9 @@ impl FsDir {
         // A moved link entry is a moved alias: the resolver proves the names it
         // recorded, so a rename that kept the old one would answer `Expired` for
         // a live file the next time a handle needed the alias.
-        if src_inode.is_file_entry() {
-            let id = src_inode.id();
-            self.forget_link_alias(id, src_parent.as_ref().id(), src_inp.name());
-            self.record_link_alias(id, dst_parent.as_ref().id(), dst_inp.name());
+        if src_is_file_entry {
+            self.forget_link_alias(src_id, src_parent_id, src_inp.name());
+            self.record_link_alias(src_id, dst_parent_id, dst_inp.name());
         }
 
         Ok(del_res)
