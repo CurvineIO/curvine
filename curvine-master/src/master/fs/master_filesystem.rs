@@ -1577,6 +1577,8 @@ impl MasterFilesystem {
 
         let fs_dir = self.fs_dir.read();
 
+        self.master_monitor.check_serving()?;
+
         let (scope_inode_id, alias) = match (scope_id, scope_path) {
             (Some(scope_id), Some(scope_path)) => {
                 let (canonical, alias) = self.canonical_for(scope_path)?;
@@ -1617,6 +1619,7 @@ impl MasterFilesystem {
         // through the authoritative in-memory tree so the statuses (including
         // directory child counts) come from the live nodes.
         let canonical = fs_dir.resolve_live_inode_path(inode_id, MAX_EXPORT_CHAIN_DEPTH)?;
+        Self::check_not_staging_path(&canonical)?;
         let inp = InodePath::resolve(fs_dir.root_ptr(), &canonical, &fs_dir.store)?;
         let Some(target) = inp.get_last_inode() else {
             return err_ext!(FsError::file_expired(format!(
@@ -2563,8 +2566,26 @@ impl MasterFilesystem {
         // a raw pointer into that owner, so the binding must outlive `inode`.
         let path_inodes;
         let inode = match inode_id {
-            Some(id) if id > 0 => self.resolve_file_inode_at(&fs_dir, path, Some(id))?,
-            _ => {
+            Some(id) => {
+                if id <= 0 {
+                    return err_ext!(FsError::file_expired(path));
+                }
+                self.master_monitor.check_serving()?;
+                match fs_dir.resolve_live_inode_path(id, MAX_EXPORT_CHAIN_DEPTH) {
+                    Ok(canonical) => Self::check_not_staging_path(&canonical)?,
+                    Err(err @ FsError::Expired(_)) => {
+                        // A surviving hard link can still name this inode even
+                        // when its recorded canonical edge has been unlinked.
+                        let alias = self.resolve_path(&fs_dir, path)?;
+                        if alias.get_last_inode().is_none_or(|inode| inode.id() != id) {
+                            return Err(err);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+                self.resolve_file_inode_at(&fs_dir, path, Some(id))?
+            }
+            None => {
                 path_inodes = self.resolve_path(&fs_dir, path)?;
                 match path_inodes.get_last_inode() {
                     Some(v) => v,
@@ -8133,10 +8154,92 @@ mod tests {
             .unwrap();
         assert_eq!(blocks.status.id, other.id);
 
+        for id in [0, -1] {
+            let err = fs
+                .get_block_locations_by_id("/data/a.log", Some(id))
+                .unwrap_err();
+            assert_expired(&err);
+        }
+
         let err = fs
             .get_block_locations_by_id("/data/a.log", Some(9_999_999))
             .unwrap_err();
         assert_file_not_found_roundtrip(&err);
+    }
+
+    #[test]
+    fn pinned_read_can_use_a_surviving_hard_link() {
+        let fs = test_fs("export-pinned-hardlink");
+        let file = fs.create("/data/a", true).unwrap();
+        fs.link("/data/a", "/data/b").unwrap();
+        fs.delete("/data/a", false).unwrap();
+
+        let blocks = fs
+            .get_block_locations_by_id("/data/b", Some(file.id))
+            .unwrap();
+        assert_eq!(blocks.status.id, file.id);
+        assert!(fs
+            .get_block_locations_by_id("/data/a", Some(file.id))
+            .is_err());
+    }
+
+    #[test]
+    fn export_reads_reject_staged_inodes() {
+        let fs = test_fs_with_conf("export-staged-inodes", |conf| {
+            conf.master.delete_stage_min_children = 2;
+        });
+        let file = fs.create("/victim/a", true).unwrap();
+        fs.create("/victim/b", true).unwrap();
+        let staged = {
+            let mut dir = fs.fs_dir.write();
+            fs.delete_locked(&mut dir, "/victim", true, DeleteMode::SkipTrash)
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        assert!(trash::is_purging_entry_path(&staged));
+        assert!(fs.resolve_export_inode(file.id, None, None).is_err());
+        assert!(fs
+            .get_block_locations_by_id("/victim/a", Some(file.id))
+            .is_err());
+    }
+
+    #[test]
+    fn export_reads_require_a_serving_leader() {
+        let fs = test_fs("export-serving-leader");
+        let file = fs.create("/data/a", true).unwrap();
+        fs.master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Follower);
+        assert!(matches!(
+            fs.resolve_export_inode(file.id, None, None).unwrap_err(),
+            FsError::NotLeaderMaster(_)
+        ));
+        assert!(matches!(
+            fs.get_block_locations_by_id("/data/a", Some(file.id))
+                .unwrap_err(),
+            FsError::NotLeaderMaster(_)
+        ));
+    }
+
+    #[test]
+    fn export_resolver_rechecks_leadership_after_namespace_lock() {
+        let fs = test_fs("export-leader-change-under-lock");
+        let file = fs.create("/data/a", true).unwrap();
+        let guard = fs.fs_dir.write();
+        let worker = fs.clone();
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            worker.resolve_export_inode(file.id, None, None)
+        });
+        wait_started.recv().unwrap();
+        fs.master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Follower);
+        drop(guard);
+        assert!(matches!(
+            thread.join().unwrap().unwrap_err(),
+            FsError::NotLeaderMaster(_)
+        ));
     }
 
     #[test]
