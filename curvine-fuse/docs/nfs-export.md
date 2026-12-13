@@ -10,6 +10,14 @@ the backend inode ids, mounts the FUSE filesystem read-only, and refuses writers
 before the backend is opened. Read-write export is out of scope until it has its
 own durability and recovery contract.
 
+Because `nfsd` decodes a handle on every RPC, a repeat lookup of a hot cold node
+is answered from a bounded cache in front of the resolver instead of an RPC. The
+master stays the source of truth: an entry lives for 250 ms, at most 256 chains
+are kept, and a cached chain is only reused while the names it places still agree
+with the daemon's dcache. Any doubt costs one `ResolveInode`. The counters are
+`curvine_fuse_export_resolve_total{status=hit|miss|stale}` and
+`curvine_fuse_export_resolve_rpc_total`.
+
 ## Why the profile exists
 
 A file handle carries `(fsid, nodeid, generation)`. The kernel decodes it on
@@ -114,7 +122,7 @@ than silent reuse.
 
 | Client | Status |
 | --- | --- |
-| Linux `nfs-utils`, `vers=4.1,proto=tcp` | Qualified: mount, read, cold-handle recovery, cross-client rename, replacement, hard-link alias |
+| Linux `nfs-utils`, `vers=4.1,proto=tcp` | Qualified, single and two independent client mounts: mount, read, cold-handle recovery, cross-client rename, replacement, hard-link alias |
 | Linux `vers=4.0` | Expected to work (same decode path); not run |
 | macOS | Not qualified. Must be qualified or explicitly excluded before the feature is announced |
 | Windows built-in NFS client | Out of scope: it requires NFSv3 |
@@ -123,9 +131,11 @@ than silent reuse.
 
 `build/tests/nfs_export_test.sh` runs the matrix end to end: it brings up a
 single-node cluster, mounts the export profile read-only, exports it through
-`nfsd`, mounts an NFSv4.1 client, and drives `name_to_handle_at` /
+`nfsd`, mounts two independent NFSv4.1 clients, and drives `name_to_handle_at` /
 `open_by_handle_at` plus a second writable FUSE client for namespace changes. It
-needs root and `nfs-kernel-server`/`nfs-common` (or `nfs-utils`).
+needs root and `nfs-kernel-server`/`nfs-common` (or `nfs-utils`). It ends with the
+`ResolveInode` RPCs per handle open for the run, which is the number the bounded
+cache exists to keep small.
 
 ```
 sudo cargo build -p curvine-server -p curvine-fuse
@@ -138,14 +148,18 @@ otherwise hides a rename made by another client.
 
 Reference numbers from the qualifying host (kernel 7.0, `nfs-utils` 2.6,
 `vers=4.1`, 200 handle opens on a warm cache): p50 0.11 ms with
-`no_subtree_check`, p50 0.15 ms with `subtree_check`. The per-decode cost that
-`subtree_check` adds shows up when the dentry is cold, which this host could not
-isolate without FUSE-op counters; the operator decision is made on the design
-argument above, not on that measurement.
+`no_subtree_check`, p50 0.15 ms with `subtree_check`. The full matrix costs 4
+`ResolveInode` RPCs for 5 handle opens, all of them cold-start cases; the ones
+that repeat inside the 250 ms window are answered from the cache. The per-decode
+cost that `subtree_check` adds shows up when the dentry is cold, which still needs
+a per-opcode FUSE counter, so the operator decision rests on the design argument
+above rather than on that measurement.
 
 ## Not covered
 
 - Read-write export: no durability, lock, or recovery contract yet.
-- A measured cold-decode cost for `subtree_check`: needs FUSE-op instrumentation
-  (hit rate and master RPCs per NFS operation).
-- macOS and multi-host client qualification.
+- A measured cold-decode cost for `subtree_check`: the resolver counters exist,
+  a per-opcode FUSE counter does not, so the cold reconnect cost is still
+  unmeasured.
+- macOS qualification. The Linux client matrix covers two mounts on one host; a
+  true multi-host run needs a second machine.

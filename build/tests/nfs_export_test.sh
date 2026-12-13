@@ -43,6 +43,7 @@ BIN_DIR="${CURVINE_BIN_DIR:-$PROJECT_DIR/target/debug}"
 MOUNT_PATH="$BASE_DIR/mnt"           # export-profile FUSE mount, served by nfsd
 WRITER_PATH="$BASE_DIR/mnt-writer"   # second client, read-write, for mutations
 NFS_PATH="$BASE_DIR/nfs"             # NFSv4.1 client mount
+NFS_PATH2="$BASE_DIR/nfs2"           # second NFSv4.1 client mount
 CONF="$BASE_DIR/curvine-cluster.toml"
 CONF_SEED="$BASE_DIR/curvine-cluster-seed.toml"
 EXPORT_OPTS="ro,sync,no_subtree_check,all_squash,fsid=782"
@@ -51,6 +52,7 @@ RUN_SUBTREE=1
 
 TOTAL=0
 PASSED=0
+HANDLE_OPENS=0
 FAILED=0
 FAILED_CASES=()
 
@@ -285,9 +287,13 @@ PY
 }
 
 fh_encode() { fh_py | python3 - encode "$1" "$2"; }
-fh_open() { fh_py | python3 - open "$1" "$2" "$3"; }
+fh_open() {
+    echo open >> "$BASE_DIR/handles/opens.log"
+    fh_py | python3 - open "$1" "$2" "$3"
+}
 
 cleanup() {
+    mountpoint -q "$NFS_PATH2" && umount -f "$NFS_PATH2" 2>/dev/null
     mountpoint -q "$NFS_PATH" && umount -f "$NFS_PATH" 2>/dev/null
     mountpoint -q "$WRITER_PATH" && unmount_fuse "$WRITER_PATH"
     if mountpoint -q "$MOUNT_PATH"; then
@@ -310,7 +316,7 @@ main() {
     need_tools
     log "base=$BASE_DIR bin=$BIN_DIR"
     rm -rf "$BASE_DIR"
-    mkdir -p "$BASE_DIR"/{meta,journal,data,logs,mnt,mnt-writer,nfs,handles}
+    mkdir -p "$BASE_DIR"/{meta,journal,data,logs,mnt,mnt-writer,nfs,nfs2,handles}
     write_conf "$CONF" true
     write_conf "$CONF_SEED" false
 
@@ -365,6 +371,21 @@ main() {
     else
         record "warm read through the export" 1
     fi
+
+    # A second client mount of the same export: two independent NFS mounts, as a
+    # multi-client deployment has. Both must read, and both must stay read-only.
+    mount -t nfs -o vers=4.1,proto=tcp "localhost:$MOUNT_PATH/data" "$NFS_PATH2" 2>/dev/null
+    if [ "$(cat "$NFS_PATH2/a.log" 2>/dev/null)" = "hello-nfs-782" ]; then
+        record "a second NFS client reads the same export" 0
+    else
+        record "a second NFS client reads the same export" 1
+    fi
+    if (echo x > "$NFS_PATH2/write-test") 2>/dev/null; then
+        record "the second client is read-only too" 1
+    else
+        record "the second client is read-only too" 0
+    fi
+
     if (echo x > "$NFS_PATH/write-test") 2>/dev/null; then
         record "writes are refused (read-only export)" 1
     else
@@ -442,6 +463,15 @@ main() {
         write_exports "$EXPORT_OPTS"
         sleep 1
     fi
+
+    # Instrumentation summary: ResolveInode RPCs the daemon issued versus the
+    # handle opens that had to go cold. The bounded resolution cache exists to
+    # keep this ratio below one per open; the unit tests pin the accounting, this
+    # line reports what the kernel path actually did.
+    local resolves opens
+    resolves=$(grep -c "cmd=ResolveInode" "$BASE_DIR/logs/audit.log" 2>/dev/null || true)
+    opens=$(wc -l < "$BASE_DIR/handles/opens.log" 2>/dev/null || echo 0)
+    echo "[nfs-export] ResolveInode RPCs during the run: ${resolves:-0} for ${opens:-0} handle opens"
 
     echo
     echo "nfs-export matrix: $PASSED/$TOTAL passed"

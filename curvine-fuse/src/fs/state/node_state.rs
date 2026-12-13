@@ -19,8 +19,9 @@ use crate::fs::state::{DirTreeLock, DirTreeReadGuard, DirTreeWriteGuard};
 use crate::fs::{FuseReader, FuseWriter};
 use crate::fuse_metrics::{
     StateStageTimer, CACHE_RESULT_HIT, CACHE_RESULT_MISS, CACHE_RESULT_PUT, CACHE_STATUS,
-    INVAL_REASON_RMDIR, INVAL_REASON_UNLINK, STATE_KIND_DIR_HANDLES, STATE_KIND_FILE_HANDLES,
-    STATE_KIND_NODE_MAP, STATE_STAGE_DIR_HANDLES, STATE_STAGE_FILE_HANDLES, STATE_STAGE_NODE_MAP,
+    EXPORT_RESOLVE_HIT, EXPORT_RESOLVE_MISS, EXPORT_RESOLVE_STALE, INVAL_REASON_RMDIR,
+    INVAL_REASON_UNLINK, STATE_KIND_DIR_HANDLES, STATE_KIND_FILE_HANDLES, STATE_KIND_NODE_MAP,
+    STATE_STAGE_DIR_HANDLES, STATE_STAGE_FILE_HANDLES, STATE_STAGE_NODE_MAP,
 };
 use crate::raw::fuse_abi::{fuse_attr, fuse_forget_one};
 use crate::{
@@ -43,6 +44,7 @@ use curvine_runtime::sync::{AsyncMutex, AsyncSharedMap, AtomicCounter, RwLockHas
 use futures::stream::{self, StreamExt};
 use log::{debug, error, info, warn};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -93,6 +95,66 @@ impl ExportResolver for MasterResolver {
     }
 }
 
+/// How long a chain the master proved may answer a repeat lookup, and how many
+/// chains are kept. Both are deliberately small: the cache absorbs the per-RPC
+/// decode of a hot cold handle, it does not remember the namespace.
+const EXPORT_HANDLE_CACHE_TTL_MS: u64 = 250;
+const EXPORT_HANDLE_CACHE_CAPACITY: usize = 256;
+
+struct CachedExportChain {
+    chain: Vec<FileStatus>,
+    saved_ms: u64,
+}
+
+/// Bounded, short-lived cache of resolved export chains, in front of the export
+/// resolver (#782).
+///
+/// `nfsd` decodes a file handle on every RPC, so a handle that is cold in the
+/// FUSE inode cache would otherwise cost one `ResolveInode` per NFS request. The
+/// master stays the source of truth: an entry is reused only while
+/// [`NodeState::cached_chain_places_nothing_else`] shows the dcache does not
+/// disagree, and it expires after [`EXPORT_HANDLE_CACHE_TTL_MS`]. Both failure
+/// modes cost one RPC, never a wrong answer.
+#[derive(Default)]
+struct ExportHandleCache {
+    entries: FastHashMap<u64, CachedExportChain>,
+    order: VecDeque<u64>,
+}
+
+impl ExportHandleCache {
+    fn get(&mut self, ino: u64, now_ms: u64) -> Option<Vec<FileStatus>> {
+        let saved_ms = self.entries.get(&ino)?.saved_ms;
+        if now_ms.saturating_sub(saved_ms) > EXPORT_HANDLE_CACHE_TTL_MS {
+            self.remove(ino);
+            return None;
+        }
+        self.entries.get(&ino).map(|entry| entry.chain.clone())
+    }
+
+    fn put(&mut self, ino: u64, chain: &[FileStatus], now_ms: u64) {
+        if self.entries.contains_key(&ino) {
+            self.order.retain(|id| *id != ino);
+        } else if self.entries.len() >= EXPORT_HANDLE_CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            ino,
+            CachedExportChain {
+                chain: chain.to_vec(),
+                saved_ms: now_ms,
+            },
+        );
+        self.order.push_back(ino);
+    }
+
+    fn remove(&mut self, ino: u64) {
+        self.entries.remove(&ino);
+        self.order.retain(|id| *id != ino);
+    }
+}
+
 /// The dataset an export profile serves, pinned on first contact with the
 /// master: the backend id of the mount root and the path that names it.
 struct ExportScope {
@@ -124,6 +186,7 @@ pub struct NodeState {
     meta_cache_ttl: u64,
     export_resolver: Arc<dyn ExportResolver>,
     export_scope: OnceCell<ExportScope>,
+    export_handle_cache: std::sync::Mutex<ExportHandleCache>,
 }
 
 impl NodeState {
@@ -143,6 +206,7 @@ impl NodeState {
             fh_creator: AtomicCounter::new(0),
             export_resolver: Arc::new(MasterResolver { fs: fs.clone() }),
             export_scope: OnceCell::new(),
+            export_handle_cache: std::sync::Mutex::new(ExportHandleCache::default()),
             fs,
             conf,
             enable_meta_cache,
@@ -1353,6 +1417,34 @@ impl NodeState {
         if ino as i64 == scope.id {
             return err_fuse!(libc::ESTALE, "node {} is the export root's backend id", ino);
         }
+
+        // A hot cold handle repeats within a fraction of a second: `nfsd`
+        // decodes per RPC. Reuse the chain the master proved, but only while
+        // every name it places is still free or already this node — the master
+        // stays the source of truth, and any doubt costs one RPC.
+        let now = LocalTime::mills();
+        let cached = self.export_handle_cache.lock().unwrap().get(ino, now);
+        if let Some(chain) = cached {
+            if self.cached_chain_places_nothing_else(&chain) {
+                if self.conf.metrics_enabled {
+                    FuseMetrics::with(|m| m.record_export_resolve(EXPORT_RESOLVE_HIT));
+                }
+                self.dir_write().graft_export_chain(&chain)?;
+                self.sync_legacy_gauges();
+                return Ok(());
+            }
+            self.export_handle_cache.lock().unwrap().remove(ino);
+            if self.conf.metrics_enabled {
+                FuseMetrics::with(|m| m.record_export_resolve(EXPORT_RESOLVE_STALE));
+            }
+        }
+
+        if self.conf.metrics_enabled {
+            FuseMetrics::with(|m| {
+                m.record_export_resolve(EXPORT_RESOLVE_MISS);
+                m.record_export_resolve_rpc();
+            });
+        }
         let chain = self
             .export_resolver
             .resolve(ino as i64, scope.id, &scope.path)
@@ -1367,9 +1459,31 @@ impl NodeState {
             );
         }
 
+        self.export_handle_cache
+            .lock()
+            .unwrap()
+            .put(ino, &chain, now);
         self.dir_write().graft_export_chain(&chain)?;
         self.sync_legacy_gauges();
         Ok(())
+    }
+
+    /// Whether a cached chain would place its nodes only where the dcache agrees:
+    /// the name is free, or it already names that node. A name held by another
+    /// inode means the namespace moved under the chain, so the cache must not be
+    /// used.
+    fn cached_chain_places_nothing_else(&self, chain: &[FileStatus]) -> bool {
+        if chain.len() < 2 {
+            return false;
+        }
+        let dir = self.dir_read();
+        chain.windows(2).all(|pair| {
+            let (parent, child) = (&pair[0], &pair[1]);
+            match dir.get_inode(parent.id as u64, Some(&child.name)) {
+                Some(occupant) => occupant.ino == child.id as u64,
+                None => true,
+            }
+        })
     }
 
     /// The directory whose search permission governs reaching `ino` by name:
@@ -3993,6 +4107,108 @@ mod test {
             assert_eq!(resolver.asked().len(), 1);
             assert_eq!(n_lookup(&state, 40), 2);
         });
+    }
+
+    /// Drop the grafted ancestry the way idle TTL eviction does, so the next
+    /// lookup has to answer for a cold nodeid again.
+    #[cfg(test)]
+    fn evict_export_ancestry(state: &NodeState, inos: &[u64]) {
+        let last = inos[inos.len() - 1];
+        let refs = {
+            let dir = state.dir_read();
+            dir.get_inode(last, None).map(|inode| inode.n_lookup())
+        };
+        if let Some(refs) = refs.filter(|refs| *refs > 0) {
+            state.forget(last, refs).unwrap();
+        }
+        {
+            let mut tree = state.dir_write();
+            for ino in inos {
+                if let Some(inode) = tree.get_inode_mut(*ino, None) {
+                    inode.last_access = 0;
+                }
+            }
+        }
+        for _ in 0..3 {
+            state.clear().unwrap();
+        }
+    }
+
+    /// `nfsd` decodes a handle per RPC, so the same cold nodeid arrives again
+    /// within milliseconds. The bounded cache answers it without a second RPC.
+    #[test]
+    fn export_handle_cache_answers_a_repeat_cold_lookup_without_an_rpc() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_state(&rt, || Ok(export_chain()));
+            state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+            assert_eq!(resolver.asked().len(), 1);
+
+            evict_export_ancestry(&state, &[20, 30, 40]);
+            assert!(
+                state.dir_read().get_inode(40, None).is_none(),
+                "the node must be cold before the cache can answer"
+            );
+
+            state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+            assert_eq!(resolver.asked().len(), 1, "the resolution cache answered");
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/leaf.bin");
+        });
+    }
+
+    /// The cache is not the source of truth: an entry older than its TTL costs
+    /// one RPC, exactly as if it had never been cached.
+    #[test]
+    fn export_handle_cache_expires_after_its_ttl() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_state(&rt, || Ok(export_chain()));
+            state
+                .export_handle_cache
+                .lock()
+                .unwrap()
+                .put(40, &export_chain(), 0);
+
+            state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+            assert_eq!(resolver.asked().len(), 1, "an expired entry asks again");
+        });
+    }
+
+    /// A cached chain may only be reused while the names it places agree with the
+    /// dcache; a name another inode took means the namespace moved.
+    #[test]
+    fn export_chain_guard_rejects_a_name_another_inode_holds() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, _) = export_state(&rt, || Ok(export_chain()));
+            state
+                .dir_write()
+                .graft_export_chain(&export_chain())
+                .unwrap();
+            assert!(state.cached_chain_places_nothing_else(&export_chain()));
+
+            let mut replacement = export_chain();
+            replacement[3] = export_file("leaf.bin", 41);
+            state.dir_write().graft_export_chain(&replacement).unwrap();
+            assert!(
+                !state.cached_chain_places_nothing_else(&export_chain()),
+                "a name held by another inode must invalidate the cached chain"
+            );
+        });
+    }
+
+    /// Bounded: the oldest chain leaves when the cache is full.
+    #[test]
+    fn export_handle_cache_is_bounded() {
+        let chain = export_chain();
+        let capacity = super::EXPORT_HANDLE_CACHE_CAPACITY as u64;
+        let mut cache = super::ExportHandleCache::default();
+        for id in 0..(capacity + 8) {
+            cache.put(1000 + id, &chain, 1);
+        }
+        assert_eq!(cache.entries.len(), capacity as usize);
+        assert!(cache.get(1000, 1).is_none(), "the oldest chain was evicted");
+        assert!(cache.get(1000 + capacity + 7, 1).is_some());
     }
 
     /// The kernel balances every lookup reply with a FORGET, so a recovered node

@@ -90,6 +90,11 @@ pub(crate) const CACHE_RESULT_PUT: &str = "put";
 
 pub(crate) const NODE_CACHE_OP_LOOKUP: &str = "lookup";
 
+/// Outcome of one export handle-resolution attempt (#782).
+pub(crate) const EXPORT_RESOLVE_HIT: &str = "hit";
+pub(crate) const EXPORT_RESOLVE_MISS: &str = "miss";
+pub(crate) const EXPORT_RESOLVE_STALE: &str = "stale";
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const INVAL_REASON_SETATTR: &str = "setattr";
 pub(crate) const INVAL_REASON_RESIZE: &str = "resize";
@@ -214,6 +219,8 @@ pub struct FuseMetrics {
     pub(crate) user_meta_cache_total: CounterVec,
     pub(crate) user_meta_cache_invalidations_total: CounterVec,
     pub(crate) node_cache_total: CounterVec,
+    pub(crate) export_resolve_total: CounterVec,
+    pub(crate) export_resolve_rpc_total: Counter,
     pub(crate) negative_entry_returned_total: Counter,
     pub(crate) readdir_entries: HistogramVec,
     pub(crate) readdir_duration_us: HistogramVec,
@@ -566,6 +573,18 @@ impl FuseMetrics {
                 "curvine_fuse_node_cache_total",
                 "NodeMap dcache lookup outcome on the real FUSE Lookup path. status=hit|miss",
                 &["operation", "status"],
+            )?,
+            export_resolve_total: m::new_counter_vec(
+                "curvine_fuse_export_resolve_total",
+                "Export handle-resolution outcome for a cold nodeid (#782). status=hit (answered from \
+                 the bounded resolution cache), miss (asked the master), stale (cached chain no \
+                 longer placed the node, so the master was asked)",
+                &["status"],
+            )?,
+            export_resolve_rpc_total: m::new_counter(
+                "curvine_fuse_export_resolve_rpc_total",
+                "ResolveInode RPCs issued to the master for cold export handles (#782). One per NFS \
+                 operation that cannot be answered from the resolution cache",
             )?,
             negative_entry_returned_total: m::new_counter(
                 "curvine_fuse_negative_entry_returned_total",
@@ -942,6 +961,16 @@ impl FuseMetrics {
         self.user_meta_cache_total
             .with_label_values(&[cache, status])
             .inc();
+    }
+
+    /// One export handle-resolution attempt: `hit`, `miss` or `stale`.
+    pub(crate) fn record_export_resolve(&self, status: &'static str) {
+        self.export_resolve_total.with_label_values(&[status]).inc();
+    }
+
+    /// One `ResolveInode` RPC issued for a cold handle.
+    pub(crate) fn record_export_resolve_rpc(&self) {
+        self.export_resolve_rpc_total.inc();
     }
 
     pub(crate) fn record_node_cache_lookup(&self, status: &'static str) {
