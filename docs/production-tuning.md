@@ -18,7 +18,7 @@ marked *arithmetic* are computed from the configuration and were not measured.
 | `client.read_chunk_size` | 128KB | 256KB | Larger read RPCs and larger RPC buffers for every connection of that client. |
 | `client.read_chunk_num` | 8 | 12 | The per-open-file read window is `read_chunk_size × read_chunk_num`: 1 MiB by default, 3 MiB tuned. |
 | `fuse.entry_timeout`, `fuse.attr_timeout` | 1s | 60s on read-mostly mounts only | Changes made by other clients stay invisible for longer; see below. |
-| `fuse.reader_idle_timeout` | 60s | — | An open handle gives back its UFS prefetch window (`opendal.read_chunk_size × opendal.read_concurrent`, 4 MiB at the defaults, plus the buffered chunk) after this long without a read. Raise it if a long pause in a sequential read should not cost a refetch of the dropped remainder (at most one `read_chunk_size`) plus one Range GET before the stream is rebuilt; `0` disables the reaper and the window stays until close. |
+| `fuse.reader_idle_timeout` | 20s | — | An open handle gives back its UFS prefetch window (`opendal.read_chunk_size × opendal.read_concurrent`, 4 MiB at the defaults, plus the buffered chunk) after this long without a read. Raise it if a long pause in a sequential read should not cost one Range GET of up to `read_chunk_size` from the read position (the stream is rebuilt on the next contiguous chunk); `0` disables the reaper and the window stays until close. |
 
 `max_background` and `congestion_threshold` are passed to the kernel when the
 mount is initialized. They only matter for many concurrent readers or writers;

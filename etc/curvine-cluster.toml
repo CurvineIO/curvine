@@ -378,7 +378,7 @@ negative_timeout = 0      # negative-lookup (ENOENT) cache; 0 = disabled
 # kernel owns open handles, so only the daemon can reclaim it; a workload that
 # opens one handle per file and never closes it would otherwise accumulate the
 # window per file. 0 disables the reaper.
-# reader_idle_timeout = "60s"
+# reader_idle_timeout = "20s"
 
 # User-side metadata cache: the inode/status copies curvine-fuse keeps for
 # itself. Both keys are optional (tri-state): omitted = derive from the kernel
