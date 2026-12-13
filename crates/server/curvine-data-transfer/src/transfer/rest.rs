@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
-use super::service::{job_to_proto, reject_relative_segments};
+use super::service::{decode_transfer_command, job_to_proto, reject_relative_segments};
 use super::{task_summary_to_proto, TransferService, TransferStore, TransferStoreBackend};
 
 const DEFAULT_JOB_PAGE_SIZE: u32 = 20;
@@ -550,16 +550,30 @@ async fn submit_job(
                     let legacy_job = service
                         .get_transfer_by_request(&submitter, &legacy_request_id)
                         .map_err(ApiError::from_fs)?;
-                    if legacy_job.is_some() {
-                        // This retries a submit accepted before the digest was
-                        // versioned, so the row carries the unversioned request
-                        // id. Reuse it: submitting under the new id would create
-                        // a duplicate file-list transfer.
-                        log::info!(
-                            "transfer submit matched pre-upgrade request id {legacy_request_id} for submitter {submitter}"
-                        );
-                        command.client_request_id = legacy_request_id;
-                        existing = legacy_job;
+                    if let Some(legacy_job) = legacy_job {
+                        // The legacy digest joins entries with "\n", which is
+                        // not injective: ["a", "b"] and ["a\nb"] share one
+                        // digest. Reuse the row only when the stored command
+                        // carries the same ordered files; otherwise keep the
+                        // versioned id and let the store create the new job.
+                        let same_files = decode_transfer_command(legacy_job.command_json.as_bytes())
+                            .map(|stored| stored.files == command.files)
+                            .unwrap_or(false);
+                        if same_files {
+                            // This retries a submit accepted before the digest
+                            // was versioned, so the row carries the unversioned
+                            // request id. Reuse it: submitting under the new id
+                            // would create a duplicate file-list transfer.
+                            log::info!(
+                                "transfer submit matched pre-upgrade request id {legacy_request_id} for submitter {submitter}"
+                            );
+                            command.client_request_id = legacy_request_id;
+                            existing = Some(legacy_job);
+                        } else {
+                            log::info!(
+                                "transfer submit kept the versioned request id: pre-upgrade row {legacy_request_id} holds a different file list"
+                            );
+                        }
                     }
                 }
             }
@@ -1565,6 +1579,146 @@ mod tests {
         let jobs = store.list_active_transfers().unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].job_id, old_job.job_id);
+    }
+
+    #[tokio::test]
+    async fn submit_job_does_not_adopt_a_pre_upgrade_row_with_a_different_file_list() {
+        use std::collections::HashMap as StdHashMap;
+        use std::time::Duration;
+
+        use axum::http::HeaderMap;
+        use bytes::Bytes;
+        use curvine_client_core::file::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_model::MountInfo;
+        use curvine_runtime::common::Utils;
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use crate::transfer::ClusterMetadataCache;
+
+        let store = Arc::new(TransferStoreBackend::Memory(MemoryTransferStore::new()));
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let cache = ClusterMetadataCache::new(fs);
+        cache.set_snapshot_for_test(ClusterSnapshot {
+            version: 1,
+            mounts: vec![MountInfo {
+                ufs_path: "s3://bucket/dir".to_string(),
+                cv_path: "/data/dir".to_string(),
+                ..Default::default()
+            }],
+            workers: Vec::new(),
+            updated_at: 1,
+        });
+        let service = TransferService::with_cache(store.clone(), cache, Duration::from_secs(60));
+
+        // A pre-upgrade submit of two files persisted the "\n"-joined digest.
+        let legacy_files = vec![
+            "s3://bucket/dir/a.parquet".to_string(),
+            "s3://bucket/dir/b.parquet".to_string(),
+        ];
+        let base_request_id = TransferCommand::default_client_request_id_with_overwrite(
+            TransferKind::Load,
+            "s3://bucket/dir",
+            "/data/dir",
+            true,
+        );
+        let legacy_request_id = format!(
+            "{base_request_id}_files_{}",
+            Utils::md5(legacy_files.join("\n"))
+        );
+        let mut old_command = TransferCommand {
+            kind: TransferKind::Load,
+            source_path: "s3://bucket/dir".to_string(),
+            target_path: "/data/dir".to_string(),
+            client_request_id: legacy_request_id.clone(),
+            submitter: "tester".to_string(),
+            tenant: String::new(),
+            options: Default::default(),
+            files: legacy_files.clone(),
+        };
+        old_command.set_overwrite(true);
+        // The old row survives after its job completed; the new submit arrives
+        // afterwards, like the retry in the review scenario.
+        let old_job = TransferJobRecord {
+            job_key: old_command.job_key(),
+            job_id: "legacy-job".to_string(),
+            run_id: 1,
+            kind: TransferKind::Load,
+            source_path: old_command.source_path.clone(),
+            target_path: old_command.target_path.clone(),
+            command_json: String::from_utf8(serde_json::to_vec(&old_command).unwrap()).unwrap(),
+            spec_version: 0,
+            spec_blob: Vec::new(),
+            mount_snapshot_json: "{}".to_string(),
+            secret_ref_json: "{}".to_string(),
+            cluster_snapshot_version: 0,
+            cv_metadata_epoch: None,
+            state: TransferState::Completed,
+            owner: String::new(),
+            lease_epoch: 0,
+            lease_expire_at: 0,
+            cancel_requested: false,
+            summary: Default::default(),
+            client_request_id: legacy_request_id.clone(),
+            submitter: "tester".to_string(),
+            tenant: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        store
+            .create_or_get_by_request_id_checked(old_job.clone())
+            .unwrap();
+
+        // This single-entry list joins to the same legacy digest as the stored
+        // two-entry list, but it names different files: adopting the old row
+        // would hand the caller a job for a different submission, or fail the
+        // submit as "already bound to a different command".
+        let colliding_file = legacy_files.join("\n");
+        let colliding_command = TransferCommand {
+            files: vec![colliding_file.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            colliding_command.legacy_files_digest(),
+            Some(Utils::md5(legacy_files.join("\n")))
+        );
+
+        let state = RestState::new(service);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let body = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "source_path": "s3://bucket/dir",
+                "submitter": "tester",
+                "files": [colliding_file],
+            }))
+            .unwrap(),
+        );
+        let response = submit_job(State(state), Query(StdHashMap::new()), headers, body)
+            .await
+            .unwrap();
+
+        // A created job is accepted with 202; adopting an existing row answers 200.
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let jobs = store.list_active_transfers().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_ne!(jobs[0].job_id, old_job.job_id);
+        let expected_id = format!(
+            "{base_request_id}_files_{}_{}",
+            TransferCommand::FILES_REQUEST_ID_VERSION,
+            colliding_command.files_digest().unwrap()
+        );
+        assert_eq!(jobs[0].client_request_id, expected_id);
+        let stored = store
+            .get_transfer_by_request("tester", &legacy_request_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, TransferState::Completed);
     }
 
     #[tokio::test]
