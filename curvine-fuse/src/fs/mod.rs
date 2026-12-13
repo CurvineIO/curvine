@@ -23,6 +23,9 @@ pub use self::curvine_file_system::CurvineFileSystem;
 
 mod plock_wait_registry;
 
+mod reader_reclaim;
+pub(crate) use self::reader_reclaim::ReaderReclaimTask;
+
 pub mod state;
 
 pub mod operator;

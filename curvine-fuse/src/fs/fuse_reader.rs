@@ -30,11 +30,24 @@ use curvine_runtime::sync::channel::{
 use curvine_runtime::sync::ErrorMonitor;
 use log::debug;
 use log::{error, warn};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+/// Monotonic milliseconds since this process started; the idle-reclaim clock.
+/// Wall-clock time must not be used: the reaper compares stamps across threads.
+pub(crate) fn mono_ms() -> u64 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
 
 enum ReadTask {
     Read(i64, usize, FuseResponse, Option<ReadQueueGuard>),
     Complete(CallSender<FsResult<()>>, Option<FuseResponse>),
+    Reclaim(CallSender<bool>),
 }
 
 pub struct FuseReader {
@@ -44,6 +57,9 @@ pub struct FuseReader {
     err_monitor: Arc<ErrorMonitor<FsError>>,
     status: FileStatus,
     read_wait_metrics: Option<Arc<ReadWaitMetrics>>,
+    /// `mono_ms()` of the last read this handle served. The idle reaper compares
+    /// it against its TTL before asking the reader to give memory back.
+    last_read_ms: AtomicU64,
 }
 
 impl FuseReader {
@@ -100,6 +116,7 @@ impl FuseReader {
             err_monitor,
             status,
             read_wait_metrics,
+            last_read_ms: AtomicU64::new(mono_ms()),
         }
     }
 
@@ -124,6 +141,7 @@ impl FuseReader {
     }
 
     pub async fn read(&self, op: Read<'_>, reply: FuseResponse) -> FsResult<()> {
+        self.last_read_ms.store(mono_ms(), Ordering::Relaxed);
         Self::enqueue_read(
             &self.sender,
             op.arg.offset as i64,
@@ -165,6 +183,38 @@ impl FuseReader {
             sender.send(task).await?;
         }
         Ok(())
+    }
+
+    /// Give back the prefetch memory an open-but-idle handle still holds.
+    ///
+    /// The kernel keeps open handles alive, so a reader that read once and is
+    /// never touched again would hold its UFS window (several MiB) until close.
+    /// The reclaim runs as a task on the reader's own queue, behind any reads
+    /// already enqueued, so it can drop state without racing a read.
+    /// Returns whether anything was released.
+    pub async fn reclaim_idle(&self, now_ms: u64, ttl_ms: u64) -> bool {
+        let last = self.last_read_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(last) < ttl_ms {
+            return false;
+        }
+
+        // Whatever the outcome, remember the visit: a handle that holds nothing
+        // must not be re-queued on every sweep.
+        self.last_read_ms.store(now_ms, Ordering::Relaxed);
+        let (tx, rx) = CallChannel::channel();
+        let ask = async {
+            if self.sender.send(ReadTask::Reclaim(tx)).await.is_err() {
+                return false;
+            }
+            // The task answers behind any reads already enqueued. A slow read
+            // must not stall the whole sweep, so the control message gets a
+            // short budget and the handle is left for a later pass.
+            rx.receive().await.unwrap_or(false)
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_millis(100), ask).await,
+            Ok(true)
+        )
     }
 
     pub async fn complete(&self, reply: Option<FuseResponse>) -> FsResult<()> {
@@ -237,6 +287,11 @@ impl FuseReader {
                     }
                 }
 
+                ReadTask::Reclaim(tx) => {
+                    let reclaimed = reader.reclaim_idle().await;
+                    let _ = tx.send(reclaimed);
+                }
+
                 ReadTask::Complete(tx, reply) => {
                     // Complete/release IO accounting lives at send_stream to avoid double-counting.
                     let res = reader.complete().await;
@@ -253,14 +308,15 @@ impl FuseReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::state::FileHandle;
     use crate::fuse_metrics::{
         ActiveGuard, FuseMetrics, FuseReqCtx, FuseReqKind, FuseReqLabels, IO_TYPE_READ,
         STAGE_STREAM_IO,
     };
     use crate::raw::fuse_abi::{fuse_in_header, fuse_read_in};
     use crate::session::{FuseResponse, FuseTask};
-    use curvine_client::unified::UnifiedReader;
-    use curvine_fs_api::local::LocalReader;
+    use curvine_client::unified::{FallbackFsReader, UfsFileSystem, UnifiedReader};
+    use curvine_fs_api::local::{LocalFilesystem, LocalReader};
     use curvine_metrics::Metrics as m;
     use curvine_runtime::runtime::AsyncRuntime;
     use curvine_runtime::sync::channel::AsyncChannel;
@@ -326,6 +382,168 @@ mod tests {
         );
     }
 
+    /// Build a fallback reader over a temp file: the Curvine block has no
+    /// replicas, so every Curvine read fails with `no available worker` and the
+    /// handle serves from the local UFS — the shape of an uncached object on a
+    /// cache-mode mount.
+    fn fallback_reader_over_temp_file(
+        rt: &Arc<AsyncRuntime>,
+        file: &std::path::Path,
+        len: i64,
+    ) -> (UnifiedReader, Path) {
+        use curvine_client_core::file::{FsContext, FsReader};
+        use curvine_config::ClusterConf;
+        use curvine_model::{ExtendedBlock, FileBlocks, FileType, LocatedBlock, StorageType};
+
+        let ctx = Arc::new(FsContext::with_rt(ClusterConf::default(), rt.clone()).unwrap());
+        let path = Path::from_str(file.to_string_lossy()).unwrap();
+        let block = ExtendedBlock::with_alloc(1, len, StorageType::Disk, FileType::File, None);
+        let status = FileStatus {
+            len,
+            block_size: len,
+            ..Default::default()
+        };
+        let blocks = FileBlocks::new(status, vec![LocatedBlock::new(block, vec![])]);
+        let cv = FsReader::new(path.clone(), ctx, blocks).unwrap();
+        let ufs = UfsFileSystem::Local(LocalFilesystem::new(4096));
+        let reader = FallbackFsReader::new(cv, path.clone(), ufs, false);
+        (UnifiedReader::Fallback(reader), path)
+    }
+
+    fn flatten(chunks: &[curvine_io::DataSlice]) -> Vec<u8> {
+        chunks
+            .iter()
+            .flat_map(|chunk| chunk.as_slice().iter().copied())
+            .collect()
+    }
+
+    #[test]
+    fn idle_reclaim_frees_the_fallback_window_and_keeps_payload() {
+        use curvine_fs_api::Reader;
+
+        const FILE_LEN: usize = 1024 * 1024;
+        const READ_SIZE: usize = 1000;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cv-fuse-reclaim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.bin");
+        let data: Vec<u8> = (0..FILE_LEN).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &data).unwrap();
+
+        let rt = Arc::new(AsyncRuntime::current_thread("reader-reclaim-test"));
+        rt.block_on(async {
+            let (mut reader, _path) = fallback_reader_over_temp_file(&rt, &file, FILE_LEN as i64);
+            // Read less than one UFS chunk so the remainder stays buffered in the
+            // reader — the state an idle handle would otherwise pin.
+            let first = flatten(&reader.fuse_read(0, READ_SIZE).await.unwrap());
+            assert_eq!(first, data[..READ_SIZE]);
+
+            // Idle reclaim gives the buffered remainder back.
+            assert!(reader.reclaim_idle().await);
+            // Nothing left to reclaim on a clean handle.
+            assert!(!reader.reclaim_idle().await);
+
+            // The handle keeps its position and payload: the next read refetches
+            // from UFS and returns the same bytes.
+            let again = flatten(&reader.fuse_read(0, READ_SIZE).await.unwrap());
+            assert_eq!(again, first);
+
+            reader.complete().await.unwrap();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_reclaim_is_gated_by_the_last_read_and_works_through_a_handle() {
+        const FILE_LEN: usize = 64 * 1024;
+        let dir = std::env::temp_dir().join(format!(
+            "cv-fuse-reclaim-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.bin");
+        std::fs::write(&file, vec![7u8; FILE_LEN]).unwrap();
+
+        let rt = Arc::new(AsyncRuntime::current_thread("reader-reclaim-gate"));
+        rt.block_on(async {
+            let (reader, _path) = fallback_reader_over_temp_file(&rt, &file, FILE_LEN as i64);
+            let conf = FuseConf {
+                metrics_enabled: false,
+                ..Default::default()
+            };
+            let reader = Arc::new(FuseReader::new(&conf, rt.clone(), reader));
+
+            // A read without a Curvine replica falls back to the local UFS and
+            // leaves the rest of its 4 KiB chunk buffered in the reader.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                read_and_check_reply(&reader, 0, 1000),
+            )
+            .await
+            .expect("read did not complete");
+
+            // A recent read is not idle.
+            assert!(!reader.reclaim_idle(mono_ms(), 60_000).await);
+            // Past the TTL the fallback reader's window goes; retry with a later
+            // stamp so a slow runner spending the 100 ms budget is not a failure.
+            let mut reclaimed = false;
+            for i in 1..=5 {
+                if reader.reclaim_idle(mono_ms() + 60_001 * i, 60_000).await {
+                    reclaimed = true;
+                    break;
+                }
+            }
+            assert!(reclaimed);
+
+            // The open handle keeps working after the reclaim (and buffers the
+            // remainder of the fresh read again).
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                read_and_check_reply(&reader, 0, 1000),
+            )
+            .await
+            .expect("post-reclaim read did not complete");
+
+            // The handle-level entry point applies the same idle gate.
+            let handle = FileHandle::new_backend(
+                1,
+                1,
+                Some(reader.clone()),
+                None,
+                FileStatus {
+                    len: FILE_LEN as i64,
+                    ..Default::default()
+                },
+            );
+            assert!(!handle.reclaim_reader_idle(mono_ms(), 60_000).await);
+            let mut reclaimed = false;
+            for i in 1..=5 {
+                if handle
+                    .reclaim_reader_idle(mono_ms() + 60_001 * i, 60_000)
+                    .await
+                {
+                    reclaimed = true;
+                    break;
+                }
+            }
+            assert!(reclaimed);
+
+            reader.complete(None).await.unwrap();
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn seek_prefetch_updates_for_curvine_and_fallback_read_tasks() {
         use curvine_client::unified::{FallbackFsReader, UfsFileSystem};
@@ -368,7 +586,7 @@ mod tests {
                     let updates = cv.observe_read_end();
                     let reader = if fallback {
                         let ufs = UfsFileSystem::Local(LocalFilesystem::new(READ_SIZE as usize));
-                        UnifiedReader::Fallback(FallbackFsReader::new(cv, path.clone(), ufs, true))
+                        UnifiedReader::Fallback(FallbackFsReader::new(cv, path.clone(), ufs, false))
                     } else {
                         UnifiedReader::Cv(cv)
                     };

@@ -1069,6 +1069,18 @@ impl NodeState {
             .collect::<Vec<_>>()
     }
 
+    /// Give back prefetch memory held by the readers of open-but-idle handles.
+    /// Returns how many handles released something.
+    pub async fn reclaim_idle_readers(&self, now_ms: u64, ttl_ms: u64) -> usize {
+        let mut reclaimed = 0;
+        for handle in self.all_handles() {
+            if handle.reclaim_reader_idle(now_ms, ttl_ms).await {
+                reclaimed += 1;
+            }
+        }
+        reclaimed
+    }
+
     pub fn all_dir_handles(&self) -> Vec<Arc<DirHandle>> {
         let lock = self.dir_handles.read();
         lock.values()
@@ -3397,5 +3409,65 @@ mod test {
 
             let _ = std::fs::remove_file(&local_path);
         });
+    }
+    #[test]
+    fn reclaim_idle_readers_only_touches_handles_past_the_ttl() {
+        use crate::fs::fuse_reader::mono_ms;
+        use crate::fs::FuseReader;
+        use curvine_client::unified::UnifiedReader;
+        use curvine_config::FuseConf;
+        use curvine_fs_api::local::LocalReader;
+        use curvine_fs_api::Reader;
+
+        crate::FuseMetrics::ensure_init().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "cv-node-reclaim-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("d.bin");
+        std::fs::write(&file, vec![9u8; 8 * 1024]).unwrap();
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
+            let fuse_conf: FuseConf = conf.fuse.clone();
+            let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            // A 1 KiB read of a 4 KiB chunk leaves 3 KiB buffered in the reader.
+            let path = Path::from_str(file.to_string_lossy()).unwrap();
+            let mut reader = UnifiedReader::Local(LocalReader::new(&path, 4096).unwrap());
+            let _ = reader.fuse_read(0, 1000).await.unwrap();
+            let reader = Arc::new(FuseReader::new(&fuse_conf, rt.clone(), reader));
+            state
+                .insert_handle_with_writer(
+                    1,
+                    Some(reader),
+                    None,
+                    FileStatus::with_name(1, "f".to_string(), false),
+                )
+                .await;
+
+            // Before the TTL nothing is reclaimed; past it the buffered chunk goes;
+            // a second sweep finds nothing left.
+            assert_eq!(state.reclaim_idle_readers(mono_ms(), 60_000).await, 0);
+            assert_eq!(
+                state.reclaim_idle_readers(mono_ms() + 60_001, 60_000).await,
+                1
+            );
+            assert_eq!(
+                state
+                    .reclaim_idle_readers(mono_ms() + 120_000, 60_000)
+                    .await,
+                0
+            );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

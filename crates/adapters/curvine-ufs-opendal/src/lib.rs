@@ -416,6 +416,12 @@ pub struct OpendalReader {
     chunk_size: usize,
     concurrent: usize,
     byte_stream: Option<opendal::FuturesBytesStream>,
+    /// End offset of the chunk this reader returned last, or -1 before the first
+    /// read and after a jump. A read that starts here continues the scan and
+    /// gets the concurrent prefetch stream; any other read is served by one
+    /// plain Range GET and keeps no window, so a one-shot open (the shape of a
+    /// random `mmap` touch over a shard) never pays for prefetch.
+    last_read_end: i64,
     status: FileStatus,
     read_policy: ReadPolicy,
     /// Hard upper bound for one chunk fetch, including opendal's own retries.
@@ -423,6 +429,33 @@ pub struct OpendalReader {
 }
 
 impl OpendalReader {
+    /// A single Range request for the chunk at `self.pos`, without touching the
+    /// streaming reader.
+    async fn range_read(&self) -> FsResult<bytes::Bytes> {
+        let start = self.pos as u64;
+        let end = start
+            .saturating_add(self.chunk_size as u64)
+            .min(self.length as u64);
+
+        let data = self
+            .operator
+            .read_with(&self.object_path)
+            .range(start..end)
+            .await
+            .map_err(|e| opendal_error("Failed to read range", &self.object_path, e))?
+            .to_bytes();
+        let expected = (end - start) as usize;
+        if data.len() != expected {
+            return err_box!(format!(
+                "short range read at {}: expected {} bytes, got {}",
+                self.pos,
+                expected,
+                data.len()
+            ));
+        }
+        Ok(data)
+    }
+
     /// Fetch the next chunk without the outer deadline; see [`Reader::read_chunk0`].
     async fn read_chunk0_inner(&mut self) -> FsResult<DataSlice> {
         if !self.has_remaining() {
@@ -432,30 +465,20 @@ impl OpendalReader {
 
         if self.read_policy.is_random() {
             self.byte_stream = None;
-
-            let start = self.pos as u64;
-            let end = start
-                .saturating_add(self.chunk_size as u64)
-                .min(self.length as u64);
-
-            let data = self
-                .operator
-                .read_with(&self.object_path)
-                .range(start..end)
-                .await
-                .map_err(|e| opendal_error("Failed to read random range", &self.object_path, e))?
-                .to_bytes();
-            let expected = (end - start) as usize;
-            if data.len() != expected {
-                return err_box!(format!(
-                    "short random range read at {}: expected {} bytes, got {}",
-                    self.pos,
-                    expected,
-                    data.len()
-                ));
-            }
+            let data = self.range_read().await?;
 
             self.read_policy = ReadPolicy::Sequential;
+            self.last_read_end = self.pos + data.len() as i64;
+            return Ok(DataSlice::Bytes(data));
+        }
+
+        // A jump (or the first read of a handle) starts a new scan: serve it as a
+        // single Range GET. Only once the caller keeps reading forward does a
+        // prefetch window pay for itself.
+        let contiguous = self.last_read_end >= 0 && self.pos == self.last_read_end;
+        if self.byte_stream.is_none() && !contiguous {
+            let data = self.range_read().await?;
+            self.last_read_end = self.pos + data.len() as i64;
             return Ok(DataSlice::Bytes(data));
         }
 
@@ -481,7 +504,10 @@ impl OpendalReader {
             None => return err_box!("byte stream is not initialized"),
         };
         match next {
-            Some(Ok(chunk)) => Ok(DataSlice::Bytes(chunk)),
+            Some(Ok(chunk)) => {
+                self.last_read_end = self.pos + chunk.len() as i64;
+                Ok(DataSlice::Bytes(chunk))
+            }
             Some(Err(e)) => {
                 self.byte_stream = None;
                 Err(opendal_io_error(
@@ -548,12 +574,15 @@ impl Reader for OpendalReader {
         let to_skip = pos - self.pos;
         if to_skip >= 0 && to_skip <= self.chunk.len() as i64 {
             self.chunk.advance(to_skip as usize);
-        } else {
-            self.chunk.clear();
-            self.byte_stream = None;
-            self.read_policy = ReadPolicy::Random;
+            self.pos = pos;
+            self.last_read_end = pos + self.chunk.len() as i64;
+            return Ok(());
         }
 
+        self.chunk.clear();
+        self.byte_stream = None;
+        self.read_policy = ReadPolicy::Random;
+        self.last_read_end = -1;
         self.pos = pos;
         Ok(())
     }
@@ -561,7 +590,23 @@ impl Reader for OpendalReader {
     async fn complete(&mut self) -> FsResult<()> {
         self.byte_stream = None;
         self.chunk = DataSlice::Empty;
+        self.last_read_end = -1;
         Ok(())
+    }
+
+    /// Drop the prefetch stream a forward scan built and the buffered remainder
+    /// of the last chunk. `pos` already points past what the caller consumed, so
+    /// the next read refetches from there and the handle keeps working.
+    async fn reclaim_idle(&mut self) -> bool {
+        let stream = self.byte_stream.take().is_some();
+        // The remainder shares its allocation with the whole 1 MiB chunk, so an
+        // idle handle must not keep it either.
+        let buffered = !self.chunk.is_empty();
+        if buffered {
+            self.chunk = DataSlice::Empty;
+        }
+        self.last_read_end = -1;
+        stream || buffered
     }
 }
 
@@ -1444,6 +1489,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
             chunk_size: self.read_chunk_size,
             concurrent: self.read_concurrent,
             byte_stream: None,
+            last_read_end: -1,
             status,
             read_policy: ReadPolicy::Sequential,
             operation_timeout: self.operation_timeout,
@@ -1777,21 +1823,49 @@ mod range_read_tests {
                     .flat_map(|chunk| chunk.as_slice().iter().copied())
                     .collect();
                 assert_eq!(got, &data[next..next + chunk_size]);
+                // The first contiguous follow-up read is what turns on the
+                // streaming reader; the random first read did not.
                 assert!(reader.byte_stream.is_some());
 
                 reader.complete().await.unwrap();
 
                 let mut reader = fs.open(&path).await.unwrap();
+                // One-shot open: the first chunk is a plain Range GET and keeps
+                // no window, so an mmap touch never pays for prefetch.
                 reader.fuse_read(0, 64).await.unwrap();
-                assert!(reader.byte_stream.is_some());
-                reader.seek(128).await.unwrap();
                 assert!(
-                    !reader.read_policy.is_random(),
-                    "seek within the buffered chunk must preserve sequential mode"
+                    reader.byte_stream.is_none(),
+                    "the first read of a handle must not build a prefetch window"
                 );
+                let got = reader.fuse_read(64, 64).await.unwrap();
+                assert_eq!(got[0].as_slice(), &data[64..128]);
+                assert!(
+                    reader.byte_stream.is_none(),
+                    "the remainder of the buffered chunk is served without a window"
+                );
+                // The next chunk read continues the scan and turns streaming on.
+                let got = reader.fuse_read(chunk_size as i64, 64).await.unwrap();
+                assert_eq!(got[0].as_slice(), &data[chunk_size..chunk_size + 64]);
                 assert!(reader.byte_stream.is_some());
-                let got = reader.fuse_read(128, 64).await.unwrap();
-                assert_eq!(got[0].as_slice(), &data[128..192]);
+
+                // Idle reclaim drops the window but keeps the position: the next
+                // read resumes at the same offset and re-enters the lazy path.
+                let pos_before = reader.pos();
+                assert!(reader.reclaim_idle().await);
+                assert!(reader.byte_stream.is_none());
+                assert!(
+                    reader.chunk.is_empty(),
+                    "an idle handle must not keep the buffered chunk either"
+                );
+                assert_eq!(reader.pos(), pos_before);
+                // `pos` was the start of the discarded remainder, so reading
+                // there refetches it with a single Range GET.
+                let got = reader.fuse_read(pos_before, 64).await.unwrap();
+                assert_eq!(
+                    got[0].as_slice(),
+                    &data[pos_before as usize..(pos_before + 64) as usize]
+                );
+                assert!(reader.byte_stream.is_none());
 
                 let tail = data.len() - 8;
                 let got = reader.fuse_read(tail as i64, 8).await.unwrap();
