@@ -232,6 +232,33 @@ impl DirTree {
         // this function infallible, so a failed lookup does not mutate the tree at all.
         self.get_dir_mut_check(parent)?;
 
+        // Export mode: the name now belongs to another backend inode. Reusing the
+        // cached node would expose one file's bytes under another file's node id,
+        // so the stale dentry goes the way a rename-over removes it and the
+        // replacement is installed under its own id. Refusing the lookup instead
+        // would leave every client failing until the entry aged out.
+        if self.conf.export_mode {
+            if let Some(occupant) = self
+                .get_ino(parent, Some(name))
+                .filter(|ino| *ino != status.id as u64)
+            {
+                let (reclaim, was_canonical) = {
+                    let inode = self.get_inode_mut_check(occupant, None)?;
+                    let was_canonical = inode.parent == parent && inode.name == name;
+                    inode.sub_ref(1);
+                    inode.sub_link(1);
+                    (inode.should_unref(), was_canonical)
+                };
+                self.get_dir_mut_check(parent)?.remove_child(name);
+                if reclaim {
+                    self.remove_inode(occupant);
+                } else if was_canonical {
+                    // A surviving hard link keeps a path for the old node.
+                    self.repoint_to_surviving_link(occupant);
+                }
+            }
+        }
+
         let ino = match self.get_inode_mut(parent, Some(name)) {
             Some(inode) => {
                 // Path A: same (parent, name) dentry already cached.
@@ -348,8 +375,18 @@ impl DirTree {
 
         if let Some(ino) = existing_ino {
             let inode = self.get_inode_check(ino, None)?;
-            if self.conf.export_mode && status.id != ino as i64 {
-                return err_fuse!(libc::EIO, "backend identity changed for node {}", ino);
+            // Export mode: a `(parent, name)` still occupied by another backend
+            // inode means the name was replaced, not reused. `lookup` detaches
+            // that dentry and installs the new inode under its own id, so the
+            // preflight reports the incoming status instead of the stale one and
+            // checks that the replacement is a usable node id before anything
+            // mutates.
+            let replaced = self.conf.export_mode
+                && status.id != ino as i64
+                && self.get_ino(parent, Some(name)) == Some(ino);
+            if replaced {
+                self.next_id(status.id)?;
+                return Ok(status.clone());
             }
             if inode.is_deleted() {
                 return err_fuse!(
@@ -2280,13 +2317,43 @@ mod preview_tests {
 
         tree.lookup(FUSE_ROOT_ID, "first", first, true).unwrap();
         let replacement = FileStatus::with_name(101, "first".to_string(), false);
+        // A replacement at the same name is not a reuse of the cached node: the
+        // preflight passes because the lookup will install the new inode under
+        // its own id.
         assert!(tree
             .preview_lookup_status(FUSE_ROOT_ID, "first", &replacement)
-            .is_err());
-        assert!(tree
-            .lookup(FUSE_ROOT_ID, "first", replacement, true)
-            .is_err());
+            .is_ok());
         assert_eq!(tree.get_inode(100, None).unwrap().n_lookup(), 1);
+    }
+
+    /// Another client replaced the file at a cached name. The daemon must not
+    /// keep the old node for it — that would serve one file under another file's
+    /// node id — and must not fail the lookup either: the name belongs to the new
+    /// inode now, so it is installed under its own backend id.
+    #[test]
+    fn export_lookup_adopts_a_replacement_at_the_same_name() {
+        let conf = FuseConf {
+            export_mode: true,
+            ..Default::default()
+        };
+        let mut tree = DirTree::new(conf);
+        let first = FileStatus::with_name(100, "f".to_string(), false);
+        tree.lookup(FUSE_ROOT_ID, "f", first, true).unwrap();
+
+        let replacement = FileStatus::with_name(101, "f".to_string(), false);
+        let adopted = tree
+            .lookup(FUSE_ROOT_ID, "f", replacement, true)
+            .map(|inode| inode.ino)
+            .unwrap();
+        assert_eq!(adopted, 101);
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("f")), Some(101));
+
+        // The old node keeps its own id for whatever still holds it, but no name
+        // reaches it any more, so a handle for it can only resolve through the
+        // master's stale verdict.
+        let old = tree.get_inode(100, None).unwrap();
+        assert!(old.is_unlinked());
+        assert_eq!(old.n_lookup(), 1, "the kernel ref is untouched");
     }
 
     #[test]
