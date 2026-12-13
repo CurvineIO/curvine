@@ -675,6 +675,16 @@ impl CurvineFileSystem {
         }
     }
 
+    /// Whether an OPEN must leave the inode's status alone.
+    ///
+    /// A write open on an object-store mount defers every object request, so its
+    /// writer starts with a placeholder status (length 0, mtime 0). Only
+    /// `O_TRUNC` makes that length true; any other write open leaves an existing
+    /// file's length and times untouched until a write lands.
+    fn write_open_defers_status(writer_is_ufs: bool, action: OpenAction, flags: u32) -> bool {
+        writer_is_ufs && action.write() && (flags & libc::O_TRUNC as u32) == 0
+    }
+
     fn traversal_cached_status(inode: &Inode, meta_ttl: u64) -> Option<FileStatus> {
         inode.cache_valid(meta_ttl).then(|| inode.clone_status())
     }
@@ -1857,15 +1867,15 @@ impl fs::FileSystem for CurvineFileSystem {
 
         let keep_cache = if self.conf.direct_io {
             false
-        } else if handle.writer_is_ufs()
-            && action.write()
-            && !truncate
-            && (op.arg.flags & libc::O_CREAT as u32) == 0
-        {
-            // A plain write open defers its object work, so the writer carries a
+        } else if Self::write_open_defers_status(handle.writer_is_ufs(), action, op.arg.flags) {
+            // A write open defers its object work, so the writer carries a
             // placeholder status (length 0, not complete). Do not let it replace
             // the length the inode already knows for an existing file; the
             // writer's own progress is applied by get_attr while it is open.
+            // `O_CREAT` is not special here: the kernel resolved the name before
+            // OPEN, so a missing file arrives as FUSE_CREATE and this flag only
+            // reaches OPEN on an existing one (`open(f, O_WRONLY|O_CREAT)`,
+            // `dd conv=notrunc`), which must keep its size.
             true
         } else {
             // Page cache consistency is handled by open flags; explicit inode
@@ -2974,6 +2984,53 @@ mod tests {
             CurvineFileSystem::open_userspace_acl_mask(OpenAction::ReadWrite),
             Some((libc::R_OK | libc::W_OK) as u32)
         );
+    }
+
+    /// `open(existing, O_WRONLY|O_CREAT)` must not install the writer's
+    /// placeholder status: the kernel only sends `O_CREAT` to OPEN for a name it
+    /// already resolved (a new one arrives as FUSE_CREATE), and the deferred
+    /// writer has not touched the object yet, so its length 0 and mtime 0 would
+    /// replace the file's real size for the whole attr TTL. Treating `O_CREAT`
+    /// as a reason to write the status back is the regression this pins.
+    #[test]
+    fn a_non_truncating_write_open_keeps_the_cached_status() {
+        use super::CurvineFileSystem;
+        use crate::fs::operator::OpenAction;
+
+        let write_create = (libc::O_WRONLY | libc::O_CREAT) as u32;
+        assert!(CurvineFileSystem::write_open_defers_status(
+            true,
+            OpenAction::WriteOnly,
+            write_create
+        ));
+        assert!(CurvineFileSystem::write_open_defers_status(
+            true,
+            OpenAction::WriteOnly,
+            (libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT) as u32
+        ));
+        assert!(CurvineFileSystem::write_open_defers_status(
+            true,
+            OpenAction::ReadWrite,
+            (libc::O_RDWR | libc::O_CREAT) as u32
+        ));
+
+        // O_TRUNC makes the placeholder length true; a reader and a native
+        // mount have nothing to defer.
+        assert!(!CurvineFileSystem::write_open_defers_status(
+            true,
+            OpenAction::WriteOnly,
+            (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) as u32
+        ));
+        assert!(!CurvineFileSystem::write_open_defers_status(
+            true,
+            OpenAction::ReadOnly,
+            libc::O_CREAT as u32
+        ));
+        assert!(!CurvineFileSystem::write_open_defers_status(
+            false,
+            OpenAction::WriteOnly,
+            write_create
+        ));
     }
 
     #[test]
