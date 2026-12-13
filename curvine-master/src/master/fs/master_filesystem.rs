@@ -1617,8 +1617,10 @@ impl MasterFilesystem {
 
         // Rebuild and prove the live ancestry by id, then resolve the same path
         // through the authoritative in-memory tree so the statuses (including
-        // directory child counts) come from the live nodes.
-        let canonical = fs_dir.resolve_live_inode_path(inode_id, MAX_EXPORT_CHAIN_DEPTH)?;
+        // directory child counts) come from the live nodes. A canonical name
+        // that was unlinked may answer through a surviving hard link.
+        let canonical =
+            fs_dir.resolve_live_inode_path_or_alias(inode_id, MAX_EXPORT_CHAIN_DEPTH)?;
         Self::check_not_staging_path(&canonical)?;
         let inp = InodePath::resolve(fs_dir.root_ptr(), &canonical, &fs_dir.store)?;
         let Some(target) = inp.get_last_inode() else {
@@ -7957,11 +7959,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_export_inode_rejects_an_inode_whose_canonical_edge_was_removed() {
-        // A surviving in-scope hard link keeps the inode alive, but the master
-        // does not repoint the canonical edge on unlink, so the chain cannot be
-        // proven. Rejecting is the conservative verdict: recovering through the
-        // alias needs its own reverse lookup and lands with hard-link recovery.
+    fn resolve_export_inode_names_an_inode_through_a_surviving_hard_link() {
+        // The canonical name is unlinked, so the inode's own recorded edge no
+        // longer proves anything; the surviving alias is the live name a file
+        // handle still has to resolve to.
         let fs = test_fs("export-resolve-hardlink-unlinked");
         let scope = fs.mkdir("/data", true).unwrap();
         let file = fs.create("/data/a.log", true).unwrap();
@@ -7969,10 +7970,71 @@ mod tests {
         fs.delete("/data/a.log", false).unwrap();
         assert!(fs.exists("/data/b.log").unwrap());
 
+        let chain = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap();
+        assert_eq!(export_chain_paths(&chain), vec!["/data", "/data/b.log"]);
+        assert_eq!(chain.last().unwrap().nlink, 1);
+
+        // A pinned read follows the same alias and still serves the object.
+        let pinned = fs
+            .get_block_locations_by_id("/data/b.log", Some(file.id))
+            .unwrap();
+        assert_eq!(pinned.status.id, file.id);
+    }
+
+    #[test]
+    fn resolve_export_inode_names_a_hard_link_in_another_directory() {
+        let fs = test_fs("export-resolve-hardlink-cross-dir");
+        let scope = fs.mkdir("/data", true).unwrap();
+        fs.mkdir("/data/sub", true).unwrap();
+        let file = fs.create("/data/sub/a.log", true).unwrap();
+        fs.link("/data/sub/a.log", "/data/b.log").unwrap();
+        fs.delete("/data/sub/a.log", false).unwrap();
+
+        let chain = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap();
+        assert_eq!(export_chain_paths(&chain), vec!["/data", "/data/b.log"]);
+    }
+
+    #[test]
+    fn resolve_export_inode_rejects_an_inode_whose_last_name_was_removed() {
+        // Both names are gone, so the inode is too: nothing can name it again.
+        let fs = test_fs("export-resolve-hardlink-last-name");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let file = fs.create("/data/a.log", true).unwrap();
+        fs.link("/data/a.log", "/data/b.log").unwrap();
+        fs.delete("/data/b.log", false).unwrap();
+        fs.delete("/data/a.log", false).unwrap();
+
         let err = fs
             .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
             .unwrap_err();
-        assert_expired(&err);
+        assert!(
+            matches!(err.kind(), ErrorKind::FileNotFound),
+            "expected FileNotFound, got {:?}: {}",
+            err.kind(),
+            err
+        );
+    }
+
+    #[test]
+    fn resolve_export_inode_names_a_surviving_hard_link_after_a_restart() {
+        // The alias map is derived from the edges on start, so a hard link made
+        // before the daemon restarted still resolves afterwards.
+        let fs = test_fs("export-resolve-hardlink-restart");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let file = fs.create("/data/a.log", true).unwrap();
+        fs.link("/data/a.log", "/data/b.log").unwrap();
+        fs.delete("/data/a.log", false).unwrap();
+
+        fs.restore_from_rocksdb().unwrap();
+
+        let chain = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap();
+        assert_eq!(export_chain_paths(&chain), vec!["/data", "/data/b.log"]);
     }
 
     #[test]
