@@ -1317,8 +1317,17 @@ impl NodeState {
         };
 
         attr.size = attr.size.max(writer.len() as u64);
+        let mtime = writer.mtime();
+        if writer.write_ver() == 0 || mtime == 0 {
+            // No accepted write yet, so the writer still carries its open-time
+            // status: on an object-store mount that is a placeholder with mtime
+            // 0, and a write that is still queued (or that failed) has not moved
+            // it. The inode's status owns the times until a write lands, or a
+            // stat of an open-but-unwritten file reports 1970.
+            return;
+        }
 
-        (attr.mtime, attr.mtimensec) = FuseUtils::millis_to_fuse_timestamp(writer.mtime());
+        (attr.mtime, attr.mtimensec) = FuseUtils::millis_to_fuse_timestamp(mtime);
         if FuseUtils::fuse_timestamp_is_later(
             (attr.mtime, attr.mtimensec),
             (attr.ctime, attr.ctimensec),
