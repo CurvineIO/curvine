@@ -57,6 +57,12 @@ pub struct WriteCacheWriter {
     mirror_pos: i64,
     chunk: BytesMut,
     chunk_size: usize,
+    cv: CurvineFileSystem,
+    /// Create opts for the Curvine mirror target, taken on first use.
+    mirror_opts: Option<CreateFileOpts>,
+    /// Set when the mirror could not be created, so it is never retried for
+    /// this handle.
+    mirror_disabled: bool,
     mirror: Option<MirrorState>,
 }
 
@@ -87,26 +93,9 @@ impl WriteCacheWriter {
         let path = primary.path().clone();
         let status = primary.status().clone();
 
-        let cv_flags = OpenFlags::new_write_only()
-            .set_create(true)
-            .set_overwrite(true);
-        let cv_writer = match cv
-            .open_with_opts(&cv_path, mirror_create_opts(opts), cv_flags)
-            .await
-        {
-            Ok(writer) => writer,
-            Err(e) => return Err((primary.into_unified(), e)),
-        };
-
-        let (tx, rx) = mpsc::channel(cv.conf().client.write_chunk_num.max(1));
-
-        let handle = cv.fs_context_ref().rt().spawn(mirror_worker(
-            cv.clone(),
-            cv_path.clone(),
-            cv_writer,
-            rx,
-        ));
-
+        // The mirror is opened on first use, not here: this constructor runs
+        // inside `->create`, where the kernel holds the parent directory's lock,
+        // so a master round trip here serialises every create in that directory.
         Ok(Self {
             primary,
             ufs,
@@ -118,8 +107,59 @@ impl WriteCacheWriter {
             mirror_pos: pos,
             chunk: BytesMut::with_capacity(chunk_size),
             chunk_size,
-            mirror: Some(MirrorState { tx, handle }),
+            cv,
+            mirror_opts: Some(opts),
+            mirror_disabled: false,
+            mirror: None,
         })
+    }
+
+    /// Open the Curvine mirror on first use and drop a stale cache entry for the
+    /// same path first.
+    ///
+    /// Runs from a write, a flush or `complete`, all of which happen outside the
+    /// VFS create lock.
+    async fn ensure_mirror(&mut self) {
+        if self.mirror.is_some() || self.mirror_disabled {
+            return;
+        }
+        let Some(opts) = self.mirror_opts.clone() else {
+            return;
+        };
+
+        if let Err(e) = self.cv.delete_with_opts(&self.cv_path, false, true).await {
+            if !matches!(e, FsError::FileNotFound(_)) {
+                warn!("failed to delete cache for {}: {}", self.cv_path, e);
+            }
+        }
+
+        let cv_flags = OpenFlags::new_write_only()
+            .set_create(true)
+            .set_overwrite(true);
+        let cv_writer = match self
+            .cv
+            .open_with_opts(&self.cv_path, mirror_create_opts(opts), cv_flags)
+            .await
+        {
+            Ok(writer) => writer,
+            Err(e) => {
+                warn!(
+                    "disable write cache mirror for cv_path={}, ufs_path={}: {}",
+                    self.cv_path, self.ufs_path, e
+                );
+                self.mirror_disabled = true;
+                return;
+            }
+        };
+
+        let (tx, rx) = mpsc::channel(self.cv.conf().client.write_chunk_num.max(1));
+        let handle = self.cv.fs_context_ref().rt().spawn(mirror_worker(
+            self.cv.clone(),
+            self.cv_path.clone(),
+            cv_writer,
+            rx,
+        ));
+        self.mirror = Some(MirrorState { tx, handle });
     }
 
     fn mirror_active(&self) -> bool {
@@ -127,6 +167,7 @@ impl WriteCacheWriter {
     }
 
     fn abandon_mirror(&mut self, reason: impl AsRef<str>) {
+        self.mirror_disabled = true;
         if let Some(_mirror) = self.mirror.take() {
             warn!(
                 "disable write cache mirror for cv_path={}, ufs_path={}: {}",
@@ -345,6 +386,7 @@ impl Writer for WriteCacheWriter {
             return Err(e);
         }
 
+        self.ensure_mirror().await;
         if self.mirror_active() {
             self.enqueue_mirror_write(mirror_pos, data).await;
             self.mirror_pos += len;
@@ -359,6 +401,7 @@ impl Writer for WriteCacheWriter {
             self.abandon_mirror("ufs flush failed");
             return Err(e);
         }
+        self.ensure_mirror().await;
         if self.mirror_active() {
             self.enqueue_mirror_flush().await;
         }
@@ -377,6 +420,7 @@ impl Writer for WriteCacheWriter {
             return Err(e);
         }
 
+        self.ensure_mirror().await;
         if self.mirror_active() {
             match self.ufs.get_status(&self.ufs_path).await {
                 Ok(status) => {
