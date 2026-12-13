@@ -14,9 +14,10 @@
 
 use curvine_error::FsResult;
 use curvine_model::{
-    StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
-    TransferPlanningProgress, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
-    TransferTaskState, TransferTaskSummary, TransferTenantSummary,
+    transfer_failure_is_retryable, StaleTaskAttempt, TaskAttemptStart, TransferJobRecord,
+    TransferLease, TransferListFilter, TransferPlanningProgress, TransferStateUpdate,
+    TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTaskSummary,
+    TransferTenantSummary,
 };
 use curvine_runtime::common::LocalTime;
 use std::collections::HashSet;
@@ -30,10 +31,12 @@ pub(crate) const STORE_SCAN_PAGE: usize = 5_000;
 /// resumes the scan from the returned cursor on the next tick.
 pub(crate) const RETRY_REQUEUE_SCAN_PAGE: usize = 5_000;
 
-/// Whether a failed task holds partial data and still has retries left.
+/// Whether a failed task holds partial data, failed for a reason another
+/// attempt can clear, and still has retries left.
 pub(crate) fn failed_task_can_retry(task: &TransferTaskRecord, max_retries: usize) -> bool {
     task.state == TransferTaskState::Failed
         && task.progress.loaded_size > 0
+        && transfer_failure_is_retryable(&task.progress.message)
         && (task.retry_count as usize) < max_retries
 }
 

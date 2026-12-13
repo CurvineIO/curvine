@@ -2020,6 +2020,19 @@ mod tests {
     }
 
     #[test]
+    fn failed_task_retries_only_transient_failures() {
+        let mut permanent = task(TransferTaskState::Failed, 1, 0);
+        permanent.progress.message = "target already exists: /data/target".to_string();
+        assert!(!failed_task_can_retry(&permanent, 3));
+
+        let mut transient = task(TransferTaskState::Failed, 1, 0);
+        transient.progress.message =
+            "Timed out while accessing s3://source; verify storage connectivity and retry"
+                .to_string();
+        assert!(failed_task_can_retry(&transient, 3));
+    }
+
+    #[test]
     fn terminal_state_keeps_completed_tasks_as_partial_success() {
         let completed = task(TransferTaskState::Completed, 10, 0);
         let failed = task(TransferTaskState::Failed, 0, 0);
