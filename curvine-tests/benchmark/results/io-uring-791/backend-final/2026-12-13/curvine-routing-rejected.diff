@@ -1,0 +1,445 @@
+diff --git a/crates/adapters/curvine-storage-local/src/block_io_context.rs b/crates/adapters/curvine-storage-local/src/block_io_context.rs
+index fc529220..03bf0896 100644
+--- a/crates/adapters/curvine-storage-local/src/block_io_context.rs
++++ b/crates/adapters/curvine-storage-local/src/block_io_context.rs
+@@ -711,7 +711,14 @@ mod tests {
+         use futures::executor::block_on;
+ 
+         let backend = crate::FileIoBackend::start_uring()?;
+-        let backing = tempfile::NamedTempFile::new()?;
++        // The system temporary directory is often tmpfs or overlayfs. Files
++        // there keep LocalFile reads because they reject nonblocking reads.
++        if let Some(rejecting) = crate::uring::nowait_rejecting_file() {
++            let mut file = LocalFile::from_file("tmpfs-read-test", rejecting)?;
++            backend.attach_reader(&mut file)?;
++            assert!(!file.has_owned_positional_reader());
++        }
++        let backing = tempfile::NamedTempFile::new_in(crate::uring::nowait_test_dir())?;
+         let data = b"--abcdefghijkl";
+         std::fs::write(backing.path(), data)?;
+         let open = || -> IOResult<LocalFile> {
+@@ -726,7 +733,10 @@ mod tests {
+         assert!(!verified.supports_owned_read(3));
+ 
+         let mut ctx = BlockReadContext::new(open()?, 2, 12, 1)?;
+-        assert!(ctx.supports_owned_read(3));
++        assert!(
++            ctx.supports_owned_read(3),
++            "the checkout's filesystem must accept nonblocking reads"
++        );
+         assert!(!ctx.supports_owned_read(crate::uring::CHUNK_BYTES as i32 + 1));
+         let region = block_on(ctx.read_owned_region(3))?;
+         assert!(matches!(region, DataSlice::Bytes(_)));
+diff --git a/crates/adapters/curvine-storage-local/src/file_io_backend.rs b/crates/adapters/curvine-storage-local/src/file_io_backend.rs
+index 7ae3d691..5871bf98 100644
+--- a/crates/adapters/curvine-storage-local/src/file_io_backend.rs
++++ b/crates/adapters/curvine-storage-local/src/file_io_backend.rs
+@@ -129,6 +129,11 @@ impl FileIoBackend {
+     pub(crate) fn attach_reader(&self, _file: &mut LocalFile) -> IOResult<()> {
+         #[cfg(target_os = "linux")]
+         if let Some(uring) = &self.uring {
++            // On a filesystem that rejects nonblocking reads, such as tmpfs
++            // or overlayfs, every ring read would wait for an io-wq thread.
++            if !uring.reads_through_ring(&*_file) {
++                return Ok(());
++            }
+             let uring = uring.clone();
+             _file.set_owned_positional_reader(move |file| {
+                 let file = std::sync::Arc::new(file);
+diff --git a/crates/adapters/curvine-storage-local/src/staged_write.rs b/crates/adapters/curvine-storage-local/src/staged_write.rs
+index b0ad1adc..68856731 100644
+--- a/crates/adapters/curvine-storage-local/src/staged_write.rs
++++ b/crates/adapters/curvine-storage-local/src/staged_write.rs
+@@ -1694,6 +1694,45 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[test]
++    fn refused_write_behind_fails_the_write_and_every_later_request() -> IOResult<()> {
++        let (_dir, path) = fresh_staging_block()?;
++        let mut writer = StagedFileWriter::new(path.clone(), |file, offset, buf| {
++            file.write_all_at(buf, offset)
++        })?;
++        // Like UringExecutor::write_behind when it cannot queue: the dropped
++        // callback reports a failure, then the submission returns an error.
++        writer.enable_write_behind(Box::new(|_, _, _, done| {
++            drop(done);
++            Err(io::Error::new(
++                ErrorKind::BrokenPipe,
++                "injected refused submission",
++            ))
++        }));
++        let visible = Arc::new(StagedVisibility::default());
++        writer.share_visibility(visible.clone());
++        let data = bytes::Bytes::from_static(b"abcd");
++        let error = writer
++            .write_fresh_payload_at(0, StagedPayload::Shared(&data))
++            .unwrap_err();
++        assert!(
++            error.to_string().contains("injected refused submission"),
++            "{error}"
++        );
++        // The append was recorded before submission, so readers fail rather
++        // than wait for a completion that cannot arrive.
++        assert!(visible.settle().is_err());
++        assert!(visible.view().is_err());
++        assert!(writer
++            .write_payload_at(4, StagedPayload::Shared(&data))
++            .is_err());
++        assert!(writer.checkpoint().is_err());
++        assert!(writer.buffered_complete_source(&path).is_err());
++        assert!(fs::read(&path)?.is_empty());
++        assert_eq!(write_watermark::read(&path), None);
++        Ok(())
++    }
++
+     #[test]
+     fn rewinds_and_checkpoints_wait_for_appends_in_flight() -> IOResult<()> {
+         let (_dir, path) = fresh_staging_block()?;
+diff --git a/crates/adapters/curvine-storage-local/src/uring.rs b/crates/adapters/curvine-storage-local/src/uring.rs
+index c99b9a63..b7ef512e 100644
+--- a/crates/adapters/curvine-storage-local/src/uring.rs
++++ b/crates/adapters/curvine-storage-local/src/uring.rs
+@@ -27,7 +27,7 @@ use futures::{stream::FuturesUnordered, StreamExt};
+ use std::fs::File;
+ use std::future::Future;
+ use std::io::{self, ErrorKind};
+-use std::os::fd::AsRawFd;
++use std::os::fd::{AsRawFd, RawFd};
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak};
+ use std::thread::{self, JoinHandle};
+@@ -296,11 +296,83 @@ struct Executor {
+     admission: Arc<Admission>,
+     completed: Arc<OnceLock<CompletionObserver>>,
+     read_buffers: Arc<ReadBuffers>,
+-    // Cleared once a data filesystem rejects nonblocking buffered reads.
++    // Cleared once the kernel or a syscall filter rejects nonblocking reads
++    // for every file.
+     cached_reads: AtomicBool,
++    // Whether each device's filesystem accepts nonblocking reads. One that
++    // rejects them, such as tmpfs or overlayfs, sends every ring read to an
++    // io-wq thread, so its files keep LocalFile reads.
++    nowait_devices: Mutex<Vec<(libc::dev_t, bool)>>,
+     cached_read: OnceLock<CachedReadObserver>,
+ }
+ 
++/// A refused nonblocking read that applies beyond the range that was read.
++#[derive(Debug, PartialEq, Eq)]
++enum NowaitRefusal {
++    /// The kernel or a syscall filter rejects the call for every file.
++    Process,
++    /// The file's filesystem does not support nonblocking reads.
++    Filesystem,
++}
++
++impl NowaitRefusal {
++    fn of(error: &io::Error) -> Option<Self> {
++        match error.raw_os_error()? {
++            libc::ENOSYS | libc::EINVAL | libc::EPERM => Some(Self::Process),
++            libc::EOPNOTSUPP => Some(Self::Filesystem),
++            _ => None,
++        }
++    }
++}
++
++fn device_of(fd: RawFd) -> Option<libc::dev_t> {
++    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
++    // SAFETY: fstat fills the whole struct on success; it is read only then.
++    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
++        return None;
++    }
++    // SAFETY: fstat succeeded above.
++    Some(unsafe { stat.assume_init() }.st_dev)
++}
++
++/// Read one byte with `RWF_NOWAIT`. A page-cache miss returns `EAGAIN`, which
++/// still means the filesystem supports nonblocking reads.
++fn probe_nowait_read(fd: RawFd) -> io::Result<()> {
++    let mut byte = 0u8;
++    let iov = libc::iovec {
++        iov_base: std::ptr::addr_of_mut!(byte).cast(),
++        iov_len: 1,
++    };
++    // SAFETY: the iovec covers one byte that outlives the call.
++    if unsafe { libc::preadv2(fd, &iov, 1, 0, libc::RWF_NOWAIT) } < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++/// A temporary file on a filesystem that rejects nonblocking reads, such as
++/// tmpfs, or `None` when this host offers none.
++#[cfg(test)]
++pub(crate) fn nowait_rejecting_file() -> Option<File> {
++    [std::path::PathBuf::from("/dev/shm"), std::env::temp_dir()]
++        .into_iter()
++        .find_map(|dir| {
++            let file = tempfile::tempfile_in(dir).ok()?;
++            let refusal = probe_nowait_read(file.as_raw_fd()).err();
++            (refusal.as_ref().and_then(NowaitRefusal::of) == Some(NowaitRefusal::Filesystem))
++                .then_some(file)
++        })
++}
++
++/// A directory on the checkout's filesystem. The system temporary directory
++/// is often tmpfs or overlayfs, which reject nonblocking reads.
++#[cfg(test)]
++pub(crate) fn nowait_test_dir() -> std::path::PathBuf {
++    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testing/uring");
++    std::fs::create_dir_all(&dir).unwrap();
++    dir
++}
++
+ /// Shared Linux executor for buffered, positional worker file I/O.
+ #[derive(Clone)]
+ pub struct UringExecutor(Arc<Executor>);
+@@ -324,10 +396,75 @@ impl UringExecutor {
+             completed,
+             read_buffers: Arc::default(),
+             cached_reads: AtomicBool::new(true),
++            nowait_devices: Mutex::default(),
+             cached_read: OnceLock::new(),
+         })))
+     }
+ 
++    /// Whether owned reads of this file should use the ring. A filesystem
++    /// that rejects nonblocking reads would hand every ring read to an io-wq
++    /// thread, so its files keep LocalFile reads. Each device is probed once.
++    pub(crate) fn reads_through_ring(&self, file: &impl AsRawFd) -> bool {
++        let fd = file.as_raw_fd();
++        let Some(device) = device_of(fd) else {
++            return true;
++        };
++        self.known_nowait_device(device).unwrap_or_else(|| {
++            if let Err(error) = probe_nowait_read(fd) {
++                self.note_refused_read(fd, &error);
++            }
++            self.note_nowait_device(device, true)
++        })
++    }
++
++    fn known_nowait_device(&self, device: libc::dev_t) -> Option<bool> {
++        let devices = self.0.nowait_devices.lock().unwrap();
++        devices
++            .iter()
++            .find(|(id, _)| *id == device)
++            .map(|(_, nowait)| *nowait)
++    }
++
++    /// Apply a refused nonblocking read to later reads. A filesystem refusal
++    /// marks only the file's device; other files keep page-cache reads.
++    fn note_refused_read(&self, fd: RawFd, error: &io::Error) {
++        match NowaitRefusal::of(error) {
++            Some(NowaitRefusal::Process) => {
++                if self.0.cached_reads.swap(false, Ordering::Relaxed) {
++                    log::warn!("worker io_uring stops trying nonblocking cached reads: {error}");
++                }
++            }
++            Some(NowaitRefusal::Filesystem) => {
++                if let Some(device) = device_of(fd) {
++                    self.note_nowait_device(device, false);
++                }
++            }
++            None => {}
++        }
++    }
++
++    /// Record whether a device accepts nonblocking reads and return what is
++    /// recorded. A device that refused them once stays on LocalFile reads.
++    fn note_nowait_device(&self, device: libc::dev_t, nowait: bool) -> bool {
++        let mut devices = self.0.nowait_devices.lock().unwrap();
++        let index = match devices.iter().position(|(id, _)| *id == device) {
++            Some(index) => index,
++            None => {
++                devices.push((device, true));
++                devices.len() - 1
++            }
++        };
++        let known = &mut devices[index].1;
++        if *known && !nowait {
++            log::info!(
++                "worker io_uring keeps LocalFile reads on device {device:#x}: \
++                 its filesystem rejects nonblocking reads"
++            );
++        }
++        *known &= nowait;
++        *known
++    }
++
+     pub fn observe_completed_bytes(&self, observer: impl Fn(usize, usize) + Send + Sync + 'static) {
+         let _ = self.0.completed.set(Box::new(observer));
+     }
+@@ -438,14 +575,7 @@ impl UringExecutor {
+         let complete = usize::try_from(read).is_ok_and(|read| read == len);
+         if !complete {
+             if read < 0 {
+-                let error = io::Error::last_os_error();
+-                if matches!(
+-                    error.raw_os_error(),
+-                    Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS)
+-                ) && self.0.cached_reads.swap(false, Ordering::Relaxed)
+-                {
+-                    log::warn!("worker io_uring stops trying nonblocking cached reads: {error}");
+-                }
++                self.note_refused_read(file.as_raw_fd(), &io::Error::last_os_error());
+             }
+             if let Some(available) = recycle {
+                 drop(RecycledRead { buffer, available });
+@@ -897,6 +1027,7 @@ mod tests {
+                 completed: Arc::default(),
+                 read_buffers: Arc::default(),
+                 cached_reads: AtomicBool::new(false),
++                nowait_devices: Mutex::default(),
+                 cached_read: OnceLock::new(),
+             }));
+             let payload = Bytes::from(vec![7; size]);
+@@ -1028,6 +1159,7 @@ mod tests {
+                 completed: Arc::default(),
+                 read_buffers: Arc::default(),
+                 cached_reads: AtomicBool::new(false),
++                nowait_devices: Mutex::default(),
+                 cached_read: OnceLock::new(),
+             }));
+             let file = Arc::new(tempfile::tempfile().unwrap());
+@@ -1127,6 +1259,7 @@ mod tests {
+             completed: Arc::default(),
+             read_buffers: Arc::default(),
+             cached_reads: AtomicBool::new(cached_reads),
++            nowait_devices: Mutex::default(),
+             cached_read: OnceLock::new(),
+         }));
+         (executor, rx)
+@@ -1135,7 +1268,7 @@ mod tests {
+     fn patterned_file(len: usize) -> (Arc<File>, Vec<u8>) {
+         use std::os::unix::fs::FileExt;
+         let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+-        let file = tempfile::tempfile().unwrap();
++        let file = tempfile::tempfile_in(nowait_test_dir()).unwrap();
+         file.write_all_at(&data, 0).unwrap();
+         (Arc::new(file), data)
+     }
+@@ -1160,9 +1293,9 @@ mod tests {
+     #[test]
+     fn page_cache_reads_skip_the_ring_and_are_counted_apart() {
+         let (file, data) = patterned_file(CHUNK_BYTES + 31);
+-        // Filesystems such as tmpfs reject RWF_NOWAIT. The executor then
+-        // disables cached reads and queues to the ring, which has no thread
+-        // in this test, so skip instead of waiting for a completion.
++        // A checkout on a filesystem that rejects RWF_NOWAIT, such as tmpfs,
++        // sends the read to the ring, which has no thread in this test, so
++        // skip instead of waiting for a completion.
+         if !nowait_read_supported(&file, CHUNK_BYTES) {
+             return;
+         }
+@@ -1213,6 +1346,75 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn nowait_refusals_stop_cached_reads_only_for_their_scope() {
++        use NowaitRefusal::{Filesystem, Process};
++        for (errno, scope) in [
++            (libc::ENOSYS, Some(Process)),
++            (libc::EINVAL, Some(Process)),
++            (libc::EPERM, Some(Process)),
++            (libc::EOPNOTSUPP, Some(Filesystem)),
++            (libc::EAGAIN, None),
++            (libc::EIO, None),
++        ] {
++            let error = io::Error::from_raw_os_error(errno);
++            assert_eq!(NowaitRefusal::of(&error), scope, "{error}");
++        }
++        assert_eq!(NowaitRefusal::of(&io::Error::other("not an errno")), None);
++
++        let (executor, _rx) = queued_executor(true);
++        assert!(executor.note_nowait_device(1, true));
++        assert!(!executor.note_nowait_device(2, false));
++        assert!(!executor.note_nowait_device(2, true), "a refusal is kept");
++        assert!(executor.note_nowait_device(1, true));
++
++        // One filesystem's refusal moves only its device off ring reads.
++        let file = tempfile::tempfile().unwrap();
++        let device = device_of(file.as_raw_fd()).unwrap();
++        let refuse = |errno| {
++            executor.note_refused_read(file.as_raw_fd(), &io::Error::from_raw_os_error(errno))
++        };
++        for errno in [libc::EAGAIN, libc::EIO] {
++            refuse(errno);
++        }
++        assert_eq!(executor.known_nowait_device(device), None);
++        refuse(libc::EOPNOTSUPP);
++        assert_eq!(executor.known_nowait_device(device), Some(false));
++        assert!(!executor.reads_through_ring(&file));
++        assert!(executor.0.cached_reads.load(Ordering::Relaxed));
++        refuse(libc::ENOSYS);
++        assert!(!executor.0.cached_reads.load(Ordering::Relaxed));
++    }
++
++    #[test]
++    fn a_filesystem_without_nowait_reads_does_not_stop_cached_reads_elsewhere() {
++        let (supported, data) = patterned_file(4096);
++        let Some(rejecting) = nowait_rejecting_file() else {
++            eprintln!("skipping: no filesystem here rejects RWF_NOWAIT reads");
++            return;
++        };
++        if !nowait_read_supported(&supported, data.len()) {
++            return;
++        }
++        use std::os::unix::fs::FileExt;
++        rejecting.write_all_at(b"tmpfs", 0).unwrap();
++        let rejecting = Arc::new(rejecting);
++        let (executor, mut rx) = queued_executor(true);
++        assert!(executor.reads_through_ring(&*supported));
++
++        // The refused read goes to the ring, and its files stop using it.
++        let mut refused = Box::pin(executor.read_owned_at(rejecting.clone(), 0, 5));
++        assert!(block_on(async { futures::poll!(&mut refused) }).is_pending());
++        assert_eq!(rx.try_recv().expect("the read reached the ring").offset, 0);
++        assert!(!executor.reads_through_ring(&*rejecting));
++
++        // Files on other filesystems are still read from the page cache.
++        let chunk = block_on(executor.read_owned_at(supported.clone(), 0, data.len())).unwrap();
++        assert_eq!(&chunk[..], &data[..]);
++        assert!(rx.try_recv().is_err(), "a cached read skipped the ring");
++        assert!(executor.reads_through_ring(&*supported));
++    }
++
+     #[test]
+     fn write_behind_reports_its_completion_exactly_once() {
+         let (executor, mut rx) = queued_executor(false);
+@@ -1261,6 +1463,17 @@ mod tests {
+             results.recv().unwrap().unwrap_err().kind(),
+             ErrorKind::BrokenPipe
+         );
++
++        // And one that is admitted but cannot be queued on a stopped ring.
++        drop(rx);
++        let error = executor
++            .write_behind(&file, 17, &payload, callback(&reported))
++            .unwrap_err();
++        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
++        assert_eq!(
++            results.recv().unwrap().unwrap_err().kind(),
++            ErrorKind::BrokenPipe
++        );
+         assert!(results.try_recv().is_err());
+         assert_eq!(executor.0.admission.in_flight.lock().unwrap()[0], 0);
+     }
+diff --git a/curvine-tests/benchmark/worker-io-uring.md b/curvine-tests/benchmark/worker-io-uring.md
+index cfae0ec6..3db4cb57 100644
+--- a/curvine-tests/benchmark/worker-io-uring.md
++++ b/curvine-tests/benchmark/worker-io-uring.md
+@@ -77,8 +77,10 @@ completion directly and return its buffer if sendfile, checksum verification,
+ and read-ahead aren't in use. Before queuing an owned read, the worker tries
+ a nonblocking `preadv2` with `RWF_NOWAIT` on the calling thread: a page-cache
+ hit returns the pooled buffer without a ring operation and is counted by
+-`worker_io_uring_cached_read_bytes`, while a miss or a filesystem that rejects
+-`RWF_NOWAIT` falls back to the ring. Synchronous read frames (including seeks)
++`worker_io_uring_cached_read_bytes`, while a miss falls back to the ring.
++Files on a device that rejects `RWF_NOWAIT` use ordinary file reads instead.
++A process-wide refusal disables the cached-read attempt while retaining ring
++reads. Synchronous read frames (including seeks)
+ use ordinary file I/O, not a blocking wait on the ring. Staging snapshots,
+ sparse tails, checksum-verified reads, and read-ahead keep their existing paths.
+ An eligible shared tail append of at most 1 MiB is acknowledged when the ring

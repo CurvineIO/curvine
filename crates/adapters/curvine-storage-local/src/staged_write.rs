@@ -1695,6 +1695,45 @@ mod tests {
     }
 
     #[test]
+    fn refused_write_behind_fails_the_write_and_every_later_request() -> IOResult<()> {
+        let (_dir, path) = fresh_staging_block()?;
+        let mut writer = StagedFileWriter::new(path.clone(), |file, offset, buf| {
+            file.write_all_at(buf, offset)
+        })?;
+        // Like UringExecutor::write_behind when it cannot queue: the dropped
+        // callback reports a failure, then the submission returns an error.
+        writer.enable_write_behind(Box::new(|_, _, _, done| {
+            drop(done);
+            Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "injected refused submission",
+            ))
+        }));
+        let visible = Arc::new(StagedVisibility::default());
+        writer.share_visibility(visible.clone());
+        let data = bytes::Bytes::from_static(b"abcd");
+        let error = writer
+            .write_fresh_payload_at(0, StagedPayload::Shared(&data))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("injected refused submission"),
+            "{error}"
+        );
+        // The append was recorded before submission, so readers fail rather
+        // than wait for a completion that cannot arrive.
+        assert!(visible.settle().is_err());
+        assert!(visible.view().is_err());
+        assert!(writer
+            .write_payload_at(4, StagedPayload::Shared(&data))
+            .is_err());
+        assert!(writer.checkpoint().is_err());
+        assert!(writer.buffered_complete_source(&path).is_err());
+        assert!(fs::read(&path)?.is_empty());
+        assert_eq!(write_watermark::read(&path), None);
+        Ok(())
+    }
+
+    #[test]
     fn rewinds_and_checkpoints_wait_for_appends_in_flight() -> IOResult<()> {
         let (_dir, path) = fresh_staging_block()?;
         let (mut writer, queued, visible) = deferred_writer(path.clone())?;

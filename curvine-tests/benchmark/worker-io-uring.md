@@ -65,7 +65,7 @@ cargo test --locked -p curvine-server --test worker_test 'real_io_uring::' -- --
 These exercise single and batch writes and restart recovery. The workload
 completion counters must increase, so a fallback run cannot pass. PR CI probes ring creation inside its existing Linux build container, then runs these TCP tests and the worker read-dispatch test. A kernel that denies or lacks ring setup produces a workflow warning and a visible skip in the job summary. Other setup errors and worker test failures fail the step.
 
-At 128 KiB, one SDK writer lost 18% throughput in two earlier VM runs and 20% in the November 30 VM rerun. On physical NVMe it lost 29%. For 4 KiB random-offset FUSE opens with cold advice on that host, throughput fell 44% and median p99 rose from 17.1 to 27.4 ms. Those cells describe the earlier head. On the December 12 VM rerun of this head, all four paired cells improved: **+134.8%** for 4 KiB SDK reads, **+9.4%** for 128 KiB SDK reads, **+105.8%** for 4 KiB FUSE streaming reads, and **+18.0%** median for the 128 KiB single writer in a six-pair rerun. The NVMe host and the mounted random-open matrix were not available for that pass and remain unverified on this head. Check the workload-specific results before enabling the backend. [December 12 measurements](results/io-uring-791/backend-final/2026-12-12/README.md) · [November 30 measurements](results/io-uring-791/backend-final/2026-11-30/README.md) · [Same-binary results](results/io-uring-791/backend-final/README.md) · [Worker placement](worker-io-uring-placement.md) · [Owned-write measurements](worker-io-uring-owned-writes.md)
+At 128 KiB, one SDK writer lost 18% throughput in two earlier VM runs and 20% in the November 30 VM rerun. On physical NVMe it lost 29%. For 4 KiB random-offset FUSE opens with cold advice on that host, throughput fell 44% and median p99 rose from 17.1 to 27.4 ms. Those cells describe the earlier head. On the December 12 VM rerun of this head, all four paired cells improved: **+134.8%** for 4 KiB SDK reads, **+9.4%** for 128 KiB SDK reads, **+105.8%** for 4 KiB FUSE streaming reads, and **+18.0%** median for the 128 KiB single writer in a six-pair rerun. The NVMe host and the mounted random-open matrix were not available for that pass and remain unverified on this head. The warm-read cells used the inline page-cache path, and the write test used write-behind acknowledgement. In a December 13 two-pair screen, LocalFile got the same two mechanisms through a benchmark-only control, and io_uring was −6.4% for 4 KiB SDK reads, +4.0% for 128 KiB SDK reads, −0.5% for 4 KiB FUSE reads and inconclusive for the single writer. Check the workload-specific results before enabling the backend. [December 13 fair-baseline screens](results/io-uring-791/backend-final/2026-12-13/README.md) · [December 12 measurements](results/io-uring-791/backend-final/2026-12-12/README.md) · [November 30 measurements](results/io-uring-791/backend-final/2026-11-30/README.md) · [Same-binary results](results/io-uring-791/backend-final/README.md) · [Worker placement](worker-io-uring-placement.md) · [Owned-write measurements](worker-io-uring-owned-writes.md)
 
 The ring handles positional, page-cache-backed I/O. Buffered remote reads and
 eligible single and batch writes can use it. Ring writers start on **fresh
@@ -77,8 +77,10 @@ completion directly and return its buffer if sendfile, checksum verification,
 and read-ahead aren't in use. Before queuing an owned read, the worker tries
 a nonblocking `preadv2` with `RWF_NOWAIT` on the calling thread: a page-cache
 hit returns the pooled buffer without a ring operation and is counted by
-`worker_io_uring_cached_read_bytes`, while a miss or a filesystem that rejects
-`RWF_NOWAIT` falls back to the ring. Synchronous read frames (including seeks)
+`worker_io_uring_cached_read_bytes`, while a miss falls back to the ring.
+A refusal from one filesystem disables the cached-read attempt for that device.
+A process-wide refusal disables the attempt across devices. Both cases retain
+ring reads. Synchronous read frames (including seeks)
 use ordinary file I/O, not a blocking wait on the ring. Staging snapshots,
 sparse tails, checksum-verified reads, and read-ahead keep their existing paths.
 An eligible shared tail append of at most 1 MiB is acknowledged when the ring
