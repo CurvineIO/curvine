@@ -22,6 +22,7 @@ use axum::{Json, Router};
 use curvine_error::FsError;
 use curvine_model::{
     TransferCommand, TransferJobRecord, TransferKind, TransferState, TransferTaskCounts,
+    INTERNAL_SUBMITTERS,
 };
 use curvine_proto::{
     ListTransferTenantsRequest, ListTransfersRequest, SubmitTransferRequest,
@@ -88,6 +89,10 @@ struct ListJobsQuery {
     kind: Option<String>,
     state: Option<String>,
     submitter: Option<String>,
+    /// Leave out jobs Curvine starts on its own (`INTERNAL_SUBMITTERS`), so a
+    /// caller sees its own work instead of the write-back traffic.
+    #[serde(alias = "exclude-internal-submitter")]
+    exclude_internal_submitter: Option<bool>,
     tenant: Option<String>,
     path: Option<String>,
     limit: Option<u32>,
@@ -705,16 +710,27 @@ fn collect_jobs<S: TransferStore>(
     let state = query.state.as_deref().map(parse_state).transpose()?;
     validate_page_token(query.page_token.as_deref())?;
 
+    let excluded = if query.exclude_internal_submitter.unwrap_or(false) {
+        INTERNAL_SUBMITTERS
+            .iter()
+            .map(|value| value.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let resp = service
-        .list_transfers(ListTransfersRequest {
-            kind,
-            state,
-            page_size: Some(query.limit.unwrap_or(DEFAULT_JOB_PAGE_SIZE)),
-            page_token: query.page_token.clone(),
-            submitter: query.submitter.clone(),
-            tenant: query.tenant.clone(),
-            path: query.path.clone(),
-        })
+        .list_transfers_excluding(
+            ListTransfersRequest {
+                kind,
+                state,
+                page_size: Some(query.limit.unwrap_or(DEFAULT_JOB_PAGE_SIZE)),
+                page_token: query.page_token.clone(),
+                submitter: query.submitter.clone(),
+                tenant: query.tenant.clone(),
+                path: query.path.clone(),
+            },
+            excluded,
+        )
         .map_err(ApiError::from_fs)?;
 
     Ok(JobsResponse {
@@ -1108,6 +1124,58 @@ mod tests {
         )
         .unwrap();
         assert!(resp.jobs.is_empty());
+    }
+
+    #[test]
+    fn list_jobs_query_accepts_both_spellings_of_the_exclusion() {
+        let snake: ListJobsQuery =
+            serde_json::from_str(r#"{"exclude_internal_submitter": true}"#).unwrap();
+        assert_eq!(snake.exclude_internal_submitter, Some(true));
+        let kebab: ListJobsQuery =
+            serde_json::from_str(r#"{"exclude-internal-submitter": true}"#).unwrap();
+        assert_eq!(kebab.exclude_internal_submitter, Some(true));
+        let absent: ListJobsQuery = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.exclude_internal_submitter, None);
+    }
+
+    #[test]
+    fn list_jobs_can_exclude_internal_submitters() {
+        let (_store, service) = test_service();
+        let user = submit(&service, TransferKind::Load, "alice", "team-a", "r1");
+        let internal = submit(
+            &service,
+            TransferKind::Export,
+            curvine_model::INTERNAL_SUBMITTERS[0],
+            "",
+            "r2",
+        );
+
+        let all = collect_jobs(&service, &ListJobsQuery::default()).unwrap();
+        assert_eq!(all.jobs.len(), 2);
+
+        // The flag hides the write-back job and keeps the caller's own work.
+        let only_user = collect_jobs(
+            &service,
+            &ListJobsQuery {
+                exclude_internal_submitter: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(only_user.jobs.len(), 1);
+        assert_eq!(only_user.jobs[0].job_id, user);
+
+        // An explicit false is the old behaviour.
+        let explicit = collect_jobs(
+            &service,
+            &ListJobsQuery {
+                exclude_internal_submitter: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(explicit.jobs.len(), 2);
+        assert!(explicit.jobs.iter().any(|job| job.job_id == internal));
     }
 
     #[test]

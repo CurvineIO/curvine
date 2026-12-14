@@ -1583,6 +1583,7 @@ impl TransferStore for PostgresTransferStore {
         let state = filter.state.map(|value| value as i32);
         let has_submitter = filter.submitter.is_some();
         let submitter = filter.submitter.unwrap_or_default();
+        let excluded_submitters = filter.excluded_submitters;
         let has_tenant = filter.tenant.is_some();
         let tenant = filter.tenant.unwrap_or_default();
         let has_path = filter.path.is_some();
@@ -1612,6 +1613,10 @@ impl TransferStore for PostgresTransferStore {
         if has_submitter {
             clauses.push(format!("submitter = ${}", params.len() + 1));
             params.push(&submitter);
+        }
+        if !excluded_submitters.is_empty() {
+            clauses.push(format!("submitter <> all(${})", params.len() + 1));
+            params.push(&excluded_submitters);
         }
         if has_tenant {
             clauses.push(format!("tenant = ${}", params.len() + 1));

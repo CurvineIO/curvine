@@ -291,6 +291,7 @@ impl TransferStore for MemoryTransferStore {
                     .as_ref()
                     .is_none_or(|submitter| job.submitter == *submitter)
             })
+            .filter(|job| !filter.excluded_submitters.contains(&job.submitter))
             .filter(|job| {
                 filter
                     .tenant
