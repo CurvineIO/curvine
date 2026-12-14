@@ -1598,6 +1598,123 @@ mod report_batch_tests {
         (envelope, answer)
     }
 
+    #[test]
+    fn only_plain_batch_file_completions_can_share_a_transaction() {
+        let id = format!("{}{}", crate::transfer::BATCH_FILE_PREFIX, Uuid::nil());
+        let (mut file, _) = envelope(&id, &format!("{id}_task_0"), 10);
+        assert_eq!(batch_success_id(&file).as_ref(), Some(&id));
+        assert_eq!(batch_success_id(&envelope("job", "job_task_0", 10).0), None);
+
+        file.state = TransferTaskState::Failed;
+        assert_eq!(batch_success_id(&file), None);
+        file.state = TransferTaskState::Completed;
+        file.req.result_inline = Some(vec![1]);
+        assert_eq!(batch_success_id(&file), None);
+        file.req.result_inline = None;
+        file.req.result_ref = Some("s3://bucket/result".into());
+        assert_eq!(batch_success_id(&file), None);
+        file.req.result_ref = None;
+        file.req.run_id = 2;
+        assert_eq!(batch_success_id(&file), None);
+        file.req.run_id = 1;
+        file.req.task_id = format!("{id}_task_1");
+        assert_eq!(batch_success_id(&file), None);
+    }
+
+    #[cfg(feature = "transfer-store-postgres")]
+    #[test]
+    fn postgres_mixed_terminal_window_isolates_completion_errors_and_replies() {
+        use crate::transfer::{
+            service_test::pg_schema, store_test, LoadBatchStore, PostgresTransferStore,
+        };
+
+        let Some((url, _schema)) = pg_schema::test_store_url() else {
+            eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping mixed report test");
+            return;
+        };
+        let store = PostgresTransferStore::open(&url).unwrap();
+        store.configure(true).unwrap();
+        let mut job = store_test::job(TransferKind::Load);
+        job.state = TransferState::Running;
+        store
+            .create_or_get_by_request_id_checked(job.clone())
+            .unwrap();
+        let mut task = store_test::task(&job);
+        task.state = TransferTaskState::Running;
+        task.attempt_id = 1;
+        task.worker_session_id = "session".into();
+        let (ordinary, ordinary_ack) = envelope(&job.job_id, &task.task_id, 100);
+        store.insert_tasks(vec![task]).unwrap();
+
+        let manifest = store_test::job_with_paths(
+            TransferKind::Load,
+            "manifest",
+            "mixed-files",
+            "file:///source",
+            "/cache",
+        );
+        let paths = (0..5)
+            .map(|i| (format!("file:///source/{i}"), format!("/cache/{i}")))
+            .collect();
+        store.admit(manifest, paths, 5, false).unwrap();
+        assert!(store.advance(2).unwrap());
+        let files = store.claim(60_000, 3, 5).unwrap();
+        assert_eq!(files.len(), 5);
+        let file = |i: usize, bytes| {
+            let id = &files[i].job.job_id;
+            let (mut report, ack) = envelope(id, &format!("{id}_task_0"), bytes);
+            report.req.attempt_id = files[i].attempt;
+            (report, ack)
+        };
+        let (a, a_ack) = file(0, 10);
+        let (b, b_ack) = file(1, 20);
+        let (c, c_ack) = file(2, 30);
+        let (d, d_ack) = file(3, 40);
+        let (mut failed, failed_ack) = file(4, 50);
+        failed.state = TransferTaskState::Failed;
+        let (replay, replay_ack) = file(0, 11);
+        let missing_id = format!("{}{}", crate::transfer::BATCH_FILE_PREFIX, Uuid::nil());
+        let (missing, missing_ack) = envelope(&missing_id, &format!("{missing_id}_task_0"), 60);
+
+        // D rejects the entire C+D transaction, but not A+B across the ordinary
+        // job boundary. Supply one drain window without relying on thread timing.
+        let mut db = pg_schema::admin_client(&url).unwrap();
+        db.batch_execute(
+            "alter table transfer_load_files add constraint reject_d check (bytes <> 40)",
+        )
+        .unwrap();
+        TransferReportDispatcher::apply_report_window(
+            &store,
+            60_000,
+            vec![a, b, ordinary, c, d, failed, replay, missing],
+        );
+        for ack in [a_ack, b_ack, ordinary_ack, failed_ack, replay_ack] {
+            assert!(ack.try_recv().unwrap().unwrap());
+            assert!(ack.try_recv().is_err());
+        }
+        assert!(!missing_ack.try_recv().unwrap().unwrap());
+        assert!(missing_ack.try_recv().is_err());
+        for ack in [c_ack, d_ack] {
+            let error = ack.try_recv().unwrap().unwrap_err();
+            assert!(error.to_string().contains("reject_d"), "{error}");
+            assert!(ack.try_recv().is_err());
+        }
+        let tasks = store.list_transfer_tasks(&job.job_id, job.run_id).unwrap();
+        assert_eq!(tasks[0].state, TransferTaskState::Completed);
+        assert_eq!(tasks[0].progress.loaded_size, 100);
+        // A keeps the first completion's bytes, C+D remain leased, and the
+        // failed file is queued for retry even though its report was accepted.
+        for (file, expected) in files.iter().zip([(3, 10), (3, 20), (2, 0), (2, 0), (1, 0)]) {
+            let row = db
+                .query_one(
+                    "select state, bytes from transfer_load_files where id=$1",
+                    &[&file.id],
+                )
+                .unwrap();
+            assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), expected);
+        }
+    }
+
     /// A queue of `tasks` reports. Its sender stays open, so a writer that
     /// waited for more reports would hang.
     fn queue(

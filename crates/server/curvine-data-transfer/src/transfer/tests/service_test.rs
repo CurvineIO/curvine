@@ -357,9 +357,9 @@ fn planned_totals_and_completed_files_land_in_the_job_summary() {
     assert_eq!(job.summary.loaded_size, 100);
 }
 
-#[cfg(feature = "transfer-server")]
+#[cfg(feature = "transfer-store-postgres")]
 #[path = "../../../tests/common/pg_schema.rs"]
-mod pg_schema;
+pub(super) mod pg_schema;
 
 #[cfg(feature = "transfer-server")]
 #[test]
