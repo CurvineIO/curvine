@@ -549,11 +549,8 @@ async fn submit_job(
             options: std::collections::BTreeMap::new(),
             files,
         };
-        if let Some(digest) = command.files_digest() {
-            command.client_request_id = format!(
-                "{base_request_id}_files_{}_{digest}",
-                TransferCommand::FILES_REQUEST_ID_VERSION
-            );
+        if let Some(request_id) = command.file_list_request_id_for(&base_request_id) {
+            command.client_request_id = request_id;
         }
         command.set_overwrite(overwrite);
 

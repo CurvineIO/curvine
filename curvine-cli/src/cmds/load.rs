@@ -121,8 +121,8 @@ impl LoadCommand {
             options: Default::default(),
             files: files.clone(),
         };
-        if let Some(digest) = command.files_digest() {
-            command.client_request_id = file_list_request_id(&command.client_request_id, &digest);
+        if let Some(request_id) = command.file_list_request_id_for(&command.client_request_id) {
+            command.client_request_id = request_id;
         }
         command.set_overwrite(self.overwrite);
         let mut rep = handle_rpc_result(transfer_client.submit(command)).await;
@@ -161,13 +161,6 @@ fn read_file_list(path: &str) -> CommonResult<Vec<String>> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(str::to_string)
         .collect())
-}
-
-fn file_list_request_id(base_request_id: &str, digest: &str) -> String {
-    format!(
-        "{base_request_id}_files_{}_{digest}",
-        TransferCommand::FILES_REQUEST_ID_VERSION
-    )
 }
 
 #[cfg(test)]
@@ -236,7 +229,7 @@ mod tests {
         let current_digest = current.files_digest().unwrap();
         assert_eq!(current_digest, legacy_digest);
         assert_ne!(
-            file_list_request_id("job_test", &current_digest),
+            TransferCommand::file_list_request_id("job_test", &current_digest),
             format!("job_test_files_{legacy_digest}")
         );
     }
