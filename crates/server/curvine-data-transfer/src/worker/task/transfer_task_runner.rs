@@ -1497,6 +1497,18 @@ impl FanoutSink for CvFanoutSink {
 /// what lets an incremental load repair a cache an earlier failure or eviction
 /// left empty, which otherwise fails every target with "already exists".
 ///
+/// That rests on one invariant: `Ufs` means the inode holds *no* Curvine
+/// blocks. Every path that puts an inode in `Ufs` clears `blocks` in the same
+/// mutation: `InodeFile::free` and `InodeFile::invalidate_cache`
+/// (`curvine-master/src/master/meta/inode/inode_file.rs:440` and `:454`, after
+/// `StoragePolicy::{free, invalidate_cache}` at
+/// `crates/common/curvine-model/src/storage_policy.rs:124` and `:115`, each of
+/// which requires `Both`), and `InodeFile::overwrite` with `sync_ufs_meta`
+/// (same file, `:335` then `:352`). Writes start in `Cv`: `InodeFile::reopen`
+/// calls `detach_ufs` (`:276`; `storage_policy.rs:105`). An eviction path that
+/// marked a file `Ufs` while keeping its blocks would turn the `ufs_only()`
+/// branch below into a cache-clobber, so keep the two changes together.
+///
 /// `committed` says this exact task already published the entry
 /// ([`TransferTaskRunner::is_committed_transfer_output`]); it is only needed
 /// for entries that do carry blocks, since a cache-only entry is refilled

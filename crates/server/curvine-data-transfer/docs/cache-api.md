@@ -41,7 +41,12 @@ Curvine path. For example, a load of `s3://bucket/dir/sub/a.parquet` under a
 - `source_path`: required UFS file/directory for load.
 - `files`: load-only explicit file list. Relative entries are resolved against
   `source_path`; empty entries and `#` comment lines are ignored.
-- `overwrite`: default `true`.
+- `overwrite`: default `true`. With `false`, a target that already holds
+  Curvine blocks is protected: unless it is this task's own committed output,
+  the task fails with `target already exists` and is not retried. A target that
+  holds no Curvine blocks (state `Ufs`, for example after `cv fs free` or a lost
+  cache replica) caches a UFS object instead, so it is refilled: that restores
+  cache and overwrites no one's data.
 - `force`: rerun a terminal job with the same identity.
 
 A `text/plain` body is accepted as one file per line; `source_path`,
@@ -101,8 +106,10 @@ no data is copied, and a rewrite never writes back to the UFS.
   tasks and the counts in `progress.message`.
 - `load`: an entry the resync creates also loads its data, with the same copy
   and commit (temp output, rename, `overwrite=false`) a load job uses, so it is
-  cached when the job completes instead of read through on first access.
-  Rewrites stay metadata only. A dry run ignores it.
+  cached when the job completes instead of read through on first access. The
+  entry being created has no Curvine blocks, which is exactly the case
+  `overwrite=false` permits: the copy fills it rather than replacing cached
+  data. Rewrites stay metadata only. A dry run ignores it.
 - `files`, `overwrite` and `force` do not apply. Every submission starts a new
   run; while one is active for the same paths a second one answers `409`.
 
@@ -159,6 +166,14 @@ resync plan updates every 1024 files or one second.
 Handler errors use `{"message": "…"}`. Invalid bodies/query values return
 `400`; an unknown job returns `404`; active-job conflicts return `409`;
 transfer-store or upstream failures return `500`/`502`.
+
+A failed task is retried (up to `task_max_retries`) only when another attempt
+can plausibly succeed. The target's own state is permanent: `target already
+exists`, `target is a directory`, `target is read-only`, and `target parent is
+not a directory` fail the task without a retry, because the same copy to the
+same target gets the same answer. Transport, UFS, and disk-space failures are
+retried. Task rows written before this classification carry an empty or unknown
+message and stay retryable.
 
 The API has no authentication of its own; do not expose the transfer port
 directly to the public internet.
