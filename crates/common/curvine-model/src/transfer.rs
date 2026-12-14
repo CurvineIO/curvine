@@ -251,6 +251,23 @@ impl TransferCommand {
         Some(Utils::md5(self.files.join("\n")))
     }
 
+    /// The request id for a file-list submission. Every submit entry point
+    /// (REST and CLI) composes it here so the version stamp cannot drift
+    /// between them.
+    pub fn file_list_request_id(base_request_id: &str, digest: &str) -> String {
+        format!(
+            "{base_request_id}_files_{}_{digest}",
+            Self::FILES_REQUEST_ID_VERSION
+        )
+    }
+
+    /// The versioned request id this command submits under, when it carries
+    /// an explicit file list.
+    pub fn file_list_request_id_for(&self, base_request_id: &str) -> Option<String> {
+        self.files_digest()
+            .map(|digest| Self::file_list_request_id(base_request_id, &digest))
+    }
+
     pub fn default_client_request_id(
         kind: TransferKind,
         source_path: impl AsRef<str>,
@@ -859,6 +876,36 @@ mod tests {
         assert_eq!(forward.files_digest(), same.files_digest());
         assert_ne!(forward.files_digest(), reversed.files_digest());
         assert_eq!(TransferCommand::default().files_digest(), None);
+    }
+
+    #[test]
+    fn file_list_request_id_is_composed_in_one_place() {
+        let with_files = TransferCommand {
+            files: vec!["a".to_string(), "b".to_string()],
+            ..Default::default()
+        };
+        let digest = with_files.files_digest().unwrap();
+        let expected = format!(
+            "job_test_files_{}_{digest}",
+            TransferCommand::FILES_REQUEST_ID_VERSION
+        );
+
+        assert_eq!(
+            with_files.file_list_request_id_for("job_test"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            TransferCommand::file_list_request_id("job_test", &digest),
+            expected
+        );
+        assert!(with_files
+            .file_list_request_id_for("job_test")
+            .unwrap()
+            .starts_with("job_test_files_"));
+        assert_eq!(
+            TransferCommand::default().file_list_request_id_for("job_test"),
+            None
+        );
     }
 
     #[test]
