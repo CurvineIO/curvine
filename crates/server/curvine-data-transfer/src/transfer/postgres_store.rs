@@ -72,6 +72,7 @@ impl PostgresTransferStore {
             pg::Client::connect(config, MakeTlsConnector::new(tls)).map_err(FsError::common)?;
         check_server_version(&client)?;
         init_schema(&mut client)?;
+        ensure_ordering_index(&mut client)?;
         Ok(Self { client })
     }
 
@@ -244,6 +245,173 @@ fn require_supported_server(version_num: &str, version: &str) -> FsResult<()> {
     Ok(())
 }
 
+/// Serializes the one-time concurrent rebuild of the failed-sample ordering
+/// index between instances opening the same resolved table. The two-key
+/// advisory form pairs this classid with a hash of the relation's resolved
+/// OID, so a rebuild of `transfer_tasks` in one schema never suppresses the
+/// rebuild for a same-named table resolved through another connection's
+/// `search_path`.
+const ORDERING_INDEX_LOCK_CLASS: i32 = 0x7472_6E73;
+
+/// The failed-task sample orders by `(updated_at, task_id)`; without the task
+/// id in the key an equal-timestamp failure batch is read whole before the
+/// limit applies. Building the replacement inside `init_schema`'s transaction
+/// takes an ACCESS EXCLUSIVE lock and stalls every task write for the whole
+/// build, so rebuild it here: concurrently, outside the transaction, and
+/// serialized across instances that open the same table together. An invalid
+/// index left by an interrupted build is dropped and rebuilt, and the old
+/// four-column index is dropped only after the five-column one is valid.
+/// A failed rebuild leaves the store running on the old index (correct, just
+/// an unbounded sample read) and retries on the next open.
+fn ensure_ordering_index(conn: &mut PgConnection) -> FsResult<()> {
+    let result = (|| -> FsResult<()> {
+        let locked: bool = conn
+            .query_one(
+                "select pg_try_advisory_lock($1, \
+                 ('x' || substr(md5('transfer_tasks'::regclass::oid::text), 1, 8))::bit(32)::int)",
+                &[&ORDERING_INDEX_LOCK_CLASS],
+            )
+            .map_err(postgres_err)?
+            .get(0);
+        if !locked {
+            return Ok(());
+        }
+        let outcome = (|| -> FsResult<()> {
+            let previous: String = conn
+                .query_one("show lock_timeout", &[])
+                .map_err(postgres_err)?
+                .get(0);
+            // Every migration statement can wait on locks held by a busy
+            // table (each concurrent build and drop also takes brief
+            // exclusive locks at its start and end); cap the wait so startup
+            // cannot park indefinitely, and restore the configured value
+            // whether the migration succeeds or fails - the session keeps
+            // serving this store.
+            let migrated = conn
+                .batch_execute("set lock_timeout = '10s'")
+                .map_err(postgres_err)
+                .and_then(|()| migrate_ordering_index(conn));
+            let _ = conn.execute("select set_config('lock_timeout', $1, false)", &[&previous]);
+            migrated
+        })();
+        let _ = conn.execute(
+            "select pg_advisory_unlock($1, \
+             ('x' || substr(md5('transfer_tasks'::regclass::oid::text), 1, 8))::bit(32)::int)",
+            &[&ORDERING_INDEX_LOCK_CLASS],
+        );
+        outcome
+    })();
+    if let Err(err) = result {
+        log::warn!(
+            "transfer PostgreSQL store could not rebuild the failed-sample ordering index \
+             without blocking the table: {}. The store keeps running on the old index; \
+             during a maintenance window, in this order: inspect the replacement with \
+             select i.indisvalid, pg_get_indexdef(i.indexrelid) from pg_index i where \
+             i.indexrelid = 'transfer_tasks_job_state_updated_task_idx'::regclass; \
+             drop it concurrently only if it is invalid or does not index \
+             (job_id, run_id, state, updated_at, task_id); create it concurrently with \
+             create index concurrently transfer_tasks_job_state_updated_task_idx \
+             on transfer_tasks(job_id, run_id, state, updated_at, task_id); and drop the \
+             old transfer_tasks_job_state_updated_idx only after the replacement \
+             reports valid",
+            err
+        );
+    }
+    Ok(())
+}
+
+/// The bounded-timeout migration body; the caller holds the ordering lock and
+/// restores `lock_timeout` afterwards.
+fn migrate_ordering_index(conn: &mut PgConnection) -> FsResult<()> {
+    const REPLACEMENT: &str = "transfer_tasks_job_state_updated_task_idx";
+    const LEGACY: &str = "transfer_tasks_job_state_updated_idx";
+
+    let mut ready = false;
+    let existing = conn
+        .query_opt(
+            "select i.indisvalid, pg_get_indexdef(i.indexrelid)
+               from pg_index i
+               join pg_class c on c.oid = i.indexrelid
+              where i.indrelid = 'transfer_tasks'::regclass
+                and c.relname = $1",
+            &[&REPLACEMENT],
+        )
+        .map_err(postgres_err)?;
+    if let Some(row) = existing {
+        let valid: bool = row.get(0);
+        let definition: String = row.get(1);
+        if valid && failed_sample_order_key(&definition) {
+            ready = true;
+        } else if let Some(identity) = quoted_index_identity(conn, REPLACEMENT)? {
+            conn.batch_execute(&format!("drop index concurrently {identity}"))
+                .map_err(postgres_err)?;
+        }
+    }
+    if !ready {
+        // Deliberately without IF NOT EXISTS: a same-named index in the way
+        // must fail this migration instead of silently skipping the build,
+        // because the legacy index is dropped only behind a replacement
+        // that was just validated.
+        conn.batch_execute(&format!(
+            "create index concurrently {REPLACEMENT} \
+             on transfer_tasks(job_id, run_id, state, updated_at, task_id)"
+        ))
+        .map_err(postgres_err)?;
+        let rebuilt = conn
+            .query_opt(
+                "select i.indisvalid, pg_get_indexdef(i.indexrelid)
+                   from pg_index i
+                   join pg_class c on c.oid = i.indexrelid
+                  where i.indrelid = 'transfer_tasks'::regclass
+                    and c.relname = $1",
+                &[&REPLACEMENT],
+            )
+            .map_err(postgres_err)?
+            .is_some_and(|row| {
+                let valid: bool = row.get(0);
+                let definition: String = row.get(1);
+                valid && failed_sample_order_key(&definition)
+            });
+        if !rebuilt {
+            return Err(FsError::common(
+                "the transfer_tasks ordering index was not built on the resolved table",
+            ));
+        }
+    }
+    if let Some(identity) = quoted_index_identity(conn, LEGACY)? {
+        conn.batch_execute(&format!("drop index concurrently {identity}"))
+            .map_err(postgres_err)?;
+    }
+    Ok(())
+}
+
+/// The schema-qualified, quoted identity of `name` when that index belongs to
+/// the resolved `transfer_tasks` table. An unqualified name would follow
+/// search_path and could name another schema's index for a different table.
+fn quoted_index_identity(conn: &mut PgConnection, name: &str) -> FsResult<Option<String>> {
+    Ok(conn
+        .query_opt(
+            "select format('%I.%I', n.nspname, c.relname)
+               from pg_index i
+               join pg_class c on c.oid = i.indexrelid
+               join pg_namespace n on n.oid = c.relnamespace
+              where i.indrelid = 'transfer_tasks'::regclass
+                and c.relname = $1",
+            &[&name],
+        )
+        .map_err(postgres_err)?
+        .map(|row| row.get(0)))
+}
+
+/// The replacement must be a plain five-column B-tree: an INCLUDE column or
+/// a partial predicate can mention the same columns while not ordering the
+/// failed-task sample.
+fn failed_sample_order_key(definition: &str) -> bool {
+    definition.contains("USING btree (job_id, run_id, state, updated_at, task_id)")
+        && !definition.contains(" INCLUDE (")
+        && !definition.contains(" WHERE ")
+}
+
 fn init_schema(conn: &mut PgConnection) -> FsResult<()> {
     let tx = conn.transaction().map_err(postgres_err)?;
     // Keep the database-local key for mixed-version migrations.
@@ -315,8 +483,6 @@ fn init_schema(conn: &mut PgConnection) -> FsResult<()> {
             on transfer_jobs(submitter, state, updated_at);
         create index if not exists transfer_tasks_job_state_idx
             on transfer_tasks(job_id, run_id, state);
-        create index if not exists transfer_tasks_job_state_updated_idx
-            on transfer_tasks(job_id, run_id, state, updated_at);
         create index if not exists transfer_tasks_worker_idx
             on transfer_tasks(worker_id, worker_session_id, state);
         create index if not exists transfer_tasks_stale_idx
@@ -1182,6 +1348,7 @@ fn failed_tasks_message(
             "select record_json
                from transfer_tasks
               where job_id = $1 and run_id = $2 and state = 4
+              order by updated_at asc, task_id asc
               limit $3",
             &[&job_id, &run_id, &FAILED_MESSAGE_SCAN_LIMIT],
         )
