@@ -35,13 +35,19 @@ fn count_each_connection_event_once() {
     ctx.clone_runtime().block_on(async {
         let pool = Arc::new(BlockClientPool::new(true, 1, 30_000));
         pool.release(pool.acquire_read(&ctx, &addr).await.unwrap());
+        assert_action("discard", 0);
         drop(pool.acquire_read(&ctx, &addr).await.unwrap()); // abandoned after reuse
 
         let first = pool.acquire_read(&ctx, &addr).await.unwrap();
         let second = pool.acquire_read(&ctx, &addr).await.unwrap();
         pool.release(first);
         pool.release(second); // full
-        drop(pool.acquire_read(&ctx, &addr).await.unwrap()); // drain the remaining idle socket
+        let mut reused = pool.acquire_read(&ctx, &addr).await.unwrap();
+        reused.clear_pool();
+        reused.clear_pool();
+        assert_action("discard", 2);
+        drop(reused);
+        assert_action("discard", 3);
 
         let expired = Arc::new(BlockClientPool::new(true, 1, 0));
         expired.release(expired.acquire_read(&ctx, &addr).await.unwrap());
@@ -54,18 +60,22 @@ fn count_each_connection_event_once() {
         assert!(direct.acquire_read(&ctx, &addr).await.is_err());
     });
 
-    let output = FsContext::get_metrics().text_output().unwrap();
     for (action, count) in [
         ("new", 5),
         ("reuse", 2),
         ("return", 3),
-        ("discard", 4),
+        ("discard", 5),
         ("connect_error", 1),
     ] {
-        let sample = format!(r#"client_block_connection_total{{action="{action}"}} {count}"#);
-        assert!(
-            output.lines().any(|line| line.ends_with(&sample)),
-            "{sample}"
-        );
+        assert_action(action, count);
     }
+}
+
+fn assert_action(action: &str, count: usize) {
+    let output = FsContext::get_metrics().text_output().unwrap();
+    let sample = format!(r#"client_block_connection_total{{action="{action}"}} {count}"#);
+    assert!(
+        output.lines().any(|line| line.ends_with(&sample)),
+        "{sample}"
+    );
 }

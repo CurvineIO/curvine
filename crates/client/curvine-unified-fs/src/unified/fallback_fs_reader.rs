@@ -17,7 +17,7 @@ use curvine_client_core::file::{FsContext, FsReader};
 use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
-use curvine_fs_api::{FileSystem, Path, Reader};
+use curvine_fs_api::{FileSystem, Path, Reader, UfsReadSource};
 use curvine_io::DataSlice;
 use curvine_model::{FileBlocks, FileStatus};
 use log::warn;
@@ -47,6 +47,7 @@ pub struct FallbackFsReader {
     /// Uses UfsReader (not UnifiedReader) to avoid a recursive type/async-fn cycle:
     /// UnifiedReader::Fallback(FallbackFsReader) -> UfsReader (no Fallback variant).
     ufs_reader: Option<UfsReader>,
+    read_source: UfsReadSource,
     ufs_path: Path,
     ufs_fs: UfsFileSystem,
     /// True when the mount is FsMode. Controls whether the snapshot consistency check
@@ -64,9 +65,17 @@ impl FallbackFsReader {
         Self {
             cv_reader,
             ufs_reader: None,
+            read_source: UfsReadSource::Foreground,
             ufs_path,
             ufs_fs,
             is_fs_mode,
+        }
+    }
+
+    pub(super) fn set_ufs_source(&mut self, source: UfsReadSource) {
+        self.read_source = source;
+        if let Some(reader) = &mut self.ufs_reader {
+            reader.set_ufs_source(source);
         }
     }
 
@@ -129,14 +138,6 @@ fn worker_fallback_reason(err: &FsError) -> Option<&'static str> {
     }
 }
 
-// open_ufs returns an untagged UfsReader to break the UnifiedReader cycle.
-// Account for its raw chunks here, before read_chunk splits them for callers.
-async fn read_foreground_chunk(reader: &mut UfsReader) -> FsResult<DataSlice> {
-    let chunk = reader.read_chunk0().await?;
-    curvine_fs_api::UfsReadSource::Foreground.record(chunk.len());
-    Ok(chunk)
-}
-
 impl Reader for FallbackFsReader {
     // Always from cv_reader — Curvine is the metadata authority in FsMode.
     fn status(&self) -> &FileStatus {
@@ -190,7 +191,7 @@ impl Reader for FallbackFsReader {
     async fn read_chunk0(&mut self) -> FsResult<DataSlice> {
         // Already fallen back to UFS — read directly, no retry to Curvine.
         if let Some(ufs) = &mut self.ufs_reader {
-            return read_foreground_chunk(ufs).await;
+            return ufs.read_chunk0().await;
         }
 
         // Try reading from Curvine.
@@ -230,8 +231,9 @@ impl Reader for FallbackFsReader {
                     .with_label_values(&[reason])
                     .inc();
                 let mut ufs: UfsReader = self.ufs_fs.open_ufs(&self.ufs_path).await?;
+                ufs.set_ufs_source(self.read_source);
                 ufs.seek(pos).await?;
-                let data = read_foreground_chunk(&mut ufs).await?;
+                let data = ufs.read_chunk0().await?;
                 self.ufs_reader = Some(ufs);
                 Ok(data)
             }

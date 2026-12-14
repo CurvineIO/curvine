@@ -214,7 +214,8 @@ impl UnifiedReader {
     /// FallbackFsReader actually switches to UFS.
     pub fn with_ufs_source(mut self, source: curvine_fs_api::UfsReadSource) -> Self {
         match &mut self {
-            Self::Cv(_) | Self::Fallback(_) => {}
+            Self::Cv(_) => {}
+            Self::Fallback(reader) => reader.set_ufs_source(source),
             #[cfg(feature = "opendal")]
             Self::Opendal(reader) => reader.read_source = source,
             #[cfg(feature = "oss-hdfs")]
@@ -275,6 +276,20 @@ pub enum UfsReader {
     Cosn(CosnReader),
 
     Local(LocalReader),
+}
+
+impl UfsReader {
+    fn set_ufs_source(&mut self, source: curvine_fs_api::UfsReadSource) {
+        match self {
+            #[cfg(feature = "opendal")]
+            Self::Opendal(reader) => reader.read_source = source,
+            #[cfg(feature = "oss-hdfs")]
+            Self::OssHdfs(reader) => reader.read_source = source,
+            #[cfg(feature = "cosn")]
+            Self::Cosn(reader) => reader.read_source = source,
+            Self::Local(reader) => reader.read_source = source,
+        }
+    }
 }
 
 impl_reader_for_enum! {

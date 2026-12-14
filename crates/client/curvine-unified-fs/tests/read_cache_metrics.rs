@@ -90,13 +90,24 @@ fn only_fetched_chunks_count_and_only_actual_switches_are_fallbacks() {
         assert_eq!(switches.get(), 0);
         assert_bytes(4, 4);
 
-        let mut reader = fallback(false, false);
-        for _ in 0..2 {
+        for (source, first, second) in [
+            (None, (8, 4), (12, 4)),
+            (Some(UfsReadSource::Backfill), (12, 8), (12, 12)),
+            (Some(UfsReadSource::Untracked), (12, 12), (12, 12)),
+        ] {
+            let mut reader = UnifiedReader::Fallback(fallback(false, false));
+            if let Some(source) = source {
+                reader = reader.with_ufs_source(source);
+            }
             assert_eq!(reader.read(&mut segment).await.unwrap(), 4);
+            assert_eq!(&segment, b"abcd");
+            assert_bytes(first.0, first.1);
+            assert_eq!(reader.read(&mut segment).await.unwrap(), 4);
+            assert_eq!(&segment, b"efgh");
+            assert_eq!(reader.read(&mut segment).await.unwrap(), 0);
+            assert_bytes(second.0, second.1);
         }
-        assert_eq!(reader.read(&mut segment).await.unwrap(), 0);
-        assert_eq!(switches.get(), 1);
-        assert_bytes(12, 4);
+        assert_eq!(switches.get(), 3);
     });
     // Exercise independent readers on OS threads. Each reader
     // must credit its own source even when counters are updated concurrently.
@@ -126,7 +137,7 @@ fn only_fetched_chunks_count_and_only_actual_switches_are_fallbacks() {
             });
         }
     });
-    assert_bytes(12 + 5 * 64 * 4, 4 + 3 * 64 * 4);
+    assert_bytes(12 + 5 * 64 * 4, 12 + 3 * 64 * 4);
 
     ctx.clone_runtime().block_on(async {
         let switches = FsContext::get_metrics()
@@ -134,7 +145,7 @@ fn only_fetched_chunks_count_and_only_actual_switches_are_fallbacks() {
             .with_label_values(&["read_error"]);
         std::fs::remove_file(&file).unwrap();
         assert!(fallback(false, false).read_chunk(None).await.is_err());
-        assert_eq!(switches.get(), 2);
+        assert_eq!(switches.get(), 4);
         // An empty replica list caused no connection attempt.
         assert_eq!(
             FsContext::get_metrics()
@@ -143,6 +154,6 @@ fn only_fetched_chunks_count_and_only_actual_switches_are_fallbacks() {
                 .get(),
             0
         );
-        assert_bytes(12 + 5 * 64 * 4, 4 + 3 * 64 * 4);
+        assert_bytes(12 + 5 * 64 * 4, 12 + 3 * 64 * 4);
     });
 }

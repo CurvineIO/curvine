@@ -56,9 +56,9 @@ pub struct BlockClient {
 
 impl Drop for BlockClient {
     fn drop(&mut self) {
-        // An abandoned session bypasses release(). Explicit evictions already
-        // detached the client, so each discarded pooled socket is counted once.
-        self.clear_pool();
+        // Returning a client moves it into the pool. Only destruction ends its
+        // lifetime, including direct connections and abandoned sessions.
+        FsContext::get_metrics().block_connections.discarded.inc();
     }
 }
 
@@ -84,9 +84,7 @@ impl BlockClient {
     }
 
     pub fn clear_pool(&mut self) {
-        if self.pool.take().is_some() {
-            FsContext::get_metrics().block_connections.discarded.inc();
-        }
+        self.pool = None;
     }
 
     pub fn worker_addr(&self) -> &WorkerAddress {
