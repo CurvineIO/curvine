@@ -859,16 +859,53 @@ impl MasterReplicationManager {
             return_error: |fault| Err(curvine_error::FsError::common(fault.message)),
         }
         let mut fs_dir = self.fs.fs_dir.write();
-        let workers = self.worker_manager.read();
-        if !workers
-            .get_worker(location.worker_id)
-            .is_some_and(|worker| worker.worker_session_id == target_session)
-        {
-            return Ok(None);
+        let added = {
+            let workers = self.worker_manager.read();
+            if !workers
+                .get_worker(location.worker_id)
+                .is_some_and(|worker| worker.worker_session_id == target_session)
+            {
+                return Ok(None);
+            }
+            fs_dir.add_replication_location_if_needed(block_id, location, &workers)?
+        };
+        drop(fs_dir);
+        if added {
+            self.worker_manager
+                .write()
+                .cancel_remove_block(location.worker_id, block_id);
         }
-        fs_dir
-            .add_replication_location_if_needed(block_id, location, &workers)
-            .map(Some)
+        Ok(Some(added))
+    }
+
+    pub(crate) fn is_active_target(&self, block_id: BlockId, worker_id: WorkerId) -> bool {
+        self.tracker.is_active_target(block_id, worker_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_active_target(
+        &self,
+        block_id: BlockId,
+        target_worker: WorkerAddress,
+    ) {
+        let attempt = ReplicationAttempt::new(
+            "test-attempt".to_string(),
+            0,
+            String::new(),
+            target_worker,
+            String::new(),
+        );
+        self.tracker.insert_test_completing(block_id, attempt);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_test_location(
+        &self,
+        block_id: BlockId,
+        location: BlockLocation,
+        target_session: &str,
+    ) -> FsResult<Option<bool>> {
+        self.publish_location(block_id, location, target_session, true)
     }
 
     fn release_target(&self, block_id: BlockId, attempt: &ReplicationAttempt) {
