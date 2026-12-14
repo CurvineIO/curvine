@@ -36,7 +36,7 @@ pub enum UfsReadSource {
 static UFS_BYTES: LazyLock<(Counter, Counter)> = LazyLock::new(|| {
     let bytes = Metrics::new_counter_vec(
         "client_ufs_read_bytes_total",
-        "Bytes fetched in successful UFS reader chunks, including read-ahead",
+        "Bytes fetched from UFS by reader chunk/range, including discarded read-ahead",
         &["source"],
     )
     .expect("register UFS read bytes");
