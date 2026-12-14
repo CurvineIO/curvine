@@ -14,6 +14,7 @@
 
 use crate::fs::fuse_reader::mono_ms;
 use crate::fs::state::NodeState;
+use crate::fuse_metrics::FuseMetrics;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use log::debug;
 use std::sync::{Arc, Weak};
@@ -28,7 +29,8 @@ use std::time::Duration;
 /// the process exits. Sweeping at half the TTL catches an idle handle within
 /// about 1.5 TTLs. The ask is queued on the reader's own task, behind reads
 /// already enqueued; a handle read again in the meantime simply refetches the
-/// dropped remainder once.
+/// dropped remainder once. Each sweep advances `curvine_fuse_reader_reclaim_*`
+/// metrics, so the reaper is visible without watching process RSS.
 pub(crate) struct ReaderReclaimTask;
 
 impl ReaderReclaimTask {
@@ -45,9 +47,13 @@ impl ReaderReclaimTask {
                 let Some(state) = state.upgrade() else {
                     return;
                 };
-                let reclaimed = state.reclaim_idle_readers(mono_ms(), ttl_ms).await;
-                if reclaimed > 0 {
-                    debug!("idle reader reclaim released {} handle(s)", reclaimed);
+                let sweep = state.reclaim_idle_readers(mono_ms(), ttl_ms).await;
+                FuseMetrics::with(|m| m.record_reader_reclaim(sweep.asked, sweep.released));
+                if sweep.released > 0 {
+                    debug!(
+                        "idle reader reclaim asked {} handle(s), released {}",
+                        sweep.asked, sweep.released
+                    );
                 }
             }
         });

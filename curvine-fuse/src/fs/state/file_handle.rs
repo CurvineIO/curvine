@@ -119,6 +119,13 @@ impl FileHandle {
         }
     }
 
+    /// Cheap sweep pre-filter; see `BackendHandle::needs_reader_reclaim`.
+    pub fn needs_reader_reclaim(&self, now_ms: u64, ttl_ms: u64) -> bool {
+        match self {
+            FileHandle::Backend(h) => h.needs_reader_reclaim(now_ms, ttl_ms),
+        }
+    }
+
     pub fn add_lock(&self, lock_flags: LockFlags, owner_id: u64) {
         match self {
             FileHandle::Backend(h) => h.add_lock(lock_flags, owner_id),

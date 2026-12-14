@@ -227,6 +227,13 @@ pub struct FuseMetrics {
     pub(crate) state_restore_stage_duration_us: HistogramVec,
     pub(crate) session_init_total: CounterVec,
     pub(crate) session_shutdown_total: CounterVec,
+
+    // Idle open-handle reader reclaim (`fuse.reader_idle_timeout`).
+    pub(crate) reader_reclaim_sweeps_total: Counter,
+    pub(crate) reader_reclaim_asked_total: Counter,
+    pub(crate) reader_reclaim_released_total: Counter,
+    pub(crate) reader_reclaim_last_sweep_unixtime: Gauge,
+
     pub(crate) kernel_fd_health: Gauge,
 }
 
@@ -645,6 +652,29 @@ impl FuseMetrics {
                  reason=completed|run_all_error|run_all_panic|term_signal|sigusr1_persist|fd_watcher",
                 &["reason"],
             )?,
+            reader_reclaim_sweeps_total: m::new_counter(
+                "curvine_fuse_reader_reclaim_sweeps_total",
+                "Idle-reader reclaim sweeps run by the reaper. A flat rate means the reaper is \
+                 not running (reader_idle_timeout=0) or is stalled; compare \
+                 time() - reader_reclaim_last_sweep_unixtime to tell which",
+            )?,
+            reader_reclaim_asked_total: m::new_counter(
+                "curvine_fuse_reader_reclaim_asked_total",
+                "Open-handle readers selected for an idle reclaim. A handle is selected once \
+                 per idle period, not once per sweep; selected without released means the \
+                 readers held nothing (the window was already given back)",
+            )?,
+            reader_reclaim_released_total: m::new_counter(
+                "curvine_fuse_reader_reclaim_released_total",
+                "Open-handle readers that released prefetch memory (stream window or buffered \
+                 chunk) to the allocator",
+            )?,
+            reader_reclaim_last_sweep_unixtime: m::new_gauge(
+                "curvine_fuse_reader_reclaim_last_sweep_unixtime",
+                "Unix timestamp (seconds) of the last completed idle-reader reclaim sweep; \
+                 0 means no sweep has run yet (the reaper is disabled). Use time() - this to \
+                 detect a stalled reaper",
+            )?,
             kernel_fd_health: m::new_gauge(
                 "curvine_fuse_kernel_fd_health",
                 "FUSE kernel fd health: 1=healthy, 0=HUP/ERR or session exited",
@@ -1018,6 +1048,16 @@ impl FuseMetrics {
         self.session_shutdown_total
             .with_label_values(&[reason])
             .inc();
+    }
+
+    /// Record one completed idle-reader sweep: that it ran, how many handles it
+    /// asked, how many released memory, and when it finished.
+    pub(crate) fn record_reader_reclaim(&self, asked: usize, released: usize) {
+        self.reader_reclaim_sweeps_total.inc();
+        self.reader_reclaim_asked_total.inc_by(asked as i64);
+        self.reader_reclaim_released_total.inc_by(released as i64);
+        self.reader_reclaim_last_sweep_unixtime
+            .set((LocalTime::mills() / 1000) as i64);
     }
 
     pub(crate) fn set_kernel_fd_health(&self, healthy: bool) {

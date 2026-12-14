@@ -284,12 +284,14 @@ pub struct FuseConf {
     ///
     /// A UFS reader keeps an opendal stream window per open handle —
     /// `opendal.read_chunk_size × opendal.read_concurrent` (1 MiB × 4 by
-    /// default) plus the buffered remainder of the last chunk — and the kernel
-    /// owns open handles, so only the daemon can reclaim that memory. A
-    /// random-access workload that opens one handle per file and never closes it
-    /// would otherwise accumulate the window per file. On reclaim the reader
-    /// drops the window and the buffered chunk; the UFS reader itself is kept
-    /// (Curvine block locations are snapshotted at open). 0 disables the reaper.
+    /// default) plus the buffered remainder of the last chunk; OSS-HDFS and
+    /// COSN readers buffer an 8 MiB chunk the same way.
+    /// The kernel owns open handles, so only the daemon can reclaim that
+    /// memory. A random-access workload that opens one handle per file and
+    /// never closes it would otherwise accumulate the window per file. On
+    /// reclaim the reader drops the window and the buffered chunk; the UFS
+    /// reader itself is kept (Curvine block locations are snapshotted at
+    /// open). 0 disables the reaper.
     #[client_cli(long = "reader-idle-ttl")]
     pub reader_idle_timeout: DurationUnit,
 
