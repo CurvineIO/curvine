@@ -132,7 +132,7 @@ are covered as follows:
 | [`ClientArtifactNativeSmoke`](java/src/test/java/io/curvine/ClientArtifactNativeSmoke.java) | Child JVM launched by `ClientArtifactIT`, not a separate JUnit test | Linux x86-64 and the native library bundled by release packaging. The parent test skips this check if either prerequisite is missing. |
 | [`LibFsTest`](java/src/test/java/io/curvine/LibFsTest.java) | Manual only | The Curvine JNI library and a test cluster matching the address in `jni1`. |
 | [`CurvineFileSystemTest`](java/src/test/java/io/curvine/CurvineFileSystemTest.java) | Manual only | The Curvine JNI library and a disposable cluster configured by `etc/curvine-site.xml`. |
-| [`BenchTest`](java/src/test/java/io/curvine/BenchTest.java) | Manual only | The same JNI and cluster setup; keep benchmark I/O off shared clusters. |
+| [`BenchTest`](java/src/test/java/io/curvine/BenchTest.java) | Manual only | The same JNI and cluster setup. Its static initializer hard-codes `fs.cv.default.master_addrs=localhost:51753`, overriding `etc/curvine-site.xml`; change that line to the disposable cluster's address before running, and keep benchmark I/O off shared clusters. |
 | [`ShellTest`](java/src/test/java/io/curvine/ShellTest.java) | Manual only | The same JNI and cluster setup; shell tests write to the cluster. |
 | [`SparkShuffleTransferToMmapTest`](java/src/test/java/io/curvine/SparkShuffleTransferToMmapTest.java) | Manual only; run its `main` method, not Surefire | The test classpath with zstd-jni and a writable test directory. Pass a directory on a Curvine FUSE mount as the first argument to exercise that mount rather than the default local temp directory. |
 

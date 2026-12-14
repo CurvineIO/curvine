@@ -162,6 +162,14 @@ where
             .await
     }
 
+    async fn submit_load_hints(
+        &self,
+        request: Request<SubmitLoadHintsRequest>,
+    ) -> Result<Response<SubmitLoadHintsResponse>, Status> {
+        self.dispatch(RpcCode::SubmitLoadHints, request.into_inner())
+            .await
+    }
+
     async fn get_transfer_status(
         &self,
         request: Request<GetTransferStatusRequest>,

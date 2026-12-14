@@ -1972,6 +1972,35 @@ mod tests {
     // spawned in testing mode. They drive `drain_replay_for_test`, so the drain
     // itself is covered here.
     #[test]
+    fn drain_windowed_for_test_catches_up_with_a_window() -> FsResult<()> {
+        let (conf, root) = ignore_reply_error_conf("ufs-window", true);
+        let mut conf = conf;
+        conf.journal.ufs_replay_window = 4;
+        let js = JournalSystem::from_conf(&conf)?;
+        let loader = js.journal_loader();
+        let rt = conf.journal.create_runtime();
+
+        for index in 1..=5 {
+            js.append_committed_entry_for_test(valid_entry(index, 5))?;
+        }
+        rt.block_on(async { loader.role_change(StateRole::Leader).await })?;
+        assert_eq!(loader.get_fsm_state().ufs_applied.index, 0);
+
+        rt.block_on(loader.ufs_loader.drain_windowed_for_test())?;
+        let state = loader.get_fsm_state();
+        assert_eq!(
+            state.ufs_applied.index, state.applied.index,
+            "the window advances ufs_applied over the contiguous prefix"
+        );
+        assert_eq!(loader.ufs_loader.replay_range()?, (5, 5));
+
+        drop(loader);
+        js.shutdown();
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
     fn drain_replay_for_test_catches_ufs_applied_up() -> FsResult<()> {
         let (conf, root) = ignore_reply_error_conf("ufs-drain", true);
         let js = JournalSystem::from_conf(&conf)?;

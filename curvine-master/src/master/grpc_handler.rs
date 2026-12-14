@@ -531,6 +531,13 @@ impl transfer_service_server::TransferService for MasterGrpcHandler {
         self.dispatch(RpcCode::SubmitTransfer, request).await
     }
 
+    async fn submit_load_hints(
+        &self,
+        request: Request<SubmitLoadHintsRequest>,
+    ) -> Result<Response<SubmitLoadHintsResponse>, Status> {
+        self.dispatch(RpcCode::SubmitLoadHints, request).await
+    }
+
     async fn get_transfer_status(
         &self,
         request: Request<GetTransferStatusRequest>,

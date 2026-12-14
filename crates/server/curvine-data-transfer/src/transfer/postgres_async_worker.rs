@@ -23,8 +23,8 @@
 use curvine_error::{FsError, FsResult};
 use curvine_model::{
     StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
-    TransferPlanningProgress, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
-    TransferTaskState, TransferTenantSummary,
+    TransferPlanningProgress, TransferStateUpdate, TransferTaskCounts, TransferTaskRecord,
+    TransferTaskReport, TransferTaskState, TransferTenantSummary,
 };
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -229,7 +229,88 @@ impl Drop for AsyncPostgresWorker {
     }
 }
 
+impl super::LoadBatchStore for AsyncPostgresWorker {
+    fn configure(&self, enable: bool) -> FsResult<bool> {
+        self.call(move |s| s.configure(enable))
+    }
+    fn admit(
+        &self,
+        job: TransferJobRecord,
+        files: Vec<(String, String)>,
+        size: usize,
+        cold: bool,
+    ) -> FsResult<TransferJobRecord> {
+        self.call(move |s| s.admit(job, files, size, cold))
+    }
+    fn advance(&self, max_jobs: u64) -> FsResult<bool> {
+        self.call(move |s| s.advance(max_jobs))
+    }
+    fn batch_metadata(&self, job_id: &str) -> FsResult<TransferJobRecord> {
+        let job_id = job_id.to_owned();
+        self.call(move |store| store.batch_metadata(&job_id))
+    }
+    fn batch_status(&self, job_id: &str) -> FsResult<(TransferJobRecord, TransferTaskCounts)> {
+        let job_id = job_id.to_owned();
+        self.call(move |store| store.batch_status(&job_id))
+    }
+    fn claim_cancellations(&self, limit: usize) -> FsResult<Vec<(String, u32, String)>> {
+        self.call(move |store| store.claim_cancellations(limit))
+    }
+    fn claim(
+        &self,
+        lease_ms: i64,
+        max_attempts: usize,
+        limit: usize,
+    ) -> FsResult<Vec<super::BatchFile>> {
+        self.call(move |s| s.claim(lease_ms, max_attempts, limit))
+    }
+    fn finish_probe(
+        &self,
+        id: i64,
+        attempt: u64,
+        probe: super::BatchProbe,
+        renewal_ms: Option<i64>,
+    ) -> FsResult<()> {
+        self.call(move |s| s.finish_probe(id, attempt, probe, renewal_ms))
+    }
+    fn renew_preparation(&self, id: i64, attempt: u64, lease_ms: i64) -> FsResult<bool> {
+        self.call(move |s| s.renew_preparation(id, attempt, lease_ms))
+    }
+    fn start_file(
+        &self,
+        id: i64,
+        attempt: u64,
+        total_bytes: i64,
+        worker: u32,
+        session: String,
+        lease_ms: i64,
+    ) -> FsResult<bool> {
+        self.call(move |store| {
+            store.start_file(id, attempt, total_bytes, worker, session, lease_ms)
+        })
+    }
+    fn complete_files(
+        &self,
+        successes: Vec<(String, i64)>,
+    ) -> FsResult<std::collections::HashSet<String>> {
+        self.call(move |s| s.complete_files(successes))
+    }
+    fn report(&self, report: TransferTaskReport) -> FsResult<bool> {
+        self.call(move |s| s.report(report))
+    }
+    fn skipped(&self, id: i64, attempt: u64, bytes: i64) -> FsResult<()> {
+        self.call(move |s| s.skipped(id, attempt, bytes))
+    }
+    fn defer(&self, id: i64, attempt: u64, message: String, backpressure: bool) -> FsResult<()> {
+        self.call(move |s| s.defer(id, attempt, message, backpressure))
+    }
+}
+
 impl TransferStore for AsyncPostgresWorker {
+    fn load_batches(&self) -> Option<&dyn super::LoadBatchStore> {
+        Some(self)
+    }
+
     fn check_available(&self) -> FsResult<()> {
         self.call(|store| store.check_available())
     }

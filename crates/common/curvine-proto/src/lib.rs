@@ -22,4 +22,13 @@ pub use generated::*;
 pub const FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/protos/descriptor.bin"));
 
+/// Bound optional cache hints well below the transport frame limit.
+pub const LOAD_HINT_BYTES: usize = 1024 * 1024;
+
+impl SubmitLoadHintsRequest {
+    pub fn wire_size(&self) -> usize {
+        prost::Message::encoded_len(self)
+    }
+}
+
 pub mod display;
