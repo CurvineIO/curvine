@@ -783,16 +783,7 @@ impl MasterFilesystem {
         // The namespace deletion is final. Drop stale creator release rights,
         // but retain reservation credit until each worker confirms deletion.
         self.forget_pre_alloc(blocks.keys().copied());
-        {
-            let mut deferred = self.deferred_under_replicated.lock();
-            if !deferred.is_empty() {
-                for block_id in blocks.keys() {
-                    deferred.remove(&InodeId::get_id(*block_id));
-                }
-            }
-        }
-        let mut worker_manager = self.worker_manager.write();
-        worker_manager.remove_blocks(&DeleteResult {
+        self.remove_worker_blocks(&DeleteResult {
             inodes: 0,
             bytes: 0,
             blocks,
@@ -930,8 +921,7 @@ impl MasterFilesystem {
         // Overwriting an existing destination deletes it; release its blocks
         // just like a regular rename-with-replace.
         if let Some(replaced) = &restored.replaced {
-            let mut worker_manager = self.worker_manager.write();
-            worker_manager.remove_blocks(replaced);
+            self.remove_worker_blocks(replaced);
         }
 
         Ok(restored)
@@ -1086,8 +1076,7 @@ impl MasterFilesystem {
         let mut free_res = fs_dir.free(&inp, recursive)?;
         drop(fs_dir);
 
-        let mut worker_manager = self.worker_manager.write();
-        worker_manager.remove_blocks(&DeleteResult {
+        self.remove_worker_blocks(&DeleteResult {
             inodes: 0,
             bytes: 0,
             blocks: std::mem::take(&mut free_res.blocks),
@@ -1164,8 +1153,7 @@ impl MasterFilesystem {
         }
 
         if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
-            let mut worker_manager = self.worker_manager.write();
-            worker_manager.remove_blocks(&del_res);
+            self.remove_worker_blocks(&del_res);
         }
 
         Ok(true)
@@ -1333,8 +1321,7 @@ impl MasterFilesystem {
         }
         let clean_result = fs_dir.overwrite_file(inp, opts)?;
         if !clean_result.blocks.is_empty() {
-            let mut worker_manager = self.worker_manager.write();
-            worker_manager.remove_blocks(&clean_result);
+            self.remove_worker_blocks(&clean_result);
         }
         Ok(())
     }
@@ -2133,6 +2120,35 @@ impl MasterFilesystem {
             return Vec::new();
         }
         map.remove(&inode_id).unwrap_or_default()
+    }
+
+    fn prune_deferred_under_replicated(&self, block_ids: impl IntoIterator<Item = i64>) {
+        let mut map = self.deferred_under_replicated.lock();
+        if map.is_empty() {
+            return;
+        }
+        for block_id in block_ids {
+            let inode_id = InodeId::get_id(block_id);
+            if let Some(ids) = map.get_mut(&inode_id) {
+                ids.retain(|id| *id != block_id);
+                if ids.is_empty() {
+                    map.remove(&inode_id);
+                }
+            }
+        }
+    }
+
+    fn remove_worker_blocks(&self, delete_res: &DeleteResult) {
+        self.prune_deferred_under_replicated(delete_res.blocks.keys().copied());
+        let mut worker_manager = self.worker_manager.write();
+        worker_manager.remove_blocks(delete_res);
+    }
+
+    #[cfg(test)]
+    fn has_deferred_under_replicated(&self, inode_id: i64) -> bool {
+        self.deferred_under_replicated
+            .lock()
+            .contains_key(&inode_id)
     }
 
     /// Document application to allocate a new block.
@@ -4575,7 +4591,7 @@ impl MasterFilesystem {
         };
 
         if !del_res.blocks.is_empty() {
-            self.worker_manager.write().remove_blocks(&del_res);
+            self.remove_worker_blocks(&del_res);
         }
 
         let blocks = {
@@ -6848,6 +6864,139 @@ mod tests {
 
         assert!(manager.has_pending_repair(block_0));
         assert!(!manager.has_pending_repair(block_1));
+    }
+
+    #[test]
+    fn truncate_clears_deferred_under_replicated_blocks() {
+        let path = "/truncate-clears-deferred.log";
+        let (fs, block_0, manager, handler) =
+            three_replica_test_env("truncate-clears-deferred", path);
+        let inode_id = InodeId::get_id(block_0);
+
+        // Defer block_0 at 2/3 replicas while the writer remains open.
+        let commit_0 = CommitBlock {
+            block_id: block_0,
+            block_len: 128,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        fs.complete_file_with_replication(
+            path,
+            None,
+            128,
+            vec![commit_0],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: true,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(fs.has_deferred_under_replicated(inode_id));
+        assert!(!manager.has_pending_repair(block_0));
+
+        // Truncate removes block_0 and must clear its deferred entry.
+        let trunc_opts = CreateFileOptsBuilder::new()
+            .replicas(3)
+            .client_name("client-2".to_string())
+            .build();
+        fs.open_file(path, trunc_opts, OpenFlags::new_create().set_truncate(true))
+            .unwrap();
+        assert!(!fs.has_deferred_under_replicated(inode_id));
+
+        // Closing the remaining writer must not emit a stale repair for deleted block_0.
+        fs.complete_file_with_replication(
+            path,
+            None,
+            0,
+            vec![],
+            "client-2",
+            CompleteFileOptions {
+                only_flush: false,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(!fs.has_deferred_under_replicated(inode_id));
+        assert!(!manager.has_pending_repair(block_0));
+    }
+
+    #[test]
+    fn free_clears_deferred_under_replicated_blocks() {
+        let path = "/free-clears-deferred.log";
+        let fs = test_fs("free-clears-deferred");
+        for worker_id in [100, 200, 300] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = worker_id;
+            fs.add_test_worker(worker);
+        }
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(3)
+            .ttl_ms(60_000)
+            .ttl_action(TtlAction::Delete)
+            .client_name("client-1".to_string())
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        let block_0 = block.block.id;
+        let inode_id = InodeId::get_id(block_0);
+        let mut conf = ClusterConf::format();
+        conf.master.block_replication_enabled = true;
+        let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+        let manager =
+            crate::master::replication::master_replication_manager::MasterReplicationManager::new(
+                &fs,
+                &conf,
+                &rt,
+                &fs.worker_manager,
+            )
+            .unwrap();
+        let handler = MasterReplicationHandler::new(manager.clone());
+
+        let commit_0 = CommitBlock {
+            block_id: block_0,
+            block_len: 128,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        fs.complete_file_with_replication(
+            path,
+            None,
+            128,
+            vec![commit_0],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: true,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(fs.has_deferred_under_replicated(inode_id));
+
+        // Free removes the file's blocks without going through release_deleted_blocks.
+        let free_res = fs.free(path, false).unwrap();
+        assert_eq!(free_res.inodes, 1);
+        assert!(!fs.has_deferred_under_replicated(inode_id));
+        assert!(!manager.has_pending_repair(block_0));
     }
 
     /// Quarantined report: location dropped, marker set, delete cleared, repair queued.
