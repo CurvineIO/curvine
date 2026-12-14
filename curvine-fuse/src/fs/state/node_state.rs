@@ -173,6 +173,11 @@ pub struct EvictStats {
     pub batches: Vec<usize>,
 }
 
+/// Test seam: replaces the backend stat, so a test can reject a stale path the
+/// way a master without it would.
+#[cfg(test)]
+type StatErrorSeam = Arc<dyn Fn(&Path) -> FsError + Send + Sync>;
+
 pub struct NodeState {
     dir_tree: DirTreeLock,
     writers: AsyncSharedMap<u64, FuseWriter>,
@@ -187,6 +192,11 @@ pub struct NodeState {
     export_resolver: Arc<dyn ExportResolver>,
     export_scope: OnceCell<ExportScope>,
     export_handle_cache: std::sync::Mutex<ExportHandleCache>,
+    /// Test seam: answer every backend stat with the error this returns, so a
+    /// test can reject a stale path the way a master without it would. See
+    /// [`Self::backend_status`].
+    #[cfg(test)]
+    stat_error_seam: Option<StatErrorSeam>,
 }
 
 impl NodeState {
@@ -207,6 +217,8 @@ impl NodeState {
             export_resolver: Arc::new(MasterResolver { fs: fs.clone() }),
             export_scope: OnceCell::new(),
             export_handle_cache: std::sync::Mutex::new(ExportHandleCache::default()),
+            #[cfg(test)]
+            stat_error_seam: None,
             fs,
             conf,
             enable_meta_cache,
@@ -1529,6 +1541,28 @@ impl NodeState {
         self.conf.export_mode && ino != FUSE_ROOT_ID && matches!(err, FsError::FileNotFound(_))
     }
 
+    /// Test seam: make every backend stat fail with what `seam` returns.
+    ///
+    /// The export fallback only fires on a real `NotFound` from the master, which
+    /// a unit test cannot produce: `NodeState` holds a concrete
+    /// `UnifiedFileSystem` and the tests run without a master. With this seam
+    /// `fs_stat` and `fs_stat_guarded` can be driven down the missing-path branch,
+    /// so removing either fall-through fails a test.
+    #[cfg(test)]
+    pub(crate) fn with_stat_error_seam(mut self, seam: StatErrorSeam) -> Self {
+        self.stat_error_seam = Some(seam);
+        self
+    }
+
+    /// The backend stat shared by the two export stat paths.
+    async fn backend_status(&self, path: &Path) -> FsResult<FileStatus> {
+        #[cfg(test)]
+        if let Some(seam) = &self.stat_error_seam {
+            return Err(seam(path));
+        }
+        self.fs.get_status(path).await
+    }
+
     /// The directory whose search permission governs reaching `ino` by name:
     /// its parent, or the mount root itself.
     pub fn export_search_dir(&self, ino: u64) -> FuseResult<u64> {
@@ -1678,7 +1712,7 @@ impl NodeState {
             StatProbe::Hit(status) => return Ok(status),
             StatProbe::Miss { path, snapshot } => (path, snapshot),
         };
-        let mut status = match self.fs.get_status(&path).await {
+        let mut status = match self.backend_status(&path).await {
             Ok(status) => status,
             Err(e) if self.export_stat_falls_through(ino, &e) => {
                 return self.export_status_by_id(ino).await;
@@ -1720,7 +1754,7 @@ impl NodeState {
         if let Some(status) = self.unlinked_status(ino) {
             return Ok(status);
         }
-        let mut status = match self.fs.get_status(&path).await {
+        let mut status = match self.backend_status(&path).await {
             Ok(status) => status,
             Err(e) => {
                 if let Some(status) = self.unlinked_status(ino) {
@@ -4238,6 +4272,73 @@ mod test {
             let status = state.export_status_by_id(40).await.unwrap();
             assert_eq!(status.id, 40);
             assert_eq!(resolver.asked().len(), 2, "the mismatch is resolved by id");
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
+        });
+    }
+
+    /// The fall-through itself, not just the predicate: the backend rejects the
+    /// stale path with `FileNotFound` the way a master would, and the stat has to
+    /// answer from the chain the resolver returns. Deleting either call site
+    /// fails one of these tests.
+    ///
+    /// The stale path is seeded through the dcache rather than through
+    /// `fs_lookup`, so nothing here reaches a master that does not exist.
+    fn export_stat_seam_state(rt: &Arc<AsyncRuntime>) -> (NodeState, Arc<CannedResolver>) {
+        let mut conf = export_mode_conf();
+        // The cached path has to be read again for the missing-path branch. The
+        // window is zeroed rather than the cache disabled, because a disabled
+        // cache sends the lookup itself to the backend.
+        conf.fuse.meta_cache_timeout = Some(DurationUnit::new(0));
+        let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+        let (state, resolver) = export_state_for(fs, || {
+            let mut chain = export_chain();
+            chain[3] = export_file("renamed.bin", 40);
+            Ok(chain)
+        });
+        let state = state.with_stat_error_seam(Arc::new(|_path: &Path| {
+            FsError::file_not_found("/a/b/leaf.bin")
+        }));
+        state
+            .dir_write()
+            .graft_export_chain(&export_chain())
+            .unwrap();
+        assert_eq!(state.get_path(40).unwrap().path(), "/a/b/leaf.bin");
+        // A zero window still counts an entry stored this instant as fresh, so
+        // let it age past the window before the stat.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        (state, resolver)
+    }
+
+    #[test]
+    fn export_stat_guarded_proves_a_moved_inode_by_id() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_stat_seam_state(&rt);
+            let status = state.fs_stat_guarded(40).await.unwrap();
+            assert_eq!(status.id, 40);
+            assert_eq!(
+                resolver.asked().len(),
+                1,
+                "the missing name is proved by id"
+            );
+            // The graft is what renames the cached node, so the answer is
+            // observable through the dcache rather than the status payload.
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
+        });
+    }
+
+    #[test]
+    fn export_stat_proves_a_moved_inode_by_id() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_stat_seam_state(&rt);
+            let status = state.fs_stat(40, None).await.unwrap();
+            assert_eq!(status.id, 40);
+            assert_eq!(
+                resolver.asked().len(),
+                1,
+                "the missing name is proved by id"
+            );
             assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
         });
     }
