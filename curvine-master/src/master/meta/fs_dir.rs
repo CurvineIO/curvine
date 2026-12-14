@@ -114,6 +114,13 @@ impl ReplicationBlockState {
     pub(crate) fn needs_replica(&self, workers: &WorkerManager) -> bool {
         workers.counted_replicas(&self.locations) < usize::from(self.replicas)
     }
+
+    /// A repair is only actionable while some surviving location can serve as
+    /// the copy source. With no locations left the demand can never be met, so
+    /// it must not be retained and retried forever.
+    pub(crate) fn needs_repair(&self, workers: &WorkerManager) -> bool {
+        !self.locations.is_empty() && self.needs_replica(workers)
+    }
 }
 
 /// One bounded page of a low-cost trash scan. Only expired entry paths are

@@ -35,7 +35,7 @@ use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_runtime::sync::FastMutex;
 use log::{error, info, warn};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{Receiver, Sender};
@@ -47,6 +47,7 @@ type WorkerId = u32;
 
 const UNCERTAIN_RECONCILIATION_BATCH_SIZE: usize = 128;
 const UNCERTAIN_RECONCILIATION_MAX_BACKOFF_MULTIPLIER: u32 = 64;
+const PARKED_REPAIR_PRUNE_BATCH_SIZE: usize = 128;
 
 #[derive(Clone)]
 pub struct MasterReplicationManager {
@@ -76,6 +77,18 @@ pub struct MasterReplicationManager {
 struct RepairQueue {
     blocks: HashMap<BlockId, u64>,
     due: BinaryHeap<Reverse<(u64, BlockId, u32)>>,
+    /// Demands retired while every replica was lost. Retrying cannot succeed
+    /// without a source, and block reports never enqueue repairs, so the demand
+    /// is parked here until a report restores a location for the block. The
+    /// reaper's bounded sweep (`prune_parked_repairs`) re-checks parked ids in
+    /// FIFO order (`awaiting_sweep`) so deleted or healthy blocks do not stay
+    /// parked forever; the queue may hold stale entries, which membership in
+    /// `awaiting_source` filters out. `queued` tracks which ids currently own
+    /// an entry, so parking again after an unpark reuses the stale entry
+    /// instead of appending a duplicate.
+    awaiting_source: HashSet<BlockId>,
+    awaiting_sweep: VecDeque<BlockId>,
+    queued: HashSet<BlockId>,
 }
 
 impl RepairQueue {
@@ -97,6 +110,35 @@ impl RepairQueue {
             self.due.push(Reverse((now_ms, block_id, 0)));
         }
     }
+
+    /// Park a source-less demand and append it to the FIFO sweep queue, so
+    /// successive bounded sweeps make progress through every parked id. Only
+    /// one entry per id is kept: when an unparked id still owns an unswept
+    /// entry, parking it again reuses that entry instead of appending a
+    /// duplicate that would consume extra metadata reads.
+    fn park(&mut self, block_id: BlockId) {
+        self.awaiting_source.insert(block_id);
+        if self.queued.insert(block_id) {
+            self.awaiting_sweep.push_back(block_id);
+        }
+    }
+
+    /// Unpark a demand. A queue entry left behind is skipped by the sweep once
+    /// membership checks fail.
+    fn unpark(&mut self, block_id: BlockId) -> bool {
+        self.awaiting_source.remove(&block_id)
+    }
+}
+
+/// Relation between a recorded repair demand and the block's current state.
+enum RepairNeed {
+    /// Under-replicated with at least one live source: an attempt can succeed.
+    Actionable(ReplicationBlockState),
+    /// Under-replicated with no live source: an attempt cannot succeed until a
+    /// block report restores a location.
+    SourceLess,
+    /// Healthy, deleted, or unknown: the demand is satisfied.
+    Satisfied,
 }
 
 #[derive(Clone)]
@@ -185,6 +227,7 @@ impl MasterReplicationManager {
                 me.reap_inflight_jobs(now_ms);
                 me.reconcile_uncertain_jobs(now_ms);
                 me.retry_repairs(now_ms);
+                me.prune_parked_repairs(now_ms);
             }
         });
     }
@@ -228,15 +271,41 @@ impl MasterReplicationManager {
         }
     }
 
-    /// Load the current block and check its Live count under the usual
-    /// namespace -> Worker lock order. A deleted or healthy block needs no repair.
+    /// Classify the block's current state under the usual namespace -> Worker
+    /// lock order.
+    fn repair_need(&self, block_id: BlockId) -> curvine_error::FsResult<RepairNeed> {
+        let fs_dir = self.fs.fs_dir.read();
+        let Some(state) = fs_dir.replication_block_state(block_id)? else {
+            return Ok(RepairNeed::Satisfied);
+        };
+        let workers = self.worker_manager.read();
+        if state.needs_repair(&workers) {
+            Ok(RepairNeed::Actionable(state))
+        } else if state.needs_replica(&workers) {
+            Ok(RepairNeed::SourceLess)
+        } else {
+            Ok(RepairNeed::Satisfied)
+        }
+    }
+
+    /// Load the current block and return it only when an attempt can succeed:
+    /// the block is under-replicated and at least one live source survives.
     fn under_replicated_block(
         &self,
         block_id: BlockId,
     ) -> curvine_error::FsResult<Option<ReplicationBlockState>> {
-        let fs_dir = self.fs.fs_dir.read();
-        let state = fs_dir.replication_block_state(block_id)?;
-        Ok(state.filter(|state| state.needs_replica(&self.worker_manager.read())))
+        match self.repair_need(block_id)? {
+            RepairNeed::Actionable(state) => Ok(Some(state)),
+            RepairNeed::SourceLess | RepairNeed::Satisfied => Ok(None),
+        }
+    }
+
+    /// Whether an uncertain attempt can be discarded safely: only when the
+    /// block is satisfied (deleted or healthy). A source-less block still
+    /// needs reconciliation to commit the destination copy that survived a
+    /// lost report, so its attempt must be kept.
+    fn uncertain_attempt_discardable(&self, block_id: BlockId) -> curvine_error::FsResult<bool> {
+        Ok(matches!(self.repair_need(block_id)?, RepairNeed::Satisfied))
     }
 
     fn assign(&self, exclusive_worker_ids: Vec<WorkerId>) -> CommonResult<WorkerEndpoint> {
@@ -350,13 +419,28 @@ impl MasterReplicationManager {
             };
             let generation = self.repairs.lock().blocks.get(&block_id).copied();
             // Never hold the demand mutex across filesystem reads or tracker operations.
-            if matches!(self.under_replicated_block(block_id), Ok(None)) {
-                self.repairs
-                    .lock()
-                    .retire_if_unchanged(block_id, generation, now_ms);
-                continue;
+            match self.repair_need(block_id) {
+                Ok(RepairNeed::Actionable(_)) | Err(_) => {
+                    self.repairs.lock().unpark(block_id);
+                    self.queue_block(block_id);
+                }
+                Ok(need) => {
+                    let mut repairs = self.repairs.lock();
+                    repairs.retire_if_unchanged(block_id, generation, now_ms);
+                    if repairs.blocks.contains_key(&block_id) {
+                        // A new loss notification raced this snapshot; its own
+                        // due entry keeps the demand alive.
+                    } else if matches!(need, RepairNeed::SourceLess) {
+                        // No replica can serve as the source. Retrying is
+                        // useless until a block report restores a location,
+                        // so park the demand instead of dropping it.
+                        repairs.park(block_id);
+                    } else {
+                        repairs.unpark(block_id);
+                    }
+                    continue;
+                }
             }
-            self.queue_block(block_id);
             let next = now_ms.saturating_add(uncertain_reconciliation_backoff_ms(
                 self.reaper_interval,
                 retry,
@@ -411,7 +495,7 @@ impl MasterReplicationManager {
         else {
             return Ok(());
         };
-        if self.under_replicated_block(item.block_id)?.is_none() {
+        if self.uncertain_attempt_discardable(item.block_id)? {
             if self.remove_attempt(item.block_id, &item.attempt_id) {
                 self.release_target(item.block_id, &attempt);
             }
@@ -481,10 +565,6 @@ impl MasterReplicationManager {
             );
             return Ok(());
         };
-        if block_state.locations.is_empty() {
-            return err_box!("missing source location for block {}", block_id);
-        }
-
         let source = Self::source_endpoint(&self.worker_manager.read(), &block_state.locations)?;
         let target = self.assign(
             block_state
@@ -725,10 +805,136 @@ impl MasterReplicationManager {
         Ok(())
     }
 
+    /// Wake repair demands parked while they had no live source. Block reports
+    /// only add locations and never enqueue repairs themselves, so without this
+    /// a demand retired at zero sources would never be retried even after a
+    /// returning worker makes replication possible again.
+    pub fn rearm_restored_repairs(&self, block_ids: &[BlockId]) {
+        if !self.replication_enabled {
+            return;
+        }
+        let now_ms = self.monotonic_millis();
+        let mut rearmed = Vec::new();
+        {
+            let mut repairs = self.repairs.lock();
+            for &block_id in block_ids {
+                if repairs.unpark(block_id) {
+                    repairs.record(block_id, now_ms);
+                    rearmed.push(block_id);
+                } else if repairs.blocks.contains_key(&block_id) {
+                    // A reaper pass may have classified this still-active demand
+                    // as source-less against an older snapshot. Advance its
+                    // generation so `retire_if_unchanged` keeps the demand (and
+                    // re-pushes its wakeup) instead of parking a now-repairable
+                    // block with no scheduled retry.
+                    repairs.record(block_id, now_ms);
+                }
+            }
+        }
+        for block_id in rearmed {
+            self.queue_block(block_id);
+        }
+    }
+
+    /// Re-check parked demands in bounded batches: drop ids whose block is
+    /// deleted or already healthy, and re-arm ids whose block regained a source
+    /// without a block report. Deleting a block does not clear the parked set,
+    /// so without this sweep dead ids would stay for the manager's lifetime.
+    /// Candidates are taken from the FIFO sweep queue, so every parked id is
+    /// visited within ceil(len / batch) sweeps regardless of hash order. At
+    /// most one batch of entries is popped per tick, stale entries included,
+    /// so a backlog of stale entries cannot pin the repair mutex.
+    fn prune_parked_repairs(&self, now_ms: u64) {
+        let mut candidates = Vec::new();
+        {
+            let mut repairs = self.repairs.lock();
+            for _ in 0..PARKED_REPAIR_PRUNE_BATCH_SIZE {
+                let Some(block_id) = repairs.awaiting_sweep.pop_front() else {
+                    break;
+                };
+                repairs.queued.remove(&block_id);
+                // Stale queue entries were parked, unparked and re-parked, or
+                // unparked since this entry was appended.
+                if repairs.awaiting_source.contains(&block_id) {
+                    candidates.push(block_id);
+                }
+            }
+        }
+        for block_id in candidates {
+            match self.repair_need(block_id) {
+                Ok(RepairNeed::Satisfied) => {
+                    self.repairs.lock().unpark(block_id);
+                }
+                Ok(RepairNeed::SourceLess) | Err(_) => {
+                    // Still parked: give the id a fresh entry behind unvisited
+                    // ids, unless parking raced this sweep and already did.
+                    let mut repairs = self.repairs.lock();
+                    if repairs.awaiting_source.contains(&block_id)
+                        && repairs.queued.insert(block_id)
+                    {
+                        repairs.awaiting_sweep.push_back(block_id);
+                    }
+                }
+                Ok(RepairNeed::Actionable(_)) => {
+                    let mut repairs = self.repairs.lock();
+                    repairs.unpark(block_id);
+                    repairs.record(block_id, now_ms);
+                    drop(repairs);
+                    self.queue_block(block_id);
+                }
+            }
+        }
+    }
+
     /// Whether a repair demand is recorded for `block_id`.
     #[cfg(test)]
     pub(crate) fn has_pending_repair(&self, block_id: BlockId) -> bool {
         self.repairs.lock().blocks.contains_key(&block_id)
+    }
+
+    /// Whether the demand (`blocks`) and a due wakeup are recorded for `block_id`.
+    /// The due check scans the heap linearly; acceptable for the small test fixtures.
+    #[cfg(test)]
+    pub(crate) fn pending_repair_state(&self, block_id: BlockId) -> (bool, bool) {
+        let repairs = self.repairs.lock();
+        (
+            repairs.blocks.contains_key(&block_id),
+            repairs
+                .due
+                .iter()
+                .any(|Reverse((_, id, _))| *id == block_id),
+        )
+    }
+
+    /// Generation of the recorded demand for `block_id`, if any.
+    #[cfg(test)]
+    pub(crate) fn repair_generation(&self, block_id: BlockId) -> Option<u64> {
+        self.repairs.lock().blocks.get(&block_id).copied()
+    }
+
+    /// Run the stale-snapshot retirement a reaper pass would perform.
+    #[cfg(test)]
+    pub(crate) fn retire_if_unchanged_for_test(
+        &self,
+        block_id: BlockId,
+        generation: Option<u64>,
+        now_ms: u64,
+    ) {
+        self.repairs
+            .lock()
+            .retire_if_unchanged(block_id, generation, now_ms);
+    }
+
+    /// Whether the demand for `block_id` is parked until a report restores a source.
+    #[cfg(test)]
+    pub(crate) fn is_awaiting_source(&self, block_id: BlockId) -> bool {
+        self.repairs.lock().awaiting_source.contains(&block_id)
+    }
+
+    /// Number of entries in the FIFO sweep queue, live and stale.
+    #[cfg(test)]
+    pub(crate) fn parked_queue_len(&self) -> usize {
+        self.repairs.lock().awaiting_sweep.len()
     }
 
     /// Forget a recorded repair demand so a test can observe a re-queue.
@@ -973,6 +1179,40 @@ mod tests {
     }
 
     #[test]
+    fn source_less_block_is_not_a_repair_demand() -> CommonResult<()> {
+        use curvine_model::WorkerStatus;
+
+        let mut workers = WorkerManager::new(&ClusterConf::default())?;
+        workers.add_test_worker(WorkerInfo {
+            address: WorkerAddress {
+                worker_id: 1,
+                ..Default::default()
+            },
+            status: WorkerStatus::Live,
+            worker_session_id: "session-1".to_string(),
+            ..Default::default()
+        });
+
+        // Under-replicated but at least one source remains: repairable.
+        let with_source = ReplicationBlockState {
+            replicas: 2,
+            locations: vec![BlockLocation::with_id(1)],
+        };
+        assert!(with_source.needs_replica(&workers));
+        assert!(with_source.needs_repair(&workers));
+
+        // Every replica is gone: nothing can serve as the copy source, so the
+        // demand must be retired instead of retried forever.
+        let source_less = ReplicationBlockState {
+            replicas: 2,
+            locations: Vec::new(),
+        };
+        assert!(source_less.needs_replica(&workers));
+        assert!(!source_less.needs_repair(&workers));
+        Ok(())
+    }
+
+    #[test]
     fn repeated_loss_notifications_keep_one_due_entry() {
         let mut repairs = RepairQueue::default();
         for now in 0..100 {
@@ -1000,5 +1240,358 @@ mod tests {
         repairs.retire_if_unchanged(7, generation, 3);
         assert!(repairs.blocks.is_empty());
         assert!(repairs.due.is_empty());
+    }
+
+    fn repair_test_manager(name: &str) -> (MasterFilesystem, Arc<MasterReplicationManager>) {
+        Master::init_test_metrics();
+        let mut conf = ClusterConf::format();
+        conf.testing = true;
+        conf.journal.enable = false;
+        conf.master.meta_dir = Utils::test_sub_dir(format!(
+            "replication-repair-test/meta-{}-{}",
+            name,
+            Utils::rand_str(6)
+        ));
+        conf.journal.journal_dir = Utils::test_sub_dir(format!(
+            "replication-repair-test/journal-{}-{}",
+            name,
+            Utils::rand_str(6)
+        ));
+        conf.master.block_replication_enabled = true;
+        let fs = crate::master::journal::JournalSystem::fs_only_for_test(&conf).unwrap();
+        let rt = Arc::new(AsyncRuntime::single());
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+        (fs, manager)
+    }
+
+    /// File with `replicas = 2` whose single block lives only on `worker_id`.
+    fn repair_test_block(fs: &MasterFilesystem, path: &str, worker_id: u32) -> BlockId {
+        use curvine_model::{ClientAddress, CreateFileOptsBuilder, OpenFlags, WorkerStatus};
+
+        for id in [100, 200, 300] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = id;
+            worker.status = WorkerStatus::Live;
+            fs.add_test_worker(worker);
+        }
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(2)
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        let block_id = block.block.id;
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(worker_id))
+            .unwrap();
+        block_id
+    }
+
+    /// Loss -> demand retirement -> partial worker return. The returning
+    /// worker's block report restores the only location; the repair demand
+    /// must be re-armed even though reports never enqueue repairs themselves.
+    #[test]
+    fn returning_worker_revives_a_parked_repair_demand() {
+        use crate::master::replication::master_replication_handler::MasterReplicationHandler;
+        use curvine_model::{BlockReportInfo, BlockReportList, BlockReportStatus, StorageType};
+
+        let (fs, manager) = repair_test_manager("parked-repair-revive");
+        let block_id = repair_test_block(&fs, "/revive.log", 100);
+
+        manager
+            .report_under_replicated_blocks(100, vec![block_id])
+            .unwrap();
+        assert_eq!(manager.pending_repair_state(block_id), (true, true));
+        // The only holder is lost: the recorded demand can no longer be served.
+        fs.fs_dir
+            .write()
+            .block_report(vec![(false, block_id, BlockLocation::with_id(100))])
+            .unwrap();
+        manager.retry_repairs(u64::MAX);
+        assert_eq!(manager.pending_repair_state(block_id), (false, false));
+        assert!(manager.is_awaiting_source(block_id));
+
+        fs.block_report(
+            BlockReportList {
+                cluster_id: "curvine".into(),
+                worker_id: 100,
+                full_report: false,
+                total_len: 0,
+                report_id: 1,
+                batch_index: None,
+                blocks: vec![BlockReportInfo::new(
+                    block_id,
+                    BlockReportStatus::Finalized,
+                    StorageType::Disk,
+                    4096,
+                )],
+            },
+            Some(MasterReplicationHandler::new(manager.clone())),
+        )
+        .unwrap();
+        assert!(!manager.is_awaiting_source(block_id));
+        assert_eq!(manager.pending_repair_state(block_id), (true, true));
+
+        // With a live source back, retries keep the demand.
+        manager.retry_repairs(u64::MAX);
+        assert_eq!(manager.pending_repair_state(block_id), (true, true));
+        assert!(!manager.is_awaiting_source(block_id));
+    }
+
+    /// A retry pass retires a demand that has no source left (both the demand
+    /// and its due entry go away) but retains an under-replicated block with a
+    /// surviving source.
+    #[test]
+    fn retry_retires_a_source_less_demand_and_keeps_a_repairable_one() {
+        let (fs, manager) = repair_test_manager("repair-need-classification");
+        let source_less = repair_test_block(&fs, "/source-less.log", 100);
+        let with_source = repair_test_block(&fs, "/with-source.log", 200);
+
+        manager
+            .report_under_replicated_blocks(100, vec![source_less])
+            .unwrap();
+        manager
+            .report_under_replicated_blocks(200, vec![with_source])
+            .unwrap();
+        assert_eq!(manager.pending_repair_state(source_less), (true, true));
+        assert_eq!(manager.pending_repair_state(with_source), (true, true));
+
+        fs.fs_dir
+            .write()
+            .block_report(vec![(false, source_less, BlockLocation::with_id(100))])
+            .unwrap();
+        manager.retry_repairs(u64::MAX);
+
+        assert_eq!(manager.pending_repair_state(source_less), (false, false));
+        assert!(manager.is_awaiting_source(source_less));
+        assert_eq!(manager.pending_repair_state(with_source), (true, true));
+        assert!(!manager.is_awaiting_source(with_source));
+    }
+
+    /// Retire-vs-restore interleaving: a reaper pass classified the block as
+    /// source-less, then a report restored a location before the pass retired
+    /// the demand. Re-arming must advance the still-active demand's generation
+    /// so the stale retire keeps it instead of parking a repairable block.
+    #[test]
+    fn restoration_advances_an_active_demand_so_a_stale_reaper_pass_keeps_it() {
+        let (fs, manager) = repair_test_manager("restore-active-demand");
+        let block_id = repair_test_block(&fs, "/active-restore.log", 100);
+        manager
+            .report_under_replicated_blocks(100, vec![block_id])
+            .unwrap();
+        let generation = manager.repair_generation(block_id);
+
+        // The only source disappears after the reaper's snapshot ...
+        fs.fs_dir
+            .write()
+            .block_report(vec![(false, block_id, BlockLocation::with_id(100))])
+            .unwrap();
+        // ... and returns before the stale pass retires the demand.
+        fs.fs_dir
+            .write()
+            .add_block_location(block_id, BlockLocation::with_id(100))
+            .unwrap();
+        manager.rearm_restored_repairs(&[block_id]);
+        manager.retire_if_unchanged_for_test(block_id, generation, u64::MAX);
+
+        assert_eq!(manager.pending_repair_state(block_id), (true, true));
+        assert!(!manager.is_awaiting_source(block_id));
+    }
+
+    /// Parked ids of deleted blocks are dropped by the reaper's bounded sweep.
+    #[test]
+    fn deleting_a_dead_block_drops_its_parked_demand() {
+        let (fs, manager) = repair_test_manager("parked-prune-delete");
+        let path = "/parked-delete.log";
+        let block_id = repair_test_block(&fs, path, 100);
+        manager
+            .report_under_replicated_blocks(100, vec![block_id])
+            .unwrap();
+        fs.fs_dir
+            .write()
+            .block_report(vec![(false, block_id, BlockLocation::with_id(100))])
+            .unwrap();
+        manager.retry_repairs(u64::MAX);
+        assert!(manager.is_awaiting_source(block_id));
+
+        fs.delete(path, false).unwrap();
+        manager.prune_parked_repairs(u64::MAX);
+
+        assert!(!manager.is_awaiting_source(block_id));
+        assert_eq!(manager.pending_repair_state(block_id), (false, false));
+    }
+
+    /// The bounded sweep must make progress through every parked id: with 200
+    /// parked demands and the last 72 files deleted, two sweeps (128 each)
+    /// visit all 200 in FIFO order, so every deleted id is dropped even though
+    /// the first batch cannot reach it.
+    #[test]
+    fn bounded_sweeps_visit_every_parked_id_beyond_the_first_batch() {
+        let (fs, manager) = repair_test_manager("parked-prune-rotation");
+        let total = 200usize;
+        let deleted = 72usize;
+        let kept = total - deleted;
+        let mut ids = Vec::new();
+        for i in 0..total {
+            ids.push(repair_test_block(&fs, &format!("/bulk-{i}.log"), 100));
+        }
+        manager
+            .report_under_replicated_blocks(100, ids.clone())
+            .unwrap();
+        let removals: Vec<(bool, i64, BlockLocation)> = ids
+            .iter()
+            .map(|id| (false, *id, BlockLocation::with_id(100)))
+            .collect();
+        fs.fs_dir.write().block_report(removals).unwrap();
+        // retry_repairs parks at most one batch of due entries per call.
+        for _ in 0..(total / PARKED_REPAIR_PRUNE_BATCH_SIZE + 1) {
+            manager.retry_repairs(u64::MAX);
+        }
+        for id in &ids[..kept] {
+            assert!(manager.is_awaiting_source(*id));
+        }
+
+        for i in kept..total {
+            fs.delete(format!("/bulk-{i}.log"), false).unwrap();
+        }
+        for _ in 0..2 {
+            manager.prune_parked_repairs(u64::MAX);
+        }
+
+        for id in &ids[..kept] {
+            assert!(manager.is_awaiting_source(*id));
+        }
+        for id in &ids[kept..] {
+            assert!(!manager.is_awaiting_source(*id));
+            assert_eq!(manager.pending_repair_state(*id), (false, false));
+        }
+    }
+
+    /// Parking again while an unswept entry from the previous park is still in
+    /// the FIFO must reuse that entry: a park -> unpark -> park cycle must not
+    /// append a duplicate that consumes extra metadata reads every sweep.
+    #[test]
+    fn reparking_before_a_sweep_reuses_the_pending_sweep_entry() {
+        let (fs, manager) = repair_test_manager("parked-repark-dedup");
+        let block_id = repair_test_block(&fs, "/repark.log", 100);
+        manager
+            .report_under_replicated_blocks(100, vec![block_id])
+            .unwrap();
+        let removals = vec![(false, block_id, BlockLocation::with_id(100))];
+        for _ in 0..5 {
+            fs.fs_dir.write().block_report(removals.clone()).unwrap();
+            manager.retry_repairs(u64::MAX);
+            assert!(manager.is_awaiting_source(block_id));
+            // Stands in for a report restoring the block: unpark, but leave
+            // the sweep entry behind.
+            manager.rearm_restored_repairs(&[block_id]);
+            assert!(!manager.is_awaiting_source(block_id));
+        }
+        fs.fs_dir.write().block_report(removals).unwrap();
+        manager.retry_repairs(u64::MAX);
+        assert!(manager.is_awaiting_source(block_id));
+        assert_eq!(manager.parked_queue_len(), 1);
+
+        manager.prune_parked_repairs(u64::MAX);
+        assert!(manager.is_awaiting_source(block_id));
+        assert_eq!(manager.parked_queue_len(), 1);
+    }
+
+    /// The sweep's bound must cover popped entries, not only accepted
+    /// candidates: a backlog of stale entries (parked then re-armed, so
+    /// membership fails) must not be drained in a single tick while holding
+    /// the repair mutex.
+    #[test]
+    fn a_sweep_pops_at_most_one_batch_of_entries_even_when_all_are_stale() {
+        let (fs, manager) = repair_test_manager("parked-stale-bound");
+        let total = 200usize;
+        let mut ids = Vec::new();
+        for i in 0..total {
+            ids.push(repair_test_block(&fs, &format!("/stale-{i}.log"), 100));
+        }
+        manager
+            .report_under_replicated_blocks(100, ids.clone())
+            .unwrap();
+        let removals: Vec<(bool, i64, BlockLocation)> = ids
+            .iter()
+            .map(|id| (false, *id, BlockLocation::with_id(100)))
+            .collect();
+        fs.fs_dir.write().block_report(removals).unwrap();
+        for _ in 0..(total / PARKED_REPAIR_PRUNE_BATCH_SIZE + 1) {
+            manager.retry_repairs(u64::MAX);
+        }
+        for id in &ids {
+            assert!(manager.is_awaiting_source(*id));
+        }
+        // Re-arm every id without consuming its sweep entry, so the whole
+        // queue goes stale.
+        for id in &ids {
+            manager.rearm_restored_repairs(std::slice::from_ref(id));
+        }
+        assert_eq!(manager.parked_queue_len(), total);
+
+        manager.prune_parked_repairs(u64::MAX);
+        assert_eq!(
+            manager.parked_queue_len(),
+            total - PARKED_REPAIR_PRUNE_BATCH_SIZE
+        );
+    }
+
+    /// A copy whose report was lost leaves an uncertain attempt; losing the
+    /// last recorded source afterwards must not discard it. Reconciliation is
+    /// the only path that can commit the surviving destination copy, so the
+    /// attempt must stay until the block is satisfied (deleted or healthy).
+    #[test]
+    fn lost_report_and_last_source_loss_keep_the_uncertain_attempt() {
+        let (fs, manager) = repair_test_manager("uncertain-source-loss");
+        let block_id = repair_test_block(&fs, "/lost-result.log", 100);
+
+        // The copy to worker 200 succeeded but its report was lost.
+        let attempt = ReplicationAttempt::new(
+            "attempt-1".to_string(),
+            100,
+            "session-100".to_string(),
+            WorkerAddress {
+                worker_id: 200,
+                ..Default::default()
+            },
+            "session-200".to_string(),
+        );
+        assert!(manager.tracker.queue(block_id, 0));
+        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        assert!(manager.tracker.promote(block_id, attempt, u64::MAX, permit));
+        assert!(manager.tracker.mark_uncertain(block_id, "attempt-1", 10));
+
+        // The last recorded source is lost as well: only the destination copy
+        // behind the uncertain attempt can still serve the block.
+        fs.fs_dir
+            .write()
+            .block_report(vec![(false, block_id, BlockLocation::with_id(100))])
+            .unwrap();
+
+        // The source gate for new copies still holds...
+        assert!(manager.under_replicated_block(block_id).unwrap().is_none());
+        // ...but the uncertain attempt must survive the discard check.
+        assert!(!manager.uncertain_attempt_discardable(block_id).unwrap());
+        assert!(manager
+            .tracker
+            .uncertain_attempt(block_id, "attempt-1")
+            .is_some());
+
+        // Once the block is satisfied, discarding the attempt is safe.
+        fs.delete("/lost-result.log", false).unwrap();
+        assert!(manager.uncertain_attempt_discardable(block_id).unwrap());
     }
 }

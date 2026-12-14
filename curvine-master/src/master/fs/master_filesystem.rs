@@ -3215,6 +3215,9 @@ impl MasterFilesystem {
         }
 
         let mut batch: Vec<(bool, i64, BlockLocation)> = vec![];
+        // Locations this report restores; a parked repair demand is re-armed
+        // once they are applied, because reports never enqueue repairs.
+        let mut restored_block_ids = Vec::new();
         let mut corrupt_blocks = Vec::new();
         let mut quarantined_blocks = Vec::new();
         // Quarantined items re-check the inode under a read guard held across
@@ -3249,7 +3252,10 @@ impl MasterFilesystem {
                     // A live replica report supersedes any earlier quarantine.
                     wm.release_quarantine(list.worker_id, item.id);
                     match state {
-                        BlockInodeState::File => batch.push((true, item.id, loc)),
+                        BlockInodeState::File => {
+                            batch.push((true, item.id, loc));
+                            restored_block_ids.push(item.id);
+                        }
                         BlockInodeState::Missing | BlockInodeState::NotFile => {
                             batch.push((false, item.id, loc));
                             wm.remove_block(list.worker_id, item.id);
@@ -3323,6 +3329,11 @@ impl MasterFilesystem {
         } else {
             replication_handler.clone()
         };
+        let rearm_handler = if restored_block_ids.is_empty() {
+            None
+        } else {
+            replication_handler.clone()
+        };
         let applied = (|| -> FsResult<()> {
             if let Some(reported_blocks) = full_reported_blocks {
                 self.submit_full_block_reconcile(
@@ -3351,6 +3362,10 @@ impl MasterFilesystem {
             }
         }
         applied?;
+
+        if let Some(replication_handler) = rearm_handler {
+            replication_handler.rearm_restored_repairs(&restored_block_ids);
+        }
 
         if !corrupt_blocks.is_empty() {
             self.recover_unusable_replicas(

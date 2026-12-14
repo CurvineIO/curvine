@@ -44,6 +44,10 @@ impl MasterReplicationHandler {
             .report_under_replicated_blocks(worker_id, block_ids)
     }
 
+    pub fn rearm_restored_repairs(&self, block_ids: &[i64]) {
+        self.manager.rearm_restored_repairs(block_ids);
+    }
+
     pub fn report_replication_result(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let req: ReportBlockReplicationRequest = ctx.parse_header()?;
         // todo: error handling
