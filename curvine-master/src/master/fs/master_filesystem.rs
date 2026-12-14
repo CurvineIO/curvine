@@ -2704,6 +2704,12 @@ impl MasterFilesystem {
         fs_dir.block_inode_state(id)
     }
 
+    fn is_orphaned_writing_replica(&self, block_id: i64, worker_id: u32) -> FsResult<bool> {
+        let fs_dir = self.fs_dir.read();
+        let locs = fs_dir.get_block_locations(block_id)?;
+        Ok(!locs.is_empty() && !locs.iter().any(|loc| loc.worker_id == worker_id))
+    }
+
     fn follower_worker_state_enabled(&self) -> bool {
         self.conf.follower_worker_state_enabled || self.conf.follower_reads_enabled
     }
@@ -3170,7 +3176,23 @@ impl MasterFilesystem {
                         }
                     };
                     match state {
-                        BlockInodeState::File => checked.push((item, Some(BlockInodeState::File))),
+                        BlockInodeState::File => {
+                            if item.status == BlockReportStatus::Writing && list.full_report {
+                                match self.is_orphaned_writing_replica(item.id, list.worker_id) {
+                                    Ok(true) => {
+                                        delete_blocks.push(item.id);
+                                        checked.push((item, Some(BlockInodeState::Missing)));
+                                    }
+                                    Ok(false) => checked.push((item, Some(BlockInodeState::File))),
+                                    Err(e) => {
+                                        warn!("block_report {item:?}: {e}");
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                checked.push((item, Some(BlockInodeState::File)));
+                            }
+                        }
                         BlockInodeState::Missing if defer_writing_delete => {
                             warn!(
                                 "block_report deferred deletion for writing block {} on worker {} because its inode is missing",
@@ -10393,24 +10415,30 @@ mod tests {
         )
         .unwrap();
 
-        fs.block_report(
-            BlockReportList {
-                report_id: 2,
-                batch_index: None,
-                cluster_id: "curvine".into(),
-                worker_id: 2,
-                full_report: true,
-                total_len: 1,
-                blocks: vec![BlockReportInfo::new(
-                    block_id,
-                    BlockReportStatus::Writing,
-                    StorageType::Disk,
-                    16,
-                )],
-            },
-            None,
-        )
-        .unwrap();
+        let report_res = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 2,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 2,
+                    full_report: true,
+                    total_len: 1,
+                    blocks: vec![BlockReportInfo::new(
+                        block_id,
+                        BlockReportStatus::Writing,
+                        StorageType::Disk,
+                        16,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            report_res.delete_blocks,
+            vec![block_id],
+            "orphaned Writing replica excluded from committed locations must be scheduled for deletion on full report"
+        );
 
         let locs = fs.fs_dir.read().get_block_locations(block_id).unwrap();
         let worker_ids: Vec<u32> = locs.iter().map(|l| l.worker_id).collect();
@@ -10419,6 +10447,49 @@ mod tests {
             vec![1],
             "evicted Writing replica must not be re-advertised by full block report"
         );
+    }
+
+    #[test]
+    fn full_block_report_keeps_uncommitted_writing_replica() {
+        let fs = test_fs("full-block-report-uncommitted-writing");
+        let file = fs.create("/in-flight.bin", false).unwrap();
+        let block_id = InodeId::create_block_id(file.id, 0).unwrap();
+
+        let mut w1 = WorkerInfo::default();
+        w1.address.worker_id = 1;
+        w1.address.hostname = "w1".into();
+        w1.address.ip_addr = "127.0.0.1".into();
+        w1.address.rpc_port = 9001;
+        fs.add_test_worker(w1);
+
+        // No committed locations exist yet: full block report must not delete
+        // an actively writing replica.
+        let report_res = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 1,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 1,
+                    full_report: true,
+                    total_len: 1,
+                    blocks: vec![BlockReportInfo::new(
+                        block_id,
+                        BlockReportStatus::Writing,
+                        StorageType::Disk,
+                        16,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+        assert!(report_res.delete_blocks.is_empty());
+        assert!(fs
+            .fs_dir
+            .read()
+            .get_block_locations(block_id)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
