@@ -104,7 +104,7 @@ pub(super) fn assert_records(
     assert_eq!(pending, std::slice::from_ref(task));
 }
 
-fn job_with_paths(
+pub(super) fn job_with_paths(
     kind: TransferKind,
     job_id: &str,
     request_id: &str,
