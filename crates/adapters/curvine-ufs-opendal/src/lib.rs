@@ -37,6 +37,9 @@ use std::pin::Pin;
 use std::time::Duration;
 use tokio::time::error::Elapsed;
 
+#[cfg(any(feature = "opendal-oss", feature = "opendal-s3"))]
+mod http_metrics;
+
 fn storage_error(
     operation: impl AsRef<str>,
     path: impl AsRef<str>,
@@ -407,6 +410,7 @@ impl ReadPolicy {
 
 /// OpenDAL Reader implementation
 pub struct OpendalReader {
+    pub read_source: curvine_fs_api::UfsReadSource,
     operator: Operator,
     path: Path,
     object_path: String,
@@ -533,7 +537,9 @@ impl Reader for OpendalReader {
     async fn read_chunk0(&mut self) -> FsResult<DataSlice> {
         let timeout = self.operation_timeout;
         let object_path = self.object_path.clone();
-        with_deadline(timeout, "read", &object_path, self.read_chunk0_inner()).await
+        let chunk = with_deadline(timeout, "read", &object_path, self.read_chunk0_inner()).await?;
+        self.read_source.record(chunk.len());
+        Ok(chunk)
     }
 
     async fn seek(&mut self, pos: i64) -> FsResult<()> {
@@ -891,7 +897,7 @@ impl OpendalFileSystem {
                     .map_err(|e| FsError::common(format!("Failed to create OSS operator: {}", e)))?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(http_metrics::instrument(base_op), &conf)?
             }
 
             #[cfg(any(feature = "opendal-hdfs", feature = "opendal-hdfs-native"))]
@@ -947,7 +953,7 @@ impl OpendalFileSystem {
                     .map_err(|e| FsError::common(format!("Failed to create S3 operator: {}", e)))?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(http_metrics::instrument(base_op), &conf)?
             }
 
             #[cfg(feature = "opendal-gcs")]
@@ -1435,6 +1441,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
         let status = Self::read_status(path, &metadata);
 
         Ok(OpendalReader {
+            read_source: Default::default(),
             operator: self.operator.clone(),
             path: path.clone(),
             object_path,

@@ -25,7 +25,9 @@ use curvine_config::ClusterConf;
 use curvine_core_error::{err_box, err_ext};
 use curvine_error::FsError;
 use curvine_error::FsResult;
-use curvine_fs_api::{FileSystem, FsKind, ListStream, Path, Reader, RpcCode, Writer};
+use curvine_fs_api::{
+    FileSystem, FsKind, ListStream, Path, Reader, RpcCode, UfsReadSource, Writer,
+};
 use curvine_model::{
     CreateFileOpts, DeleteResult, FileAllocOpts, FileLock, FileStatus, FilesystemInfo, FreeResult,
     ListOptions, MkdirOpts, MkdirOptsBuilder, MountInfo, MountOptions, OpenFlags, RenameFlags,
@@ -51,6 +53,12 @@ const TRANSFER_SUBMIT_MAX_ATTEMPTS: usize = 3;
 enum CacheValidity {
     Valid,
     Invalid(Option<FileStatus>),
+}
+
+#[allow(clippy::large_enum_variant)]
+enum CacheLookup {
+    Hit(FallbackFsReader),
+    Miss(&'static str),
 }
 
 #[derive(Clone)]
@@ -569,33 +577,56 @@ impl UnifiedFileSystem {
         }
     }
 
+    async fn open_after_cache_miss(
+        &self,
+        path: &Path,
+        ufs_path: &Path,
+        mount: &MountValue,
+        reason: &'static str,
+    ) -> FsResult<UnifiedReader> {
+        if !self.enable_read_ufs {
+            return err_ext!(FsError::unsupported_ufs_read(path.path()));
+        }
+        debug!("read from ufs, ufs path {}, cv path: {}", ufs_path, path);
+        let ufs = mount.ufs()?;
+        // Count an attempted open even when it fails, independently of bytes read.
+        self.metrics.ufs_fallback.with_label_values(&[reason]).inc();
+        let reader = ufs.open(ufs_path).await?;
+        Ok(reader.with_ufs_source(UfsReadSource::Foreground))
+    }
+
     async fn get_cv_reader(
         &self,
         cv_path: &Path,
         ufs_path: &Path,
         mount: &MountValue,
-    ) -> FsResult<Option<FallbackFsReader>> {
+    ) -> FsResult<CacheLookup> {
         let mut blocks = match self.cv.get_block_locations(cv_path).await {
             Ok(blocks) => blocks,
             Err(e) => {
-                if !matches!(e, FsError::FileNotFound(_) | FsError::Expired(_)) {
-                    error!("failed to get block locations for {}: {}", cv_path, e)
-                }
-                return Ok(None);
+                let reason = match e {
+                    FsError::FileNotFound(_) => "cache_miss",
+                    FsError::Expired(_) => "cache_invalid",
+                    _ => {
+                        error!("failed to get block locations for {}: {}", cv_path, e);
+                        "metadata_error"
+                    }
+                };
+                return Ok(CacheLookup::Miss(reason));
             }
         };
 
         if mount.info.is_fs_mode() {
             if blocks.cv_exists() {
                 let cv_reader = FsReader::new(cv_path.clone(), self.cv.fs_context(), blocks)?;
-                Ok(Some(FallbackFsReader::new(
+                Ok(CacheLookup::Hit(FallbackFsReader::new(
                     cv_reader,
                     ufs_path.clone(),
                     mount.ufs()?,
                     mount.info.is_fs_mode(),
                 )))
             } else if blocks.ufs_exists() {
-                Ok(None)
+                Ok(CacheLookup::Miss("cache_miss"))
             } else {
                 err_box!("path {} data lost", cv_path)
             }
@@ -607,14 +638,14 @@ impl UnifiedFileSystem {
                 CacheValidity::Valid => {
                     blocks.status.apply_ufs_fields();
                     let cv_reader = FsReader::new(cv_path.clone(), self.cv.fs_context(), blocks)?;
-                    Ok(Some(FallbackFsReader::new(
+                    Ok(CacheLookup::Hit(FallbackFsReader::new(
                         cv_reader,
                         ufs_path.clone(),
                         mount.ufs()?,
                         mount.info.is_fs_mode(),
                     )))
                 }
-                CacheValidity::Invalid(_) => Ok(None),
+                CacheValidity::Invalid(_) => Ok(CacheLookup::Miss("cache_invalid")),
             }
         }
     }
@@ -1590,41 +1621,39 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
                 Some(v) => v,
             };
 
-            if let Some(reader) = self.get_cv_reader(path, &ufs_path, &mount).await? {
-                debug!(
-                    "read from Curvine(cache), ufs path {}, cv path: {}",
-                    ufs_path, path
-                );
+            match self.get_cv_reader(path, &ufs_path, &mount).await? {
+                CacheLookup::Hit(reader) => {
+                    debug!(
+                        "read from Curvine(cache), ufs path {}, cv path: {}",
+                        ufs_path, path
+                    );
 
-                self.metrics
-                    .mount_cache_hits
-                    .with_label_values(&[mount.mount_id()])
-                    .inc();
+                    self.metrics
+                        .mount_cache_hits
+                        .with_label_values(&[mount.mount_id()])
+                        .inc();
 
-                Ok(UnifiedReader::Fallback(reader))
-            } else {
-                self.metrics
-                    .mount_cache_misses
-                    .with_label_values(&[mount.mount_id()])
-                    .inc();
-
-                if mount.info.auto_cache() {
-                    // Auto-cache is advisory: scheduling failures must not block the
-                    // foreground read from falling back to UFS. Submit the addressed
-                    // Curvine path (not the UFS path) so a read through a bind view
-                    // keeps the view's policy on the load.
-                    if let Err(err) = self.async_cache(path) {
-                        warn!("skip async cache request for {}: {}", path, err);
-                    }
+                    Ok(UnifiedReader::Fallback(reader))
                 }
+                CacheLookup::Miss(reason) => {
+                    self.metrics
+                        .mount_cache_misses
+                        .with_label_values(&[mount.mount_id()])
+                        .inc();
 
-                read_path = ufs_path.full_path().to_owned();
-                // Reading from ufs
-                if self.enable_read_ufs {
-                    debug!("read from ufs, ufs path {}, cv path: {}", ufs_path, path);
-                    mount.ufs()?.open(&ufs_path).await
-                } else {
-                    err_ext!(FsError::unsupported_ufs_read(path.path()))
+                    if mount.info.auto_cache() {
+                        // Auto-cache is advisory: scheduling failures must not block the
+                        // foreground read from falling back to UFS. Submit the addressed
+                        // Curvine path (not the UFS path) so a read through a bind view
+                        // keeps the view's policy on the load.
+                        if let Err(err) = self.async_cache(path) {
+                            warn!("skip async cache request for {}: {}", path, err);
+                        }
+                    }
+
+                    read_path = ufs_path.full_path().to_owned();
+                    self.open_after_cache_miss(path, &ufs_path, &mount, reason)
+                        .await
                 }
             }
         };
@@ -1917,6 +1946,48 @@ mod tests {
             ..MountInfo::default()
         };
         assert!(UnifiedFileSystem::check_mount_write(&read_write, RpcCode::Delete, &path).is_ok());
+    }
+
+    #[test]
+    fn cache_miss_counts_attempts_only_when_ufs_reads_are_allowed() {
+        use curvine_fs_api::Reader;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut fs = UnifiedFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap();
+        let file = std::env::temp_dir().join(format!("curvine-miss-{}", std::process::id()));
+        let path = Path::new("/mnt/object").unwrap();
+        let ufs_path = Path::new(format!("file://{}", file.display())).unwrap();
+        let mount = MountValue::new(MountInfo {
+            ufs_path: ufs_path.full_path().to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let attempts = fs.metrics.ufs_fallback.with_label_values(&["cache_miss"]);
+        let before = attempts.get();
+        std::fs::write(&file, b"data").unwrap();
+        rt.block_on(async {
+            fs.enable_read_ufs = false;
+            assert!(fs
+                .open_after_cache_miss(&path, &ufs_path, &mount, "cache_miss")
+                .await
+                .is_err());
+            assert_eq!(attempts.get(), before);
+
+            fs.enable_read_ufs = true;
+            let mut reader = fs
+                .open_after_cache_miss(&path, &ufs_path, &mount, "cache_miss")
+                .await
+                .unwrap();
+            assert_eq!(reader.read_chunk(None).await.unwrap().len(), 4);
+            assert_eq!(attempts.get(), before + 1);
+            drop(reader);
+            std::fs::remove_file(file).unwrap();
+            assert!(fs
+                .open_after_cache_miss(&path, &ufs_path, &mount, "cache_miss")
+                .await
+                .is_err());
+            assert_eq!(attempts.get(), before + 2);
+        });
     }
 
     #[test]

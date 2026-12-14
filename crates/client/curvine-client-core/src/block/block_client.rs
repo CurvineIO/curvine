@@ -54,6 +54,14 @@ pub struct BlockClient {
     component_info: ComponentInfoProto,
 }
 
+impl Drop for BlockClient {
+    fn drop(&mut self) {
+        // An abandoned session bypasses release(). Explicit evictions already
+        // detached the client, so each discarded pooled socket is counted once.
+        self.clear_pool();
+    }
+}
+
 impl BlockClient {
     pub fn new(client: RpcClient, worker_addr: WorkerAddress, context: &FsContext) -> Self {
         Self {
@@ -76,7 +84,9 @@ impl BlockClient {
     }
 
     pub fn clear_pool(&mut self) {
-        self.pool.take();
+        if self.pool.take().is_some() {
+            FsContext::get_metrics().block_connections.discarded.inc();
+        }
     }
 
     pub fn worker_addr(&self) -> &WorkerAddress {

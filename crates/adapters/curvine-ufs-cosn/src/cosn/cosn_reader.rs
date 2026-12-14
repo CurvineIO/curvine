@@ -22,6 +22,7 @@ use curvine_model::FileStatus;
 const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 pub struct CosnReader {
+    pub read_source: curvine_fs_api::UfsReadSource,
     /// Taken out around `spawn_blocking` so the raw handle can cross the thread
     /// boundary; restored before returning to the caller.
     file: Option<CosnFile>,
@@ -38,6 +39,7 @@ impl CosnReader {
         let length = status.len;
         Self {
             file: Some(file),
+            read_source: Default::default(),
             path,
             status,
             length,
@@ -117,6 +119,7 @@ impl Reader for CosnReader {
         if bytes.is_empty() {
             Ok(DataSlice::Empty)
         } else {
+            self.read_source.record(bytes.len());
             Ok(DataSlice::Bytes(bytes::Bytes::from(bytes)))
         }
     }

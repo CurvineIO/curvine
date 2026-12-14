@@ -17,8 +17,54 @@ use crate::state::FileStatus;
 use crate::FsResult;
 use bytes::BytesMut;
 use curvine_io::DataSlice;
+use curvine_metrics::{Counter, Metrics};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use std::future::Future;
+use std::sync::LazyLock;
+
+/// Attribution travels with the open reader, even across async task boundaries.
+/// Only mounted reads and Load jobs opt in. Other users of an adapter (such as
+/// an export or a local CLI copy) must not inflate read-cache traffic.
+#[derive(Clone, Copy, Default)]
+pub enum UfsReadSource {
+    #[default]
+    Untracked,
+    Foreground,
+    Backfill,
+}
+
+static UFS_BYTES: LazyLock<(Counter, Counter)> = LazyLock::new(|| {
+    let bytes = Metrics::new_counter_vec(
+        "client_ufs_read_bytes_total",
+        "Bytes fetched in successful UFS reader chunks, including read-ahead",
+        &["source"],
+    )
+    .expect("register UFS read bytes");
+    (
+        bytes.with_label_values(&["foreground"]),
+        bytes.with_label_values(&["backfill"]),
+    )
+});
+
+impl UfsReadSource {
+    /// Expose zero samples even when every read hits Curvine.
+    pub fn init_metrics() {
+        LazyLock::force(&UFS_BYTES);
+    }
+
+    /// Count each newly fetched chunk once, before it is split into caller reads.
+    pub fn record(self, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let counter = match self {
+            Self::Untracked => return,
+            Self::Foreground => &UFS_BYTES.0,
+            Self::Backfill => &UFS_BYTES.1,
+        };
+        counter.inc_by(len as i64);
+    }
+}
 
 pub trait Reader {
     fn status(&self) -> &FileStatus;

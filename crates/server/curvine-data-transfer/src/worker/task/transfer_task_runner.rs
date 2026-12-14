@@ -19,7 +19,7 @@ use crate::worker::task::{
 use curvine_client_core::file::{CurvineFileSystem, FsReader};
 use curvine_core_error::err_box;
 use curvine_error::{FsError, FsResult};
-use curvine_fs_api::{FileSystem, FsKind, Path, Reader, Writer};
+use curvine_fs_api::{FileSystem, FsKind, Path, Reader, UfsReadSource, Writer};
 use curvine_model::transfer_failure_message;
 use curvine_model::{
     CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileStatus, SetAttrOpts,
@@ -481,7 +481,10 @@ impl TransferTaskRunner {
         let write_path = temp_path.clone().unwrap_or_else(|| target_path.clone());
 
         // Create reader (automatically selects filesystem based on scheme)
-        let reader = self.open_unified(&source_path).await?;
+        let mut reader = self.open_unified(&source_path).await?;
+        if !source_path.is_cv() && target_path.is_cv() {
+            reader = reader.with_ufs_source(UfsReadSource::Backfill);
+        }
 
         // Create writer (automatically selects filesystem based on scheme)
         let writer = self.create_unified(&write_path).await?;
@@ -1409,7 +1412,11 @@ impl FanoutSink for CvFanoutSink {
         Box::pin(async move {
             let off = ctx.off;
             let len = ctx.len;
-            let mut reader = ctx.ufs.open(&ctx.source_path).await?;
+            let mut reader = ctx
+                .ufs
+                .open(&ctx.source_path)
+                .await?
+                .with_ufs_source(UfsReadSource::Backfill);
             reader.seek(off).await?;
             let mut writer = fs.open_for_write(&ctx.write_path, false).await?;
             writer.seek(off).await?;
