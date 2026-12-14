@@ -39,6 +39,9 @@ use tokio::time::error::Elapsed;
 
 #[cfg(any(feature = "opendal-oss", feature = "opendal-s3"))]
 mod http_metrics;
+mod read_metrics;
+#[cfg(all(test, any(feature = "opendal-oss", feature = "opendal-s3")))]
+mod read_metrics_tests;
 
 fn storage_error(
     operation: impl AsRef<str>,
@@ -459,13 +462,13 @@ impl OpendalReader {
                 ));
             }
 
+            self.read_source.record(data.len());
             self.read_policy = ReadPolicy::Sequential;
             return Ok(DataSlice::Bytes(data));
         }
 
         if self.byte_stream.is_none() {
-            let reader = self
-                .operator
+            let reader = read_metrics::for_stream(&self.operator, self.read_source)
                 .reader_with(&self.object_path)
                 .chunk(self.chunk_size)
                 .concurrent(self.concurrent)
@@ -537,9 +540,7 @@ impl Reader for OpendalReader {
     async fn read_chunk0(&mut self) -> FsResult<DataSlice> {
         let timeout = self.operation_timeout;
         let object_path = self.object_path.clone();
-        let chunk = with_deadline(timeout, "read", &object_path, self.read_chunk0_inner()).await?;
-        self.read_source.record(chunk.len());
-        Ok(chunk)
+        with_deadline(timeout, "read", &object_path, self.read_chunk0_inner()).await
     }
 
     async fn seek(&mut self, pos: i64) -> FsResult<()> {
