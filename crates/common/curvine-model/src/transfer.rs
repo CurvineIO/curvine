@@ -744,13 +744,13 @@ pub struct TransferListFilter {
     pub kind: Option<TransferKind>,
     pub state: Option<TransferState>,
     pub submitter: Option<String>,
-    /// Submitters to leave out of the result, in addition to the filters above.
-    pub excluded_submitters: Vec<String>,
     pub tenant: Option<String>,
     /// Case-insensitive substring match on target_path.
     pub path: Option<String>,
     pub limit: usize,
     pub offset: usize,
+    /// Submitters to leave out of the result, in addition to the filters above.
+    pub excluded_submitters: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
