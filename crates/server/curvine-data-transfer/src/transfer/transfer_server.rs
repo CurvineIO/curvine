@@ -35,7 +35,7 @@ use crate::transfer::grpc_handler::TransferRequestTracker;
 use crate::transfer::{
     AsyncPostgresWorker, ClusterMetadataCache, MemoryTransferStore, MysqlTransferStore,
     SqliteTransferStore, TransferGrpcHandler, TransferHandler, TransferMetrics, TransferPlanner,
-    TransferRouterHandler, TransferScheduler, TransferService, TransferStoreBackend,
+    TransferRouterHandler, TransferScheduler, TransferService, TransferStore, TransferStoreBackend,
 };
 
 const MIN_SNAPSHOT_REFRESH: Duration = Duration::from_secs(1);

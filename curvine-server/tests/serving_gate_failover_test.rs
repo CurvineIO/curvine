@@ -22,9 +22,12 @@ mod daemon;
 
 use curvine_client_core::file::CurvineFileSystem;
 use curvine_config::ClusterConf;
-use curvine_fs_api::Path;
+use curvine_fs_api::{Path, RpcCode};
 use curvine_net::net::InetAddr;
+use curvine_proto::GetFilesystemInfoRequest;
 use curvine_raft::raft::RaftPeer;
+use curvine_rpc::client::RpcClient;
+use curvine_rpc::message::{MessageBuilder, INIT_SEQ_ID};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use daemon::{Daemon, TestDirectory};
 use std::collections::HashSet;
