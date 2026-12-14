@@ -309,6 +309,28 @@ impl Reader for OssHdfsReader {
         Ok(DataSlice::Buffer(buffer))
     }
 
+    /// Drop the buffered chunk an idle handle keeps: `read_chunk0` buffers a
+    /// whole `chunk_size` (8 MiB by default) chunk in `self.chunk` and the
+    /// remainder of it survives across reads, so a handle that read once and is
+    /// never touched again would hold it until close.
+    ///
+    /// The Jindo reader's own cursor sits at the end of the buffered chunk;
+    /// rewind it to `pos` (the start of the discarded remainder) before
+    /// dropping the buffer so the next read cannot skip bytes. If the FFI seek
+    /// fails, keep the buffer.
+    async fn reclaim_idle(&mut self) -> bool {
+        if self.chunk.is_empty() {
+            return false;
+        }
+        if self.seek(self.pos).await.is_err() {
+            return false;
+        }
+        // `seek` clears `chunk`, which owns the whole chunk allocation; the
+        // scratch `buf` is left with zero capacity by `read_chunk0`'s
+        // `split_to`.
+        true
+    }
+
     async fn seek(&mut self, pos: i64) -> FsResult<()> {
         if pos < 0 || pos > self.length {
             return Err(FsError::common("Invalid seek position"));
