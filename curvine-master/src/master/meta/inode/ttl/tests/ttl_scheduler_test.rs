@@ -381,9 +381,32 @@ fn trashed_entry_leaves_ttl_index_and_reenters_on_restore() {
     let mut conf = ttl_test_conf("trash-ttl");
     conf.master.trash_enabled = true;
     let fs = ttl_test_fs_with(conf);
-    let (_, bucket_list) = build_ttl_manager(&fs);
+    let (manager, bucket_list) = build_ttl_manager(&fs);
 
-    create_expired_file(&fs, "/ttl/trashed.log");
+    // A real TTL whose window has already elapsed when the restore happens:
+    // the restore must re-anchor it, not resurrect the past deadline.
+    create_parent_dir(&fs);
+    let opts = CreateFileOptsBuilder::new()
+        .create_parent(true)
+        .ttl_ms(60_000)
+        .ttl_action(TtlAction::Delete)
+        .build();
+    fs.create_with_opts(
+        "/ttl/trashed.log",
+        opts,
+        OpenFlags::new_create().set_overwrite(true),
+    )
+    .unwrap();
+    fs.complete_file("/ttl/trashed.log", None, 0, vec![], "", false, None)
+        .unwrap();
+    fs.set_attr(
+        "/ttl/trashed.log",
+        SetAttrOpts {
+            mtime: Some(LocalTime::mills() as i64 - 120_000),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(bucket_list.total_inodes(), 1);
     assert_eq!(bucket_list.buckets_len(), 1);
 
@@ -397,6 +420,15 @@ fn trashed_entry_leaves_ttl_index_and_reenters_on_restore() {
     fs.restore_trash(&entries[0].path, None, false).unwrap();
     assert_eq!(bucket_list.total_inodes(), 1);
     assert_eq!(bucket_list.buckets_len(), 1);
+
+    // Without the mtime update the re-entered deadline is already past due and
+    // this pass deletes the just-restored file with SkipTrash.
+    std::thread::sleep(Duration::from_millis(TTL_BUCKET_INTERVAL_MS * 2));
+    manager.cleanup().unwrap();
+    assert!(
+        fs.exists("/ttl/trashed.log").unwrap(),
+        "a restore restarts the TTL window instead of inheriting a past deadline"
+    );
 }
 
 // Freeing turns a Both file into a UFS-only file: no local copy is left, so the
