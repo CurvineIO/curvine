@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::transfer::{
     AsyncPostgresWorker, ClusterMetadataCache, MemoryTransferStore, MysqlTransferStore,
     SqliteTransferStore, TransferHandler, TransferMetrics, TransferPlanner, TransferRouterHandler,
-    TransferScheduler, TransferService, TransferStoreBackend,
+    TransferScheduler, TransferService, TransferStore, TransferStoreBackend,
 };
 
 const MIN_SNAPSHOT_REFRESH: Duration = Duration::from_secs(1);
@@ -118,6 +118,11 @@ impl TransferServer {
             )
             .into());
         }
+        if conf.transfer.enable_batch_load
+            && conf.transfer.effective_store_type() != TransferStoreType::Postgres
+        {
+            return Err(FsError::common("batch Load requires a PostgreSQL transfer store").into());
+        }
         let enabled_kinds = conf.transfer.parsed_enabled_kinds()?;
         Logger::init(conf.transfer.log.clone());
         let _ = TransferMetrics::get()?;
@@ -137,6 +142,13 @@ impl TransferServer {
                 AsyncPostgresWorker::open(conf.transfer.postgres_store_url())?,
             ),
         });
+        let drain_batch_load = match store.load_batches() {
+            Some(batches) => batches.configure(conf.transfer.enable_batch_load)?,
+            None => false,
+        };
+        if conf.transfer.instance_id == "curvine:batch-load" {
+            return Err(FsError::common("reserved transfer instance ID").into());
+        }
         let store_backend = store.backend_label();
         if enabled_kinds
             .iter()
@@ -213,7 +225,8 @@ impl TransferServer {
             owner,
             report_endpoints,
             conf.transfer.clone(),
-        );
+        )
+        .with_batch_drain(drain_batch_load);
 
         let ready = Arc::new(AtomicBool::new(false));
         let service = TransferRpcService::new(
@@ -224,6 +237,11 @@ impl TransferServer {
                 conf.transfer.task_report_queue_size(),
                 conf.transfer.worker_threads,
             )?
+            .with_batch_load(
+                conf.transfer.enable_batch_load,
+                conf.transfer.batch_size,
+                conf.transfer.max_tasks_per_transfer,
+            )
             .with_enabled_kinds(enabled_kinds)
             .with_planner_registry(planners),
             ready.clone(),
