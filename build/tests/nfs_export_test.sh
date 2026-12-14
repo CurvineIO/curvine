@@ -361,6 +361,36 @@ except OSError as exc:
 PY
 }
 
+# Opens the exported file to pin its nodeid in the kernel, moves it to a free
+# name from the writer mount, then stats the open descriptor once the client's
+# attr timeout and the daemon's metadata cache have both lapsed. Prints the
+# pinned size on success; the kernel's GETATTR has to follow the inode because
+# the remembered path no longer exists.
+getattr_py() {
+    cat <<'GATTRPY'
+import os, sys, time
+
+nfs, src, dst = sys.argv[1:4]
+fd = os.open(nfs, os.O_RDONLY)
+try:
+    size = os.fstat(fd).st_size
+    if size <= 0:
+        print("pinned an empty file: %d" % size, file=sys.stderr)
+        sys.exit(1)
+    os.rename(src, dst)
+    time.sleep(2.0)
+    st = os.fstat(fd)
+    if st.st_size != size:
+        print("size changed: %d -> %d" % (size, st.st_size), file=sys.stderr)
+        sys.exit(1)
+    print(st.st_size)
+finally:
+    os.close(fd)
+GATTRPY
+}
+
+getattr_after_move() { getattr_py > "$BASE_DIR/getattr.py"; python3 "$BASE_DIR/getattr.py" "$@"; }
+
 fh_encode() { fh_py | python3 - encode "$1" "$2"; }
 fh_open() {
     echo open >> "$BASE_DIR/handles/opens.log"
@@ -410,7 +440,8 @@ main() {
     record "worker is allocatable" 0
 
     mkdir -p "$WRITER_PATH/data/sub"
-    if printf 'hello-nfs-782\n' > "$WRITER_PATH/data/a.log" \
+    if printf 'getattr-782\n' > "$WRITER_PATH/data/getattr.bin" \
+        && printf 'hello-nfs-782\n' > "$WRITER_PATH/data/a.log" \
         && head -c 1048576 /dev/urandom > "$WRITER_PATH/data/mid.bin" \
         && printf 'nested\n' > "$WRITER_PATH/data/sub/c.log" \
         && ln "$WRITER_PATH/data/a.log" "$WRITER_PATH/data/alias.log"; then
@@ -500,6 +531,20 @@ main() {
     [ "$(fh_open "$NFS_PATH" "$handles/a.json" 64)" = "hello-nfs-782" ] \
         && record "the pre-rename handle still reads the original bytes" 0 \
         || record "the pre-rename handle still reads the original bytes" 1
+
+    # A move to a name nobody else holds: the kernel still holds the pre-move
+    # nodeid, so a stat on that pinned descriptor has to answer with the file's
+    # attributes instead of failing on the name it used to have. The by-id
+    # fallback this exercises is pinned by
+    # `export_stat_falls_through_only_for_a_missing_name`; this case proves the
+    # promise end to end through a real kernel client.
+    if [ -n "$(getattr_after_move "$NFS_PATH/getattr.bin" "$WRITER_PATH/data/getattr.bin" "$WRITER_PATH/data/getattr-moved.bin" 2>"$BASE_DIR/getattr.err")" ] \
+        && [ "$(cat "$NFS_PATH/getattr-moved.bin" 2>/dev/null)" = "getattr-782" ]; then
+        record "a GETATTR follows a handle moved to a free name" 0
+    else
+        sed 's/^/[nfs-export]   /' "$BASE_DIR/getattr.err" >&2 2>/dev/null
+        record "a GETATTR follows a handle moved to a free name" 1
+    fi
 
     # Replacement at the same name: the old handle must not follow it.
     if printf 'replacement-object\n' > "$WRITER_PATH/data/newfile" 2>/dev/null \

@@ -1514,6 +1514,21 @@ impl NodeState {
         Ok(dir.get_inode_check(ino, None)?.status.clone())
     }
 
+    /// Whether a backend stat error means "prove this inode by id".
+    ///
+    /// An export handle names the inode, not the path: when another client moves
+    /// a file to a name nobody else holds, the cached path stops existing and the
+    /// backend answers `NotFound` while the file is still live. The stat falls
+    /// through to the resolver instead of reporting `ENOENT`. A rename-over needs
+    /// no fall-through — the path exists and names another inode, which the
+    /// identity check in each stat path already catches.
+    ///
+    /// The mount root is excluded: a missing export root is a real error, not a
+    /// moved handle.
+    fn export_stat_falls_through(&self, ino: u64, err: &FsError) -> bool {
+        self.conf.export_mode && ino != FUSE_ROOT_ID && matches!(err, FsError::FileNotFound(_))
+    }
+
     /// The directory whose search permission governs reaching `ino` by name:
     /// its parent, or the mount root itself.
     pub fn export_search_dir(&self, ino: u64) -> FuseResult<u64> {
@@ -1663,7 +1678,13 @@ impl NodeState {
             StatProbe::Hit(status) => return Ok(status),
             StatProbe::Miss { path, snapshot } => (path, snapshot),
         };
-        let mut status = self.fs.get_status(&path).await?;
+        let mut status = match self.fs.get_status(&path).await {
+            Ok(status) => status,
+            Err(e) if self.export_stat_falls_through(ino, &e) => {
+                return self.export_status_by_id(ino).await;
+            }
+            Err(e) => return Err(e.into()),
+        };
         if ino == FUSE_ROOT_ID && name.is_none() {
             self.pin_export_root(&status)?;
         }
@@ -1704,6 +1725,11 @@ impl NodeState {
             Err(e) => {
                 if let Some(status) = self.unlinked_status(ino) {
                     return Ok(status);
+                }
+                // Same case as `fs_stat`: in export mode a moved name must not
+                // turn a live handle into ENOENT.
+                if self.export_stat_falls_through(ino, &e) {
+                    return self.export_status_by_id(ino).await;
                 }
                 return Err(e.into());
             }
@@ -4213,6 +4239,38 @@ mod test {
             assert_eq!(status.id, 40);
             assert_eq!(resolver.asked().len(), 2, "the mismatch is resolved by id");
             assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
+        });
+    }
+
+    /// A move to a free name leaves the cached path dead while the inode is still
+    /// live, so an export stat proves the inode by id instead of reporting
+    /// ENOENT. Everything else still surfaces: another error kind, the mount root
+    /// (a missing export root is a real error), and a mount outside the profile.
+    #[test]
+    fn export_stat_falls_through_only_for_a_missing_name() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, _) = export_state(&rt, || Ok(export_chain()));
+            let missing = FsError::file_not_found("/a/b/leaf.bin");
+
+            assert!(state.export_stat_falls_through(40, &missing));
+            assert!(
+                !state.export_stat_falls_through(FUSE_ROOT_ID, &missing),
+                "a missing export root is a real error"
+            );
+            assert!(
+                !state.export_stat_falls_through(40, &FsError::invalid_argument("boom")),
+                "only a missing name means the inode moved"
+            );
+
+            let plain = NodeState::new(
+                UnifiedFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                !plain.export_stat_falls_through(40, &missing),
+                "no fall-through outside the export profile"
+            );
         });
     }
 

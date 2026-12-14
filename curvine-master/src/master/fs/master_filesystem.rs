@@ -8002,6 +8002,39 @@ mod tests {
     }
 
     #[test]
+    fn resolve_export_inode_follows_exchanged_hard_link_aliases() {
+        // Both files lost their canonical names, so each survives only through a
+        // recorded alias. An exchange trades those names, and a record left on the
+        // name a file no longer occupies reports a live file as expired.
+        let fs = test_fs("export-resolve-hardlink-alias-exchanged");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let first = fs.create("/data/a.log", true).unwrap();
+        fs.link("/data/a.log", "/data/b.log").unwrap();
+        fs.delete("/data/a.log", false).unwrap();
+        let second = fs.create("/data/x.log", true).unwrap();
+        fs.link("/data/x.log", "/data/y.log").unwrap();
+        fs.delete("/data/x.log", false).unwrap();
+
+        fs.rename("/data/b.log", "/data/y.log", RenameFlags::EXCHANGE)
+            .unwrap();
+
+        let first_chain = fs
+            .resolve_export_inode(first.id, Some(scope.id), Some("/data"))
+            .unwrap();
+        assert_eq!(
+            export_chain_paths(&first_chain),
+            vec!["/data", "/data/y.log"]
+        );
+        let second_chain = fs
+            .resolve_export_inode(second.id, Some(scope.id), Some("/data"))
+            .unwrap();
+        assert_eq!(
+            export_chain_paths(&second_chain),
+            vec!["/data", "/data/b.log"]
+        );
+    }
+
+    #[test]
     fn resolve_export_inode_names_a_hard_link_in_another_directory() {
         let fs = test_fs("export-resolve-hardlink-cross-dir");
         let scope = fs.mkdir("/data", true).unwrap();

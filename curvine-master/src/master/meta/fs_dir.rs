@@ -1017,6 +1017,10 @@ impl FsDir {
 
         let src_id = src_inode.id();
         let dst_id = dst_inode.id();
+        // The swap below moves both nodes, so the alias update reads what it
+        // needs while the pointers are still live.
+        let src_is_file_entry = src_inode.is_file_entry();
+        let dst_is_file_entry = dst_inode.is_file_entry();
 
         if src_id == dst_id {
             return Ok(());
@@ -1053,6 +1057,8 @@ impl FsDir {
 
         let src_name = src_inp.name().to_string();
         let dst_name = dst_inp.name().to_string();
+        let src_parent_id = src_parent.id();
+        let dst_parent_id = dst_parent.id();
 
         let mut at_src = dst_inode.as_ref().clone_metadata();
         at_src.change_name(src_name.clone());
@@ -1095,6 +1101,18 @@ impl FsDir {
         at_dst.adopt_directory_children(detached_src);
         let _ = src_parent.add_child(at_src)?;
         let _ = dst_parent.add_child(at_dst)?;
+
+        // An exchange moves both names, so both alias records move with them. A
+        // record left on the name the file no longer occupies proves nothing and
+        // would report a live inode as `Expired`.
+        if src_is_file_entry {
+            self.forget_link_alias(src_id, src_parent_id, &src_name);
+            self.record_link_alias(src_id, dst_parent_id, &dst_name);
+        }
+        if dst_is_file_entry {
+            self.forget_link_alias(dst_id, dst_parent_id, &dst_name);
+            self.record_link_alias(dst_id, src_parent_id, &src_name);
+        }
 
         Ok(())
     }
