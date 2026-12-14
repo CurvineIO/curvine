@@ -2046,6 +2046,13 @@ mod tests {
             Err(Status::unimplemented("summary-only master"))
         }
 
+        async fn submit_load_hints(
+            &self,
+            _: Request<SubmitLoadHintsRequest>,
+        ) -> Result<Response<SubmitLoadHintsResponse>, Status> {
+            Err(Status::unimplemented("summary-only master"))
+        }
+
         async fn retry_transfer(
             &self,
             _: Request<RetryTransferRequest>,
