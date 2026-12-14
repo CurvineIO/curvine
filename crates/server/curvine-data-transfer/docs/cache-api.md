@@ -134,6 +134,22 @@ curl -X POST "http://transfer:9011/api/transfer/jobs" \
 `cv mount resync <cv_path> [--dry-run] [--load] [--watch]` submits the same job over the
 transfer RPC; follow or cancel it with `cv transfer status|cancel <job_id>`.
 
+## List jobs
+
+`GET /api/transfer/jobs` accepts `kind`, `state`, `submitter`, `tenant`, `path`
+(case-insensitive substring of the target), `limit` and `page_token`.
+
+`exclude_internal_submitter=true` (also accepted as
+`exclude-internal-submitter=true`) leaves out the jobs Curvine starts on its own
+rather than on behalf of a caller. Today that set is `curvine-master-journal`:
+an `fs_mode` write-back exports every completed file under that submitter, so a
+busy mount otherwise buries the caller's own work. Submitters a caller chose
+(`curvine-cli`, `curvine-sdk`, a board username, …) are never excluded.
+
+The flag defaults to `false` and is ANDed with an explicit `submitter=`; it is
+applied inside the store query, so pages come back full and `page_token` keeps
+its meaning. The RPC list used by `cv transfer list` does not carry it.
+
 ## Progress and files
 
 `GET /api/transfer/jobs/{job_id}` returns the job and a task page. The

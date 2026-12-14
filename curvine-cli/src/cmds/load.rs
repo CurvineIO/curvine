@@ -121,8 +121,8 @@ impl LoadCommand {
             options: Default::default(),
             files: files.clone(),
         };
-        if let Some(digest) = command.files_digest() {
-            command.client_request_id = format!("{}_files_{digest}", command.client_request_id);
+        if let Some(request_id) = command.file_list_request_id_for(&command.client_request_id) {
+            command.client_request_id = request_id;
         }
         command.set_overwrite(self.overwrite);
         let mut rep = handle_rpc_result(transfer_client.submit(command)).await;
@@ -210,5 +210,27 @@ mod tests {
         let files = read_file_list(path.to_str().unwrap()).unwrap();
         assert_eq!(files, vec!["a".to_string(), "b".to_string()]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn file_list_request_id_does_not_collide_with_a_pre_upgrade_id() {
+        // Pre-upgrade builds joined entries with "\n", so ["3:abc"] hashed like
+        // the length-prefixed ["abc"]; an unversioned id would collide with the
+        // row that pre-upgrade submit persisted.
+        let legacy = TransferCommand {
+            files: vec!["3:abc".to_string()],
+            ..Default::default()
+        };
+        let current = TransferCommand {
+            files: vec!["abc".to_string()],
+            ..Default::default()
+        };
+        let legacy_digest = legacy.legacy_files_digest().unwrap();
+        let current_digest = current.files_digest().unwrap();
+        assert_eq!(current_digest, legacy_digest);
+        assert_ne!(
+            TransferCommand::file_list_request_id("job_test", &current_digest),
+            format!("job_test_files_{legacy_digest}")
+        );
     }
 }

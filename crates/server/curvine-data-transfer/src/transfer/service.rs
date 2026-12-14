@@ -513,6 +513,7 @@ where
     fn list_transfer_records(
         &self,
         req: ListTransfersRequest,
+        excluded_submitters: Vec<String>,
     ) -> FsResult<(Vec<TransferJobRecord>, Option<String>)> {
         let page_size = bounded_page_size(req.page_size);
         let offset = parse_page_token(req.page_token)?;
@@ -520,6 +521,7 @@ where
             kind: req.kind.map(transfer_kind).transpose()?,
             state: req.state.map(transfer_state).transpose()?,
             submitter: non_empty_filter(req.submitter),
+            excluded_submitters,
             tenant: non_empty_filter(req.tenant),
             path: non_empty_filter(req.path),
             limit: page_size + 1,
@@ -536,7 +538,17 @@ where
     }
 
     pub fn list_transfers(&self, req: ListTransfersRequest) -> FsResult<ListTransfersResponse> {
-        let (jobs, next_page_token) = self.list_transfer_records(req)?;
+        self.list_transfers_excluding(req, Vec::new())
+    }
+
+    /// `list_transfers` with submitters to leave out, for callers that want
+    /// Curvine's own background work (see `INTERNAL_SUBMITTERS`) hidden.
+    pub fn list_transfers_excluding(
+        &self,
+        req: ListTransfersRequest,
+        excluded_submitters: Vec<String>,
+    ) -> FsResult<ListTransfersResponse> {
+        let (jobs, next_page_token) = self.list_transfer_records(req, excluded_submitters)?;
         Ok(ListTransfersResponse {
             jobs: jobs.into_iter().map(job_to_proto).collect(),
             next_page_token,
@@ -1327,7 +1339,7 @@ pub fn encode_transfer_command(command: &TransferCommand) -> FsResult<Vec<u8>> {
     Ok(SerdeUtils::serialize_json(command)?)
 }
 
-fn decode_transfer_command(bytes: &[u8]) -> FsResult<TransferCommand> {
+pub(crate) fn decode_transfer_command(bytes: &[u8]) -> FsResult<TransferCommand> {
     serde_json::from_slice(bytes).map_err(|_| FsError::common("Invalid transfer command payload"))
 }
 

@@ -71,6 +71,38 @@ impl Daemon {
         self.child.wait().unwrap();
     }
 
+    #[allow(dead_code)] // Used by the serving gate failover test.
+    pub async fn stop(&mut self) {
+        self.assert_running();
+        assert!(Command::new("kill")
+            .args(["-STOP", &self.child.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[allow(dead_code)] // Used by the serving gate failover test.
+    pub async fn assert_stopped(&mut self) {
+        self.assert_running();
+        let pid = self.child.id().to_string();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let state = Command::new("ps")
+                .args(["-o", "state=", "-p", &pid])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&state.stdout).trim().to_string();
+            if state.starts_with('T') || state.starts_with('t') {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon {pid} never stopped: {state:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[allow(dead_code)] // Used by the follower partition test.
     pub async fn terminate(&mut self) {
         self.assert_running();
