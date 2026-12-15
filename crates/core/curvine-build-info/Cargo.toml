@@ -1,0 +1,12 @@
+[package]
+name = "curvine-build-info"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Git metadata linked into Curvine applications and SDKs."
+
+[dependencies]
+curvine-sys = { workspace = true }
+linkme = { workspace = true }

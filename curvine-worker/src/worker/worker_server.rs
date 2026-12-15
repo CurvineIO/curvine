@@ -256,7 +256,7 @@ impl Worker {
         CLUSTER_CONF.get_or_init(|| conf.clone());
         WORKER_METRICS.get_or_try_init(|| WorkerMetrics::new(service.store.clone()))?;
         info!("allocator: {}", curvine_alloc::allocator_type_name());
-        info!("git version: {}", curvine_sys::version::GIT_VERSION);
+        info!("git version: {}", curvine_sys::version::git_info().commit);
         conf.print();
 
         let block_store = service.store.clone();
