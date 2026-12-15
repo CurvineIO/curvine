@@ -58,6 +58,33 @@ async fn collect_window(rx: &mut mpsc::Receiver<Hint>, first: Hint, limit: usize
     hints
 }
 
+/// Resolve the batch Load capability for one collected window.
+///
+/// A probe failure must not discard the window: every other failure in this
+/// task falls back to the legacy per-hint submission, which retries with
+/// backoff. Return `None` for this window only and do not cache the failure,
+/// so the next window probes again.
+async fn resolve_capability(
+    capability: &mut Option<(Instant, Option<usize>)>,
+    probe: impl std::future::Future<Output = FsResult<Option<usize>>>,
+) -> Option<usize> {
+    if let Some((expires, supported)) = *capability {
+        if Instant::now() < expires {
+            return supported;
+        }
+    }
+    match probe.await {
+        Ok(value) => {
+            *capability = Some((Instant::now() + CAPABILITY_TTL, value));
+            value
+        }
+        Err(err) => {
+            warn!("cannot query batch Load capabilities: {}", err);
+            None
+        }
+    }
+}
+
 pub(super) fn start(
     fs: &UnifiedFileSystem,
     limit: usize,
@@ -82,19 +109,7 @@ pub(super) fn start(
             else {
                 break;
             };
-            let supported = match capability {
-                Some((expires, supported)) if Instant::now() < expires => supported,
-                _ => match client.load_hint_limit().await {
-                    Ok(value) => {
-                        capability = Some((Instant::now() + CAPABILITY_TTL, value));
-                        value
-                    }
-                    Err(err) => {
-                        warn!("cannot query batch Load capabilities: {}", err);
-                        continue;
-                    }
-                },
-            };
+            let supported = resolve_capability(&mut capability, client.load_hint_limit()).await;
             let fs = fs.clone();
             let client = client.clone();
             fs.fs_context().clone_runtime().spawn(async move {
@@ -392,6 +407,29 @@ mod tests {
             };
             assert_eq!(addressed.path(), "/cache/a");
         }
+    }
+
+    #[tokio::test]
+    async fn probe_failure_falls_back_to_legacy_without_caching() {
+        let mut capability = None;
+        let failed: Option<usize> = resolve_capability(&mut capability, async {
+            Err::<Option<usize>, FsError>(FsError::common("probe failed"))
+        })
+        .await;
+        assert_eq!(failed, None);
+        assert!(capability.is_none());
+
+        let probed = resolve_capability(&mut capability, async {
+            Ok::<Option<usize>, FsError>(Some(16))
+        })
+        .await;
+        assert_eq!(probed, Some(16));
+        // A cached capability answers without consulting the probe.
+        let cached = resolve_capability(&mut capability, async {
+            Err::<Option<usize>, FsError>(FsError::common("unexpected probe"))
+        })
+        .await;
+        assert_eq!(cached, Some(16));
     }
 
     #[tokio::test]
