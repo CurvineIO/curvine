@@ -24,6 +24,7 @@ use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_runtime::common::Logger;
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+use curvine_sys::SignalWatch;
 use log::{info, warn};
 use std::sync::Arc;
 
@@ -72,6 +73,28 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
     }
 
     rt.block_on(async move {
+        // Install the termination and reload handlers before the master handshake
+        // and before FuseSession::new, which for a hot-restart successor reopens
+        // every persisted handle. Until those handlers exist the kernel applies the
+        // default action, so a signal arriving here kills the only holder of the
+        // /dev/fuse fd and leaves a dead mount behind. Signals delivered while the
+        // session is still starting are buffered by the watch and handled in
+        // FuseSession::run. Must stay inside block_on: the Tokio signal driver has
+        // to exist before a signal stream can be created.
+        //
+        // Deferring them is deliberate. Aborting the startup on a signal instead
+        // would drop the futures holding the FuseMnt values the restore reopened,
+        // and Drop for FuseMnt unmounts the path, so the mount would be yanked out
+        // from under its clients rather than handed over; only a failing umount2
+        // and fusermount fallback leave it dead. Nothing escalates a startup that
+        // hangs here for a reload the launcher did not drive: PID_FILE keeps the
+        // dead predecessor, so launch-process.sh `stop` reports "no curvine-fuse to
+        // stop" and neither its SIGTERM nor its SIGKILL escalation reaches the
+        // successor. A launcher-driven reload rewrites that file, but only after its
+        // own waitPid plus a sleep of 3 seconds, so it has the same gap until then.
+        // Stopping a successor in either window needs `kill -9 <pid>` by hand.
+        let signals = SignalWatch::install()?;
+
         let fs = CurvineFileSystem::new_with_client_name(
             cluster_conf,
             fuse_rt.clone(),
@@ -110,7 +133,7 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
 
         let mut session = FuseSession::new(fuse_rt.clone(), fs, conf).await?;
 
-        session.run().await
+        session.run(signals).await
     })?;
 
     Ok(())
