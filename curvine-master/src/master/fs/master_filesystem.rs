@@ -10543,10 +10543,73 @@ mod tests {
             report_res.delete_blocks.is_empty(),
             "staggered Finalized report before client commit must not delete healthy Writing replica"
         );
+
+        // Preallocated blocks (BlockMeta::with_alloc) have len > 0 and locs == None,
+        // with alloc_opts == Some(...) until BlockMeta::commit clears alloc_opts.
+        // Staggered Finalized from w1 before complete_file must not delete w2 either.
+        let prealloc_opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(2)
+            .build();
+        fs.create_with_opts(
+            "/staggered-prealloc.bin",
+            prealloc_opts,
+            OpenFlags::new_create(),
+        )
+        .unwrap();
+        let prealloc_blocks = fs
+            .resize("/staggered-prealloc.bin", FileAllocOpts::with_truncate(64))
+            .unwrap();
+        let prealloc_block_id = prealloc_blocks.block_locs[0].block.id;
+
+        fs.block_report(
+            BlockReportList {
+                report_id: 3,
+                batch_index: None,
+                cluster_id: "curvine".into(),
+                worker_id: 1,
+                full_report: false,
+                total_len: 1,
+                blocks: vec![BlockReportInfo::new(
+                    prealloc_block_id,
+                    BlockReportStatus::Finalized,
+                    StorageType::Disk,
+                    64,
+                )],
+            },
+            None,
+        )
+        .unwrap();
+
+        let prealloc_res = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 4,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 2,
+                    full_report: true,
+                    total_len: 1,
+                    blocks: vec![BlockReportInfo::new(
+                        prealloc_block_id,
+                        BlockReportStatus::Writing,
+                        StorageType::Disk,
+                        64,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            prealloc_res.delete_blocks.is_empty(),
+            "staggered Finalized report on uncommitted preallocated block must not delete healthy Writing replica"
+        );
     }
 
     #[test]
     fn full_block_report_skips_active_replication_target_and_cancels_stale_remove() {
+        use crate::master::replication::master_replication_manager::MasterReplicationManager;
+
         let fs = test_fs("full-block-report-active-replication");
         let block_id = replication_file(&fs, "/active-replication.bin");
         let mut commit = CommitBlock::from(&LocatedBlock::default());
@@ -10565,9 +10628,8 @@ mod tests {
         .unwrap();
 
         let conf = ClusterConf::format();
-        let rt = Arc::new(AsyncRuntime::single());
-        let manager =
-            Arc::new(MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap());
+        let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
         let w200_addr = fs
             .worker_manager
             .read()
@@ -10594,7 +10656,7 @@ mod tests {
                         32,
                     )],
                 },
-                Some(manager.clone()),
+                Some(MasterReplicationHandler::new(manager.clone())),
             )
             .unwrap();
         assert!(report_res.delete_blocks.is_empty());
@@ -10618,7 +10680,8 @@ mod tests {
         let cmds = fs.worker_manager.write().block_map.handle_heartbeat(200);
         assert!(
             cmds.is_empty(),
-            "stale pending remove must not outlive successful replication publication: {cmds:?}"
+            "stale pending remove must not outlive successful replication publication (got {} cmds)",
+            cmds.len()
         );
     }
 

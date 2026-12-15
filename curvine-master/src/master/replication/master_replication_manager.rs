@@ -858,11 +858,12 @@ impl MasterReplicationManager {
             context: { "block_id" => block_id },
             return_error: |fault| Err(curvine_error::FsError::common(fault.message)),
         }
+        let worker_id = location.worker_id;
         let mut fs_dir = self.fs.fs_dir.write();
         let added = {
             let workers = self.worker_manager.read();
             if !workers
-                .get_worker(location.worker_id)
+                .get_worker(worker_id)
                 .is_some_and(|worker| worker.worker_session_id == target_session)
             {
                 return Ok(None);
@@ -873,7 +874,7 @@ impl MasterReplicationManager {
         if added {
             self.worker_manager
                 .write()
-                .cancel_remove_block(location.worker_id, block_id);
+                .cancel_remove_block(worker_id, block_id);
         }
         Ok(Some(added))
     }
@@ -904,8 +905,8 @@ impl MasterReplicationManager {
         block_id: BlockId,
         location: BlockLocation,
         target_session: &str,
-    ) -> FsResult<Option<bool>> {
-        self.publish_location(block_id, location, target_session, true)
+    ) -> curvine_error::FsResult<Option<bool>> {
+        self.commit_replication_location(block_id, location, target_session)
     }
 
     fn release_target(&self, block_id: BlockId, attempt: &ReplicationAttempt) {

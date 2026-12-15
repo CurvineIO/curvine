@@ -1139,8 +1139,8 @@ impl FsDir {
     }
 
     /// Returns true only when `block_id` belongs to a live file inode, has an
-    /// authoritative client commit (`len > 0 && locs.is_none()`), and its
-    /// committed location set is non-empty and excludes `worker_id`.
+    /// authoritative client commit (`len > 0 && locs.is_none() && alloc_opts.is_none()`),
+    /// and its committed location set is non-empty and excludes `worker_id`.
     pub(crate) fn is_committed_block_excluding_worker(
         &self,
         block_id: i64,
@@ -1153,7 +1153,7 @@ impl FsDir {
         let Some(meta) = file.blocks.iter().find(|block| block.id == block_id) else {
             return Ok(false);
         };
-        if meta.len == 0 || meta.locs.is_some() {
+        if meta.len == 0 || meta.locs.is_some() || meta.alloc_opts.is_some() {
             return Ok(false);
         }
         let locs = self.store.get_block_locations(block_id)?;
