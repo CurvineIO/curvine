@@ -4438,9 +4438,7 @@ impl MasterFilesystem {
             .collect();
 
         if !invalidated.delete_result.blocks.is_empty() {
-            self.worker_manager
-                .write()
-                .remove_blocks(&invalidated.delete_result);
+            self.remove_worker_blocks(&invalidated.delete_result);
         }
 
         replication_block_ids
