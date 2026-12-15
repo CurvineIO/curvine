@@ -420,19 +420,39 @@ impl InodeFile {
             self.search_block_mut_check(block.block_id)?
                 .checked_len(block)?;
         }
+        // Validate the resulting length before applying any commit either:
+        // advance the inode length only after the whole batch is known to be
+        // accepted, so a mismatch leaves len and blocks exactly as they were.
+        // The data-existence branch mirrors compute_len on the post-update
+        // state: with a non-zero len and no blocks there is no Curvine data
+        // (e.g. an fs-mode UFS file) and compute_len defers to self.len.
+        let next_len = self.len.max(len);
+        let data_exists = next_len == 0 || (self.cv_exists() && !self.blocks.is_empty());
+        if data_exists {
+            let complete_len: i64 = self
+                .blocks
+                .iter()
+                .map(|b| {
+                    let pending = commit_blocks
+                        .iter()
+                        .find(|c| c.block_id == b.id)
+                        .map(|c| c.block_len)
+                        .unwrap_or(0);
+                    (b.len as i64).max(pending)
+                })
+                .sum();
+            if complete_len != next_len {
+                return err_box!(
+                    "Complete len is not equal to file len, complete_len = {}, file_len = {}",
+                    complete_len,
+                    next_len
+                );
+            }
+        }
         for block in commit_blocks {
             self.search_block_mut_check(block.block_id)?.commit(block)?;
         }
-
-        self.len = self.len.max(len);
-        let complete_len = self.compute_len();
-        if complete_len != self.len {
-            return err_box!(
-                "Complete len is not equal to file len, complete_len = {}, file_len = {}",
-                complete_len,
-                self.len
-            );
-        }
+        self.len = next_len;
 
         let mtime = LocalTime::mills() as i64;
         self.mtime = mtime;
@@ -1045,6 +1065,38 @@ mod tests {
             assert!(block.locs.is_some(), "locs must survive a rejected batch");
             assert!(block.alloc_opts.is_none());
         }
+    }
+
+    /// A completion whose caller-supplied len does not match the committed
+    /// blocks must be rejected without touching the inode: the mismatch was
+    /// checked after the commit loop and the length advance, so the rejected
+    /// call left an advanced len and committed blocks behind.
+    #[test]
+    fn complete_rejects_a_len_mismatch_before_touching_any_block() {
+        let worker = WorkerAddress {
+            worker_id: 1,
+            ..Default::default()
+        };
+        let mut file = test_file(8);
+        let commit = CommitBlock {
+            block_id: 10,
+            block_len: 4,
+            locations: vec![],
+        };
+        file.blocks
+            .push(BlockMeta::with_pre(10, std::slice::from_ref(&worker)));
+        file.complete(4, &[commit], "client", false).unwrap();
+        assert_eq!(file.len, 4);
+
+        let before_len = file.len;
+        let before_mtime = file.mtime;
+
+        file.complete(5, &[], "client", false)
+            .expect_err("a mismatched len must reject the completion");
+
+        assert_eq!(file.len, before_len);
+        assert_eq!(file.mtime, before_mtime);
+        assert_eq!(file.blocks[0].len, 4);
     }
 
     #[test]
