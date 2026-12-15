@@ -361,6 +361,9 @@ impl UfsReplayControl {
                 if state.skips.remove(&index) {
                     withdrawn.push(index);
                     self.invalidate_window_failure(index);
+                    if state.failing.as_ref().is_some_and(|f| f.index == index) {
+                        state.failing = None;
+                    }
                 } else {
                     not_registered.push(index);
                 }
@@ -478,7 +481,13 @@ impl UfsReplayControl {
             let mut state = self.state();
             if let Some(failing) = state.failing.as_mut().filter(|x| x.index == index) {
                 failing.failures += 1;
-                failing.since = since;
+                // Callers that only know the current attempt pass `now` on
+                // every retry (scan failures); keep the earliest instant so the
+                // reported age still grows. A withdrawal clears this record in
+                // `unskip`, so the restarted streak starts fresh.
+                if since < failing.since {
+                    failing.since = since;
+                }
                 failing.error = error;
                 return;
             }
@@ -2781,6 +2790,27 @@ mod tests {
         assert!(!streak.announce(second, STALL_AFTER));
     }
 
+    // Retries that only pass the current attempt's time must not shrink the
+    // reported age of an already-failing entry.
+    #[test]
+    fn repeat_failures_keep_the_earliest_instant() -> FsResult<()> {
+        let env = ReplayEnv::new("failure-since")?;
+        let control = env.ufs.control();
+        let old = Instant::now() - Duration::from_secs(5);
+        control.record_failure(1, old, "boom".to_string(), Vec::new);
+        control.record_failure(1, Instant::now(), "boom".to_string(), Vec::new);
+        let status = env.status();
+        let failing = status.failing.expect("entry 1 is failing");
+        assert_eq!(failing.failures, 2);
+        assert!(
+            failing.failing_for_ms >= 4_000,
+            "the later instant must not replace the earlier one, got {} ms",
+            failing.failing_for_ms
+        );
+        env.shutdown();
+        Ok(())
+    }
+
     // A withdrawn skip restarts the windowed entry's attempts too: the failure
     // recorded under the registration must not make the next failure look
     // long-running or flip the stall gauge at once.
@@ -2818,6 +2848,10 @@ mod tests {
             control.failing_since.lock().unwrap().is_none(),
             "a withdrawn registration must clear the window failure clock and announcement"
         );
+        assert!(
+            control.state().failing.is_none(),
+            "a withdrawn registration must clear the failing status record"
+        );
 
         // Failing again restarts the clock: not reported as long-running and
         // not stalled in the first STALL_AFTER.
@@ -2825,7 +2859,10 @@ mod tests {
         let status = env.status();
         let failing = status.failing.expect("entry 1 is failing again");
         assert_eq!(failing.index, 1);
-        assert!(failing.failures > first.failures);
+        assert_eq!(
+            failing.failures, 1,
+            "the withdrawn registration clears the old failure record"
+        );
         assert!(
             failing.failing_for_ms < STALL_AFTER.as_millis() as u64 / 2,
             "failing_for_ms must restart after the withdrawal, got {}",
