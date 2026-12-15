@@ -461,7 +461,7 @@ mod tests {
     fn coalesce_folds_consecutive_add_block_of_one_inode() {
         let mut old = prealloc(0);
         let first_commit = commit_of(&old);
-        old.commit(&first_commit);
+        old.commit(&first_commit).expect("commit");
         let b0 = old;
         let b1 = prealloc(1);
 
@@ -777,7 +777,7 @@ mod tests {
             if !blocks.is_empty() {
                 let last = blocks.last_mut().expect("a full block");
                 let commit = commit_of(last);
-                last.commit(&commit);
+                last.commit(&commit).expect("commit");
                 let mut commit_block = vec![commit.clone()];
                 // A retried commit from another replica: the store keeps both
                 // location records, so the fold must union them.

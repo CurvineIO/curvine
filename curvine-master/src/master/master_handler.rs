@@ -294,6 +294,7 @@ impl MasterHandler {
                 | RpcCode::ListTransfers
                 | RpcCode::ListTransferTenants
                 | RpcCode::RetryTransfer
+                | RpcCode::SubmitLoadHints
         )
     }
 

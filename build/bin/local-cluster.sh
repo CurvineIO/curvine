@@ -66,11 +66,15 @@ check_service_status() {
     
     if [ -f "$pid_file" ]; then
         local pid=$(cat "$pid_file")
-        if kill -0 "$pid" > /dev/null 2>&1; then
+        if pid_is_service "$service" "$pid"; then
             echo "$service is running (PID: $pid)"
             return 0
         else
-            echo "$service is not running (stale PID file exists)"
+            if pid_unsignalable "$pid"; then
+                echo "$service is not verifiable (PID $pid is alive but cannot be signalled; it may belong to another user)"
+            else
+                echo "$service is not running (stale PID file exists)"
+            fi
             return 1
         fi
     else
@@ -126,7 +130,7 @@ wait_service_ready() {
     while [ $elapsed -lt $timeout ]; do
         if [ -f "$pid_file" ]; then
             local pid=$(cat "$pid_file")
-            if ! kill -0 "$pid" > /dev/null 2>&1; then
+            if ! pid_is_service "$service" "$pid"; then
                 print_error "$service exited before RPC port $port became ready"
                 tail -80 "$LOG_DIR/${service}.out" 2>/dev/null || true
                 return 1
@@ -255,9 +259,11 @@ start_all() {
     for service in $(active_services); do
         if [ -f "$LOG_DIR/${service}.pid" ]; then
             local pid=$(cat "$LOG_DIR/${service}.pid")
-            if kill -0 "$pid" > /dev/null 2>&1; then
+            if pid_is_service "$service" "$pid"; then
                 print_warn "$service is already running (PID: $pid)"
                 running=true
+            else
+                print_warn "$LOG_DIR/${service}.pid does not name a running $service process (PID: $pid); ignoring it"
             fi
         fi
     done
@@ -307,12 +313,12 @@ service_process_name() {
     esac
 }
 
-# Whether the PID recorded for a service may be SIGKILLed. It must be an
-# integer above 1 (`kill -9 0` signals our own process group, `kill -9 -1`
-# every process we own), it must be alive, and when ps is available it must
-# still run the service's binary: a pid file left from before a reboot or a
-# container restart can name a reused PID. Without ps (minimal images) the
-# name check is skipped.
+# Whether the PID recorded for a service may be treated as a live instance of
+# it. It must be an integer above 1 (`kill -0 0` signals our own process group,
+# `kill -0 -1` every process we own), it must be alive, and when ps is
+# available it must still run the service's binary: a pid file left from before
+# a reboot or a container restart can name a reused PID. Without ps (minimal
+# images) the name check is skipped.
 pid_is_service() {
     local service=$1 pid=$2 expected comm
     case "$pid" in
@@ -330,27 +336,81 @@ pid_is_service() {
     return 0
 }
 
+# Whether the PID is a live process this user cannot signal (EPERM). kill -0
+# fails both for a process that is gone and for one owned by another user, and
+# only the second means "still running": a stop path that reads the failure as
+# stale would report success while the process survives. The launcher this
+# script delegates to already fails on that case explicitly, so stop fails the
+# same way. /proc is the existence probe on Linux; elsewhere ps is the only
+# one left.
+pid_unsignalable() {
+    local pid=$1
+    case "$pid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$pid" -gt 0 ] || return 1
+    kill -0 "$pid" > /dev/null 2>&1 && return 1
+    if [ -d "/proc/${pid}" ]; then
+        return 0
+    fi
+    if command -v ps > /dev/null 2>&1; then
+        ps -p "$pid" -o pid= > /dev/null 2>&1 && return 0
+    fi
+    return 1
+}
+
 # Stop all services
 stop_all() {
     print_info "Stopping Curvine local cluster..."
     
     # Stop service in reverse order
     local services=($(active_services))
+    local unsignalable=false
     for (( idx=${#services[@]}-1 ; idx>=0 ; idx--)) ; do
         service="${services[idx]}"
         print_info "Stopping $service..."
-        "$BIN_DIR/curvine-${service}.sh" stop
+        local pid_file="$LOG_DIR/${service}.pid"
+        local recorded=""
+        [ -f "$pid_file" ] && recorded="$(cat "$pid_file")"
+        # The service launcher's own stop deletes a pid file it cannot verify
+        # as stale. Handing it a file this script is about to keep would make
+        # the promise in the verification loop below hold only until the
+        # delegation: skip it for exactly those files and let the loop report
+        # them itself. A file that names a live process we cannot signal is
+        # not stale either - the launcher would exit 1 on it, and no one here
+        # can stop it - so it is reported and fails the stop.
+        if [ -f "$pid_file" ] && ! pid_is_service "$service" "$recorded"; then
+            if pid_unsignalable "$recorded"; then
+                print_warn "$pid_file names PID $recorded, which is alive but cannot be signalled (it may belong to another user); not asking the launcher to stop it"
+                unsignalable=true
+            else
+                print_warn "$pid_file does not name a running $service process (PID: $recorded); not asking the launcher to stop it"
+            fi
+        else
+            "$BIN_DIR/curvine-${service}.sh" stop
+        fi
         sleep 1
     done
     
     # Check if any service is still running
     local still_running=false
     for service in "${services[@]}"; do
-        if [ -f "$LOG_DIR/${service}.pid" ]; then
-            local pid=$(cat "$LOG_DIR/${service}.pid")
-            if kill -0 "$pid" > /dev/null 2>&1; then
+        local pid_file="$LOG_DIR/${service}.pid"
+        if [ -f "$pid_file" ]; then
+            local pid=$(cat "$pid_file")
+            if pid_is_service "$service" "$pid"; then
                 print_warn "$service is still running (PID: $pid)"
                 still_running=true
+            elif pid_unsignalable "$pid"; then
+                print_warn "$service (PID: $pid) is running but cannot be signalled; it may belong to another user. Please check permissions"
+                unsignalable=true
+            else
+                # A file that names no running service is left in place: it is
+                # the marker `status` keys its stale hint on, and the next start
+                # warns about it and replaces it. Deleting it here would be the
+                # one command that silently drops it - which is why the loop
+                # above never delegates such a file to the launcher.
+                print_warn "$pid_file does not name a running $service process (PID: $pid); leaving it in place"
             fi
         fi
     done
@@ -368,20 +428,25 @@ stop_all() {
             if pid_is_service "$service" "$pid"; then
                 kill -9 "$pid" > /dev/null 2>&1
                 print_warn "killed $service (PID: $pid)"
-            else
-                print_warn "$pid_file does not name a running $service process (PID: $pid); removed it without signalling"
+                rm -f "$pid_file"
             fi
-            rm -f "$pid_file"
         done
     fi
     
+    if [ "$unsignalable" = true ]; then
+        print_error "Some services could not be stopped: their pid files name live processes this user cannot signal (another user may own them)."
+        return 1
+    fi
+
     print_info "All services stopped."
 }
 
 # Restart all services
 restart_all() {
     print_info "Restarting Curvine local cluster..."
-    stop_all "$1"
+    # A stop that cannot signal a recorded process leaves a service running;
+    # starting on top of it would only collide on its ports.
+    stop_all "$1" || return 1
     sleep 3
     start_all "force"
 }
