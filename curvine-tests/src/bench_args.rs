@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use clap::Parser;
-use curvine_sys::version;
+use curvine_client::version;
 
 #[derive(Debug, Parser, Clone, Default)]
-#[command(arg_required_else_help = true, version = version::VERSION)]
+#[command(arg_required_else_help = true, version = version::full_version())]
 pub struct BenchArgs {
     #[arg(short, long, default_value = "")]
     pub action: String,
