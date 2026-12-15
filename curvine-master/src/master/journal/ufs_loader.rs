@@ -135,6 +135,14 @@ impl FailingStreak {
     }
 }
 
+/// The windowed path's failing entry: the index pinning the watermark and the
+/// streak tracked for it. Sharing [`FailingStreak`] keeps the clock and its
+/// announcement coupled exactly as in `replay_one`.
+struct FailingWindow {
+    index: u64,
+    streak: FailingStreak,
+}
+
 #[derive(Default)]
 struct ReplayState {
     skips: BTreeSet<u64>,
@@ -159,6 +167,11 @@ pub struct UfsReplayControl {
     is_leader: Arc<AtomicBool>,
     fsm_state: Arc<Mutex<FsmState>>,
     state: Arc<Mutex<ReplayState>>,
+    /// Lowest index currently failing in the windowed path and its streak,
+    /// so the stall gauge and its log fire once, exactly like `replay_one`.
+    /// Shared with `UfsLoader`; `unskip` clears it together with the removed
+    /// registration so the next attempt after a withdrawal starts fresh.
+    failing_since: Arc<Mutex<Option<FailingWindow>>>,
     // What an entry would do on UFS is read from the journal and, for a
     // release-writer op, from the namespace. Neither is ever touched while
     // `state` is locked.
@@ -177,6 +190,7 @@ impl UfsReplayControl {
             is_leader,
             fsm_state,
             state: Default::default(),
+            failing_since: Arc::new(Mutex::new(None)),
             log_store,
             fs_dir,
         }
@@ -346,6 +360,7 @@ impl UfsReplayControl {
             for index in named {
                 if state.skips.remove(&index) {
                     withdrawn.push(index);
+                    self.invalidate_window_failure(index);
                 } else {
                     not_registered.push(index);
                 }
@@ -365,6 +380,17 @@ impl UfsReplayControl {
 
     fn is_registered(&self, index: u64) -> bool {
         self.state().skips.contains(&index)
+    }
+
+    /// A withdrawn registration restarts the entry's attempts, so a failure
+    /// recorded while it stood must not make the next one look long-running.
+    /// Clears the clock and the announcement together, like `FailingStreak::withdrew`.
+    fn invalidate_window_failure(&self, index: u64) {
+        if let Ok(mut failing) = self.failing_since.lock() {
+            if failing.as_ref().is_some_and(|f| f.index == index) {
+                *failing = None;
+            }
+        }
     }
 
     /// Consume the registration of `index` and run `advance`, which moves the
@@ -452,6 +478,7 @@ impl UfsReplayControl {
             let mut state = self.state();
             if let Some(failing) = state.failing.as_mut().filter(|x| x.index == index) {
                 failing.failures += 1;
+                failing.since = since;
                 failing.error = error;
                 return;
             }
@@ -548,10 +575,6 @@ pub struct UfsLoader {
     /// earlier index to finish: index -> the marker that entry would publish.
     /// Bounded by the window policy (never planned past a persistent hole).
     completed: Arc<Mutex<BTreeMap<u64, (AppliedIndex, bool)>>>,
-    /// Lowest index currently failing in the windowed path and since when, so
-    /// the stall gauge and its log fire once, exactly like `replay_one`. The
-    /// other failing indices of the window are counted and logged per attempt.
-    failing_since: Arc<Mutex<Option<(u64, Instant)>>>,
 }
 
 /// What one journal entry would do on UFS, for window planning.
@@ -725,7 +748,6 @@ impl UfsLoader {
             control,
             window,
             completed: Arc::new(Mutex::new(BTreeMap::new())),
-            failing_since: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -864,7 +886,7 @@ impl UfsLoader {
         if let Ok(mut completed) = self.completed.lock() {
             completed.clear();
         }
-        if let Ok(mut failing) = self.failing_since.lock() {
+        if let Ok(mut failing) = self.control.failing_since.lock() {
             *failing = None;
         }
     }
@@ -931,19 +953,28 @@ impl UfsLoader {
                 let entry = scanned.remove(0);
                 return match self.skip_entry(&entry) {
                     // The operator withdrew the registration first: the entry
-                    // is owed again and the next cycle replays it.
-                    Ok(Skip::Withdrawn) => true,
+                    // is owed again and the next cycle replays it. Its
+                    // attempts restart, so a failure recorded under the
+                    // registration must not make the next one look long-running.
+                    Ok(Skip::Withdrawn) => {
+                        self.control.invalidate_window_failure(next);
+                        true
+                    }
                     Ok(Skip::Done(reached)) => {
+                        self.control.invalidate_window_failure(next);
                         self.control.entry_done(next);
                         self.clear_stall();
                         self.record_watermark(reached);
                         true
                     }
                     Err(e) => {
-                        self.control
-                            .record_failure(next, Instant::now(), e.to_string(), || {
-                                self.control.describe_entry(&entry).unwrap_or_default()
-                            });
+                        self.note_replay_failure();
+                        let _ = self.owed_range();
+                        self.note_window_stall(next);
+                        let since = self.failure_since(next);
+                        self.control.record_failure(next, since, e.to_string(), || {
+                            self.control.describe_entry(&entry).unwrap_or_default()
+                        });
                         warn!("ufs replay: skip of entry {} failed, retrying: {}", next, e);
                         self.sleep_or_stop(Some(next)).await
                     }
@@ -1057,7 +1088,7 @@ impl UfsLoader {
             // the skip registrations it covers, so the status stops reporting
             // an entry the replayer has moved past.
             self.control.entry_done(reached.index);
-            if let Ok(mut failing) = self.failing_since.lock() {
+            if let Ok(mut failing) = self.control.failing_since.lock() {
                 *failing = None;
             }
         }
@@ -1071,19 +1102,31 @@ impl UfsLoader {
     /// Counting and the per-entry log line belong to the caller: a window can
     /// fail on several entries at once.
     fn note_window_stall(&self, index: u64) {
-        let mut logged = false;
-        if let Ok(mut failing) = self.failing_since.lock() {
-            let since = match *failing {
-                Some((failed_index, since)) if failed_index == index => since,
-                _ => Instant::now(),
-            };
-            *failing = Some((index, since));
-            if since.elapsed() >= STALL_AFTER {
-                self.set_stalled(true);
-                logged = true;
+        let mut stalled = false;
+        let mut announce = false;
+        if let Ok(mut failing) = self.control.failing_since.lock() {
+            let now = Instant::now();
+            if !matches!(failing.as_ref(), Some(failed) if failed.index == index) {
+                *failing = Some(FailingWindow {
+                    index,
+                    streak: FailingStreak::default(),
+                });
+            }
+            if let Some(failed) = failing.as_mut() {
+                let since = failed.streak.failed_at(now);
+                let elapsed = since.elapsed();
+                if elapsed >= STALL_AFTER {
+                    stalled = true;
+                    if failed.streak.announce(since, elapsed) {
+                        announce = true;
+                    }
+                }
             }
         }
-        if logged {
+        if stalled {
+            self.set_stalled(true);
+        }
+        if announce {
             error!(
                 "ufs replay: entry {} has been failing for at least {:?} with \
                  ufs_replay_window={}; the UFS backlog cannot drain and journal \
@@ -1096,9 +1139,11 @@ impl UfsLoader {
     /// When `index` started failing, for the operator status. Mirrors what
     /// [`Self::note_window_stall`] recorded for the pinned entry.
     fn failure_since(&self, index: u64) -> Instant {
-        match self.failing_since.lock() {
-            Ok(failing) => match *failing {
-                Some((failed_index, since)) if failed_index == index => since,
+        match self.control.failing_since.lock() {
+            Ok(failing) => match failing.as_ref() {
+                Some(failed) if failed.index == index => {
+                    failed.streak.since.unwrap_or_else(Instant::now)
+                }
                 _ => Instant::now(),
             },
             Err(_) => Instant::now(),
@@ -2734,6 +2779,75 @@ mod tests {
             "the stall of the streak after a withdrawal is announced again"
         );
         assert!(!streak.announce(second, STALL_AFTER));
+    }
+
+    // A withdrawn skip restarts the windowed entry's attempts too: the failure
+    // recorded under the registration must not make the next failure look
+    // long-running or flip the stall gauge at once.
+    #[test]
+    fn a_withdrawn_skip_restarts_the_window_failure_clock() -> FsResult<()> {
+        let mut env = ReplayEnv::new("window-withdraw")?;
+        env.ufs.window = 2;
+        let control = env.ufs.control();
+
+        assert!(env.rt.block_on(env.ufs.cycle_windowed()));
+        let first = env.status().failing.expect("entry 1 must be failing");
+        assert_eq!(first.index, 1);
+        assert!(!env.status().stalled);
+
+        // Simulate a streak that already ran past STALL_AFTER and announced,
+        // without waiting a real minute.
+        let old = Instant::now() - STALL_AFTER - Duration::from_secs(30);
+        {
+            let mut failing = control.failing_since.lock().unwrap();
+            let failed = failing.as_mut().expect("the window failure is recorded");
+            failed.streak.since = Some(old);
+            failed.streak.announced = Some(old);
+        }
+        {
+            let mut state = control.state();
+            state.failing.as_mut().unwrap().since = old;
+        }
+
+        // The operator registers a skip and withdraws it before the replayer
+        // consumes it.
+        control.skip(&[1], false, "test")?;
+        let withdrawn = control.unskip(&[1], "test")?;
+        assert_eq!(withdrawn.withdrawn, [1]);
+        assert!(
+            control.failing_since.lock().unwrap().is_none(),
+            "a withdrawn registration must clear the window failure clock and announcement"
+        );
+
+        // Failing again restarts the clock: not reported as long-running and
+        // not stalled in the first STALL_AFTER.
+        assert!(env.rt.block_on(env.ufs.cycle_windowed()));
+        let status = env.status();
+        let failing = status.failing.expect("entry 1 is failing again");
+        assert_eq!(failing.index, 1);
+        assert!(failing.failures > first.failures);
+        assert!(
+            failing.failing_for_ms < STALL_AFTER.as_millis() as u64 / 2,
+            "failing_for_ms must restart after the withdrawal, got {}",
+            failing.failing_for_ms
+        );
+        assert!(
+            !status.stalled,
+            "a fresh streak must not flip the stall gauge before STALL_AFTER"
+        );
+        let announced = control
+            .failing_since
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|f| f.streak.announced);
+        assert!(
+            announced.is_none(),
+            "the new streak must not inherit the old announcement"
+        );
+
+        env.shutdown();
+        Ok(())
     }
 
     // Consuming a registration and moving the watermark are one step for a
