@@ -3057,6 +3057,7 @@ dependencies = [
  "curvine-error",
  "curvine-fs-api",
  "curvine-io",
+ "curvine-metrics",
  "curvine-model",
  "curvine-runtime",
  "curvine-ufs-api",
