@@ -51,7 +51,7 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
         );
     }
     info!("allocator: {}", curvine_alloc::allocator_type_name());
-    info!("git version: {}", curvine_sys::version::GIT_VERSION);
+    info!("git version: {}", curvine_sys::version::git_info().commit);
     cluster_conf.print();
 
     let rt = Arc::new(AsyncRuntime::new(

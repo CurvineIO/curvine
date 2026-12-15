@@ -215,7 +215,7 @@ impl Master {
             Ok(false) => {}
             Err(e) => warn!("allocator background purge not enabled: {}", e),
         }
-        info!("git version: {}", curvine_sys::version::GIT_VERSION);
+        info!("git version: {}", curvine_sys::version::git_info().commit);
         conf.print();
 
         // step1: Create a journal system, the journal system determines how to create a fs dir.

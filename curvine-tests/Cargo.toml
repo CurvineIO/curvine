@@ -57,7 +57,6 @@ curvine-proto = { workspace = true }
 curvine-fs-api = { workspace = true }
 curvine-error = { workspace = true }
 curvine-config = { workspace = true }
-curvine-sys = { workspace = true }
 curvine-alloc = { workspace = true }
 curvine-server = { workspace = true, default-features = false }
 curvine-client = { workspace = true, features = ["job-client", "unified", "opendal-s3"] }
