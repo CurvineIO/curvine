@@ -254,6 +254,12 @@ pub struct TransferConf {
     pub enable_fair_scheduling: bool,
     /// Cluster-wide in-flight budget; see [`TransferConcurrencyConf`].
     pub global_adaptive_concurrency: TransferConcurrencyConf,
+    /// Enable distributed PostgreSQL scheduling for immutable UFS Load inputs.
+    pub enable_batch_load: bool,
+    /// Maximum number of file references in a durable dispatch batch.
+    pub batch_size: usize,
+    /// Maximum number of auto-cache hints in one client RPC.
+    pub client_batch_size: usize,
     /// Maximum number of distinct auto-cache requests waiting for or performing submission.
     /// This includes requests waiting for a `client_submit_concurrency` permit.
     pub client_pending_queue_size: usize,
@@ -344,6 +350,11 @@ impl TransferConf {
 
     pub fn init(&mut self) -> FsResult<()> {
         self.parsed_enabled_kinds()?;
+        if self.enable_batch_load && (self.batch_size == 0 || self.client_batch_size == 0) {
+            return Err(FsError::common(
+                "transfer.batch_size and transfer.client_batch_size must be positive when batch Load is enabled",
+            ));
+        }
         self.hostname = self.hostname.trim().to_string();
         let had_configured_endpoints = !self.endpoints.is_empty();
         self.endpoints = self
@@ -696,6 +707,9 @@ impl Default for TransferConf {
             max_running_transfers: 64,
             enable_fair_scheduling: false,
             global_adaptive_concurrency: TransferConcurrencyConf::default(),
+            enable_batch_load: false,
+            batch_size: 256,
+            client_batch_size: 32,
             client_pending_queue_size: Self::DEFAULT_CLIENT_PENDING_QUEUE_SIZE,
             client_submit_concurrency: Self::DEFAULT_CLIENT_SUBMIT_CONCURRENCY,
             max_tasks_per_transfer: Self::DEFAULT_MAX_TASKS_PER_TRANSFER,
@@ -752,6 +766,21 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("transfer.enabled_kinds"));
+    }
+
+    #[test]
+    fn batch_load_is_opt_in_and_sizes_are_configurable() {
+        let conf: TransferConf = toml::from_str("").unwrap();
+        assert!(!conf.enable_batch_load);
+        assert_eq!((conf.batch_size, conf.client_batch_size), (256, 32));
+        for (server, client) in [(1, 1), (17, 5), (0, 2), (7, 0)] {
+            let mut conf: TransferConf = toml::from_str(&format!(
+                "enable_batch_load=true\nbatch_size={server}\nclient_batch_size={client}"
+            ))
+            .unwrap();
+            assert_eq!((conf.batch_size, conf.client_batch_size), (server, client));
+            assert_eq!(conf.init().is_ok(), server > 0 && client > 0);
+        }
     }
 
     #[test]

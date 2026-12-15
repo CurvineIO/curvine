@@ -102,6 +102,7 @@ pub enum RpcCode {
     ListTrash = 61,
     RestoreTrash = 62,
     EmptyTrash = 63,
+    SubmitLoadHints = 68,
 
     CreateLeaderSnapshot = 70,
     BindMount = 71,
