@@ -7,12 +7,14 @@ invariants the implementation keeps.
 Implemented: the contiguous-prefix watermark with one marker per contiguous
 run, the per-key window cut, rename/delete/`ReleaseWriter` as barriers that run
 alone, remembered successes behind a failure, the stall gauge for a pinned
-entry, and the no-marker rule for runs without UFS effects.
+entry, the no-marker rule for runs without UFS effects, and the `ufs_replay_*`
+metrics (`ufs_replay_inflight` gauge, `ufs_replay_window_blocked{reason}`
+counter, `ufs_replay_marker_writes_total` counter).
 
 Not yet implemented (deliberately, so the first change stays reviewable): the
 window is one batch applied with `join_all`, not a sliding pool, so one slow
-export holds its batch; there are no `ufs_replay_*` metrics; and there is no
-integration test that measures two exports actually overlapping.
+export holds its batch; and there is no integration test that measures two
+exports actually overlapping.
 
 See #960 (replay blocks apply), #2834 and #2841 (a stuck entry pins compaction;
 operator skip), #2838 (stale delete/rename), #2938 (owed range across terms).
@@ -71,9 +73,9 @@ it only queues them behind the running ones and multiplies the log reads and the
 batches of one cycle. `0` is replayed as `1`.
 
 Implemented in `journal/ufs_loader.rs`: `cycle_windowed`, `advance_window`,
-`apply_entry_ufs`, `EntryPlan`/`window_len` (pure, unit-tested), and a drained
-windowed path for tests. The sequential `cycle()` is untouched, so `window = 1`
-runs the historical code.
+`apply_entry_ufs`, `EntryPlan`/`window_len`/`window_cut` (pure, unit-tested),
+and a drained windowed path for tests. The sequential `cycle()` is untouched,
+so `window = 1` runs the historical code.
 
 ## Idempotency audit (required before the window is enabled)
 
@@ -112,8 +114,11 @@ Each cycle:
 4. Operator `skip` still applies to `ufs_applied + 1` only; a skip that could
    jump over an index that has not completed would break the watermark.
 
-Metrics: `ufs_replay_inflight`, `ufs_replay_window_blocked{reason=barrier|key|window}`,
-`ufs_replay_marker_writes_total`.
+Metrics: `ufs_replay_inflight` (gauge, entries applying concurrently in the
+current window), `ufs_replay_window_blocked{reason=barrier|key|window}` (counter,
+windows cut short by a barrier, a shared UFS key, or a full window while entries
+are still owed), `ufs_replay_marker_writes_total` (counter, watermark markers
+journaled by `record_watermark`).
 
 ## Failure and leadership
 
@@ -134,6 +139,10 @@ Implemented:
 
 - `window_cuts_at_barriers_and_shared_keys`: a barrier cuts the window (and runs
   alone when it leads), a shared key cuts it, the window caps it.
+- `window_cut_reports_why_the_window_stopped`: barrier, shared-key and
+  full-window cuts report the right `ufs_replay_window_blocked{reason}`; an
+  exhausted range (or a scan stopped by a hole or the completed-ahead cap)
+  reports none.
 - `drain_prefix_stops_at_holes_and_marks_only_ufs_effects`: a hole never
   advances; the marker is the last entry that owed a UFS effect, so a trailing
   metadata-only entry does not move it; a metadata-only run writes no marker.

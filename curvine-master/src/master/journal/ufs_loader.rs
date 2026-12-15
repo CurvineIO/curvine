@@ -175,6 +175,59 @@ fn window_len(plans: &[EntryPlan], window: usize) -> usize {
     n
 }
 
+/// Why a window stopped before the entries the planner could read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowCut {
+    Barrier,
+    Key,
+    Window,
+}
+
+impl WindowCut {
+    fn as_str(self) -> &'static str {
+        match self {
+            WindowCut::Barrier => "barrier",
+            WindowCut::Key => "key",
+            WindowCut::Window => "window",
+        }
+    }
+}
+
+/// The reason `window_len` cut this window short, or `None` when the window
+/// took everything the planner read (exhausted range, a hole ahead, or the
+/// completed-ahead cap).
+fn window_cut(
+    plans: &[EntryPlan],
+    take: usize,
+    window: usize,
+    more_owed: bool,
+) -> Option<WindowCut> {
+    let cap = window.max(1);
+    if take < plans.len() {
+        if take == 1 && plans[0].barrier {
+            return Some(WindowCut::Barrier);
+        }
+        if take >= cap {
+            return Some(WindowCut::Window);
+        }
+        return Some(if plans[take].barrier {
+            WindowCut::Barrier
+        } else {
+            WindowCut::Key
+        });
+    }
+    if !more_owed {
+        return None;
+    }
+    if plans.last().is_some_and(|plan| plan.barrier) {
+        return Some(WindowCut::Barrier);
+    }
+    if plans.len() >= cap {
+        return Some(WindowCut::Window);
+    }
+    None
+}
+
 /// The window the replayer runs with: `0` is the historical sequential
 /// replayer, and nothing may build a window past
 /// [`JournalConf::MAX_UFS_REPLAY_WINDOW`].
@@ -320,6 +373,13 @@ impl UfsLoader {
             .inc();
     }
 
+    fn note_window_blocked(&self, reason: WindowCut) {
+        self.metrics
+            .ufs_replay_window_blocked
+            .with_label_values(&[reason.as_str()])
+            .inc();
+    }
+
     /// Replay every UFS side effect the watermarks still owe.
     ///
     /// Progress lives entirely in `ufs_applied`: there is no in-memory queue to
@@ -402,6 +462,7 @@ impl UfsLoader {
     }
 
     fn clear_window_state(&self) {
+        self.metrics.ufs_replay_inflight.set(0);
         if let Ok(mut completed) = self.completed.lock() {
             completed.clear();
         }
@@ -481,6 +542,9 @@ impl UfsLoader {
         }
 
         let take = window_len(&plans, self.window);
+        if let Some(cut) = window_cut(&plans, take, self.window, next <= to) {
+            self.note_window_blocked(cut);
+        }
         let batch: Vec<Entry> = entries.into_iter().take(take).collect();
 
         if batch.is_empty() {
@@ -492,8 +556,10 @@ impl UfsLoader {
             return true;
         }
 
+        self.metrics.ufs_replay_inflight.set(batch.len() as i64);
         let results =
             futures::future::join_all(batch.iter().map(|entry| self.apply_entry_ufs(entry))).await;
+        self.metrics.ufs_replay_inflight.set(0);
         let (successes, failures) = classify_window_results(&batch, results);
         if let Ok(mut completed) = self.completed.lock() {
             completed.extend(successes);
@@ -762,14 +828,15 @@ impl UfsLoader {
         let Some(applied) = reached else {
             return;
         };
-        if let Err(e) =
-            self.journal_writer
-                .log_ufs_applied(applied.op_id, applied.term, applied.index)
+        match self
+            .journal_writer
+            .log_ufs_applied(applied.op_id, applied.term, applied.index)
         {
-            warn!(
+            Ok(_) => self.metrics.ufs_replay_marker_writes_total.inc(),
+            Err(e) => warn!(
                 "ufs replay: recording watermark {} failed, continuing: {}",
                 applied.index, e
-            );
+            ),
         }
     }
 
@@ -1432,6 +1499,67 @@ mod tests {
             2
         );
         assert_eq!(window_len(&[], 8), 0);
+    }
+
+    #[test]
+    fn window_cut_reports_why_the_window_stopped() {
+        // A barrier in the middle of the planned entries cuts before it.
+        assert_eq!(
+            window_cut(
+                &[plan(&["a"], false), plan(&["b"], false), plan(&[], true)],
+                2,
+                8,
+                true
+            ),
+            Some(WindowCut::Barrier)
+        );
+        // A leading barrier runs alone; the entries behind it were read but
+        // could not join.
+        assert_eq!(
+            window_cut(&[plan(&[], true), plan(&["a"], false)], 1, 8, true),
+            Some(WindowCut::Barrier)
+        );
+        // The cycle breaks right after pushing a barrier, leaving entries owed
+        // behind it.
+        assert_eq!(
+            window_cut(&[plan(&[], true)], 1, 8, true),
+            Some(WindowCut::Barrier)
+        );
+        // An entry sharing a key with an earlier one stops the window.
+        assert_eq!(
+            window_cut(&[plan(&["a"], false), plan(&["a"], false)], 1, 8, true),
+            Some(WindowCut::Key)
+        );
+        // The window is full while entries are still owed.
+        assert_eq!(
+            window_cut(&[plan(&["a"], false), plan(&["b"], false)], 2, 2, true),
+            Some(WindowCut::Window)
+        );
+        // Planned entries beyond the cap were never examined: the window is
+        // the binding reason.
+        assert_eq!(
+            window_cut(
+                &[
+                    plan(&["a"], false),
+                    plan(&["b"], false),
+                    plan(&["c"], false)
+                ],
+                2,
+                2,
+                true
+            ),
+            Some(WindowCut::Window)
+        );
+        assert_eq!(
+            window_cut(&[plan(&["a"], false), plan(&["b"], false)], 2, 8, false),
+            None
+        );
+        // A hole or the completed-ahead cap ended the scan, not the cut.
+        assert_eq!(
+            window_cut(&[plan(&["a"], false), plan(&["b"], false)], 2, 8, true),
+            None
+        );
+        assert_eq!(window_cut(&[], 0, 8, true), None);
     }
 
     // The mount point maps to the mount's UFS path however that was spelled;

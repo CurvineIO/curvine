@@ -196,6 +196,13 @@ pub struct MasterMetrics {
 
     pub(crate) journal_ufs: GaugeVec,
 
+    // UFS replay window: entries applying concurrently in the current window,
+    // windows cut short by the reason the next planned entry could not join,
+    // and watermark markers journaled.
+    pub(crate) ufs_replay_inflight: Gauge,
+    pub(crate) ufs_replay_window_blocked: CounterVec,
+    pub(crate) ufs_replay_marker_writes_total: Counter,
+
     // Metadata DB keys as produced by `DBEngine::get_rocksdb_metrics`; journal
     // DB keys carry an extra `journal_` prefix.
     pub(crate) rocksdb_metrics: GaugeVec,
@@ -375,6 +382,19 @@ impl MasterMetrics {
                 "journal_ufs",
                 "UFS replay progress by kind: pending backlog, stalled flag, failed attempts, and the owed journal range the last snapshot created here carries (snapshot_owed_entries, snapshot_owed_bytes)",
                 &["kind"],
+            )?,
+            ufs_replay_inflight: m::new_gauge(
+                "ufs_replay_inflight",
+                "UFS replay entries applying concurrently in the current window",
+            )?,
+            ufs_replay_window_blocked: m::new_counter_vec(
+                "ufs_replay_window_blocked",
+                "UFS replay windows cut short by a barrier, a shared UFS key, or a full window while entries remain owed",
+                &["reason"],
+            )?,
+            ufs_replay_marker_writes_total: m::new_counter(
+                "ufs_replay_marker_writes_total",
+                "UFS replay watermark markers journaled",
             )?,
 
             rocksdb_metrics: m::new_gauge_vec("rocksdb_metrics", "RocksDB metrics", &["tag"])?,
