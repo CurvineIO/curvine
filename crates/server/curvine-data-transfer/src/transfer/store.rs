@@ -94,6 +94,10 @@ pub enum SchedulingPriority {
 }
 
 pub trait TransferStore: Send + Sync + 'static {
+    fn load_batches(&self) -> Option<&dyn super::LoadBatchStore> {
+        None
+    }
+
     fn check_available(&self) -> FsResult<()>;
 
     fn create_or_get_by_request_id(&self, job: TransferJobRecord) -> FsResult<TransferJobRecord>;
@@ -340,7 +344,8 @@ pub trait TransferStore: Send + Sync + 'static {
     /// The default projects the full summary. A store that can answer without
     /// walking every task row overrides it. Postgres samples a bounded number
     /// of failed records for the message, so there `failure_message` is the
-    /// first message the sample yields rather than the first by task id.
+    /// first message among the earliest failures (`updated_at`, then
+    /// `task_id`) rather than the first by task id.
     fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskOutcome> {
         self.task_summary(job_id, run_id).map(Into::into)
     }
