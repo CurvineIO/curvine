@@ -241,6 +241,12 @@ echo
 check_facade_direct_deps
 check_facade_packages_absent
 check_testing_harness_reverse_deps
+# Git metadata belongs at the application boundary. Pulling it into any
+# shared client/server library makes a commit invalidate its dependents.
+check_tree_forbidden "git-build-info" "curvine-build-info" ci \
+  -p curvine-client-core -p curvine-master -p curvine-worker \
+  -p curvine-mds -p curvine-bench -p curvine-ufs \
+  -p curvine-openraft -p curvine-service-discovery -p curvine-storage-api
 check_tree_forbidden "curvine-client-core-final-tree" "$common_client_forbidden" ci -p curvine-client-core
 check_tree_forbidden "curvine-cli-final-tree" "$cli_forbidden" ci -p curvine-cli --no-default-features
 check_tree_forbidden "curvine-fuse-native-client-tree" "$fuse_current_forbidden" ci -p curvine-fuse --no-default-features

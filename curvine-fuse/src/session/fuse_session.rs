@@ -34,7 +34,7 @@ use curvine_runtime::common::CommonUtils;
 use curvine_runtime::common::{ByteUnit, TimeSpent, Utils};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_sys as sys;
-use curvine_sys::version::GIT_VERSION;
+use curvine_sys::version::git_info;
 use curvine_sys::{RawIO, SignalKind, SignalWatch};
 use libc::{EAGAIN, EINTR, ENODEV, ENOENT};
 use log::{debug, error, info, warn};
@@ -503,7 +503,7 @@ impl<T: FileSystem> FuseSession<T> {
         info!(
             "Create fuse session, git version: {}, mnt number: {}, loop task number: {},\
          io threads: {}, worker threads: {}, fuse channel size: {}",
-            GIT_VERSION,
+            git_info().commit,
             conf.mnt_number,
             channels[0].senders.len(),
             rt.io_threads(),
