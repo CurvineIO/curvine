@@ -216,7 +216,7 @@ hyper = "1.2.0"
 pin-project-lite = "0.2.15"
 uuid = { version = "1.11.0", features = ["v4", "fast-rng"] }
 rand = '0.8.5'
-murmur3 = "0.5.2"
+murmur3 = "0.6.1"
 crc32fast = "1.4.2"
 crc32c = "0.6.8"
 socket2 = "0.6.0"

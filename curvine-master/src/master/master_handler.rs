@@ -297,6 +297,7 @@ impl MasterHandler {
                 | RpcCode::SyncTransferWorker
                 | RpcCode::TransferConcurrency
                 | RpcCode::SetTransferConcurrencyTarget
+                | RpcCode::SubmitLoadHints
         )
     }
 

@@ -185,6 +185,21 @@ pub struct JournalConf {
     pub scan_batch_size: u64,
     pub retry_interval_secs: u64,
 
+    /// How many independent UFS replay entries may be applied concurrently.
+    /// 1 keeps the historical one-entry-per-cycle behaviour; entries that
+    /// rename or delete (and entries sharing a UFS key) always run alone,
+    /// because they order the object writes behind them. `0` is replayed as
+    /// `1`.
+    ///
+    /// Rejected at load above [`JournalConf::MAX_UFS_REPLAY_WINDOW`]: every
+    /// entry of the window is one raft-log point read whose decoded batch is
+    /// held until the window finishes, and an entry that owes an export holds
+    /// a transfer submission until that export completes. A window past the
+    /// transfer engine's running-transfer budget cannot run more of them, it
+    /// only multiplies the log reads and the batches one cycle holds.
+    #[serde(default = "default_ufs_replay_window")]
+    pub ufs_replay_window: usize,
+
     // Max timeout for copying data to UFS, expressed as a duration string (e.g. "20m").
     // Default: 20 minutes.
     pub ufs_copy_timeout: String,
@@ -261,6 +276,21 @@ pub struct JournalConf {
 
 impl JournalConf {
     pub const DEFAULT_NODE_ID: u64 = 0;
+
+    /// Ceiling for [`Self::ufs_replay_window`], enforced when a configuration
+    /// is loaded and again by the replayer that builds the window.
+    ///
+    /// An entry of the window is one raft-log point read whose decoded batch
+    /// stays in memory until that window's effects finish, and an entry that
+    /// owes an export submits a transfer and waits for it to complete. The
+    /// transfer engine runs at most `transfer.max_running_transfers` transfers
+    /// at once (default 64), so a larger window cannot overlap more exports
+    /// than that: the extra entries only queue behind the running ones while
+    /// the replayer holds up to `window` batches, each up to
+    /// `writer_flush_batch_bytes` (4 MiB by default). 64 bounds the concurrent
+    /// exports the replayer creates and its worst-case held log payload at the
+    /// transfer engine's default capacity.
+    pub const MAX_UFS_REPLAY_WINDOW: usize = 64;
 
     /// Derives a conservative follower-read/passive-state contact deadline as
     /// two Raft heartbeat periods. Configuration validation also requires it
@@ -378,6 +408,10 @@ impl JournalConf {
     }
 }
 
+fn default_ufs_replay_window() -> usize {
+    1
+}
+
 impl Default for JournalConf {
     fn default() -> Self {
         let journal_dir = format!("testing/journal-{}", Utils::rand_id());
@@ -450,6 +484,7 @@ impl Default for JournalConf {
             skip_failed_ufs_replay_after_retry: true,
             scan_batch_size: 1000,
             retry_interval_secs: 10,
+            ufs_replay_window: default_ufs_replay_window(),
             ufs_copy_timeout: "20m".to_owned(), // 20 minutes
 
             rocksdb,
