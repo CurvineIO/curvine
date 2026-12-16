@@ -139,6 +139,31 @@ func (n *nodeService) NodeStageVolume(ctx context.Context, request *csi.NodeStag
 	} else {
 		klog.Infof("RequestID: %s, Using fs-path from context: %s", requestID, fsPathToMount)
 	}
+	fsPathToMount, err := NormalizeCurvinePath(fsPathToMount)
+	if err != nil {
+		klog.Errorf("RequestID: %s, Invalid fs-path: %v", requestID, err)
+		return nil, status.Errorf(codes.InvalidArgument, "invalid fs-path: %v", err)
+	}
+
+	// Validate the volume sub-path before starting any FUSE process so a bad PV
+	// cannot cause a mount to be created for a path outside fs-path.
+	curvinePath := volumeContext["curvine-path"]
+	if curvinePath == "" {
+		curvinePath = publishContext["curvine-path"]
+	}
+	if curvinePath != "" {
+		normalizedCurvinePath, err := NormalizeCurvinePath(curvinePath)
+		if err != nil {
+			klog.Errorf("RequestID: %s, Invalid curvine-path: %v", requestID, err)
+			return nil, status.Errorf(codes.InvalidArgument, "invalid curvine-path: %v", err)
+		}
+		if _, err := CurvineSubPath(fsPathToMount, normalizedCurvinePath); err != nil {
+			klog.Errorf("RequestID: %s, curvine-path %s is not within fs-path %s: %v",
+				requestID, normalizedCurvinePath, fsPathToMount, err)
+			return nil, status.Errorf(codes.InvalidArgument,
+				"curvine-path %s does not match fs-path %s: %v", normalizedCurvinePath, fsPathToMount, err)
+		}
+	}
 
 	// Generate cluster-id from master-addrs
 	clusterID := GenerateClusterID(masterAddrs)
@@ -163,24 +188,14 @@ func (n *nodeService) NodeStageVolume(ctx context.Context, request *csi.NodeStag
 	klog.Infof("RequestID: %s, Generated mnt-path: %s (mount-key: %s, cluster-id: %s, master-addrs: %s, fs-path: %s)",
 		requestID, mntPath, mountKey, clusterID, masterAddrs, fsPathToMount)
 
-	// Check if shared mount point already exists
-	mountInfo, exists := n.mountState.GetMount(mntPath, clusterID)
-	if exists && mountInfo.FusePID > 0 {
-		// Verify process is still running
-		if proc, procExists := n.fuseManager.GetFuseProcess(mntPath, clusterID); procExists {
-			klog.Infof("RequestID: %s, Shared FUSE mount point already exists for %s@%s (PID: %d)",
-				requestID, mntPath, clusterID, proc.PID)
-			return &csi.NodeStageVolumeResponse{}, nil
-		}
-	}
-
-	// Start FUSE process for shared mount point
-	// Mount fs-path (can be root "/" or subdirectory like "/test-data")
-	klog.Infof("RequestID: %s, Starting FUSE process for cluster: %s, mounting curvine path: %s to: %s",
+	// Ensure a healthy FUSE process serves this mount key. StartFuseProcess
+	// verifies the live process, mount table and connection before reusing the
+	// mount, adopts a SIGUSR1 hot-restart successor, and restages a dead mount.
+	klog.Infof("RequestID: %s, Ensuring FUSE process for cluster: %s, mounting curvine path: %s to: %s",
 		requestID, clusterID, fsPathToMount, mntPath)
 	if err := n.fuseManager.StartFuseProcess(ctx, mntPath, clusterID, masterAddrs, fsPathToMount, fuseParams); err != nil {
 		klog.Errorf("RequestID: %s, Failed to start FUSE process: %v", requestID, err)
-		return nil, status.Errorf(codes.Internal, "Failed to start FUSE process: %v", err)
+		return nil, status.Errorf(codes.Unavailable, "Failed to start FUSE process: %v", err)
 	}
 
 	// Create staging directory
@@ -207,35 +222,36 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 
 	// Try to parse VolumeHandle to get cluster-id and fs-path
 	components, parseErr := ParseVolumeHandle(volumeID)
-	var clusterID string
-	var mntPath string
-	var mountInfo *MountInfo
-	var exists bool
-
-	if parseErr == nil {
-		clusterID = components.ClusterID
-		// Calculate mnt-path from fs-path and master-addrs
-		// Need to get master-addrs from mount state or use a different approach
-		// For now, try to find mount by cluster-id first, then verify fs-path matches
-		mountInfo, exists = n.mountState.GetMountByClusterID(clusterID)
-		if !exists {
-			klog.Warningf("RequestID: %s, Mount info not found for cluster-id %s, skipping cleanup", requestID, clusterID)
-			return &csi.NodeUnstageVolumeResponse{}, nil
-		}
-		// Verify fs-path matches (if mount has fs-path stored)
-		if mountInfo.FSPath != "" && mountInfo.FSPath != components.FSPath {
-			klog.Warningf("RequestID: %s, Mount fs-path %s does not match volume fs-path %s, skipping cleanup",
-				requestID, mountInfo.FSPath, components.FSPath)
-			return &csi.NodeUnstageVolumeResponse{}, nil
-		}
-		mntPath = mountInfo.MntPath
-	} else {
-		// Non-structured volumeHandle: try to find mount by cluster-id
-		// (This should not happen for NodeUnstageVolume as volume should have been staged first)
+	if parseErr != nil {
+		// Non-structured volumeHandle: cannot determine which mount owns it.
 		klog.Warningf("RequestID: %s, Failed to parse volumeHandle, cannot determine cluster-id: %v", requestID, parseErr)
 		return &csi.NodeUnstageVolumeResponse{}, nil
 	}
 
+	// Locate this volume's mount precisely. A cluster can have several mounts
+	// (different fs-path or FUSE parameters); picking the first by cluster-id
+	// can select another mount and leave this volume's FUSE and state behind.
+	mountInfo, exists := n.mountState.FindMountForVolume(volumeID)
+	if !exists {
+		matches := n.mountState.FindMountsByClusterIDAndFSPath(components.ClusterID, components.FSPath)
+		if len(matches) == 1 {
+			mountInfo, exists = matches[0], true
+		} else if len(matches) > 1 {
+			klog.Warningf("RequestID: %s, Multiple mounts match cluster-id %s and fs-path %s, but volume %s is not registered on any; skipping",
+				requestID, components.ClusterID, components.FSPath, volumeID)
+			return &csi.NodeUnstageVolumeResponse{}, nil
+		}
+	}
+	if !exists {
+		klog.Warningf("RequestID: %s, Mount info not found for volume %s (cluster-id %s), skipping cleanup",
+			requestID, volumeID, components.ClusterID)
+		return &csi.NodeUnstageVolumeResponse{}, nil
+	}
+	mntPath := mountInfo.MntPath
+	clusterID := mountInfo.ClusterID
+	if clusterID == "" {
+		clusterID = components.ClusterID
+	}
 	if mntPath == "" {
 		klog.Warningf("RequestID: %s, mnt-path not found in mount state, skipping cleanup", requestID)
 		return &csi.NodeUnstageVolumeResponse{}, nil
@@ -301,6 +317,10 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		publishContext = make(map[string]string)
 	}
 
+	if err := RejectDisallowedVolumeParameters(volumeContext, publishContext, requestID); err != nil {
+		return nil, err
+	}
+
 	// Get required parameters
 	masterAddrs := volumeContext["master-addrs"]
 	if masterAddrs == "" {
@@ -349,13 +369,19 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	mountKey := GenerateMountKeyWithFuseParams(masterAddrs, fsPath, fuseParams)
 	mntPath := ComputeFuseMntPath(mountKey)
 
-	// Ensure shared mount point is ready (call NodeStageVolume logic if needed)
-	klog.Infof("RequestID: %s, Checking mount state for mntPath: %s, clusterID: %s, curvine-path: %s",
+	// Ensure the shared mount point is live before publishing. State alone is
+	// not evidence: after a FUSE connection abort the persisted PID can be
+	// stale while the mount is dead, and binding its ordinary directory would
+	// silently publish an empty local filesystem.
+	klog.Infof("RequestID: %s, Checking mount liveness for mntPath: %s, clusterID: %s, curvine-path: %s",
 		requestID, mntPath, clusterID, curvinePath)
-	mountInfo, exists := n.mountState.GetMount(mntPath, clusterID)
-	if !exists || mountInfo.FusePID == 0 {
-		klog.Infof("RequestID: %s, Mount state not found or FUSE PID is 0, need to stage volume", requestID)
-		// Need to stage the volume first
+	ready, err := n.fuseManager.MountReady(mntPath, clusterID)
+	if err != nil {
+		klog.Errorf("RequestID: %s, Failed to verify FUSE mount: %v", requestID, err)
+		return nil, status.Errorf(codes.Unavailable, "Failed to verify FUSE mount: %v", err)
+	}
+	if !ready {
+		klog.Infof("RequestID: %s, FUSE mount is not live, staging volume", requestID)
 		// Merge volumeContext into publishContext for NodeStageVolume
 		mergedPublishContext := make(map[string]string)
 		for k, v := range publishContext {
@@ -375,11 +401,15 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		klog.Infof("RequestID: %s, Calling NodeStageVolume from NodePublishVolume", requestID)
 		if _, err := n.NodeStageVolume(ctx, stageReq); err != nil {
 			klog.Errorf("RequestID: %s, Failed to stage volume: %v", requestID, err)
-			return nil, status.Errorf(codes.Internal, "Failed to stage volume: %v", err)
+			return nil, err
+		}
+		ready, err = n.fuseManager.MountReady(mntPath, clusterID)
+		if err != nil || !ready {
+			klog.Errorf("RequestID: %s, FUSE mount %s is not ready after staging: ready=%v err=%v",
+				requestID, mntPath, ready, err)
+			return nil, status.Errorf(codes.Unavailable, "FUSE mount not ready after staging")
 		}
 		klog.Infof("RequestID: %s, NodeStageVolume completed successfully", requestID)
-	} else {
-		klog.Infof("RequestID: %s, Mount state exists, FUSE PID: %d", requestID, mountInfo.FusePID)
 	}
 
 	// Calculate host sub-path based on fs-path.
@@ -413,19 +443,29 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		if err := os.MkdirAll(hostSubPath, 0750); err != nil {
 			klog.Errorf("RequestID: %s, Failed to create sub-path %s through FUSE: %v",
 				requestID, hostSubPath, err)
-			return nil, status.Errorf(codes.Internal,
+			return nil, status.Errorf(codes.Unavailable,
 				"Sub-path not found and failed to create through FUSE: %v. "+
 					"Please check if Controller CreateVolume succeeded.", err)
 		}
 		klog.Infof("RequestID: %s, Sub-path created through FUSE (fallback): %s", requestID, hostSubPath)
 	} else if err != nil {
-		// Other error (permission, etc.)
+		// Other error (permission, backend/connection failure)
 		klog.Errorf("RequestID: %s, Failed to stat sub-path %s: %v", requestID, hostSubPath, err)
-		return nil, status.Errorf(codes.Internal, "Failed to access sub-path: %v", err)
+		return nil, status.Errorf(codes.Unavailable, "Failed to access sub-path: %v", err)
 	} else {
 		// Sub-path exists (created by Controller as expected)
 		klog.Infof("RequestID: %s, Sub-path already exists (created by Controller): %s",
 			requestID, hostSubPath)
+	}
+
+	// Re-check liveness before bind-mounting: if the FUSE connection died while
+	// the sub-path was being checked/created, binding now would expose the
+	// underlying ordinary directory instead of Curvine storage.
+	ready, err = n.fuseManager.MountReady(mntPath, clusterID)
+	if err != nil || !ready {
+		klog.Errorf("RequestID: %s, FUSE mount %s became unavailable before bind mount: ready=%v err=%v",
+			requestID, mntPath, ready, err)
+		return nil, status.Errorf(codes.Unavailable, "FUSE mount became unavailable before bind mount")
 	}
 
 	// Ensure target path exists
@@ -441,19 +481,26 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	readOnly := IsReadOnlyRequest(request)
 	if err := BindMount(hostSubPath, targetPath, readOnly); err != nil {
 		klog.Errorf("RequestID: %s, %v", requestID, err)
-		return nil, status.Errorf(codes.Internal, "Failed to bind mount: %v", err)
+		return nil, status.Errorf(codes.Unavailable, "Failed to bind mount: %v", err)
 	}
 	klog.Infof("RequestID: %s, Bound %s at %s (readOnly=%v)", requestID, hostSubPath, targetPath, readOnly)
 
-	// Add volume to mount state and increment reference count (async to avoid blocking)
+	// Record the volume reference synchronously. Publishing must not
+	// acknowledge success while the shared mount still has no reference: a
+	// later unstage or publish would otherwise race the state update.
 	klog.Infof("RequestID: %s, Updating mount state for volume", requestID)
-	go func() {
-		if err := n.mountState.AddVolume(mntPath, clusterID, volumeID); err != nil {
-			klog.Warningf("RequestID: %s, Failed to update mount state: %v", requestID, err)
-		} else {
-			klog.Infof("RequestID: %s, Mount state updated successfully", requestID)
+	if err := n.mountState.AddVolume(mntPath, clusterID, volumeID); err != nil {
+		klog.Errorf("RequestID: %s, Failed to update mount state: %v", requestID, err)
+		lazyUnmount := n.lazyUnmount
+		if lazyUnmount == nil {
+			lazyUnmount = umountLazy
 		}
-	}()
+		if unmountErr := lazyUnmount(targetPath); unmountErr != nil {
+			klog.Warningf("RequestID: %s, Failed to roll back bind mount at %s: %v", requestID, targetPath, unmountErr)
+		}
+		return nil, status.Errorf(codes.Unavailable, "Failed to record volume reference: %v", err)
+	}
+	klog.Infof("RequestID: %s, Mount state updated successfully", requestID)
 
 	klog.Infof("RequestID: %s, Successfully published volume %s at %s", requestID, volumeID, targetPath)
 	return &csi.NodePublishVolumeResponse{}, nil

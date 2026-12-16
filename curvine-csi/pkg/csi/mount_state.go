@@ -150,8 +150,7 @@ func (ms *MountState) GetMount(mntPath, clusterID string) (*MountInfo, bool) {
 	if exists {
 		klog.Infof("GetMount: mount found, FusePID: %d", mount.FusePID)
 		// Return a copy to avoid race conditions
-		mountCopy := *mount
-		return &mountCopy, true
+		return copyMountInfo(mount), true
 	}
 	klog.Infof("GetMount: mount not found for key: %s", key)
 	return nil, false
@@ -165,11 +164,49 @@ func (ms *MountState) GetMountByClusterID(clusterID string) (*MountInfo, bool) {
 	for _, mount := range ms.mounts {
 		if mount.ClusterID == clusterID {
 			// Return a copy to avoid race conditions
-			mountCopy := *mount
-			return &mountCopy, true
+			return copyMountInfo(mount), true
 		}
 	}
 	return nil, false
+}
+
+// FindMountForVolume returns the mount entry that references volumeID.
+func (ms *MountState) FindMountForVolume(volumeID string) (*MountInfo, bool) {
+	ms.mutex.RLock()
+	defer ms.mutex.RUnlock()
+
+	for _, mount := range ms.mounts {
+		for _, v := range mount.Volumes {
+			if v == volumeID {
+				return copyMountInfo(mount), true
+			}
+		}
+	}
+	return nil, false
+}
+
+// FindMountsByClusterIDAndFSPath returns all mount entries for a cluster and
+// fs-path. The same pair can map to more than one mount when FUSE parameters
+// differ, so callers must not assume the first match is their volume's mount.
+func (ms *MountState) FindMountsByClusterIDAndFSPath(clusterID, fsPath string) []*MountInfo {
+	ms.mutex.RLock()
+	defer ms.mutex.RUnlock()
+
+	var matches []*MountInfo
+	for _, mount := range ms.mounts {
+		if mount.ClusterID == clusterID && mount.FSPath == fsPath {
+			matches = append(matches, copyMountInfo(mount))
+		}
+	}
+	return matches
+}
+
+func copyMountInfo(mount *MountInfo) *MountInfo {
+	mountCopy := *mount
+	if mount.Volumes != nil {
+		mountCopy.Volumes = append([]string(nil), mount.Volumes...)
+	}
+	return &mountCopy
 }
 
 // GetAllMounts returns all mount information
