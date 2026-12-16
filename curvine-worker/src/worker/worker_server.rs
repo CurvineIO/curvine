@@ -34,7 +34,7 @@ use curvine_runtime::sync::FastMutex;
 use curvine_storage_spdk::SpdkEnv;
 use curvine_web::server::{WebHandlerService, WebServer};
 use dashmap::DashMap;
-use log::info;
+use log::{info, warn};
 use once_cell::sync::OnceCell;
 use std::sync::Arc;
 use std::thread;
@@ -183,6 +183,17 @@ impl Worker {
         conf.worker.validate_follower_reports()?;
 
         Logger::init(conf.worker.log.clone());
+        info!("allocator: {}", curvine_alloc::allocator_type_name());
+        // Return the memory a load burst or block churn frees instead of
+        // keeping it resident until the arena allocates again. Without the
+        // background threads an idle worker holds the pages freed after a
+        // large load, which is what made workers the OOM victim on shared
+        // nodes (issue #2989). Mirrors the master's startup.
+        match curvine_alloc::enable_background_purge() {
+            Ok(true) => info!("allocator background purge threads enabled"),
+            Ok(false) => {}
+            Err(e) => warn!("allocator background purge not enabled: {}", e),
+        }
 
         // Init SPDK before WorkerService - enables BlockMeta to open SPDK bdevs
         #[cfg(feature = "spdk")]
