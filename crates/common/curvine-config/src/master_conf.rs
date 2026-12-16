@@ -47,7 +47,9 @@ pub struct MasterConf {
     pub min_replication: u16,
     pub max_replication: u16,
 
+    /// Maximum path length in bytes for namespace writes.
     pub max_path_len: usize,
+    /// Maximum number of nonempty path components for namespace writes.
     pub max_path_depth: usize,
 
     // fs request to retry the configuration

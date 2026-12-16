@@ -547,6 +547,8 @@ impl MasterFilesystem {
             return err_ext!(FsError::file_exists(inp.path()));
         }
 
+        self.check_new_path(&inp)?;
+
         // Check whether the directory can be created recursively.
         if !opts.create_parent {
             Self::check_parent(&inp)?;
@@ -881,6 +883,10 @@ impl MasterFilesystem {
         // subdirectory view's source root would replace the inode the view
         // shares while its UFS path still names the old objects.
         let effective_dst = fs_dir.restore_dst(path.as_ref(), dst)?;
+        self.check_path_length(&effective_dst)?;
+        if let Some((_, name)) = effective_dst.rsplit_once(PATH_SEPARATOR) {
+            Self::check_name_length(name)?;
+        }
         let (canonical_dst, _) = self.canonical_for(&effective_dst)?;
         self.reject_bind_source_mutation(&canonical_dst)?;
         let restored = fs_dir.restore_trash(path.as_ref(), dst, overwrite)?;
@@ -1122,6 +1128,12 @@ impl MasterFilesystem {
             }
         }
 
+        // Exchange reuses both existing names; a normal rename writes the
+        // destination name. Never validate the source name against new limits.
+        if !flags.exchange_mode() {
+            self.check_path_length(dst_canonical)?;
+            Self::check_name_length(dst_inp.name())?;
+        }
         if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
             let mut worker_manager = self.worker_manager.write();
             worker_manager.remove_blocks(&del_res);
@@ -1309,8 +1321,6 @@ impl MasterFilesystem {
         }
         let path = path.as_ref();
 
-        // Check the path length
-        self.check_path_length(path)?;
         self.check_mount_write(path)?;
 
         if opts.replicas < self.conf.min_replication || opts.replicas >= self.conf.max_replication {
@@ -1343,6 +1353,9 @@ impl MasterFilesystem {
         Self::check_not_reserved_path(inp.path())?;
 
         let last_inode = inp.get_last_inode();
+        if last_inode.is_none() {
+            self.check_new_path(&inp)?;
+        }
         if let Some(inode) = &last_inode {
             if inode.is_dir() {
                 return err_box!("{}  already exists as a dir", inp.path());
@@ -1870,22 +1883,47 @@ impl MasterFilesystem {
         InodePath::resolve_for_glob_pattern(fs_dir.root_ptr(), path, &fs_dir.store)
     }
 
-    pub fn check_path_length(&self, path: &str) -> CommonResult<()> {
+    pub fn check_path_length(&self, path: &str) -> FsResult<()> {
         if path.len() > self.conf.max_path_len {
-            return err_box!(
-                "create: Path too long, limit {} characters",
+            return Err(FsError::name_too_long(format!(
+                "path is {} bytes, limit {}",
+                path.len(),
                 self.conf.max_path_len
-            );
+            )));
         }
 
-        let depth = path.split(PATH_SEPARATOR).count();
+        let depth = path
+            .split(PATH_SEPARATOR)
+            .filter(|part| !part.is_empty())
+            .count();
         if depth > self.conf.max_path_depth {
-            return err_box!(
-                "create: Path too long, limit {} levels",
+            return Err(FsError::name_too_long(format!(
+                "path has {depth} components, limit {}",
                 self.conf.max_path_depth
-            );
+            )));
         }
 
+        Ok(())
+    }
+
+    fn check_name_length(name: &str) -> FsResult<()> {
+        let limit = curvine_model::MAX_NAME_LENGTH;
+        if name.len() > limit {
+            return Err(FsError::name_too_long(format!(
+                "path component is {} bytes, limit {limit}",
+                name.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_new_path(&self, path: &InodePath) -> FsResult<()> {
+        self.check_path_length(path.canonical_path())?;
+        // Validate the entire missing suffix before a recursive create writes
+        // any parent directories. Existing legacy components remain usable.
+        for name in &path.get_components()[path.existing_len()..] {
+            Self::check_name_length(name)?;
+        }
         Ok(())
     }
 
@@ -4433,6 +4471,8 @@ impl MasterFilesystem {
         let target = target.as_ref().to_string();
         let link = self.resolve_path(&fs_dir, link.as_ref())?;
         Self::check_not_reserved_path(link.path())?;
+        self.check_path_length(link.canonical_path())?;
+        Self::check_name_length(link.name())?;
         fs_dir.symlink(target, link, force, mode, owner, group)
     }
 
@@ -4460,6 +4500,8 @@ impl MasterFilesystem {
                 dst_path.path()
             )));
         }
+        self.check_path_length(dst_path.canonical_path())?;
+        Self::check_name_length(dst_path.name())?;
         fs_dir.link(src_path, dst_path)
     }
 
@@ -4883,6 +4925,66 @@ mod tests {
         ));
         adjust(&mut conf);
         JournalSystem::fs_only_for_test(&conf).unwrap()
+    }
+
+    fn assert_name_too_long(err: FsError) {
+        assert!(matches!(err, FsError::NameTooLong(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn namespace_writes_enforce_path_byte_and_depth_limits() {
+        let fs = test_fs_with_conf("path-limits", |conf| {
+            conf.master.max_path_len = 12;
+            conf.master.max_path_depth = 2;
+        });
+        fs.mkdir("/a/b", true).unwrap();
+        fs.create("/12345678901", false).unwrap();
+        assert_name_too_long(fs.mkdir("/a/b/c", true).unwrap_err());
+        assert_name_too_long(fs.create("/x/y/z", true).unwrap_err());
+        assert_name_too_long(fs.create("/éééééé", false).unwrap_err());
+        assert_name_too_long(fs.mkdir("/123456789012", false).unwrap_err());
+        assert!(!fs.exists("/x").unwrap());
+    }
+
+    #[test]
+    fn namespace_writes_reject_new_overlong_names_without_blocking_legacy_cleanup() {
+        let fs = test_fs("component-limits");
+        let allowed = format!("/{}a", "é".repeat(127));
+        let overlong = format!("/{}", "é".repeat(128));
+        fs.create(allowed.as_str(), false).unwrap();
+        for recursive in [
+            format!("/pending-dir{overlong}/leaf"),
+            format!("/pending-dir{overlong}"),
+        ] {
+            assert_name_too_long(fs.mkdir(&recursive, true).unwrap_err());
+            assert!(!fs.exists("/pending-dir").unwrap());
+        }
+        let recursive = format!("/pending-file{overlong}/leaf");
+        assert_name_too_long(fs.create(&recursive, true).unwrap_err());
+        assert!(!fs.exists("/pending-file").unwrap());
+        assert_name_too_long(
+            fs.rename(&allowed, &overlong, RenameFlags::empty())
+                .unwrap_err(),
+        );
+        assert_name_too_long(fs.link(&allowed, &overlong).unwrap_err());
+        assert_name_too_long(
+            fs.symlink(allowed.as_str(), overlong.as_str(), false, 0o777)
+                .unwrap_err(),
+        );
+        assert!(!fs.exists(&overlong).unwrap());
+        assert!(fs.exists(&allowed).unwrap());
+        // Simulate metadata written before the namespace limit was introduced.
+        {
+            let mut dir = fs.fs_dir.write();
+            let inp = InodePath::resolve(dir.root_ptr(), &overlong, &dir.store).unwrap();
+            dir.mkdir(inp, MkdirOpts::with_create(false)).unwrap();
+        }
+        fs.file_status(&overlong).unwrap();
+        fs.create(format!("{overlong}/child"), false).unwrap();
+        fs.rename(overlong.as_str(), "/recovered", RenameFlags::empty())
+            .unwrap();
+        fs.file_status("/recovered/child").unwrap();
+        fs.delete("/recovered", true).unwrap();
     }
 
     /// `max_block_size` defaults to 100 GiB, wider than the `u32` an inode holds

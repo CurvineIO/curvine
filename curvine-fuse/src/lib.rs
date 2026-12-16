@@ -254,7 +254,7 @@ pub fn fuse_init_flag_names(flags: u32) -> Vec<String> {
 /// Minimum FUSE ABI the daemon accepts and advertises.
 pub const FUSE_MIN_ABI: (u32, u32) = (FUSE_KERNEL_VERSION, FUSE_KERNEL_MINOR_VERSION);
 
-pub const FUSE_MAX_NAME_LENGTH: usize = 255;
+pub const FUSE_MAX_NAME_LENGTH: usize = curvine_model::MAX_NAME_LENGTH;
 
 /// Placeholder for the statfs `files`/`ffree` counts (total/free inodes) when the count is unknown
 /// — Curvine's distributed backend keeps no global inode statistics.
