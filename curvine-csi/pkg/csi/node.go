@@ -198,6 +198,13 @@ func (n *nodeService) NodeStageVolume(ctx context.Context, request *csi.NodeStag
 		return nil, status.Errorf(codes.Unavailable, "Failed to start FUSE process: %v", err)
 	}
 
+	// Register the Stage-to-Unstage reference before any later Stage step can
+	// fail, so a static PV with an opaque handle remains discoverable for cleanup.
+	if err := n.mountState.AddStageVolume(mntPath, clusterID, volumeID); err != nil {
+		klog.Errorf("RequestID: %s, Failed to record stage volume reference: %v", requestID, err)
+		return nil, status.Errorf(codes.Unavailable, "Failed to record stage volume reference: %v", err)
+	}
+
 	// Create staging directory
 	stagingPath := request.GetStagingTargetPath()
 	if err := os.MkdirAll(stagingPath, 0750); err != nil {
@@ -220,19 +227,21 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 		return nil, status.Error(codes.InvalidArgument, "Volume ID not provided")
 	}
 
-	// Try to parse VolumeHandle to get cluster-id and fs-path
-	components, parseErr := ParseVolumeHandle(volumeID)
-	if parseErr != nil {
-		// Non-structured volumeHandle: cannot determine which mount owns it.
-		klog.Warningf("RequestID: %s, Failed to parse volumeHandle, cannot determine cluster-id: %v", requestID, parseErr)
-		return &csi.NodeUnstageVolumeResponse{}, nil
-	}
-
-	// Locate this volume's mount precisely. A cluster can have several mounts
-	// (different fs-path or FUSE parameters); picking the first by cluster-id
+	// Locate this volume's mount precisely before consulting the handle format.
+	// Static PVs use opaque handles, and a registered stage/publish reference is
+	// the authoritative ownership record. A cluster can also have several mounts
+	// (different fs-path or FUSE parameters), so picking the first by cluster-id
 	// can select another mount and leave this volume's FUSE and state behind.
 	mountInfo, exists := n.mountState.FindMountForVolume(volumeID)
+	var components *VolumeHandleComponents
 	if !exists {
+		var parseErr error
+		components, parseErr = ParseVolumeHandle(volumeID)
+		if parseErr != nil {
+			// Non-structured volumeHandle with no registered mount: nothing to clean.
+			klog.Warningf("RequestID: %s, Failed to parse volumeHandle and volume is not registered: %v", requestID, parseErr)
+			return &csi.NodeUnstageVolumeResponse{}, nil
+		}
 		matches := n.mountState.FindMountsByClusterIDAndFSPath(components.ClusterID, components.FSPath)
 		if len(matches) == 1 {
 			mountInfo, exists = matches[0], true
@@ -243,13 +252,17 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 		}
 	}
 	if !exists {
+		clusterID := ""
+		if components != nil {
+			clusterID = components.ClusterID
+		}
 		klog.Warningf("RequestID: %s, Mount info not found for volume %s (cluster-id %s), skipping cleanup",
-			requestID, volumeID, components.ClusterID)
+			requestID, volumeID, clusterID)
 		return &csi.NodeUnstageVolumeResponse{}, nil
 	}
 	mntPath := mountInfo.MntPath
 	clusterID := mountInfo.ClusterID
-	if clusterID == "" {
+	if clusterID == "" && components != nil {
 		clusterID = components.ClusterID
 	}
 	if mntPath == "" {
@@ -264,8 +277,8 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 
 	// Check reference count
 	mountInfo, exists = n.mountState.GetMount(mntPath, clusterID)
-	if exists && mountInfo.RefCount == 0 {
-		// No more volumes using this mount, stop FUSE process
+	if exists && mountInfo.RefCount == 0 && len(mountInfo.StageVolumes) == 0 {
+		// No more published or staged volumes use this mount; stop FUSE process.
 		klog.Infof("RequestID: %s, No more volumes using mount point %s@%s, stopping FUSE process",
 			requestID, mntPath, clusterID)
 		if err := n.fuseManager.StopFuseProcess(mntPath, clusterID); err != nil {

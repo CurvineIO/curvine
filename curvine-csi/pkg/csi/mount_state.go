@@ -38,6 +38,9 @@ type MountInfo struct {
 	FusePID     int      `json:"fuse-pid"`
 	RefCount    int      `json:"ref-count"`
 	Volumes     []string `json:"volumes"`
+	// StageVolumes keeps Stage-to-Unstage references until Publish promotes
+	// them into Volumes. Existing ref-count/volumes fields stay published-only.
+	StageVolumes []string `json:"staged-volumes,omitempty"`
 }
 
 // MountState manages mount point state persisted in Kubernetes Secret
@@ -181,6 +184,11 @@ func (ms *MountState) FindMountForVolume(volumeID string) (*MountInfo, bool) {
 				return copyMountInfo(mount), true
 			}
 		}
+		for _, v := range mount.StageVolumes {
+			if v == volumeID {
+				return copyMountInfo(mount), true
+			}
+		}
 	}
 	return nil, false
 }
@@ -205,6 +213,9 @@ func copyMountInfo(mount *MountInfo) *MountInfo {
 	mountCopy := *mount
 	if mount.Volumes != nil {
 		mountCopy.Volumes = append([]string(nil), mount.Volumes...)
+	}
+	if mount.StageVolumes != nil {
+		mountCopy.StageVolumes = append([]string(nil), mount.StageVolumes...)
 	}
 	return &mountCopy
 }
@@ -328,7 +339,27 @@ func (ms *MountState) DecrementRefCount(mntPath, clusterID string) error {
 	return ms.saveToSecret()
 }
 
-// AddVolume adds a volume to a mount's volume list
+// AddStageVolume records a Stage-to-Unstage reference without changing the
+// published ref-count/volumes projection.
+func (ms *MountState) AddStageVolume(mntPath, clusterID, volumeID string) error {
+	ms.mutex.Lock()
+	key := getMountKey(mntPath, clusterID)
+	mount, exists := ms.mounts[key]
+	if !exists {
+		ms.mutex.Unlock()
+		return fmt.Errorf("mount not found: %s", key)
+	}
+	if containsVolume(mount.Volumes, volumeID) || containsVolume(mount.StageVolumes, volumeID) {
+		ms.mutex.Unlock()
+		return nil
+	}
+	mount.StageVolumes = append(mount.StageVolumes, volumeID)
+	ms.mutex.Unlock()
+
+	return ms.saveToSecret()
+}
+
+// AddVolume promotes a staged reference into the published volume list.
 func (ms *MountState) AddVolume(mntPath, clusterID, volumeID string) error {
 	ms.mutex.Lock()
 	key := getMountKey(mntPath, clusterID)
@@ -338,20 +369,51 @@ func (ms *MountState) AddVolume(mntPath, clusterID, volumeID string) error {
 		return fmt.Errorf("mount not found: %s", key)
 	}
 
-	// Check if volume already exists
-	for _, v := range mount.Volumes {
-		if v == volumeID {
-			ms.mutex.Unlock()
-			return nil // Already exists
-		}
+	changed := false
+	if !containsVolume(mount.Volumes, volumeID) {
+		mount.Volumes = append(mount.Volumes, volumeID)
+		mount.RefCount++
+		changed = true
 	}
-
-	mount.Volumes = append(mount.Volumes, volumeID)
-	mount.RefCount++
+	if filtered, removed := removeVolume(mount.StageVolumes, volumeID); removed {
+		mount.StageVolumes = filtered
+		changed = true
+	}
 	ms.mutex.Unlock()
 
+	if !changed {
+		return nil
+	}
 	// Save to secret without holding the lock to avoid blocking
 	return ms.saveToSecret()
+}
+
+func containsVolume(volumes []string, volumeID string) bool {
+	for _, v := range volumes {
+		if v == volumeID {
+			return true
+		}
+	}
+	return false
+}
+
+func removeVolume(volumes []string, volumeID string) ([]string, bool) {
+	filtered := make([]string, 0, len(volumes))
+	removed := false
+	for _, v := range volumes {
+		if v == volumeID {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, v)
+	}
+	if !removed {
+		return volumes, false
+	}
+	if len(filtered) == 0 {
+		return nil, true
+	}
+	return filtered, true
 }
 
 // RemoveVolume removes a volume from a mount's volume list
@@ -368,21 +430,15 @@ func (ms *MountState) RemoveVolume(mntPath, clusterID, volumeID string) error {
 	// volume was actually present, otherwise a repeated (idempotent)
 	// NodeUnpublish/NodeUnstage call would keep decrementing the shared
 	// mount's refcount and could stop a FUSE mount still in use.
-	newVolumes := make([]string, 0, len(mount.Volumes))
-	removed := false
-	for _, v := range mount.Volumes {
-		if v == volumeID {
-			removed = true
-			continue
-		}
-		newVolumes = append(newVolumes, v)
-	}
-	if !removed {
+	newVolumes, removedPublished := removeVolume(mount.Volumes, volumeID)
+	newStaged, removedStaged := removeVolume(mount.StageVolumes, volumeID)
+	if !removedPublished && !removedStaged {
 		ms.mutex.Unlock()
 		return nil
 	}
 
 	mount.Volumes = newVolumes
+	mount.StageVolumes = newStaged
 	mount.RefCount = len(newVolumes)
 	ms.mutex.Unlock()
 

@@ -496,11 +496,10 @@ func TestEmbeddedNodeRequestValidationMatrix(t *testing.T) {
 	}
 }
 
-// TestEmbeddedStaticPVUnstageSkipsCleanupCharacterization pins the present P1-5
-// behavior: an unstructured (static PV) handle returns success before looking
-// up or cleaning the registered mount. EXP-001 must update this test to require
-// cleanup instead of preserving this outcome.
-func TestEmbeddedStaticPVUnstageSkipsCleanupCharacterization(t *testing.T) {
+// TestEmbeddedStaticPVUnstageCleansRegisteredMount verifies that an
+// unstructured static handle is located by exact reference and cleaned even
+// when ParseVolumeHandle cannot decode it.
+func TestEmbeddedStaticPVUnstageCleansRegisteredMount(t *testing.T) {
 	ctx := context.Background()
 	ms := newTestMountState(t)
 	mnt := "/mnt/static"
@@ -516,26 +515,32 @@ func TestEmbeddedStaticPVUnstageSkipsCleanupCharacterization(t *testing.T) {
 		ClusterID: "cluster-static",
 		PID:       11,
 	}
+	var unmounted []string
+	fm.lazyUnmount = func(path string) error {
+		unmounted = append(unmounted, path)
+		return nil
+	}
 	n := &nodeService{mountState: ms, fuseManager: fm}
 
 	resp, err := n.NodeUnstageVolume(ctx, &csipb.NodeUnstageVolumeRequest{VolumeId: "legacy-static-pv"})
 	if err != nil || resp == nil {
 		t.Fatalf("NodeUnstageVolume = (%v, %v), want success response", resp, err)
 	}
-	mount, ok := ms.GetMount(mnt, "cluster-static")
-	if !ok || mount.RefCount != 1 || len(mount.Volumes) != 1 || mount.Volumes[0] != "legacy-static-pv" {
-		t.Fatalf("expected current P1-5 leftover mount, got %+v (ok=%v)", mount, ok)
+	if mount, ok := ms.GetMount(mnt, "cluster-static"); ok {
+		t.Fatalf("static PV unstage left mount state: %+v", mount)
 	}
-	if _, ok := fm.processes[getProcessKey(mnt, "cluster-static")]; !ok {
-		t.Fatal("expected current P1-5 leftover FUSE process entry")
+	if _, ok := fm.processes[getProcessKey(mnt, "cluster-static")]; ok {
+		t.Fatal("static PV unstage left FUSE process entry")
+	}
+	if !reflect.DeepEqual(unmounted, []string{mnt}) {
+		t.Fatalf("unmounted = %v, want [%s]", unmounted, mnt)
 	}
 }
 
-// TestEmbeddedStageDoesNotRegisterVolumeReferenceCharacterization pins the
-// present lifecycle shape: NodeStageVolume starts FUSE and persists a mount
-// entry with ref-count 0 and no volumes; the reference is only added during
-// NodePublishVolume. EXP-001 may intentionally change this behavior.
-func TestEmbeddedStageDoesNotRegisterVolumeReferenceCharacterization(t *testing.T) {
+// TestEmbeddedStageRegistersStageReferenceWithoutChangingPublishedFields pins
+// the stage lifecycle shape: Stage records an internal stage reference that
+// makes stage-only cleanup possible, while ref-count/volumes remain published-only.
+func TestEmbeddedStageRegistersStageReferenceWithoutChangingPublishedFields(t *testing.T) {
 	ctx := context.Background()
 	base := filepath.Join(t.TempDir(), "csi")
 	t.Setenv(EnvFuseStagingBaseDir, base)
@@ -575,6 +580,12 @@ func TestEmbeddedStageDoesNotRegisterVolumeReferenceCharacterization(t *testing.
 		t.Fatalf("persisted mount = %+v, want PID=123 with fs/master fields", mount)
 	}
 	if mount.RefCount != 0 || len(mount.Volumes) != 0 {
-		t.Fatalf("stage-only mount = %+v, want RefCount=0 and no volumes", mount)
+		t.Fatalf("stage-only mount = %+v, want published RefCount=0 and no volumes", mount)
+	}
+	if !reflect.DeepEqual(mount.StageVolumes, []string{volumeID}) {
+		t.Fatalf("stage-only mount StageVolumes = %v, want [%s]", mount.StageVolumes, volumeID)
+	}
+	if found, ok := ms.FindMountForVolume(volumeID); !ok || found.MntPath != mnt {
+		t.Fatalf("FindMountForVolume = %+v ok=%v, want %s", found, ok, mnt)
 	}
 }
