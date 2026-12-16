@@ -193,6 +193,8 @@ log = { level = "info", log_dir = "logs", file_name = "master.log" }
 # max_subcompactions = 2
 # compression_type = "lz4"
 # max_bytes_for_level_base = "2GB"
+# Enabling RocksDB statistics adds significant read/write overhead, so keep it
+# off unless you are diagnosing RocksDB performance.
 # enable_statistics = false
 
 # Optional standalone stateless metadata service. Disabled by default; start it
