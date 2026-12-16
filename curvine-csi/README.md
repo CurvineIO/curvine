@@ -112,7 +112,7 @@ kubectl apply -f curvine-csi/deploy/serviceaccount.yaml
 kubectl apply -f curvine-csi/deploy/clusterrole.yaml
 kubectl apply -f curvine-csi/deploy/clusterrolebinding.yaml
 kubectl apply -f curvine-csi/deploy/csidriver.yaml
-kubectl apply -f curvine-csi/deploy/deployment.yaml   # controller: CSI plugin, csi-provisioner, csi-attacher
+kubectl apply -f curvine-csi/deploy/deployment.yaml   # controller: CSI plugin, csi-provisioner, liveness-probe
 kubectl apply -f curvine-csi/deploy/daemonset.yaml    # node plugin, plus the ClusterRole and binding for mount pods
 ```
 
