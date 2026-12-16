@@ -32,8 +32,9 @@ fn master_path_limits_round_trip_over_rpc() -> FsResult<()> {
     let fs = testing.get_fs(Some(rt.clone()), None)?;
 
     rt.block_on(async move {
+        let long_component = Path::from_str(format!("/{}", "é".repeat(128)))?;
+        assert!(fs.mkdir(&long_component, true).await?);
         for path in [
-            format!("/{}", "é".repeat(128)),
             format!("/{}/{}", "a".repeat(150), "b".repeat(149)),
             "/a/b/c".to_string(),
         ] {

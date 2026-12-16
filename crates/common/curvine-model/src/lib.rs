@@ -14,9 +14,6 @@
 
 pub use curvine_error::{FsError, FsResult, MAX_FILE_BLOCKS, MAX_FILE_SIZE};
 
-/// Maximum byte length of a new Curvine namespace component.
-pub const MAX_NAME_LENGTH: usize = 255;
-
 pub const UFS_INODE_ID: i64 = 0;
 pub const DEFAULT_FILE_SYSTEM_MODE: u32 = 0o777;
 

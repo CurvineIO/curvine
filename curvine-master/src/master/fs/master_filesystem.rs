@@ -547,7 +547,7 @@ impl MasterFilesystem {
             return err_ext!(FsError::file_exists(inp.path()));
         }
 
-        self.check_new_path(&inp)?;
+        self.check_path_length(inp.canonical_path())?;
 
         // Check whether the directory can be created recursively.
         if !opts.create_parent {
@@ -884,9 +884,6 @@ impl MasterFilesystem {
         // shares while its UFS path still names the old objects.
         let effective_dst = fs_dir.restore_dst(path.as_ref(), dst)?;
         self.check_path_length(&effective_dst)?;
-        if let Some((_, name)) = effective_dst.rsplit_once(PATH_SEPARATOR) {
-            Self::check_name_length(name)?;
-        }
         let (canonical_dst, _) = self.canonical_for(&effective_dst)?;
         self.reject_bind_source_mutation(&canonical_dst)?;
         let restored = fs_dir.restore_trash(path.as_ref(), dst, overwrite)?;
@@ -1129,10 +1126,9 @@ impl MasterFilesystem {
         }
 
         // Exchange reuses both existing names; a normal rename writes the
-        // destination name. Never validate the source name against new limits.
+        // destination path.
         if !flags.exchange_mode() {
             self.check_path_length(dst_canonical)?;
-            Self::check_name_length(dst_inp.name())?;
         }
         if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
             let mut worker_manager = self.worker_manager.write();
@@ -1354,7 +1350,7 @@ impl MasterFilesystem {
 
         let last_inode = inp.get_last_inode();
         if last_inode.is_none() {
-            self.check_new_path(&inp)?;
+            self.check_path_length(inp.canonical_path())?;
         }
         if let Some(inode) = &last_inode {
             if inode.is_dir() {
@@ -1903,27 +1899,6 @@ impl MasterFilesystem {
             )));
         }
 
-        Ok(())
-    }
-
-    fn check_name_length(name: &str) -> FsResult<()> {
-        let limit = curvine_model::MAX_NAME_LENGTH;
-        if name.len() > limit {
-            return Err(FsError::name_too_long(format!(
-                "path component is {} bytes, limit {limit}",
-                name.len()
-            )));
-        }
-        Ok(())
-    }
-
-    fn check_new_path(&self, path: &InodePath) -> FsResult<()> {
-        self.check_path_length(path.canonical_path())?;
-        // Validate the entire missing suffix before a recursive create writes
-        // any parent directories. Existing legacy components remain usable.
-        for name in &path.get_components()[path.existing_len()..] {
-            Self::check_name_length(name)?;
-        }
         Ok(())
     }
 
@@ -4472,7 +4447,6 @@ impl MasterFilesystem {
         let link = self.resolve_path(&fs_dir, link.as_ref())?;
         Self::check_not_reserved_path(link.path())?;
         self.check_path_length(link.canonical_path())?;
-        Self::check_name_length(link.name())?;
         fs_dir.symlink(target, link, force, mode, owner, group)
     }
 
@@ -4500,7 +4474,7 @@ impl MasterFilesystem {
                 dst_path.path()
             )));
         }
-        self.check_new_path(&dst_path)?;
+        self.check_path_length(dst_path.canonical_path())?;
         fs_dir.link(src_path, dst_path)
     }
 
@@ -4946,47 +4920,23 @@ mod tests {
     }
 
     #[test]
-    fn namespace_writes_reject_new_overlong_names_without_blocking_legacy_cleanup() {
+    fn namespace_allows_components_over_fuse_name_max() {
         let fs = test_fs("component-limits");
-        let allowed = format!("/{}a", "é".repeat(127));
-        let overlong = format!("/{}", "é".repeat(128));
-        fs.create(allowed.as_str(), false).unwrap();
-        for recursive in [
-            format!("/pending-dir{overlong}/leaf"),
-            format!("/pending-dir{overlong}"),
-        ] {
-            assert_name_too_long(fs.mkdir(&recursive, true).unwrap_err());
-            assert!(!fs.exists("/pending-dir").unwrap());
-        }
-        let recursive = format!("/pending-file{overlong}/leaf");
-        assert_name_too_long(fs.create(&recursive, true).unwrap_err());
-        assert!(!fs.exists("/pending-file").unwrap());
-        assert_name_too_long(
-            fs.rename(&allowed, &overlong, RenameFlags::empty())
-                .unwrap_err(),
-        );
-        assert_name_too_long(fs.link(&allowed, &overlong).unwrap_err());
-        let nested = format!("{overlong}/leaf");
-        assert_name_too_long(fs.link(&allowed, &nested).unwrap_err());
-        assert!(!fs.exists(&overlong).unwrap());
-        assert_name_too_long(
-            fs.symlink(allowed.as_str(), overlong.as_str(), false, 0o777)
-                .unwrap_err(),
-        );
-        assert!(!fs.exists(&overlong).unwrap());
-        assert!(fs.exists(&allowed).unwrap());
-        // Simulate metadata written before the namespace limit was introduced.
-        {
-            let mut dir = fs.fs_dir.write();
-            let inp = InodePath::resolve(dir.root_ptr(), &overlong, &dir.store).unwrap();
-            dir.mkdir(inp, MkdirOpts::with_create(false)).unwrap();
-        }
-        fs.file_status(&overlong).unwrap();
-        fs.create(format!("{overlong}/child"), false).unwrap();
-        fs.rename(overlong.as_str(), "/recovered", RenameFlags::empty())
-            .unwrap();
-        fs.file_status("/recovered/child").unwrap();
-        fs.delete("/recovered", true).unwrap();
+        let long_name = "é".repeat(128);
+        let file = format!("/file{long_name}");
+        let renamed = format!("/renamed{long_name}");
+        let dir = format!("/dir{long_name}");
+        let symlink = format!("/symlink{long_name}");
+
+        fs.create(&file, false).unwrap();
+        fs.mkdir(&dir, false).unwrap();
+        fs.link(&file, &format!("{dir}/leaf")).unwrap();
+        fs.rename(&file, &renamed, RenameFlags::empty()).unwrap();
+        fs.symlink(&renamed, &symlink, false, 0o777).unwrap();
+
+        fs.file_status(&renamed).unwrap();
+        fs.file_status(format!("{dir}/leaf")).unwrap();
+        fs.file_status(&symlink).unwrap();
     }
 
     /// `max_block_size` defaults to 100 GiB, wider than the `u32` an inode holds
