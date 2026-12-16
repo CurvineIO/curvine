@@ -4500,8 +4500,7 @@ impl MasterFilesystem {
                 dst_path.path()
             )));
         }
-        self.check_path_length(dst_path.canonical_path())?;
-        Self::check_name_length(dst_path.name())?;
+        self.check_new_path(&dst_path)?;
         fs_dir.link(src_path, dst_path)
     }
 
@@ -4967,6 +4966,9 @@ mod tests {
                 .unwrap_err(),
         );
         assert_name_too_long(fs.link(&allowed, &overlong).unwrap_err());
+        let nested = format!("{overlong}/leaf");
+        assert_name_too_long(fs.link(&allowed, &nested).unwrap_err());
+        assert!(!fs.exists(&overlong).unwrap());
         assert_name_too_long(
             fs.symlink(allowed.as_str(), overlong.as_str(), false, 0o777)
                 .unwrap_err(),
