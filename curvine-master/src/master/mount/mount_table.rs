@@ -85,8 +85,10 @@ impl MountTableInner {
     }
 
     /// True when `path` is an ancestor of (or equal to) a bind view source
-    /// root. Roots are sorted, so every root under `path` forms one contiguous
-    /// range and the first candidate decides the answer.
+    /// root. An exact hit covers the source root itself; otherwise every
+    /// string that starts with `path` sorts right after it, so scanning that
+    /// contiguous run is enough. A sibling such as `/data/ds-old` can precede
+    /// a root at `/data/ds/child`, so the first candidate alone is not enough.
     fn path_may_touch_bind_source(&self, path: &str) -> bool {
         if !Self::is_plain_cv_path(path) {
             return true;
@@ -94,10 +96,13 @@ impl MountTableInner {
         if self.bind_view_source_roots.is_empty() {
             return false;
         }
+        if self.bind_view_source_roots.contains(path) {
+            return true;
+        }
         self.bind_view_source_roots
-            .range::<str, _>((Bound::Included(path), Bound::Unbounded))
-            .next()
-            .is_some_and(|root| Self::is_component_prefix(path, root))
+            .range::<str, _>((Bound::Excluded(path), Bound::Unbounded))
+            .take_while(|root| root.starts_with(path))
+            .any(|root| Self::is_component_prefix(path, root))
     }
 
     fn refresh_path_indexes(&mut self) {

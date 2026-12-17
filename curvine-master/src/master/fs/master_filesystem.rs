@@ -11456,6 +11456,63 @@ mod tests {
     }
 
     #[test]
+    fn bind_source_guard_sees_descendant_behind_sibling_root() {
+        let fs = test_fs("bind-source-sibling");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-sib-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        fs.mkdir("/data/ds", true).unwrap();
+        fs.mkdir("/data/ds/child", true).unwrap();
+        fs.mkdir("/data/ds-old", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        // `/data/ds-old` sorts before `/data/ds/child`, so the first root at or
+        // after `/data/ds` is the sibling and hides the descendant root.
+        mount_manager
+            .bind_mount("/view-old", source_id, "ds-old", &view_opts)
+            .unwrap();
+        mount_manager
+            .bind_mount("/view-child", source_id, "ds/child", &view_opts)
+            .unwrap();
+
+        let err = fs.delete("/data/ds", true).unwrap_err();
+        assert!(err.to_string().contains("bind view /view-child"), "{err}");
+        assert!(fs.exists("/data/ds").unwrap());
+        let err = fs
+            .rename("/data/ds", "/data/ds2", RenameFlags::empty())
+            .unwrap_err();
+        assert!(err.to_string().contains("bind view /view-child"), "{err}");
+        let err = fs.delete("/data/ds-old", true).unwrap_err();
+        assert!(err.to_string().contains("bind view /view-old"), "{err}");
+
+        mount_manager.umount("/view-old").unwrap();
+        mount_manager.umount("/view-child").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
     fn trash_restore_cannot_replace_a_bind_source_root() {
         let fs = test_fs_with_trash("bind-trash-source");
         let mount_manager = crate::master::mount::MountManager::new(fs.clone());
