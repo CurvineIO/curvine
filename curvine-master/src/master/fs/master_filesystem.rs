@@ -547,6 +547,8 @@ impl MasterFilesystem {
             return err_ext!(FsError::file_exists(inp.path()));
         }
 
+        self.check_path_length(inp.canonical_path())?;
+
         // Check whether the directory can be created recursively.
         if !opts.create_parent {
             Self::check_parent(&inp)?;
@@ -881,6 +883,7 @@ impl MasterFilesystem {
         // subdirectory view's source root would replace the inode the view
         // shares while its UFS path still names the old objects.
         let effective_dst = fs_dir.restore_dst(path.as_ref(), dst)?;
+        self.check_path_length(&effective_dst)?;
         let (canonical_dst, _) = self.canonical_for(&effective_dst)?;
         self.reject_bind_source_mutation(&canonical_dst)?;
         let restored = fs_dir.restore_trash(path.as_ref(), dst, overwrite)?;
@@ -1122,6 +1125,11 @@ impl MasterFilesystem {
             }
         }
 
+        // Exchange reuses both existing names; a normal rename writes the
+        // destination path.
+        if !flags.exchange_mode() {
+            self.check_path_length(dst_canonical)?;
+        }
         if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
             let mut worker_manager = self.worker_manager.write();
             worker_manager.remove_blocks(&del_res);
@@ -1309,8 +1317,6 @@ impl MasterFilesystem {
         }
         let path = path.as_ref();
 
-        // Check the path length
-        self.check_path_length(path)?;
         self.check_mount_write(path)?;
 
         if opts.replicas < self.conf.min_replication || opts.replicas >= self.conf.max_replication {
@@ -1343,6 +1349,9 @@ impl MasterFilesystem {
         Self::check_not_reserved_path(inp.path())?;
 
         let last_inode = inp.get_last_inode();
+        if last_inode.is_none() {
+            self.check_path_length(inp.canonical_path())?;
+        }
         if let Some(inode) = &last_inode {
             if inode.is_dir() {
                 return err_box!("{}  already exists as a dir", inp.path());
@@ -1870,20 +1879,24 @@ impl MasterFilesystem {
         InodePath::resolve_for_glob_pattern(fs_dir.root_ptr(), path, &fs_dir.store)
     }
 
-    pub fn check_path_length(&self, path: &str) -> CommonResult<()> {
+    pub fn check_path_length(&self, path: &str) -> FsResult<()> {
         if path.len() > self.conf.max_path_len {
-            return err_box!(
-                "create: Path too long, limit {} characters",
+            return Err(FsError::name_too_long(format!(
+                "path is {} bytes, limit {}",
+                path.len(),
                 self.conf.max_path_len
-            );
+            )));
         }
 
-        let depth = path.split(PATH_SEPARATOR).count();
+        let depth = path
+            .split(PATH_SEPARATOR)
+            .filter(|part| !part.is_empty())
+            .count();
         if depth > self.conf.max_path_depth {
-            return err_box!(
-                "create: Path too long, limit {} levels",
+            return Err(FsError::name_too_long(format!(
+                "path has {depth} components, limit {}",
                 self.conf.max_path_depth
-            );
+            )));
         }
 
         Ok(())
@@ -3234,7 +3247,7 @@ impl MasterFilesystem {
         for (item, exists) in checked {
             let loc = BlockLocation::new(list.worker_id, item.storage_type);
             match item.status {
-                BlockReportStatus::Finalized | BlockReportStatus::Writing => {
+                BlockReportStatus::Finalized => {
                     let state = match exists {
                         Some(v) => v,
                         None => {
@@ -3250,6 +3263,31 @@ impl MasterFilesystem {
                     wm.release_quarantine(list.worker_id, item.id);
                     match state {
                         BlockInodeState::File => batch.push((true, item.id, loc)),
+                        BlockInodeState::Missing | BlockInodeState::NotFile => {
+                            batch.push((false, item.id, loc));
+                            wm.remove_block(list.worker_id, item.id);
+                        }
+                    }
+                }
+                // An unfinalized Writing replica must not be registered as a
+                // readable block location: a replica evicted mid-write on a
+                // degraded pipeline stays in Writing on its worker, and a later
+                // full block report would otherwise re-advertise that partial
+                // replica alongside committed survivors.
+                BlockReportStatus::Writing => {
+                    let state = match exists {
+                        Some(v) => v,
+                        None => {
+                            warn!(
+                                "block_report invariant violated: missing inode state for block {}",
+                                item.id
+                            );
+                            continue;
+                        }
+                    };
+
+                    match state {
+                        BlockInodeState::File => {}
                         BlockInodeState::Missing | BlockInodeState::NotFile => {
                             batch.push((false, item.id, loc));
                             wm.remove_block(list.worker_id, item.id);
@@ -3571,6 +3609,7 @@ impl MasterFilesystem {
                     clear_deferred.push(item.id);
                 }
                 BlockReportStatus::Finalized | BlockReportStatus::Writing => {
+                    let is_finalized = item.status == BlockReportStatus::Finalized;
                     let inode_state = match self.block_inode_state(item.id) {
                         Ok(state) => state,
                         Err(error) => {
@@ -3589,18 +3628,23 @@ impl MasterFilesystem {
                     };
                     match inode_state {
                         BlockInodeState::File => {
-                            batch.push((true, item.id, location));
+                            if is_finalized {
+                                batch.push((true, item.id, location));
+                            }
                             clear_deferred.push(item.id);
                         }
                         BlockInodeState::Missing | BlockInodeState::NotFile => {
-                            deferred_reports.push(DeferredBlockReport {
-                                worker_id,
-                                block_id: item.id,
-                                storage_type: item.storage_type,
-                                remove_if_missing: full_report
-                                    || item.status == BlockReportStatus::Finalized,
-                                leader_contact_sequence: observed_contact_sequence,
-                            });
+                            let remove_if_missing = full_report || is_finalized;
+                            if is_finalized || remove_if_missing {
+                                deferred_reports.push(DeferredBlockReport {
+                                    worker_id,
+                                    block_id: item.id,
+                                    storage_type: item.storage_type,
+                                    add_if_file: is_finalized,
+                                    remove_if_missing,
+                                    leader_contact_sequence: observed_contact_sequence,
+                                });
+                            }
                         }
                     }
                 }
@@ -3791,11 +3835,13 @@ impl MasterFilesystem {
                 }
                 match fs_dir.block_inode_state(report.block_id)? {
                     BlockInodeState::File => {
-                        batch.push((
-                            true,
-                            report.block_id,
-                            BlockLocation::new(report.worker_id, report.storage_type),
-                        ));
+                        if report.add_if_file {
+                            batch.push((
+                                true,
+                                report.block_id,
+                                BlockLocation::new(report.worker_id, report.storage_type),
+                            ));
+                        }
                         resolved_chunk.push((report.worker_id, report.block_id));
                     }
                     BlockInodeState::Missing | BlockInodeState::NotFile => {
@@ -4400,6 +4446,7 @@ impl MasterFilesystem {
         let target = target.as_ref().to_string();
         let link = self.resolve_path(&fs_dir, link.as_ref())?;
         Self::check_not_reserved_path(link.path())?;
+        self.check_path_length(link.canonical_path())?;
         fs_dir.symlink(target, link, force, mode, owner, group)
     }
 
@@ -4427,6 +4474,7 @@ impl MasterFilesystem {
                 dst_path.path()
             )));
         }
+        self.check_path_length(dst_path.canonical_path())?;
         fs_dir.link(src_path, dst_path)
     }
 
@@ -4850,6 +4898,45 @@ mod tests {
         ));
         adjust(&mut conf);
         JournalSystem::fs_only_for_test(&conf).unwrap()
+    }
+
+    fn assert_name_too_long(err: FsError) {
+        assert!(matches!(err, FsError::NameTooLong(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn namespace_writes_enforce_path_byte_and_depth_limits() {
+        let fs = test_fs_with_conf("path-limits", |conf| {
+            conf.master.max_path_len = 12;
+            conf.master.max_path_depth = 2;
+        });
+        fs.mkdir("/a/b", true).unwrap();
+        fs.create("/12345678901", false).unwrap();
+        assert_name_too_long(fs.mkdir("/a/b/c", true).unwrap_err());
+        assert_name_too_long(fs.create("/x/y/z", true).unwrap_err());
+        assert_name_too_long(fs.create("/éééééé", false).unwrap_err());
+        assert_name_too_long(fs.mkdir("/123456789012", false).unwrap_err());
+        assert!(!fs.exists("/x").unwrap());
+    }
+
+    #[test]
+    fn namespace_allows_components_over_fuse_name_max() {
+        let fs = test_fs("component-limits");
+        let long_name = "é".repeat(128);
+        let file = format!("/file{long_name}");
+        let renamed = format!("/renamed{long_name}");
+        let dir = format!("/dir{long_name}");
+        let symlink = format!("/symlink{long_name}");
+
+        fs.create(&file, false).unwrap();
+        fs.mkdir(&dir, false).unwrap();
+        fs.link(&file, &format!("{dir}/leaf")).unwrap();
+        fs.rename(&file, &renamed, RenameFlags::empty()).unwrap();
+        fs.symlink(&renamed, &symlink, false, 0o777).unwrap();
+
+        fs.file_status(&renamed).unwrap();
+        fs.file_status(format!("{dir}/leaf")).unwrap();
+        fs.file_status(&symlink).unwrap();
     }
 
     /// `max_block_size` defaults to 100 GiB, wider than the `u32` an inode holds
@@ -5521,6 +5608,7 @@ mod tests {
             worker_id: 7,
             block_id: 1,
             storage_type: StorageType::Disk,
+            add_if_file: true,
             remove_if_missing: true,
             leader_contact_sequence: 0,
         };
@@ -10316,6 +10404,74 @@ mod tests {
             "expected floor >= {}, got {}",
             stale_inode_id,
             floor(&fs)
+        );
+    }
+
+    #[test]
+    fn full_block_report_does_not_register_evicted_writing_replica() {
+        let fs = test_fs("full-block-report-evicted-writing");
+        let file = fs.create("/degraded.bin", false).unwrap();
+        let block_id = InodeId::create_block_id(file.id, 0).unwrap();
+
+        // Worker 1 is the committed survivor; worker 2 was evicted mid-write
+        // and still holds an unfinalized Writing replica.
+        let mut w1 = WorkerInfo::default();
+        w1.address.worker_id = 1;
+        w1.address.hostname = "w1".into();
+        w1.address.ip_addr = "127.0.0.1".into();
+        w1.address.rpc_port = 9001;
+        let mut w2 = WorkerInfo::default();
+        w2.address.worker_id = 2;
+        w2.address.hostname = "w2".into();
+        w2.address.ip_addr = "127.0.0.1".into();
+        w2.address.rpc_port = 9002;
+        fs.add_test_worker(w1);
+        fs.add_test_worker(w2);
+
+        fs.block_report(
+            BlockReportList {
+                report_id: 1,
+                batch_index: None,
+                cluster_id: "curvine".into(),
+                worker_id: 1,
+                full_report: false,
+                total_len: 1,
+                blocks: vec![BlockReportInfo::new(
+                    block_id,
+                    BlockReportStatus::Finalized,
+                    StorageType::Disk,
+                    64,
+                )],
+            },
+            None,
+        )
+        .unwrap();
+
+        fs.block_report(
+            BlockReportList {
+                report_id: 2,
+                batch_index: None,
+                cluster_id: "curvine".into(),
+                worker_id: 2,
+                full_report: true,
+                total_len: 1,
+                blocks: vec![BlockReportInfo::new(
+                    block_id,
+                    BlockReportStatus::Writing,
+                    StorageType::Disk,
+                    16,
+                )],
+            },
+            None,
+        )
+        .unwrap();
+
+        let locs = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        let worker_ids: Vec<u32> = locs.iter().map(|l| l.worker_id).collect();
+        assert_eq!(
+            worker_ids,
+            vec![1],
+            "evicted Writing replica must not be re-advertised by full block report"
         );
     }
 

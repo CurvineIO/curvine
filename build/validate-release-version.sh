@@ -177,7 +177,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo
   echo "Injection plan (dry-run, no files changed):"
   echo "  BUILD_VERSION=$RELEASE_VERSION"
-  echo "    -> binaries (curvine-sys build.rs), build-version file"
+  echo "    -> binaries (curvine_sys::version::PKG_VERSION), build-version file"
   echo "  set_workspace_version $CARGO_TOML $RELEASE_VERSION"
   echo "    -> Python SDK wheel version (maturin dynamic version)"
   if [ -n "$POM_PATH" ]; then

@@ -54,6 +54,14 @@ pub struct BlockClient {
     component_info: ComponentInfoProto,
 }
 
+impl Drop for BlockClient {
+    fn drop(&mut self) {
+        // Returning a client moves it into the pool. Only destruction ends its
+        // lifetime, including direct connections and abandoned sessions.
+        FsContext::get_metrics().block_connections.discarded.inc();
+    }
+}
+
 impl BlockClient {
     pub fn new(client: RpcClient, worker_addr: WorkerAddress, context: &FsContext) -> Self {
         Self {
@@ -76,7 +84,7 @@ impl BlockClient {
     }
 
     pub fn clear_pool(&mut self) {
-        self.pool.take();
+        self.pool = None;
     }
 
     pub fn worker_addr(&self) -> &WorkerAddress {

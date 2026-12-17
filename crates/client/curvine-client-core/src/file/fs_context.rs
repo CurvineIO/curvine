@@ -307,10 +307,13 @@ impl FsContext {
         // T10: pre-check the worker's version/protocol before opening a data
         // connection (diagnose-only; logs mismatches, never refuses).
         self.precheck_worker(addr);
+        let metrics = &Self::get_metrics().block_connections;
         let client = self
             .connector
             .create_client(&addr.inet_addr(), false)
-            .await?;
+            .await
+            .inspect_err(|_| metrics.connect_error.inc())?;
+        metrics.created.inc();
         Ok(BlockClient::new(client, addr.clone(), self))
     }
 
