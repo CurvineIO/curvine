@@ -1618,6 +1618,23 @@ impl NodeState {
             .await)
     }
 
+    /// Apply explicit times the backend mount ignored.
+    ///
+    /// An object store has no mtime, so `fuse_set_attr` returns `None` for a UFS
+    /// mount and the resolved status carries the object's LastModified. Keeping
+    /// the caller's times on the dcache status is what makes `utimensat`,
+    /// `futimens`, `rsync -a`, `rclone` and `touch -m` see the requested time
+    /// until the metadata cache expires; a later refresh or remount reports the
+    /// object's LastModified again.
+    fn apply_setattr_times(status: &mut FileStatus, opts: &SetAttrOpts) {
+        if let Some(mtime) = opts.mtime {
+            status.mtime = mtime;
+        }
+        if let Some(atime) = opts.atime {
+            status.atime = atime;
+        }
+    }
+
     pub async fn fs_set_attr(&self, ino: u64, opts: SetAttrOpts) -> FuseResult<FileStatus> {
         let mtime = opts.mtime;
         let explicit_mtime = mtime.is_some();
@@ -1638,49 +1655,66 @@ impl NodeState {
                 .with_resource_result(&ino, |writer| async move {
                     // Serialize with RELEASE cleanup. Otherwise complete can
                     // overwrite an mtime that a following utimensat just set.
-                    let status = match fs.fuse_set_attr(&writer_path, writer_opts).await? {
-                        Some(status) => status,
-                        None => match fs.get_status(&writer_path).await {
-                            Ok(status) => status,
-                            Err(e) => match (pending_status, matches!(e, FsError::FileNotFound(_)))
-                            {
-                                (Some(status), true) => status,
-                                _ => return Err(e.into()),
-                            },
-                        },
-                    };
+                    let (status, ignored) =
+                        match fs.fuse_set_attr(&writer_path, writer_opts).await? {
+                            Some(status) => (status, false),
+                            None => {
+                                let status = match fs.get_status(&writer_path).await {
+                                    Ok(status) => status,
+                                    Err(e) => match (
+                                        pending_status,
+                                        matches!(e, FsError::FileNotFound(_)),
+                                    ) {
+                                        (Some(status), true) => status,
+                                        _ => return Err(e.into()),
+                                    },
+                                };
+                                (status, true)
+                            }
+                        };
                     let receiver = writer.enqueue_mtime(mtime).await?;
-                    Ok::<_, FuseError>((status, writer, receiver))
+                    Ok::<_, FuseError>((status, ignored, writer, receiver))
                 })
                 .await?
             {
-                Some((status, writer, receiver)) => {
+                Some((mut status, ignored, writer, receiver)) => {
                     // Queue ordering is established while the writer entry is
                     // locked; wait for older backend IO after releasing it.
                     writer.wait_mtime(receiver).await?;
+                    if ignored {
+                        Self::apply_setattr_times(&mut status, &opts);
+                    }
                     status
                 }
-                None => match self.fs.fuse_set_attr(&path, opts).await? {
+                None => match self.fs.fuse_set_attr(&path, opts.clone()).await? {
                     Some(status) => status,
-                    None => match self.fs.get_status(&path).await {
+                    None => {
+                        let mut status = match self.fs.get_status(&path).await {
+                            Ok(status) => status,
+                            Err(e) => match self.pending_create_status(ino, &e).await {
+                                Some(status) => status,
+                                None => return Err(e.into()),
+                            },
+                        };
+                        Self::apply_setattr_times(&mut status, &opts);
+                        status
+                    }
+                },
+            }
+        } else {
+            match self.fs.fuse_set_attr(&path, opts.clone()).await? {
+                Some(status) => status,
+                None => {
+                    let mut status = match self.fs.get_status(&path).await {
                         Ok(status) => status,
                         Err(e) => match self.pending_create_status(ino, &e).await {
                             Some(status) => status,
                             None => return Err(e.into()),
                         },
-                    },
-                },
-            }
-        } else {
-            match self.fs.fuse_set_attr(&path, opts).await? {
-                Some(status) => status,
-                None => match self.fs.get_status(&path).await {
-                    Ok(status) => status,
-                    Err(e) => match self.pending_create_status(ino, &e).await {
-                        Some(status) => status,
-                        None => return Err(e.into()),
-                    },
-                },
+                    };
+                    Self::apply_setattr_times(&mut status, &opts);
+                    status
+                }
             }
         };
         if explicit_mtime {
@@ -3827,6 +3861,98 @@ mod test {
             assert!(state.find_writer(ino).await.is_none());
 
             let _ = std::fs::remove_file(&local_path);
+        });
+    }
+
+    /// Post-close `utimensat(path)` on an object-store mount must keep the
+    /// caller's mtime on the dcache status. The object store has no mtime and
+    /// `fuse_set_attr` ignores the request, so resolving the backend
+    /// LastModified used to replace the explicit time immediately.
+    #[test]
+    fn post_close_explicit_mtime_is_kept_on_the_dcache_status() {
+        use curvine_model::{AccessMode, MountInfo, SetAttrOpts, WriteType};
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let dir = std::env::temp_dir().join(format!(
+                "curvine-utime-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let ufs_file = dir.join("existing.bin");
+            std::fs::write(&ufs_file, b"abcdef").unwrap();
+
+            let mut conf = ClusterConf::default();
+            conf.fuse.enable_meta_cache = Some(true);
+            conf.fuse.metrics_enabled = false;
+            conf.client.master_addrs = vec![InetAddr::new("127.0.0.1", 1)];
+            conf.client.conn_timeout_ms = 100;
+            conf.client.rpc_timeout_ms = 100;
+            conf.client.conn_retry_max_duration_ms = 100;
+            conf.client.rpc_retry_max_duration_ms = 100;
+            let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+            fs.insert_mount_for_test(MountInfo {
+                mount_id: 1,
+                cv_path: "/mnt".to_string(),
+                ufs_path: format!("file://{}", dir.display()),
+                write_type: WriteType::CacheMode,
+                access_mode: AccessMode::ReadWrite,
+                ..Default::default()
+            })
+            .unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut dcache = state.dir_write();
+                let mut mnt_status = FileStatus::with_name(1, "mnt".to_string(), true);
+                mnt_status.mode = 0o755;
+                mnt_status.nlink = 2;
+                let mnt = dcache
+                    .lookup(FUSE_ROOT_ID, "mnt", mnt_status, true)
+                    .unwrap()
+                    .ino;
+                let mut file_status = FileStatus::with_name(2, "existing.bin".to_string(), false);
+                file_status.len = 6;
+                file_status.mode = 0o644;
+                file_status.mtime = 1_790_000_000_000;
+                dcache
+                    .lookup(mnt, "existing.bin", file_status, true)
+                    .unwrap()
+                    .ino
+            };
+
+            let requested = 1_000_000_000_000i64;
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mtime: Some(requested),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                returned.mtime, requested,
+                "setattr must return the caller's mtime on an object-store mount"
+            );
+            let cached = state
+                .get_cached_status(ino, None, false)
+                .unwrap()
+                .expect("the inode stays cached");
+            assert_eq!(cached.mtime, requested);
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(
+                stat.mtime, requested,
+                "the immediate stat must not revert to the object LastModified"
+            );
+
+            std::fs::remove_dir_all(&dir).ok();
         });
     }
 }

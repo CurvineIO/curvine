@@ -1158,9 +1158,11 @@ impl CurvineFileSystem {
             return Ok(());
         }
 
-        // An object store cannot record an mtime, so the daemon keeps it in the
-        // dcache only and a denial here buys nothing: it breaks every tool that
-        // preserves times after a copy (`cp -p`, `rsync -a`, `rclone copy`).
+        // An object store cannot record an mtime, so this mount keeps the
+        // requested time in its dcache until the metadata cache expires (a
+        // later refresh, another client or a remount reports the object's
+        // LastModified again). A denial here buys nothing and breaks every tool
+        // that preserves times after a copy (`cp -p`, `rsync -a`, `rclone copy`).
         // Write access is still required, exactly like the explicit `*_NOW`
         // form below.
         let setting_now = (valid & (FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0;
