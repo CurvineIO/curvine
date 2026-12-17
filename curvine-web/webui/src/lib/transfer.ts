@@ -62,15 +62,17 @@ export function progressPercent(
   return Math.min(100, Math.max(0, Math.floor((loaded * 100) / total)))
 }
 
-/** Why a plan had no tasks: load skips what is already cached, resync skips
- * what is already in sync. `null` when nothing was skipped. */
+/** Why a plan had no tasks: load skips what is already cached; resync skips
+ * unchanged entries and entries it must leave alone (unflushed or actively
+ * written), so its count is not an "already in sync" count. `null` when
+ * nothing was skipped. */
 export function skippedProgressLabel(job: TransferJob): string | null {
   const files = Number(job.progress.skipped_files) || 0
   if (files <= 0) {
     return null
   }
   if (job.kind === 'resync') {
-    return `${files.toLocaleString()} entries already in sync`
+    return `${files.toLocaleString()} entries skipped`
   }
   return `${files.toLocaleString()} files already cached (${formatBytes(job.progress.skipped_size)})`
 }
