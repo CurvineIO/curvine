@@ -10854,6 +10854,12 @@ mod tests {
         let view_opts = MountOptions::builder()
             .access_mode(curvine_model::AccessMode::ReadWrite)
             .build();
+        let too_long = "x".repeat(9000);
+        let err = mount_manager
+            .bind_mount("/too-long", source_id, &too_long, &view_opts)
+            .unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err}");
+
         mount_manager
             .bind_mount("/view", source_id, "", &view_opts)
             .unwrap();
@@ -10863,6 +10869,19 @@ mod tests {
         assert!(!fs.mount_table.path_is_under_bind_view("/data/f"));
         assert!(!fs.mount_table.path_is_under_bind_view("/viewer/f"));
         let parsed = curvine_fs_api::Path::from_str("/view/f").unwrap();
+        let (canonical, view) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/f");
+        assert!(view.is_some());
+
+        let update_opts = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .add_property("rotate", "1")
+            .build();
+        mount_manager
+            .mount(None, "/data", "", &update_opts)
+            .unwrap();
+        assert!(fs.mount_table.path_is_under_bind_view("/view/f"));
         let (canonical, view) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
         assert_eq!(canonical, "/data/f");
         assert!(view.is_some());
@@ -11380,6 +11399,10 @@ mod tests {
         mount_manager
             .bind_mount("/view", source_id, "ds", &view_opts)
             .unwrap();
+
+        // A lookalike sibling is neither the source root nor below it.
+        fs.mkdir("/data/dsx", true).unwrap();
+        fs.delete("/data/dsx", true).unwrap();
 
         // A same-path rename is a no-op even for a view source root (S1).
         assert!(!fs

@@ -21,9 +21,9 @@ use curvine_fs_api::Path;
 use curvine_model::{cv_sub_path, join_mount_sub_path, MountInfo, MountOptions};
 use log::{info, warn};
 use rand::Rng;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Into;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Bound, Deref, DerefMut};
 use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
 #[derive(Clone)]
@@ -32,7 +32,7 @@ pub struct MountTableInner {
     mountid2entry: HashMap<u32, MountInfo>,
     mountpath2id: HashMap<String, u32>,
     bind_view_paths: HashSet<String>,
-    bind_view_source_ancestors: HashSet<String>,
+    bind_view_source_roots: BTreeSet<String>,
     bind_view_missing_source: Option<(String, u32)>,
     mount_child_parents: HashSet<String>,
 }
@@ -63,19 +63,12 @@ impl MountTableInner {
         }
     }
 
-    fn insert_with_ancestors(ancestors: &mut HashSet<String>, path: &str) {
-        let mut current = path;
-        loop {
-            ancestors.insert(current.to_string());
-            if current == Path::SEPARATOR {
-                break;
-            }
-            current = match current.rfind(Path::SEPARATOR) {
-                Some(0) => Path::SEPARATOR,
-                Some(idx) => &current[..idx],
-                None => break,
-            };
-        }
+    /// True when `prefix` is a component-wise prefix of (or equal to) `path`.
+    fn is_component_prefix(prefix: &str, path: &str) -> bool {
+        path == prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(Path::SEPARATOR))
     }
 
     /// True when `path` is a CV path under (or equal to) a bind view root.
@@ -91,19 +84,25 @@ impl MountTableInner {
         Self::has_ancestor_in(path, &self.bind_view_paths)
     }
 
+    /// True when `path` is an ancestor of (or equal to) a bind view source
+    /// root. Roots are sorted, so every root under `path` forms one contiguous
+    /// range and the first candidate decides the answer.
     fn path_may_touch_bind_source(&self, path: &str) -> bool {
         if !Self::is_plain_cv_path(path) {
             return true;
         }
-        if self.bind_view_source_ancestors.is_empty() {
+        if self.bind_view_source_roots.is_empty() {
             return false;
         }
-        self.bind_view_source_ancestors.contains(path)
+        self.bind_view_source_roots
+            .range::<str, _>((Bound::Included(path), Bound::Unbounded))
+            .next()
+            .is_some_and(|root| Self::is_component_prefix(path, root))
     }
 
     fn refresh_path_indexes(&mut self) {
         self.bind_view_paths.clear();
-        self.bind_view_source_ancestors.clear();
+        self.bind_view_source_roots.clear();
         self.bind_view_missing_source = None;
         self.mount_child_parents.clear();
         for entry in self.mountid2entry.values() {
@@ -125,8 +124,8 @@ impl MountTableInner {
             };
             match self.mountid2entry.get(&source_id) {
                 Some(source) => {
-                    let source_root = join_mount_sub_path(&source.cv_path, sub_path);
-                    Self::insert_with_ancestors(&mut self.bind_view_source_ancestors, &source_root);
+                    self.bind_view_source_roots
+                        .insert(join_mount_sub_path(&source.cv_path, sub_path));
                 }
                 None => {
                     if self.bind_view_missing_source.is_none() {
@@ -167,6 +166,15 @@ pub struct MountTable {
 struct MountTableWriteGuard<'a> {
     inner: RwLockWriteGuard<'a, MountTableInner>,
     snapshot: &'a ArcSwap<MountTableInner>,
+    refresh_indexes: bool,
+}
+
+impl MountTableWriteGuard<'_> {
+    /// Keep the derived path indexes: the write does not change any mount path
+    /// or binding, so they still match `mountid2entry`.
+    fn keep_path_indexes(&mut self) {
+        self.refresh_indexes = false;
+    }
 }
 
 impl Deref for MountTableWriteGuard<'_> {
@@ -187,7 +195,9 @@ impl Drop for MountTableWriteGuard<'_> {
     fn drop(&mut self) {
         // Publish only after the write guard is released logically: the guard
         // is still held here, so no writer can interleave before the store.
-        self.inner.refresh_path_indexes();
+        if self.refresh_indexes {
+            self.inner.refresh_path_indexes();
+        }
         self.snapshot.store(Arc::new(self.inner.clone()));
     }
 }
@@ -199,7 +209,7 @@ impl MountTable {
             mountid2entry: HashMap::new(),
             mountpath2id: HashMap::new(),
             bind_view_paths: HashSet::new(),
-            bind_view_source_ancestors: HashSet::new(),
+            bind_view_source_roots: BTreeSet::new(),
             bind_view_missing_source: None,
             mount_child_parents: HashSet::new(),
         };
@@ -215,6 +225,7 @@ impl MountTable {
             Ok(inner) => Ok(MountTableWriteGuard {
                 inner,
                 snapshot: &self.snapshot,
+                refresh_indexes: true,
             }),
             Err(e) => err_box!("mount table write lock poisoned: {}", e),
         }
@@ -250,7 +261,7 @@ impl MountTable {
             mountid2entry: HashMap::new(),
             mountpath2id: HashMap::new(),
             bind_view_paths: HashSet::new(),
-            bind_view_source_ancestors: HashSet::new(),
+            bind_view_source_roots: BTreeSet::new(),
             bind_view_missing_source: None,
             mount_child_parents: HashSet::new(),
         };
@@ -601,6 +612,9 @@ impl MountTable {
         if old.bind_of != info.bind_of || old.bind_sub_path != info.bind_sub_path {
             return err_box!("cannot change bind source");
         }
+        // Only non-indexed fields (options, properties, access mode) can change
+        // from here, so skip the full index rebuild on drop.
+        inner.keep_path_indexes();
 
         // A view never owns the UFS index entry (its ufs_path is the resolved
         // source subdirectory); only a regular mount owns one.
