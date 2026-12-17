@@ -238,6 +238,12 @@ impl UnifiedFileSystem {
         self.cv.fs_client()
     }
 
+    /// Test-only: publish a mount without a master round trip.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn insert_mount_for_test(&self, info: MountInfo) -> curvine_core_error::CommonResult<()> {
+        self.mount_cache.insert_mount_for_test(info)
+    }
+
     // Check if the path is a mount point, if so, return the mount point information.
     pub async fn get_mount(
         &self,
@@ -1204,6 +1210,7 @@ impl UnifiedFileSystem {
                                 path.clone(),
                                 ufs_path.clone(),
                                 mirror_opts,
+                                flags,
                             )
                             .await
                             {
