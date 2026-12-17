@@ -247,7 +247,16 @@ impl MasterRouterHandler {
         };
         let cv_text = cv_path.path().to_string();
         let ufs_text = ufs_path.full_path().to_string();
+        // The mount already committed on this (then-leader) master. Re-check
+        // leadership in the spawned task: a submit that lands on a process
+        // which no longer runs the transfer scheduler waits there forever, so
+        // log it as skipped instead of claiming the job was submitted.
+        let monitor = self.fs.master_monitor.clone();
         tokio::spawn(async move {
+            if !monitor.is_active() {
+                log::warn!("auto resync for {cv_text} skipped: this master is no longer active");
+                return;
+            }
             match transfer.submit_resync(ufs_text, cv_text.clone()).await {
                 Ok(job_id) => log::info!("auto resync submitted for {cv_text}: job {job_id}"),
                 Err(err) => log::warn!("auto resync for {cv_text} was not submitted: {err}"),
@@ -1096,12 +1105,12 @@ async fn mount(
         .mount(None, &cv_path_text, &ufs_uri, &opts)?;
     let info = instance.mount_manager.get_mount_info(&cv_path)?;
     // A first fs_mode mount submits a resync transfer job in the background,
-    // like the CLI's first-mount auto resync (`first_fs_mode_mount &&
-    // !skip_ufs_probe`). With skip_ufs_probe the resync is skipped too: it
-    // reads UFS from this host, whose identity may differ from the cluster's.
-    // Updates never trigger a resync.
+    // like the CLI's first-mount auto resync (`first_fs_mode_mount`). The job
+    // runs on the cluster under the cluster's UFS identity, so the local
+    // `skip_ufs_probe` flag only skips the reachability probe and must not
+    // suppress the resync. Updates never trigger a resync.
     if let Some(info) = &info {
-        if info.is_fs_mode() && !req.skip_ufs_probe.unwrap_or(false) {
+        if info.is_fs_mode() {
             instance.spawn_auto_resync(info);
         }
     }
@@ -2141,9 +2150,12 @@ worker_num{tag=\"lost\"} 1
             .get_mount_info(&FsPath::from_str("/web-mnt-skip-probe").unwrap())
             .unwrap();
         assert!(stored.is_some());
-        // Like the CLI (`first_fs_mode_mount && !skip_ufs_probe`), skipping the
-        // probe means no first-mount resync job is submitted.
-        assert!(recorder.submissions().is_empty());
+        // The resync is a cluster-side transfer job, so skipping this host's
+        // probe still submits it, matching `cv mount --skip-ufs-probe`.
+        let got = wait_submissions(&recorder).await;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, "/web-mnt-skip-probe");
+        assert!(got[0].0.contains("absent"), "ufs path: {}", got[0].0);
     }
 
     #[tokio::test]
