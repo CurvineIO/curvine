@@ -64,6 +64,16 @@ pub struct WriteCacheWriter {
     /// this handle.
     mirror_disabled: bool,
     mirror: Option<MirrorState>,
+    /// True once a non-empty chunk was written through the primary writer.
+    ///
+    /// A handle that wrote nothing must not open a mirror at close: the empty
+    /// mirror would be published as the valid cache copy and hide the complete
+    /// object from every reader.
+    wrote: bool,
+    /// Whether the open flags may change the object without a write (`O_CREAT`
+    /// can create an empty object, `O_TRUNC` empties one). An older cache entry
+    /// is then stale and has to be dropped even though no mirror is opened.
+    invalidate_unwritten: bool,
 }
 
 impl WriteCacheWriter {
@@ -78,6 +88,7 @@ impl WriteCacheWriter {
         cv_path: Path,
         ufs_path: Path,
         opts: CreateFileOpts,
+        flags: OpenFlags,
     ) -> Result<Self, (UnifiedWriter, FsError)> {
         let primary = match UfsWriter::try_from_unified(primary) {
             Ok(primary) => primary,
@@ -111,6 +122,8 @@ impl WriteCacheWriter {
             mirror_opts: Some(opts),
             mirror_disabled: false,
             mirror: None,
+            wrote: false,
+            invalidate_unwritten: flags.create() || flags.truncate(),
         })
     }
 
@@ -386,6 +399,7 @@ impl Writer for WriteCacheWriter {
             return Err(e);
         }
 
+        self.wrote = true;
         self.ensure_mirror().await;
         if self.mirror_active() {
             self.enqueue_mirror_write(mirror_pos, data).await;
@@ -401,7 +415,8 @@ impl Writer for WriteCacheWriter {
             self.abandon_mirror("ufs flush failed");
             return Err(e);
         }
-        self.ensure_mirror().await;
+        // A flush of an unwritten handle must not open a mirror either: only a
+        // write creates one, so there is nothing to flush when none is active.
         if self.mirror_active() {
             self.enqueue_mirror_flush().await;
         }
@@ -418,6 +433,19 @@ impl Writer for WriteCacheWriter {
         if let Err(e) = self.primary.complete_with_attr(opts.clone()).await {
             self.abandon_mirror("ufs complete failed");
             return Err(e);
+        }
+
+        if !self.wrote {
+            // Nothing was written, so the object is either untouched (plain
+            // open, `O_CREAT` on an existing object) or was created/emptied by
+            // the deferred plan. Never open an empty mirror here: publishing it
+            // as a valid cache copy would replace a complete object with a
+            // zero-length cache inode. Only drop an older cache entry when the
+            // flags could have changed the object.
+            if self.invalidate_unwritten {
+                cleanup_write_cache_file(self.cv.clone(), self.cv_path.clone()).await;
+            }
+            return Ok(());
         }
 
         self.ensure_mirror().await;
@@ -460,8 +488,16 @@ impl Writer for WriteCacheWriter {
 
 #[cfg(test)]
 mod tests {
-    use super::mirror_create_opts;
-    use curvine_model::CreateFileOptsBuilder;
+    use super::{mirror_create_opts, WriteCacheWriter};
+    use crate::unified::{UfsFileSystem, UnifiedFileSystem, UnifiedWriter};
+    use curvine_config::ClusterConf;
+    use curvine_fs_api::local::{LocalFilesystem, LocalWriter};
+    use curvine_fs_api::{Path, Writer};
+    use curvine_io::DataSlice;
+    use curvine_model::{CreateFileOptsBuilder, OpenFlags};
+    use curvine_net::net::InetAddr;
+    use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+    use std::sync::Arc;
 
     #[test]
     fn mirror_create_opts_forces_zero_ufs_mtime() {
@@ -485,5 +521,128 @@ mod tests {
         assert_eq!(mirror.block_size, opts.block_size);
         assert_eq!(mirror.replicas, opts.replicas);
         assert_eq!(mirror.ufs_len, opts.ufs_len);
+    }
+
+    fn no_master_conf() -> ClusterConf {
+        let mut conf = ClusterConf::default();
+        conf.client.master_addrs = vec![InetAddr::new("127.0.0.1", 1)];
+        conf.client.conn_timeout_ms = 100;
+        conf.client.rpc_timeout_ms = 100;
+        conf.client.conn_retry_max_duration_ms = 100;
+        conf.client.rpc_retry_max_duration_ms = 100;
+        conf
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// An open that writes nothing must not open a mirror at close: publishing an
+    /// empty mirror for an existing object replaces its valid cache copy with a
+    /// zero-length inode, hiding the intact object from every FUSE reader until
+    /// the cache is freed.
+    #[test]
+    fn unwritten_open_does_not_create_a_mirror() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+        rt.block_on(async move {
+            for flags in [
+                OpenFlags::new_write_only().set_create(true),
+                OpenFlags::new_write_only(),
+            ] {
+                let dir = temp_dir("cv-write-cache-unwritten");
+                let ufs_file = dir.join("existing.bin");
+                std::fs::write(&ufs_file, b"abcdef").unwrap();
+                let ufs_path =
+                    Path::from_str(format!("file://{}", ufs_file.to_string_lossy())).unwrap();
+                let cv_path = Path::from_str("/existing.bin").unwrap();
+
+                let fs = UnifiedFileSystem::with_rt(no_master_conf(), task_rt.clone()).unwrap();
+                let ufs = UfsFileSystem::Local(LocalFilesystem::new(1024));
+                let primary =
+                    UnifiedWriter::Local(LocalWriter::open_append(&ufs_path, 1024).unwrap());
+                let opts = CreateFileOptsBuilder::new().build();
+                let mut writer = WriteCacheWriter::new(
+                    primary,
+                    fs.cv().clone(),
+                    ufs,
+                    cv_path,
+                    ufs_path,
+                    opts,
+                    flags,
+                )
+                .await
+                .map_err(|(_, e)| e)
+                .unwrap();
+
+                writer.flush().await.unwrap();
+                writer.complete_with_attr(None).await.unwrap();
+
+                assert!(
+                    writer.mirror.is_none(),
+                    "an unwritten close must not keep a mirror ({flags:?})"
+                );
+                assert!(
+                    !writer.mirror_disabled,
+                    "an unwritten close must not even attempt to open a mirror ({flags:?})"
+                );
+                assert_eq!(std::fs::read(&ufs_file).unwrap(), b"abcdef");
+                std::fs::remove_dir_all(&dir).ok();
+            }
+        });
+    }
+
+    /// Negative control for the unwritten case: a handle that writes still opens
+    /// the mirror (and fails fast here because no master is running).
+    #[test]
+    fn written_open_still_attempts_the_mirror() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+        rt.block_on(async move {
+            let dir = temp_dir("cv-write-cache-written");
+            let ufs_file = dir.join("existing.bin");
+            std::fs::write(&ufs_file, b"abcdef").unwrap();
+            let ufs_path =
+                Path::from_str(format!("file://{}", ufs_file.to_string_lossy())).unwrap();
+            let cv_path = Path::from_str("/existing.bin").unwrap();
+
+            let fs = UnifiedFileSystem::with_rt(no_master_conf(), task_rt.clone()).unwrap();
+            let ufs = UfsFileSystem::Local(LocalFilesystem::new(1024));
+            let primary = UnifiedWriter::Local(LocalWriter::open_append(&ufs_path, 1024).unwrap());
+            let opts = CreateFileOptsBuilder::new().build();
+            let mut writer = WriteCacheWriter::new(
+                primary,
+                fs.cv().clone(),
+                ufs,
+                cv_path,
+                ufs_path,
+                opts,
+                OpenFlags::new_write_only().set_create(true),
+            )
+            .await
+            .map_err(|(_, e)| e)
+            .unwrap();
+
+            writer
+                .write_chunk(DataSlice::Bytes(bytes::Bytes::from_static(b"x")))
+                .await
+                .unwrap();
+            assert!(
+                writer.mirror_disabled,
+                "a write must try to open the mirror"
+            );
+            writer.complete_with_attr(None).await.unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+        });
     }
 }
