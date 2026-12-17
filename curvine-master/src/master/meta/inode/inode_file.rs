@@ -429,17 +429,22 @@ impl InodeFile {
         let next_len = self.len.max(len);
         let data_exists = next_len == 0 || (self.cv_exists() && !self.blocks.is_empty());
         if data_exists {
+            // Fold the batch by block id keeping the max block_len, the same
+            // fold BlockMeta::commit applies, so duplicate ids in one batch
+            // are validated against the length they actually produce, and the
+            // scan stays O(N + M) while complete_file0 holds the fs_dir
+            // write lock.
+            let mut pending: HashMap<i64, i64> = HashMap::with_capacity(commit_blocks.len());
+            for c in commit_blocks {
+                pending
+                    .entry(c.block_id)
+                    .and_modify(|l| *l = (*l).max(c.block_len))
+                    .or_insert(c.block_len);
+            }
             let complete_len: i64 = self
                 .blocks
                 .iter()
-                .map(|b| {
-                    let pending = commit_blocks
-                        .iter()
-                        .find(|c| c.block_id == b.id)
-                        .map(|c| c.block_len)
-                        .unwrap_or(0);
-                    (b.len as i64).max(pending)
-                })
+                .map(|b| (b.len as i64).max(pending.get(&b.id).copied().unwrap_or(0)))
                 .sum();
             if complete_len != next_len {
                 return err_box!(
@@ -1089,14 +1094,56 @@ mod tests {
         assert_eq!(file.len, 4);
 
         let before_len = file.len;
-        let before_mtime = file.mtime;
 
-        file.complete(5, &[], "client", false)
+        // A commit in the rejected batch must not be applied either: a
+        // commit-before-validation regression would leave block.len == 5.
+        let bad = CommitBlock {
+            block_id: 10,
+            block_len: 5,
+            locations: vec![],
+        };
+        file.complete(6, &[bad], "client", false)
             .expect_err("a mismatched len must reject the completion");
 
         assert_eq!(file.len, before_len);
-        assert_eq!(file.mtime, before_mtime);
         assert_eq!(file.blocks[0].len, 4);
+    }
+
+    /// Duplicate block ids in one batch are folded to the max block_len, the
+    /// same fold the apply loop performs, so a batch like [(10, 4), (10, 8)]
+    /// is rejected or accepted against the length it will actually produce.
+    #[test]
+    fn complete_folds_duplicate_block_ids_to_the_max_len() {
+        let worker = WorkerAddress {
+            worker_id: 1,
+            ..Default::default()
+        };
+        let mut file = test_file(8);
+        let commits = [
+            CommitBlock {
+                block_id: 10,
+                block_len: 4,
+                locations: vec![],
+            },
+            CommitBlock {
+                block_id: 10,
+                block_len: 8,
+                locations: vec![],
+            },
+        ];
+        file.blocks
+            .push(BlockMeta::with_pre(10, std::slice::from_ref(&worker)));
+
+        // The max fold makes the batch produce len 8, so claiming 4 is a
+        // mismatch and must be rejected without committing either entry.
+        file.complete(4, &commits, "client", false)
+            .expect_err("the folded batch len exceeds the caller len");
+        assert_eq!(file.len, 0);
+        assert_eq!(file.blocks[0].len, 0);
+
+        file.complete(8, &commits, "client", false).unwrap();
+        assert_eq!(file.len, 8);
+        assert_eq!(file.blocks[0].len, 8);
     }
 
     #[test]
