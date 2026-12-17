@@ -33,6 +33,7 @@ use curvine_transfer_client::TransferClient;
 use curvine_unified_fs::MountValue;
 use log::{debug, error, info, warn};
 use raft::eraftpb::{Entry, EntryType};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -69,7 +70,7 @@ const EXPORT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Who submits the journal write-back transfers. The transfer store dedups on
 /// `(submitter, client_request_id)`, so this has to stay stable across restarts
 /// for replay retries to keep converging on one job.
-const EXPORT_SUBMITTER: &str = "curvine-master-journal";
+use curvine_model::JOURNAL_EXPORT_SUBMITTER as EXPORT_SUBMITTER;
 
 /// One export transfer the replayer is waiting on.
 struct ExportJob {
@@ -106,6 +107,114 @@ pub struct UfsLoader {
     fsm_state: Arc<Mutex<FsmState>>,
     retry_interval: Duration,
     metrics: &'static MasterMetrics,
+    /// Independent entries applied concurrently; `1` is the historical
+    /// one-entry-per-cycle behaviour.
+    window: usize,
+    /// Entries beyond the watermark that already applied, waiting for an
+    /// earlier index to finish: index -> the marker that entry would publish.
+    /// Bounded by the window policy (never planned past a persistent hole).
+    completed: Arc<Mutex<BTreeMap<u64, (AppliedIndex, bool)>>>,
+    /// Lowest index currently failing in the windowed path and since when, so
+    /// the stall gauge and its log fire once, exactly like `replay_one`. The
+    /// other failing indices of the window are counted and logged per attempt.
+    failing_since: Arc<Mutex<Option<(u64, Instant)>>>,
+}
+
+/// What one journal entry would do on UFS, for window planning.
+#[derive(Default)]
+struct EntryPlan {
+    /// UFS keys the entry writes. Two entries sharing one never overlap.
+    keys: Vec<String>,
+    /// Rename and delete order the keys under them: the entry runs alone.
+    barrier: bool,
+}
+
+/// Consume the contiguous run of completed entries starting at `from + 1`.
+///
+/// Returns the last entry's index here (for the in-memory watermark, which
+/// advances even when an entry owed nothing) and the last entry that owed a
+/// UFS effect (the marker). A hole stops the run: nothing past it may be
+/// covered by the watermark.
+fn drain_prefix(
+    completed: &mut BTreeMap<u64, (AppliedIndex, bool)>,
+    from: u64,
+) -> (Option<AppliedIndex>, Option<AppliedIndex>) {
+    let mut reached: Option<AppliedIndex> = None;
+    let mut marker: Option<AppliedIndex> = None;
+    let mut cursor = from;
+    while let Some((applied, owed)) = completed.remove(&(cursor + 1)) {
+        cursor += 1;
+        if owed {
+            marker = Some(applied.clone());
+        }
+        reached = Some(applied);
+    }
+    (reached, marker)
+}
+
+/// How many of `plans` one window may apply at once.
+///
+/// Cut before a barrier (which then runs alone) so a rename or a delete never
+/// overlaps the writes it orders, and before an entry that shares a key with an
+/// earlier one, so the object writes to one file keep their journal order.
+fn window_len(plans: &[EntryPlan], window: usize) -> usize {
+    let mut taken: BTreeSet<&str> = BTreeSet::new();
+    let mut n = 0;
+    for plan in plans.iter().take(window.max(1)) {
+        if plan.barrier {
+            return if n == 0 { 1 } else { n };
+        }
+        if plan.keys.iter().any(|k| taken.contains(k.as_str())) {
+            return n;
+        }
+        for k in &plan.keys {
+            taken.insert(k.as_str());
+        }
+        n += 1;
+    }
+    n
+}
+
+/// The window the replayer runs with: `0` is the historical sequential
+/// replayer, and nothing may build a window past
+/// [`JournalConf::MAX_UFS_REPLAY_WINDOW`].
+///
+/// `ClusterConf::validate` rejects an oversized value at load, but a
+/// `JournalConf` can also reach the loader without going through that pipeline
+/// (tests, embedded construction), so the ceiling is applied here too.
+fn replay_window(configured: usize) -> usize {
+    configured.clamp(1, JournalConf::MAX_UFS_REPLAY_WINDOW)
+}
+
+/// One applied window entry: the marker it would publish and whether it owed
+/// a UFS effect.
+type WindowSuccess = (AppliedIndex, bool);
+
+/// One entry that failed in a window: its index and the error of that attempt.
+type WindowFailure = (u64, String);
+
+/// Split one window's results into the successes to remember and the failures
+/// to report.
+///
+/// Every success is kept, including the ones behind a failure: re-applying
+/// them would redo their UFS effect on every retry. Every failure is kept too:
+/// the lowest index pins the watermark, but one window can fail on several
+/// entries at once and an operator has to see all of them.
+fn classify_window_results(
+    batch: &[Entry],
+    results: Vec<CommonResult<(AppliedIndex, bool)>>,
+) -> (BTreeMap<u64, WindowSuccess>, Vec<WindowFailure>) {
+    let mut successes = BTreeMap::new();
+    let mut failures = Vec::new();
+    for (entry, result) in batch.iter().zip(results) {
+        match result {
+            Ok(applied) => {
+                successes.insert(entry.index, applied);
+            }
+            Err(e) => failures.push((entry.index, e.to_string())),
+        }
+    }
+    (successes, failures)
 }
 
 /// Builds the transfer client the journal write-back dispatches through.
@@ -150,6 +259,16 @@ impl UfsLoader {
             }
         };
 
+        let window = replay_window(conf.ufs_replay_window);
+        if conf.ufs_replay_window > window {
+            warn!(
+                "journal.ufs_replay_window {} is above the ceiling {}; replaying with {}",
+                conf.ufs_replay_window,
+                JournalConf::MAX_UFS_REPLAY_WINDOW,
+                window
+            );
+        }
+
         Ok(Self {
             mount_manager,
             ufs_factory,
@@ -163,6 +282,9 @@ impl UfsLoader {
             fsm_state,
             retry_interval: Duration::from_secs(conf.retry_interval_secs),
             metrics: Master::get_metrics()?,
+            window,
+            completed: Arc::new(Mutex::new(BTreeMap::new())),
+            failing_since: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -204,6 +326,10 @@ impl UfsLoader {
     /// lose on restart, and a replayed entry that was already applied is a no-op
     /// because every UFS op is idempotent.
     pub async fn run(&self) {
+        if self.window > 1 {
+            self.run_windowed().await;
+            return;
+        }
         while self.cycle().await {
             // One entry per cycle is mostly synchronous work (decode, watermark,
             // lock), so a long backlog would never hit an await point. Yield
@@ -257,6 +383,294 @@ impl UfsLoader {
             Step::Paused => true,
             Step::Stop => false,
         }
+    }
+
+    /// Windowed replay: apply independent entries concurrently, but advance
+    /// `ufs_applied` only over the contiguous prefix that completed.
+    ///
+    /// Ordering that object stores need is kept by the plan, not by a lock:
+    /// rename and delete entries run alone, and no two entries in one window
+    /// write the same UFS key. Everything else is idempotent, so a crash or a
+    /// leadership change after an entry applied but before its marker only
+    /// makes the next leader redo it.
+    async fn run_windowed(&self) {
+        while self.cycle_windowed().await {
+            tokio::task::yield_now().await;
+        }
+        self.clear_window_state();
+        info!("ufs replayer stopped");
+    }
+
+    fn clear_window_state(&self) {
+        if let Ok(mut completed) = self.completed.lock() {
+            completed.clear();
+        }
+        if let Ok(mut failing) = self.failing_since.lock() {
+            *failing = None;
+        }
+    }
+
+    async fn cycle_windowed(&self) -> bool {
+        if !self.is_leader.load(Ordering::Acquire) {
+            self.clear_progress();
+            self.clear_window_state();
+            return self.idle().await;
+        }
+
+        let Some((from, to)) = self.owed_range() else {
+            return self.idle().await;
+        };
+        if from >= to {
+            // Nothing is owed: applied-ahead results, if any, are already
+            // covered by the watermark and would only grow this map.
+            self.clear_window_state();
+            return self.idle().await;
+        }
+
+        let mut next = from + 1;
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut plans: Vec<EntryPlan> = Vec::new();
+        let ahead_limit = self.window.saturating_mul(4).max(1);
+
+        while next <= to && plans.len() < self.window {
+            if self.is_completed(next) {
+                if self.completed_len() > ahead_limit {
+                    break;
+                }
+                next += 1;
+                continue;
+            }
+
+            let mut scanned = match self.log_store.scan_entries(next, next + 1) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    self.note_replay_failure();
+                    warn!(
+                        "ufs replay: scanning journal entry {} failed, retrying: {}",
+                        next, e
+                    );
+                    return self.sleep_or_stop().await;
+                }
+            };
+            if scanned.len() != 1 || scanned[0].index != next {
+                // A hole in front of readable entries: stop in front of it, as
+                // the sequential path does, but keep what is already planned.
+                if entries.is_empty() {
+                    self.report_gap(from, next);
+                    return self.idle().await;
+                }
+                break;
+            }
+            let entry = scanned.remove(0);
+
+            // A decode failure is surfaced by applying the entry on its own.
+            let plan = match Self::decode_ufs_ops(&entry) {
+                Ok((_, ops)) => Self::entry_plan(&ops),
+                Err(_) => EntryPlan {
+                    keys: Vec::new(),
+                    barrier: true,
+                },
+            };
+            let barrier = plan.barrier;
+            plans.push(plan);
+            entries.push(entry);
+            next += 1;
+            if barrier {
+                break;
+            }
+        }
+
+        let take = window_len(&plans, self.window);
+        let batch: Vec<Entry> = entries.into_iter().take(take).collect();
+
+        if batch.is_empty() {
+            // Only applied-ahead entries owe anything: let the marker catch up
+            // if the contiguous prefix allows it.
+            if self.advance_window(from).is_none() {
+                return self.idle().await;
+            }
+            return true;
+        }
+
+        let results =
+            futures::future::join_all(batch.iter().map(|entry| self.apply_entry_ufs(entry))).await;
+        let (successes, failures) = classify_window_results(&batch, results);
+        if let Ok(mut completed) = self.completed.lock() {
+            completed.extend(successes);
+        }
+
+        let advanced = self.advance_window(from);
+        if let Some((index, _)) = failures.first() {
+            // A demotion or a shutdown interrupts an in-flight export; that is
+            // not a failing entry and must not be counted or slept on.
+            if !self.is_leader.load(Ordering::Acquire) {
+                self.clear_window_state();
+                return true;
+            }
+            if self.stopped.load(Ordering::Acquire) {
+                return false;
+            }
+            // Count and log every failed entry, not only the lowest: one
+            // window can fail on several entries at once, while only the
+            // lowest one pins the watermark and the stall gauge.
+            for (failed, message) in &failures {
+                self.note_replay_failure();
+                warn!(
+                    "ufs replay failed at index {}, retrying in {:?}: {}",
+                    failed, self.retry_interval, message
+                );
+            }
+            self.note_window_stall(*index);
+            return self.sleep_or_stop().await;
+        }
+
+        if advanced.is_some() {
+            self.clear_stall();
+            if let Ok(mut failing) = self.failing_since.lock() {
+                *failing = None;
+            }
+        }
+        true
+    }
+
+    /// Track the entry that pins the watermark in the windowed path and
+    /// publish the stall after the same window the sequential path uses, so
+    /// `journal_ufs{stalled}` stays honest when one entry pins compaction.
+    ///
+    /// Counting and the per-entry log line belong to the caller: a window can
+    /// fail on several entries at once.
+    fn note_window_stall(&self, index: u64) {
+        let mut logged = false;
+        if let Ok(mut failing) = self.failing_since.lock() {
+            let since = match *failing {
+                Some((failed_index, since)) if failed_index == index => since,
+                _ => Instant::now(),
+            };
+            *failing = Some((index, since));
+            if since.elapsed() >= STALL_AFTER {
+                self.publish_ufs(UFS_STALLED, 1);
+                logged = true;
+            }
+        }
+        if logged {
+            error!(
+                "ufs replay: entry {} has been failing for at least {:?} with \
+                 ufs_replay_window={}; the UFS backlog cannot drain and journal \
+                 compaction stays pinned at ufs_applied",
+                index, STALL_AFTER, self.window
+            );
+        }
+    }
+
+    /// Advance the in-memory watermark over the contiguous run of completed
+    /// entries, and journal one marker per run when any entry in it owed a UFS
+    /// effect. Runs of pure-metadata entries advance the watermark without a
+    /// marker: a marker is itself a journal entry, so writing one per run would
+    /// feed the replayer forever.
+    fn advance_window(&self, from: u64) -> Option<AppliedIndex> {
+        // A demoted master must not publish a watermark: the next leader
+        // replays the same suffix, which is idempotent.
+        if !self.is_leader.load(Ordering::Acquire) {
+            return None;
+        }
+        let (reached, marker) = {
+            let Ok(mut completed) = self.completed.lock() else {
+                return None;
+            };
+            drain_prefix(&mut completed, from)
+        };
+        let reached = reached?;
+        if let Err(e) = self.advance(reached.clone()) {
+            warn!("ufs replay: advancing the watermark failed: {}", e);
+            return None;
+        }
+        self.record_watermark(marker);
+        Some(reached)
+    }
+
+    fn is_completed(&self, index: u64) -> bool {
+        self.completed
+            .lock()
+            .map(|completed| completed.contains_key(&index))
+            .unwrap_or(false)
+    }
+
+    fn completed_len(&self) -> usize {
+        self.completed
+            .lock()
+            .map(|completed| completed.len())
+            .unwrap_or(0)
+    }
+
+    /// Apply one entry's UFS effects without touching the watermark: the window
+    /// advances it once, over the contiguous prefix.
+    ///
+    /// Returns the marker the entry would publish: `None` when it owed no UFS
+    /// effect, matching what the sequential path records.
+    async fn apply_entry_ufs(&self, entry: &Entry) -> CommonResult<(AppliedIndex, bool)> {
+        let (applied, ops) = Self::decode_ufs_ops(entry)?;
+        for op in &ops {
+            self.apply_entry(op).await?;
+        }
+        Ok((applied, !ops.is_empty()))
+    }
+
+    /// What one entry would do on UFS, for window planning.
+    fn entry_plan(ops: &[JournalEntry]) -> EntryPlan {
+        let mut plan = EntryPlan::default();
+        for op in ops {
+            match op {
+                JournalEntry::Mkdir(e) => plan.keys.push(e.path.clone()),
+                JournalEntry::CompleteFile(e) => {
+                    plan.keys.push(e.path.clone());
+                    // `complete_file` exports by inode id, not by the path the
+                    // entry recorded: keep both as keys.
+                    plan.keys.push(format!("#{}", e.file.id));
+                }
+                JournalEntry::Rename(e) => {
+                    plan.barrier = true;
+                    plan.keys.push(e.src.clone());
+                    plan.keys.push(e.dst.clone());
+                }
+                JournalEntry::Delete(e) => {
+                    plan.barrier = true;
+                    plan.keys.push(e.path.clone());
+                }
+                // Flushing a writer can race the export of the same file.
+                JournalEntry::ReleaseWriter(_) => plan.barrier = true,
+                _ => {}
+            }
+        }
+        plan
+    }
+
+    /// Drain the owed range through the windowed path. Test-only, mirrors
+    /// `drain_replay_for_test` for a loader built with `ufs_replay_window > 1`.
+    #[doc(hidden)]
+    pub async fn drain_windowed_for_test(&self) -> CommonResult<()> {
+        let was_leader = self.is_leader.swap(true, Ordering::Release);
+        let result = async {
+            loop {
+                let (from, to) = self.replay_range()?;
+                if from >= to {
+                    return Ok(());
+                }
+                if !self.cycle_windowed().await {
+                    return err_box!("ufs replay stopped before draining ({}, {}]", from, to);
+                }
+                if self.replay_range()?.0 == from {
+                    return err_box!(
+                        "ufs replay made no progress at index {}, owes ({}, {}]",
+                        from,
+                        from,
+                        to
+                    );
+                }
+            }
+        }
+        .await;
+        self.is_leader.store(was_leader, Ordering::Release);
+        result
     }
 
     /// Drain the owed range one entry per cycle, the way the replayer task does
@@ -454,16 +868,25 @@ impl UfsLoader {
     /// Replay one raft entry's UFS effects and advance the watermark. Returns
     /// the watermark when the entry owed a UFS effect.
     pub(super) async fn replay_entry(&self, entry: &Entry) -> CommonResult<Option<AppliedIndex>> {
+        let (applied, ops) = Self::decode_ufs_ops(entry)?;
+        for op in &ops {
+            self.apply_entry(op).await?;
+        }
+        self.advance(applied.clone())?;
+        Ok((!ops.is_empty()).then_some(applied))
+    }
+
+    /// Decode one journal entry into the UFS operations it owes and the
+    /// watermark marker it would publish. Shared by the sequential and the
+    /// windowed replayer, so both agree on what an entry does.
+    fn decode_ufs_ops(entry: &Entry) -> CommonResult<(AppliedIndex, Vec<JournalEntry>)> {
+        let mut applied = Self::build_applied(entry);
         if entry.get_entry_type() != EntryType::EntryNormal || entry.data.is_empty() {
-            let applied = Self::build_applied(entry);
-            self.advance(applied)?;
-            return Ok(None);
+            return Ok((applied, Vec::new()));
         }
 
         let batch = JournalBatch::decode(&entry.data)?;
-        let mut applied = Self::build_applied(entry);
-        let mut has_ufs_affecting = false;
-
+        let mut ops = Vec::new();
         for op_entry in batch.batch {
             applied.op_id = op_entry.op_id();
             applied.rpc_id = op_entry.rpc_id();
@@ -473,20 +896,11 @@ impl UfsLoader {
                 | JournalEntry::CompleteFile(_)
                 | JournalEntry::Rename(_)
                 | JournalEntry::Delete(_)
-                | JournalEntry::ReleaseWriter(_) => {}
+                | JournalEntry::ReleaseWriter(_) => ops.push(op_entry),
                 _ => continue,
             }
-
-            has_ufs_affecting = true;
-            self.apply_entry(&op_entry).await?;
         }
-
-        self.advance(applied.clone())?;
-        Ok(if has_ufs_affecting {
-            Some(applied)
-        } else {
-            None
-        })
+        Ok((applied, ops))
     }
 
     fn build_applied(entry: &Entry) -> AppliedIndex {
@@ -945,8 +1359,134 @@ mod tests {
     use super::*;
     use curvine_model::MountOptions;
 
+    fn plan(keys: &[&str], barrier: bool) -> EntryPlan {
+        EntryPlan {
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            barrier,
+        }
+    }
+
+    #[test]
+    fn drain_prefix_stops_at_holes_and_marks_only_ufs_effects() {
+        let applied = |index: u64| AppliedIndex {
+            index,
+            ..Default::default()
+        };
+
+        // A hole in front of a completed entry advances nothing.
+        let mut completed = BTreeMap::new();
+        completed.insert(2u64, (applied(2), true));
+        assert_eq!(drain_prefix(&mut completed, 0), (None, None));
+        assert_eq!(completed.len(), 1);
+
+        // A contiguous run drains in one step; the marker is the last entry
+        // that owed a UFS effect, not necessarily the last entry.
+        completed.insert(1u64, (applied(1), false));
+        completed.insert(3u64, (applied(3), true));
+        completed.insert(4u64, (applied(4), false));
+        let (reached, marker) = drain_prefix(&mut completed, 0);
+        assert_eq!(reached.map(|a| a.index), Some(4));
+        assert_eq!(
+            marker.map(|a| a.index),
+            Some(3),
+            "a trailing entry with no UFS effect must not push the marker"
+        );
+        assert!(completed.is_empty());
+
+        // Pure-metadata runs advance the watermark and write no marker: a
+        // marker is itself a journal entry and would feed the replayer.
+        let mut meta_only = BTreeMap::new();
+        meta_only.insert(5u64, (applied(5), false));
+        let (reached, marker) = drain_prefix(&mut meta_only, 4);
+        assert_eq!(reached.map(|a| a.index), Some(5));
+        assert!(marker.is_none());
+    }
+
+    #[test]
+    fn window_cuts_at_barriers_and_shared_keys() {
+        // A barrier in front of the window cuts everything after it.
+        assert_eq!(
+            window_len(
+                &[plan(&["a"], false), plan(&["b"], false), plan(&[], true)],
+                8
+            ),
+            2
+        );
+        // A leading barrier runs alone.
+        assert_eq!(window_len(&[plan(&[], true), plan(&["a"], false)], 8), 1);
+        // Two entries writing one key keep their journal order.
+        assert_eq!(
+            window_len(&[plan(&["a"], false), plan(&["a"], false)], 8),
+            1
+        );
+        // The window itself is the ceiling.
+        assert_eq!(
+            window_len(
+                &[
+                    plan(&["a"], false),
+                    plan(&["b"], false),
+                    plan(&["c"], false)
+                ],
+                2
+            ),
+            2
+        );
+        assert_eq!(window_len(&[], 8), 0);
+    }
+
     // The mount point maps to the mount's UFS path however that was spelled;
     // a directory below it never does.
+    #[test]
+    fn replay_window_clamps_to_the_sequential_floor_and_the_ceiling() {
+        // `0` keeps meaning the historical one-entry-per-cycle replayer, and a
+        // typo past the ceiling never reaches the join_all in cycle_windowed.
+        assert_eq!(replay_window(0), 1);
+        assert_eq!(replay_window(1), 1);
+        assert_eq!(replay_window(4), 4);
+        assert_eq!(
+            replay_window(JournalConf::MAX_UFS_REPLAY_WINDOW),
+            JournalConf::MAX_UFS_REPLAY_WINDOW
+        );
+        assert_eq!(replay_window(100_000), JournalConf::MAX_UFS_REPLAY_WINDOW);
+    }
+
+    #[test]
+    fn classify_window_results_keeps_every_failure() {
+        let entry = |index: u64| Entry {
+            index,
+            ..Default::default()
+        };
+        let applied = |index: u64| AppliedIndex {
+            index,
+            ..Default::default()
+        };
+        let batch = [entry(7), entry(8), entry(9)];
+        let failure = |message: &str| -> CommonResult<WindowSuccess> { err_box!(message) };
+
+        // A success behind two failures is still remembered (re-applying it
+        // would redo its UFS effect), and both failures survive classification:
+        // an operator has to see every poisoned entry of the window.
+        let (successes, failures) = classify_window_results(
+            &batch,
+            vec![
+                failure("export transfer failed"),
+                Ok((applied(8), true)),
+                failure("mkdir failed"),
+            ],
+        );
+
+        assert_eq!(
+            successes.keys().copied().collect::<Vec<_>>(),
+            vec![8],
+            "a success behind a failure must still be remembered"
+        );
+        assert_eq!(
+            failures.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            vec![7, 9],
+            "every failing index of the window must be reported, not only the first"
+        );
+    }
+
     #[test]
     fn only_the_mount_point_maps_to_the_ufs_mount_root() {
         for ufs in [

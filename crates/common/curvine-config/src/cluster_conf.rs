@@ -860,6 +860,38 @@ mod tests {
         );
     }
 
+    // One replay cycle issues one raft-log point read and holds one batch per
+    // unit of the window, so an oversized value is a load error rather than a
+    // master that reads and buffers that many entries per cycle.
+    #[test]
+    fn oversized_ufs_replay_window_is_rejected() {
+        let path = std::env::temp_dir().join(format!(
+            "curvine-oversized-replay-window-conf-{}-{}.toml",
+            std::process::id(),
+            Utils::rand_str(6)
+        ));
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+                [journal]
+                ufs_replay_window = {}
+            "#,
+                super::JournalConf::MAX_UFS_REPLAY_WINDOW + 1
+            ),
+        )
+        .unwrap();
+        let err = ClusterConf::from(path.to_str().unwrap())
+            .expect_err("an oversized ufs_replay_window must be rejected")
+            .to_string();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            err.contains("journal.ufs_replay_window must be at most"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[test]
     fn transfer_init_skips_unused_master_validation() {
         let path = std::env::temp_dir().join(format!(

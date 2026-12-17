@@ -18,77 +18,22 @@ use std::{env, fs, str};
 
 fn main() {
     emit_git_rerun_if_changed();
-    println!("cargo:rerun-if-env-changed=BUILD_VERSION");
-
-    let base = env::var("OUT_DIR").unwrap_or_else(|_| ".".to_string());
-    let ver_file = format!("{}/version.rs", base);
-    let commit = get_git_head_commit();
-    let build_version = env::var("BUILD_VERSION").ok().filter(|v| !v.is_empty());
-    // Release version: the number reported by every component and compared by
-    // the compatibility checks. BUILD_VERSION (release CI) wins; otherwise the
-    // Cargo workspace version applies. This is the ONLY place a component may
-    // take its version from — `env!("CARGO_PKG_VERSION")` bypasses
-    // BUILD_VERSION and reports a stale workspace number in released binaries.
-    let pkg_version = build_version
-        .clone()
-        .unwrap_or_else(|| env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".to_string()));
-    let git_tag = get_git_tag();
-    let git_branch = get_git_branch();
-    let git_describe = get_git_describe();
-
-    // Build the source info: prefer tag over branch
-    let source_info = if is_known(&git_tag) {
-        format!("tag: {}", git_tag)
-    } else if is_known(&git_branch) {
-        format!("branch: {}", git_branch)
-    } else {
-        String::new()
-    };
-
-    // Full version string shown by `--version` and written to the startup logs.
-    // It always carries the commit the build came from — including release
-    // builds, where BUILD_VERSION replaces only the release number, not the
-    // build identity.
-    let full_version = if is_known(&commit) {
-        if source_info.is_empty() {
-            format!("{} (commit: {})", pkg_version, commit)
-        } else {
-            format!("{} (commit: {}, {})", pkg_version, commit, source_info)
-        }
-    } else {
-        pkg_version.clone()
-    };
-
-    let version_content = format!(
-        r#"/// Git commit ID (short)
-pub static GIT_VERSION: &str = "{}";
-
-/// Release version: BUILD_VERSION when provided, else the Cargo workspace
-/// version. Clean semver, parsed by the compatibility checks.
-pub static PKG_VERSION: &str = "{}";
-
-/// Git tag (if built from a tag)
-pub static GIT_TAG: &str = "{}";
-
-/// Git branch (if not built from a tag)
-pub static GIT_BRANCH: &str = "{}";
-
-/// Full version string (`<release version> (commit: <sha>[, tag|branch])`).
-/// This is what every component prints for `--version`.
-pub static VERSION: &str = "{}";
-
-/// Raw `git describe --tags --always --dirty` output captured at build time.
-pub static GIT_DESCRIBE: &str = "{}";
-"#,
-        commit, pkg_version, git_tag, git_branch, full_version, git_describe
+    // Git refs cannot contain newlines. Pass the values as data so quotes
+    // in valid branch or tag names never become part of a Rust string literal.
+    println!(
+        "cargo:rustc-env=CURVINE_GIT_COMMIT={}",
+        get_git_head_commit()
     );
-
-    fs::write(ver_file, version_content).unwrap();
+    println!("cargo:rustc-env=CURVINE_GIT_TAG={}", get_git_tag());
+    println!("cargo:rustc-env=CURVINE_GIT_BRANCH={}", get_git_branch());
+    println!(
+        "cargo:rustc-env=CURVINE_GIT_DESCRIBE={}",
+        get_git_describe()
+    );
 }
 
-/// Tell Cargo to re-run this build script when Git HEAD (or the branch it
-/// points at) changes. Uses `git rev-parse --git-path` so git worktrees work
-/// (literal `.git/HEAD` is a file there, not a directory).
+/// Watch HEAD and its branch. Resolve paths through Git because a worktree's
+/// HEAD and its shared refs live in different directories.
 fn emit_git_rerun_if_changed() {
     let Some(head_path) = git_path("HEAD") else {
         return;
@@ -109,12 +54,12 @@ fn emit_git_rerun_if_changed() {
     }
 
     // After `git pack-refs`, the loose ref may be absent and tip updates only
-    // touch packed-refs; watch it so incremental builds still refresh VERSION.
+    // touch packed-refs; watch it so incremental builds still refresh the build identity.
     if let Some(packed_refs) = git_path("packed-refs") {
         watch_if_exists(&packed_refs);
     }
 
-    // `GIT_DESCRIBE` also depends on tags. Loose tags are not covered by the
+    // `git describe` also depends on tags. Loose tags are not covered by the
     // HEAD/packed-refs watches: creating, moving, or deleting a local tag
     // changes `git describe` output without touching those files. Watch the
     // `refs/tags` directory (mtime covers create/move/delete) and every
@@ -183,12 +128,6 @@ fn list_loose_tag_files(dir: &Path) -> Vec<PathBuf> {
     }
     files.sort();
     files
-}
-
-/// True when a git probe produced a usable value (`unknown`/empty means the
-/// probe did not run, e.g. a source tree without git).
-fn is_known(value: &str) -> bool {
-    !value.is_empty() && value != "unknown"
 }
 
 fn git_path(path: &str) -> Option<PathBuf> {
