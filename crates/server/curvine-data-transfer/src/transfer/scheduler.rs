@@ -950,11 +950,17 @@ where
         }
 
         if planned.tasks.is_empty() {
+            // A load whose targets are all complete and up to date plans no
+            // tasks. Say why: an empty plan is a success, not a zero-byte run.
             let message = planned.message.clone().unwrap_or_else(|| {
-                format!(
-                    "incremental transfer complete: skipped_files={} skipped_size={}",
-                    planned.skipped_files, planned.skipped_size
-                )
+                if planned.skipped_files > 0 {
+                    format!(
+                        "incremental transfer complete: {} files ({} bytes) already cached, nothing to transfer",
+                        planned.skipped_files, planned.skipped_size
+                    )
+                } else {
+                    "transfer complete: no files to transfer".to_string()
+                }
             });
             let persisted = self.persist_planned(TransferPlannedTasks {
                 job_id: job.job_id.clone(),

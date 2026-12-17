@@ -27,8 +27,8 @@ use curvine_error::{FsError, FsResult};
 use curvine_fs_api::{Path, RpcCode};
 use curvine_model::{
     decode_task_envelope_for_kind, FileStatus, MountInfo, ProtoUtils, TransferCommand,
-    TransferJobRecord, TransferKind, TransferSourcePlan, TransferTaskInfo, TransferTaskReportInfo,
-    TransferWorkerCapabilities, WorkerAddress, WorkerInfo,
+    TransferJobRecord, TransferKind, TransferSourcePlan, TransferState, TransferTaskInfo,
+    TransferTaskReportInfo, TransferWorkerCapabilities, WorkerAddress, WorkerInfo,
 };
 use curvine_net::net::{ConnState, NetUtils};
 use curvine_proto::{
@@ -524,4 +524,86 @@ async fn scheduler_dispatches_only_to_workers_supporting_the_planner_task_type()
             assert_eq!(task.attempt_id, 1);
         }
     }
+}
+
+/// An incremental load whose targets are all up to date plans no tasks.
+struct FullySkippedPlanner;
+
+#[async_trait::async_trait]
+impl TransferPlannerPlugin for FullySkippedPlanner {
+    fn kinds(&self) -> &'static [TransferKind] {
+        &[TransferKind::Load]
+    }
+
+    fn validate_options(&self, _: &TransferCommand) -> FsResult<()> {
+        Ok(())
+    }
+
+    fn validate_direction(&self, _: &TransferCommand, _: &Path, _: &Path) -> FsResult<()> {
+        Ok(())
+    }
+
+    fn task_type(&self, _: TransferKind) -> TransferKind {
+        TransferKind::Load
+    }
+
+    async fn plan(
+        &self,
+        _: &TransferJobRecord,
+        _: &PlannerContext,
+        _: Option<&PlanningProgressSink>,
+    ) -> FsResult<PlannedTransfer> {
+        Ok(PlannedTransfer {
+            tasks: Vec::new(),
+            total_size: 0,
+            skipped_files: 7,
+            skipped_size: 700,
+            cv_metadata_epoch: None,
+            message: None,
+        })
+    }
+}
+
+/// Retrying a load whose files are all cached must complete and say so, not
+/// finish a zero-byte run with an empty progress bar.
+#[tokio::test]
+async fn fully_skipped_plan_completes_with_an_already_cached_message() {
+    let rt = Arc::new(Runtime::single());
+    let mut conf = ClusterConf::default();
+    // The default TransferConf leaves the lease unset; a zero lease expires
+    // immediately and the plan could not be persisted.
+    conf.transfer.lease_timeout = Duration::from_secs(60);
+    let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
+    let cache = ClusterMetadataCache::new(fs.clone());
+    let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt));
+    let store = Arc::new(MemoryTransferStore::new());
+    let mut registry = PlannerRegistry::new();
+    registry.register(FullySkippedPlanner).unwrap();
+    let planner = test_planner(fs, cache.clone(), factory.clone(), &conf)
+        .with_planner_registry(Arc::new(registry));
+    let job = store
+        .create_or_get_by_request_id(job(TransferKind::Load))
+        .unwrap();
+    let scheduler = TransferScheduler::new(
+        store.clone(),
+        planner,
+        cache,
+        factory,
+        "test-scheduler".into(),
+        vec![],
+        conf.transfer.clone(),
+    );
+
+    scheduler.run_once().await.unwrap();
+
+    let stored = store.get_transfer(&job.job_id).unwrap().unwrap();
+    assert_eq!(stored.state, TransferState::Completed);
+    assert_eq!(stored.summary.total_files, 0);
+    assert_eq!(stored.summary.total_size, 0);
+    assert_eq!(stored.summary.skipped_files, 7);
+    assert_eq!(stored.summary.skipped_size, 700);
+    assert_eq!(
+        stored.summary.message,
+        "incremental transfer complete: 7 files (700 bytes) already cached, nothing to transfer"
+    );
 }
