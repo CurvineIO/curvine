@@ -10845,6 +10845,11 @@ mod tests {
             .unwrap()
             .mount_id;
         assert!(!fs.mount_table.path_is_under_bind_view("/view/f"));
+        assert!(fs.mount_table.path_is_under_bind_view("/data/"));
+        assert!(fs.mount_table.path_is_under_bind_view("/data//f"));
+        assert!(fs
+            .mount_table
+            .path_is_under_bind_view("cv://cluster/data/f"));
 
         let view_opts = MountOptions::builder()
             .access_mode(curvine_model::AccessMode::ReadWrite)
@@ -10854,6 +10859,7 @@ mod tests {
             .unwrap();
         assert!(fs.mount_table.path_is_under_bind_view("/view/f"));
         assert!(fs.mount_table.path_is_under_bind_view("/view"));
+        assert!(fs.mount_table.path_is_under_bind_view("/view/a/b/c"));
         assert!(!fs.mount_table.path_is_under_bind_view("/data/f"));
         assert!(!fs.mount_table.path_is_under_bind_view("/viewer/f"));
         let parsed = curvine_fs_api::Path::from_str("/view/f").unwrap();
@@ -10867,6 +10873,31 @@ mod tests {
         assert_eq!(canonical, "/view/f");
         assert!(view.is_none());
         mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn non_plain_paths_keep_resolving_without_bind_views() {
+        let fs = test_fs("non-plain-no-bind");
+        fs.mkdir("/data", true).unwrap();
+        fs.create("/data/f", false).unwrap();
+        assert!(fs.mount_table.path_is_under_bind_view("/data/"));
+        let fs_dir = fs.fs_dir.read();
+        assert_eq!(
+            fs.resolve_path(&fs_dir, "/data/").unwrap().canonical_path(),
+            "/data"
+        );
+        assert_eq!(
+            fs.resolve_path(&fs_dir, "/data//f")
+                .unwrap()
+                .canonical_path(),
+            "/data/f"
+        );
+        assert_eq!(
+            fs.resolve_path(&fs_dir, "cv://cluster/data/f")
+                .unwrap()
+                .canonical_path(),
+            "/data/f"
+        );
     }
 
     #[tokio::test]

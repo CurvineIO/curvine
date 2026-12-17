@@ -72,6 +72,7 @@ use curvine_runtime::runtime::RpcRuntime;
 use curvine_runtime::sync::AtomicCounter;
 use log::{debug, warn};
 use once_cell::sync::OnceCell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
@@ -130,7 +131,7 @@ struct InnerMap {
     ufs_map: FastHashMap<String, Arc<MountValue>>,
     cv_map: FastHashMap<String, Arc<MountValue>>,
     mountid_map: FastHashMap<u32, Arc<MountValue>>,
-    bind_view_paths: Vec<String>,
+    bind_view_paths: HashSet<String>,
 }
 
 impl InnerMap {
@@ -143,16 +144,9 @@ impl InnerMap {
         // A bind view has no UFS index entry of its own (its `ufs_path` is the
         // source root plus its sub path) and must not overwrite the source's.
         if is_bind_view {
-            if !self
-                .bind_view_paths
-                .iter()
-                .any(|path| path == &value.info.cv_path)
-            {
-                self.bind_view_paths.push(value.info.cv_path.clone());
-            }
+            self.bind_view_paths.insert(value.info.cv_path.clone());
         } else {
-            self.bind_view_paths
-                .retain(|path| path != &value.info.cv_path);
+            self.bind_view_paths.remove(&value.info.cv_path);
             self.ufs_map.insert(value.info.ufs_path.clone(), value);
         }
         Ok(())
@@ -169,6 +163,7 @@ impl InnerMap {
         if path.is_cv() {
             if let Some(info) = self.cv_map.remove(path.path()) {
                 self.mountid_map.remove(&info.info.mount_id);
+                self.bind_view_paths.remove(&info.info.cv_path);
                 if info.info.bind_of.is_none() {
                     let _ = self.ufs_map.remove(&info.info.ufs_path);
                 }
@@ -176,19 +171,15 @@ impl InnerMap {
         } else if let Some(info) = self.ufs_map.remove(path.full_path()) {
             let _ = self.cv_map.remove(&info.info.cv_path);
             self.mountid_map.remove(&info.info.mount_id);
+            self.bind_view_paths.remove(&info.info.cv_path);
         }
-        self.bind_view_paths = self
-            .mountid_map
-            .values()
-            .filter(|mount| mount.info.bind_of.is_some())
-            .map(|mount| mount.info.cv_path.clone())
-            .collect();
     }
 
     fn path_is_under_bind_view(&self, path: &str) -> bool {
-        self.bind_view_paths
-            .iter()
-            .any(|view| cv_sub_path(view, path).is_some())
+        if self.bind_view_paths.is_empty() {
+            return false;
+        }
+        has_ancestor_in(path, &self.bind_view_paths)
     }
 
     pub fn get(&self, is_cv: bool, path: &str) -> Option<Arc<MountValue>> {
@@ -227,6 +218,25 @@ impl Drop for RefreshingGuard<'_> {
 
 fn strip_cv_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     cv_sub_path(prefix, path)
+}
+
+/// True when `path` or one of its CV ancestors is in `roots`.
+/// `path` must be a plain CV path, as produced by `Path::path()`.
+fn has_ancestor_in(path: &str, roots: &HashSet<String>) -> bool {
+    let mut current = path;
+    loop {
+        if roots.contains(current) {
+            return true;
+        }
+        if current == Path::SEPARATOR {
+            return false;
+        }
+        current = match current.rfind(Path::SEPARATOR) {
+            Some(0) => Path::SEPARATOR,
+            Some(idx) => &current[..idx],
+            None => return false,
+        };
+    }
 }
 
 pub struct MountCache {
@@ -545,10 +555,43 @@ mod tests {
         let mut mounts = InnerMap::default();
         mounts.insert(source).unwrap();
         mounts.insert(view).unwrap();
+        assert!(mounts.path_is_under_bind_view("/view"));
         assert!(mounts.path_is_under_bind_view("/view/f"));
+        assert!(mounts.path_is_under_bind_view("/view/a/b/c"));
+        assert!(!mounts.path_is_under_bind_view("/viewer/f"));
+        assert!(!mounts.path_is_under_bind_view("/data/f"));
 
         mounts.insert(replacement).unwrap();
         assert!(!mounts.path_is_under_bind_view("/view/f"));
         assert!(mounts.get(true, "/view").is_some());
+    }
+
+    #[test]
+    fn removing_a_bind_view_clears_fast_path() {
+        let mut source = opendal_oss_mount();
+        source.cv_path = "/data".to_string();
+        source.ufs_path = "oss://example-bucket/root".to_string();
+        source.mount_id = 1;
+
+        let mut view = source.clone();
+        view.cv_path = "/view".to_string();
+        view.ufs_path = "oss://example-bucket/root/ds".to_string();
+        view.mount_id = 2;
+        view.bind_of = Some(source.mount_id);
+        view.bind_sub_path = Some("ds".to_string());
+
+        let cache = MountCache::new(0);
+        {
+            let mut mounts = cache.mounts.write().unwrap();
+            mounts.insert(source).unwrap();
+            mounts.insert(view).unwrap();
+            assert!(mounts.path_is_under_bind_view("/view/a"));
+        }
+        cache.remove(&Path::from_str("/view").unwrap());
+        assert!(!cache
+            .mounts
+            .read()
+            .unwrap()
+            .path_is_under_bind_view("/view/a"));
     }
 }

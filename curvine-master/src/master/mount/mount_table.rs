@@ -31,8 +31,8 @@ pub struct MountTableInner {
     ufs2mountid: HashMap<String, u32>,
     mountid2entry: HashMap<u32, MountInfo>,
     mountpath2id: HashMap<String, u32>,
-    bind_view_paths: Vec<String>,
-    bind_view_source_roots: Vec<String>,
+    bind_view_paths: HashSet<String>,
+    bind_view_source_ancestors: HashSet<String>,
     bind_view_missing_source: Option<(String, u32)>,
     mount_child_parents: HashSet<String>,
 }
@@ -44,36 +44,66 @@ impl MountTableInner {
             && (path == Path::SEPARATOR || !path.ends_with(Path::SEPARATOR))
     }
 
+    /// True when `path` or one of its CV ancestors is in `roots`.
+    /// `path` must be a plain CV path.
+    fn has_ancestor_in(path: &str, roots: &HashSet<String>) -> bool {
+        let mut current = path;
+        loop {
+            if roots.contains(current) {
+                return true;
+            }
+            if current == Path::SEPARATOR {
+                return false;
+            }
+            current = match current.rfind(Path::SEPARATOR) {
+                Some(0) => Path::SEPARATOR,
+                Some(idx) => &current[..idx],
+                None => return false,
+            };
+        }
+    }
+
+    fn insert_with_ancestors(ancestors: &mut HashSet<String>, path: &str) {
+        let mut current = path;
+        loop {
+            ancestors.insert(current.to_string());
+            if current == Path::SEPARATOR {
+                break;
+            }
+            current = match current.rfind(Path::SEPARATOR) {
+                Some(0) => Path::SEPARATOR,
+                Some(idx) => &current[..idx],
+                None => break,
+            };
+        }
+    }
+
     /// True when `path` is a CV path under (or equal to) a bind view root.
     /// Non-plain paths are treated conservatively; callers that parsed the path
     /// already can rely on the component-aware logic below.
     fn path_hits_bind_view(&self, path: &str) -> bool {
+        if !Self::is_plain_cv_path(path) {
+            return true;
+        }
         if self.bind_view_paths.is_empty() {
             return false;
         }
-        if !Self::is_plain_cv_path(path) {
-            return true;
-        }
-        self.bind_view_paths
-            .iter()
-            .any(|view| cv_sub_path(view, path).is_some())
+        Self::has_ancestor_in(path, &self.bind_view_paths)
     }
 
     fn path_may_touch_bind_source(&self, path: &str) -> bool {
-        if self.bind_view_source_roots.is_empty() {
-            return false;
-        }
         if !Self::is_plain_cv_path(path) {
             return true;
         }
-        self.bind_view_source_roots
-            .iter()
-            .any(|root| cv_sub_path(path, root).is_some())
+        if self.bind_view_source_ancestors.is_empty() {
+            return false;
+        }
+        self.bind_view_source_ancestors.contains(path)
     }
 
     fn refresh_path_indexes(&mut self) {
         self.bind_view_paths.clear();
-        self.bind_view_source_roots.clear();
+        self.bind_view_source_ancestors.clear();
         self.bind_view_missing_source = None;
         self.mount_child_parents.clear();
         for entry in self.mountid2entry.values() {
@@ -85,7 +115,7 @@ impl MountTableInner {
             let Some(source_id) = entry.bind_of else {
                 continue;
             };
-            self.bind_view_paths.push(entry.cv_path.clone());
+            self.bind_view_paths.insert(entry.cv_path.clone());
             let Some(sub_path) = entry
                 .bind_sub_path
                 .as_deref()
@@ -94,9 +124,10 @@ impl MountTableInner {
                 continue;
             };
             match self.mountid2entry.get(&source_id) {
-                Some(source) => self
-                    .bind_view_source_roots
-                    .push(join_mount_sub_path(&source.cv_path, sub_path)),
+                Some(source) => {
+                    let source_root = join_mount_sub_path(&source.cv_path, sub_path);
+                    Self::insert_with_ancestors(&mut self.bind_view_source_ancestors, &source_root);
+                }
                 None => {
                     if self.bind_view_missing_source.is_none() {
                         self.bind_view_missing_source = Some((entry.cv_path.clone(), source_id));
@@ -167,8 +198,8 @@ impl MountTable {
             ufs2mountid: HashMap::new(),
             mountid2entry: HashMap::new(),
             mountpath2id: HashMap::new(),
-            bind_view_paths: Vec::new(),
-            bind_view_source_roots: Vec::new(),
+            bind_view_paths: HashSet::new(),
+            bind_view_source_ancestors: HashSet::new(),
             bind_view_missing_source: None,
             mount_child_parents: HashSet::new(),
         };
@@ -218,8 +249,8 @@ impl MountTable {
             ufs2mountid: HashMap::new(),
             mountid2entry: HashMap::new(),
             mountpath2id: HashMap::new(),
-            bind_view_paths: Vec::new(),
-            bind_view_source_roots: Vec::new(),
+            bind_view_paths: HashSet::new(),
+            bind_view_source_ancestors: HashSet::new(),
             bind_view_missing_source: None,
             mount_child_parents: HashSet::new(),
         };
