@@ -210,6 +210,23 @@ impl_reader_for_enum! {
 }
 
 impl UnifiedReader {
+    /// Attach attribution once at open. A cache hit stays unmetered until
+    /// FallbackFsReader actually switches to UFS.
+    pub fn with_ufs_source(mut self, source: curvine_fs_api::UfsReadSource) -> Self {
+        match &mut self {
+            Self::Cv(_) => {}
+            Self::Fallback(reader) => reader.set_ufs_source(source),
+            #[cfg(feature = "opendal")]
+            Self::Opendal(reader) => reader.read_source = source,
+            #[cfg(feature = "oss-hdfs")]
+            Self::OssHdfs(reader) => reader.read_source = source,
+            #[cfg(feature = "cosn")]
+            Self::Cosn(reader) => reader.read_source = source,
+            Self::Local(reader) => reader.read_source = source,
+        }
+        self
+    }
+
     /// Bound speculative Curvine RPCs to the caller's current file range.
     pub fn set_read_end(&mut self, end: i64) {
         match self {
@@ -259,6 +276,20 @@ pub enum UfsReader {
     Cosn(CosnReader),
 
     Local(LocalReader),
+}
+
+impl UfsReader {
+    fn set_ufs_source(&mut self, source: curvine_fs_api::UfsReadSource) {
+        match self {
+            #[cfg(feature = "opendal")]
+            Self::Opendal(reader) => reader.read_source = source,
+            #[cfg(feature = "oss-hdfs")]
+            Self::OssHdfs(reader) => reader.read_source = source,
+            #[cfg(feature = "cosn")]
+            Self::Cosn(reader) => reader.read_source = source,
+            Self::Local(reader) => reader.read_source = source,
+        }
+    }
 }
 
 impl_reader_for_enum! {
