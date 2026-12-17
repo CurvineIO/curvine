@@ -1,3 +1,4 @@
+import { formatBytes } from '@/lib/format'
 import type { TransferJob, TransferKind, TransferMount, TransferProgress, TransferState } from '@/lib/transfer-types'
 
 /** Job states that no longer change without a new run. */
@@ -41,7 +42,15 @@ export function displayState(state: string): string {
   return (state || 'unknown').replace(/_/g, ' ')
 }
 
-export function progressPercent(progress: TransferProgress | null | undefined): number {
+/** A completed job has no bytes left, even when an incremental plan planned no
+ * tasks at all: the bar is full, not empty. */
+export function progressPercent(
+  progress: TransferProgress | null | undefined,
+  state?: string,
+): number {
+  if (state === 'completed') {
+    return 100
+  }
   if (!progress) {
     return 0
   }
@@ -51,6 +60,19 @@ export function progressPercent(progress: TransferProgress | null | undefined): 
     return 0
   }
   return Math.min(100, Math.max(0, Math.floor((loaded * 100) / total)))
+}
+
+/** Why a plan had no tasks: load skips what is already cached, resync skips
+ * what is already in sync. `null` when nothing was skipped. */
+export function skippedProgressLabel(job: TransferJob): string | null {
+  const files = Number(job.progress.skipped_files) || 0
+  if (files <= 0) {
+    return null
+  }
+  if (job.kind === 'resync') {
+    return `${files.toLocaleString()} entries already in sync`
+  }
+  return `${files.toLocaleString()} files already cached (${formatBytes(job.progress.skipped_size)})`
 }
 
 export function shortId(jobId: string | null | undefined): string {

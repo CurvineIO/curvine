@@ -20,6 +20,13 @@ export type TransferState =
 export interface TransferProgress {
   loaded_size: number
   total_size: number
+  /** Files planned for transfer, excluding skipped ones. */
+  total_files: number
+  /** Planned files that have completed. */
+  loaded_files: number
+  /** Files an incremental plan skipped because they were already cached. */
+  skipped_files: number
+  skipped_size: number
   update_time: number
   message: string
 }
