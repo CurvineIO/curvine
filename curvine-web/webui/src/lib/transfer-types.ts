@@ -24,7 +24,7 @@ export interface TransferProgress {
   total_files: number
   /** Planned files that have completed. */
   loaded_files: number
-  /** Files an incremental plan skipped because they were already cached. */
+  /** Files the plan skipped: already cached (load) or left alone (resync). */
   skipped_files: number
   skipped_size: number
   update_time: number

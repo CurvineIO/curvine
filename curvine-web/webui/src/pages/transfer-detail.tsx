@@ -135,7 +135,7 @@ function TransferDetailPage({ jobId }: { jobId: string }) {
   }
 
   const percent = progressPercent(job.progress, job.state)
-  const skipped = job.progress.total_size <= 0 ? skippedProgressLabel(job) : null
+  const skipped = job.progress.total_files === 0 ? skippedProgressLabel(job) : null
 
   return (
     <div className="space-y-4">

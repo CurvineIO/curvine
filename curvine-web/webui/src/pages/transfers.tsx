@@ -323,7 +323,7 @@ export function TransfersPage() {
                 ) : (
                   jobs.map(job => {
                     const percent = progressPercent(job.progress, job.state)
-                    const skipped = job.progress.total_size <= 0 ? skippedProgressLabel(job) : null
+                    const skipped = job.progress.total_files === 0 ? skippedProgressLabel(job) : null
                     return (
                       <tr key={job.job_id} className="border-b last:border-b-0 hover:bg-accent/40">
                         <td className="px-4 py-3">
