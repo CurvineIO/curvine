@@ -161,9 +161,9 @@ pub struct WorkerConf {
     /// the worker (Submits and task reports then wait for the whole
     /// `rpc_timeout_ms` before they fail).
     ///
-    /// `0` (default) keeps the legacy behaviour of sharing the RPC runtime; a
-    /// worker that runs many concurrent transfers should opt in with 8-32
-    /// threads.
+    /// `0` keeps the legacy behaviour of sharing the RPC runtime. The default
+    /// is 32: a transfer task that writes blocks synchronously otherwise
+    /// starves Submit/report handling on the same runtime.
     pub transfer_io_threads: usize,
 
     /// Blocking-pool cap (`max_blocking_threads`) of the data-plane runtime.
@@ -245,6 +245,8 @@ pub struct WorkerConf {
 
     pub block_replication_concurrency_limit: usize,
     pub block_replication_chunk_size: usize,
+    /// Source-side replication bytes per second (e.g. "200MB"); "0" is unlimited.
+    pub block_replication_bandwidth: String,
 
     // Enable S3 gateway alongside worker
     pub enable_s3_gateway: bool,
@@ -384,6 +386,21 @@ impl WorkerConf {
         Ok(())
     }
 
+    /// Parse the source-side replication bandwidth in bytes per second.
+    pub fn replication_bytes_per_sec(&self) -> CommonResult<u64> {
+        let rate = self.block_replication_bandwidth.trim();
+        if rate == "0" {
+            return Ok(0);
+        }
+        match ByteUnit::from_str(rate).map(|unit| unit.as_byte()) {
+            Ok(bytes) if (1..=i64::MAX as u64).contains(&bytes) => Ok(bytes),
+            _ => err_box!(
+                "worker.block_replication_bandwidth must be \"0\" or a positive byte rate no greater than i64::MAX, got '{}'",
+                rate
+            ),
+        }
+    }
+
     /// Whether the startup checksum scan runs: it needs read verification.
     pub fn checksum_scan_enabled(&self) -> bool {
         self.block_checksum_verify && self.block_checksum_scan_on_start
@@ -408,7 +425,7 @@ impl Default for WorkerConf {
             io_slow_threshold: "100ms".to_string(),
             io_threads: 32,
             worker_threads: Utils::worker_threads(32),
-            transfer_io_threads: 0,
+            transfer_io_threads: 32,
             transfer_blocking_threads: Utils::worker_threads(64),
             io_timeout: "10m".to_string(),
             io_close_idle: false,
@@ -436,6 +453,7 @@ impl Default for WorkerConf {
             pipe_pool_idle_time: 0,
             block_replication_concurrency_limit: 100,
             block_replication_chunk_size: 1024 * 1024,
+            block_replication_bandwidth: "0".to_owned(),
             enable_s3_gateway: false,
             spdk_disk: SpdkConf::default(),
             compatibility: CompatibilityConf::default(),
@@ -472,6 +490,24 @@ mod tests {
         // 128KB write chunk at 100ms is ~1.25MB/s: clearly abnormal on any local
         // disk, while 300ms would only fire on an almost hung device.
         assert_eq!(WorkerConf::default().io_slow_us(), 100_000);
+    }
+
+    #[test]
+    fn replication_bandwidth_config_defaults_and_validates() {
+        assert_eq!(
+            WorkerConf::default().replication_bytes_per_sec().unwrap(),
+            0
+        );
+        let mut conf: WorkerConf =
+            toml::from_str(r#"block_replication_bandwidth = "200MB""#).unwrap();
+        assert_eq!(
+            conf.replication_bytes_per_sec().unwrap(),
+            200 * curvine_runtime::common::ByteUnit::MB
+        );
+        for invalid in ["", "fast", "-1MB", "0.5B", "1e100MB", "1MB/s"] {
+            conf.block_replication_bandwidth = invalid.into();
+            assert!(conf.replication_bytes_per_sec().is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -605,18 +641,16 @@ mod transfer_runtime_conf_tests {
     use super::WorkerConf;
 
     #[test]
-    fn transfer_runtime_is_opt_in() {
+    fn transfer_runtime_is_isolated_by_default() {
         let conf = WorkerConf::default();
-        // Sharing the RPC runtime stays the default so existing deployments are
-        // unchanged; isolation is enabled by setting transfer_io_threads.
-        assert_eq!(conf.transfer_io_threads, 0);
+        assert_eq!(conf.transfer_io_threads, 32);
         assert_eq!(conf.transfer_blocking_threads, conf.worker_threads.max(64));
     }
 
     #[test]
     fn transfer_runtime_keys_parse_and_allow_legacy_sharing() {
         let partial: WorkerConf = toml::from_str("data_dir = [\"/data/data1\"]").unwrap();
-        assert_eq!(partial.transfer_io_threads, 0);
+        assert_eq!(partial.transfer_io_threads, 32);
 
         let explicit: WorkerConf = toml::from_str(
             "data_dir = [\"/data/data1\"]\ntransfer_io_threads = 4\ntransfer_blocking_threads = 32",

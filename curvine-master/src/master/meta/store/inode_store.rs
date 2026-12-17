@@ -35,10 +35,50 @@ use std::sync::Arc;
 
 /// Bulk-loaded metadata from RocksDB, used as input for in-memory tree assembly.
 struct SnapshotData {
-    /// parent_id -> list of (child_name, child_id) edges
+    /// parent_id -> list of (child_name, child_id) edges, in name order
     edges: HashMap<i64, Vec<(String, i64)>>,
-    /// inode_id -> deserialized InodeView
-    inodes: HashMap<i64, InodeView>,
+    /// Directories, decoded whole: they become nodes of the tree.
+    dirs: HashMap<i64, InodeView>,
+    /// Files sorted by id, reduced to what assembling the tree needs.
+    files: Vec<(i64, FileSlot)>,
+}
+
+/// What one inode-range scan produced: its directories and its files.
+type InodeRangePart = (Vec<(i64, InodeView)>, Vec<(i64, FileSlot)>);
+/// All directories by id, and all files sorted by id.
+type LoadedInodes = (HashMap<i64, InodeView>, Vec<(i64, FileSlot)>);
+
+/// Upper bound on restore scan threads.
+const RESTORE_MAX_THREADS: usize = 16;
+/// Id spans below this are scanned by one thread.
+const RESTORE_MIN_SPLIT_SPAN: i64 = 65_536;
+/// Files indexed in the TTL buckets per lock acquisition during a restore.
+const RESTORE_TTL_BATCH: usize = 65_536;
+
+/// What assembling the tree needs from a file inode.
+#[derive(Debug, Clone, Copy)]
+struct FileSlot {
+    ttl: FileTtl,
+    /// Set by the first edge that reaches the file; later edges are hard links.
+    linked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileTtl {
+    Never,
+    ExpiresAt(i64),
+    /// The storage policy could not be read.
+    Unreadable,
+}
+
+impl FileTtl {
+    fn of(inode: &InodeView) -> Self {
+        match inode.expiration_ms() {
+            Ok(Some(ms)) => FileTtl::ExpiresAt(ms),
+            Ok(None) => FileTtl::Never,
+            Err(_) => FileTtl::Unreadable,
+        }
+    }
 }
 
 /// Lightweight phase-timing / counter collector for create_tree restore.
@@ -204,8 +244,10 @@ impl InodeStore {
         Ok(())
     }
 
-    /// Record one ownership hint. Used by the rebuild path (the lock table is the
-    /// source of truth) and by the apply paths above.
+    /// Record one ownership hint. The lock table is the source of truth, so the
+    /// lock-owner index is always derivable from it; the rebuild is exercised
+    /// only by `client_owner_tests`. The apply paths above ride in the same
+    /// batch through [`InodeWriteBatch::add_client_owner`].
     pub fn add_client_owner(&self, client_id: &str, kind: OwnerKind, ino: i64) -> CommonResult<()> {
         self.store.add_client_owner(client_id, kind, ino)
     }
@@ -408,21 +450,52 @@ impl InodeStore {
         Ok(del_res)
     }
 
+    /// Refresh TTL bucket entries for a batch of persisted inodes. Single-inode
+    /// updates stay allocation-free; multi-inode batches acquire the TTL index
+    /// lock once.
+    fn refresh_ttl_inodes(&self, inodes: &[InodeView]) {
+        if inodes.is_empty() {
+            return;
+        }
+        if inodes.len() == 1 {
+            self.ttl_bucket_list.add(&inodes[0]);
+            return;
+        }
+        let mut updates = Vec::with_capacity(inodes.len());
+        for inode in inodes {
+            if inode.is_file_entry() {
+                self.ttl_bucket_list.add(inode);
+                continue;
+            }
+            match inode.expiration_ms() {
+                Ok(expiration_ms) => updates.push((inode.id(), expiration_ms)),
+                Err(_) => self.ttl_bucket_list.add(inode),
+            }
+        }
+        self.ttl_bucket_list.add_expirations(updates);
+    }
+
     pub fn apply_free(&self, inodes: Vec<InodeView>) -> CommonResult<()> {
         let mut batch = self.store.new_batch();
-        for inode in inodes {
-            batch.write_inode(&inode)?;
+        for inode in &inodes {
+            batch.write_inode(inode)?;
         }
         batch.commit()?;
+        // A released `Free` file no longer owes TTL work, and a deferred free
+        // may now be worth retrying: let the index re-read the expiration.
+        self.refresh_ttl_inodes(&inodes);
         Ok(())
     }
 
     pub fn apply_cache_invalidations(&self, inodes: Vec<InodeView>) -> CommonResult<()> {
         let mut batch = self.store.new_batch();
-        for inode in inodes {
-            batch.write_inode(&inode)?;
+        for inode in &inodes {
+            batch.write_inode(inode)?;
         }
         batch.commit()?;
+        // A failed or re-opened invalidation changes what the TTL scan may
+        // retry, so the index must not keep the pre-write entry.
+        self.refresh_ttl_inodes(&inodes);
         Ok(())
     }
 
@@ -457,6 +530,12 @@ impl InodeStore {
         batch.write_inode(dst_parent)?;
 
         batch.commit()?;
+
+        // Moving a name into or out of trash changes whether the inode owes
+        // TTL cleanup at all, so the live index has to follow the move.
+        if src_inode.is_trash_entry() != dst_inode.is_trash_entry() {
+            self.ttl_bucket_list.add(dst_inode);
+        }
 
         Ok(())
     }
@@ -569,10 +648,12 @@ impl InodeStore {
         let mut batch = self.store.new_batch();
         for inode in &inodes {
             batch.write_inode(inode)?;
-            self.ttl_bucket_list.add(inode);
         }
         batch.commit()?;
 
+        // The whole batch was written; refresh once instead of taking the TTL
+        // index lock per inode.
+        self.refresh_ttl_inodes(&inodes);
         Ok(())
     }
 
@@ -795,12 +876,16 @@ impl InodeStore {
     // Restore to a directory tree from rocksdb.
     //
     // Two-phase bulk-load approach (Issue #964):
-    //   Phase 1: Sequentially scan entire `edges` and `inodes` column families
-    //            into in-memory HashMaps, eliminating O(N) point lookups.
-    //            Inode deserialization is parallelised across available cores.
-    //   Phase 2: Assemble the in-memory directory tree via BFS, moving InodeView
-    //            values out of the HashMap (zero cloning) and applying the same
-    //            repair logic as the previous per-inode-lookup implementation.
+    //   Phase 1: Scan the `edges` column family into a parent -> children map,
+    //            and the `inodes` column family in parallel id ranges. Only
+    //            directories are kept whole; each file is reduced to its TTL as
+    //            soon as it is decoded, because the tree keeps just a name and
+    //            an id per file. Holding every decoded file at once used to set
+    //            the restore's peak memory.
+    //   Phase 2: Assemble the in-memory directory tree breadth first. Each
+    //            directory's children are built in one pass from its edges,
+    //            which arrive sorted by name, with the same repair logic as the
+    //            previous per-inode-lookup implementation.
     pub fn create_tree(&self) -> CommonResult<(i64, InodeView)> {
         let mut timer = RestoreTimer::new();
 
@@ -829,7 +914,7 @@ impl InodeStore {
 
     /// Phase 1: Bulk-load all edges and inodes from RocksDB into memory.
     fn load_snapshot_data(&self, timer: &mut RestoreTimer) -> CommonResult<SnapshotData> {
-        // --- 1a. Scan edges CF → group by parent_id ---
+        // --- 1a. Scan edges CF → group by parent_id, in name order ---
         let mut edges: HashMap<i64, Vec<(String, i64)>> = HashMap::new();
         let edges_iter = self.store.bulk_scan_edges()?;
         for item in edges_iter {
@@ -844,210 +929,221 @@ impl InodeStore {
         }
         timer.mark("scan_edges");
 
-        // --- 1b. Scan inodes CF → collect raw bytes ---
-        let mut raw_inodes: Vec<(i64, Vec<u8>)> = Vec::new();
-        let inodes_iter = self.store.bulk_scan_inodes()?;
-        for item in inodes_iter {
-            let (key, value) = try_err!(item);
-            let inode_id = RocksUtils::i64_from_bytes(&key)?;
-            raw_inodes.push((inode_id, value.to_vec()));
-        }
-        timer.inode_count = raw_inodes.len();
+        // --- 1b. Scan and decode inodes CF in parallel id ranges ---
+        let (dirs, files) = self.load_inodes()?;
+        timer.inode_count = dirs.len() + files.len();
         timer.mark("scan_inodes");
 
-        // --- 1c. Parallel-deserialize inodes ---
-        let inodes = Self::parallel_deserialize_inodes(raw_inodes)?;
-        timer.mark("deserialize_inodes");
-
-        Ok(SnapshotData { edges, inodes })
+        Ok(SnapshotData { edges, dirs, files })
     }
 
-    /// Parallel-deserialize raw inode bytes into a HashMap using std::thread::scope.
-    /// Falls back to single-threaded for small datasets.
-    fn parallel_deserialize_inodes(
-        raw: Vec<(i64, Vec<u8>)>,
-    ) -> CommonResult<HashMap<i64, InodeView>> {
-        let total = raw.len();
-        let mut inodes = HashMap::with_capacity(total);
-
-        let num_threads = std::thread::available_parallelism()
+    /// Reads the inodes column family with one thread per id range. Ranges are
+    /// disjoint and ordered, so concatenating their files keeps them sorted by
+    /// id for the binary search in the tree build. A negative id breaks that:
+    /// keys are big-endian, so it scans after every positive id.
+    fn load_inodes(&self) -> CommonResult<LoadedInodes> {
+        let Some((first, last)) = self.store.inode_id_bounds()? else {
+            return Ok((HashMap::new(), Vec::new()));
+        };
+        let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .min(total.max(1));
+            .min(RESTORE_MAX_THREADS);
+        let ranges = Self::split_id_range(first, last, threads);
 
-        if num_threads <= 1 || total < 1000 {
-            for (id, bytes) in raw {
-                let inode: InodeView = MetadataCodec::decode(&bytes)?;
-                inodes.insert(id, inode);
-            }
-            return Ok(inodes);
-        }
-
-        let chunk_size = total.div_ceil(num_threads);
-
-        // Borrow raw as slices — no cloning of Vec<u8> payloads.
-        // std::thread::scope guarantees all threads are joined before the
-        // scope returns, so borrowing raw for the scope lifetime is safe.
-        let thread_results = std::thread::scope(|s| -> CommonResult<Vec<Vec<(i64, InodeView)>>> {
-            let handles: Vec<_> = raw
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    s.spawn(move || -> CommonResult<Vec<(i64, InodeView)>> {
-                        let mut result = Vec::with_capacity(chunk.len());
-                        for (id, bytes) in chunk {
-                            let inode: InodeView = MetadataCodec::decode(bytes)?;
-                            result.push((*id, inode));
-                        }
-                        Ok(result)
-                    })
-                })
+        let store = &self.store;
+        let parts = std::thread::scope(|s| -> CommonResult<Vec<InodeRangePart>> {
+            let handles: Vec<_> = ranges
+                .into_iter()
+                .map(|range| s.spawn(move || Self::scan_inode_range(store, range)))
                 .collect();
-
-            let mut all = Vec::with_capacity(handles.len());
-            for h in handles {
-                let inner = match h.join() {
-                    Ok(result) => result,
-                    Err(_) => return err_box!("thread panicked during inode deserialization"),
-                };
-                all.push(inner?);
+            let mut parts = Vec::with_capacity(handles.len());
+            for handle in handles {
+                match handle.join() {
+                    Ok(part) => parts.push(part?),
+                    Err(_) => return err_box!("thread panicked during inode scan"),
+                }
             }
-            Ok(all)
+            Ok(parts)
         })?;
 
-        for chunk_result in thread_results {
-            for (id, inode) in chunk_result {
-                inodes.insert(id, inode);
+        let dir_count = parts.iter().map(|(d, _)| d.len()).sum();
+        let file_count = parts.iter().map(|(_, f)| f.len()).sum();
+        let mut dirs = HashMap::with_capacity(dir_count);
+        let mut files = Vec::with_capacity(file_count);
+        for (part_dirs, part_files) in parts {
+            dirs.extend(part_dirs);
+            files.extend(part_files);
+        }
+        if !files.is_sorted_by_key(|(id, _)| *id) {
+            files.sort_unstable_by_key(|(id, _)| *id);
+        }
+        Ok((dirs, files))
+    }
+
+    /// Splits the ids `first..=last` into up to `parts` ordered ranges
+    /// `[start, end)`; the last one is open. Falls back to one full scan when
+    /// the key order is not the numeric order (a negative id sorts after the
+    /// positive ones) or the range is too small to be worth splitting.
+    fn split_id_range(first: i64, last: i64, parts: usize) -> Vec<Option<(i64, Option<i64>)>> {
+        let span = last.saturating_sub(first);
+        if parts <= 1 || first < 0 || last < first || span < RESTORE_MIN_SPLIT_SPAN {
+            return vec![None];
+        }
+        let step = span / parts as i64 + 1;
+        (0..parts as i64)
+            .map(|k| {
+                let start = first + k * step;
+                let end = start + step;
+                Some((start, (end <= last).then_some(end)))
+            })
+            .take_while(|range| range.is_some_and(|(start, _)| start <= last))
+            .collect()
+    }
+
+    /// Decodes one id range (`None`: the whole column family). Directories are
+    /// kept whole; files are reduced to their TTL right away.
+    fn scan_inode_range(
+        store: &RocksInodeStore,
+        range: Option<(i64, Option<i64>)>,
+    ) -> CommonResult<InodeRangePart> {
+        let iter = match range {
+            Some((start, end)) => store.bulk_scan_inodes_range(start, end)?,
+            None => store.bulk_scan_inodes()?,
+        };
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for item in iter {
+            let (key, value) = try_err!(item);
+            let id = RocksUtils::i64_from_bytes(&key)?;
+            let inode: InodeView = MetadataCodec::decode(&value)?;
+            if inode.is_dir() {
+                dirs.push((id, inode));
+            } else {
+                let slot = FileSlot {
+                    ttl: FileTtl::of(&inode),
+                    linked: false,
+                };
+                files.push((id, slot));
             }
         }
-
-        Ok(inodes)
+        Ok((dirs, files))
     }
 
     /// Phase 2 + 3: Assemble the in-memory directory tree from bulk-loaded data.
     ///
-    /// Uses BFS with `HashMap::remove()` to move `InodeView` values into the tree
-    /// (zero cloning). Repair logic (orphaned edges, duplicate directory edges,
-    /// name/parent mismatches) is preserved exactly from the previous implementation.
+    /// Repair logic (orphaned edges, duplicate directory edges, name/parent
+    /// mismatches) is preserved exactly from the previous implementation.
     fn build_tree_from_data(
         &self,
-        mut data: SnapshotData,
+        data: SnapshotData,
         timer: &mut RestoreTimer,
     ) -> CommonResult<(i64, InodeView)> {
+        let SnapshotData {
+            mut edges,
+            mut dirs,
+            mut files,
+        } = data;
+
         // Load root metadata from the bulk-loaded inodes (or create default).
-        let mut root = data
-            .inodes
+        let mut root = dirs
             .remove(&ROOT_INODE_ID)
             .unwrap_or_else(FsDir::create_root);
 
-        // BFS stack: (parent_ptr, parent_id)
-        let mut stack: VecDeque<(InodePtr, i64)> = VecDeque::new();
-        stack.push_back((root.as_ptr(), ROOT_INODE_ID));
+        // BFS queue: (parent_ptr, parent_id)
+        let mut queue: VecDeque<(InodePtr, i64)> = VecDeque::new();
+        queue.push_back((root.as_ptr(), ROOT_INODE_ID));
 
         let mut last_inode_id = ROOT_INODE_ID;
         let mut dir_edges: HashMap<i64, (i64, String)> = HashMap::new();
-        let mut seen_ids: HashSet<i64> = HashSet::new();
+        let mut ttl_batch: Vec<(i64, FileTtl)> = Vec::with_capacity(RESTORE_TTL_BATCH);
         let mut repair_batch = self.store.new_batch();
         let mut has_repairs = false;
 
-        while let Some((mut parent, parent_id)) = stack.pop_front() {
-            // Look up children for this directory (O(1) HashMap — no RocksDB access).
-            let children = match data.edges.get(&parent_id) {
-                Some(c) => c,
-                None => continue,
+        while let Some((mut parent, parent_id)) = queue.pop_front() {
+            // Take the edges over: their names move into the tree uncopied.
+            let Some(parent_edges) = edges.remove(&parent_id) else {
+                continue;
             };
+            let mut children = Vec::with_capacity(parent_edges.len());
 
-            for (edge_name, child_id) in children {
-                last_inode_id = last_inode_id.max(*child_id);
+            for (edge_name, child_id) in parent_edges {
+                last_inode_id = last_inode_id.max(child_id);
 
-                // Check for duplicate directory edge BEFORE removing from inodes.
                 // A directory can only have one parent; if we've already seen this
                 // directory id, the current edge is a duplicate and must be deleted.
-                if let Some((old_parent_id, old_name)) = dir_edges.get(child_id) {
-                    log::warn!(
+                if let Some((old_parent_id, old_name)) = dir_edges.get(&child_id) {
+                    warn!(
                         "create_tree: directory inode {} has multiple parent edges: keeping parent {} name '{}', dropping parent {} name '{}'",
                         child_id, old_parent_id, old_name, parent_id, edge_name
                     );
-                    repair_batch.delete_child(parent_id, edge_name)?;
+                    repair_batch.delete_child(parent_id, &edge_name)?;
                     has_repairs = true;
                     timer.repair_count += 1;
                     continue;
                 }
 
-                // Check if this is a hard-linked file (already consumed for another edge).
-                // Files can have multiple parent edges; each edge gets its own FileEntry.
-                if seen_ids.contains(child_id) {
-                    timer.file_count += 1;
-                    let entry = InodeView::new_entry(edge_name.clone(), *child_id);
-                    parent.add_child(entry)?;
+                if let Some(mut dir) = dirs.remove(&child_id) {
+                    dir_edges.insert(child_id, (parent_id, edge_name.clone()));
+
+                    // Name / parent_id mismatch repair
+                    if dir.name() != edge_name.as_str()
+                        || dir.as_dir_ref()?.parent_id() != parent_id
+                    {
+                        dir.change_name(edge_name);
+                        dir.set_parent_id(parent_id);
+                        repair_batch.write_inode(&dir)?;
+                        has_repairs = true;
+                        timer.repair_count += 1;
+                    }
+                    self.ttl_bucket_list.add(&dir);
+                    // Don't count root directory
+                    if child_id != ROOT_INODE_ID {
+                        timer.dir_count += 1;
+                    }
+                    children.push(dir);
                     continue;
                 }
 
-                // Move the inode out of the HashMap — zero cloning.
-                // seen_ids is updated only after a successful lookup so that orphaned
-                // edges (missing inode) are not recorded as "seen". Otherwise a second
-                // edge to the same missing inode would be misclassified as a hard-link
-                // and added to the tree as a FileEntry pointing at a non-existent inode.
-                let store_inode = match data.inodes.remove(child_id) {
-                    Some(v) => {
-                        seen_ids.insert(*child_id);
-                        v
+                match files.binary_search_by_key(&child_id, |(id, _)| *id) {
+                    Ok(index) => {
+                        // Files can have multiple parent edges (hard links); each
+                        // edge gets its own FileEntry, the inode is indexed once.
+                        let slot = &mut files[index].1;
+                        if !slot.linked {
+                            slot.linked = true;
+                            ttl_batch.push((child_id, slot.ttl));
+                            if ttl_batch.len() >= RESTORE_TTL_BATCH {
+                                self.index_file_ttls(ttl_batch.drain(..));
+                            }
+                        }
+                        timer.file_count += 1;
+                        children.push(InodeView::new_entry(edge_name, child_id));
                     }
-                    None => {
+                    Err(_) => {
                         // Orphaned edge: inode was deleted but edge was not cleaned up
                         // by older buggy metadata updates. Drop the edge durably so
                         // recovery does not keep replaying the same broken namespace entry.
-                        log::warn!(
+                        warn!(
                             "create_tree: orphaned edge detected, parent_id={}, edge_name='{}', child_id={} has no inode, dropping edge",
                             parent_id,
                             edge_name,
                             child_id
                         );
-                        repair_batch.delete_child(parent_id, edge_name)?;
+                        repair_batch.delete_child(parent_id, &edge_name)?;
                         has_repairs = true;
                         timer.orphaned_count += 1;
                         timer.repair_count += 1;
-                        continue;
                     }
-                };
-
-                let inode = match store_inode {
-                    InodeView::Dir(_) => {
-                        let mut store_inode = store_inode;
-                        dir_edges.insert(*child_id, (parent_id, edge_name.clone()));
-
-                        // Name / parent_id mismatch repair
-                        if store_inode.name() != edge_name.as_str()
-                            || store_inode.as_dir_ref()?.parent_id() != parent_id
-                        {
-                            store_inode.change_name(edge_name.clone());
-                            store_inode.set_parent_id(parent_id);
-                            repair_batch.write_inode(&store_inode)?;
-                            has_repairs = true;
-                            timer.repair_count += 1;
-                        }
-                        self.ttl_bucket_list.add(&store_inode);
-                        // Don't count root directory
-                        if *child_id != ROOT_INODE_ID {
-                            timer.dir_count += 1;
-                        }
-                        store_inode
-                    }
-                    _ => {
-                        self.ttl_bucket_list.add(&store_inode);
-                        timer.file_count += 1;
-                        // Use lightweight FileEntry instead of the full inode
-                        InodeView::new_entry(edge_name.clone(), *child_id)
-                    }
-                };
-
-                let child_ptr = parent.add_child(inode)?;
-
-                // If directory, push onto stack for its children
-                if child_ptr.is_dir() {
-                    stack.push_back((child_ptr, *child_id));
                 }
             }
+
+            for dir_ptr in parent.as_dir_mut()?.set_sorted_children(children) {
+                let dir_id = dir_ptr.id();
+                queue.push_back((dir_ptr, dir_id));
+            }
         }
+        self.index_file_ttls(ttl_batch);
 
         // Commit repairs atomically
         if has_repairs {
@@ -1056,6 +1152,26 @@ impl InodeStore {
         timer.mark("build_tree");
 
         Ok((last_inode_id, root))
+    }
+
+    /// Indexes restored files in the TTL buckets, one lock per batch. An
+    /// unreadable policy is logged and counted, as `TtlBucketList::add` does.
+    fn index_file_ttls(&self, items: impl IntoIterator<Item = (i64, FileTtl)>) {
+        let items = items.into_iter().filter_map(|(id, ttl)| match ttl {
+            FileTtl::Never => Some((id, None)),
+            FileTtl::ExpiresAt(ms) => Some((id, Some(ms))),
+            FileTtl::Unreadable => {
+                warn!(
+                    "ttl_bucket: skip add for inode {}: unreadable storage policy",
+                    id
+                );
+                if let Ok(metrics) = Master::get_metrics() {
+                    metrics.ttl_skipped_inodes.inc();
+                }
+                None
+            }
+        });
+        self.ttl_bucket_list.add_expirations(items);
     }
 
     pub fn get_file_locations(
@@ -1357,7 +1473,14 @@ impl InodeStore {
     fn rebuild_store(conf: DBConf, source: Option<&str>) -> CommonResult<Arc<RocksInodeStore>> {
         FileUtils::delete_path(&conf.data_dir, true)?;
         if let Some(path) = source {
-            FileUtils::copy_dir(path, &conf.data_dir)?;
+            // A metadata snapshot directory also carries the journal entries
+            // the UFS replayer still owes. That payload is installed into the
+            // log store, not into the metadata database.
+            FileUtils::copy_dir_skipping(
+                path,
+                &conf.data_dir,
+                &[curvine_raft::raft::OWED_ENTRIES_FILE],
+            )?;
         }
         Ok(Arc::new(RocksInodeStore::new(conf, false)?))
     }
@@ -1705,12 +1828,39 @@ mod tests {
             batch.commit()?;
         }
 
-        let (_, _restored) = store.create_tree()?;
-        // get_file_counts() returns (dir_count, file_count)
-        let (dir_count, file_count) = store.get_file_counts();
+        let (_, restored) = store.create_tree()?;
 
-        assert_eq!(file_count, (num_dirs * files_per_dir) as i64);
-        assert_eq!(dir_count, num_dirs as i64);
+        // create_tree ends by publishing the restored totals through
+        // FileSystemStats, which is what the overview endpoint reports
+        // (router_handler.rs). The counters are instance-local since #2888
+        // (`6c6209c6`), so this reads only this store's numbers.
+        assert_eq!(
+            store.get_file_counts(),
+            (num_dirs as i64, (num_dirs * files_per_dir) as i64)
+        );
+
+        // The same totals counted from the tree. This also fails when a restore
+        // drops one directory edge and duplicates another, which a count alone
+        // cannot see.
+        let mut names: Vec<String> = restored
+            .children()
+            .into_iter()
+            .map(|c| c.name().to_string())
+            .collect();
+        names.sort();
+        let mut expected_dirs: Vec<String> = (0..num_dirs).map(|i| format!("d{}", i)).collect();
+        expected_dirs.sort();
+        assert_eq!(names, expected_dirs);
+
+        for dir in restored.children() {
+            assert!(dir.is_dir(), "{} should be a directory", dir.name());
+            assert_eq!(dir.children().len(), files_per_dir as usize);
+            assert!(
+                dir.children().iter().all(|child| child.is_file()),
+                "{} should hold files only",
+                dir.name()
+            );
+        }
 
         Ok(())
     }
@@ -1747,13 +1897,164 @@ mod tests {
         assert_eq!(dir_children[0].0, "note.txt");
         assert_eq!(dir_children[0].1, file.id());
 
-        // Verify inodes
-        assert_eq!(data.inodes.len(), 3);
-        assert!(data.inodes.contains_key(&ROOT_INODE_ID));
-        assert!(data.inodes.contains_key(&dir.id()));
-        assert!(data.inodes.contains_key(&file.id()));
+        // Directories are kept whole, files only as compact slots.
+        assert_eq!(data.dirs.len(), 2);
+        assert!(data.dirs.contains_key(&ROOT_INODE_ID));
+        assert!(data.dirs.contains_key(&dir.id()));
+        assert_eq!(data.files.len(), 1);
+        assert_eq!(data.files[0].0, file.id());
+        assert_eq!(data.files[0].1.ttl, FileTtl::Never);
 
         Ok(())
+    }
+
+    fn ttl_file(name: &str, id: i64, ttl_ms: i64) -> InodeView {
+        let mut file = InodeFile::new(id, 1_000);
+        file.storage_policy.ttl_ms = ttl_ms;
+        file.storage_policy.ttl_action = curvine_model::TtlAction::Delete;
+        InodeView::new_file(name.to_string(), file)
+    }
+
+    // A hard-linked file appears under every edge but is indexed for TTL once;
+    // files without a TTL are not indexed.
+    #[test]
+    fn create_tree_restores_hard_links_and_indexes_ttl_once() -> CommonResult<()> {
+        let store = new_store("hard-link-ttl")?;
+        let root = FsDir::create_root();
+        let linked = ttl_file("a", 6001, 5_000);
+        let plain = InodeView::new_file("p".to_string(), InodeFile::new(6002, 0));
+        {
+            let mut batch = store.new_batch();
+            batch.write_inode(&root)?;
+            batch.write_inode(&linked)?;
+            batch.write_inode(&plain)?;
+            batch.add_child(ROOT_INODE_ID, "a", linked.id())?;
+            batch.add_child(ROOT_INODE_ID, "b", linked.id())?;
+            batch.add_child(ROOT_INODE_ID, "p", plain.id())?;
+            batch.commit()?;
+        }
+
+        let (_, restored) = store.create_tree()?;
+        let children: Vec<(&str, i64)> = restored
+            .children()
+            .into_iter()
+            .map(|c| (c.name(), c.id()))
+            .collect();
+        assert_eq!(children, vec![("a", 6001), ("b", 6001), ("p", 6002)]);
+        // create_tree publishes the restored totals; instance-local since #2888.
+        assert_eq!(store.get_file_counts(), (0, 3));
+        assert!(restored.children().iter().all(|child| child.is_file()));
+        assert_eq!(store.get_ttl_bucket_list().total_inodes(), 1);
+
+        Ok(())
+    }
+
+    // Sparse ids spread the inodes over several scan ranges; every inode must
+    // come back exactly once, in name order under its parent.
+    #[test]
+    fn create_tree_reads_every_id_range() -> CommonResult<()> {
+        let store = new_store("id-ranges")?;
+        let root = FsDir::create_root();
+        let mut expected = Vec::new();
+        {
+            let mut batch = store.new_batch();
+            batch.write_inode(&root)?;
+            for k in 0..300i64 {
+                let dir_id = 10_000 + k * 2_000;
+                let dir_name = format!("d{:03}", 299 - k);
+                let dir = InodeView::new_dir(dir_name.clone(), InodeDir::new(dir_id, 0));
+                batch.write_inode(&dir)?;
+                batch.add_child(ROOT_INODE_ID, &dir_name, dir_id)?;
+                for j in 0..3i64 {
+                    let file_id = dir_id + 1 + j;
+                    let name = format!("f{}", 2 - j);
+                    batch.write_inode(&ttl_file(&name, file_id, 60_000))?;
+                    batch.add_child(dir_id, &name, file_id)?;
+                }
+                expected.push(dir_name);
+            }
+            batch.commit()?;
+        }
+        expected.sort();
+
+        let (last_inode_id, restored) = store.create_tree()?;
+        assert_eq!(last_inode_id, 10_000 + 299 * 2_000 + 3);
+        let names: Vec<&str> = restored.children().into_iter().map(|c| c.name()).collect();
+        assert_eq!(names, expected);
+        for dir in restored.children() {
+            let files: Vec<&str> = dir.children().into_iter().map(|c| c.name()).collect();
+            assert_eq!(files, vec!["f0", "f1", "f2"], "under {}", dir.name());
+            assert!(dir.get_child("f1").is_some());
+        }
+        // create_tree publishes the restored totals; instance-local since #2888.
+        assert_eq!(store.get_file_counts(), (300, 900));
+
+        // And the same counts taken from the tree itself.
+        assert_eq!(restored.children().len(), 300);
+        assert_eq!(
+            restored
+                .children()
+                .iter()
+                .map(|dir| dir.children().len())
+                .sum::<usize>(),
+            900
+        );
+        // Every file carries a TTL; directories do not.
+        assert_eq!(store.get_ttl_bucket_list().total_inodes(), 900);
+
+        Ok(())
+    }
+
+    // Big-endian keys scan a negative id after every positive one, so the file
+    // records leave the scan out of numeric order. Every file must still be
+    // found, not repaired away as an orphan.
+    #[test]
+    fn create_tree_finds_files_with_negative_ids() -> CommonResult<()> {
+        let store = new_store("negative-ids")?;
+        let root = FsDir::create_root();
+        let ids = [-2i64, -1, 1_001, 1_002];
+        {
+            let mut batch = store.new_batch();
+            batch.write_inode(&root)?;
+            for id in ids {
+                let name = format!("f{id}");
+                batch.write_inode(&ttl_file(&name, id, 60_000))?;
+                batch.add_child(ROOT_INODE_ID, &name, id)?;
+            }
+            batch.commit()?;
+        }
+
+        let (_, restored) = store.create_tree()?;
+        let mut names: Vec<&str> = restored.children().into_iter().map(|c| c.name()).collect();
+        names.sort();
+        assert_eq!(names, vec!["f-1", "f-2", "f1001", "f1002"]);
+        assert!(restored.children().iter().all(|child| child.is_file()));
+
+        // The edges survive: a second restore sees the same files.
+        let (_, again) = store.create_tree()?;
+        assert_eq!(again.children().len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn split_id_range_covers_every_id_once() {
+        // Small, single-thread and non-numeric orders scan the whole family.
+        assert_eq!(InodeStore::split_id_range(1_000, 2_000, 8), vec![None]);
+        assert_eq!(InodeStore::split_id_range(1_000, 10_000_000, 1), vec![None]);
+        assert_eq!(InodeStore::split_id_range(-5, 10_000_000, 8), vec![None]);
+        assert_eq!(InodeStore::split_id_range(10_000_000, 1_000, 8), vec![None]);
+
+        let (first, last) = (1_000, 1_000_000);
+        let ranges: Vec<(i64, Option<i64>)> = InodeStore::split_id_range(first, last, 7)
+            .into_iter()
+            .map(Option::unwrap)
+            .collect();
+        assert_eq!(ranges.first().unwrap().0, first);
+        assert_eq!(ranges.last().unwrap().1, None, "the last range is open");
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].1, Some(pair[1].0), "ranges are contiguous");
+        }
+        assert!(ranges.len() <= 7);
     }
 
     /// Regression benchmark: 100 dirs × 1000 files = ~100K inodes.

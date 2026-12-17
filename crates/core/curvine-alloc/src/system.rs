@@ -16,3 +16,8 @@ pub type Allocator = std::alloc::System;
 pub const fn allocator() -> Allocator {
     std::alloc::System
 }
+
+/// Background purge is a jemalloc feature; this allocator has nothing to turn on.
+pub fn enable_background_purge() -> Result<bool, String> {
+    Ok(false)
+}

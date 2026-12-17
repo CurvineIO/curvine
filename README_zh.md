@@ -25,10 +25,12 @@
   <a href="https://opensource.org/licenses/Apache-2.0"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.86%2B-orange" alt="Rust"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/CurvineIO/curvine"><img src="https://api.scorecard.dev/projects/github.com/CurvineIO/curvine/badge" alt="OpenSSF Scorecard"></a>
+  <a href="https://www.bestpractices.dev/projects/18082"><img src="https://www.bestpractices.dev/projects/18082/badge" alt="OpenSSF Best Practices"></a>
 </p>
 
 <p align="center">
-  <a href="https://join.slack.com/t/curvineio/shared_invite/zt-4673r43cn-prajma_q5ZI3BUxuaY5kiQ"><img src="https://img.shields.io/badge/Slack-Join%20our%20community-4A154B?style=for-the-badge&logo=slack&logoColor=white" alt="加入 Slack"></a>
+  <a href="https://inviter.co/cncf"><img src="https://img.shields.io/badge/Slack-Join%20our%20community-4A154B?style=for-the-badge&logo=slack&logoColor=white" alt="加入 Slack"></a><br>
+  加入 CNCF Slack 后，搜索并加入 <code>#curvine</code> 频道。
 </p>
 
 <p align="center">
@@ -219,7 +221,7 @@ Curvine 分为四层，在上图中以不同颜色区分：
 
 ## 💬 社区
 
-- **交流：** [Slack](https://join.slack.com/t/curvineio/shared_invite/zt-4673r43cn-prajma_q5ZI3BUxuaY5kiQ) 或 [Discord](https://discord.gg/xfxMQKv3)
+- **交流：** 加入 [CNCF Slack](https://inviter.co/cncf) 后，搜索并加入 `#curvine` 频道，或通过 [Discord](https://discord.gg/xfxMQKv3) 交流。
 - **问题与想法：** [GitHub Discussions](https://github.com/CurvineIO/curvine/discussions)
 - **Bug 与功能需求：** [GitHub Issues](https://github.com/CurvineIO/curvine/issues)
 - **正在使用 Curvine？** 欢迎把你的公司加入 [ADOPTERS.md](ADOPTERS.md)。

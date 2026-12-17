@@ -59,7 +59,7 @@ impl InodeDir {
             nlink: *nlink,
             storage_policy: storage_policy.clone(),
             features: features.clone(),
-            children: InodeChildren::new_map(),
+            children: InodeChildren::new(),
         }
     }
 
@@ -71,6 +71,18 @@ impl InodeDir {
         self.children = detached.children;
     }
 
+    /// Installs the children a restore read for this empty directory, sorted by
+    /// name; see [`InodeChildren::from_sorted`]. Returns the child directories.
+    pub(crate) fn set_sorted_children(&mut self, mut children: Vec<InodeView>) -> Vec<InodePtr> {
+        debug_assert_eq!(self.children_len(), 0);
+        for child in &mut children {
+            child.set_parent_id(self.id);
+        }
+        let (children, dirs) = InodeChildren::from_sorted(children);
+        self.children = children;
+        dirs
+    }
+
     pub fn new(id: i64, time: i64) -> Self {
         Self {
             id,
@@ -80,7 +92,7 @@ impl InodeDir {
             nlink: 2,
             storage_policy: Default::default(),
             features: Default::default(),
-            children: InodeChildren::new_map(),
+            children: InodeChildren::new(),
         }
     }
 
@@ -100,7 +112,7 @@ impl InodeDir {
                 },
                 x_attr: opts.x_attr,
             },
-            children: InodeChildren::new_map(),
+            children: InodeChildren::new(),
         }
     }
 
@@ -119,10 +131,7 @@ impl InodeDir {
         self.children.get_child_ptr(name)
     }
 
-    pub fn get_child_ptr_by_glob_pattern(
-        &mut self,
-        glob_pattern: &Pattern,
-    ) -> Option<Vec<InodePtr>> {
+    pub fn get_child_ptr_by_glob_pattern(&mut self, glob_pattern: &Pattern) -> Vec<InodePtr> {
         self.children.get_child_ptr_by_glob_pattern(glob_pattern)
     }
 
@@ -245,7 +254,7 @@ impl Decode for InodeDir {
             storage_policy: StoragePolicy::decode(reader)?,
             features: DirFeature::decode(reader)?,
             // Children are persisted as edges, not inside the inode record.
-            children: InodeChildren::new_map(),
+            children: InodeChildren::new(),
         })
     }
 }
@@ -279,7 +288,7 @@ mod tests {
                     mode: 0o755,
                 },
             },
-            children: InodeChildren::new_map(),
+            children: InodeChildren::new(),
         };
 
         let mut writer = Writer::new(1).unwrap();

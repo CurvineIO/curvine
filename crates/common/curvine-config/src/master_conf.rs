@@ -378,7 +378,7 @@ impl MasterConf {
             max_subcompactions: 2,
             compression_type: DBConf::COMPRESSION_LZ4.to_string(),
             max_bytes_for_level_base: ByteUnit::gb(2),
-            enable_statistics: true,
+            enable_statistics: false,
             ..Default::default()
         }
     }
@@ -526,7 +526,7 @@ impl Default for MasterConf {
 
             web_write_enabled: false,
 
-            block_replication_enabled: false,
+            block_replication_enabled: true,
             block_replication_concurrency_limit: 1000,
             block_replication_retry_interval: "5s".to_string(),
             block_replication_retry_interval_unit: Default::default(),
@@ -634,7 +634,7 @@ mod tests {
         assert_eq!(conf.rocksdb.max_background_jobs, 6);
         assert_eq!(conf.rocksdb.max_subcompactions, 2);
         assert_eq!(conf.rocksdb.max_bytes_for_level_base, ByteUnit::gb(2));
-        assert!(conf.rocksdb.enable_statistics);
+        assert!(!conf.rocksdb.enable_statistics);
         assert!(conf.rocksdb.use_bloom_filter);
     }
 
@@ -660,7 +660,7 @@ mod tests {
         assert_eq!(rocksdb.max_subcompactions, 2);
         assert_eq!(rocksdb.compression_type, DBConf::COMPRESSION_LZ4);
         assert_eq!(rocksdb.max_bytes_for_level_base, ByteUnit::gb(2));
-        assert!(rocksdb.enable_statistics);
+        assert!(!rocksdb.enable_statistics);
     }
 
     #[test]

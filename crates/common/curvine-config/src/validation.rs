@@ -103,6 +103,17 @@ impl ConfValidate for JournalConf {
         if self.retain_checkpoint_num == 0 {
             return err_box!("journal.retain_checkpoint_num must be greater than zero");
         }
+        // A typo here would make one replay cycle issue that many raft-log
+        // point reads and hold that many batches at once. Reject it at load
+        // instead of booting with it; `JournalConf::MAX_UFS_REPLAY_WINDOW`
+        // derives the ceiling from the transfer engine's capacity.
+        if self.ufs_replay_window > JournalConf::MAX_UFS_REPLAY_WINDOW {
+            return err_box!(
+                "journal.ufs_replay_window must be at most {} (got {})",
+                JournalConf::MAX_UFS_REPLAY_WINDOW,
+                self.ufs_replay_window
+            );
+        }
         Ok(())
     }
 }
@@ -417,9 +428,9 @@ mod tests {
         conf.master.follower_reads_enabled = true;
         assert_eq!(
             conf.journal.follower_read_contact_timeout_ms().unwrap(),
-            6_000
+            1_800
         );
-        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 10_000);
+        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 3_000);
         conf.validate().unwrap();
     }
 
@@ -495,7 +506,7 @@ mod tests {
         conf.journal.raft_min_election_ticks = 0;
         conf.journal.raft_election_tick = 7;
 
-        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 7_000);
+        assert_eq!(conf.journal.minimum_election_timeout_ms().unwrap(), 2_100);
         conf.validate().unwrap();
 
         let mut too_short_fallback = ClusterConf::default();

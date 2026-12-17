@@ -57,9 +57,11 @@ The master serves the UI itself:
 
 ```bash
 npm run lint
+npm test
 ```
 
-Run the linter before you open a pull request.
+Run the linter and the API client tests before you open a pull request.
+CI (`.github/workflows/webui-build.yml`) runs both.
 
 ## Directory map
 

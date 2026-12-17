@@ -68,6 +68,7 @@ type TransferWatchPage = (
 
 pub struct TransferService<S> {
     store: Arc<S>,
+    batch_load: Option<(usize, usize)>,
     enabled_kinds: Arc<[TransferKind]>,
     cache: Option<ClusterMetadataCache>,
     planners: Arc<PlannerRegistry>,
@@ -82,6 +83,7 @@ impl<S> Clone for TransferService<S> {
     fn clone(&self) -> Self {
         Self {
             store: self.store.clone(),
+            batch_load: self.batch_load,
             enabled_kinds: self.enabled_kinds.clone(),
             cache: self.cache.clone(),
             planners: self.planners.clone(),
@@ -103,6 +105,7 @@ where
     pub fn with_task_stale_timeout(store: Arc<S>, task_stale_timeout: Duration) -> Self {
         Self {
             store,
+            batch_load: None,
             enabled_kinds: DEFAULT_ENABLED_TRANSFER_KINDS.into(),
             cache: None,
             planners: PlannerRegistry::with_builtin(),
@@ -158,6 +161,12 @@ where
         })
     }
 
+    #[cfg(feature = "transfer-server")]
+    pub(super) fn with_batch_load(mut self, enabled: bool, size: usize, max_files: usize) -> Self {
+        self.batch_load = enabled.then_some((size, max_files));
+        self
+    }
+
     pub(super) fn with_enabled_kinds(mut self, kinds: Vec<TransferKind>) -> Self {
         self.enabled_kinds = kinds.into();
         self
@@ -169,15 +178,131 @@ where
     }
 
     pub fn submit_transfer(&self, req: SubmitTransferRequest) -> FsResult<TransferJobRecord> {
-        let job = self.submit_transfer_inner(req, true)?;
+        let job = self.submit_transfer_inner(req, true, None)?;
         self.record_submit_accepted(&job);
         Ok(job)
+    }
+
+    pub(super) fn submit_load_hints(
+        &self,
+        req: curvine_proto::SubmitLoadHintsRequest,
+    ) -> FsResult<curvine_proto::SubmitLoadHintsResponse> {
+        use curvine_proto::{LoadHintResult, SubmitLoadHintsResponse};
+        let Some((_, limit)) = self.batch_load else {
+            return Err(FsError::unsupported("batch Load hints"));
+        };
+        if req.sources.is_empty()
+            || req.sources.len() > limit
+            || req.request_id.is_empty()
+            || req.wire_size() > curvine_proto::LOAD_HINT_BYTES
+        {
+            return Err(FsError::invalid_argument(
+                "invalid batch Load hint count or request ID",
+            ));
+        }
+        let cache = self
+            .cache
+            .as_ref()
+            .ok_or_else(|| FsError::common("no mount snapshot"))?;
+        let (src, dst) = parse_transfer_paths(&req.source_root, &req.target_root)?;
+        let mount = cache.find_mount(TransferKind::Load, &src, &dst, |m| {
+            m.mount_id == req.mount_id
+                && m.ufs_path == req.source_root
+                && m.cv_path == req.target_root
+        })?;
+        if !mount.auto_cache
+            || mount
+                .load_hint_fingerprint()
+                .map_err(|_| FsError::common("invalid mount configuration"))?
+                != req.mount_fingerprint
+        {
+            return Err(FsError::invalid_argument(
+                "auto-cache mount changed or was disabled",
+            ));
+        }
+        let snapshot = cache.snapshot();
+        let mut files = Vec::new();
+        let mut results = Vec::new();
+        for raw in req.sources {
+            let checked = (|| -> FsResult<()> {
+                let path = Path::from_str(&raw)?;
+                reject_relative_segments(&path)?;
+                let target = super::planner::append_relative_path(&src, &dst, &path)?;
+                let resolved = snapshot
+                    .mounts
+                    .iter()
+                    .filter(|candidate| Path::has_prefix(target.path(), &candidate.cv_path))
+                    .max_by_key(|candidate| candidate.cv_path.len());
+                if resolved != Some(&mount) {
+                    return Err(FsError::invalid_argument("hint resolves to another mount"));
+                }
+                Ok(())
+            })();
+            let error = checked.err().map(|e| e.to_string());
+            if error.is_none() {
+                files.push(raw);
+            }
+            results.push(LoadHintResult {
+                accepted: false,
+                error,
+                retryable: None,
+            });
+        }
+        if !files.is_empty() {
+            // Retain the narrowest containing directory for target conflict
+            // checks, also when a legacy submitter shares this mount.
+            let first = Path::from_str(&files[0])?;
+            let mut root = first
+                .parent()?
+                .filter(|p| Path::has_prefix(p.full_path(), src.full_path()))
+                .unwrap_or_else(|| src.clone());
+            while root.full_path() != src.full_path()
+                && !files
+                    .iter()
+                    .all(|file| Path::has_prefix(file, root.full_path()))
+            {
+                root = root.parent()?.unwrap_or_else(|| src.clone());
+            }
+            let target = super::planner::append_relative_path(&src, &dst, &root)?;
+            let command = TransferCommand {
+                kind: TransferKind::Load,
+                source_path: root.clone_uri(),
+                target_path: target.clone_uri(),
+                client_request_id: req.request_id,
+                submitter: "curvine-client".into(),
+                files,
+                ..Default::default()
+            };
+            let admitted = self.submit_transfer_inner(
+                SubmitTransferRequest {
+                    kind: command.kind as i32,
+                    source_path: command.source_path.clone(),
+                    target_path: command.target_path.clone(),
+                    client_request_id: command.client_request_id.clone(),
+                    submitter: command.submitter.clone(),
+                    tenant: command.tenant.clone(),
+                    command: encode_transfer_command(&command)?,
+                    protocol_version: Some(TRANSFER_FILES_PROTOCOL_VERSION),
+                },
+                false,
+                Some(&mount),
+            );
+            // A lost response can replay the same request. Only report success
+            // once the store has acknowledged the page transaction.
+            let job = admitted?;
+            self.record_submit_accepted(&job);
+            for item in &mut results {
+                item.accepted = item.error.is_none();
+            }
+        }
+        Ok(SubmitLoadHintsResponse { results })
     }
 
     fn submit_transfer_inner(
         &self,
         req: SubmitTransferRequest,
         allow_auto_repair: bool,
+        expected_mount: Option<&MountInfo>,
     ) -> FsResult<TransferJobRecord> {
         validate_protocol_version(req.protocol_version)?;
         let kind = transfer_kind(req.kind)?;
@@ -237,7 +362,14 @@ where
         let snapshot = match &self.cache {
             Some(cache) => planner
                 .submit_mount_snapshot(&command, cache)?
-                .map(|mount| TransferSubmitSnapshot::from_mount(mount, &command))
+                .map(|mount| {
+                    if expected_mount.is_some_and(|expected| expected != &mount.mount) {
+                        return Err(FsError::invalid_argument(
+                            "auto-cache mount changed during submission",
+                        ));
+                    }
+                    TransferSubmitSnapshot::from_mount(mount, &command)
+                })
                 .transpose()?
                 .unwrap_or_default(),
             None => TransferSubmitSnapshot::default(),
@@ -245,6 +377,15 @@ where
         let now_ms = now_ms();
         let command_json = String::from_utf8(encode_transfer_command(&command)?)
             .map_err(|_| FsError::common("Unable to prepare the transfer command"))?;
+        let batch_files = if let Some((_, limit)) = self.batch_load {
+            if kind == TransferKind::Load && !command.files.is_empty() {
+                Some(super::batch_load::manifest_files(&command, limit)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let job = TransferJobRecord {
             job_key: command.job_key(),
             job_id: Uuid::new_v4().to_string(),
@@ -271,6 +412,13 @@ where
             created_at: now_ms,
             updated_at: now_ms,
         };
+        if let (Some(files), Some((size, _))) = (batch_files, self.batch_load) {
+            return self
+                .store
+                .load_batches()
+                .ok_or_else(|| FsError::common("batch Load store unavailable"))?
+                .admit(job, files, size, expected_mount.is_some());
+        }
         let job = self.store.create_or_get_by_request_id_checked(job)?;
         if allow_auto_repair && planner.auto_repair_eligible(job.kind, job.state) {
             self.maybe_auto_repair_terminal_load(job)
@@ -453,6 +601,19 @@ where
             .ok_or_else(|| FsError::job_not_found(job_id))
     }
 
+    fn batch_store_for_job(&self, job_id: &str) -> Option<&dyn super::LoadBatchStore> {
+        self.store
+            .load_batches()
+            .filter(|_| job_id.starts_with(super::BATCH_RUN_PREFIX))
+    }
+
+    pub(super) fn get_transfer_metadata(&self, job_id: &str) -> FsResult<TransferJobRecord> {
+        match self.batch_store_for_job(job_id) {
+            Some(batches) => batches.batch_metadata(job_id),
+            None => self.get_transfer(job_id),
+        }
+    }
+
     pub fn retry_transfer(&self, job_id: &str) -> FsResult<TransferJobRecord> {
         let job = self.retry_transfer_inner(job_id)?;
         self.record_submit_accepted(&job);
@@ -490,6 +651,7 @@ where
                 protocol_version: Some(TRANSFER_PROTOCOL_VERSION),
             },
             false,
+            None,
         )
     }
 
@@ -499,11 +661,22 @@ where
         page_size: Option<u32>,
         page_token: Option<String>,
     ) -> FsResult<TransferStatusPage> {
-        let job = self.get_transfer(job_id)?;
-        let progress = self.store.list_task_progress(&job.job_id, job.run_id)?;
-        let counts = summarize_transfer_tasks(&progress, now_ms()).counts;
-        let total = progress.len();
-        drop(progress);
+        let (job, counts) = if let Some(batches) = self.batch_store_for_job(job_id) {
+            batches.batch_status(job_id)?
+        } else {
+            let job = self.get_transfer(job_id)?;
+            let progress = self.store.list_task_progress(&job.job_id, job.run_id)?;
+            (job, summarize_transfer_tasks(&progress, now_ms()).counts)
+        };
+        let total = usize::try_from(
+            counts.pending
+                + counts.running
+                + counts.completed
+                + counts.failed
+                + counts.canceled
+                + counts.stale,
+        )
+        .map_err(|_| FsError::common("task count exceeds addressable page range"))?;
         let (tasks, next_page_token) =
             self.page_tasks(&job, &counts, total, page_size, page_token)?;
         Ok((job, counts, tasks, next_page_token))
@@ -513,6 +686,7 @@ where
     fn list_transfer_records(
         &self,
         req: ListTransfersRequest,
+        excluded_submitters: Vec<String>,
     ) -> FsResult<(Vec<TransferJobRecord>, Option<String>)> {
         let page_size = bounded_page_size(req.page_size);
         let offset = parse_page_token(req.page_token)?;
@@ -520,6 +694,7 @@ where
             kind: req.kind.map(transfer_kind).transpose()?,
             state: req.state.map(transfer_state).transpose()?,
             submitter: non_empty_filter(req.submitter),
+            excluded_submitters,
             tenant: non_empty_filter(req.tenant),
             path: non_empty_filter(req.path),
             limit: page_size + 1,
@@ -536,8 +711,22 @@ where
     }
 
     pub fn list_transfers(&self, req: ListTransfersRequest) -> FsResult<ListTransfersResponse> {
-        let (jobs, next_page_token) = self.list_transfer_records(req)?;
+        self.list_transfers_excluding(req, Vec::new())
+    }
+
+    /// `list_transfers` with submitters to leave out, for callers that want
+    /// Curvine's own background work (see `INTERNAL_SUBMITTERS`) hidden.
+    pub fn list_transfers_excluding(
+        &self,
+        req: ListTransfersRequest,
+        excluded_submitters: Vec<String>,
+    ) -> FsResult<ListTransfersResponse> {
+        let (jobs, next_page_token) = self.list_transfer_records(req, excluded_submitters)?;
         Ok(ListTransfersResponse {
+            max_load_hints: self.batch_load.map(|(_, limit)| limit as u64),
+            supports_batch_load: Some(
+                self.batch_load.is_some() && self.enabled_kinds.contains(&TransferKind::Load),
+            ),
             jobs: jobs.into_iter().map(job_to_proto).collect(),
             next_page_token,
         })
@@ -697,6 +886,17 @@ struct TransferReportEnvelope {
     reply: Option<mpsc::Sender<FsResult<bool>>>,
 }
 
+fn batch_success_id(envelope: &TransferReportEnvelope) -> Option<String> {
+    let req = &envelope.req;
+    if envelope.state != TransferTaskState::Completed
+        || req.result_inline.is_some()
+        || req.result_ref.is_some()
+    {
+        return None;
+    }
+    super::batch_load::report_file_id(&req.job_id, req.run_id, &req.task_id)
+}
+
 #[derive(Hash, Eq, PartialEq)]
 struct ProgressReportKey {
     job_id: String,
@@ -786,29 +986,19 @@ where
             std::thread::Builder::new()
                 .name(format!("transfer-report-{lane}-{index}"))
                 .spawn(move || {
-                    while let Ok(envelope) = receiver.recv() {
-                        if lane == "progress" {
-                            let mut reports = HashMap::new();
-                            reports.insert(ProgressReportKey::new(&envelope), envelope);
-                            for _ in 1..PROGRESS_REPORT_COALESCE_BATCH {
-                                match receiver.try_recv() {
-                                    Ok(envelope) => {
-                                        reports.insert(ProgressReportKey::new(&envelope), envelope);
-                                    }
-                                    Err(channel::TryRecvError::Empty) => break,
-                                    Err(channel::TryRecvError::Disconnected) => return,
-                                }
-                            }
-                            for envelope in reports.into_values() {
-                                Self::handle_report_envelope(
-                                    &store,
-                                    task_stale_timeout_ms,
-                                    envelope,
-                                );
-                            }
-                        } else {
-                            Self::handle_report_envelope(&store, task_stale_timeout_ms, envelope);
-                        }
+                    // Nobody waits for a progress report, so that lane drains a
+                    // whole window to coalesce. A terminal reporter waits for
+                    // its batch, so that lane takes no more than the store
+                    // applies in one transaction.
+                    let coalesce = lane == "progress";
+                    let batch_size = if coalesce {
+                        PROGRESS_REPORT_COALESCE_BATCH
+                    } else {
+                        store.report_batch_size()
+                    };
+                    while let Ok(first) = receiver.recv() {
+                        let envelopes = drain_report_batch(&receiver, first, batch_size, coalesce);
+                        Self::apply_report_window(&store, task_stale_timeout_ms, envelopes);
                     }
                 })
                 .map_err(|_| FsError::common("Unable to start the transfer report processor"))?;
@@ -816,53 +1006,54 @@ where
         Ok(())
     }
 
-    fn handle_report_envelope(
+    fn apply_report_window(
         store: &S,
         task_stale_timeout_ms: i64,
-        envelope: TransferReportEnvelope,
+        envelopes: Vec<TransferReportEnvelope>,
     ) {
-        let now_ms = now_ms();
-        let state = envelope.state;
-        let report = TransferTaskReport {
-            job_id: envelope.req.job_id,
-            run_id: envelope.req.run_id,
-            task_id: envelope.req.task_id,
-            attempt_id: envelope.req.attempt_id,
-            worker_id: envelope.req.worker_id,
-            worker_session_id: envelope.req.worker_session_id,
-            state,
-            progress: progress_from_proto(envelope.req.progress),
-            result_inline: envelope.req.result_inline,
-            result_ref: envelope.req.result_ref,
-            result_size: envelope.req.result_size,
-            now_ms,
-            stale_deadline_at: now_ms.saturating_add(task_stale_timeout_ms),
+        let apply_jobs = |group| {
+            apply_reports_by_job(group, task_stale_timeout_ms, |reports| {
+                store.update_task_reports(reports)
+            })
         };
-        let queue_ms = envelope.queued_at.elapsed().as_millis();
-        let store_started = std::time::Instant::now();
-        let result = store.update_task_report(report);
-        log::debug!(
-            "transfer report processed: state={:?} queue_ms={} store_ms={}",
-            state,
-            queue_ms,
-            store_started.elapsed().as_millis()
-        );
-        match envelope.reply {
-            Some(reply) => {
-                let _ = reply.send(result);
-            }
-            None => match result {
-                Ok(true) => record_report_metric("accepted_async"),
-                Ok(false) => record_report_metric("rejected_async"),
-                Err(err) => {
-                    record_report_metric("failure_async");
-                    log::warn!(
-                        "async transfer task report update failed: state={:?}, err={}",
-                        state,
-                        err
-                    );
+        let Some(batches) = store.load_batches() else {
+            return apply_jobs(envelopes);
+        };
+
+        // Preserve arrival order between file and job report paths. Only consecutive
+        // file completions can share the cross-file completion transaction.
+        let mut pending = envelopes
+            .into_iter()
+            .map(|e| (batch_success_id(&e), e))
+            .peekable();
+        while let Some((id, first)) = pending.next() {
+            if let Some(id) = id {
+                let mut successes = vec![(id, first)];
+                while let Some((Some(id), e)) = pending.next_if(|(id, _)| id.is_some()) {
+                    successes.push((id, e));
                 }
-            },
+                let result = batches.complete_files(
+                    successes
+                        .iter()
+                        .map(|(id, e)| (id.clone(), e.req.progress.loaded_size))
+                        .collect(),
+                );
+                for (id, envelope) in successes {
+                    if let Some(reply) = envelope.reply {
+                        let ack = result
+                            .as_ref()
+                            .map(|ids| ids.contains(&id))
+                            .map_err(|e| FsError::transfer_store_unavailable(e.to_string()));
+                        let _ = reply.send(ack);
+                    }
+                }
+            } else {
+                let mut jobs = vec![first];
+                while let Some((_, e)) = pending.next_if(|(id, _)| id.is_none()) {
+                    jobs.push(e);
+                }
+                apply_jobs(jobs);
+            }
         }
     }
 
@@ -945,6 +1136,121 @@ fn record_submit_metric(kind: TransferKind, result: &str) {
 fn record_report_metric(result: &str) {
     if let Ok(metrics) = TransferMetrics::get() {
         metrics.inc_report(result);
+    }
+}
+
+/// Take `first` and whatever else is already queued, up to `batch_size`
+/// reports. A writer never waits for a batch to fill, so an idle queue adds no
+/// latency and a backlog is drained in few store transactions. With
+/// `coalesce`, only the newest queued report of each attempt is kept.
+fn drain_report_batch(
+    receiver: &channel::Receiver<TransferReportEnvelope>,
+    first: TransferReportEnvelope,
+    batch_size: usize,
+    coalesce: bool,
+) -> Vec<TransferReportEnvelope> {
+    let mut envelopes = vec![first];
+    while envelopes.len() < batch_size {
+        let Ok(envelope) = receiver.try_recv() else {
+            break;
+        };
+        envelopes.push(envelope);
+    }
+    if !coalesce {
+        return envelopes;
+    }
+    envelopes
+        .into_iter()
+        .map(|envelope| (ProgressReportKey::new(&envelope), envelope))
+        .collect::<HashMap<_, _>>()
+        .into_values()
+        .collect()
+}
+
+/// Apply drained reports one job at a time, in arrival order, and answer the
+/// reporters of a job as soon as its reports are applied. A job therefore
+/// waits for no transaction but its own, and a failing job fails alone.
+fn apply_reports_by_job(
+    envelopes: Vec<TransferReportEnvelope>,
+    task_stale_timeout_ms: i64,
+    mut apply: impl FnMut(Vec<TransferTaskReport>) -> Vec<FsResult<bool>>,
+) {
+    let mut jobs: Vec<Vec<TransferReportEnvelope>> = Vec::new();
+    for envelope in envelopes {
+        match jobs
+            .iter_mut()
+            .find(|job| job[0].req.job_id == envelope.req.job_id)
+        {
+            Some(job) => job.push(envelope),
+            None => jobs.push(vec![envelope]),
+        }
+    }
+    for job in jobs {
+        apply_report_batch(job, task_stale_timeout_ms, &mut apply);
+    }
+}
+
+/// Apply one drained batch through `apply`, which returns one result per
+/// report in the order given, and answer every envelope with its own result.
+fn apply_report_batch(
+    envelopes: Vec<TransferReportEnvelope>,
+    task_stale_timeout_ms: i64,
+    apply: impl FnOnce(Vec<TransferTaskReport>) -> Vec<FsResult<bool>>,
+) {
+    let now_ms = now_ms();
+    let batch = envelopes.len();
+    let mut waiting = Vec::with_capacity(batch);
+    let mut reports = Vec::with_capacity(batch);
+    for envelope in envelopes {
+        waiting.push((
+            envelope.state,
+            envelope.queued_at.elapsed().as_millis(),
+            envelope.reply,
+        ));
+        reports.push(TransferTaskReport {
+            job_id: envelope.req.job_id,
+            run_id: envelope.req.run_id,
+            task_id: envelope.req.task_id,
+            attempt_id: envelope.req.attempt_id,
+            worker_id: envelope.req.worker_id,
+            worker_session_id: envelope.req.worker_session_id,
+            state: envelope.state,
+            progress: progress_from_proto(envelope.req.progress),
+            result_inline: envelope.req.result_inline,
+            result_ref: envelope.req.result_ref,
+            result_size: envelope.req.result_size,
+            now_ms,
+            stale_deadline_at: now_ms.saturating_add(task_stale_timeout_ms),
+        });
+    }
+    let store_started = std::time::Instant::now();
+    let results = apply(reports);
+    let store_ms = store_started.elapsed().as_millis();
+    for ((state, queue_ms, reply), result) in waiting.into_iter().zip(results) {
+        log::debug!(
+            "transfer report processed: state={:?} batch={} queue_ms={} store_ms={}",
+            state,
+            batch,
+            queue_ms,
+            store_ms
+        );
+        match reply {
+            Some(reply) => {
+                let _ = reply.send(result);
+            }
+            None => match result {
+                Ok(true) => record_report_metric("accepted_async"),
+                Ok(false) => record_report_metric("rejected_async"),
+                Err(err) => {
+                    record_report_metric("failure_async");
+                    log::warn!(
+                        "async transfer task report update failed: state={:?}, err={}",
+                        state,
+                        err
+                    );
+                }
+            },
+        }
     }
 }
 
@@ -1270,6 +1576,299 @@ pub fn encode_transfer_command(command: &TransferCommand) -> FsResult<Vec<u8>> {
     Ok(SerdeUtils::serialize_json(command)?)
 }
 
-fn decode_transfer_command(bytes: &[u8]) -> FsResult<TransferCommand> {
+pub(crate) fn decode_transfer_command(bytes: &[u8]) -> FsResult<TransferCommand> {
     serde_json::from_slice(bytes).map_err(|_| FsError::common("Invalid transfer command payload"))
+}
+
+#[cfg(test)]
+mod report_batch_tests {
+    use super::*;
+
+    fn envelope(
+        job_id: &str,
+        task_id: &str,
+        loaded_size: i64,
+    ) -> (TransferReportEnvelope, mpsc::Receiver<FsResult<bool>>) {
+        let (reply, answer) = mpsc::channel();
+        let envelope = TransferReportEnvelope {
+            queued_at: std::time::Instant::now(),
+            req: TransferTaskReportRequest {
+                job_id: job_id.to_string(),
+                run_id: 1,
+                task_id: task_id.to_string(),
+                attempt_id: 1,
+                worker_session_id: "session".to_string(),
+                progress: TransferProgressProto {
+                    loaded_size,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            state: TransferTaskState::Completed,
+            reply: Some(reply),
+        };
+        (envelope, answer)
+    }
+
+    #[test]
+    fn only_plain_batch_file_completions_can_share_a_transaction() {
+        let id = format!("{}{}", crate::transfer::BATCH_FILE_PREFIX, Uuid::nil());
+        let (mut file, _) = envelope(&id, &format!("{id}_task_0"), 10);
+        assert_eq!(batch_success_id(&file).as_ref(), Some(&id));
+        assert_eq!(batch_success_id(&envelope("job", "job_task_0", 10).0), None);
+
+        file.state = TransferTaskState::Failed;
+        assert_eq!(batch_success_id(&file), None);
+        file.state = TransferTaskState::Completed;
+        file.req.result_inline = Some(vec![1]);
+        assert_eq!(batch_success_id(&file), None);
+        file.req.result_inline = None;
+        file.req.result_ref = Some("s3://bucket/result".into());
+        assert_eq!(batch_success_id(&file), None);
+        file.req.result_ref = None;
+        file.req.run_id = 2;
+        assert_eq!(batch_success_id(&file), None);
+        file.req.run_id = 1;
+        file.req.task_id = format!("{id}_task_1");
+        assert_eq!(batch_success_id(&file), None);
+    }
+
+    #[cfg(feature = "transfer-store-postgres")]
+    #[test]
+    fn postgres_mixed_terminal_window_isolates_completion_errors_and_replies() {
+        use crate::transfer::{
+            service_test::pg_schema, store_test, LoadBatchStore, PostgresTransferStore,
+        };
+
+        let Some((url, _schema)) = pg_schema::test_store_url() else {
+            eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping mixed report test");
+            return;
+        };
+        let store = PostgresTransferStore::open(&url).unwrap();
+        store.configure(true).unwrap();
+        let mut job = store_test::job(TransferKind::Load);
+        job.state = TransferState::Running;
+        store
+            .create_or_get_by_request_id_checked(job.clone())
+            .unwrap();
+        let mut task = store_test::task(&job);
+        task.state = TransferTaskState::Running;
+        task.attempt_id = 1;
+        task.worker_session_id = "session".into();
+        let (ordinary, ordinary_ack) = envelope(&job.job_id, &task.task_id, 100);
+        store.insert_tasks(vec![task]).unwrap();
+
+        let manifest = store_test::job_with_paths(
+            TransferKind::Load,
+            "manifest",
+            "mixed-files",
+            "file:///source",
+            "/cache",
+        );
+        let paths = (0..5)
+            .map(|i| (format!("file:///source/{i}"), format!("/cache/{i}")))
+            .collect();
+        store.admit(manifest, paths, 5, false).unwrap();
+        assert!(store.advance(2).unwrap());
+        let files = store.claim(60_000, 3, 5).unwrap();
+        assert_eq!(files.len(), 5);
+        let file = |i: usize, bytes| {
+            let id = &files[i].job.job_id;
+            let (mut report, ack) = envelope(id, &format!("{id}_task_0"), bytes);
+            report.req.attempt_id = files[i].attempt;
+            (report, ack)
+        };
+        let (a, a_ack) = file(0, 10);
+        let (b, b_ack) = file(1, 20);
+        let (c, c_ack) = file(2, 30);
+        let (d, d_ack) = file(3, 40);
+        let (mut failed, failed_ack) = file(4, 50);
+        failed.state = TransferTaskState::Failed;
+        let (replay, replay_ack) = file(0, 11);
+        let missing_id = format!("{}{}", crate::transfer::BATCH_FILE_PREFIX, Uuid::nil());
+        let (missing, missing_ack) = envelope(&missing_id, &format!("{missing_id}_task_0"), 60);
+
+        // D rejects the entire C+D transaction, but not A+B across the ordinary
+        // job boundary. Supply one drain window without relying on thread timing.
+        let mut db = pg_schema::admin_client(&url).unwrap();
+        db.batch_execute(
+            "alter table transfer_load_files add constraint reject_d check (bytes <> 40)",
+        )
+        .unwrap();
+        TransferReportDispatcher::apply_report_window(
+            &store,
+            60_000,
+            vec![a, b, ordinary, c, d, failed, replay, missing],
+        );
+        for ack in [a_ack, b_ack, ordinary_ack, failed_ack, replay_ack] {
+            assert!(ack.try_recv().unwrap().unwrap());
+            assert!(ack.try_recv().is_err());
+        }
+        assert!(!missing_ack.try_recv().unwrap().unwrap());
+        assert!(missing_ack.try_recv().is_err());
+        for ack in [c_ack, d_ack] {
+            let error = ack.try_recv().unwrap().unwrap_err();
+            assert!(error.to_string().contains("reject_d"), "{error}");
+            assert!(ack.try_recv().is_err());
+        }
+        let tasks = store.list_transfer_tasks(&job.job_id, job.run_id).unwrap();
+        assert_eq!(tasks[0].state, TransferTaskState::Completed);
+        assert_eq!(tasks[0].progress.loaded_size, 100);
+        // A keeps the first completion's bytes, C+D remain leased, and the
+        // failed file is queued for retry even though its report was accepted.
+        for (file, expected) in files.iter().zip([(3, 10), (3, 20), (2, 0), (2, 0), (1, 0)]) {
+            let row = db
+                .query_one(
+                    "select state, bytes from transfer_load_files where id=$1",
+                    &[&file.id],
+                )
+                .unwrap();
+            assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), expected);
+        }
+    }
+
+    /// A queue of `tasks` reports. Its sender stays open, so a writer that
+    /// waited for more reports would hang.
+    fn queue(
+        tasks: usize,
+    ) -> (
+        channel::Sender<TransferReportEnvelope>,
+        channel::Receiver<TransferReportEnvelope>,
+    ) {
+        let (sender, receiver) = channel::bounded(tasks);
+        for index in 0..tasks {
+            sender
+                .send(envelope("job", &index.to_string(), 0).0)
+                .unwrap();
+        }
+        (sender, receiver)
+    }
+
+    fn drain_task_ids(
+        receiver: &channel::Receiver<TransferReportEnvelope>,
+        batch_size: usize,
+    ) -> Vec<String> {
+        let first = receiver.recv().unwrap();
+        drain_report_batch(receiver, first, batch_size, false)
+            .into_iter()
+            .map(|item| item.req.task_id)
+            .collect()
+    }
+
+    #[test]
+    fn a_writer_takes_what_is_queued_up_to_the_batch_size_of_the_store() {
+        let (_open, receiver) = queue(7);
+        assert_eq!(drain_task_ids(&receiver, 4), ["0", "1", "2", "3"]);
+        assert_eq!(drain_task_ids(&receiver, 4), ["4", "5", "6"]);
+
+        // A store that applies one report per transaction gets one report, so
+        // no reporter waits behind another report's transaction.
+        let (_open, receiver) = queue(3);
+        assert_eq!(drain_task_ids(&receiver, 1), ["0"]);
+        assert_eq!(receiver.len(), 2);
+    }
+
+    #[test]
+    fn coalescing_keeps_the_newest_report_of_each_attempt() {
+        let (sender, receiver) = channel::bounded(4);
+        for (task_id, loaded_size) in [("a", 1), ("b", 5), ("a", 2), ("a", 3)] {
+            sender
+                .send(envelope("job", task_id, loaded_size).0)
+                .unwrap();
+        }
+
+        let first = receiver.recv().unwrap();
+        let mut kept: Vec<_> = drain_report_batch(&receiver, first, 4, true)
+            .into_iter()
+            .map(|item| (item.req.task_id, item.req.progress.loaded_size))
+            .collect();
+        kept.sort();
+        assert_eq!(kept, [("a".to_string(), 3), ("b".to_string(), 5)]);
+    }
+
+    #[test]
+    fn every_reporter_gets_the_answer_of_its_own_report() {
+        let (envelopes, answers): (Vec<_>, Vec<_>) = ["a", "b", "c"]
+            .into_iter()
+            .map(|task_id| envelope("job", task_id, 0))
+            .unzip();
+
+        apply_report_batch(envelopes, 60_000, |reports| {
+            reports
+                .into_iter()
+                .map(|report| match report.task_id.as_str() {
+                    "a" => Ok(true),
+                    "b" => Err(FsError::common("report b cannot be stored")),
+                    _ => Ok(false),
+                })
+                .collect()
+        });
+
+        assert!(answers[0].try_recv().unwrap().unwrap());
+        let failed = answers[1].try_recv().unwrap().unwrap_err();
+        assert!(failed.to_string().contains("report b cannot be stored"));
+        assert!(!answers[2].try_recv().unwrap().unwrap());
+    }
+
+    #[test]
+    fn a_job_is_answered_before_the_next_job_is_applied() {
+        let (envelopes, answers): (Vec<_>, Vec<_>) =
+            [("first", "1"), ("second", "2"), ("first", "3")]
+                .into_iter()
+                .map(|(job_id, task_id)| envelope(job_id, task_id, 0))
+                .unzip();
+        let mut received: Vec<Option<FsResult<bool>>> = answers.iter().map(|_| None).collect();
+        let collect_answers = |received: &mut Vec<Option<FsResult<bool>>>| {
+            for (slot, answer) in received.iter_mut().zip(&answers) {
+                if slot.is_none() {
+                    *slot = answer.try_recv().ok();
+                }
+            }
+        };
+
+        let mut calls = Vec::new();
+        apply_reports_by_job(envelopes, 60_000, |reports| {
+            collect_answers(&mut received);
+            let answered: Vec<bool> = received.iter().map(Option::is_some).collect();
+            let task_ids: Vec<String> = reports.iter().map(|item| item.task_id.clone()).collect();
+            let job_id = reports[0].job_id.clone();
+            // The first job fails as a whole.
+            let results = reports
+                .iter()
+                .map(|_| match job_id.as_str() {
+                    "first" => Err(FsError::transfer_store_unavailable("first job is locked")),
+                    _ => Ok(true),
+                })
+                .collect();
+            calls.push((job_id, task_ids, answered));
+            results
+        });
+
+        assert_eq!(
+            calls,
+            [
+                (
+                    "first".to_string(),
+                    vec!["1".to_string(), "3".to_string()],
+                    vec![false, false, false]
+                ),
+                (
+                    "second".to_string(),
+                    vec!["2".to_string()],
+                    vec![true, false, true]
+                ),
+            ],
+            "one store call per job, and a job is answered before the next one is applied"
+        );
+        collect_answers(&mut received);
+        let received: Vec<_> = received.into_iter().map(Option::unwrap).collect();
+        for failed in [&received[0], &received[2]] {
+            let err = failed.as_ref().unwrap_err();
+            assert_eq!(
+                err.kind() as i32,
+                curvine_error::ErrorKind::TransferStoreUnavailable as i32
+            );
+        }
+        assert!(matches!(received[1], Ok(true)), "the other job is applied");
+    }
 }

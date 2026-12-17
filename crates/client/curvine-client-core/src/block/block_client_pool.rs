@@ -113,6 +113,7 @@ impl BlockClientPool {
             self.cur_idle_size.decr();
 
             if idle_duration < self.idle_time_ms && client.is_active() {
+                FsContext::get_metrics().block_connections.reused.inc();
                 debug!("acquiring connection for worker {} from pool", addr);
                 return Ok(client);
             } else {
@@ -142,7 +143,7 @@ impl BlockClientPool {
 
                 if !client.is_active() {
                     debug!(
-                        "connection for worker {} is closed, not returning to pool",
+                        "connection for worker {} is closed or inactive; not returning to pool",
                         client.worker_addr()
                     );
                     client.clear_pool();
@@ -157,6 +158,7 @@ impl BlockClientPool {
                     client.set_uptime();
                     let mut queue = self.pool.entry(addr.clone()).or_default();
                     queue.push_back(client);
+                    FsContext::get_metrics().block_connections.returned.inc();
 
                     self.cur_idle_size.incr();
                 }

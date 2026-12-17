@@ -54,6 +54,14 @@ pub struct BlockClient {
     component_info: ComponentInfoProto,
 }
 
+impl Drop for BlockClient {
+    fn drop(&mut self) {
+        // Returning a client moves it into the pool. Only destruction ends its
+        // lifetime, including direct connections and abandoned sessions.
+        FsContext::get_metrics().block_connections.discarded.inc();
+    }
+}
+
 impl BlockClient {
     pub fn new(client: RpcClient, worker_addr: WorkerAddress, context: &FsContext) -> Self {
         Self {
@@ -76,7 +84,7 @@ impl BlockClient {
     }
 
     pub fn clear_pool(&mut self) {
-        self.pool.take();
+        self.pool = None;
     }
 
     pub fn worker_addr(&self) -> &WorkerAddress {
@@ -99,6 +107,15 @@ impl BlockClient {
         self.client
             .as_ref()
             .is_some_and(|client| client.is_active())
+    }
+
+    /// Return this connection to its pool after a cleanly completed session.
+    /// Dropping a `BlockClient` without calling `release()` closes the connection.
+    pub fn release(mut self) {
+        if let Some(pool) = self.pool.clone() {
+            self.replication_token = None;
+            pool.release(self);
+        }
     }
 
     pub fn with_replication_token(mut self, block_id: i64, token: String) -> Self {
@@ -530,26 +547,5 @@ impl BlockClient {
 
         let _ = self.rpc(msg).await?;
         Ok(())
-    }
-}
-
-impl Drop for BlockClient {
-    fn drop(&mut self) {
-        if let Some(pool) = self.pool.take() {
-            if let Some(moved_client) = self.client.take() {
-                let client = BlockClient {
-                    replication_token: None,
-                    client: Some(moved_client),
-                    client_name: std::mem::take(&mut self.client_name),
-                    timeout: self.timeout,
-                    pool: Some(pool.clone()),
-                    worker_addr: std::mem::take(&mut self.worker_addr),
-                    uptime: self.uptime,
-                    component_info: std::mem::take(&mut self.component_info),
-                };
-
-                pool.release(client);
-            }
-        }
     }
 }

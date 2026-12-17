@@ -17,3 +17,8 @@ pub type Allocator = mimalloc::MiMalloc;
 pub const fn allocator() -> Allocator {
     mimalloc::MiMalloc
 }
+
+/// Background purge is a jemalloc feature; this allocator has nothing to turn on.
+pub fn enable_background_purge() -> Result<bool, String> {
+    Ok(false)
+}

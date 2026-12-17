@@ -57,8 +57,6 @@ struct ReaddirEntry {
     status: Arc<FileStatus>,
     attr: fuse_attr,
     is_child: bool,
-    // Boxed: only in-flight dirty inodes set it, so keep the common entry small.
-    dirty: Option<Box<FileStatus>>,
 }
 
 pub struct CurvineFileSystem {
@@ -114,10 +112,25 @@ impl CurvineFileSystem {
     }
 
     pub fn new(conf: ClusterConf, rt: Arc<Runtime>) -> FuseResult<Self> {
+        Self::new_with_client_name(conf, rt, None)
+    }
+
+    /// Build the FUSE filesystem that adopts `client_name` instead of a fresh
+    /// UUID.
+    ///
+    /// Called by the mount entry point with the client name inherited from the
+    /// previous process when starting as a hot-reload successor, so restored
+    /// file locks (and writers) still match their master-side records after the
+    /// reload (#2693).
+    pub fn new_with_client_name(
+        conf: ClusterConf,
+        rt: Arc<Runtime>,
+        client_name: Option<String>,
+    ) -> FuseResult<Self> {
         FuseMetrics::ensure_init()?;
 
         let fuse_conf = conf.fuse.clone();
-        let fs = UnifiedFileSystem::with_rt(conf, rt)?;
+        let fs = UnifiedFileSystem::with_rt_and_client_name(conf, rt, client_name)?;
         let state = Arc::new(NodeState::new(fs.clone())?);
 
         CleanerTask::start(fuse_conf.node_cache_ttl.as_millis() as u64, state.clone())?;
@@ -507,18 +520,28 @@ impl CurvineFileSystem {
                 status,
                 attr,
                 is_child,
-                dirty: None,
             });
         }
 
         {
             let mut dir = self.state.dir_write();
+
+            // Phase 1: preflight the whole batch without mutating the dcache.
+            // A later entry may be stale (concurrent unlink); committing earlier
+            // entries first would bump their lookup refs for dirents the kernel
+            // never receives, i.e. refs it can never repay with FORGET.
             for entry in pending.iter_mut().filter(|e| e.is_child) {
-                // READDIRPLUS takes a kernel lookup ref (kernel caches the
-                // dentry and will send a FORGET); plain READDIR must not
-                // (kernel returns names only, no lookup count, no FORGET).
-                // `lookup` fails before it bumps that ref (see `DirTree::lookup`),
-                // so bailing out below cannot leave a ref the kernel never repays.
+                let display_status = dir.preview_lookup_status(
+                    header.nodeid,
+                    &entry.status.name,
+                    entry.status.as_ref(),
+                )?;
+                entry.attr = FuseUtils::status_to_attr(&self.conf, &display_status)?;
+            }
+
+            // Phase 2: commit. Any failure here is still propagated, but the
+            // expected failure modes were already rejected by the preflight.
+            for entry in pending.iter_mut().filter(|e| e.is_child) {
                 let inode = dir.lookup(
                     header.nodeid,
                     &entry.status.name,
@@ -526,22 +549,15 @@ impl CurvineFileSystem {
                     plus,
                 )?;
                 entry.attr.ino = inode.ino;
-                // A dirty inode keeps its local status; report that instead.
-                if inode.is_dirty() {
-                    entry.dirty = Some(Box::new(inode.status.clone()));
-                }
             }
         }
 
         for entry in pending {
-            let mut attr = entry.attr;
+            let attr = entry.attr;
             if entry.is_child {
                 // readdir materializes the child into the dcache; count it as a
                 // status-cache put (mirrors the pre-refactor read_dir_common).
                 self.state.record_status_put();
-                if let Some(status) = &entry.dirty {
-                    attr = FuseUtils::status_to_attr(&self.conf, status)?;
-                }
             }
 
             let out = FuseUtils::create_entry_out(&self.conf, attr);
@@ -2618,6 +2634,10 @@ impl fs::FileSystem for CurvineFileSystem {
     async fn restore(&self, reader: &mut StateReader) -> FuseResult<()> {
         self.state.restore(reader).await
     }
+
+    fn client_name(&self) -> Option<String> {
+        Some(self.fs.fs_context().clone_client_name())
+    }
 }
 
 #[cfg(test)]
@@ -2644,6 +2664,50 @@ mod tests {
             pid,
             padding: 0,
         }
+    }
+
+    #[test]
+    fn new_with_client_name_adopts_the_reload_identity() {
+        use super::CurvineFileSystem;
+        use crate::fs::FileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let conf = ClusterConf::default();
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::new_with_client_name(
+            conf,
+            rt,
+            Some("reload-inherited-name".to_string()),
+        )
+        .unwrap();
+
+        // The master keys locks and writer sessions by this client id, so a
+        // hot-reload successor must keep its predecessor's identity (#2693).
+        assert_eq!(
+            fs.fs().fs_context().clone_client_name(),
+            "reload-inherited-name"
+        );
+        // The persist path forwards exactly this value to the successor.
+        assert_eq!(
+            FileSystem::client_name(&fs).as_deref(),
+            Some("reload-inherited-name")
+        );
+    }
+
+    #[test]
+    fn new_without_a_client_name_keeps_a_generated_identity() {
+        use super::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let conf = ClusterConf::default();
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::new(conf, rt).unwrap();
+
+        assert!(!fs.fs().fs_context().clone_client_name().is_empty());
     }
 
     #[test]
@@ -3861,6 +3925,85 @@ mod tests {
         assert!(
             dir.get_inode(FUSE_ROOT_ID, Some("c")).is_none(),
             "an entry the kernel never received must not take a lookup ref"
+        );
+    }
+
+    // A stale entry later in the batch must fail the preflight BEFORE any earlier
+    // entry is committed: committing first would bump lookup refs for dirents the
+    // kernel never receives, i.e. refs it can never repay with FORGET.
+    #[test]
+    fn readdirplus_preflight_failure_leaves_earlier_entries_unreferenced() {
+        use super::CurvineFileSystem;
+        use crate::fs::state::DirHandle;
+        use crate::raw::fuse_abi::fuse_read_in;
+        use crate::raw::FuseDirentList;
+        use crate::FUSE_ROOT_ID;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::ListStream;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+
+        // `b` is still listed by the directory stream but was concurrently
+        // unlinked: two lookup refs keep the deleted inode cached, so the
+        // preflight for `b` fails with ENOENT while `a` is perfectly valid.
+        let stale = FileStatus::with_name(101, "b".to_string(), false);
+        {
+            let mut tree = fs.state.dir_write();
+            tree.lookup(FUSE_ROOT_ID, "b", stale.clone(), true).unwrap();
+            tree.lookup(FUSE_ROOT_ID, "b", stale.clone(), true).unwrap();
+            tree.unlink(FUSE_ROOT_ID, "b", true).unwrap();
+        }
+        assert!(
+            fs.state
+                .dir_read()
+                .get_inode(101, None)
+                .map(|inode| inode.is_deleted())
+                .unwrap_or(false),
+            "fixture: b must stay cached as a deleted inode"
+        );
+
+        let children = vec![FileStatus::with_name(100, "a".to_string(), false), stale];
+        let path = fs.state.get_path(FUSE_ROOT_ID).unwrap();
+        let fh = 9;
+        fs.state.insert_dir_handle(Arc::new(DirHandle::new(
+            FUSE_ROOT_ID,
+            fh,
+            &path,
+            16,
+            ListStream::from_vec(children),
+        )));
+
+        let size: usize = ["a", "b"]
+            .iter()
+            .map(|name| FuseDirentList::dirent_len(true, name))
+            .sum();
+        let arg = fuse_read_in {
+            fh,
+            offset: 0,
+            size: size as u32,
+            ..Default::default()
+        };
+        let mut header = hdr(0, 0, 0);
+        header.nodeid = FUSE_ROOT_ID;
+
+        let err = rt
+            .block_on(fs.read_dir_common_inner(&header, &arg, true))
+            .expect_err("a stale later entry must fail the whole batch");
+        assert_eq!(err.errno(), libc::ENOENT);
+
+        // Nothing was committed for the valid earlier entry: no dentry, inode or
+        // lookup ref the kernel could never FORGET.
+        assert!(
+            fs.state
+                .dir_read()
+                .get_inode(FUSE_ROOT_ID, Some("a"))
+                .is_none(),
+            "the earlier entry must not gain a dentry when a later one fails"
         );
     }
 

@@ -280,10 +280,9 @@ impl FsDir {
 
         let dir = InodeDir::with_opts(self.next_inode_id()?, LocalTime::mills() as i64, opts);
 
-        inp = self.add_last_inode(inp, InodeView::new_dir(name.clone(), dir.clone()))?;
+        inp = self.add_last_inode(inp, InodeView::new_dir(name, dir))?;
 
-        let parent_path = inp.get_valid_parent_path();
-        self.journal_writer.log_mkdir(self, &parent_path, &dir)?;
+        self.journal_writer.log_mkdir(self, &inp)?;
 
         Ok(inp)
     }
@@ -683,6 +682,13 @@ impl FsDir {
             if flags.no_replace() {
                 return err_ext!(FsError::file_exists(dst_inp.path()));
             }
+            // Two names of one inode (hard links): POSIX makes this a no-op
+            // and both names stay. Replacing would unlink the destination and
+            // then write back this stale copy of the source, whose nlink still
+            // counts the name just removed.
+            if src_inode.id() == dst_inode.id() {
+                return Ok(None);
+            }
             if src_is_file && !dst_is_file {
                 return err_ext!(FsError::is_a_directory(dst_inp.path()));
             }
@@ -733,6 +739,11 @@ impl FsDir {
                 let x_attr = new_inode.x_attr_mut()?;
                 x_attr.remove(trash::TRASH_XATTR_ORIGIN);
                 x_attr.remove(trash::TRASH_XATTR_DELETE_MS);
+                // Leaving the trash re-enters the TTL index, and the deadline
+                // derives from `mtime + ttl_ms`: keeping the pre-trash mtime
+                // can leave it already past due, so the next cleanup would
+                // delete the just-restored file with SkipTrash.
+                new_inode.update_mtime(mtime);
             }
         }
 

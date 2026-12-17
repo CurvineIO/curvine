@@ -44,7 +44,7 @@ impl JournalConfExt for JournalConf {
             check_quorum: self.raft_check_quorum,
             skip_bcast_commit: true,
             pre_vote: true,
-            batch_append: true,
+            batch_append: self.raft_batch_append,
             ..Default::default()
         }
     }

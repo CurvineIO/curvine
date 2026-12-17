@@ -17,13 +17,12 @@ pub use self::fuse_response::FuseResponse;
 pub use self::fuse_response::ResponseData;
 
 mod fuse_session;
-pub use fuse_session::FuseSession;
+pub use fuse_session::{reload_client_name, FuseSession, STATE_CLIENT_NAME, STATE_PATH};
 
 mod fuse_request;
 pub use self::fuse_request::FuseRequest;
 
 mod fuse_decoder;
-pub use self::fuse_decoder::FuseDecoder;
 
 pub mod channel;
 

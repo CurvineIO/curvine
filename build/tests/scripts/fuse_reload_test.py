@@ -23,20 +23,35 @@ This script tests the hot reload functionality of curvine-fuse:
 1. Check if /curvine-fuse is a curvine mount point
 2. Create a file, write 1KB data, close, then read 100 bytes
 3. Create another file and write 1KB data
+3b. Take an exclusive flock that must survive the reload
 4. Send USR1 signal to curvine-fuse process, sleep 3 seconds
 5. Write 1KB to the file, then read and verify data matches
 6. Continue reading the file and verify data matches
+7. Verify the flock taken before the reload still works: a contender stays
+   blocked while the holder holds it, the holder can unlock and re-lock, and
+   a contender only acquires after the unlock (issue #2693)
+8. Verify the reload left no state file behind in state_dir (issue #2716)
+
+`fuse.state_dir` defaults to the OS temp directory, so the state-file check
+looks there; set `CURVINE_FUSE_STATE_DIR` when the test cluster configures a
+different directory.
 """
 
+import fcntl
+import glob
 import os
 import sys
+import tempfile
 import time
 import signal
 import subprocess
 
 
-MNT_PATH = "/curvine-fuse"
+# Mount path under test. Overridable so the scenario can run against a mount
+# at any path (e.g. a non-root CI environment); defaults to the usual mount.
+MNT_PATH = os.environ.get("CURVINE_FUSE_MNT", "/curvine-fuse")
 KB_SIZE = 1024
+STATE_FILE_PATTERN = "curvine_fuse_state_*.data"
 
 
 def check_mount_point(mount_path):
@@ -126,10 +141,10 @@ def get_fuse_process_pid():
 
 def send_reload_signal(pid):
     """Send USR1 signal to the process for hot reload.
-    
+
     Args:
         pid: Process ID
-        
+
     Returns:
         bool: True if signal sent successfully
     """
@@ -146,6 +161,55 @@ def send_reload_signal(pid):
     except Exception as e:
         print(f"Error: Failed to send signal: {e}")
         return False
+
+
+def resolve_state_dir():
+    """Return the directory curvine-fuse keeps its reload state file in.
+
+    Returns:
+        str: Directory path used by fuse.state_dir
+    """
+    return os.environ.get("CURVINE_FUSE_STATE_DIR") or tempfile.gettempdir()
+
+
+def list_state_files(state_dir):
+    """List the reload state files currently present in state_dir.
+
+    The directory is escaped before globbing: `state_dir` is a literal path and
+    may contain glob metacharacters (e.g. `/tmp/state[reload]`), which would
+    otherwise turn the search into a pattern and hide a leftover file.
+
+    Args:
+        state_dir: Directory to inspect
+
+    Returns:
+        list: Sorted state file paths
+    """
+    return sorted(glob.glob(os.path.join(glob.escape(state_dir), STATE_FILE_PATTERN)))
+
+
+def check_no_state_file_left(state_dir, files_before_reload):
+    """Verify a successful reload did not leave its state file behind.
+
+    The state file only exists while a reload is in progress: the successor
+    removes it once its restore succeeded (issue #2716). Only new files are
+    reported, so leftovers from an unrelated earlier run cannot fail this test.
+
+    Args:
+        state_dir: Directory used by fuse.state_dir
+        files_before_reload: State files present before SIGUSR1 was sent
+
+    Returns:
+        bool: True if no new state file remains
+    """
+    files_after_reload = list_state_files(state_dir)
+    leftover = [f for f in files_after_reload if f not in files_before_reload]
+    if leftover:
+        print(f"ERROR: hot reload left state file(s) in {state_dir}: {leftover}")
+        return False
+
+    print(f"\u2713 No reload state file left in {state_dir} after the reload")
+    return True
 
 
 def generate_test_data(size):
@@ -188,6 +252,31 @@ def verify_data(data, expected_size, file_path):
         return False
     
     return True
+
+
+def contender_flock_succeeds(file_path):
+    """Whether a contender can take an exclusive flock on file_path right now.
+
+    Uses `flock -n` in a subprocess: exit code 0 means the lock was free and
+    the command ran, exit code 1 means a holder still owns the lock.
+
+    Args:
+        file_path: File to try to lock
+
+    Returns:
+        bool: True if the contender acquired the lock
+    """
+    try:
+        result = subprocess.run(
+            ['flock', '-n', file_path, '-c', 'true'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10
+        )
+        return result.returncode == 0
+    except Exception as e:
+        print(f"WARNING: Failed to run flock contender on {file_path}: {e}")
+        return False
 
 
 def main():
@@ -258,6 +347,24 @@ def main():
             file2_f.close()
         sys.exit(1)
     
+    # Step 3b: Take an exclusive flock that must survive the reload (#2693)
+    print("\n[Step 3b] Taking an exclusive flock on file3 (must survive the hot reload)...")
+    file3_path = os.path.join(MNT_PATH, "curvine_fuse_reload_test_file3.txt")
+    file3_f = None
+
+    try:
+        with open(file3_path, 'wb') as f:
+            f.write(generate_test_data(KB_SIZE))
+        file3_f = open(file3_path, 'rb')
+        fcntl.flock(file3_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        print(f"✓ flock(LOCK_EX) held on {file3_path} before the reload")
+    except Exception as e:
+        print(f"ERROR: Failed to take the flock on file3: {e}")
+        for handle in (file1_f, file2_f, file3_f):
+            if handle:
+                handle.close()
+        sys.exit(1)
+
     # Step 4: Send USR1 signal to curvine-fuse process, sleep 3 seconds
     print("\n[Step 4] Sending USR1 signal to curvine-fuse process for hot reload...")
     fuse_pid = get_fuse_process_pid()
@@ -266,6 +373,9 @@ def main():
         sys.exit(1)
     
     print(f"Found curvine-fuse process: PID {fuse_pid}")
+    state_dir = resolve_state_dir()
+    state_files_before_reload = list_state_files(state_dir)
+    print(f"Reload state files in {state_dir} before the reload: {state_files_before_reload}")
     if not send_reload_signal(fuse_pid):
         print("ERROR: Failed to send reload signal")
         sys.exit(1)
@@ -383,7 +493,53 @@ def main():
             file1_f.close()
         if file2_f:
             file2_f.close()
-    
+
+    # Step 7: Verify the flock held across the reload still behaves correctly
+    # (#2693). A reload must not change the holder's master-side client id:
+    # the unlock has to reach the master, a contender must stay blocked while
+    # the holder holds the lock, and a re-lock must not hit the ghost of the
+    # pre-reload lock.
+    #
+    # Note on the first check below: a same-mount contender is refused by the
+    # kernel's local flock table before the request ever reaches the master
+    # (FUSE_FLOCK_LOCKS is negotiated, so the kernel keeps its own view). The
+    # checks that actually exercise the #2693 fix are the post-unlock contender
+    # attempt and the holder's own re-lock of the same fd, both of which issue
+    # FUSE requests that must match the master-side records under the adopted
+    # client id.
+    print("\n[Step 7] Verifying the flock held across the reload still works...")
+    try:
+        if contender_flock_succeeds(file3_path):
+            print("ERROR: A contender took the exclusive lock while the holder still holds it")
+            sys.exit(1)
+        print("✓ Contender stays blocked while the holder holds the flock")
+
+        fcntl.flock(file3_f, fcntl.LOCK_UN)
+        print("✓ Holder unlocked the flock taken before the reload")
+
+        if not contender_flock_succeeds(file3_path):
+            print("ERROR: Contender still blocked after the holder unlocked:")
+            print("  the unlock did not reach the master under the adopted client id")
+            sys.exit(1)
+        print("✓ Contender acquired the flock after the holder unlocked")
+
+        fcntl.flock(file3_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        print("✓ Holder re-locked without EAGAIN from its own pre-reload lock")
+    except (OSError, IOError) as e:
+        print(f"ERROR: flock operation on file3 failed: {e}")
+        sys.exit(1)
+    finally:
+        try:
+            fcntl.flock(file3_f, fcntl.LOCK_UN)
+        except (OSError, IOError):
+            pass
+        file3_f.close()
+
+    # Step 8: the reload must not leave its state file behind (issue #2716)
+    print("\n[Step 8] Verifying the reload left no state file behind...")
+    if not check_no_state_file_left(state_dir, state_files_before_reload):
+        sys.exit(1)
+
     # Cleanup
     print("\n[Cleanup] Removing test files...")
     try:
@@ -393,6 +549,9 @@ def main():
         if os.path.exists(file2_path):
             os.remove(file2_path)
             print(f"✓ Removed {file2_path}")
+        if os.path.exists(file3_path):
+            os.remove(file3_path)
+            print(f"✓ Removed {file3_path}")
     except Exception as e:
         print(f"WARNING: Failed to cleanup test files: {e}")
     

@@ -301,12 +301,14 @@ scan_history() {
 }
 
 scan_staged() {
-  local files f
+  local files f meta status p1 p2
   # Capture the list in this shell so a failing git command is reported as a scan
   # error instead of reading as "nothing staged" (same shape as scan_range()).
-  # R is required: with rename detection on (git >= 2.9 default) a renamed and
-  # edited file has status R, so AM would drop its whole staged change.
-  if ! files="$(git diff --cached --name-only --diff-filter=AMR 2>&1)"; then
+  # R and C are required: with rename/copy detection on (git >= 2.9 default) a
+  # moved or copied file is reported as R/C, so AM would drop its whole change.
+  # T (typechange, e.g. file <-> symlink) is required too: the new blob is the
+  # only thing carrying the change, and AM would skip it blindly.
+  if ! files="$(git diff --cached --raw --diff-filter=AMRCT 2>&1)"; then
     scan_error "git diff --cached failed: $(printf '%s\n' "$files" | grep -v '^$' | head -n 1)"
     return 0
   fi
@@ -318,8 +320,20 @@ scan_staged() {
   trap 'rm -rf "$tmpdir"' EXIT
   # Scan the staged blobs (what git will actually commit), not the working tree:
   # a key staged and then removed from the working copy would otherwise pass.
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
+  while IFS=$'\t' read -r meta p1 p2; do
+    [[ -z "$meta" ]] && continue
+    # ":<srcmode> <dstmode> <srcsha> <dstsha> <status>"
+    read -r _ _ _ _ status <<< "$meta"
+    if [[ "$status" == R* || "$status" == C* ]]; then
+      # Scan the destination path even when the blob is byte-identical to the
+      # source. Identity does not prove the content was ever scanned: staged
+      # content that is then renamed reaches the gate only at the new path, and
+      # a rename of committed content is the last chance to stop it - skipping
+      # either would launder a finding through a move.
+      f="$p2"
+    else
+      f="$p1"
+    fi
     skipped "$f" && continue
     mkdir -p "$tmpdir/$(dirname "$f")"
     if ! git show ":$f" >"$tmpdir/$f" 2>/dev/null; then
@@ -345,12 +359,14 @@ scan_repo() {
 }
 
 scan_range() {
-  local range="$1" rev diff_out f
+  local range="$1" rev diff_out f meta status p1 p2
   rev="${range##*..}"
   # Capture the file list in this shell so a git failure can be reported as a scan
-  # error rather than silently producing an empty (PASS) scan. R covers renames,
-  # whose old path is gone and whose new path carries the content to scan.
-  if ! diff_out="$(git diff --name-only --diff-filter=AMR "$range" 2>&1)"; then
+  # error rather than silently producing an empty (PASS) scan. R and C cover
+  # renames and copies, whose old path is gone (or still exists) and whose new
+  # path carries the content to scan; T (typechange) must be scanned because its
+  # new blob is the only carrier of the change.
+  if ! diff_out="$(git diff --raw --diff-filter=AMRCT "$range" 2>&1)"; then
     scan_error "git diff failed for range $range: $(printf '%s\n' "$diff_out" | grep -v '^$' | head -n 1)"
     return 0
   fi
@@ -360,8 +376,18 @@ scan_range() {
     return 0
   fi
   trap 'rm -rf "$tmpdir"' EXIT
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
+  while IFS=$'\t' read -r meta p1 p2; do
+    [[ -z "$meta" ]] && continue
+    # ":<srcmode> <dstmode> <srcsha> <dstsha> <status>"
+    read -r _ _ _ _ status <<< "$meta"
+    if [[ "$status" == R* || "$status" == C* ]]; then
+      # Scan the destination blob even when it is byte-identical to the source
+      # (for a three-dot range the source side is the merge base): skipping
+      # moves is how a range gate passes content it never scanned.
+      f="$p2"
+    else
+      f="$p1"
+    fi
     skipped "$f" && continue
     mkdir -p "$tmpdir/$(dirname "$f")"
     if ! git show "$rev:$f" >"$tmpdir/$f" 2>/dev/null; then

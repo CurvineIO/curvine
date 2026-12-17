@@ -14,7 +14,21 @@ units run them in the foreground with no PID file.
 | ---- | ---- |
 | `curvine-master.service` | `bin/curvine-master.sh run` |
 | `curvine-worker.service` | `bin/curvine-worker.sh run` |
+| `curvine-s3-gateway.service` | `bin/curvine-s3-gateway.sh run`, only on hosts that serve S3 |
 | `curvine-fuse@.service` | `bin/curvine-fuse.sh run --mnt-path <path>`, one instance per mount point |
+
+`curvine-s3-gateway.service` is installed but not started by the helper below:
+the gateway is an optional process, and `local-cluster.sh` / `restart-all.sh`
+manage it only when `CURVINE_ENABLE_S3_GATEWAY=1` is set in `conf/curvine-env.sh`.
+Use one of the two on a host, not both: a gateway under systemd writes no pid
+file, so the scripts skip starting the gateway while the unit is active.
+
+Configure a credential before enabling the unit, for example
+`bin/curvine-s3-gateway.sh credential generate` run as the service user. The
+gateway refuses to start without one (unless
+`CURVINE_S3_ALLOW_EMPTY_CREDENTIALS=1`), and the unit retries every 10 seconds
+without a start limit, so a missing credential shows up as a restart loop in
+`journalctl -u curvine-s3-gateway`.
 
 The `run` action of these scripts sources `conf/curvine-env.sh`, like `start`
 does, and then `exec`s the binary in the foreground. systemd therefore tracks

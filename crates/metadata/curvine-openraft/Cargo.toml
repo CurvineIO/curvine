@@ -1,0 +1,17 @@
+[package]
+name = "curvine-openraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Standalone openraft capability lab for Curvine."
+publish = false
+
+[dependencies]
+openraft-core = { package = "openraft", version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+bincode = { workspace = true }

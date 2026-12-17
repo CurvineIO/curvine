@@ -56,6 +56,41 @@ pub struct InodeFile {
 }
 
 impl InodeFile {
+    /// Largest block size an inode can store: `block_size` is a `u32`.
+    ///
+    /// Create options are `i64` and are narrowed with `as`, which wraps, so the
+    /// master rejects anything above this before the inode is built.
+    pub(crate) const MAX_BLOCK_SIZE: i64 = u32::MAX as i64;
+
+    /// Largest replica count an inode can store: `replicas` is a `u8`.
+    pub(crate) const MAX_REPLICAS: u16 = u8::MAX as u16;
+
+    /// Reject create or overwrite options this inode cannot store, instead of
+    /// letting the `as` casts in `with_opts` and `overwrite` wrap them.
+    ///
+    /// Callers run it before they change anything, on every path that ends in
+    /// one of those two: `create_with_opts` and the O_TRUNC branch of
+    /// `open_file`.
+    pub(crate) fn check_storable(opts: &CreateFileOpts) -> FsResult<()> {
+        if opts.replicas > Self::MAX_REPLICAS {
+            return err_box!(
+                "The replica number {} exceeds the {} an inode can store",
+                opts.replicas,
+                Self::MAX_REPLICAS
+            );
+        }
+
+        if opts.block_size > Self::MAX_BLOCK_SIZE {
+            return err_box!(
+                "Block size {} exceeds the {} an inode can store",
+                opts.block_size,
+                Self::MAX_BLOCK_SIZE
+            );
+        }
+
+        Ok(())
+    }
+
     pub fn new(id: i64, time: i64) -> Self {
         Self {
             id,
@@ -384,9 +419,15 @@ impl InodeFile {
         if len > MAX_FILE_SIZE {
             return err_ext!(FsError::file_too_large(len));
         }
+        // Validate every block and length before applying any commit: a
+        // rejected batch must leave all blocks unchanged, not only those
+        // after the offending one.
         for block in commit_blocks {
-            let meta = self.search_block_mut_check(block.block_id)?;
-            meta.commit(block);
+            self.search_block_mut_check(block.block_id)?
+                .checked_len(block)?;
+        }
+        for block in commit_blocks {
+            self.search_block_mut_check(block.block_id)?.commit(block)?;
         }
 
         self.len = self.len.max(len);
@@ -970,6 +1011,46 @@ mod tests {
 
         assert!(file.mtime > 2);
         assert_eq!(file.ctime(), file.mtime);
+    }
+
+    /// A rejected commit batch must leave the whole inode untouched: applying
+    /// it one block at a time committed the earlier blocks before the
+    /// out-of-range block failed, so the error left the inode inconsistent.
+    #[test]
+    fn complete_rejects_the_batch_before_touching_any_block() {
+        let worker = WorkerAddress {
+            worker_id: 1,
+            ..Default::default()
+        };
+        let mut file = test_file(8);
+        for id in [10, 11] {
+            file.blocks
+                .push(BlockMeta::with_pre(id, std::slice::from_ref(&worker)));
+        }
+        let before_len = file.len;
+        let before_mtime = file.mtime;
+
+        let first = CommitBlock {
+            block_id: 10,
+            block_len: 4,
+            locations: vec![],
+        };
+        let too_big = CommitBlock {
+            block_id: 11,
+            block_len: u32::MAX as i64 + 1,
+            locations: vec![],
+        };
+
+        file.complete(12, &[first, too_big], "client", false)
+            .expect_err("an out-of-range commit must reject the whole batch");
+
+        assert_eq!(file.len, before_len);
+        assert_eq!(file.mtime, before_mtime);
+        for block in &file.blocks {
+            assert_eq!(block.len, 0);
+            assert!(block.locs.is_some(), "locs must survive a rejected batch");
+            assert!(block.alloc_opts.is_none());
+        }
     }
 
     #[test]

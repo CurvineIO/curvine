@@ -2,6 +2,9 @@
 mod sql_record;
 mod task_result;
 
+mod batch_load;
+pub use batch_load::{BatchFile, BatchProbe, LoadBatchStore, BATCH_FILE_PREFIX, BATCH_RUN_PREFIX};
+
 mod store;
 pub use self::store::*;
 
@@ -67,6 +70,10 @@ mod planner_routing_test;
 #[cfg(test)]
 #[path = "tests/planner_test.rs"]
 mod planner_test;
+
+#[cfg(test)]
+#[path = "tests/planner_walk_test.rs"]
+mod planner_walk_test;
 
 mod service;
 pub use self::service::{progress_to_proto, task_summary_to_proto, TransferService};
