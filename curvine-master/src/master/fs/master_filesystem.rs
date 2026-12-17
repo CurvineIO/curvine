@@ -1588,8 +1588,11 @@ impl MasterFilesystem {
         {
             return (statuses, has_more);
         }
-        let display_dir = inp.path().trim_end_matches(PATH_SEPARATOR);
         let canonical_dir = inp.canonical_path().trim_end_matches(PATH_SEPARATOR);
+        if !self.mount_table.has_mount_children(canonical_dir) {
+            return (statuses, has_more);
+        }
+        let display_dir = inp.path().trim_end_matches(PATH_SEPARATOR);
         let present: HashSet<&str> = statuses.iter().map(|status| status.name.as_str()).collect();
         let mut roots: Vec<FileStatus> = self
             .mount_table
@@ -1757,6 +1760,9 @@ impl MasterFilesystem {
     }
 
     fn resolve_path_raw(&self, fs_dir: &FsDir, path: &str) -> FsResult<InodePath> {
+        if !self.mount_table.path_is_under_bind_view(path) {
+            return Ok(InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store)?);
+        }
         let (canonical, alias) = self.canonical_for(path)?;
         let mut inp = InodePath::resolve(fs_dir.root_ptr(), &canonical, &fs_dir.store)?;
         if let Some(alias) = alias {
@@ -1769,6 +1775,9 @@ impl MasterFilesystem {
     /// lock-free snapshot, so this is safe while `fs_dir` is held (never take
     /// the table lock here: mount writers hold it while waiting on `fs_dir`).
     fn canonical_for(&self, path: &str) -> FsResult<(String, Option<ViewAlias>)> {
+        if !self.mount_table.path_is_under_bind_view(path) {
+            return Ok((path.to_string(), None));
+        }
         let parsed = curvine_fs_api::Path::from_str(path)?;
         if !parsed.is_cv() {
             return Ok((path.to_string(), None));
@@ -1790,6 +1799,9 @@ impl MasterFilesystem {
     /// shared source tree (and, in fs_mode, its UFS root). Require unmounting
     /// the view instead.
     fn reject_bind_root_mutation(&self, path: &str) -> FsResult<()> {
+        if !self.mount_table.path_is_under_bind_view(path) {
+            return Ok(());
+        }
         let parsed = curvine_fs_api::Path::from_str(path)?;
         if !parsed.is_cv() {
             return Ok(());
@@ -1825,6 +1837,9 @@ impl MasterFilesystem {
     }
 
     fn check_mount_write(&self, path: &str) -> FsResult<()> {
+        if !self.mount_table.path_is_under_bind_view(path) {
+            return Ok(());
+        }
         let parsed = curvine_fs_api::Path::from_str(path)?;
         if !parsed.is_cv() {
             return Ok(());
@@ -10806,6 +10821,52 @@ mod tests {
             .await
             .unwrap();
         assert!(String::from_utf8_lossy(&body).contains("ufs_path is required"));
+    }
+
+    #[test]
+    fn path_bind_view_checks_track_view_lifecycle() {
+        let fs = test_fs("bind-view-fast-path");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-fast-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(None, "/data", &format!("file://{}", root.display()), &opts)
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        assert!(!fs.mount_table.path_is_under_bind_view("/view/f"));
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .bind_mount("/view", source_id, "", &view_opts)
+            .unwrap();
+        assert!(fs.mount_table.path_is_under_bind_view("/view/f"));
+        assert!(fs.mount_table.path_is_under_bind_view("/view"));
+        assert!(!fs.mount_table.path_is_under_bind_view("/data/f"));
+        assert!(!fs.mount_table.path_is_under_bind_view("/viewer/f"));
+        let parsed = curvine_fs_api::Path::from_str("/view/f").unwrap();
+        let (canonical, view) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/f");
+        assert!(view.is_some());
+
+        mount_manager.umount("/view").unwrap();
+        assert!(!fs.mount_table.path_is_under_bind_view("/view/f"));
+        let (canonical, view) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/view/f");
+        assert!(view.is_none());
+        mount_manager.umount("/data").unwrap();
     }
 
     #[tokio::test]

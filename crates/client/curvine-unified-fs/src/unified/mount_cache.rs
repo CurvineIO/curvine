@@ -130,17 +130,29 @@ struct InnerMap {
     ufs_map: FastHashMap<String, Arc<MountValue>>,
     cv_map: FastHashMap<String, Arc<MountValue>>,
     mountid_map: FastHashMap<u32, Arc<MountValue>>,
+    bind_view_paths: Vec<String>,
 }
 
 impl InnerMap {
     pub fn insert(&mut self, info: MountInfo) -> CommonResult<()> {
+        let is_bind_view = info.bind_of.is_some();
         let value = Arc::new(MountValue::new(info)?);
         self.cv_map
             .insert(value.info.cv_path.clone(), value.clone());
         self.mountid_map.insert(value.info.mount_id, value.clone());
         // A bind view has no UFS index entry of its own (its `ufs_path` is the
         // source root plus its sub path) and must not overwrite the source's.
-        if value.info.bind_of.is_none() {
+        if is_bind_view {
+            if !self
+                .bind_view_paths
+                .iter()
+                .any(|path| path == &value.info.cv_path)
+            {
+                self.bind_view_paths.push(value.info.cv_path.clone());
+            }
+        } else {
+            self.bind_view_paths
+                .retain(|path| path != &value.info.cv_path);
             self.ufs_map.insert(value.info.ufs_path.clone(), value);
         }
         Ok(())
@@ -150,6 +162,7 @@ impl InnerMap {
         self.cv_map.clear();
         self.ufs_map.clear();
         self.mountid_map.clear();
+        self.bind_view_paths.clear();
     }
 
     pub fn remove(&mut self, path: &Path) {
@@ -164,6 +177,18 @@ impl InnerMap {
             let _ = self.cv_map.remove(&info.info.cv_path);
             self.mountid_map.remove(&info.info.mount_id);
         }
+        self.bind_view_paths = self
+            .mountid_map
+            .values()
+            .filter(|mount| mount.info.bind_of.is_some())
+            .map(|mount| mount.info.cv_path.clone())
+            .collect();
+    }
+
+    fn path_is_under_bind_view(&self, path: &str) -> bool {
+        self.bind_view_paths
+            .iter()
+            .any(|view| cv_sub_path(view, path).is_some())
     }
 
     pub fn get(&self, is_cv: bool, path: &str) -> Option<Arc<MountValue>> {
@@ -373,6 +398,9 @@ impl MountCache {
             return Ok(path.clone());
         }
         let state = self.mounts.read().unwrap();
+        if !state.path_is_under_bind_view(path.path()) {
+            return Ok(path.clone());
+        }
         for mount_path in path.get_possible_mounts().into_iter().rev() {
             let Some(mount) = state.get(true, &mount_path) else {
                 continue;
@@ -493,5 +521,34 @@ mod tests {
         // A source path and a lookalike sibling stay untouched.
         assert_eq!(canonical("/data/ds/a"), "/data/ds/a");
         assert_eq!(canonical("/viewer/a"), "/viewer/a");
+    }
+
+    #[test]
+    fn inserting_regular_mount_over_a_view_clears_view_fast_path() {
+        let mut source = opendal_oss_mount();
+        source.cv_path = "/data".to_string();
+        source.ufs_path = "oss://example-bucket/root".to_string();
+        source.mount_id = 1;
+
+        let mut view = source.clone();
+        view.cv_path = "/view".to_string();
+        view.ufs_path = "oss://example-bucket/root/ds".to_string();
+        view.mount_id = 2;
+        view.bind_of = Some(source.mount_id);
+        view.bind_sub_path = Some("ds".to_string());
+
+        let mut replacement = source.clone();
+        replacement.cv_path = "/view".to_string();
+        replacement.ufs_path = "oss://example-bucket/view".to_string();
+        replacement.mount_id = 2;
+
+        let mut mounts = InnerMap::default();
+        mounts.insert(source).unwrap();
+        mounts.insert(view).unwrap();
+        assert!(mounts.path_is_under_bind_view("/view/f"));
+
+        mounts.insert(replacement).unwrap();
+        assert!(!mounts.path_is_under_bind_view("/view/f"));
+        assert!(mounts.get(true, "/view").is_some());
     }
 }

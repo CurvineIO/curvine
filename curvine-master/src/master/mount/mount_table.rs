@@ -21,7 +21,7 @@ use curvine_fs_api::Path;
 use curvine_model::{cv_sub_path, join_mount_sub_path, MountInfo, MountOptions};
 use log::{info, warn};
 use rand::Rng;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Into;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, RwLock, RwLockWriteGuard};
@@ -31,6 +31,80 @@ pub struct MountTableInner {
     ufs2mountid: HashMap<String, u32>,
     mountid2entry: HashMap<u32, MountInfo>,
     mountpath2id: HashMap<String, u32>,
+    bind_view_paths: Vec<String>,
+    bind_view_source_roots: Vec<String>,
+    bind_view_missing_source: Option<(String, u32)>,
+    mount_child_parents: HashSet<String>,
+}
+
+impl MountTableInner {
+    fn is_plain_cv_path(path: &str) -> bool {
+        path.starts_with('/')
+            && !path.contains("//")
+            && (path == Path::SEPARATOR || !path.ends_with(Path::SEPARATOR))
+    }
+
+    /// True when `path` is a CV path under (or equal to) a bind view root.
+    /// Non-plain paths are treated conservatively; callers that parsed the path
+    /// already can rely on the component-aware logic below.
+    fn path_hits_bind_view(&self, path: &str) -> bool {
+        if self.bind_view_paths.is_empty() {
+            return false;
+        }
+        if !Self::is_plain_cv_path(path) {
+            return true;
+        }
+        self.bind_view_paths
+            .iter()
+            .any(|view| cv_sub_path(view, path).is_some())
+    }
+
+    fn path_may_touch_bind_source(&self, path: &str) -> bool {
+        if self.bind_view_source_roots.is_empty() {
+            return false;
+        }
+        if !Self::is_plain_cv_path(path) {
+            return true;
+        }
+        self.bind_view_source_roots
+            .iter()
+            .any(|root| cv_sub_path(path, root).is_some())
+    }
+
+    fn refresh_path_indexes(&mut self) {
+        self.bind_view_paths.clear();
+        self.bind_view_source_roots.clear();
+        self.bind_view_missing_source = None;
+        self.mount_child_parents.clear();
+        for entry in self.mountid2entry.values() {
+            if let Some((parent, name)) = entry.cv_path.rsplit_once(Path::SEPARATOR) {
+                if !name.is_empty() {
+                    self.mount_child_parents.insert(parent.to_string());
+                }
+            }
+            let Some(source_id) = entry.bind_of else {
+                continue;
+            };
+            self.bind_view_paths.push(entry.cv_path.clone());
+            let Some(sub_path) = entry
+                .bind_sub_path
+                .as_deref()
+                .filter(|sub_path| !sub_path.is_empty())
+            else {
+                continue;
+            };
+            match self.mountid2entry.get(&source_id) {
+                Some(source) => self
+                    .bind_view_source_roots
+                    .push(join_mount_sub_path(&source.cv_path, sub_path)),
+                None => {
+                    if self.bind_view_missing_source.is_none() {
+                        self.bind_view_missing_source = Some((entry.cv_path.clone(), source_id));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A CV path that resolves through a bind view.
@@ -82,6 +156,7 @@ impl Drop for MountTableWriteGuard<'_> {
     fn drop(&mut self) {
         // Publish only after the write guard is released logically: the guard
         // is still held here, so no writer can interleave before the store.
+        self.inner.refresh_path_indexes();
         self.snapshot.store(Arc::new(self.inner.clone()));
     }
 }
@@ -92,6 +167,10 @@ impl MountTable {
             ufs2mountid: HashMap::new(),
             mountid2entry: HashMap::new(),
             mountpath2id: HashMap::new(),
+            bind_view_paths: Vec::new(),
+            bind_view_source_roots: Vec::new(),
+            bind_view_missing_source: None,
+            mount_child_parents: HashSet::new(),
         };
         MountTable {
             snapshot: ArcSwap::from_pointee(initial.clone()),
@@ -139,6 +218,10 @@ impl MountTable {
             ufs2mountid: HashMap::new(),
             mountid2entry: HashMap::new(),
             mountpath2id: HashMap::new(),
+            bind_view_paths: Vec::new(),
+            bind_view_source_roots: Vec::new(),
+            bind_view_missing_source: None,
+            mount_child_parents: HashSet::new(),
         };
 
         // Regular mounts first: a view may reference a source that appears
@@ -226,6 +309,18 @@ impl MountTable {
     pub fn exists(&self, ufs_path: &str) -> FsResult<bool> {
         let inner = self.snapshot.load();
         Ok(Self::exists_locked(&inner, ufs_path))
+    }
+
+    /// True when `path` is under (or equal to) a bind view root. Unrelated
+    /// paths keep the bind-free path even while views exist elsewhere.
+    pub fn path_is_under_bind_view(&self, path: &str) -> bool {
+        self.snapshot.load().path_hits_bind_view(path)
+    }
+
+    /// True when a mount root appears directly under `parent` in the mount
+    /// table, so listing that directory may need to merge mount-root entries.
+    pub fn has_mount_children(&self, parent: &str) -> bool {
+        self.snapshot.load().mount_child_parents.contains(parent)
     }
 
     /// Put `old` back into every index an update replaced it in.
@@ -684,6 +779,16 @@ impl MountTable {
     /// match a view source of `/data/ds`.
     pub fn bind_view_source_ancestor(&self, path: &str) -> FsResult<Option<String>> {
         let inner = self.snapshot.load();
+        if let Some((view_path, source_id)) = &inner.bind_view_missing_source {
+            return err_box!(
+                "bind view {} references missing source mount {}",
+                view_path,
+                source_id
+            );
+        }
+        if !inner.path_may_touch_bind_source(path) {
+            return Ok(None);
+        }
         for entry in inner.mountid2entry.values() {
             let Some(source_id) = entry.bind_of else {
                 continue;
@@ -717,6 +822,9 @@ impl MountTable {
             return Ok(None);
         }
         let inner = self.snapshot.load();
+        if !inner.path_hits_bind_view(path.path()) {
+            return Ok(None);
+        }
         for mnt in path.get_possible_mounts().into_iter().rev() {
             let Some(&id) = inner.mountpath2id.get(&mnt) else {
                 continue;
