@@ -16,6 +16,7 @@ import {
   jobDurationMs,
   progressPercent,
   shortId,
+  skippedProgressLabel,
   TRANSFER_STATES,
 } from '@/lib/transfer'
 import type { TransferJob, TransferKind, TransferMount, TransferState, TransferSubmitResponse } from '@/lib/transfer-types'
@@ -321,7 +322,8 @@ export function TransfersPage() {
                   </tr>
                 ) : (
                   jobs.map(job => {
-                    const percent = progressPercent(job.progress)
+                    const percent = progressPercent(job.progress, job.state)
+                    const skipped = job.progress.total_files === 0 ? skippedProgressLabel(job) : null
                     return (
                       <tr key={job.job_id} className="border-b last:border-b-0 hover:bg-accent/40">
                         <td className="px-4 py-3">
@@ -353,10 +355,14 @@ export function TransfersPage() {
                               style={{ width: `${percent}%` }}
                             />
                           </div>
-                          <div className="mt-1 font-mono text-xs text-muted-foreground">
-                            {formatBytes(job.progress.loaded_size)} / {formatBytes(job.progress.total_size)} (
-                            {percent}%)
-                          </div>
+                          {skipped ? (
+                            <div className="mt-1 text-xs text-emerald-400/80">{skipped}</div>
+                          ) : (
+                            <div className="mt-1 font-mono text-xs text-muted-foreground">
+                              {formatBytes(job.progress.loaded_size)} /{' '}
+                              {formatBytes(job.progress.total_size)} ({percent}%)
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-3">
                           <div>{job.submitter || '-'}</div>

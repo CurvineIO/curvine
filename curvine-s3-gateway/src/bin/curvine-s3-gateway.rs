@@ -18,6 +18,7 @@
 
 use clap::{Parser, Subcommand};
 use curvine_alloc as _;
+use curvine_client::version;
 use curvine_config::ClusterConf;
 use curvine_core_error::CommonResult;
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
@@ -25,12 +26,11 @@ use curvine_s3_gateway::auth::{
     AccessKeyStoreEnum, CredentialEntry, CredentialStore, CurvineAccessKeyStore,
     LocalAccessKeyStore, SecretKey,
 };
-use curvine_sys::version;
 use rand::Rng;
 use std::sync::Arc;
 
 #[derive(Debug, Parser, Clone)]
-#[command(version = version::VERSION)]
+#[command(version = version::full_version())]
 pub struct ObjectArgs {
     #[arg(
         short,

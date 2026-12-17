@@ -20,6 +20,7 @@ use curvine_io::LocalFile;
 use curvine_model::FileStatus;
 
 pub struct LocalReader {
+    pub read_source: crate::UfsReadSource,
     path: Path,
     file: LocalFile,
     pos: i64,
@@ -33,6 +34,7 @@ impl LocalReader {
         let file = LocalFile::with_read(path.path(), 0)?;
         let status = LocalStatusUtils::file_to_status(path, &file)?;
         Ok(Self {
+            read_source: Default::default(),
             path: path.clone(),
             file,
             pos: 0,
@@ -78,6 +80,7 @@ impl Reader for LocalReader {
         };
         let len = self.chunk_size.min(self.remaining() as usize);
         let chunk = self.file.read_full(None, len)?;
+        self.read_source.record(chunk.len());
         Ok(DataSlice::bytes(chunk.freeze()))
     }
 

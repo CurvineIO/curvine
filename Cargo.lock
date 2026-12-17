@@ -2144,6 +2144,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "curvine-build-info"
+version = "0.6.1-alpha"
+dependencies = [
+ "curvine-sys",
+ "linkme",
+]
+
+[[package]]
 name = "curvine-cli"
 version = "0.6.1-alpha"
 dependencies = [
@@ -2154,6 +2162,7 @@ dependencies = [
  "clap_complete",
  "comfy-table",
  "curvine-bench",
+ "curvine-build-info",
  "curvine-client-core",
  "curvine-codec",
  "curvine-config",
@@ -2187,8 +2196,8 @@ version = "0.6.1-alpha"
 dependencies = [
  "clap",
  "curvine-bench",
+ "curvine-build-info",
  "curvine-client-core",
- "curvine-sys",
  "curvine-transfer-client",
  "curvine-unified-fs",
 ]
@@ -2370,6 +2379,7 @@ dependencies = [
  "curvine-core-error",
  "curvine-error",
  "curvine-io",
+ "curvine-metrics",
  "curvine-model",
  "curvine-proto",
  "curvine-runtime",
@@ -2783,7 +2793,6 @@ dependencies = [
  "curvine-metrics",
  "curvine-model",
  "curvine-runtime",
- "curvine-sys",
  "futures",
  "hex",
  "hmac 0.12.1",
@@ -2843,6 +2852,7 @@ dependencies = [
  "clap",
  "crossbeam",
  "curvine-alloc",
+ "curvine-build-info",
  "curvine-client-core",
  "curvine-config",
  "curvine-core-error",
@@ -2861,7 +2871,6 @@ dependencies = [
  "curvine-rpc",
  "curvine-runtime",
  "curvine-storage-local",
- "curvine-sys",
  "curvine-transfer-client",
  "curvine-ufs-api",
  "curvine-web",
@@ -2953,6 +2962,7 @@ dependencies = [
  "fs2",
  "futures",
  "libc",
+ "linkme",
  "log",
  "nix",
  "serde",
@@ -2986,7 +2996,6 @@ dependencies = [
  "curvine-rpc",
  "curvine-runtime",
  "curvine-server",
- "curvine-sys",
  "curvine-ufs-api",
  "futures",
  "lance-io",
@@ -3056,6 +3065,7 @@ dependencies = [
  "curvine-error",
  "curvine-fs-api",
  "curvine-io",
+ "curvine-metrics",
  "curvine-model",
  "curvine-runtime",
  "curvine-ufs-api",
@@ -3075,10 +3085,12 @@ dependencies = [
  "curvine-fs-api",
  "curvine-hdfs-jni",
  "curvine-io",
+ "curvine-metrics",
  "curvine-model",
  "curvine-runtime",
  "curvine-ufs-api",
  "futures",
+ "http 1.3.1",
  "log",
  "opendal",
  "tokio",
