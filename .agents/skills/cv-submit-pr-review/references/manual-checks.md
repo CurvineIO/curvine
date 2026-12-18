@@ -145,7 +145,7 @@ Read the PR body (and any **Test verified** table) before trusting CI:
 * Which commands ran, and on which dirty crates?
 * Is there a manual check for FUSE / CSI / failover when those layers changed?
 * Does a green compile job stand in for a missing crate test? If yes, that gap is `must-fix`.
-* Does the dirty crate even have a CI test job? PR CI runs targeted `cargo test -p <crate>`; `curvine-fuse` has no test job and `curvine-tests` is opt-in (not in `default-members`), so a green PR proves nothing for them.
+* Does the dirty crate get full CI coverage? PR CI runs targeted `cargo test -p <crate>` jobs; `curvine-fuse` is covered only by a POSIX smoke test (mount plus `ltp:posix-cv-smoke`) and `curvine-tests` only by the replication / CLI-mv / path-limit suites, so a green PR leaves those crates partially unverified.
 
 A passing gate proves the tree built. It does not prove the new scenario is correct.
 

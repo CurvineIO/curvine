@@ -50,8 +50,9 @@ metadata:
 
 ### RBAC
 - Files: `curvine-csi/deploy/clusterrole.yaml`, `clusterrolebinding.yaml`
-- The standalone (MountPod) pod is created by the CSI node pod and runs under the ServiceAccount
-  named by `STANDALONE_SERVICE_ACCOUNT`; it reuses the same RBAC as the CSI node pod
+  - `curvine-csi-node-role` — secrets CRUD for the node plugin
+  - `curvine-csi-controller-role` — PVs, PVCs, StorageClasses, events, CSINodes, nodes, VolumeAttachments
+- The RBAC for standalone pod management (`curvine-csi-standalone-role`: pods, configmaps, events, PVs) ships inside `curvine-csi/deploy/daemonset.yaml` and binds `curvine-csi-node-sa` in the `curvine` namespace, so applying the daemonset is what enables it
 
 ## Core Components
 
@@ -132,8 +133,8 @@ example: "/test-data/pvc-1234-5678-abcd"
 
 ### MountPod Lifecycle
 1. Created during NodeStageVolume
-2. One standalone pod per mount key (mount path + cluster id) per node
-3. State persisted in the Secret `curvine-csi-mount-<nodeName>` (key `mounts.json`) in the CSI node pod's namespace
+2. One standalone pod per mount key per node. The key is `GenerateMountKeyWithFuseParams(master-addrs, fs-path, fuse-params)`, so two StorageClasses that share a cluster endpoint and fs-path but differ in FUSE parameters get separate pods
+3. Standalone state is persisted in the ConfigMap `curvine-standalone-state-<nodeName>` (key `state.json`) in the CSI node pod's namespace. Embedded mode instead keeps its `MountState` in the Secret `curvine-csi-mount-<nodeName>` (key `mounts.json`)
 4. Survives CSI Node Pod restart
 5. Deleted when refCount=0 in NodeUnstageVolume
 

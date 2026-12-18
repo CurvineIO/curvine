@@ -72,7 +72,7 @@ Prefer the remedy that removes moving pieces over one that spreads the same comp
 
 1. **Critical-path performance.** A likely regression on data I/O, RPC, or metadata **must** get a comment with a concrete, **quantified** improvement direction (extra copy per block, extra RPC RTT, longer lock hold), not "this could be slow".
 2. **Docs match the code.** Public API, config defaults, proto/wire fields, errors, and user-visible behavior update the owning README/docs/comments in the same diff. Flag implementation narration and duplicated rationale.
-3. **Required evidence exists.** Inspect the author's **verification story** in the PR body (what was run, which crates, any manual check). A green compile/test gate is not that story. The author ran relevant local checks for the dirty crates (`make format`, targeted `cargo test`). PR CI runs **targeted** `cargo test -p <crate>` jobs, not the whole workspace: a dirty crate with no CI test job (`curvine-fuse`) and the opt-in `curvine-tests` crate get no signal from a green PR, so ask for local evidence there. Review the semantic gaps none of these detect.
+3. **Required evidence exists.** Inspect the author's **verification story** in the PR body (what was run, which crates, any manual check). A green compile/test gate is not that story. The author ran relevant local checks for the dirty crates (`make format`, targeted `cargo test`). PR CI runs **targeted** `cargo test -p <crate>` jobs, not the whole workspace, and two crates get only partial coverage: `curvine-fuse` is exercised through a POSIX smoke test (mount plus `ltp:posix-cv-smoke`) and `curvine-tests` through the replication / CLI-mv / path-limit suites. A green PR therefore says nothing about the behavior those crates do not cover — ask for local evidence there. Review the semantic gaps none of these detect.
 4. **Tests would catch the bug.** New behavior or a regression fix has an assertion that fails on the intended defect. Coverage is necessary but not evidence that the scenario is correct.
 5. **Safety on hot paths.** `unwrap` / panic, `unsafe`, lock-order inversion, leaked FDs/block handles, and incomplete detach cleanup are blockers.
 6. **Wire compatibility.** Breaking proto/RPC/SDK changes are called out with a migration path or an explicit compatibility decision.
@@ -408,7 +408,7 @@ Post only the comments the user approved.
 
 - [ ] Live base/head verified (re-checked after retarget or merge)
 - [ ] Intent reconstructed in one sentence from the PR body / linked issue
-- [ ] Author verification story inspected (not only CI green); crates with no PR CI test job (`curvine-fuse`) and the opt-in `curvine-tests` crate checked for local evidence
+- [ ] Author verification story inspected (not only CI green); the partially covered crates (`curvine-fuse`, `curvine-tests`) checked for local evidence on the behavior CI does not exercise
 - [ ] Dirty crates / layers mapped from the file list, with stale pre-reorganization paths remapped to their `crates/` location
 - [ ] Tests reviewed before production implementation
 - [ ] Changed files read in full (not just hunks)
