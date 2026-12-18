@@ -46,7 +46,7 @@ jobs:
   #   meta           fmt + dependency-boundary guards
   #   clippy         clippy (deny), own cache key
   #   build          link every binary, guardrail, POSIX smoke
-  #   test-unit      codec/error, runtime, openraft, raft, build-info/sys/client, master, cancellation/lifecycle, oss-hdfs
+  #   test-unit      codec/error, runtime, openraft, raft, build-info/sys/client, master, cancellation/lifecycle, metrics, oss-hdfs
   #   test-services  etcd, transfer, s3 gateway, cli, ufs, script tests
   #   cluster-tests  follower reads, journal rebuild, replication
   #
@@ -486,6 +486,16 @@ jobs:
             --test block_writer_lifecycle_test \
             --test block_writer_open_wiring_test
           cargo test --locked -p curvine-worker --lib worker_connection_lifecycle_tests --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      # The metrics regressions added in #2973 also need loopback/filesystem
+      # only. `clippy --all-targets` only compiles them, so without this step
+      # a double-counted or missing sample would stay green on every PR.
+      - name: Run client and UFS metrics regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p curvine-client-core --test block_connection_metrics --jobs ${{ env.CARGO_BUILD_JOBS }}
+          cargo test --locked -p curvine-unified-fs --test read_cache_metrics --jobs ${{ env.CARGO_BUILD_JOBS }}
 
       # `cargo test` over the whole workspace (the daily coverage workflow)
       # links this crate's unit-test harness without the `oss-hdfs` feature,
