@@ -25,6 +25,7 @@ mod report;
 mod snapshot;
 pub mod transfer;
 mod transfer_status;
+mod ufs_replay;
 mod umount;
 
 pub use bench::BenchCommand;
@@ -40,4 +41,5 @@ pub use report::ReportCommand;
 pub use snapshot::SnapshotCommand;
 pub use transfer::TransferCommand;
 pub use transfer_status::TransferStatusCommand;
+pub use ufs_replay::UfsReplayCommand;
 pub use umount::UnMountCommand;

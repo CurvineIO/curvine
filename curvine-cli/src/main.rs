@@ -242,6 +242,7 @@ fn run() -> CommonResult<()> {
             Some(Commands::UnMount(cmd)) => cmd.execute(fs_client).await,
             Some(Commands::Node(cmd)) => cmd.execute(fs_client, conf.clone()).await,
             Some(Commands::Snapshot(cmd)) => cmd.execute(fs_client).await,
+            Some(Commands::UfsReplay(cmd)) => cmd.execute(fs_client).await,
             // Handled before the client is created.
             Some(Commands::MetaUpgrade(_)) => Ok(()),
             Some(Commands::Version) | Some(Commands::Completion { .. }) | None => Ok(()),
@@ -317,6 +318,35 @@ mod tests {
             .expect("snapshot create --force should parse");
 
         assert!(matches!(args.command, Some(Commands::Snapshot(_))));
+    }
+
+    #[test]
+    fn ufs_replay_subcommands_are_available() {
+        let args = CurvineArgs::try_parse_from(["curvine", "ufs-replay", "status"])
+            .expect("ufs-replay status should parse");
+        assert!(matches!(args.command, Some(Commands::UfsReplay(_))));
+
+        let args = CurvineArgs::try_parse_from(["curvine", "ufs-replay", "skip", "12", "13"])
+            .expect("ufs-replay skip should parse");
+        assert!(matches!(args.command, Some(Commands::UfsReplay(_))));
+
+        assert!(
+            CurvineArgs::try_parse_from(["curvine", "ufs-replay", "skip"]).is_err(),
+            "skip needs at least one index"
+        );
+
+        for args in [
+            vec!["curvine", "ufs-replay", "skip", "--any", "12", "13"],
+            vec!["curvine", "ufs-replay", "unskip", "12", "13"],
+        ] {
+            let parsed = CurvineArgs::try_parse_from(&args)
+                .unwrap_or_else(|e| panic!("{:?} should parse: {}", args, e));
+            assert!(matches!(parsed.command, Some(Commands::UfsReplay(_))));
+        }
+        assert!(
+            CurvineArgs::try_parse_from(["curvine", "ufs-replay", "unskip"]).is_err(),
+            "unskip needs at least one index"
+        );
     }
 
     #[test]

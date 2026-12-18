@@ -28,7 +28,7 @@ mod sender_task;
 pub use self::sender_task::SenderTask;
 
 mod ufs_loader;
-pub use self::ufs_loader::UfsLoader;
+pub use self::ufs_loader::{UfsLoader, UfsReplayControl};
 
 #[cfg(test)]
 #[path = "tests/journal_entry_compat_test.rs"]

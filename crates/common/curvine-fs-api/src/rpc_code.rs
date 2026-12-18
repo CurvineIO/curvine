@@ -100,6 +100,9 @@ pub enum RpcCode {
 
     CreateLeaderSnapshot = 70,
     BindMount = 71,
+    UfsReplayStatus = 72,
+    UfsReplaySkip = 73,
+    UfsReplayUnskip = 74,
 
     // block interface.
     WriteBlock = 80,
