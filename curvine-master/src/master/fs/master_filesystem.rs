@@ -4920,6 +4920,36 @@ mod tests {
     }
 
     #[test]
+    fn namespace_rename_link_symlink_and_restore_enforce_path_limits() {
+        let fs = test_fs_with_conf("path-limits-entrypoints", |conf| {
+            conf.master.max_path_len = 12;
+            conf.master.max_path_depth = 2;
+            conf.master.trash_enabled = true;
+        });
+        fs.create("/src", false).unwrap();
+        fs.create("/a.log", false).unwrap();
+
+        for dst in ["/123456789012", "/a/b/c"] {
+            assert_name_too_long(fs.rename("/src", dst, RenameFlags::empty()).unwrap_err());
+            assert_name_too_long(fs.link("/src", dst).unwrap_err());
+            assert_name_too_long(fs.symlink("/src", dst, false, 0o777).unwrap_err());
+            assert!(!fs.exists(dst).unwrap());
+        }
+        fs.file_status("/src").unwrap();
+
+        fs.delete_with_mode("/a.log", false, DeleteMode::Default)
+            .unwrap();
+        let entry = fs.list_trash().unwrap().remove(0);
+        for dst in ["/123456789012", "/a/b/c"] {
+            assert_name_too_long(fs.restore_trash(&entry.path, Some(dst), false).unwrap_err());
+            assert!(!fs.exists(dst).unwrap());
+        }
+        assert_eq!(fs.list_trash().unwrap().len(), 1);
+        fs.restore_trash(&entry.path, None, false).unwrap();
+        fs.file_status("/a.log").unwrap();
+    }
+
+    #[test]
     fn namespace_allows_components_over_fuse_name_max() {
         let fs = test_fs("component-limits");
         let long_name = "é".repeat(128);

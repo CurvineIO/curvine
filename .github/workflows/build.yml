@@ -630,3 +630,10 @@ jobs:
       - name: CLI mv into-directory tests
         run: |
           cargo test -p curvine-tests --features fault-injection --test cli_mv_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
+
+      # #2986 enforces the master path byte and depth limits over RPC; it
+      # otherwise runs only in the nightly workspace suite. Reuses the
+      # replication step's feature set with no fault hooks armed.
+      - name: Namespace path-limit RPC tests
+        run: |
+          cargo test -p curvine-tests --features fault-injection --test path_limits_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
