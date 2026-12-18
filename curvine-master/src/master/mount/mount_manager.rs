@@ -209,6 +209,7 @@ impl MountManager {
         let source_sub_path = normalize_mount_sub_path(source_sub_path)
             .map_err(|e| FsError::invalid_argument(e.to_string()))?;
         let source_path = join_mount_sub_path(&source.cv_path, &source_sub_path);
+        self.master_fs.check_path_length(&source_path)?;
         // The view prefix must not contain (or sit inside) its own source
         // prefix: that would make canonicalization feed the view's own inode
         // tree back into itself.
