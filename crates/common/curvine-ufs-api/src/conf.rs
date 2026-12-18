@@ -890,6 +890,7 @@ impl CosnConf {
     pub const APPID: &'static str = "fs.cosn.userinfo.appid";
     pub const IMPL: &'static str = "fs.cosn.impl";
     pub const ABSTRACT_IMPL: &'static str = "fs.AbstractFileSystem.cosn.impl";
+    pub const CREDENTIAL_PROVIDER: &'static str = "fs.cosn.credentials.provider";
 
     // Defaults for the vendor hadoop-cos jar (not Apache Hadoop's built-in cos module)
     pub const DEFAULT_IMPL: &'static str = "org.apache.hadoop.fs.CosFileSystem";
@@ -947,23 +948,34 @@ impl CosnConf {
         self.credential_type == CosnCredentialKind::Auto
     }
 
+    /// True when the mount configures a credential provider, which can resolve
+    /// credentials from the node environment instead of the explicit AK/SK.
+    pub fn uses_credential_provider(&self) -> bool {
+        self.properties.contains_key(Self::CREDENTIAL_PROVIDER)
+    }
+
     /// Rejects every COS property on an `auto` mount so a field that would be
     /// ignored cannot look like it took effect.
     fn reject_mount_cos_properties(properties: &HashMap<String, String>) -> CommonResult<()> {
-        for key in properties.keys() {
-            let is_cos_property = key == Self::ABSTRACT_IMPL
-                || key.starts_with("fs.cosn.")
-                || (key.starts_with("cosn.") && key != Self::CRED_TYPE);
-            if is_cos_property {
-                return err_box!(
-                    "{} must not be set when {}={}; all COS configuration is read from the node core-site.xml",
-                    key,
-                    Self::CRED_TYPE,
-                    CosnCredentialKind::Auto.as_str()
-                );
-            }
+        let mut rejected: Vec<&str> = properties
+            .keys()
+            .filter(|key| {
+                key.as_str() == Self::ABSTRACT_IMPL
+                    || key.starts_with("fs.cosn.")
+                    || (key.starts_with("cosn.") && key.as_str() != Self::CRED_TYPE)
+            })
+            .map(String::as_str)
+            .collect();
+        if rejected.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        rejected.sort_unstable();
+        err_box!(
+            "{} must not be set when {}={}; all COS configuration is read from the node core-site.xml",
+            rejected.join(", "),
+            Self::CRED_TYPE,
+            CosnCredentialKind::Auto.as_str()
+        )
     }
 
     /// `(key, value)` pairs for `hdfsBuilderConfSetStr`.
@@ -1231,6 +1243,7 @@ mod cosn_conf_tests {
             CosnConf::REGION,
             CosnConf::APPID,
             CosnConf::IMPL,
+            CosnConf::CREDENTIAL_PROVIDER,
             "fs.cosn.trsf.fs.ofs.use.short.bucketname",
             CosnConf::ABSTRACT_IMPL,
         ] {
@@ -1254,6 +1267,20 @@ mod cosn_conf_tests {
         let props = HashMap::from([(CosnConf::CRED_TYPE.to_string(), "instance-role".to_string())]);
         let err = CosnConf::with_map(props).expect_err("unknown credential type must fail");
         assert!(err.to_string().contains(CosnConf::CRED_TYPE), "{err}");
+    }
+
+    #[test]
+    fn auto_credentials_report_rejected_keys_in_sorted_order() {
+        let props = HashMap::from([
+            (CosnConf::CRED_TYPE.to_string(), "auto".to_string()),
+            (CosnConf::USER_USER.to_string(), "u".to_string()),
+            (CosnConf::IMPL.to_string(), "impl".to_string()),
+        ]);
+        let err = CosnConf::with_map(props).expect_err("auto must reject COS properties");
+        assert!(
+            err.to_string().contains("cosn.user, fs.cosn.impl"),
+            "error must list rejected keys in stable order: {err}"
+        );
     }
 }
 

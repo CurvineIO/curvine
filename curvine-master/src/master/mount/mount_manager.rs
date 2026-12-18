@@ -100,6 +100,16 @@ impl MountManager {
                     cosn.credential_type.as_str()
                 );
             }
+            // A credential provider in `static` mode can take precedence over the mount's
+            // explicit AK/SK and resolve the node's environment identity, so gate it too.
+            if !allow_cosn_env_credentials && cosn.uses_credential_provider() {
+                return err_box!(
+                    "mount {} sets {} in static mode; a COS credential provider can resolve the \
+                     node environment identity, set master.cosn_allow_env_credentials = true to allow it",
+                    mount.ufs_path,
+                    CosnConf::CREDENTIAL_PROVIDER
+                );
+            }
             return Ok(());
         }
         if !scheme.is_some_and(|s| s.eq_ignore_ascii_case("s3") || s.eq_ignore_ascii_case("s3a")) {
@@ -694,6 +704,34 @@ mod tests {
 
         MountManager::normalize_mount_config(&mut mount, false, false)
             .expect("a static COSN mount needs no opt-in");
+    }
+
+    #[test]
+    fn normalize_mount_config_gates_static_cosn_credential_provider() {
+        let mut mount = cosn_mount_info(&[
+            ("cosn.secretId", "AKIDxxx"),
+            ("cosn.secretKey", "secret"),
+            ("cosn.region", "ap-guangzhou"),
+            (
+                "fs.cosn.credentials.provider",
+                "com.example.EnvironmentCredentialProvider",
+            ),
+        ]);
+
+        let err = MountManager::normalize_mount_config(&mut mount, false, false).unwrap_err();
+        assert!(
+            err.to_string().contains("fs.cosn.credentials.provider"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(
+            err.to_string()
+                .contains("master.cosn_allow_env_credentials"),
+            "unexpected error: {}",
+            err
+        );
+        MountManager::normalize_mount_config(&mut mount, false, true)
+            .expect("an opted-in master accepts a static COSN credential provider");
     }
 
     #[test]
