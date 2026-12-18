@@ -370,7 +370,7 @@ func BindMountContext(ctx context.Context, source, target string, readOnly bool)
 	// returning success to kubelet with a writable mount.
 	output, err = exec.CommandContext(ctx, "mount", "-o", "remount,bind,ro", target).CombinedOutput()
 	if err != nil {
-		_ = exec.Command("umount", target).Run()
+		_ = umountLazy(target)
 		return fmt.Errorf("failed to remount %s read-only: %v, output: %s", target, err, string(output))
 	}
 	return nil

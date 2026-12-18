@@ -740,25 +740,11 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	targetUnlock := n.lockTarget(targetPath)
 	defer targetUnlock()
 
-	// Ensure target path exists
-	klog.Infof("RequestID: %s, Creating target path: %s", requestID, targetPath)
-	if err := n.mkdirAllPath(targetPath, 0750); err != nil {
-		klog.Errorf("RequestID: %s, Failed to create target path %s: %v", requestID, targetPath, err)
-		return nil, status.Errorf(codes.Internal, "Failed to create target path: %v", err)
-	}
-	klog.Infof("RequestID: %s, Target path created successfully", requestID)
-	if err := publishContextError(ctx, requestID, "target path creation"); err != nil {
-		return nil, err
-	}
-	if unlock, err := n.lockMountEpoch(ctx, mntPath, clusterID, epoch); err != nil {
-		return nil, err
-	} else {
-		unlock()
-	}
-
-	// A retried Publish (kubelet timeout, plugin restart) would otherwise stack
-	// another bind mount on the target, and a single Unpublish would only
-	// remove the top layer. Detach every existing layer first.
+	// A target can still carry a bind to a dead FUSE connection; creating or
+	// statting the directory through it returns ENOTCONN before the cleanup
+	// loop would run. Detach every existing layer before preparing the target,
+	// which also flattens the bind layers a retried Publish (kubelet timeout,
+	// plugin restart) may have stacked.
 	mountedInTable := n.mountedInTable
 	if mountedInTable == nil {
 		mountedInTable = mountTableHas
@@ -783,6 +769,22 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		if err := lazyUnmount(targetPath); err != nil {
 			return nil, status.Errorf(codes.Unavailable, "Failed to clear existing bind at %s: %v", targetPath, err)
 		}
+	}
+
+	// Ensure target path exists
+	klog.Infof("RequestID: %s, Creating target path: %s", requestID, targetPath)
+	if err := n.mkdirAllPath(targetPath, 0750); err != nil {
+		klog.Errorf("RequestID: %s, Failed to create target path %s: %v", requestID, targetPath, err)
+		return nil, status.Errorf(codes.Internal, "Failed to create target path: %v", err)
+	}
+	klog.Infof("RequestID: %s, Target path created successfully", requestID)
+	if err := publishContextError(ctx, requestID, "target path creation"); err != nil {
+		return nil, err
+	}
+	if unlock, err := n.lockMountEpoch(ctx, mntPath, clusterID, epoch); err != nil {
+		return nil, err
+	} else {
+		unlock()
 	}
 
 	// Bind mount sub-path to target path

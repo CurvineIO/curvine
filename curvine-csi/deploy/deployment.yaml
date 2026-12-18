@@ -40,9 +40,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            # Controller should not use standalone mode
+            # Controller runs only controller RPCs. Do not initialize node mount
+            # state here: the controller ServiceAccount has no Secret access.
             - name: MOUNT_MODE
-              value: "embedded"
+              value: "none"
           livenessProbe:
             failureThreshold: 5
             httpGet:
