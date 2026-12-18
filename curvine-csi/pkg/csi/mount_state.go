@@ -32,10 +32,17 @@ const (
 	SecretDataKeyMounts = "mounts.json"
 )
 
-var runtimeGenerationSeq atomic.Uint64
+var (
+	runtimeGenerationSeq   atomic.Uint64
+	stageOwnershipTokenSeq atomic.Uint64
+)
 
 func nextRuntimeGeneration() uint64 {
 	return runtimeGenerationSeq.Add(1)
+}
+
+func nextStageOwnershipToken() uint64 {
+	return stageOwnershipTokenSeq.Add(1)
 }
 
 // MountInfo represents information about a FUSE mount point
@@ -54,6 +61,12 @@ type MountInfo struct {
 	// recorded here. It orders concurrent background and foreground runtime
 	// persistence without changing the Secret schema.
 	runtimeGeneration uint64
+	// stageOwnership maps each staged volume to the process-local token issued
+	// when that reference was created or claimed. Cleanup can then remove only
+	// the reference its request owns, even when unrelated lifecycle operations
+	// have since changed the mount epoch. Tokens are only needed while the
+	// originating request is in flight, so they stay out of the Secret schema.
+	stageOwnership map[string]uint64
 }
 
 // MountState manages mount point state persisted in Kubernetes Secret
@@ -277,7 +290,40 @@ func copyMountInfo(mount *MountInfo) *MountInfo {
 	if mount.StageVolumes != nil {
 		mountCopy.StageVolumes = append([]string(nil), mount.StageVolumes...)
 	}
+	if mount.stageOwnership != nil {
+		mountCopy.stageOwnership = make(map[string]uint64, len(mount.stageOwnership))
+		for volumeID, token := range mount.stageOwnership {
+			mountCopy.stageOwnership[volumeID] = token
+		}
+	}
 	return &mountCopy
+}
+
+func (mount *MountInfo) setStageOwnership(volumeID string, token uint64) {
+	if token == 0 {
+		return
+	}
+	if mount.stageOwnership == nil {
+		mount.stageOwnership = make(map[string]uint64)
+	}
+	mount.stageOwnership[volumeID] = token
+}
+
+func (mount *MountInfo) clearStageOwnership(volumeID string) {
+	if mount.stageOwnership == nil {
+		return
+	}
+	delete(mount.stageOwnership, volumeID)
+	if len(mount.stageOwnership) == 0 {
+		mount.stageOwnership = nil
+	}
+}
+
+func (mount *MountInfo) stageOwnershipToken(volumeID string) uint64 {
+	if mount.stageOwnership == nil {
+		return 0
+	}
+	return mount.stageOwnership[volumeID]
 }
 
 // GetAllMounts returns all mount information
@@ -458,17 +504,20 @@ func (ms *MountState) DecrementRefCount(mntPath, clusterID string) error {
 // EnsureStageVolume persists a Stage-to-Unstage ownership reference before a
 // FUSE daemon is started. It creates the mount entry when absent and never
 // replaces an existing entry's runtime or published references, so a concurrent
-// consumer of the same mount is preserved.
+// consumer of the same mount is preserved. Calling it for an already staged
+// volume transfers ownership to this caller so an older pending Publish
+// rollback cannot remove the newly confirmed stage reference.
 func (ms *MountState) EnsureStageVolume(info *MountInfo, volumeID string) error {
-	_, err := ms.ensureStageVolume(info, volumeID)
+	_, _, err := ms.ensureStageVolume(info, volumeID, true)
 	return err
 }
 
 // ensureStageVolume is EnsureStageVolume with a report of whether it added a
-// new stage reference for volumeID. Callers that persist temporary publish-side
-// ownership use the report to roll their own addition back on failure without
-// touching a reference that already existed.
-func (ms *MountState) ensureStageVolume(info *MountInfo, volumeID string) (bool, error) {
+// new stage reference for volumeID and the ownership token for that reference.
+// Publish requests pass claim=false so they only own a reference they created;
+// Stage requests pass claim=true so a later Stage protects its reference from
+// stale Publish rollback.
+func (ms *MountState) ensureStageVolume(info *MountInfo, volumeID string, claim bool) (bool, uint64, error) {
 	ms.writeMu.Lock()
 	defer ms.writeMu.Unlock()
 
@@ -479,21 +528,24 @@ func (ms *MountState) ensureStageVolume(info *MountInfo, volumeID string) (bool,
 	key := getMountKey(info.MntPath, info.ClusterID)
 	mount, exists := next[key]
 	if !exists {
+		token := nextStageOwnershipToken()
 		next[key] = &MountInfo{
-			MntPath:      info.MntPath,
-			FSPath:       info.FSPath,
-			MasterAddrs:  info.MasterAddrs,
-			ClusterID:    info.ClusterID,
-			StageVolumes: []string{volumeID},
+			MntPath:        info.MntPath,
+			FSPath:         info.FSPath,
+			MasterAddrs:    info.MasterAddrs,
+			ClusterID:      info.ClusterID,
+			StageVolumes:   []string{volumeID},
+			stageOwnership: map[string]uint64{volumeID: token},
 		}
 		if err := ms.persistMounts(next); err != nil {
-			return false, err
+			return false, 0, err
 		}
-		return true, nil
+		return true, token, nil
 	}
 
 	changed := false
 	added := false
+	var token uint64
 	if mount.FSPath == "" && info.FSPath != "" {
 		mount.FSPath = info.FSPath
 		changed = true
@@ -502,18 +554,35 @@ func (ms *MountState) ensureStageVolume(info *MountInfo, volumeID string) (bool,
 		mount.MasterAddrs = info.MasterAddrs
 		changed = true
 	}
-	if !containsVolume(mount.Volumes, volumeID) && !containsVolume(mount.StageVolumes, volumeID) {
-		mount.StageVolumes = append(mount.StageVolumes, volumeID)
-		changed = true
-		added = true
+	if !containsVolume(mount.Volumes, volumeID) {
+		switch {
+		case !containsVolume(mount.StageVolumes, volumeID):
+			token = nextStageOwnershipToken()
+			mount.StageVolumes = append(mount.StageVolumes, volumeID)
+			mount.setStageOwnership(volumeID, token)
+			changed = true
+			added = true
+		case claim:
+			token = nextStageOwnershipToken()
+			mount.setStageOwnership(volumeID, token)
+		}
 	}
-	if !changed {
-		return false, nil
+	if changed {
+		if err := ms.persistMounts(next); err != nil {
+			return false, 0, err
+		}
+		return added, token, nil
 	}
-	if err := ms.persistMounts(next); err != nil {
-		return false, err
+	if token != 0 {
+		// Ownership tokens are runtime-only, so a claim that does not change
+		// the persisted stage reference only updates the live map entry.
+		ms.mutex.Lock()
+		if live, ok := ms.mounts[key]; ok {
+			live.setStageOwnership(volumeID, token)
+		}
+		ms.mutex.Unlock()
 	}
-	return added, nil
+	return added, token, nil
 }
 
 // ReleaseVolume removes a volume's published and staged references. When this
@@ -546,6 +615,7 @@ func (ms *MountState) ReleaseVolume(mntPath, clusterID, volumeID string) (bool, 
 
 	mount.Volumes = newVolumes
 	mount.StageVolumes = newStaged
+	mount.clearStageOwnership(volumeID)
 	mount.RefCount = len(newVolumes)
 	if err := ms.persistMounts(next); err != nil {
 		return false, err
@@ -553,9 +623,13 @@ func (ms *MountState) ReleaseVolume(mntPath, clusterID, volumeID string) (bool, 
 	return false, nil
 }
 
-// ReleaseStageVolume removes only a staged reference, leaving any published
-// reference intact. It reports whether a staged entry was removed.
-func (ms *MountState) ReleaseStageVolume(mntPath, clusterID, volumeID string) (bool, error) {
+// ReleaseStageVolume removes a staged reference only when it is still owned
+// by token. It leaves any published reference intact and reports whether a
+// staged entry was removed.
+func (ms *MountState) ReleaseStageVolume(mntPath, clusterID, volumeID string, token uint64) (bool, error) {
+	if token == 0 {
+		return false, nil
+	}
 	ms.writeMu.Lock()
 	defer ms.writeMu.Unlock()
 
@@ -565,7 +639,7 @@ func (ms *MountState) ReleaseStageVolume(mntPath, clusterID, volumeID string) (b
 
 	key := getMountKey(mntPath, clusterID)
 	mount, exists := next[key]
-	if !exists {
+	if !exists || !containsVolume(mount.StageVolumes, volumeID) || mount.stageOwnershipToken(volumeID) != token {
 		return false, nil
 	}
 
@@ -574,6 +648,7 @@ func (ms *MountState) ReleaseStageVolume(mntPath, clusterID, volumeID string) (b
 		return false, nil
 	}
 	mount.StageVolumes = newStaged
+	mount.clearStageOwnership(volumeID)
 	if len(mount.Volumes) == 0 && len(newStaged) == 0 && mount.FusePID == 0 {
 		delete(next, key)
 	}
@@ -602,6 +677,7 @@ func (ms *MountState) AddStageVolume(mntPath, clusterID, volumeID string) error 
 		return nil
 	}
 	mount.StageVolumes = append(mount.StageVolumes, volumeID)
+	mount.setStageOwnership(volumeID, nextStageOwnershipToken())
 	return ms.persistMounts(next)
 }
 
@@ -628,6 +704,7 @@ func (ms *MountState) AddVolume(mntPath, clusterID, volumeID string) error {
 	}
 	if filtered, removed := removeVolume(mount.StageVolumes, volumeID); removed {
 		mount.StageVolumes = filtered
+		mount.clearStageOwnership(volumeID)
 		changed = true
 	}
 	if !changed {
@@ -691,6 +768,7 @@ func (ms *MountState) RemoveVolume(mntPath, clusterID, volumeID string) error {
 
 	mount.Volumes = newVolumes
 	mount.StageVolumes = newStaged
+	mount.clearStageOwnership(volumeID)
 	mount.RefCount = len(newVolumes)
 	return ms.persistMounts(next)
 }
