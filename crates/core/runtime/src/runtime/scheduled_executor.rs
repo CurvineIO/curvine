@@ -47,6 +47,12 @@ impl ScheduledExecutor {
         Ok(())
     }
 
+    /// Longest single sleep while idle.
+    ///
+    /// The idle wait is sliced so a terminate request is observed within this
+    /// bound instead of after a whole interval, which can be tens of seconds.
+    const IDLE_SLICE: Duration = Duration::from_millis(50);
+
     pub fn loop0<T>(interval_ms: u64, name: String, task: T)
     where
         T: LoopTask + Send + 'static,
@@ -61,9 +67,11 @@ impl ScheduledExecutor {
                 next_ms = LocalTime::mills() + interval_ms;
             }
 
-            let wait_ms = next_ms.saturating_sub(LocalTime::mills());
-            if wait_ms >= 1 {
-                thread::sleep(Duration::from_millis(wait_ms))
+            let mut remaining = Duration::from_millis(next_ms.saturating_sub(LocalTime::mills()));
+            while remaining >= Duration::from_millis(1) && !task.terminate() {
+                let slice = remaining.min(Self::IDLE_SLICE);
+                thread::sleep(slice);
+                remaining -= slice;
             }
         }
     }

@@ -22,6 +22,7 @@ use curvine_model::{BlockLocation, CommitBlock};
 use curvine_raft::raft::RaftClient;
 use curvine_runtime::common::{LocalTime, TimeSpent};
 use curvine_runtime::sync::channel::BlockingReceiver;
+use curvine_runtime::sync::StopSignal;
 use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::Duration;
@@ -51,6 +52,8 @@ pub struct SenderTask {
     pub(crate) coalesce_add_block: bool,
     pub(crate) last_flush_ms: u64,
     pub(crate) metrics: &'static MasterMetrics,
+    /// Ends the writer loop at the next poll.
+    pub(crate) stop: StopSignal,
 }
 
 impl SenderTask {
@@ -59,6 +62,7 @@ impl SenderTask {
         conf: &JournalConf,
         batch_seq_id: u64,
         proposer_id: u64,
+        stop: StopSignal,
     ) -> CommonResult<Self> {
         let sender = Self {
             client,
@@ -73,6 +77,7 @@ impl SenderTask {
             coalesce_add_block: conf.coalesce_add_block,
             last_flush_ms: LocalTime::mills(),
             metrics: Master::get_metrics()?,
+            stop,
         };
 
         Ok(sender)
@@ -97,8 +102,17 @@ impl SenderTask {
         poll: Duration,
         mut task: SenderTask,
     ) -> FsResult<()> {
-        // The thread should not end.
+        // Runs until the writer is stopped or its channel closes.
         loop {
+            if task.stop.is_stopped() {
+                // Shutdown flush is best effort: a stopped raft peer must not
+                // turn a clean stop into the abort below.
+                if let Err(e) = task.flush_pending() {
+                    log::warn!("journal writer could not flush on stop: {:?}", e);
+                }
+                return Ok(());
+            }
+
             // Byte-budget gate: the batch has reached the byte ceiling. Flush
             // it before accepting the next entry so a single Propose never
             // approaches the peer's 64 MiB frame limit, regardless of how many
@@ -107,7 +121,9 @@ impl SenderTask {
                 && !task.batch.is_empty()
                 && task.batch_bytes >= task.flush_batch_bytes
             {
-                task.flush_pending()?;
+                if let Err(e) = task.flush_pending() {
+                    return Self::stop_or_fail(&task, e);
+                }
                 continue;
             }
 
@@ -115,12 +131,34 @@ impl SenderTask {
                 Ok(v) => Some(v),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => {
-                    task.flush_pending()?;
+                    if let Err(e) = task.flush_pending() {
+                        log::warn!("journal writer could not flush on close: {:?}", e);
+                    }
                     return Ok(());
                 }
             };
-            task.handle(event)?;
+            if let Err(e) = task.handle(event) {
+                return Self::stop_or_fail(&task, e);
+            }
         }
+    }
+
+    /// Ends the writer thread quietly when the failure is the shutdown racing
+    /// the journal.
+    ///
+    /// A stopped writer's peer is already gone, so a failed propose says
+    /// nothing about the journal. Before a stop request the same failure is a
+    /// real writer fault and must still fail the thread, because its caller
+    /// aborts the master on it.
+    fn stop_or_fail(task: &SenderTask, error: curvine_error::FsError) -> FsResult<()> {
+        if !task.stop.is_stopped() {
+            return Err(error);
+        }
+        log::warn!(
+            "journal writer ended with an error while stopping: {:?}",
+            error
+        );
+        Ok(())
     }
 
     pub fn handle(&mut self, record: Option<JournalRecord>) -> FsResult<()> {
@@ -385,7 +423,7 @@ mod tests {
 
         let rt = conf.create_runtime();
         let client = RaftClient::from_conf(rt, &conf);
-        let mut task = SenderTask::new(client, &conf, 0, 1).expect("sender");
+        let mut task = SenderTask::new(client, &conf, 0, 1, StopSignal::new()).expect("sender");
         task.coalesce_add_block = coalesce;
         task
     }

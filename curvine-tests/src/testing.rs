@@ -40,6 +40,11 @@ pub struct Testing {
     #[allow(clippy::type_complexity)]
     options: Option<ConfMutator>,
     worker_options: Option<WorkerConfMutator>,
+    // Keeps a started cluster alive for as long as any handle to this Testing
+    // lives. The cell is shared between clones on purpose: `Testing::default`
+    // hands out clones while the static keeps the original, so a temporary
+    // clone must not stop the cluster the others are still using.
+    cluster: Arc<OnceCell<Arc<MiniCluster>>>,
 }
 
 impl Testing {
@@ -64,7 +69,19 @@ impl Testing {
     }
 
     /// Start the cluster using the prepared configuration, and persist to active_cluster_conf.
+    ///
+    /// A `Testing` starts one cluster. The recorded one is returned before any
+    /// work below runs, because that work targets the recorded cluster's state:
+    /// the deletions would remove the directories its master has open and the
+    /// config write would replace its ports with the new cluster's.
     pub fn start_cluster(&self) -> CommonResult<Arc<MiniCluster>> {
+        if let Some(cluster) = self.cluster.get() {
+            log::warn!(
+                "Testing::start_cluster called twice; returning the cluster already recorded"
+            );
+            return Ok(cluster.clone());
+        }
+
         // Ensure parent dir exists
         FileUtils::create_parent_dir(&self.active_cluster_conf_path, true)?;
 
@@ -105,7 +122,11 @@ impl Testing {
         drop(file);
 
         cluster.start_cluster();
-        Ok(Arc::new(cluster))
+        let cluster = Arc::new(cluster);
+        // Only a caller racing this one can still be recorded first. That loser
+        // returns the cluster it started, which stops when its handle drops.
+        let _ = self.cluster.set(cluster.clone());
+        Ok(cluster)
     }
 
     /// Read the active cluster configuration from the persisted path.
@@ -259,6 +280,7 @@ impl TestingBuilder {
             cluster_conf: conf,
             options: self.options,
             worker_options: self.worker_options,
+            cluster: Arc::new(OnceCell::new()),
         })
     }
 }

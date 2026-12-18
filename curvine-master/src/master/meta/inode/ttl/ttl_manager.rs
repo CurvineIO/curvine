@@ -50,6 +50,10 @@ impl InodeTtlManager {
         self.checker.is_serving()
     }
 
+    pub fn is_stop(&self) -> bool {
+        self.checker.is_stop()
+    }
+
     pub fn cleanup(&self) -> FsResult<i64> {
         let spend = TimeSpent::new();
 
