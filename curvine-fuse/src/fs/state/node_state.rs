@@ -186,6 +186,33 @@ impl NodeState {
         }
     }
 
+    /// Overlay the inode's still-valid explicit time override onto a status
+    /// resolved from the backend.
+    ///
+    /// This is the single source of truth for a UFS mount's local mtime/atime:
+    /// the override outlives a cache invalidation (for example RELEASE of an
+    /// unwritten write handle) until its metadata cache TTL expires.
+    fn apply_time_override(&self, ino: u64, name: Option<&str>, status: &mut FileStatus) {
+        let now = LocalTime::mills();
+        let dir = self.dir_read();
+        if let Some(inode) = dir.get_inode(ino, name) {
+            inode.apply_time_override(status, now);
+        }
+    }
+
+    /// Record explicit times from a backend-ignored setattr on the inode.
+    fn record_time_override(&self, ino: u64, opts: &SetAttrOpts) {
+        if opts.mtime.is_none() && opts.atime.is_none() {
+            return;
+        }
+        let now = LocalTime::mills();
+        let ttl = self.meta_cache_ttl;
+        let mut dir = self.dir_write();
+        if let Some(inode) = dir.get_inode_mut(ino, None) {
+            inode.set_time_override(opts.mtime, opts.atime, now, ttl);
+        }
+    }
+
     /// Drop the deferred time floor when the caller explicitly sets mtime.
     pub fn clear_time_floor(&self, ino: u64) {
         if let Some(inode) = self.dir_write().get_inode_mut(ino, None) {
@@ -1307,13 +1334,14 @@ impl NodeState {
             dir.get_path_name(ino, name)?
         };
 
-        let status = match self.fs.get_status(&path).await {
+        let mut status = match self.fs.get_status(&path).await {
             Ok(status) => status,
             Err(e) => match self.pending_child_status(ino, name) {
                 Some(status) if matches!(e, FsError::FileNotFound(_)) => status,
                 _ => return Err(e.into()),
             },
         };
+        self.apply_time_override(ino, Some(name), &mut status);
         // Real FUSE Lookup path: record `node_cache_total{operation=lookup}` via the
         // existing `do_lookup_recorded` hit/miss machinery (is_real_lookup=true).
         let attr = self.do_lookup_recorded(ino, name, &status, true, self.conf.metrics_enabled)?;
@@ -1462,6 +1490,7 @@ impl NodeState {
             },
         };
         self.apply_time_floor(ino, name, &mut status);
+        self.apply_time_override(ino, name, &mut status);
 
         self.cache_resolved_status(ino, name, &status, snapshot);
 
@@ -1499,6 +1528,7 @@ impl NodeState {
             return Ok(status);
         }
         self.apply_time_floor(ino, None, &mut status);
+        self.apply_time_override(ino, None, &mut status);
         // No-op for non-root inodes; the root refresh is required because
         // fs_lookup serves `.`/`..` to the root inode without a cache gate.
         self.cache_resolved_status(ino, None, &status, snapshot);
@@ -1627,26 +1657,29 @@ impl NodeState {
     /// until the metadata cache expires; a later refresh or remount reports the
     /// object's LastModified again.
     ///
-    /// A time the request did not mention keeps the inode's current cached
-    /// value instead of the backend LastModified, so a mode/uid/gid-only
-    /// SETATTR (POSIX `chmod`/`chown`, and `rsync -a`'s `chmod` right after
-    /// `utimensat`) does not clobber an explicit local time override. Only a
-    /// currently valid cached status is preserved: once its metadata cache TTL
-    /// has expired the backend LastModified wins again.
+    /// A time the request did not mention keeps the inode's explicit override
+    /// (recorded by either a path-level or an fd-level setattr), or the cached
+    /// status value while it is valid, instead of the backend LastModified, so
+    /// a mode/uid/gid-only SETATTR (POSIX `chmod`/`chown`, and `rsync -a`'s
+    /// `chmod` right after `utimensat`) does not clobber an explicit local time
+    /// override. Once the override and metadata cache TTL have expired the
+    /// backend LastModified wins again.
     fn apply_setattr_times(
         status: &mut FileStatus,
         opts: &SetAttrOpts,
         cached: Option<(i64, i64)>,
+        overridden: Option<(Option<i64>, Option<i64>)>,
     ) {
-        match (opts.mtime, cached) {
-            (Some(mtime), _) => status.mtime = mtime,
-            (None, Some((mtime, _))) => status.mtime = mtime,
-            (None, None) => {}
+        let (override_mtime, override_atime) = overridden.unwrap_or((None, None));
+        if let Some(mtime) = opts.mtime.or(override_mtime) {
+            status.mtime = mtime;
+        } else if let Some((mtime, _)) = cached {
+            status.mtime = mtime;
         }
-        match (opts.atime, cached) {
-            (Some(atime), _) => status.atime = atime,
-            (None, Some((_, atime))) => status.atime = atime,
-            (None, None) => {}
+        if let Some(atime) = opts.atime.or(override_atime) {
+            status.atime = atime;
+        } else if let Some((_, atime)) = cached {
+            status.atime = atime;
         }
     }
 
@@ -1654,10 +1687,19 @@ impl NodeState {
         let mtime = opts.mtime;
         let explicit_mtime = mtime.is_some();
         let path = self.get_path_common(ino, None)?;
-        let cached_times = self
-            .dir_read()
-            .get_valid_inode(ino, None, self.meta_cache_ttl)
-            .map(|i| (i.status.mtime, i.status.atime));
+        let now = LocalTime::mills();
+        let (cached_times, override_times) = {
+            let dir = self.dir_read();
+            let cached = dir
+                .get_valid_inode(ino, None, self.meta_cache_ttl)
+                .map(|i| (i.status.mtime, i.status.atime));
+            let overridden = dir
+                .get_inode(ino, None)
+                .and_then(|i| i.active_time_override(now))
+                .map(|o| (o.mtime, o.atime));
+            (cached, overridden)
+        };
+        let mut backend_ignored = false;
         let status = if let Some(mtime) = mtime {
             let fs = self.fs.clone();
             let writer_path = path.clone();
@@ -1701,7 +1743,8 @@ impl NodeState {
                     // locked; wait for older backend IO after releasing it.
                     writer.wait_mtime(receiver).await?;
                     if ignored {
-                        Self::apply_setattr_times(&mut status, &opts, cached_times);
+                        Self::apply_setattr_times(&mut status, &opts, cached_times, override_times);
+                        backend_ignored = true;
                     }
                     status
                 }
@@ -1715,7 +1758,8 @@ impl NodeState {
                                 None => return Err(e.into()),
                             },
                         };
-                        Self::apply_setattr_times(&mut status, &opts, cached_times);
+                        Self::apply_setattr_times(&mut status, &opts, cached_times, override_times);
+                        backend_ignored = true;
                         status
                     }
                 },
@@ -1731,11 +1775,15 @@ impl NodeState {
                             None => return Err(e.into()),
                         },
                     };
-                    Self::apply_setattr_times(&mut status, &opts, cached_times);
+                    Self::apply_setattr_times(&mut status, &opts, cached_times, override_times);
+                    backend_ignored = true;
                     status
                 }
             }
         };
+        if backend_ignored {
+            self.record_time_override(ino, &opts);
+        }
         if explicit_mtime {
             // A caller-set mtime (including a deliberately past one) wins over
             // the deferred-namespace floor.
@@ -4088,11 +4136,13 @@ mod test {
             assert_eq!(returned.mtime, newer_mtime);
             assert_eq!(returned.atime, requested_atime);
 
-            // Once the metadata cache expires, the backend LastModified wins
-            // again even for a subsequent mode-only setattr.
+            // Once the override's metadata cache TTL expires, the backend
+            // LastModified wins again even for a subsequent mode-only setattr.
             {
                 let mut dcache = state.dir_write();
-                dcache.get_inode_mut(ino, None).unwrap().last_access = 0;
+                let inode = dcache.get_inode_mut(ino, None).unwrap();
+                inode.last_access = 0;
+                inode.time_override.as_mut().unwrap().expires_at = 0;
             }
             let returned = state
                 .fs_set_attr(
@@ -4111,6 +4161,116 @@ mod test {
             let stat = state.fs_stat_guarded(ino).await.unwrap();
             assert_eq!(stat.mtime, backend_mtime);
 
+            std::fs::remove_dir_all(&dir).ok();
+        });
+    }
+
+    /// `touch -m` sets mtime through an open descriptor (`futimens`) and then
+    /// closes it before `chmod`. Closing an unwritten UFS writer invalidates
+    /// the inode for the next stat; the explicit time override must survive
+    /// that invalidation (like a path-level utimensat) so the following
+    /// mode-only SETATTR and stat keep the requested mtime, until TTL expiry.
+    #[test]
+    fn fd_futimens_override_survives_release_invalidation_and_mode_setattr() {
+        use curvine_model::SetAttrOpts;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let backend_mtime = 1_600_000_000_000i64;
+            let (dir, state, ino) = ufs_mount_with_file(rt.clone(), "fdutime", backend_mtime);
+
+            // open(O_WRONLY) on the UFS inode creates a writer-backed handle.
+            let local_path = Utils::temp_file();
+            let writer_path = Path::from_str(format!("file://{}", local_path)).unwrap();
+            let local_writer = LocalWriter::new(&writer_path, 4096).unwrap();
+            let writer_status = local_writer.status().clone();
+            let fuse_writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                rt.clone(),
+                UnifiedWriter::Local(local_writer),
+            ));
+            state
+                .writers
+                .insert::<FuseError>(ino, fuse_writer.clone())
+                .await
+                .unwrap();
+            let handle = state
+                .insert_handle_with_writer(ino, None, Some(fuse_writer), writer_status)
+                .await;
+
+            // futimens(fd) on the O_WRONLY handle: explicit mtime only.
+            let requested_mtime = 1_000_000_000_000i64;
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mtime: Some(requested_mtime),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(returned.mtime, requested_mtime);
+
+            // close: no bytes were written, so release publishes no length and
+            // the FUSE release handler invalidates the dcache entry.
+            let (_, result, written) = state.release_handle(ino, handle.fh()).await.unwrap();
+            assert!(result.is_ok(), "writer complete must succeed: {:?}", result);
+            assert!(written.is_none());
+            state.invalid_cache(ino, None, crate::fuse_metrics::INVAL_REASON_RELEASE);
+
+            // A stat after close refreshes from the backend (LastModified) but
+            // must still overlay the active explicit time override.
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(
+                stat.mtime, requested_mtime,
+                "release invalidation must not drop the fd time override"
+            );
+
+            // chmod with no stat in between: invalidate again, then a
+            // mode-only SETATTR must keep the fd-set mtime.
+            state.invalid_cache(ino, None, crate::fuse_metrics::INVAL_REASON_RELEASE);
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mode: Some(0o644),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                returned.mtime, requested_mtime,
+                "mode-only setattr after close must keep the fd-set mtime"
+            );
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(stat.mtime, requested_mtime);
+
+            // After the override TTL expires, stat and chmod see the backend
+            // LastModified again (no override is resurrected).
+            {
+                let mut dcache = state.dir_write();
+                let inode = dcache.get_inode_mut(ino, None).unwrap();
+                inode.last_access = 0;
+                inode.time_override.as_mut().unwrap().expires_at = 0;
+            }
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(stat.mtime, backend_mtime);
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mode: Some(0o600),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(returned.mtime, backend_mtime);
+
+            let _ = std::fs::remove_file(&local_path);
             std::fs::remove_dir_all(&dir).ok();
         });
     }
