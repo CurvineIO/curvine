@@ -58,6 +58,11 @@ pub struct ClientConf {
     /// A batch must fit one block, one replica writer and at most 4 MiB.
     #[client_cli]
     pub write_batch_chunks: usize,
+    /// Unacknowledged chunks per fresh remote TCP block, clamped to 1..=64,
+    /// independent of the file buffer queue. 1 (default) waits for every ACK.
+    /// Larger windows can report a write error on a later write or barrier.
+    #[client_cli]
+    pub write_pipeline_depth: usize,
 
     #[serde(skip)]
     pub read_chunk_size: usize,
@@ -404,6 +409,11 @@ impl ClientConf {
         self.write_limit.saturating_mul(1_000_000) / 8
     }
 
+    /// Bound outstanding replies even for clients built directly from a struct.
+    pub fn write_pipeline_depth(&self) -> usize {
+        self.write_pipeline_depth.clamp(1, 64)
+    }
+
     pub fn init(&mut self) -> CommonResult<()> {
         self.hostname = self.hostname.trim().to_string();
         for addr in &mut self.master_addrs {
@@ -525,6 +535,7 @@ impl Default for ClientConf {
             write_chunk_size_str: "128KB".to_owned(),
             write_chunk_num: 8,
             write_batch_chunks: 1,
+            write_pipeline_depth: 1,
 
             read_chunk_size: 0,
             read_chunk_size_str: "128KB".to_owned(),
@@ -633,6 +644,19 @@ impl Default for ClientConf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_write_window_is_opt_in_and_bounded() {
+        let default: ClientConf = toml::from_str("").unwrap();
+        assert_eq!(default.write_pipeline_depth(), 1);
+        let mut conf: ClientConf = toml::from_str("write_pipeline_depth = 8").unwrap();
+        assert_eq!(conf.write_pipeline_depth(), 8);
+        assert_eq!(conf.read_pipeline_depth, 1);
+        conf.write_pipeline_depth = 0;
+        assert_eq!(conf.write_pipeline_depth(), 1);
+        conf.write_pipeline_depth = usize::MAX;
+        assert_eq!(conf.write_pipeline_depth(), 64);
+    }
 
     #[test]
     fn heartbeat_interval_defaults_to_five_missed_beats_per_minute() {

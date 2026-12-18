@@ -19,13 +19,11 @@ use crate::block::{
 };
 use crate::file::FsContext;
 use curvine_config::ClientConf;
-use curvine_core_error::ErrorExt;
-use curvine_core_error::{try_option_ref, CommonResult};
-use curvine_error::FsError;
-use curvine_error::FsResult;
+use curvine_core_error::{err_box, try_option_ref, CommonResult, ErrorExt};
+use curvine_error::{FsError, FsResult};
 use curvine_fs_api::Path;
 use curvine_fs_api::RpcCode;
-use curvine_io::DataSlice;
+use curvine_io::{DataSlice, IOResult};
 use curvine_model::ProtoUtils;
 use curvine_model::{ExtendedBlock, StorageType, WorkerAddress};
 use curvine_proto::{
@@ -36,8 +34,31 @@ use curvine_proto::{
 use curvine_rpc::client::RpcClient;
 use curvine_rpc::message::{Builder, Message, RequestStatus};
 use curvine_runtime::common::LocalTime;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+
+// A replica future can be dropped mid-frame (e.g. try_join_all on another
+// replica's error). Neither a later RPC nor the pool may reuse that stream.
+struct CloseOnInterrupt<'a>(Option<&'a RpcClient>);
+
+impl Drop for CloseOnInterrupt<'_> {
+    fn drop(&mut self) {
+        if let Some(client) = self.0 {
+            client.set_closed();
+        }
+    }
+}
+
+async fn run_io<T>(client: &RpcClient, io: impl Future<Output = IOResult<T>>) -> FsResult<T> {
+    if client.is_closed() {
+        return err_box!("Block connection is closed");
+    }
+    let mut guard = CloseOnInterrupt(Some(client));
+    let value = io.await?;
+    guard.0 = None;
+    Ok(value)
+}
 
 pub struct BlockClient {
     replication_token: Option<(i64, String)>,
@@ -130,7 +151,6 @@ impl BlockClient {
         seq_id: i32,
         header: Option<DataHeaderProto>,
     ) -> FsResult<()> {
-        let client = try_option_ref!(self.client);
         let builder = Builder::new()
             .code(RpcCode::ReadBlock)
             .request(RequestStatus::Running)
@@ -140,29 +160,25 @@ impl BlockClient {
             Some(header) => builder.proto_header(header).build(),
             None => builder.build(),
         };
-        if let Err(err) = client.timeout_send(self.timeout, msg).await {
-            client.set_closed();
-            return Err(FsError::from(err));
-        }
-        Ok(())
+        self.send_running(msg).await
     }
 
     /// Receive the data for the oldest read sent with [`Self::send_read`].
     pub async fn receive_read(&self, req_id: i64, seq_id: i32) -> FsResult<DataSlice> {
-        let client = try_option_ref!(self.client);
-        let rep = match client.timeout_receive(self.timeout, req_id, seq_id).await {
-            Ok(rep) => rep,
-            Err(err) => {
-                client.set_closed();
-                return Err(FsError::from(err));
-            }
-        };
-        match rep.check_error_ext::<FsError>() {
-            Ok(_) => Ok(rep.data),
-            Err(e) => Err(e.ctx(format!("rpc failed to worker {}", self.worker_addr))),
-        }
+        Ok(self.receive_running(req_id, seq_id).await?.data)
     }
 
+    async fn send_running(&self, msg: Message) -> FsResult<()> {
+        let client = try_option_ref!(self.client);
+        let msg = self.wrap_replication(msg);
+        run_io(client, client.timeout_send(self.timeout, msg)).await
+    }
+
+    async fn receive_running(&self, req_id: i64, seq_id: i32) -> FsResult<Message> {
+        let client = try_option_ref!(self.client);
+        let response = run_io(client, client.timeout_receive(self.timeout, req_id, seq_id)).await?;
+        self.check_response(response)
+    }
     fn wrap_replication(&self, mut msg: Message) -> Message {
         if let Some((block_id, token)) = &self.replication_token {
             if RpcCode::from(msg.code()) == RpcCode::WriteBlock {
@@ -181,22 +197,18 @@ impl BlockClient {
         msg
     }
 
+    fn check_response(&self, response: Message) -> FsResult<Message> {
+        response
+            .check_error_ext::<FsError>()
+            .map_err(|e| e.ctx(format!("rpc failed to worker {}", self.worker_addr)))?;
+        Ok(response)
+    }
+
     pub async fn rpc(&self, msg: Message) -> FsResult<Message> {
         let client = try_option_ref!(self.client);
-        let rep_msg = match client
-            .timeout_rpc(self.timeout, self.wrap_replication(msg))
-            .await
-        {
-            Ok(rep_msg) => rep_msg,
-            Err(err) => {
-                client.set_closed();
-                return Err(FsError::from(err));
-            }
-        };
-        match rep_msg.check_error_ext::<FsError>() {
-            Ok(_) => Ok(rep_msg),
-            Err(e) => Err(e.ctx(format!("rpc failed to worker {}", self.worker_addr))),
-        }
+        let msg = self.wrap_replication(msg);
+        let response = run_io(client, client.timeout_rpc(self.timeout, msg)).await?;
+        self.check_response(response)
     }
 
     pub async fn write_block(
@@ -247,18 +259,6 @@ impl BlockClient {
         Ok(context)
     }
 
-    pub async fn write_data(
-        &self,
-        buf: DataSlice,
-        req_id: i64,
-        seq_id: i32,
-        header: Option<DataHeaderProto>,
-    ) -> CommonResult<()> {
-        self.rpc(Self::data_frame(buf, req_id, seq_id, header))
-            .await?;
-        Ok(())
-    }
-
     fn data_frame(
         buf: DataSlice,
         req_id: i64,
@@ -279,6 +279,35 @@ impl BlockClient {
         builder.build()
     }
 
+    pub async fn write_data(
+        &self,
+        buf: DataSlice,
+        req_id: i64,
+        seq_id: i32,
+        header: Option<DataHeaderProto>,
+    ) -> CommonResult<()> {
+        self.rpc(Self::data_frame(buf, req_id, seq_id, header))
+            .await?;
+        Ok(())
+    }
+
+    /// Send one chunk on the raw stream. The caller owns the FIFO of replies.
+    pub(super) async fn send_write(
+        &self,
+        buf: DataSlice,
+        req_id: i64,
+        seq_id: i32,
+        header: Option<DataHeaderProto>,
+    ) -> FsResult<()> {
+        self.send_running(Self::data_frame(buf, req_id, seq_id, header))
+            .await
+    }
+
+    pub(super) async fn receive_write(&self, req_id: i64, seq_id: i32) -> FsResult<()> {
+        self.receive_running(req_id, seq_id).await?;
+        Ok(())
+    }
+
     pub(super) async fn write_group(
         &mut self,
         chunks: Vec<DataSlice>,
@@ -294,9 +323,7 @@ impl BlockClient {
         let frame =
             self.wrap_replication(Self::data_frame(DataSlice::Empty, req_id, seq_id, header));
         let (client, reply) = client.rpc_gathered(self.timeout, &frame, &chunks).await?;
-        reply
-            .check_error_ext::<FsError>()
-            .map_err(|e| e.ctx(format!("rpc failed to worker {}", self.worker_addr)))?;
+        self.check_response(reply)?;
         self.client = Some(client);
         Ok(())
     }

@@ -605,6 +605,26 @@ impl BlockWriter {
 
     pub async fn complete(&mut self) -> FsResult<CommitBlock> {
         self.check_usable("complete")?;
+        // Match the synchronous path: every replica must have accepted all
+        // chunks before any replica (including a local one) starts finalizing.
+        if self.inners.len() > 1 && self.fs_context.conf.client.write_pipeline_depth() > 1 {
+            let cancel_latch = CancelLatch::new(&mut self.fatal_err, "write");
+            let drain_results = join_all(self.inners.iter_mut().map(|writer| async move {
+                match writer {
+                    Remote(remote) => remote.drain_writes().await.map_err(|e| {
+                        e.ctx(format!(
+                            "failed to drain writes on {}",
+                            remote.worker_address()
+                        ))
+                    }),
+                    Local(_) => Ok(()),
+                }
+            }))
+            .await;
+            cancel_latch.disarm();
+            self.reconcile_op(drain_results, "write")?;
+        }
+
         let cancel_latch = CancelLatch::new(&mut self.fatal_err, "complete");
         let results = join_all(self.inners.iter_mut().map(WriterAdapter::complete)).await;
         cancel_latch.disarm();
@@ -614,6 +634,11 @@ impl BlockWriter {
 
     pub async fn cancel(&mut self) -> FsResult<()> {
         cancel_opened(&mut self.inners).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_degrade_for_test(&mut self) {
+        self.allow_degrade = false;
     }
 
     pub fn remaining(&self) -> i64 {

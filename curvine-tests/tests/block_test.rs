@@ -102,6 +102,47 @@ fn test_remote_file_operations_with_parallelism_and_caching() -> CommonResult<()
     run(testing, conf, path)
 }
 
+#[test]
+fn test_remote_pipelined_writes_with_two_replicas() -> CommonResult<()> {
+    let testing = Testing::default();
+    let mut conf = testing.get_active_cluster_conf()?;
+    conf.client.short_circuit = false;
+    conf.client.replicas = 2;
+    conf.client.write_chunk_size = 65536;
+    conf.client.write_pipeline_depth = 8;
+    conf.client.read_pipeline_depth = 8;
+    run(
+        testing,
+        conf,
+        Path::from_str("/file_remote_pipelined_write.data")?,
+    )
+}
+
+#[test]
+fn test_remote_pipelined_seek_past_eof_then_flush() -> CommonResult<()> {
+    let testing = Testing::default();
+    let mut conf = testing.get_active_cluster_conf()?;
+    conf.client.short_circuit = false;
+    conf.client.replicas = 2;
+    conf.client.write_pipeline_depth = 4;
+    conf.client.max_cache_block_handles = 1;
+    let rt = Arc::new(conf.client_rpc_conf().create_runtime());
+    let fs = testing.get_fs(Some(rt.clone()), Some(conf))?;
+    let path = Path::from_str("/file_remote_pipelined_seek.data")?;
+    rt.block_on(async move {
+        let mut writer = fs.create(&path, true).await?;
+        writer.write(b"abc").await?;
+        // Reuse the cached writer for the same block, leaving a two-byte hole.
+        writer.seek(5).await?;
+        writer.write(b"z").await?;
+        writer.flush().await?;
+        assert_eq!(fs.read_string(&path).await?, "abc\0\0z");
+        writer.complete().await?;
+        assert_eq!(fs.read_string(&path).await?, "abc\0\0z");
+        Ok(())
+    })
+}
+
 // Pipelined remote reads: several chunk requests in flight per block read.
 #[test]
 fn test_remote_file_operations_with_pipelined_reads() -> CommonResult<()> {

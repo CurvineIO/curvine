@@ -28,7 +28,6 @@ use fxhash::FxHasher;
 use linked_hash_map::LinkedHashMap;
 use log::warn;
 use std::hash::BuildHasherDefault;
-use std::mem;
 use std::sync::Arc;
 
 /// A cached block writer that a flush batch has to finalize.
@@ -421,11 +420,14 @@ impl FsWriterBase {
         }
     }
 
-    async fn commit_all_pending_writers(&mut self) -> FsResult<()> {
+    fn move_current_to_cache(&mut self) {
         if let Some(writer) = self.cur_writer.take() {
             self.cache_writers.insert(writer.block_id(), writer);
-        };
+        }
+    }
 
+    async fn commit_all_pending_writers(&mut self) -> FsResult<()> {
+        self.move_current_to_cache();
         let Self {
             cache_writers,
             file_blocks,
@@ -492,14 +494,20 @@ impl FsWriterBase {
                     // step1: If block already exists, seek operation exists, need to overwrite previous block.
                     // Multiple seek operations will automatically cache block writer, so need to check block writer cache.
                     Some((off, lb)) => {
-                        let writer = match self.cache_writers.remove(&lb.id) {
-                            Some(mut v) => {
-                                // Writer from cache may have a different position, seek to correct offset
-                                v.seek(off).await?;
-                                v
+                        let writer = match self.cache_writers.get_mut(&lb.id) {
+                            Some(cached) => {
+                                // Seek can receive a delayed write error. Keep the writer
+                                // reachable by cancel until the seek has succeeded.
+                                cached.seek(off).await?;
+                                let writer = try_option!(self.cache_writers.remove(&lb.id));
+                                // The hit freed a slot, so the swap needs no further I/O.
+                                self.move_current_to_cache();
+                                writer
                             }
 
                             None => {
+                                // Don't open another session until eviction succeeds.
+                                self.finish_or_cache_current().await?;
                                 let lb = if lb.should_assign() {
                                     let assign_lb = self
                                         .fs_client
@@ -525,7 +533,7 @@ impl FsWriterBase {
                             }
                         };
 
-                        self.update_writer(Some(writer), true).await?;
+                        self.cur_writer = Some(writer);
                     }
 
                     None if self.pos == 0 && self.first_block.is_some() => {
@@ -591,8 +599,8 @@ impl FsWriterBase {
         } else if pos == self.pos() {
             return Ok(());
         } else if needs_append_block(&self.file_blocks, self.len, pos) {
+            self.finish_or_cache_current().await?;
             self.pos = pos;
-            self.update_writer(None, true).await?;
             return Ok(());
         }
 
@@ -602,7 +610,7 @@ impl FsWriterBase {
             if writer.block_id() == seek_block.block.id {
                 writer.seek(block_off).await?;
             } else {
-                self.update_writer(None, true).await?;
+                self.finish_or_cache_current().await?;
             }
         }
 
@@ -610,25 +618,25 @@ impl FsWriterBase {
         Ok(())
     }
 
-    async fn update_writer(&mut self, cur: Option<BlockWriter>, cache: bool) -> FsResult<()> {
-        let mut old = match mem::replace(&mut self.cur_writer, cur) {
-            Some(v) => v,
-            None => return Ok(()),
+    // A failed or interrupted completion must leave both the active writer
+    // and any eviction candidate available for cleanup.
+    async fn finish_or_cache_current(&mut self) -> FsResult<()> {
+        let Some(current) = self.cur_writer.as_mut() else {
+            return Ok(());
         };
-
-        if cache && self.cache_limit > 0 {
-            if self.cache_writers.len() >= self.cache_limit {
-                if let Some((_, mut removed)) = self.cache_writers.pop_front() {
-                    let commit_blocks = removed.complete().await?;
-                    self.add_durable_commit(commit_blocks)?;
-                }
-            }
-            self.cache_writers.insert(old.block_id(), old);
-        } else {
-            let commit_blocks = old.complete().await?;
-            self.add_durable_commit(commit_blocks)?;
+        if self.cache_limit == 0 {
+            let commit = current.complete().await?;
+            self.cur_writer = None;
+            return self.add_durable_commit(commit);
         }
 
+        if self.cache_writers.len() >= self.cache_limit {
+            let (_, oldest) = try_option!(self.cache_writers.iter_mut().next());
+            let commit = oldest.complete().await?;
+            self.cache_writers.pop_front();
+            self.add_durable_commit(commit)?;
+        }
+        self.move_current_to_cache();
         Ok(())
     }
 
