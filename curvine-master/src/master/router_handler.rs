@@ -986,7 +986,8 @@ async fn mount(
     let mut opts = mount_options(&req);
     // Canonicalize properties and apply the credential gate before probing, so
     // the probe uses the same configuration the stored mount will use and an
-    // environment-resolved S3 credential is refused before any UFS access.
+    // environment-resolved S3 credential or COSN `auto` mount is refused before
+    // any UFS access.
     let mut probe_info = opts.clone().to_info(0, &cv_path_text, &ufs_uri);
     instance
         .mount_manager
