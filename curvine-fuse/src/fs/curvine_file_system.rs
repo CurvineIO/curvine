@@ -4848,6 +4848,37 @@ mod tests {
                 fs.state.keep_cache(ufs_ino, &opened);
                 let attr = fs.attr_for_status(ufs_ino, &opened).unwrap();
                 assert_eq!(attr.nlink, 1, "UFS open must not report nlink 0");
+
+                // A create through a UFS/cache-mode mount records the writer
+                // status id (`UFS_INODE_ID` = 0) via `set_master_id`, which
+                // clears `master_id`. The synthetic id captured when the inode
+                // was materialized must still drive nlink 0 once unlinked
+                // (#2692).
+                let created_ino = {
+                    let mut tree = fs.state.dir_write();
+                    let mut st = FileStatus::with_name(500, "created".to_string(), false);
+                    st.path = "/created".to_string();
+                    st.nlink = 1;
+                    // fs_create feeds lookup a snapshot re-stamped with the FUSE ino.
+                    let ino = tree.lookup(FUSE_ROOT_ID, "created", st, true).unwrap().ino;
+                    let inode = tree.get_inode_mut(ino, None).unwrap();
+                    inode.mark_delete = true;
+                    inode.sub_link(1);
+                    ino
+                };
+                fs.state.set_master_id(created_ino, 0);
+                assert_eq!(
+                    fs.state.master_id(created_ino),
+                    None,
+                    "an id-less backend status clears the master identity"
+                );
+                let mut created_status = FileStatus::with_name(0, "created".to_string(), false);
+                created_status.nlink = 1;
+                let attr = fs.attr_for_status(created_ino, &created_status).unwrap();
+                assert_eq!(
+                    attr.nlink, 0,
+                    "an unlinked UFS-mode create must keep reporting POSIX nlink 0"
+                );
             });
         }
     }
