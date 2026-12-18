@@ -212,15 +212,17 @@ impl FsContext {
     /// Record the local mount path this session serves.
     ///
     /// Only the FUSE entry point knows it, so it is the only caller: SDK, CLI and
-    /// data-transfer sessions keep reporting `None`. A blank value is ignored so
-    /// an unset mount path never overwrites a recorded one.
+    /// data-transfer sessions keep reporting `None`. The path is stored exactly as
+    /// given, because a mount directory name may legitimately contain leading or
+    /// trailing whitespace (`FuseConf::check_mnt` preserves it) and the master
+    /// must see the path that is really mounted. `trim` only decides whether the
+    /// value is blank, so an unset mount path never overwrites a recorded one.
     pub fn set_session_mount_point(&self, mount_point: impl Into<String>) {
         let mount_point = mount_point.into();
-        let mount_point = mount_point.trim();
-        if mount_point.is_empty() {
+        if mount_point.trim().is_empty() {
             return;
         }
-        *self.session_mount_point.write() = Some(mount_point.to_owned());
+        *self.session_mount_point.write() = Some(mount_point);
     }
 
     /// Local mount path reported on `ClientHeartbeat`, or `None` when this
@@ -657,7 +659,7 @@ mod tests {
         // The FUSE mount records the local path it serves; every following
         // heartbeat must carry it so /api/sessions can name the mount (#2930).
         let ctx = context(12_000);
-        ctx.set_session_mount_point("  /mnt/curvine  ");
+        ctx.set_session_mount_point("/mnt/curvine");
 
         assert_eq!(ctx.session_mount_point().as_deref(), Some("/mnt/curvine"));
         assert_eq!(
@@ -667,12 +669,30 @@ mod tests {
     }
 
     #[test]
+    fn mount_point_whitespace_is_reported_unchanged() {
+        // A mount directory may legitimately contain leading or trailing
+        // whitespace: the heartbeat must report the path that is really mounted,
+        // not a trimmed lookalike that may be missing or a different mount.
+        let ctx = context(12_000);
+        ctx.set_session_mount_point("  /mnt/curvine  ");
+
+        assert_eq!(
+            ctx.session_mount_point().as_deref(),
+            Some("  /mnt/curvine  ")
+        );
+        assert_eq!(
+            ctx.heartbeat_request().mount_point.as_deref(),
+            Some("  /mnt/curvine  ")
+        );
+    }
+
+    #[test]
     fn blank_mount_point_never_clears_a_recorded_one() {
         let ctx = context(12_000);
-        ctx.set_session_mount_point("/mnt/curvine");
+        ctx.set_session_mount_point("/mnt/curvine ");
         ctx.set_session_mount_point("   ");
 
-        assert_eq!(ctx.session_mount_point().as_deref(), Some("/mnt/curvine"));
+        assert_eq!(ctx.session_mount_point().as_deref(), Some("/mnt/curvine "));
     }
 
     #[test]
