@@ -627,6 +627,7 @@ impl DerefMut for Inode {
 mod tests {
     use super::Inode;
     use curvine_model::FileStatus;
+    use curvine_runtime::common::LocalTime;
 
     #[test]
     fn n_lookup_serializes_as_plain_number() {
@@ -705,6 +706,50 @@ mod tests {
         inode.commit_written_len(10, 400);
 
         assert_eq!(inode.status.mtime, 500);
+        assert_eq!(inode.status.len, 10);
+    }
+
+    /// A backend-ignored setattr records mtime and atime independently (one
+    /// `UTIME_OMIT` must not clear the other), the override expires at its
+    /// deadline, and a committed write drops it so the write time wins.
+    #[test]
+    fn time_override_merges_fields_expires_and_resets_on_commit() {
+        let mut inode = Inode::with_status(7, 1, "f", FileStatus::default(), 0);
+        inode.status.mtime = 100;
+        inode.status.atime = 200;
+        let now = LocalTime::mills();
+        let ttl = 60_000;
+
+        inode.set_time_override(Some(1_000), None, now, ttl);
+        let mut status = FileStatus {
+            mtime: 100,
+            atime: 200,
+            ..Default::default()
+        };
+        inode.apply_time_override(&mut status, now);
+        assert_eq!((status.mtime, status.atime), (1_000, 200));
+
+        inode.set_time_override(None, Some(2_000), now + 1, ttl);
+        let ov = inode.active_time_override(now + 1).unwrap();
+        assert_eq!((ov.mtime, ov.atime), (Some(1_000), Some(2_000)));
+        assert_eq!(ov.expires_at, now + 1 + ttl);
+
+        let mut status = FileStatus {
+            mtime: 100,
+            atime: 200,
+            ..Default::default()
+        };
+        inode.apply_time_override(&mut status, now + 1 + ttl + 1);
+        assert_eq!(
+            (status.mtime, status.atime),
+            (100, 200),
+            "an expired override must not be applied"
+        );
+
+        inode.set_time_override(Some(3_000), Some(4_000), now, ttl);
+        inode.commit_written_len(10, 5_000);
+        assert!(inode.time_override.is_none());
+        assert_eq!(inode.status.mtime, 5_000);
         assert_eq!(inode.status.len, 10);
     }
 
