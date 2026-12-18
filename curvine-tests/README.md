@@ -2,6 +2,9 @@
 
 Regression test server and Portal for Curvine (build-server). Test results are written under `curvine-tests/regression_result/` (gitignored).
 
+For cross-mount FUSE rename testing and the `generic/732` shared-superblock
+precondition, see [FUSE namespace consistency](../curvine-fuse/docs/namespace-consistency.md).
+
 ## Layering Decision
 
 `curvine-tests` remains a top-level workspace member and is the canonical

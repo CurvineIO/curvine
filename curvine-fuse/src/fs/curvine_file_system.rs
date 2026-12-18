@@ -542,11 +542,19 @@ impl CurvineFileSystem {
             // Phase 2: commit. Any failure here is still propagated, but the
             // expected failure modes were already rejected by the preflight.
             for entry in pending.iter_mut().filter(|e| e.is_child) {
-                let inode = dir.lookup(
+                // READDIRPLUS takes a kernel lookup ref (kernel caches the
+                // dentry and will send a FORGET); plain READDIR must not
+                // (kernel returns names only, no lookup count, no FORGET).
+                // `lookup` fails before it bumps that ref (see `DirTree::lookup`),
+                // so bailing out below cannot leave a ref the kernel never repays.
+                // The open-handle check is what keeps a dentry that is still open
+                // locally from being detached while another client replaces it.
+                let inode = dir.lookup_with_open_check(
                     header.nodeid,
                     &entry.status.name,
                     entry.status.as_ref().clone(),
                     plus,
+                    |ino| self.state.has_open_handles(ino),
                 )?;
                 entry.attr.ino = inode.ino;
             }
