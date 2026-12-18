@@ -46,7 +46,7 @@ jobs:
   #   meta           fmt + dependency-boundary guards
   #   clippy         clippy (deny), own cache key
   #   build          link every binary, guardrail, POSIX smoke
-  #   test-unit      codec/error, runtime, openraft, raft, master, cancellation/lifecycle, oss-hdfs
+  #   test-unit      codec/error, runtime, openraft, raft, build-info/sys/client, master, cancellation/lifecycle, oss-hdfs
   #   test-services  etcd, transfer, s3 gateway, cli, ufs, script tests
   #   cluster-tests  follower reads, journal rebuild, replication
   #
@@ -453,6 +453,14 @@ jobs:
       - name: Run curvine-raft unit tests
         run: |
           cargo test --locked -p curvine-raft --lib --jobs ${{ env.CARGO_BUILD_JOBS }}
+
+      # `clippy --all-targets` only compiles these tests, so without this step
+      # a dropped build-info provider registration, a version format change or
+      # a broken --version-json parse path stays green on every PR until the
+      # daily coverage workflow.
+      - name: Run build-info, sys and client tests
+        run: |
+          cargo test --locked -p curvine-build-info -p curvine-sys -p curvine-client --lib --bins --jobs ${{ env.CARGO_BUILD_JOBS }}
 
       # `clippy --all-targets` only compiles these tests, so without this step
       # they run only in the daily coverage workflow.
