@@ -60,22 +60,24 @@ type FuseManager struct {
 	// lazyUnmount detaches the path, tolerating "not mounted".
 	lazyUnmount func(path string) error
 	// Remaining seams isolate /proc and process-control calls from the tests.
-	processAliveFn       func(pid int) bool
-	listFuseProcsFn      func(mntPath string) []fuseProcInfo
-	probeMountRootFn     func(mntPath string) error
-	probeTimeout         time.Duration
-	probeMu              sync.Mutex
-	probes               map[string]*mountProbe
-	killPIDFn            func(pid int) error
-	killProcessFn        func(proc *FuseProcess) error
-	reapAdoptedFn        func(proc *FuseProcess)
-	reapUnmanagedFn      func(pid int)
-	updateAdoptedPIDFn   func(mntPath, clusterID string, oldPID, newPID int) error
-	wait4Fn              func(pid int, status *syscall.WaitStatus, options int, rusage *syscall.Rusage) (int, error)
-	reapTimeout          time.Duration
-	reapInterval         time.Duration
-	spawnFuseFn          func(context.Context, fuseSpawnRequest) (*FuseProcess, error)
-	exitReconcileTimeout time.Duration
+	processAliveFn            func(pid int) bool
+	listFuseProcsFn           func(mntPath string) []fuseProcInfo
+	probeMountRootFn          func(mntPath string) error
+	probeTimeout              time.Duration
+	probeMu                   sync.Mutex
+	probes                    map[string]*mountProbe
+	killPIDFn                 func(pid int) error
+	killProcessFn             func(proc *FuseProcess) error
+	reapAdoptedFn             func(proc *FuseProcess)
+	reapUnmanagedFn           func(pid int)
+	updateAdoptedPIDFn        func(mntPath, clusterID string, oldPID, newPID int, generation uint64) error
+	beforeSyncMountStateFn    func(proc *FuseProcess)
+	beforeMountReadyStateSync func()
+	wait4Fn                   func(pid int, status *syscall.WaitStatus, options int, rusage *syscall.Rusage) (int, error)
+	reapTimeout               time.Duration
+	reapInterval              time.Duration
+	spawnFuseFn               func(context.Context, fuseSpawnRequest) (*FuseProcess, error)
+	exitReconcileTimeout      time.Duration
 }
 
 type mountProbe struct {
@@ -109,6 +111,7 @@ type FuseProcess struct {
 	StartedAt   time.Time
 	exiting     bool
 	adopted     bool
+	generation  uint64
 }
 
 // NewFuseManager creates a new FUSE manager
@@ -139,6 +142,16 @@ func getProcessKey(mntPath, clusterID string) string {
 func (fm *FuseManager) isCurrentProcessLocked(key string, proc *FuseProcess) bool {
 	current, ok := fm.processes[key]
 	return ok && current == proc && !current.exiting
+}
+
+// ensureProcessGenerationLocked stamps a process instance with its monotonic
+// generation so runtime persistence can reject stale foreground writes.
+// Callers must hold fm.mutex.
+func (fm *FuseManager) ensureProcessGenerationLocked(proc *FuseProcess) uint64 {
+	if proc.generation == 0 {
+		proc.generation = nextRuntimeGeneration()
+	}
+	return proc.generation
 }
 
 // StartFuseProcess ensures a healthy FUSE mount exists for the given mount
@@ -240,6 +253,7 @@ func (fm *FuseManager) StartFuseProcess(ctx context.Context, mntPath, clusterID,
 		if proc.StartedAt.IsZero() {
 			proc.StartedAt = time.Now()
 		}
+		fm.ensureProcessGenerationLocked(proc)
 		fm.processes[key] = proc
 		fm.mutex.Unlock()
 
@@ -348,6 +362,9 @@ func (fm *FuseManager) syncMountState(proc *FuseProcess, masterAddrs, fsPath str
 	if fm.mountState == nil {
 		return nil
 	}
+	if fm.beforeSyncMountStateFn != nil {
+		fm.beforeSyncMountStateFn(proc)
+	}
 	clusterID := proc.ClusterID
 	if clusterID == "" {
 		clusterID = GenerateClusterID(masterAddrs)
@@ -362,7 +379,7 @@ func (fm *FuseManager) syncMountState(proc *FuseProcess, masterAddrs, fsPath str
 	if fsPath == "" {
 		fsPath = proc.FSPath
 	}
-	return fm.mountState.UpsertMountRuntime(&MountInfo{
+	updated, err := fm.mountState.SyncMountRuntime(&MountInfo{
 		MntPath:     proc.MntPath,
 		FSPath:      fsPath,
 		MasterAddrs: masterAddrs,
@@ -370,7 +387,15 @@ func (fm *FuseManager) syncMountState(proc *FuseProcess, masterAddrs, fsPath str
 		FusePID:     proc.PID,
 		RefCount:    0,
 		Volumes:     []string{},
-	})
+	}, proc.generation)
+	if err != nil {
+		return err
+	}
+	if !updated {
+		klog.Infof("Skipping stale foreground FUSE runtime sync for %s@%s: PID %d was superseded",
+			proc.MntPath, clusterID, proc.PID)
+	}
+	return nil
 }
 
 func (fm *FuseManager) updateStatePID(mntPath, clusterID string, pid int) error {
@@ -386,14 +411,14 @@ func (fm *FuseManager) updateStatePID(mntPath, clusterID string, pid int) error 
 // updateAdoptedStatePID persists a hot-restart successor PID only while the
 // mount still records the exited process. A concurrent restage may already have
 // persisted a newer process, and this background path must not overwrite it.
-func (fm *FuseManager) updateAdoptedStatePID(mntPath, clusterID string, oldPID, newPID int) error {
+func (fm *FuseManager) updateAdoptedStatePID(mntPath, clusterID string, oldPID, newPID int, generation uint64) error {
 	if fm.updateAdoptedPIDFn != nil {
-		return fm.updateAdoptedPIDFn(mntPath, clusterID, oldPID, newPID)
+		return fm.updateAdoptedPIDFn(mntPath, clusterID, oldPID, newPID, generation)
 	}
 	if fm.mountState == nil {
 		return nil
 	}
-	updated, err := fm.mountState.UpdateFusePIDIfMatches(mntPath, clusterID, oldPID, newPID)
+	updated, err := fm.mountState.UpdateFusePIDForAdoption(mntPath, clusterID, oldPID, newPID, generation)
 	if err != nil {
 		return err
 	}
@@ -424,19 +449,33 @@ func (fm *FuseManager) MountReady(mntPath, clusterID string) (bool, error) {
 	}
 	fm.mutex.Lock()
 	stillCurrent := fm.isCurrentProcessLocked(key, proc)
+	var statePID int
+	var stateExists bool
+	if stillCurrent && fm.mountState != nil {
+		existing, ok := fm.mountState.GetMount(mntPath, clusterID)
+		if ok {
+			statePID = existing.FusePID
+			stateExists = true
+		}
+	}
 	fm.mutex.Unlock()
 	if !stillCurrent {
 		return false, nil
 	}
-
+	if fm.beforeMountReadyStateSync != nil {
+		fm.beforeMountReadyStateSync()
+	}
 	if fm.mountState != nil {
-		existing, ok := fm.mountState.GetMount(mntPath, clusterID)
-		if !ok {
+		if !stateExists {
 			return false, nil
 		}
-		if existing.FusePID != proc.PID {
-			if err := fm.mountState.UpdateFusePID(mntPath, clusterID, proc.PID); err != nil {
+		if statePID != proc.PID {
+			updated, err := fm.mountState.UpdateFusePIDIfMatches(mntPath, clusterID, statePID, proc.PID, proc.generation)
+			if err != nil {
 				return false, err
+			}
+			if !updated {
+				return false, nil
 			}
 		}
 	}
@@ -738,6 +777,7 @@ func (fm *FuseManager) reapUnmanagedProcess(pid int) {
 // exists: exit handling owns that transition and the persisted PID update.
 func (fm *FuseManager) reconcileLocked(key, mntPath, clusterID string, fallback *FuseProcess) (*FuseProcess, bool) {
 	if existing, ok := fm.processes[key]; ok && fm.processAlive(existing) {
+		fm.ensureProcessGenerationLocked(existing)
 		return existing, true
 	}
 
@@ -757,12 +797,13 @@ func (fm *FuseManager) reconcileLocked(key, mntPath, clusterID string, fallback 
 	}
 	info := matches[0]
 	adopted := &FuseProcess{
-		MntPath:   mntPath,
-		ClusterID: clusterID,
-		PID:       info.PID,
-		StartTime: info.StartTime,
-		StartedAt: time.Now(),
-		adopted:   true,
+		MntPath:    mntPath,
+		ClusterID:  clusterID,
+		PID:        info.PID,
+		StartTime:  info.StartTime,
+		StartedAt:  time.Now(),
+		adopted:    true,
+		generation: nextRuntimeGeneration(),
 	}
 	if old != nil {
 		if old.ClusterID != "" {
@@ -1096,6 +1137,7 @@ func (fm *FuseManager) handleProcessExit(key string, proc *FuseProcess) {
 		return
 	}
 	current.exiting = true
+	fm.ensureProcessGenerationLocked(current)
 	fm.mutex.Unlock()
 
 	if proc.adopted {
@@ -1114,7 +1156,7 @@ func (fm *FuseManager) handleProcessExit(key string, proc *FuseProcess) {
 		if live {
 			fm.mutex.Unlock()
 			klog.Infof("Adopted FUSE successor for %s: PID %d -> %d", key, proc.PID, adopted.PID)
-			if err := fm.updateAdoptedStatePID(proc.MntPath, adopted.ClusterID, proc.PID, adopted.PID); err != nil {
+			if err := fm.updateAdoptedStatePID(proc.MntPath, adopted.ClusterID, proc.PID, adopted.PID, adopted.generation); err != nil {
 				klog.Warningf("Failed to persist adopted FUSE PID for %s: %v", proc.MntPath, err)
 			}
 			go fm.watchAdoptedProcess(key, adopted)
@@ -1139,7 +1181,7 @@ func (fm *FuseManager) handleProcessExit(key string, proc *FuseProcess) {
 	if removed {
 		klog.Warningf("FUSE process %s (PID: %d) exited without a successor, clearing FUSE PID", key, proc.PID)
 		if fm.mountState != nil {
-			if err := fm.mountState.ClearFusePIDIfMatches(proc.MntPath, proc.ClusterID, proc.PID); err != nil {
+			if err := fm.mountState.ClearFusePIDIfMatches(proc.MntPath, proc.ClusterID, proc.PID, proc.generation); err != nil {
 				klog.Warningf("Failed to clear FUSE PID for %s: %v", proc.MntPath, err)
 			}
 		}

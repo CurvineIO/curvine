@@ -213,10 +213,14 @@ func (n *nodeService) stageVolumeLocked(ctx context.Context, requestID, volumeID
 		return status.Errorf(codes.Unavailable, "Failed to start FUSE process: %v", err)
 	}
 
-	// Create staging directory
-	if err := os.MkdirAll(stagingPath, 0750); err != nil {
-		klog.Errorf("RequestID: %s, Failed to create staging directory at %s: %v", requestID, stagingPath, err)
-		return status.Errorf(codes.Internal, "Failed to create staging directory at %s: %v", stagingPath, err)
+	// The implicit Publish-to-Stage path passes the FUSE root as stagingPath;
+	// StartFuseProcess already prepared it and recreating it here could block on
+	// a stalled daemon while the per-mount lifecycle lock is held.
+	if stagingPath != mntPath {
+		if err := n.mkdirAllPath(stagingPath, 0750); err != nil {
+			klog.Errorf("RequestID: %s, Failed to create staging directory at %s: %v", requestID, stagingPath, err)
+			return status.Errorf(codes.Internal, "Failed to create staging directory at %s: %v", stagingPath, err)
+		}
 	}
 	return nil
 }
@@ -424,13 +428,15 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 		return nil, status.Errorf(codes.Unavailable, "Failed to release volume reference: %v", err)
 	}
 
+	// Advance the mount generation after every successful release, including
+	// shared mounts, so a stalled publish cannot restore a released volume
+	// reference on the same mount generation.
+	n.bumpMountEpoch(mntPath, clusterID)
+
 	if cleanup {
 		// No more published or staged volumes use this mount; stop FUSE process.
 		// Cleanup failures must reach kubelet so it retries instead of leaking
 		// the mount and its ownership record.
-		// Advance the mount generation so a publish stalled in sub-path or bind
-		// work cannot later publish into the mount this teardown is stopping.
-		n.bumpMountEpoch(mntPath, clusterID)
 		klog.Infof("RequestID: %s, No more volumes using mount point %s@%s, stopping FUSE process",
 			requestID, mntPath, clusterID)
 		if err := n.fuseManager.StopFuseProcess(mntPath, clusterID); err != nil {

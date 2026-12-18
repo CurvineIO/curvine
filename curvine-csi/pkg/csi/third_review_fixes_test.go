@@ -49,11 +49,11 @@ func TestHandleProcessExitDoesNotOverwriteNewerPID(t *testing.T) {
 	adoptionReached := make(chan struct{})
 	releaseAdoption := make(chan struct{})
 	adoptionDone := make(chan struct{})
-	fm.updateAdoptedPIDFn = func(mntPath, clusterID string, oldPID, newPID int) error {
+	fm.updateAdoptedPIDFn = func(mntPath, clusterID string, oldPID, newPID int, generation uint64) error {
 		close(adoptionReached)
 		<-releaseAdoption
 		fm.updateAdoptedPIDFn = nil
-		err := fm.updateAdoptedStatePID(mntPath, clusterID, oldPID, newPID)
+		err := fm.updateAdoptedStatePID(mntPath, clusterID, oldPID, newPID, generation)
 		close(adoptionDone)
 		return err
 	}

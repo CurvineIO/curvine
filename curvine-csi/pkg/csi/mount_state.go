@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/klog"
@@ -28,6 +29,12 @@ const (
 	// SecretDataKeyMounts is the key for mount state data in Secret
 	SecretDataKeyMounts = "mounts.json"
 )
+
+var runtimeGenerationSeq atomic.Uint64
+
+func nextRuntimeGeneration() uint64 {
+	return runtimeGenerationSeq.Add(1)
+}
 
 // MountInfo represents information about a FUSE mount point
 type MountInfo struct {
@@ -41,6 +48,10 @@ type MountInfo struct {
 	// StageVolumes keeps Stage-to-Unstage references until Publish promotes
 	// them into Volumes. Existing ref-count/volumes fields stay published-only.
 	StageVolumes []string `json:"staged-volumes,omitempty"`
+	// runtimeGeneration is the captured FUSE process generation whose PID is
+	// recorded here. It orders concurrent background and foreground runtime
+	// persistence without changing the Secret schema.
+	runtimeGeneration uint64
 }
 
 // MountState manages mount point state persisted in Kubernetes Secret
@@ -309,6 +320,7 @@ func (ms *MountState) UpsertMountRuntime(info *MountInfo) error {
 	ms.mutex.RUnlock()
 
 	key := getMountKey(info.MntPath, info.ClusterID)
+	generation := nextRuntimeGeneration()
 	if mount, exists := next[key]; exists {
 		mount.FusePID = info.FusePID
 		if mount.FSPath == "" {
@@ -317,10 +329,51 @@ func (ms *MountState) UpsertMountRuntime(info *MountInfo) error {
 		if mount.MasterAddrs == "" {
 			mount.MasterAddrs = info.MasterAddrs
 		}
+		mount.runtimeGeneration = generation
 	} else {
-		next[key] = copyMountInfo(info)
+		created := copyMountInfo(info)
+		created.runtimeGeneration = generation
+		next[key] = created
 	}
 	return ms.persistMounts(next)
+}
+
+// SyncMountRuntime records foreground runtime info only while no newer process
+// generation has already been persisted for the mount. A delayed foreground
+// sync must not overwrite the PID of a hot-restart successor or restaged daemon.
+func (ms *MountState) SyncMountRuntime(info *MountInfo, generation uint64) (bool, error) {
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
+	key := getMountKey(info.MntPath, info.ClusterID)
+	if mount, exists := next[key]; exists {
+		if mount.runtimeGeneration > generation {
+			return false, nil
+		}
+		if mount.runtimeGeneration == generation && mount.FusePID != info.FusePID {
+			return false, nil
+		}
+		mount.FusePID = info.FusePID
+		if mount.FSPath == "" {
+			mount.FSPath = info.FSPath
+		}
+		if mount.MasterAddrs == "" {
+			mount.MasterAddrs = info.MasterAddrs
+		}
+		mount.runtimeGeneration = generation
+	} else {
+		created := copyMountInfo(info)
+		created.runtimeGeneration = generation
+		next[key] = created
+	}
+	if err := ms.persistMounts(next); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // AddMount adds or updates a mount point
@@ -600,14 +653,14 @@ func (ms *MountState) UpdateFusePID(mntPath, clusterID string, pid int) error {
 	}
 
 	mount.FusePID = pid
+	mount.runtimeGeneration = nextRuntimeGeneration()
 	return ms.persistMounts(next)
 }
 
 // UpdateFusePIDIfMatches updates the persisted FUSE PID only while it still
-// equals oldPID. A background exit handler uses this so a replacement process
-// that already persisted its own PID is not overwritten with a stale adopted
-// successor. It reports whether the update was persisted.
-func (ms *MountState) UpdateFusePIDIfMatches(mntPath, clusterID string, oldPID, newPID int) (bool, error) {
+// equals oldPID and no newer process generation has been persisted. It reports
+// whether the update was persisted.
+func (ms *MountState) UpdateFusePIDIfMatches(mntPath, clusterID string, oldPID, newPID int, generation uint64) (bool, error) {
 	ms.writeMu.Lock()
 	defer ms.writeMu.Unlock()
 
@@ -617,11 +670,44 @@ func (ms *MountState) UpdateFusePIDIfMatches(mntPath, clusterID string, oldPID, 
 
 	key := getMountKey(mntPath, clusterID)
 	mount, exists := next[key]
-	if !exists || mount.FusePID != oldPID {
+	if !exists || mount.FusePID != oldPID || mount.runtimeGeneration > generation {
 		return false, nil
 	}
 
 	mount.FusePID = newPID
+	mount.runtimeGeneration = generation
+	if err := ms.persistMounts(next); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// UpdateFusePIDForAdoption persists a hot-restart successor PID using the
+// successor's process generation. A mount already recording a newer generation
+// is left untouched, while a stale pre-sync state older than the successor is
+// replaced. Untracked legacy state keeps the exact old-PID match guard.
+func (ms *MountState) UpdateFusePIDForAdoption(mntPath, clusterID string, oldPID, newPID int, generation uint64) (bool, error) {
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
+	key := getMountKey(mntPath, clusterID)
+	mount, exists := next[key]
+	if !exists || mount.runtimeGeneration > generation {
+		return false, nil
+	}
+	if mount.runtimeGeneration == generation && mount.FusePID != oldPID && mount.FusePID != newPID {
+		return false, nil
+	}
+	if mount.runtimeGeneration == 0 && mount.FusePID != 0 && mount.FusePID != oldPID && mount.FusePID != newPID {
+		return false, nil
+	}
+
+	mount.FusePID = newPID
+	mount.runtimeGeneration = generation
 	if err := ms.persistMounts(next); err != nil {
 		return false, err
 	}
@@ -629,9 +715,10 @@ func (ms *MountState) UpdateFusePIDIfMatches(mntPath, clusterID string, oldPID, 
 }
 
 // ClearFusePIDIfMatches clears the persisted FUSE PID only while it still
-// equals pid. An exited process handler uses this so a replacement daemon that
-// already persisted its PID cannot be zeroed by stale cleanup.
-func (ms *MountState) ClearFusePIDIfMatches(mntPath, clusterID string, pid int) error {
+// equals pid and no newer process generation has been persisted. An exited
+// process handler uses this so a replacement daemon that already persisted its
+// PID cannot be zeroed by stale cleanup.
+func (ms *MountState) ClearFusePIDIfMatches(mntPath, clusterID string, pid int, generation uint64) error {
 	ms.writeMu.Lock()
 	defer ms.writeMu.Unlock()
 
@@ -641,10 +728,11 @@ func (ms *MountState) ClearFusePIDIfMatches(mntPath, clusterID string, pid int) 
 
 	key := getMountKey(mntPath, clusterID)
 	mount, exists := next[key]
-	if !exists || mount.FusePID != pid {
+	if !exists || mount.FusePID != pid || mount.runtimeGeneration > generation {
 		return nil
 	}
 
 	mount.FusePID = 0
+	mount.runtimeGeneration = generation
 	return ms.persistMounts(next)
 }
