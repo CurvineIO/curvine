@@ -71,16 +71,16 @@ updates:
     groups:
       npm-minor-patch:
         update-types: ["minor", "patch"]
-    # Vue CLI 5 lints through eslint 7/8 with an .eslintrc-style config and
-    # compiles with @babel/core 7. Newer majors of these packages make
-    # `npm install` (build/build.sh) or `npm run build` fail, so they wait
-    # until the web UI moves off Vue CLI.
+    # eslint-plugin-react-hooks 5.x peers on eslint through major 9, so a
+    # newer eslint major cannot install until the hooks plugin is upgraded.
+    # tailwind-merge 3.x targets Tailwind CSS v4; the web UI still uses
+    # Tailwind v3.4 (tailwindcss in package.json), where v3 would drop
+    # utility overrides. @types/node must track the Node 22 runtime used by
+    # webui-build.yml and the compile images.
     ignore:
       - dependency-name: "eslint"
         update-types: ["version-update:semver-major"]
-      - dependency-name: "@babel/eslint-parser"
+      - dependency-name: "tailwind-merge"
         update-types: ["version-update:semver-major"]
-      - dependency-name: "eslint-plugin-vue"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "@babel/core"
+      - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
