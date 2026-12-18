@@ -808,6 +808,38 @@ impl Deref for OssHdfsConf {
     }
 }
 
+/// Where a COSN mount gets its connector configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CosnCredentialKind {
+    /// Mount properties carry the COS configuration and are forwarded to libhdfs.
+    #[default]
+    Static,
+    /// The mount carries no COS configuration: libhdfs's Hadoop `Configuration`
+    /// reads everything from the worker's classpath `core-site.xml`.
+    Auto,
+}
+
+impl CosnCredentialKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn parse(value: &str) -> CommonResult<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "static" => Ok(Self::Static),
+            "auto" => Ok(Self::Auto),
+            other => err_box!(
+                "{} must be one of static, auto; got '{}'",
+                CosnConf::CRED_TYPE,
+                other
+            ),
+        }
+    }
+}
+
 /// Configuration for the Tencent COSN UFS backend (Hadoop COS connector via libhdfs).
 ///
 /// Mount properties may use either the short user-facing keys (`cosn.*`) or the
@@ -819,11 +851,16 @@ impl Deref for OssHdfsConf {
 /// vendor `hadoop-cos` jar (`org.apache.hadoop.fs.CosFileSystem` /
 /// `org.apache.hadoop.fs.CosN`). They can be overridden by setting those keys in
 /// the mount properties.
+///
+/// With `cosn.credentials.type = auto` no COS property is accepted on the mount
+/// and nothing is forwarded to libhdfs: the connection relies entirely on the
+/// node's `core-site.xml`.
 #[derive(Debug, Clone)]
 pub struct CosnConf {
-    pub secret_id: String,
-    pub secret_key: String,
-    pub region: String,
+    pub credential_type: CosnCredentialKind,
+    pub secret_id: Option<String>,
+    pub secret_key: Option<String>,
+    pub region: Option<String>,
     pub endpoint_suffix: Option<String>,
     /// Optional COS APPID, forwarded to Java as `fs.cosn.userinfo.appid`. The
     /// mount URI authority is handed to libhdfs unchanged: hadoop-cos (and the
@@ -837,6 +874,7 @@ pub struct CosnConf {
 
 impl CosnConf {
     // User-facing keys (short form for `cv mount -c`)
+    pub const CRED_TYPE: &'static str = "cosn.credentials.type";
     pub const USER_SECRET_ID: &'static str = "cosn.secretId";
     pub const USER_SECRET_KEY: &'static str = "cosn.secretKey";
     pub const USER_REGION: &'static str = "cosn.region";
@@ -861,6 +899,24 @@ impl CosnConf {
     /// Hadoop `fs.cosn.*` keys for each field.
     pub fn with_map(properties: HashMap<String, String>) -> CommonResult<Self> {
         let map = ConfMap::new(properties);
+        let credential_type = match map.0.get(Self::CRED_TYPE) {
+            Some(value) => CosnCredentialKind::parse(value)?,
+            None => CosnCredentialKind::Static,
+        };
+
+        if credential_type == CosnCredentialKind::Auto {
+            Self::reject_mount_cos_properties(&map.0)?;
+            return Ok(Self {
+                credential_type,
+                secret_id: None,
+                secret_key: None,
+                region: None,
+                endpoint_suffix: None,
+                appid: None,
+                user: None,
+                properties: map.0,
+            });
+        }
 
         let secret_id = Self::require_either(&map, Self::USER_SECRET_ID, Self::SECRET_ID)?;
         let secret_key = Self::require_either(&map, Self::USER_SECRET_KEY, Self::SECRET_KEY)?;
@@ -874,14 +930,40 @@ impl CosnConf {
             .filter(|s| !s.trim().is_empty());
 
         Ok(Self {
-            secret_id,
-            secret_key,
-            region,
+            credential_type,
+            secret_id: Some(secret_id),
+            secret_key: Some(secret_key),
+            region: Some(region),
             endpoint_suffix,
             appid,
             user,
             properties: map.0,
         })
+    }
+
+    /// True when the connector configuration is resolved from the worker's
+    /// `core-site.xml` instead of the mount properties.
+    pub fn uses_environment_credentials(&self) -> bool {
+        self.credential_type == CosnCredentialKind::Auto
+    }
+
+    /// Rejects every COS property on an `auto` mount so a field that would be
+    /// ignored cannot look like it took effect.
+    fn reject_mount_cos_properties(properties: &HashMap<String, String>) -> CommonResult<()> {
+        for key in properties.keys() {
+            let is_cos_property = key == Self::ABSTRACT_IMPL
+                || key.starts_with("fs.cosn.")
+                || (key.starts_with("cosn.") && key != Self::CRED_TYPE);
+            if is_cos_property {
+                return err_box!(
+                    "{} must not be set when {}={}; all COS configuration is read from the node core-site.xml",
+                    key,
+                    Self::CRED_TYPE,
+                    CosnCredentialKind::Auto.as_str()
+                );
+            }
+        }
+        Ok(())
     }
 
     /// `(key, value)` pairs for `hdfsBuilderConfSetStr`.
@@ -891,6 +973,10 @@ impl CosnConf {
     /// overlays the vendor-jar impl defaults and the resolved credential / region
     /// fields so the values chosen by [`Self::with_map`] always win.
     pub fn hadoop_conf_pairs(&self) -> Vec<(String, String)> {
+        if self.uses_environment_credentials() {
+            return Vec::new();
+        }
+
         let mut map = HashMap::new();
 
         for (key, value) in &self.properties {
@@ -906,9 +992,15 @@ impl CosnConf {
 
         // Resolved fields always win over raw property passthrough, so a mix of
         // `cosn.secretId` + `fs.cosn.userinfo.secretId` follows with_map's preference.
-        map.insert(Self::SECRET_ID.to_string(), self.secret_id.clone());
-        map.insert(Self::SECRET_KEY.to_string(), self.secret_key.clone());
-        map.insert(Self::REGION.to_string(), self.region.clone());
+        if let Some(secret_id) = &self.secret_id {
+            map.insert(Self::SECRET_ID.to_string(), secret_id.clone());
+        }
+        if let Some(secret_key) = &self.secret_key {
+            map.insert(Self::SECRET_KEY.to_string(), secret_key.clone());
+        }
+        if let Some(region) = &self.region {
+            map.insert(Self::REGION.to_string(), region.clone());
+        }
         match &self.appid {
             Some(appid) => {
                 map.insert(Self::APPID.to_string(), appid.clone());
@@ -957,7 +1049,7 @@ impl Deref for CosnConf {
 
 #[cfg(test)]
 mod cosn_conf_tests {
-    use super::CosnConf;
+    use super::{CosnConf, CosnCredentialKind};
     use std::collections::HashMap;
 
     fn base_user_props() -> HashMap<String, String> {
@@ -974,9 +1066,10 @@ mod cosn_conf_tests {
     #[test]
     fn accepts_user_facing_keys() {
         let conf = CosnConf::with_map(base_user_props()).unwrap();
-        assert_eq!(conf.secret_id, "AKIDxxx");
-        assert_eq!(conf.secret_key, "secret");
-        assert_eq!(conf.region, "ap-guangzhou");
+        assert_eq!(conf.credential_type, CosnCredentialKind::Static);
+        assert_eq!(conf.secret_id.as_deref(), Some("AKIDxxx"));
+        assert_eq!(conf.secret_key.as_deref(), Some("secret"));
+        assert_eq!(conf.region.as_deref(), Some("ap-guangzhou"));
         assert!(conf.endpoint_suffix.is_none());
         assert!(conf.user.is_none());
     }
@@ -993,8 +1086,8 @@ mod cosn_conf_tests {
             ),
         ]);
         let conf = CosnConf::with_map(props).unwrap();
-        assert_eq!(conf.secret_id, "AKIDyyy");
-        assert_eq!(conf.region, "ap-shanghai");
+        assert_eq!(conf.secret_id.as_deref(), Some("AKIDyyy"));
+        assert_eq!(conf.region.as_deref(), Some("ap-shanghai"));
         assert_eq!(
             conf.endpoint_suffix.as_deref(),
             Some("cos.ap-shanghai.myqcloud.com")
@@ -1006,7 +1099,7 @@ mod cosn_conf_tests {
         let mut props = base_user_props();
         props.insert(CosnConf::SECRET_ID.to_string(), "hadoop-id".to_string());
         let conf = CosnConf::with_map(props).unwrap();
-        assert_eq!(conf.secret_id, "AKIDxxx");
+        assert_eq!(conf.secret_id.as_deref(), Some("AKIDxxx"));
 
         let map: HashMap<_, _> = conf.hadoop_conf_pairs().into_iter().collect();
         assert_eq!(
@@ -1107,6 +1200,60 @@ mod cosn_conf_tests {
             Some("1250000000"),
             "resolved short-form appid must be emitted as fs.cosn.userinfo.appid"
         );
+    }
+
+    #[test]
+    fn auto_credentials_accept_no_mount_cos_properties() {
+        let props = HashMap::from([(CosnConf::CRED_TYPE.to_string(), " AUTO ".to_string())]);
+        let conf = CosnConf::with_map(props).expect("auto mount must parse without COS keys");
+        assert_eq!(conf.credential_type, CosnCredentialKind::Auto);
+        assert!(conf.uses_environment_credentials());
+        assert!(conf.secret_id.is_none());
+        assert!(conf.secret_key.is_none());
+        assert!(conf.region.is_none());
+        assert!(conf.appid.is_none());
+        assert!(
+            conf.hadoop_conf_pairs().is_empty(),
+            "auto must not override the node core-site.xml"
+        );
+    }
+
+    #[test]
+    fn auto_credentials_reject_any_cos_property() {
+        for key in [
+            CosnConf::USER_SECRET_ID,
+            CosnConf::USER_SECRET_KEY,
+            CosnConf::USER_REGION,
+            CosnConf::USER_ENDPOINT_SUFFIX,
+            CosnConf::USER_APPID,
+            CosnConf::USER_USER,
+            CosnConf::SECRET_ID,
+            CosnConf::REGION,
+            CosnConf::APPID,
+            CosnConf::IMPL,
+            "fs.cosn.trsf.fs.ofs.use.short.bucketname",
+            CosnConf::ABSTRACT_IMPL,
+        ] {
+            let props = HashMap::from([
+                (CosnConf::CRED_TYPE.to_string(), "auto".to_string()),
+                (key.to_string(), "value".to_string()),
+            ]);
+            let err = CosnConf::with_map(props).expect_err("auto must reject COS properties");
+            assert!(
+                err.to_string().contains(key),
+                "error must name {}: {}",
+                key,
+                err
+            );
+            assert!(err.to_string().contains(CosnConf::CRED_TYPE), "{err}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_credential_type() {
+        let props = HashMap::from([(CosnConf::CRED_TYPE.to_string(), "instance-role".to_string())]);
+        let err = CosnConf::with_map(props).expect_err("unknown credential type must fail");
+        assert!(err.to_string().contains(CosnConf::CRED_TYPE), "{err}");
     }
 }
 
