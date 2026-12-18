@@ -1,6 +1,6 @@
 ---
 name: cv-csi-test
-description: End-to-end Curvine CSI driver testing guide for Kubernetes deployment, StorageClass and MountPod setup, resilience scenarios, volume expansion, and scripted test suites. Use when validating CSI code changes, running integration tests, debugging mount failures, or verifying MountPod recovery after node or CSI restarts.
+description: End-to-end Curvine CSI driver testing guide for Kubernetes deployment, StorageClass and MountPod (standalone pod) setup, resilience scenarios, volume expansion, and scripted test suites. Use when validating CSI code changes, running integration tests, debugging mount failures, or verifying MountPod/standalone pod recovery after node or CSI restarts.
 ---
 
 # cv-csi-test
@@ -18,14 +18,19 @@ kubectl apply -f curvine-csi/deploy/serviceaccount.yaml
 kubectl apply -f curvine-csi/deploy/clusterrole.yaml
 kubectl apply -f curvine-csi/deploy/clusterrolebinding.yaml
 kubectl apply -f curvine-csi/deploy/csidriver.yaml
-kubectl apply -f curvine-csi/deploy/daemonset-mountpod.yaml  # MountPod mode (recommended)
+kubectl apply -f curvine-csi/deploy/daemonset.yaml  # standalone (MountPod) mode — the shipped default
 kubectl apply -f curvine-csi/examples/storage-class.yaml
 ```
+
+`daemonset.yaml` ships `MOUNT_MODE=standalone` (the MountPod design: FUSE runs in a separate
+standalone pod). `MOUNT_MODE=embedded` is the legacy mode where FUSE runs inside the CSI
+container. The standalone pod image and ServiceAccount come from `STANDALONE_IMAGE` and
+`STANDALONE_SERVICE_ACCOUNT`; there is no separate `daemonset-mountpod.yaml` manifest.
 
 ### 2. Verify Deployment
 
 ```bash
-kubectl get pods -n curvine-system -l app=curvine-csi-node
+kubectl get pods -n curvine -l app=curvine-csi-node
 kubectl get csidriver curvine
 kubectl get storageclass curvine-sc
 ```
@@ -35,8 +40,8 @@ kubectl get storageclass curvine-sc
 ```bash
 kubectl apply -f curvine-csi/examples/pvc-curvine.yaml
 kubectl apply -f curvine-csi/examples/pod-curvine.yaml
-kubectl exec curvine-test-pod -n curvine-system -- sh -c 'echo "Test" > /usr/share/nginx/html/test.txt'
-kubectl exec curvine-test-pod -n curvine-system -- cat /usr/share/nginx/html/test.txt
+kubectl exec curvine-test-pod -n curvine -- sh -c 'echo "Test" > /usr/share/nginx/html/test.txt'
+kubectl exec curvine-test-pod -n curvine -- cat /usr/share/nginx/html/test.txt
 ```
 
 ## Core Workflow
@@ -73,23 +78,23 @@ kubectl exec curvine-test-pod -n curvine-system -- cat /usr/share/nginx/html/tes
 #### Test 1: Create PVC and Pod
 ```bash
 kubectl apply -f curvine-csi/examples/pvc-curvine.yaml
-kubectl wait --for=condition=Bound pvc/curvine-pvc -n curvine-system --timeout=60s
+kubectl wait --for=condition=Bound pvc/curvine-pvc -n curvine --timeout=60s
 kubectl apply -f curvine-csi/examples/pod-curvine.yaml
-kubectl wait --for=condition=Ready pod/curvine-test-pod -n curvine-system --timeout=60s
+kubectl wait --for=condition=Ready pod/curvine-test-pod -n curvine --timeout=60s
 ```
 
 #### Test 2: Write and Read Data
 ```bash
-kubectl exec curvine-test-pod -n curvine-system -- \
+kubectl exec curvine-test-pod -n curvine -- \
   sh -c 'echo "Hello Curvine CSI" > /usr/share/nginx/html/test.txt'
-kubectl exec curvine-test-pod -n curvine-system -- \
+kubectl exec curvine-test-pod -n curvine -- \
   cat /usr/share/nginx/html/test.txt
 ```
 
 #### Test 3: Multi-Pod Shared Access
 ```bash
 kubectl apply -f curvine-csi/examples/deployment-curvine.yaml
-kubectl wait --for=condition=Ready pod -l app=curvine-test -n curvine-system --timeout=60s
+kubectl wait --for=condition=Ready pod -l app=curvine-test -n curvine --timeout=60s
 # Write from pod 1, read from pod 2
 ```
 
@@ -98,32 +103,32 @@ kubectl wait --for=condition=Ready pod -l app=curvine-test -n curvine-system --t
 #### Test 4: CSI Node Pod Restart (MountPod Mode)
 ```bash
 # Write data before restart
-kubectl exec curvine-test-pod -n curvine-system -- \
+kubectl exec curvine-test-pod -n curvine -- \
   sh -c 'echo "Before restart: $(date)" > /usr/share/nginx/html/restart-test.txt'
 
 # Restart CSI Node Pod
-kubectl delete pod -l app=curvine-csi-node -n curvine-system
-kubectl wait --for=condition=Ready pod -l app=curvine-csi-node -n curvine-system --timeout=60s
+kubectl delete pod -l app=curvine-csi-node -n curvine
+kubectl wait --for=condition=Ready pod -l app=curvine-csi-node -n curvine --timeout=60s
 
-# Verify MountPod still exists
-kubectl get pods -n curvine-system | grep curvine-mountpod
+# Verify the standalone (MountPod) pod still exists
+kubectl get pods -n curvine -l app=curvine-standalone
 
 # Read data after restart (should still be accessible)
-kubectl exec curvine-test-pod -n curvine-system -- \
+kubectl exec curvine-test-pod -n curvine -- \
   cat /usr/share/nginx/html/restart-test.txt
 ```
 
 #### Test 5: MountPod Recovery
 ```bash
-kubectl get pods -n curvine-system | grep curvine-mountpod
-kubectl logs -n curvine-system -l app=curvine-mountpod --tail=50
+kubectl get pods -n curvine -l app=curvine-standalone
+kubectl logs -n curvine -l app=curvine-standalone --tail=50
 ```
 
 #### Test 6: Pod Deletion and Cleanup
 ```bash
-kubectl delete pod curvine-test-pod -n curvine-system
-kubectl wait --for=delete pod/curvine-test-pod -n curvine-system --timeout=30s
-kubectl delete pvc curvine-pvc -n curvine-system
+kubectl delete pod curvine-test-pod -n curvine
+kubectl wait --for=delete pod/curvine-test-pod -n curvine --timeout=30s
+kubectl delete pvc curvine-pvc -n curvine
 ```
 
 ## Test Pods
@@ -153,22 +158,23 @@ See `references/components.md` for detailed component descriptions:
 
 **PVC Stuck in Pending**
 ```bash
-kubectl describe pvc curvine-pvc -n curvine-system
-kubectl logs -n curvine-system -l app=curvine-csi-controller --tail=100
+kubectl describe pvc curvine-pvc -n curvine
+kubectl logs -n curvine -l app=curvine-csi-controller --tail=100
 ```
 
 **Pod Cannot Mount Volume**
 ```bash
-kubectl logs -n curvine-system -l app=curvine-csi-node --tail=100
-kubectl get pods -n curvine-system | grep curvine-mountpod
-kubectl logs -n curvine-system -l app=curvine-mountpod --tail=100
+kubectl logs -n curvine -l app=curvine-csi-node --tail=100
+kubectl get pods -n curvine -l app=curvine-standalone
+kubectl logs -n curvine -l app=curvine-standalone --tail=100
 ```
 
 **MountPod Not Created**
 ```bash
-kubectl logs -n curvine-system -l app=curvine-csi-node --tail=100 | grep -i mountpod
-kubectl auth can-i create pods --as=system:serviceaccount:curvine-system:curvine-csi-node-sa
-kubectl get configmap -n curvine-system | grep curvine-mountpod
+kubectl logs -n curvine -l app=curvine-csi-node --tail=100 | grep -i standalone
+kubectl auth can-i create pods --as=system:serviceaccount:curvine:curvine-csi-node-sa
+# The standalone pod needs the ServiceAccount from STANDALONE_SERVICE_ACCOUNT
+kubectl get pods -n curvine -l curvine.io/node --show-labels | head
 ```
 
 **Pod Deletion Hangs**
@@ -185,7 +191,7 @@ See `scripts/test-suite.sh` for automated test script template.
 ## Verification Checklist
 
 - [ ] CSI Node Pods running on all nodes
-- [ ] MountPods created for each Curvine cluster
+- [ ] Standalone (MountPod) pods created for each mount, labeled `app=curvine-standalone`
 - [ ] CSIDriver registered
 - [ ] StorageClass available
 - [ ] PVC creation succeeds

@@ -45,12 +45,12 @@ Focus **exclusively on code content**:
 | Lifecycle | Master/worker/fuse/CSI startup, heartbeat, failover, unmount, detach cleanup, cancellation during awaits |
 | Contracts | Both sides of changed proto/RPC, fs-api, ufs-api, storage-api, JNI/Python SDK; errors, ownership, **backward compatibility** (function/struct parameters appended at the end; new proto fields must be `optional`/`repeated` and appended with new field numbers; never reorder, reuse, or retag existing fields) |
 | Design | Naming, module boundaries, abstractions, consistency with existing patterns; challenge speculative generality; a refactor must **reduce** the concepts a reader holds, not relocate the same branches |
-| Tests | Assertions fail on the intended regression; real entry path (client/fuse/CSI/CLI) where the bug lives |
+| Tests | Assertions fail on the intended regression; real entry path (client/fuse/CSI/CLI/web UI) where the bug lives |
 | Performance | Potential performance impact on critical paths: **data read/write** (block I/O patterns, extra buffer copies, sync/fsync frequency, read amplification), **message communication** (RPC payload size, serialization/deserialization overhead, extra network round trips, connection churn), and **metadata operations** (inode lookup cost, lock granularity and hold time, journal/rocksdb write amplification). Trace hot-path call chains to judge whether the change adds work per request/block/message. Any change likely to cause a significant performance regression **must** generate a comment with concrete improvement suggestions (e.g., batching, caching, avoiding copies, narrowing locks, async-ifying blocking calls). |
 | Schema changes | **I/O-moving master RocksDB structure changes** — column family additions/removals, key-layout changes, `DBConf`/table options affecting write/compaction/memory/scan behavior, or fields on hot records (`InodeView`, `BlockLocation`, encoded via `MetadataCodec` / `curvine-codec`) — require performance test result data (before/after metadata benchmark, write amplification/compaction, startup/replay, upgrade over existing data). Appending an optional field to a cold record such as `MountInfo` (written only on mount add/remove) needs the compatibility test below, not benchmark data, unless it can affect I/O. **New message fields** — proto fields require a backward-compatibility test (old payload decoded by new code with documented defaults; old reader ignores the unknown field or a new-client -> old-server test). Persisted record fields (`curvine-codec`) require a schema version bump gated by `reader.version() >= N`, a test decoding a previous-version record (old data, new reader) with documented defaults, and an explicit downgrade statement: older readers reject newer schema versions and trailing bytes, so downgrade is refused rather than silently mis-decoded unless an explicit migration is added. |
 | Dependencies | `Cargo.toml` / `Cargo.lock` additions and version bumps; changelog, lockfile diff, and whether the existing stack already solves the need |
 
-**Ignore:** commit message quality, PR description wording, pure formatting nits (run `make format` separately), and issues already enforced by a green gate (`cargo fmt`, clippy, PR title check, compile CI). Ignore PR wording as a review axis; still **read** the PR body to reconstruct intent and the author's verification story.
+**Ignore:** commit message quality, PR description wording, pure formatting nits (run `make format` separately), and issues already enforced by a green gate (`cargo fmt --check`, clippy `--all-targets`, `pr-title-check`, DCO, the dependency-boundary scripts under `scripts/`, `npm run lint` / `npm test` for the web UI, and the compile/test jobs in `.github/workflows/build.yml`). Ignore PR wording as a review axis; still **read** the PR body to reconstruct intent and the author's verification story.
 
 Detailed Curvine-specific probes: [references/manual-checks.md](references/manual-checks.md).
 
@@ -72,7 +72,7 @@ Prefer the remedy that removes moving pieces over one that spreads the same comp
 
 1. **Critical-path performance.** A likely regression on data I/O, RPC, or metadata **must** get a comment with a concrete, **quantified** improvement direction (extra copy per block, extra RPC RTT, longer lock hold), not "this could be slow".
 2. **Docs match the code.** Public API, config defaults, proto/wire fields, errors, and user-visible behavior update the owning README/docs/comments in the same diff. Flag implementation narration and duplicated rationale.
-3. **Required evidence exists.** Inspect the author's **verification story** in the PR body (what was run, which crates, any manual check). A green compile/test gate is not that story. The author ran relevant local checks for the dirty crates (`make format`, targeted `cargo test`), and CI covers compile/test. Review the semantic gaps neither can detect.
+3. **Required evidence exists.** Inspect the author's **verification story** in the PR body (what was run, which crates, any manual check). A green compile/test gate is not that story. The author ran relevant local checks for the dirty crates (`make format`, targeted `cargo test`). PR CI runs **targeted** `cargo test -p <crate>` jobs, not the whole workspace: a dirty crate with no CI test job (`curvine-fuse`) and the opt-in `curvine-tests` crate get no signal from a green PR, so ask for local evidence there. Review the semantic gaps none of these detect.
 4. **Tests would catch the bug.** New behavior or a regression fix has an assertion that fails on the intended defect. Coverage is necessary but not evidence that the scenario is correct.
 5. **Safety on hot paths.** `unwrap` / panic, `unsafe`, lock-order inversion, leaked FDs/block handles, and incomplete detach cleanup are blockers.
 6. **Wire compatibility.** Breaking proto/RPC/SDK changes are called out with a migration path or an explicit compatibility decision.
@@ -172,11 +172,15 @@ gh api "repos/{owner}/{repo}/pulls/<PR_NUMBER>/comments?per_page=100"
 
 | Layer | Typical paths |
 | ----- | ------------- |
-| Wire / public API | `crates/common/curvine-proto`, `*-api`, JNI/Python SDK |
-| Server | `curvine-master`, `curvine-worker`, `curvine-raft`, `curvine-rocksdb` |
-| Client / mount | `curvine-client`, `curvine-fuse`, CSI, CLI |
+| Wire / public API | `crates/common/curvine-proto`, `crates/common/curvine-{fs,ufs,storage}-api`, `crates/sdk/curvine-libsdk-{java,python}`, `crates/adapters/curvine-hdfs-jni` |
+| Server | `curvine-master`, `curvine-worker`, `curvine-server`, `curvine-mds`, `crates/metadata/curvine-{raft,openraft}`, `crates/server/curvine-data-transfer` |
+| Storage / UFS adapters | `crates/adapters/curvine-rocksdb`, `crates/adapters/curvine-storage-{local,spdk}`, `crates/adapters/curvine-ufs-*`, `crates/adapters/curvine-service-discovery`, `curvine-lancedb` |
+| Client / mount | `crates/client/curvine-{client-core,transfer-client,unified-fs}`, `curvine-client`, `curvine-fuse`, `curvine-csi`, `curvine-cli` |
+| Web UI | `curvine-web/webui` — React app, `node --test` suites in `curvine-web/webui/tests` |
 | Tests / docs / CI | `curvine-tests`, `.github/`, `docs/`, `.agents/` |
 | Manifest / lockfile | `Cargo.toml`, `Cargo.lock`, crate `Cargo.toml` files |
+
+Shared crates live under `crates/{common,core,adapters,metadata,client,sdk,server}`; the services (`curvine-master`, `curvine-worker`, `curvine-server`, `curvine-fuse`, `curvine-cli`, `curvine-client`, `curvine-libsdk`) stay at the repository root. A path from the pre-reorganization layout (`curvine-rocksdb/`, `curvine-raft/`) is stale — map it to its `crates/` location before reading.
 
 The map orients the review; it does not replace reading surrounding code.
 
@@ -207,8 +211,8 @@ Tests reveal claimed intent. Production code is then reviewed against that claim
 For each changed file, read the **full file** (not just the diff hunk) so you understand surrounding code, types, and call sites:
 
 1. Read the changed file in full
-2. Find callers / definitions of changed symbols (`SearchSymbol`, `Grep`)
-3. Check related module knowledge via `SearchMemory` for conventions and patterns
+2. Find callers / definitions of changed symbols (`Grep`, `Glob`, `SearchWorkspace`; or CodeGraph via [cv-codegraph](../cv-codegraph/SKILL.md))
+3. Check related module knowledge via `SearchWorkspace` for conventions and patterns
 4. After mapping callers, list **now-unused** symbols, proto fields, metrics, or compat shims. Put the list in the local draft and **ask before recommending deletion**.
 
 Context prevents false positives — a change that looks wrong in isolation may be correct given surrounding code.
@@ -404,8 +408,8 @@ Post only the comments the user approved.
 
 - [ ] Live base/head verified (re-checked after retarget or merge)
 - [ ] Intent reconstructed in one sentence from the PR body / linked issue
-- [ ] Author verification story inspected (not only CI green)
-- [ ] Dirty crates / layers mapped from the file list
+- [ ] Author verification story inspected (not only CI green); crates with no PR CI test job (`curvine-fuse`) and the opt-in `curvine-tests` crate checked for local evidence
+- [ ] Dirty crates / layers mapped from the file list, with stale pre-reorganization paths remapped to their `crates/` location
 - [ ] Tests reviewed before production implementation
 - [ ] Changed files read in full (not just hunks)
 - [ ] PR analysis block written in Chinese after the code review (problem / feature / context / approach)

@@ -11,7 +11,7 @@
 │  │  (restartable)   │    │  (independent, persistent FUSE) │
 │  │                  │    │                              │  │
 │  │  - NodeService   │    │  - curvine-fuse process      │  │
-│  │  - MountPodMgr   │───▶│  - mount: /mnt/curvine       │  │
+│  │  - StandaloneMgr│───▶│  - mount: /mnt/curvine       │  │
 │  │                  │    │  - HostPath: Bidirectional   │  │
 │  └──────────────────┘    └──────────────────────────────┘  │
 │           │                         │                       │
@@ -37,7 +37,7 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: curvine-system
+  name: curvine
 ```
 
 ### ServiceAccounts
@@ -50,7 +50,8 @@ metadata:
 
 ### RBAC
 - Files: `curvine-csi/deploy/clusterrole.yaml`, `clusterrolebinding.yaml`
-- MountPod mode also includes RBAC in `daemonset-mountpod.yaml`
+- The standalone (MountPod) pod is created by the CSI node pod and runs under the ServiceAccount
+  named by `STANDALONE_SERVICE_ACCOUNT`; it reuses the same RBAC as the CSI node pod
 
 ## Core Components
 
@@ -72,27 +73,29 @@ spec:
 - Includes csi-provisioner sidecar
 
 ### CSI Node Plugin
-Two modes available:
+Two modes available, selected by the `MOUNT_MODE` environment variable on the node pod:
 
-**MountPod Mode (Recommended)**
-- File: `curvine-csi/deploy/daemonset-mountpod.yaml`
-- FUSE runs in separate MountPod
+**Standalone Mode (MountPod — Recommended, shipped default)**
+- File: `curvine-csi/deploy/daemonset.yaml`
+- FUSE runs in a separate standalone pod created by the CSI node pod
 - Enables smooth CSI restart
 - Environment variables:
   ```yaml
   env:
-    - name: USE_MOUNT_POD
-      value: "true"
-    - name: MOUNT_POD_IMAGE
+    - name: MOUNT_MODE
+      value: "standalone"
+    - name: STANDALONE_IMAGE
       value: "$CSI_REGISTRY/curvine-csi:latest"
+    - name: STANDALONE_SERVICE_ACCOUNT
+      value: "curvine-csi-node-sa"
   ```
 
   `CSI_REGISTRY` is the registry reachable from the test cluster; export it instead of
-  hardcoding a host.
+  hardcoding a host. There is no separate `daemonset-mountpod.yaml` manifest.
 
-**Traditional Mode**
-- File: `curvine-csi/deploy/daemonset.yaml`
-- FUSE runs in CSI container
+**Embedded Mode (legacy)**
+- Same file: `curvine-csi/deploy/daemonset.yaml` with `MOUNT_MODE=embedded`
+- FUSE runs in the CSI container
 - Simpler but loses mounts on restart
 
 ## Storage Configuration
@@ -129,19 +132,23 @@ example: "/test-data/pvc-1234-5678-abcd"
 
 ### MountPod Lifecycle
 1. Created during NodeStageVolume
-2. One MountPod per Curvine cluster (master-addrs + fs-path)
-3. State persisted in ConfigMap
+2. One standalone pod per mount key (mount path + cluster id) per node
+3. State persisted in the Secret `curvine-csi-mount-<nodeName>` (key `mounts.json`) in the CSI node pod's namespace
 4. Survives CSI Node Pod restart
 5. Deleted when refCount=0 in NodeUnstageVolume
+
+### Standalone Pod Identity
+- Name: `curvine-csi-standalone-<mountKey8>-<nodeHash8>`
+- Labels: `app=curvine-standalone`, `curvine.io/cluster-id`, `curvine.io/node`
 
 ### MountPod Configuration
 - `hostNetwork: true`
 - `hostPID: true`
 - `MountPropagation: Bidirectional`
 - Mount point: `/mnt/curvine`
-- Host path: `/var/lib/kubelet/plugins/curvine/<cluster-id>`
+- Host path: the per-mount key host directory (`GetHostMountPath`)
 
 ### MountPod Health Checks
-- ReadinessProbe: `mountpoint -q /mnt/curvine`
-- LivenessProbe: `mountpoint -q /mnt/curvine`
+- StartupProbe / ReadinessProbe / LivenessProbe all run `grep -qE '^[^ ]+ /mnt/curvine fuse' /proc/mounts`
+  (the probe reads `/proc/mounts` instead of calling `mountpoint(1)`, which can block on FUSE backends)
 

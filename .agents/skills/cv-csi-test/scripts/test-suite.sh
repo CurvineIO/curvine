@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-NAMESPACE="curvine-system"
+NAMESPACE="curvine"
 TEST_POD="curvine-test-pod"
 TEST_PVC="curvine-pvc"
 

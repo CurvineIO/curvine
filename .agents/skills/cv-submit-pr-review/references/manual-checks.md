@@ -58,7 +58,7 @@ Locate the owner of the complete emitted or retained result, including wrappers 
 
 ## Real entry path
 
-Tests should exercise the shipped client, FUSE, CSI, CLI, or worker where the bug lives. A unit test of an internal helper does not catch a broken proto default, JNI export, or MountPod mount option. CSI changes: follow [cv-csi-test](../../cv-csi-test/SKILL.md).
+Tests should exercise the shipped client, FUSE, CSI, CLI, or worker where the bug lives. A unit test of an internal helper does not catch a broken proto default, JNI export, or MountPod mount option. Web UI changes run under `node --test` (`curvine-web/webui/tests/*.test.mjs`), with `npm run lint` and `npm run build` in `.github/workflows/webui-build.yml`; a React helper test does not prove the served page still works. CSI changes: follow [cv-csi-test](../../cv-csi-test/SKILL.md).
 
 ## Test strength
 
@@ -117,7 +117,7 @@ A PR that adds a message field without such a test is `must-fix`.
 
 ## Master RocksDB structure changes
 
-Master metadata lives in RocksDB (`curvine-master/src/master/meta/store/rocks_inode_store.rs`) across the `inodes`, `edges`, `block`, `location`, and `common` column families, with records encoded by `MetadataCodec` (`curvine-codec`, versioned header) and options from `curvine-rocksdb::DBConf`. Treat any of these as a **structure change**:
+Master metadata lives in RocksDB (`curvine-master/src/master/meta/store/rocks_inode_store.rs`) across the `inodes`, `edges`, `block`, `location`, and `common` column families, with records encoded by `MetadataCodec` (`curvine-codec`, versioned header) and options from `curvine_rocksdb::DBConf` (`crates/adapters/curvine-rocksdb/src/rocksdb/db_conf.rs`). Treat any of these as a **structure change**:
 
 * adding, removing, or renaming a column family (`add_cf` in `RocksInodeStore::new`)
 * adding, removing, or retyping fields in persisted records (`InodeView`, `InodeFile`, `InodeDir`, features, `MountInfo`, `LockMeta`, `BlockLocation`)
@@ -145,6 +145,7 @@ Read the PR body (and any **Test verified** table) before trusting CI:
 * Which commands ran, and on which dirty crates?
 * Is there a manual check for FUSE / CSI / failover when those layers changed?
 * Does a green compile job stand in for a missing crate test? If yes, that gap is `must-fix`.
+* Does the dirty crate even have a CI test job? PR CI runs targeted `cargo test -p <crate>`; `curvine-fuse` has no test job and `curvine-tests` is opt-in (not in `default-members`), so a green PR proves nothing for them.
 
 A passing gate proves the tree built. It does not prove the new scenario is correct.
 
@@ -173,6 +174,7 @@ When `Cargo.toml` or `Cargo.lock` changes, review them like production code:
 4. Prefer one crate (or a small related group) per change so a break is revertible
 5. Never accept a hand-edited lockfile. Commit it, review it, and let Cargo generate it
 6. Flag bulk "bump deps" PRs that skip changelog review
+7. Dependency **direction** is gated by `scripts/check-deps.sh`, `scripts/check-api-crate-deps.sh`, and `scripts/check-minimal-artifact-deps.sh`. A green gate means the boundary is respected, not that the new dependency belongs there — check the direction against the layer table before accepting it
 
 A new dependency is a liability. Prefer the standard library and existing workspace crates.
 
