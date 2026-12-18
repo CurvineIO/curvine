@@ -1618,7 +1618,7 @@ impl NodeState {
             .await)
     }
 
-    /// Apply explicit times the backend mount ignored.
+    /// Apply a setattr request the backend mount ignored.
     ///
     /// An object store has no mtime, so `fuse_set_attr` returns `None` for a UFS
     /// mount and the resolved status carries the object's LastModified. Keeping
@@ -1626,12 +1626,27 @@ impl NodeState {
     /// `futimens`, `rsync -a`, `rclone` and `touch -m` see the requested time
     /// until the metadata cache expires; a later refresh or remount reports the
     /// object's LastModified again.
-    fn apply_setattr_times(status: &mut FileStatus, opts: &SetAttrOpts) {
-        if let Some(mtime) = opts.mtime {
-            status.mtime = mtime;
+    ///
+    /// A time the request did not mention keeps the inode's current cached
+    /// value instead of the backend LastModified, so a mode/uid/gid-only
+    /// SETATTR (POSIX `chmod`/`chown`, and `rsync -a`'s `chmod` right after
+    /// `utimensat`) does not clobber an explicit local time override. Only a
+    /// currently valid cached status is preserved: once its metadata cache TTL
+    /// has expired the backend LastModified wins again.
+    fn apply_setattr_times(
+        status: &mut FileStatus,
+        opts: &SetAttrOpts,
+        cached: Option<(i64, i64)>,
+    ) {
+        match (opts.mtime, cached) {
+            (Some(mtime), _) => status.mtime = mtime,
+            (None, Some((mtime, _))) => status.mtime = mtime,
+            (None, None) => {}
         }
-        if let Some(atime) = opts.atime {
-            status.atime = atime;
+        match (opts.atime, cached) {
+            (Some(atime), _) => status.atime = atime,
+            (None, Some((_, atime))) => status.atime = atime,
+            (None, None) => {}
         }
     }
 
@@ -1639,6 +1654,10 @@ impl NodeState {
         let mtime = opts.mtime;
         let explicit_mtime = mtime.is_some();
         let path = self.get_path_common(ino, None)?;
+        let cached_times = self
+            .dir_read()
+            .get_valid_inode(ino, None, self.meta_cache_ttl)
+            .map(|i| (i.status.mtime, i.status.atime));
         let status = if let Some(mtime) = mtime {
             let fs = self.fs.clone();
             let writer_path = path.clone();
@@ -1682,7 +1701,7 @@ impl NodeState {
                     // locked; wait for older backend IO after releasing it.
                     writer.wait_mtime(receiver).await?;
                     if ignored {
-                        Self::apply_setattr_times(&mut status, &opts);
+                        Self::apply_setattr_times(&mut status, &opts, cached_times);
                     }
                     status
                 }
@@ -1696,7 +1715,7 @@ impl NodeState {
                                 None => return Err(e.into()),
                             },
                         };
-                        Self::apply_setattr_times(&mut status, &opts);
+                        Self::apply_setattr_times(&mut status, &opts, cached_times);
                         status
                     }
                 },
@@ -1712,7 +1731,7 @@ impl NodeState {
                             None => return Err(e.into()),
                         },
                     };
-                    Self::apply_setattr_times(&mut status, &opts);
+                    Self::apply_setattr_times(&mut status, &opts, cached_times);
                     status
                 }
             }
@@ -3864,67 +3883,90 @@ mod test {
         });
     }
 
+    /// Set up a file:// cache-mode mount with one existing 6-byte object.
+    fn ufs_mount_with_file(
+        rt: Arc<AsyncRuntime>,
+        tag: &str,
+        backend_mtime_ms: i64,
+    ) -> (std::path::PathBuf, NodeState, u64) {
+        use curvine_model::{AccessMode, MountInfo, WriteType};
+
+        let dir = std::env::temp_dir().join(format!(
+            "curvine-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ufs_file = dir.join("existing.bin");
+        std::fs::write(&ufs_file, b"abcdef").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ufs_file)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(backend_mtime_ms as u64),
+            )
+            .unwrap();
+
+        let mut conf = ClusterConf::default();
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        conf.client.master_addrs = vec![InetAddr::new("127.0.0.1", 1)];
+        conf.client.conn_timeout_ms = 100;
+        conf.client.rpc_timeout_ms = 100;
+        conf.client.conn_retry_max_duration_ms = 100;
+        conf.client.rpc_retry_max_duration_ms = 100;
+        let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
+        fs.insert_mount_for_test(MountInfo {
+            mount_id: 1,
+            cv_path: "/mnt".to_string(),
+            ufs_path: format!("file://{}", dir.display()),
+            write_type: WriteType::CacheMode,
+            access_mode: AccessMode::ReadWrite,
+            ..Default::default()
+        })
+        .unwrap();
+        let state = NodeState::new(fs).unwrap();
+
+        let ino = {
+            let mut dcache = state.dir_write();
+            let mut mnt_status = FileStatus::with_name(1, "mnt".to_string(), true);
+            mnt_status.mode = 0o755;
+            mnt_status.nlink = 2;
+            let mnt = dcache
+                .lookup(FUSE_ROOT_ID, "mnt", mnt_status, true)
+                .unwrap()
+                .ino;
+            let mut file_status = FileStatus::with_name(2, "existing.bin".to_string(), false);
+            file_status.len = 6;
+            file_status.mode = 0o644;
+            file_status.mtime = backend_mtime_ms;
+            dcache
+                .lookup(mnt, "existing.bin", file_status, true)
+                .unwrap()
+                .ino
+        };
+
+        (dir, state, ino)
+    }
+
     /// Post-close `utimensat(path)` on an object-store mount must keep the
     /// caller's mtime on the dcache status. The object store has no mtime and
     /// `fuse_set_attr` ignores the request, so resolving the backend
     /// LastModified used to replace the explicit time immediately.
     #[test]
     fn post_close_explicit_mtime_is_kept_on_the_dcache_status() {
-        use curvine_model::{AccessMode, MountInfo, SetAttrOpts, WriteType};
+        use curvine_model::SetAttrOpts;
 
         let rt = Arc::new(AsyncRuntime::single());
         rt.block_on(async {
             crate::FuseMetrics::ensure_init().unwrap();
-            let dir = std::env::temp_dir().join(format!(
-                "curvine-utime-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            let ufs_file = dir.join("existing.bin");
-            std::fs::write(&ufs_file, b"abcdef").unwrap();
-
-            let mut conf = ClusterConf::default();
-            conf.fuse.enable_meta_cache = Some(true);
-            conf.fuse.metrics_enabled = false;
-            conf.client.master_addrs = vec![InetAddr::new("127.0.0.1", 1)];
-            conf.client.conn_timeout_ms = 100;
-            conf.client.rpc_timeout_ms = 100;
-            conf.client.conn_retry_max_duration_ms = 100;
-            conf.client.rpc_retry_max_duration_ms = 100;
-            let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
-            fs.insert_mount_for_test(MountInfo {
-                mount_id: 1,
-                cv_path: "/mnt".to_string(),
-                ufs_path: format!("file://{}", dir.display()),
-                write_type: WriteType::CacheMode,
-                access_mode: AccessMode::ReadWrite,
-                ..Default::default()
-            })
-            .unwrap();
-            let state = NodeState::new(fs).unwrap();
-
-            let ino = {
-                let mut dcache = state.dir_write();
-                let mut mnt_status = FileStatus::with_name(1, "mnt".to_string(), true);
-                mnt_status.mode = 0o755;
-                mnt_status.nlink = 2;
-                let mnt = dcache
-                    .lookup(FUSE_ROOT_ID, "mnt", mnt_status, true)
-                    .unwrap()
-                    .ino;
-                let mut file_status = FileStatus::with_name(2, "existing.bin".to_string(), false);
-                file_status.len = 6;
-                file_status.mode = 0o644;
-                file_status.mtime = 1_790_000_000_000;
-                dcache
-                    .lookup(mnt, "existing.bin", file_status, true)
-                    .unwrap()
-                    .ino
-            };
+            let backend_mtime = 1_790_000_000_000i64;
+            let (dir, state, ino) = ufs_mount_with_file(rt.clone(), "utime", backend_mtime);
 
             let requested = 1_000_000_000_000i64;
             let returned = state
@@ -3951,6 +3993,123 @@ mod test {
                 stat.mtime, requested,
                 "the immediate stat must not revert to the object LastModified"
             );
+
+            std::fs::remove_dir_all(&dir).ok();
+        });
+    }
+
+    /// `rsync -a` sets the mtime (`utimensat`) and then calls `fchmod` before
+    /// renaming the temp file. A mode/uid/gid-only SETATTR (no explicit times)
+    /// resolves the UFS status (LastModified), which must not clobber the
+    /// cached time override; POSIX chmod does not change a file's mtime.
+    #[test]
+    fn mode_only_setattr_keeps_cached_times_until_ttl() {
+        use curvine_model::SetAttrOpts;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let backend_mtime = 1_600_000_000_000i64;
+            let (dir, state, ino) = ufs_mount_with_file(rt.clone(), "chmod", backend_mtime);
+
+            // utimensat: explicit mtime and atime.
+            let requested_mtime = 1_000_000_000_000i64;
+            let requested_atime = 1_200_000_000_000i64;
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mtime: Some(requested_mtime),
+                        atime: Some(requested_atime),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(returned.mtime, requested_mtime);
+            assert_eq!(returned.atime, requested_atime);
+
+            // rsync's fchmod: mode only, no explicit times.
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mode: Some(0o600),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                returned.mtime, requested_mtime,
+                "a mode-only setattr must not revert mtime to LastModified"
+            );
+            assert_eq!(
+                returned.atime, requested_atime,
+                "a mode-only setattr must not revert atime to the backend"
+            );
+            let cached = state
+                .get_cached_status(ino, None, false)
+                .unwrap()
+                .expect("the inode stays cached");
+            assert_eq!(cached.mtime, requested_mtime);
+            assert_eq!(cached.atime, requested_atime);
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(stat.mtime, requested_mtime);
+            assert_eq!(stat.atime, requested_atime);
+
+            // chown (uid/gid only) follows the same path.
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        owner: Some("1".to_string()),
+                        group: Some("1".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(returned.mtime, requested_mtime);
+            assert_eq!(returned.atime, requested_atime);
+
+            // A later explicit utimensat still overrides the cached times.
+            let newer_mtime = 1_100_000_000_000i64;
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mtime: Some(newer_mtime),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(returned.mtime, newer_mtime);
+            assert_eq!(returned.atime, requested_atime);
+
+            // Once the metadata cache expires, the backend LastModified wins
+            // again even for a subsequent mode-only setattr.
+            {
+                let mut dcache = state.dir_write();
+                dcache.get_inode_mut(ino, None).unwrap().last_access = 0;
+            }
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mode: Some(0o644),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                returned.mtime, backend_mtime,
+                "an expired dcache entry must not resurrect the time override"
+            );
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(stat.mtime, backend_mtime);
 
             std::fs::remove_dir_all(&dir).ok();
         });
