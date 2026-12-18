@@ -16,10 +16,12 @@ package csi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -52,6 +54,7 @@ type nodeService struct {
 	statPathFn     func(string) (os.FileInfo, error)
 	mkdirAllFn     func(string, os.FileMode) error
 	bindMountFn    func(context.Context, string, string, bool) error
+	subPathTimeout time.Duration
 
 	mountLocksMu sync.Mutex
 	mountLocks   map[string]*sync.Mutex
@@ -147,6 +150,31 @@ func publishContextError(ctx context.Context, requestID, phase string) error {
 		return status.FromContextError(err).Err()
 	}
 	return nil
+}
+
+var errSubPathOperationTimeout = errors.New("FUSE sub-path operation timed out")
+
+// runSubPathOp bounds a potentially blocking FUSE metadata operation so a
+// stalled daemon cannot keep a publish request parked forever.
+func (n *nodeService) runSubPathOp(ctx context.Context, op func() error) error {
+	timeout := n.subPathTimeout
+	if timeout <= 0 {
+		timeout = fuseProbeTimeout
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- op()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return errSubPathOperationTimeout
+	}
 }
 
 // stageVolumeLocked ensures the shared FUSE mount is live and records the
@@ -575,28 +603,48 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		return nil, err
 	}
 	klog.Infof("RequestID: %s, Checking if sub-path exists: %s", requestID, hostSubPath)
-	if _, err := n.statPath(hostSubPath); os.IsNotExist(err) {
-		if err := publishContextError(ctx, requestID, "sub-path stat"); err != nil {
-			return nil, err
+	statErr := n.runSubPathOp(ctx, func() error {
+		_, err := n.statPath(hostSubPath)
+		return err
+	})
+	if statErr != nil {
+		if ctx.Err() != nil {
+			return nil, publishContextError(ctx, requestID, "sub-path stat")
 		}
-		// Sub-path not found - Controller may have failed to create it, or FUSE hasn't synced yet
-		klog.Warningf("RequestID: %s, Sub-path %s not found in FUSE mount point. "+
-			"This may indicate Controller CreateVolume failed. "+
-			"Attempting to create through FUSE as fallback...", requestID, hostSubPath)
+		if errors.Is(statErr, errSubPathOperationTimeout) {
+			klog.Errorf("RequestID: %s, Timed out checking sub-path %s", requestID, hostSubPath)
+			return nil, status.Errorf(codes.Unavailable, "Timed out accessing sub-path: %s", hostSubPath)
+		}
+		if os.IsNotExist(statErr) {
+			// Sub-path not found - Controller may have failed to create it, or FUSE hasn't synced yet
+			klog.Warningf("RequestID: %s, Sub-path %s not found in FUSE mount point. "+
+				"This may indicate Controller CreateVolume failed. "+
+				"Attempting to create through FUSE as fallback...", requestID, hostSubPath)
 
-		// Try to create through FUSE (will create in remote storage)
-		if err := n.mkdirAllPath(hostSubPath, 0750); err != nil {
-			klog.Errorf("RequestID: %s, Failed to create sub-path %s through FUSE: %v",
-				requestID, hostSubPath, err)
-			return nil, status.Errorf(codes.Unavailable,
-				"Sub-path not found and failed to create through FUSE: %v. "+
-					"Please check if Controller CreateVolume succeeded.", err)
+			// Try to create through FUSE (will create in remote storage)
+			mkdirErr := n.runSubPathOp(ctx, func() error {
+				return n.mkdirAllPath(hostSubPath, 0750)
+			})
+			if mkdirErr != nil {
+				if ctx.Err() != nil {
+					return nil, publishContextError(ctx, requestID, "sub-path creation")
+				}
+				if errors.Is(mkdirErr, errSubPathOperationTimeout) {
+					klog.Errorf("RequestID: %s, Timed out creating sub-path %s through FUSE", requestID, hostSubPath)
+					return nil, status.Errorf(codes.Unavailable, "Timed out creating sub-path through FUSE: %s", hostSubPath)
+				}
+				klog.Errorf("RequestID: %s, Failed to create sub-path %s through FUSE: %v",
+					requestID, hostSubPath, mkdirErr)
+				return nil, status.Errorf(codes.Unavailable,
+					"Sub-path not found and failed to create through FUSE: %v. "+
+						"Please check if Controller CreateVolume succeeded.", mkdirErr)
+			}
+			klog.Infof("RequestID: %s, Sub-path created through FUSE (fallback): %s", requestID, hostSubPath)
+		} else {
+			// Other error (permission, backend/connection failure)
+			klog.Errorf("RequestID: %s, Failed to stat sub-path %s: %v", requestID, hostSubPath, statErr)
+			return nil, status.Errorf(codes.Unavailable, "Failed to access sub-path: %v", statErr)
 		}
-		klog.Infof("RequestID: %s, Sub-path created through FUSE (fallback): %s", requestID, hostSubPath)
-	} else if err != nil {
-		// Other error (permission, backend/connection failure)
-		klog.Errorf("RequestID: %s, Failed to stat sub-path %s: %v", requestID, hostSubPath, err)
-		return nil, status.Errorf(codes.Unavailable, "Failed to access sub-path: %v", err)
 	} else {
 		// Sub-path exists (created by Controller as expected)
 		klog.Infof("RequestID: %s, Sub-path already exists (created by Controller): %s",

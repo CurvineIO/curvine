@@ -278,6 +278,106 @@ func TestNodeUnstageNotBlockedByStalledPublishAndRestagedPublishAborts(t *testin
 	}
 }
 
+func TestNodePublishBlockedSubPathTimesOutAndReleasesLock(t *testing.T) {
+	ms := newTestMountState(t)
+	const (
+		master   = "m1:8995"
+		fsPath   = "/data"
+		volumeID = "vol-timeout-publish"
+	)
+	clusterID := GenerateClusterID(master)
+	mnt := ComputeFuseMntPath(GenerateMountKeyWithFuseParams(master, fsPath, nil))
+	if err := ms.AddMount(&MountInfo{
+		MntPath: mnt, ClusterID: clusterID, FSPath: fsPath, MasterAddrs: master, FusePID: 11,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.AddStageVolume(mnt, clusterID, volumeID); err != nil {
+		t.Fatal(err)
+	}
+	fm := newSeamFuseManager(ms)
+	key := getProcessKey(mnt, clusterID)
+	fm.processes[key] = &FuseProcess{MntPath: mnt, ClusterID: clusterID, PID: 11, StartTime: "11"}
+	fm.processAliveFn = func(pid int) bool { return pid == 11 }
+	fm.mountedInTable = func(string) (bool, error) { return true, nil }
+	fm.probeMountRootFn = func(string) error { return nil }
+	fm.killPIDFn = func(int) error { return nil }
+
+	existingDir := t.TempDir()
+	statStarted := make(chan struct{})
+	releaseStat := make(chan struct{})
+	var statOnce sync.Once
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseStat) }) }
+	defer release()
+	var bindCalls atomic.Int32
+	n := &nodeService{
+		mountState:     ms,
+		fuseManager:    fm,
+		subPathTimeout: 50 * time.Millisecond,
+		statPathFn: func(string) (os.FileInfo, error) {
+			statOnce.Do(func() { close(statStarted) })
+			<-releaseStat
+			return os.Stat(existingDir)
+		},
+		mkdirAllFn: func(path string, perm os.FileMode) error {
+			return os.MkdirAll(path, perm)
+		},
+		bindMountFn: func(context.Context, string, string, bool) error {
+			bindCalls.Add(1)
+			return nil
+		},
+		lazyUnmount: func(string) error { return nil },
+	}
+	target := filepath.Join(t.TempDir(), "target")
+	publishDone := make(chan error, 1)
+	go func() {
+		_, err := n.NodePublishVolume(context.Background(), publishRequest(
+			volumeID, target,
+			map[string]string{"master-addrs": master, "fs-path": fsPath, "curvine-path": "/data/vol"},
+		))
+		publishDone <- err
+	}()
+	select {
+	case <-statStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("NodePublishVolume did not reach the blocked sub-path lookup")
+	}
+	select {
+	case err := <-publishDone:
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("timed-out NodePublishVolume error code = %v, want Unavailable (err=%v)", status.Code(err), err)
+		}
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("blocked sub-path lookup did not time out")
+	}
+
+	unstageDone := make(chan error, 1)
+	go func() {
+		_, err := n.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: volumeID})
+		unstageDone <- err
+	}()
+	select {
+	case err := <-unstageDone:
+		if err != nil {
+			release()
+			t.Fatalf("NodeUnstageVolume after timed-out publish: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		release()
+		t.Fatal("NodeUnstageVolume did not acquire the lock after the publish timed out")
+	}
+	release()
+
+	if got := bindCalls.Load(); got != 0 {
+		t.Fatalf("bind mount called %d time(s) after a timed-out lookup, want 0", got)
+	}
+	if _, ok := ms.GetMount(mnt, clusterID); ok {
+		t.Fatal("unstage left mount state behind after timed-out publish")
+	}
+}
+
 func TestCanceledNodePublishDoesNotBindOrRecordVolume(t *testing.T) {
 	ms := newTestMountState(t)
 	const (
