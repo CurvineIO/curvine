@@ -11400,6 +11400,12 @@ mod tests {
             .bind_mount("/view", source_id, "ds", &view_opts)
             .unwrap();
 
+        // The root path is an ancestor of every source root.
+        assert_eq!(
+            fs.mount_table.bind_view_source_ancestor("/").unwrap(),
+            Some("/view".to_string())
+        );
+
         // A lookalike sibling is neither the source root nor below it.
         fs.mkdir("/data/dsx", true).unwrap();
         fs.delete("/data/dsx", true).unwrap();

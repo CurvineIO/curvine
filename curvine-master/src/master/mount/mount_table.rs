@@ -63,14 +63,6 @@ impl MountTableInner {
         }
     }
 
-    /// True when `prefix` is a component-wise prefix of (or equal to) `path`.
-    fn is_component_prefix(prefix: &str, path: &str) -> bool {
-        path == prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with(Path::SEPARATOR))
-    }
-
     /// True when `path` is a CV path under (or equal to) a bind view root.
     /// Non-plain paths are treated conservatively; callers that parsed the path
     /// already can rely on the component-aware logic below.
@@ -85,10 +77,11 @@ impl MountTableInner {
     }
 
     /// True when `path` is an ancestor of (or equal to) a bind view source
-    /// root. An exact hit covers the source root itself; otherwise every
-    /// string that starts with `path` sorts right after it, so scanning that
-    /// contiguous run is enough. A sibling such as `/data/ds-old` can precede
-    /// a root at `/data/ds/child`, so the first candidate alone is not enough.
+    /// root. An exact hit covers the source root itself; `/` is an ancestor of
+    /// every absolute root. Otherwise every root below `path` starts with
+    /// `path` plus a separator, and those roots form one contiguous range, so
+    /// seeking from that prefix and checking the first candidate ignores
+    /// siblings such as `/data/ds-old` or `/data/ds-00000` in O(log views).
     fn path_may_touch_bind_source(&self, path: &str) -> bool {
         if !Self::is_plain_cv_path(path) {
             return true;
@@ -99,10 +92,17 @@ impl MountTableInner {
         if self.bind_view_source_roots.contains(path) {
             return true;
         }
+        if path == Path::SEPARATOR {
+            return true;
+        }
+        let descendant_prefix = format!("{path}{}", Path::SEPARATOR);
         self.bind_view_source_roots
-            .range::<str, _>((Bound::Excluded(path), Bound::Unbounded))
-            .take_while(|root| root.starts_with(path))
-            .any(|root| Self::is_component_prefix(path, root))
+            .range::<str, _>((
+                Bound::Included(descendant_prefix.as_str()),
+                Bound::Unbounded,
+            ))
+            .next()
+            .is_some_and(|root| root.starts_with(&descendant_prefix))
     }
 
     fn refresh_path_indexes(&mut self) {
