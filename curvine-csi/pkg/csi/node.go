@@ -61,10 +61,15 @@ type nodeService struct {
 
 	subPathOpsMu sync.Mutex
 	subPathOps   map[subPathOpKey]*subPathOpCall
+
+	targetLocksMu sync.Mutex
+	targetLocks   map[string]*sync.Mutex
 }
 
 type subPathOpKey struct {
 	operation string
+	mountKey  string
+	epoch     uint64
 	path      string
 }
 
@@ -91,6 +96,21 @@ func (n *nodeService) lockMount(mntPath, clusterID string) func() {
 		n.mountLocks[key] = mu
 	}
 	n.mountLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (n *nodeService) lockTarget(targetPath string) func() {
+	n.targetLocksMu.Lock()
+	if n.targetLocks == nil {
+		n.targetLocks = make(map[string]*sync.Mutex)
+	}
+	mu := n.targetLocks[targetPath]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		n.targetLocks[targetPath] = mu
+	}
+	n.targetLocksMu.Unlock()
 	mu.Lock()
 	return mu.Unlock
 }
@@ -168,10 +188,11 @@ var errSubPathOperationTimeout = errors.New("FUSE sub-path operation timed out")
 
 // runSubPathOp bounds a potentially blocking FUSE metadata operation so a
 // stalled daemon cannot keep a publish request parked forever. Pending work is
-// shared per path and operation and stays registered until it actually
-// finishes, so retries do not accumulate blocked goroutines.
-func (n *nodeService) runSubPathOp(ctx context.Context, operation, path string, op func() error) error {
-	key := subPathOpKey{operation: operation, path: path}
+// shared per mount generation, path, and operation and stays registered until
+// it actually finishes, so retries do not accumulate blocked goroutines while
+// a replacement mount cannot reuse stale results.
+func (n *nodeService) runSubPathOp(ctx context.Context, mountKey string, epoch uint64, operation, path string, op func() error) error {
+	key := subPathOpKey{operation: operation, mountKey: mountKey, epoch: epoch, path: path}
 	n.subPathOpsMu.Lock()
 	if n.subPathOps == nil {
 		n.subPathOps = make(map[subPathOpKey]*subPathOpCall)
@@ -638,7 +659,7 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		return nil, err
 	}
 	klog.Infof("RequestID: %s, Checking if sub-path exists: %s", requestID, hostSubPath)
-	statErr := n.runSubPathOp(ctx, "stat", hostSubPath, func() error {
+	statErr := n.runSubPathOp(ctx, mountLifecycleKey(mntPath, clusterID), epoch, "stat", hostSubPath, func() error {
 		_, err := n.statPath(hostSubPath)
 		return err
 	})
@@ -657,7 +678,7 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 				"Attempting to create through FUSE as fallback...", requestID, hostSubPath)
 
 			// Try to create through FUSE (will create in remote storage)
-			mkdirErr := n.runSubPathOp(ctx, "mkdir-all", hostSubPath, func() error {
+			mkdirErr := n.runSubPathOp(ctx, mountLifecycleKey(mntPath, clusterID), epoch, "mkdir-all", hostSubPath, func() error {
 				return n.mkdirAllPath(hostSubPath, 0750)
 			})
 			if mkdirErr != nil {
@@ -711,6 +732,13 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	} else {
 		unlock()
 	}
+
+	// Serialize target preparation, bind, commit, and rollback per target
+	// without holding the shared-mount lifecycle lock. A superseded publish
+	// must finish rolling back its own bind before a newer publish can bind
+	// the same target, otherwise the stale rollback unmounts the new mount.
+	targetUnlock := n.lockTarget(targetPath)
+	defer targetUnlock()
 
 	// Ensure target path exists
 	klog.Infof("RequestID: %s, Creating target path: %s", requestID, targetPath)
@@ -806,6 +834,9 @@ func (n *nodeService) NodeUnpublishVolume(ctx context.Context, request *csi.Node
 		klog.Errorf("RequestID: %s, Target path not provided for volume ID: %s", requestID, volumeID)
 		return nil, status.Error(codes.InvalidArgument, "Target path not provided")
 	}
+
+	targetUnlock := n.lockTarget(target)
+	defer targetUnlock()
 
 	// Decide mounted-ness from the mount table, never from stat/mountpoint:
 	// a bind target whose FUSE daemon died returns ENOTCONN to stat, and
