@@ -66,7 +66,7 @@ type FuseManager struct {
 	probeMountRootFn          func(mntPath string) error
 	probeTimeout              time.Duration
 	probeMu                   sync.Mutex
-	probes                    map[string]*mountProbe
+	probes                    map[mountProbeKey]*mountProbe
 	killPIDFn                 func(pid int) error
 	killProcessFn             func(proc *FuseProcess) error
 	reapAdoptedFn             func(proc *FuseProcess)
@@ -79,6 +79,11 @@ type FuseManager struct {
 	reapInterval              time.Duration
 	spawnFuseFn               func(context.Context, fuseSpawnRequest) (*FuseProcess, error)
 	exitReconcileTimeout      time.Duration
+}
+
+type mountProbeKey struct {
+	mntPath    string
+	generation uint64
 }
 
 type mountProbe struct {
@@ -169,7 +174,7 @@ func (fm *FuseManager) StartFuseProcess(ctx context.Context, mntPath, clusterID,
 			// Probing a FUSE root can block for the probe timeout. Do it without
 			// fm.mutex so one stalled mount cannot freeze every other mount.
 			fm.mutex.Unlock()
-			healthy, err := fm.mountReadyForReuse(mntPath)
+			healthy, err := fm.mountReadyForReuse(mntPath, proc.generation)
 			if err != nil {
 				return err
 			}
@@ -485,7 +490,7 @@ func (fm *FuseManager) MountReady(mntPath, clusterID string) (bool, error) {
 
 	// The probe may block; run it without fm.mutex and re-check the process
 	// entry afterwards so a replaced daemon cannot publish through a stale one.
-	healthy, err := fm.mountReadyForReuse(mntPath)
+	healthy, err := fm.mountReadyForReuse(mntPath, proc.generation)
 	if err != nil || !healthy {
 		return false, err
 	}
@@ -926,16 +931,17 @@ func (fm *FuseManager) effectiveProbeTimeout() time.Duration {
 	return fuseProbeTimeout
 }
 
-func (fm *FuseManager) probeMountRoot(mntPath string) error {
+func (fm *FuseManager) probeMountRoot(mntPath string, generation uint64) error {
 	probe := fm.probeMountRootFn
 	if probe == nil {
 		probe = probeFuseMountRoot
 	}
+	key := mountProbeKey{mntPath: mntPath, generation: generation}
 	fm.probeMu.Lock()
 	if fm.probes == nil {
-		fm.probes = make(map[string]*mountProbe)
+		fm.probes = make(map[mountProbeKey]*mountProbe)
 	}
-	if inFlight, ok := fm.probes[mntPath]; ok {
+	if inFlight, ok := fm.probes[key]; ok {
 		fm.probeMu.Unlock()
 		select {
 		case <-inFlight.done:
@@ -945,15 +951,15 @@ func (fm *FuseManager) probeMountRoot(mntPath string) error {
 		}
 	}
 	current := &mountProbe{done: make(chan struct{})}
-	fm.probes[mntPath] = current
+	fm.probes[key] = current
 	fm.probeMu.Unlock()
 
 	go func() {
 		err := probe(mntPath)
 		fm.probeMu.Lock()
 		current.err = err
-		if fm.probes[mntPath] == current {
-			delete(fm.probes, mntPath)
+		if fm.probes[key] == current {
+			delete(fm.probes, key)
 		}
 		close(current.done)
 		fm.probeMu.Unlock()
@@ -967,7 +973,7 @@ func (fm *FuseManager) probeMountRoot(mntPath string) error {
 	}
 }
 
-func (fm *FuseManager) mountReadyForReuse(mntPath string) (bool, error) {
+func (fm *FuseManager) mountReadyForReuse(mntPath string, generation uint64) (bool, error) {
 	mounted, err := fm.mountedInTable(mntPath)
 	if err != nil {
 		return false, fmt.Errorf("cannot inspect mount table for %s: %v", mntPath, err)
@@ -976,7 +982,7 @@ func (fm *FuseManager) mountReadyForReuse(mntPath string) (bool, error) {
 		return false, nil
 	}
 
-	if err := fm.probeMountRoot(mntPath); err != nil {
+	if err := fm.probeMountRoot(mntPath, generation); err != nil {
 		if isDeadFuseProbeError(err) {
 			klog.Warningf("FUSE mount %s is attached but its connection is dead: %v", mntPath, err)
 			return false, nil

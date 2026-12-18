@@ -66,6 +66,7 @@ type nodeService struct {
 	subPathOps   map[subPathOpKey]*subPathOpCall
 
 	targetLocks [targetLockStripeCount]sync.Mutex
+	volumeLocks [targetLockStripeCount]sync.Mutex
 }
 
 const targetLockStripeCount = 256
@@ -104,13 +105,17 @@ func (n *nodeService) lockMount(mntPath, clusterID string) func() {
 	return mu.Unlock
 }
 
-func targetLockStripe(targetPath string) int {
+func lockStripe(key string) int {
 	hash := uint32(2166136261)
-	for i := 0; i < len(targetPath); i++ {
-		hash ^= uint32(targetPath[i])
+	for i := 0; i < len(key); i++ {
+		hash ^= uint32(key[i])
 		hash *= 16777619
 	}
 	return int(hash % targetLockStripeCount)
+}
+
+func targetLockStripe(targetPath string) int {
+	return lockStripe(targetPath)
 }
 
 func (n *nodeService) lockTarget(targetPath string) func() {
@@ -118,6 +123,16 @@ func (n *nodeService) lockTarget(targetPath string) func() {
 	// retain every path ever published. Fixed stripes bound memory and still
 	// serialize operations on the same target.
 	mu := &n.targetLocks[targetLockStripe(targetPath)]
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (n *nodeService) lockVolume(volumeID string) func() {
+	// Stage and Unstage discovery must be serialized per volume from request
+	// entry, including the first Stage ownership persistence window, so an
+	// Unstage arriving during that write waits instead of acknowledging
+	// cleanup before Stage commits and starts its daemon.
+	mu := &n.volumeLocks[lockStripe(volumeID)]
 	mu.Lock()
 	return mu.Unlock
 }
@@ -332,6 +347,9 @@ func (n *nodeService) NodeStageVolume(ctx context.Context, request *csi.NodeStag
 		return nil, status.Error(codes.InvalidArgument, "Volume ID not provided")
 	}
 
+	volumeUnlock := n.lockVolume(volumeID)
+	defer volumeUnlock()
+
 	// Get VolumeContext and PublishContext
 	volumeContext := request.GetVolumeContext()
 	if volumeContext == nil {
@@ -429,6 +447,9 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 		klog.Errorf("RequestID: %s, Volume ID not provided in NodeUnstageVolume request", requestID)
 		return nil, status.Error(codes.InvalidArgument, "Volume ID not provided")
 	}
+
+	volumeUnlock := n.lockVolume(volumeID)
+	defer volumeUnlock()
 
 	// Locate this volume's mount precisely before consulting the handle format.
 	// Static PVs use opaque handles, and a registered stage/publish reference is
@@ -830,6 +851,7 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		klog.Infof("RequestID: %s, Bind mounting %s to %s", requestID, hostSubPath, targetPath)
 		if err := n.bindMountPath(ctx, hostSubPath, targetPath, readOnly); err != nil {
 			klog.Errorf("RequestID: %s, %v", requestID, err)
+			n.rollbackTargetPath(requestID, targetPath)
 			return nil, status.Errorf(codes.Unavailable, "Failed to bind mount: %v", err)
 		}
 		klog.Infof("RequestID: %s, Bound %s at %s (readOnly=%v)", requestID, hostSubPath, targetPath, readOnly)

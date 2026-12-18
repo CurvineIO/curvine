@@ -160,7 +160,7 @@ func TestProbeMountRootSingleFlightAndTimeout(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs <- fm.probeMountRoot("/mnt/probe")
+			errs <- fm.probeMountRoot("/mnt/probe", 1)
 		}()
 	}
 	wg.Wait()
@@ -188,7 +188,7 @@ func TestProbeMountRootSingleFlightAndTimeout(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if err := fm.probeMountRoot("/mnt/probe"); err != nil {
+	if err := fm.probeMountRoot("/mnt/probe", 1); err != nil {
 		t.Fatalf("probe after release: %v", err)
 	}
 	if got := atomic.LoadInt32(&calls); got != 2 {
