@@ -19,7 +19,7 @@
     "lucide-react": "^1.92.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "react-router-dom": "^6.28.1",
+    "react-router-dom": "^7.18.7",
     "tailwind-merge": "^2.6.0"
   },
   "devDependencies": {
