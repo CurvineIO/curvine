@@ -4274,4 +4274,46 @@ mod test {
             std::fs::remove_dir_all(&dir).ok();
         });
     }
+
+    /// A mode-only SETATTR on a file with no explicit time override must not
+    /// fabricate one: it still takes the backend status and leaves no override
+    /// behind for later refreshes.
+    #[test]
+    fn mode_only_setattr_without_override_takes_backend_status() {
+        use curvine_model::SetAttrOpts;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let backend_mtime = 1_600_000_000_000i64;
+            let (dir, state, ino) = ufs_mount_with_file(rt.clone(), "nooverride", backend_mtime);
+
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mode: Some(0o640),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(returned.mtime, backend_mtime);
+            let cached = state.get_cached_status(ino, None, false).unwrap();
+            assert!(cached.is_some(), "the refreshed status stays cached");
+            assert!(
+                state
+                    .dir_read()
+                    .get_inode(ino, None)
+                    .unwrap()
+                    .time_override
+                    .is_none(),
+                "mode-only setattr must not create a time override"
+            );
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(stat.mtime, backend_mtime);
+
+            std::fs::remove_dir_all(&dir).ok();
+        });
+    }
 }
