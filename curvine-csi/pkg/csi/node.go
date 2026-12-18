@@ -52,6 +52,7 @@ type nodeService struct {
 	lazyUnmount    func(string) error
 	// targetBindMatchesFn overrides detection of an already-published target.
 	targetBindMatchesFn func(targetPath, mntPath, expectedRoot string, readOnly bool) (bool, error)
+	beforeTargetLockFn  func(targetPath string)
 	statPathFn          func(string) (os.FileInfo, error)
 	mkdirAllFn          func(string, os.FileMode) error
 	bindMountFn         func(context.Context, string, string, bool) error
@@ -743,8 +744,24 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	// without holding the shared-mount lifecycle lock. A superseded publish
 	// must finish rolling back its own bind before a newer publish can bind
 	// the same target, otherwise the stale rollback unmounts the new mount.
+	if n.beforeTargetLockFn != nil {
+		n.beforeTargetLockFn(targetPath)
+	}
 	targetUnlock := n.lockTarget(targetPath)
 	defer targetUnlock()
+
+	if err := publishContextError(ctx, requestID, "target lock acquisition"); err != nil {
+		return nil, err
+	}
+	// Re-check generation after waiting for the target lock: a restage and a
+	// newer Publish may have completed while this request was queued. Do not
+	// inspect or tear down the target on behalf of a superseded request.
+	if unlock, err := n.lockMountEpoch(ctx, mntPath, clusterID, epoch); err != nil {
+		klog.Warningf("RequestID: %s, Aborting publish before touching target because the mount was superseded: %v", requestID, err)
+		return nil, err
+	} else {
+		unlock()
+	}
 
 	readOnly := IsReadOnlyRequest(request)
 	expectedTargetRoot := "/"
