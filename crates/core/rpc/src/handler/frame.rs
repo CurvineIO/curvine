@@ -34,6 +34,12 @@ pub trait Frame {
 
     fn receive(&mut self) -> impl Future<Output = IOResult<Message>>;
 
+    /// Consume the next frame only if it is fully buffered, has no payload or
+    /// header, and matches the first frame's operation, status and request ID.
+    fn take_buffered_match(&mut self, _first: &Message) -> Option<Message> {
+        None
+    }
+
     /// True only when a cancelled receive consumed no bytes of an unfinished
     /// frame. Stream handlers may retry an idle timeout, but must terminate on
     /// a partial-frame timeout. Unknown implementations default to not idle.

@@ -1,0 +1,13 @@
+diff --git a/crates/adapters/curvine-storage-local/src/uring.rs b/crates/adapters/curvine-storage-local/src/uring.rs
+index c99b9a63..b9b3b17b 100644
+--- a/crates/adapters/curvine-storage-local/src/uring.rs
++++ b/crates/adapters/curvine-storage-local/src/uring.rs
+@@ -615,7 +615,7 @@ fn build_runtime(cooperative: bool) -> io::Result<Runtime> {
+         // as it returns to userspace, and expose pending work to Compio.
+         driver
+             .single_issuer(true)
+-            .coop_taskrun(true)
++            .defer_taskrun(true)
+             .taskrun_flag(true);
+     }
+     Runtime::builder().with_proactor(driver).build()

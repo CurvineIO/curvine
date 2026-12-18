@@ -1,0 +1,30 @@
+{
+  "binary_sha256": {
+    "curvine-server": "9e2a8500e9a2be45cd3da0c2f884cc043de16c090b9a134a116d50ae01038f2d",
+    "curvine-cli": "6483d1be876ea71ba2ca114fd509aaa0666372ec0699e5bd86633c81dacc786d",
+    "curvine-fuse": "e68e66e240719271dce6cd27e3834f27b9cdb9c30c094d37edbc63ffe2f5b027"
+  },
+  "kernel": "7.0.0-38-generic",
+  "cpu_set": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+  ],
+  "pairs": 6,
+  "seconds": 20,
+  "cells": [
+    "client-4-read-64",
+    "client-128-read-64",
+    "fuse-4-read-64",
+    "client-128-write-1"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "pair": 5,
+  "cell": "client-128-read-64",
+  "failed_arm": "LocalFile",
+  "phase": "untimed prefill",
+  "previous_watchdog_seconds": 90,
+  "recovery_watchdog_seconds": 300,
+  "timed_seconds": 20,
+  "prefill_threads": 8,
+  "excluded": "One completed io_uring arm without its matched LocalFile arm. Both arms were replayed."
+}
