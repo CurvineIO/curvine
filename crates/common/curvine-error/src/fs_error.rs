@@ -77,6 +77,7 @@ pub enum ErrorKind {
     Encode = 38,
     Decode = 39,
     CrossDevice = 40,
+    NameTooLong = 41,
 
     #[num_enum(default)]
     Common = 10000,
@@ -160,6 +161,10 @@ pub enum FsError {
     // The path is incorrect.
     #[error("{0}")]
     InvalidPath(ErrorImpl<StringError>),
+
+    // The path or one of its names exceeds a filesystem limit (ENAMETOOLONG).
+    #[error("{0}")]
+    NameTooLong(ErrorImpl<StringError>),
 
     // Invalid operation argument (POSIX EINVAL), distinct from InvalidPath.
     #[error("{0}")]
@@ -371,6 +376,17 @@ impl FsError {
         Self::InvalidFileSize(ErrorImpl::with_source(msg.into()))
     }
 
+    // A block length above u32::MAX is a different constraint than the file
+    // size limit, so the message must name it or clients chase the wrong cap.
+    pub fn block_too_large(len: i64) -> Self {
+        let msg = format!(
+            "block length {} exceeds maximum supported block length {}",
+            len,
+            u32::MAX
+        );
+        Self::InvalidFileSize(ErrorImpl::with_source(msg.into()))
+    }
+
     pub fn parent_not_dir(path: impl AsRef<str>) -> Self {
         let msg = format!("{} is not a directory", path.as_ref());
         Self::ParentNotDir(ErrorImpl::with_source(msg.into()))
@@ -398,6 +414,10 @@ impl FsError {
     pub fn invalid_path(path: impl AsRef<str>, ext_msg: impl AsRef<str>) -> Self {
         let msg = format!("Path {} is invalid, {}", path.as_ref(), ext_msg.as_ref());
         Self::InvalidPath(ErrorImpl::with_source(msg.into()))
+    }
+
+    pub fn name_too_long(msg: impl Into<String>) -> Self {
+        Self::NameTooLong(ErrorImpl::with_source(msg.into().into()))
     }
 
     /// Invalid operation argument (maps to POSIX EINVAL).
@@ -484,6 +504,7 @@ impl FsError {
             FsError::BlockNotFound(_) => ErrorKind::BlockNotFound,
             FsError::Lease(_) => ErrorKind::Lease,
             FsError::InvalidPath(_) => ErrorKind::InvalidPath,
+            FsError::NameTooLong(_) => ErrorKind::NameTooLong,
             FsError::InvalidArgument(_) => ErrorKind::InvalidArgument,
             FsError::DiskOutOfSpace(_) => ErrorKind::DiskOutOfSpace,
             FsError::InProgress(_) => ErrorKind::InProgress,
@@ -636,6 +657,7 @@ impl ErrorExt for FsError {
             FsError::BlockNotFound(e) => FsError::BlockNotFound(e.ctx(ctx)),
             FsError::Lease(e) => FsError::Lease(e.ctx(ctx)),
             FsError::InvalidPath(e) => FsError::InvalidPath(e.ctx(ctx)),
+            FsError::NameTooLong(e) => FsError::NameTooLong(e.ctx(ctx)),
             FsError::InvalidArgument(e) => FsError::InvalidArgument(e.ctx(ctx)),
             FsError::DiskOutOfSpace(e) => FsError::DiskOutOfSpace(e.ctx(ctx)),
             FsError::InProgress(e) => FsError::InProgress(e.ctx(ctx)),
@@ -682,6 +704,7 @@ impl ErrorExt for FsError {
             FsError::BlockNotFound(e) => e.encode(ErrorKind::BlockNotFound),
             FsError::Lease(e) => e.encode(ErrorKind::Lease),
             FsError::InvalidPath(e) => e.encode(ErrorKind::InvalidPath),
+            FsError::NameTooLong(e) => e.encode(ErrorKind::NameTooLong),
             FsError::InvalidArgument(e) => e.encode(ErrorKind::InvalidArgument),
             FsError::DiskOutOfSpace(e) => e.encode(ErrorKind::DiskOutOfSpace),
             FsError::InProgress(e) => e.encode(ErrorKind::InProgress),
@@ -731,6 +754,7 @@ impl ErrorExt for FsError {
             ErrorKind::BlockNotFound => FsError::BlockNotFound(de.into_string()),
             ErrorKind::Lease => FsError::Lease(de.into_string()),
             ErrorKind::InvalidPath => FsError::InvalidPath(de.into_string()),
+            ErrorKind::NameTooLong => FsError::NameTooLong(de.into_string()),
             ErrorKind::InvalidArgument => FsError::InvalidArgument(de.into_string()),
             ErrorKind::DiskOutOfSpace => FsError::DiskOutOfSpace(de.into_string()),
             ErrorKind::InProgress => FsError::InProgress(de.into_string()),
@@ -768,6 +792,15 @@ mod tests {
     use super::ErrorKind;
     use crate::FsError;
     use curvine_core_error::{ErrorExt, ErrorImpl};
+
+    #[test]
+    fn name_too_long_round_trip() {
+        assert_eq!(ErrorKind::NameTooLong as i32, 41);
+        let error = FsError::name_too_long("path is too long").ctx("mkdir");
+        let decoded = FsError::decode(error.encode());
+        assert!(matches!(decoded, FsError::NameTooLong(_)));
+        assert!(decoded.to_string().contains("path is too long"));
+    }
 
     #[test]
     pub fn error_test() {

@@ -7,7 +7,7 @@ import { TransferStateBadge } from '@/components/transfer-state-badge'
 import { api } from '@/lib/api'
 import { useAutoRefreshEffect } from '@/lib/auto-refresh'
 import { formatBytes, formatTimestamp } from '@/lib/format'
-import { canCancel, canRetry, isTerminalState, progressPercent } from '@/lib/transfer'
+import { canCancel, canRetry, isTerminalState, progressPercent, skippedProgressLabel } from '@/lib/transfer'
 import type {
   TransferJob,
   TransferTask,
@@ -134,7 +134,8 @@ function TransferDetailPage({ jobId }: { jobId: string }) {
     )
   }
 
-  const percent = progressPercent(job.progress)
+  const percent = progressPercent(job.progress, job.state)
+  const skipped = job.progress.total_files === 0 ? skippedProgressLabel(job) : null
 
   return (
     <div className="space-y-4">
@@ -195,7 +196,9 @@ function TransferDetailPage({ jobId }: { jobId: string }) {
           <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs text-muted-foreground">
             <span className="uppercase tracking-widest">Progress</span>
             <span>
-              {formatBytes(job.progress.loaded_size)} / {formatBytes(job.progress.total_size)} ({percent}%)
+              {skipped
+                ? `${skipped} · ${percent}%`
+                : `${formatBytes(job.progress.loaded_size)} / ${formatBytes(job.progress.total_size)} (${percent}%)`}
             </span>
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-border">

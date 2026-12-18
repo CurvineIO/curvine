@@ -127,6 +127,13 @@ fn saturated_class_does_not_block_other_class() {
                     .unwrap()
                     .accepted
             );
+            // A lease probe can distinguish an accepted, zero-byte task from a
+            // missing attempt even while its class execution permit is occupied.
+            let (queued, _) = manager
+                .query_transfer_task("job", "network-waiting", 1, 1, "session")
+                .expect("accepted queued task must be queryable");
+            assert_eq!(queued.state, WorkerTaskState::Loading);
+            assert_eq!(queued.loaded_size, 0);
             // A retry of the same attempt is still acknowledged at capacity.
             assert!(
                 submit(TransferKind::Load, "network-running", 1)

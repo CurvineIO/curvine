@@ -55,5 +55,4 @@ curvine-io = { workspace = true }
 curvine-metrics = { workspace = true }
 curvine-model = { workspace = true }
 curvine-runtime = { workspace = true }
-curvine-sys = { workspace = true }
 curvine-client = { workspace = true, features = ["unified", "opendal-s3"] }

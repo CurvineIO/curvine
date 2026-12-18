@@ -79,7 +79,7 @@ impl CurvineFileSystem {
         info!(
             "Create new filesystem, version: {}, masters: {}, threads: {}-{}, \
             buffer(rw): {}-{}, conn timeout(ms): {}-{}, rpc timeout(ms): {}-{}, data timeout(ms): {}",
-            curvine_sys::version::VERSION,
+            curvine_sys::version::full_version(),
             fs.conf().masters_string(),
             rt.io_threads(),
             rt.worker_threads(),
