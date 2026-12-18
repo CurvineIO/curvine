@@ -228,7 +228,7 @@ impl MountCache {
 
     /// Test-only: publish a mount without a master round-trip and mark the
     /// cache as populated so `get_mount` uses it.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn insert_mount_for_test(&self, info: MountInfo) -> CommonResult<()> {
         self.mounts.write().unwrap().insert(info)?;
         self.last_update.set(LocalTime::mills());

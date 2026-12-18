@@ -25,7 +25,7 @@
 
 use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path, Reader, Writer};
-use curvine_model::FileAllocOpts;
+use curvine_model::{FileAllocOpts, OpenFlags};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_ufs_api::OpendalConf;
 use curvine_ufs_opendal::OpendalFileSystem;
@@ -169,6 +169,32 @@ fn create_on_blackholed_endpoint_times_out() {
             .await
             .err()
             .expect("a blackholed create must not succeed");
+        assert_bounded_timeout(start, err);
+    });
+}
+
+/// A handle that never writes defers its `O_CREAT` probe to `complete()`, which
+/// RELEASE calls while it holds the per-path lock. The probe must reach a
+/// terminal state inside `opendal.operation_timeout` like every sibling call.
+#[test]
+fn deferred_create_probe_on_blackholed_endpoint_times_out() {
+    let fs = blackholed_fs();
+    let path = Path::new("s3://bucket/object.bin").unwrap();
+    let rt = AsyncRuntime::single();
+
+    rt.block_on(async move {
+        let mut writer = fs
+            .open_for_write(&path, OpenFlags::new_write_only().set_create(true))
+            .await
+            .expect("an open for write must not touch the endpoint");
+        let start = Instant::now();
+        // The outer bound turns a missing deadline into a fast failure instead
+        // of a test that waits for the inner layers (60 s times the retries).
+        let err = match tokio::time::timeout(PATIENCE, writer.complete()).await {
+            Ok(Ok(())) => panic!("a blackholed create probe must not succeed"),
+            Ok(Err(err)) => err,
+            Err(_) => panic!("the deferred create probe stayed started past {PATIENCE:?}"),
+        };
         assert_bounded_timeout(start, err);
     });
 }

@@ -50,6 +50,15 @@ struct QueuedWriteTask {
     queue_guard: Option<ActiveGuard>,
 }
 
+/// What a writer knows about the file when the handle closes.
+#[derive(Clone, Copy, Debug)]
+pub struct WriterProgress {
+    pub len: i64,
+    pub mtime: i64,
+    /// True when this open wrote at least one byte.
+    pub wrote: bool,
+}
+
 pub struct FuseWriter {
     path: Path,
     sender: AsyncSender<QueuedWriteTask>,
@@ -93,9 +102,16 @@ impl FuseWriter {
         let len1 = len.clone();
         let mtime1 = mtime.clone();
         rt.spawn(async move {
-            let res =
-                Self::writer_future(writer, receiver, len1, mtime1, path_type, metrics_enabled)
-                    .await;
+            let res = Self::writer_future(
+                writer,
+                receiver,
+                len1,
+                mtime1,
+                path_type,
+                is_ufs,
+                metrics_enabled,
+            )
+            .await;
             match res {
                 Ok(_) => (),
 
@@ -301,6 +317,7 @@ impl FuseWriter {
         file_len: Arc<AtomicLong>,
         file_mtime: Arc<AtomicLong>,
         path_type: &'static str,
+        is_ufs: bool,
         metrics_enabled: bool,
     ) -> FsResult<()> {
         let mut completed = false;
@@ -312,6 +329,7 @@ impl FuseWriter {
             &file_len,
             &file_mtime,
             path_type,
+            is_ufs,
             metrics_enabled,
             &mut completed,
             &mut preserve_on_exit,
@@ -351,6 +369,7 @@ impl FuseWriter {
         file_len: &AtomicLong,
         file_mtime: &AtomicLong,
         path_type: &'static str,
+        is_ufs: bool,
         metrics_enabled: bool,
         completed: &mut bool,
         preserve_on_exit: &mut bool,
@@ -395,8 +414,16 @@ impl FuseWriter {
                     }
 
                     if res.is_ok() {
-                        let cur_len = file_len.get();
-                        file_len.set(cur_len.max(write_end));
+                        if is_ufs {
+                            // An object store has no in-place update: this write
+                            // replaced the whole object, so the file's length is
+                            // exactly the end of this write, even when the object
+                            // held more bytes before.
+                            file_len.set(write_end);
+                        } else {
+                            let cur_len = file_len.get();
+                            file_len.set(cur_len.max(write_end));
+                        }
                         file_mtime.set(LocalTime::mills() as i64);
                         pending_mtime = None;
                     }
@@ -625,6 +652,7 @@ mod tests {
             Arc::new(AtomicLong::new(0)),
             "test",
             false,
+            false,
         )
         .await
         .unwrap();
@@ -655,6 +683,7 @@ mod tests {
             Arc::new(AtomicLong::new(0)),
             Arc::new(AtomicLong::new(0)),
             "test",
+            false,
             false,
         )
         .await
@@ -698,6 +727,7 @@ mod tests {
             Arc::new(AtomicLong::new(0)),
             file_mtime.clone(),
             "test",
+            false,
             false,
         )
         .await
@@ -749,6 +779,7 @@ mod tests {
             Arc::new(AtomicLong::new(0)),
             "test",
             false,
+            false,
         )
         .await
         .unwrap();
@@ -798,6 +829,7 @@ mod tests {
             file_len.clone(),
             file_mtime.clone(),
             "test",
+            false,
             false,
         )
         .await
@@ -850,6 +882,7 @@ mod tests {
             file_mtime.clone(),
             "test",
             false,
+            false,
         )
         .await
         .unwrap();
@@ -899,6 +932,7 @@ mod tests {
             file_mtime.clone(),
             "test",
             false,
+            false,
         )
         .await
         .unwrap();
@@ -931,6 +965,7 @@ mod tests {
             Arc::new(AtomicLong::new(0)),
             Arc::new(AtomicLong::new(0)),
             "test",
+            false,
             false,
         )
         .await
@@ -971,6 +1006,7 @@ mod tests {
             file_len.clone(),
             file_mtime.clone(),
             "test",
+            false,
             false,
         )
         .await
@@ -1018,6 +1054,7 @@ mod tests {
             file_mtime.clone(),
             "test",
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1063,6 +1100,7 @@ mod tests {
             file_mtime.clone(),
             "test",
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1106,6 +1144,7 @@ mod tests {
             Arc::new(AtomicLong::new(0)),
             "test",
             false,
+            false,
         )
         .await
         .unwrap();
@@ -1142,6 +1181,7 @@ mod tests {
             Arc::new(AtomicLong::new(0)),
             Arc::new(AtomicLong::new(0)),
             "test",
+            false,
             false,
         )
         .await

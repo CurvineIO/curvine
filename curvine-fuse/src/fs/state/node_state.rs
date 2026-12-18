@@ -43,12 +43,16 @@ use curvine_runtime::sync::{AsyncMutex, AsyncSharedMap, AtomicCounter, RwLockHas
 use futures::stream::{self, StreamExt};
 use log::{debug, error, info, warn};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 struct ProbeSnapshot {
     child: Option<u64>,
     nlink: Option<u32>,
+    /// Cached-status generation observed when the query started. A resolved
+    /// status is only stored when no fresher update landed meanwhile (#2881).
+    status_seq: u64,
 }
 
 enum StatProbe {
@@ -179,6 +183,33 @@ impl NodeState {
         let dir = self.dir_read();
         if let Some(inode) = dir.get_inode(ino, name) {
             inode.apply_time_floor(status);
+        }
+    }
+
+    /// Overlay the inode's still-valid explicit time override onto a status
+    /// resolved from the backend.
+    ///
+    /// This is the single source of truth for a UFS mount's local mtime/atime:
+    /// the override outlives a cache invalidation (for example RELEASE of an
+    /// unwritten write handle) until its metadata cache TTL expires.
+    fn apply_time_override(&self, ino: u64, name: Option<&str>, status: &mut FileStatus) {
+        let now = LocalTime::mills();
+        let dir = self.dir_read();
+        if let Some(inode) = dir.get_inode(ino, name) {
+            inode.apply_time_override(status, now);
+        }
+    }
+
+    /// Record explicit times from a backend-ignored setattr on the inode.
+    fn record_time_override(&self, ino: u64, opts: &SetAttrOpts) {
+        if opts.mtime.is_none() && opts.atime.is_none() {
+            return;
+        }
+        let now = LocalTime::mills();
+        let ttl = self.meta_cache_ttl;
+        let mut dir = self.dir_write();
+        if let Some(inode) = dir.get_inode_mut(ino, None) {
+            inode.set_time_override(opts.mtime, opts.atime, now, ttl);
         }
     }
 
@@ -754,9 +785,13 @@ impl NodeState {
         &self,
         ino: u64,
         fh: u64,
-    ) -> FuseResult<(Arc<FileHandle>, FuseResult<()>)> {
+    ) -> FuseResult<(Arc<FileHandle>, FuseResult<()>, Option<(i64, i64)>)> {
         // Find the handle without removing it yet.
         let handle = self.find_handle(ino, fh)?;
+        // A duplicated descriptor only flushes; the object is committed by the
+        // last RELEASE, and only that one may publish a final length.
+        let last_ref = Arc::new(AtomicBool::new(false));
+        let last_flag = last_ref.clone();
 
         let FileHandle::Backend(backend) = handle.as_ref();
         let reader_result = backend.complete_reader().await;
@@ -766,6 +801,7 @@ impl NodeState {
             let (_, cleanup_result) = self
                 .writers
                 .release_with_cleanup(handle.ino(), move |last| async move {
+                    last_flag.store(last, Ordering::Relaxed);
                     if last {
                         cleanup_handle.complete(None).await
                     } else {
@@ -776,6 +812,40 @@ impl NodeState {
             cleanup_result
         } else {
             Ok(())
+        };
+
+        // The open deferred its object work to the writer, so a failure now is
+        // the only report there is: RELEASE errors do not reach close(2).
+        if handle.has_writer() {
+            if let Err(e) = &writer_result {
+                warn!(
+                    "failed to complete the writer for ino={} at release: {}",
+                    ino, e
+                );
+            }
+        }
+
+        // The writer's counters are read after the close ran, so they include
+        // everything this open sent.
+        //
+        // Only an object-store writer publishes its length: a native mount
+        // keeps the master's status authoritative, and the mtime recorded here
+        // comes from the client clock rather than the master.
+        //
+        // A length is only authoritative when this open wrote bytes: a writer
+        // opened on existing content (no O_TRUNC) starts at 0 and replaces the
+        // object on its first write, so with no write the object keeps its old
+        // length. Publishing 0 there would hide an intact file for the whole
+        // metadata TTL; leaving the inode invalid makes the next stat read the
+        // backend instead.
+        let written = match (&writer_result, last_ref.load(Ordering::Relaxed)) {
+            (Ok(()), true) if handle.writer_is_ufs() => {
+                handle.writer_progress().filter(|p| p.wrote).and_then(|p| {
+                    self.commit_written_len(ino, p.len, p.mtime)
+                        .then_some((p.len, p.mtime))
+                })
+            }
+            _ => None,
         };
 
         // RELEASE is not retried and a read-only handle has no pending data:
@@ -791,11 +861,25 @@ impl NodeState {
             }
             reader_result => reader_result.and(writer_result),
         };
-
         // RELEASE is not retried; remove the handle regardless of close result.
         let _ = self.remove_handle(ino, fh);
 
-        Ok((handle, release_result))
+        Ok((handle, release_result, written))
+    }
+
+    /// Cache the length and mtime a writer committed at close.
+    ///
+    /// Returns false when the inode is no longer cached, in which case the next
+    /// stat falls back to the backend.
+    pub fn commit_written_len(&self, ino: u64, len: i64, mtime: i64) -> bool {
+        let mut dir = self.dir_write();
+        match dir.get_inode_mut(ino, None) {
+            Some(inode) if !inode.status.is_dir => {
+                inode.commit_written_len(len, mtime);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn has_open_handles(&self, ino: u64) -> bool {
@@ -1250,7 +1334,14 @@ impl NodeState {
             dir.get_path_name(ino, name)?
         };
 
-        let status = self.fs.get_status(&path).await?;
+        let mut status = match self.fs.get_status(&path).await {
+            Ok(status) => status,
+            Err(e) => match self.pending_child_status(ino, name) {
+                Some(status) if matches!(e, FsError::FileNotFound(_)) => status,
+                _ => return Err(e.into()),
+            },
+        };
+        self.apply_time_override(ino, Some(name), &mut status);
         // Real FUSE Lookup path: record `node_cache_total{operation=lookup}` via the
         // existing `do_lookup_recorded` hit/miss machinery (is_real_lookup=true).
         let attr = self.do_lookup_recorded(ino, name, &status, true, self.conf.metrics_enabled)?;
@@ -1266,8 +1357,17 @@ impl NodeState {
         };
 
         attr.size = attr.size.max(writer.len() as u64);
+        let mtime = writer.mtime();
+        if writer.write_ver() == 0 || mtime == 0 {
+            // No accepted write yet, so the writer still carries its open-time
+            // status: on an object-store mount that is a placeholder with mtime
+            // 0, and a write that is still queued (or that failed) has not moved
+            // it. The inode's status owns the times until a write lands, or a
+            // stat of an open-but-unwritten file reports 1970.
+            return;
+        }
 
-        (attr.mtime, attr.mtimensec) = FuseUtils::millis_to_fuse_timestamp(writer.mtime());
+        (attr.mtime, attr.mtimensec) = FuseUtils::millis_to_fuse_timestamp(mtime);
         if FuseUtils::fuse_timestamp_is_later(
             (attr.mtime, attr.mtimensec),
             (attr.ctime, attr.ctimensec),
@@ -1291,6 +1391,34 @@ impl NodeState {
         }
 
         None
+    }
+
+    /// Status to report when the backend cannot see a file this client is still
+    /// creating.
+    ///
+    /// A deferred create publishes the object at close, so while the handle is
+    /// open the name does not exist in the object store at all. A GETATTR or an
+    /// `fchmod`/`futimens` on a fresh descriptor must still succeed (rsync -a,
+    /// cp -p and tar all do this), so answer from the dcache inode instead.
+    async fn pending_create_status(&self, ino: u64, err: &FsError) -> Option<FileStatus> {
+        if !matches!(err, FsError::FileNotFound(_)) {
+            return None;
+        }
+        // Either the writer is still open (nothing published yet) or it just
+        // committed and RELEASE has not finished publishing the object. Both are
+        // this mount's own knowledge of a file the backend cannot see yet.
+        let has_writer = self.find_writer(ino).await.is_some();
+        let dir = self.dir_read();
+        let inode = dir.get_inode(ino, None)?;
+        (has_writer || inode.published_pending).then(|| inode.clone_status())
+    }
+
+    /// Whether the child inode exists only in this mount's cache because its
+    /// object has not been published yet.
+    fn pending_child_status(&self, parent: u64, name: &str) -> Option<FileStatus> {
+        let dir = self.dir_read();
+        let inode = dir.get_inode(parent, Some(name))?;
+        inode.published_pending.then(|| inode.clone_status())
     }
 
     fn unlinked_status(&self, ino: u64) -> Option<FileStatus> {
@@ -1320,10 +1448,16 @@ impl NodeState {
                 None
             };
             let child = dir.get_ino(ino, name);
-            let nlink = dir.get_inode(ino, name).map(|inode| inode.nlink);
+            let inode = dir.get_inode(ino, name);
+            let nlink = inode.map(|inode| inode.nlink);
+            let status_seq = inode.map(|inode| inode.status_seq).unwrap_or(0);
             (
                 cached.ok_or_else(|| dir.get_path_common(ino, name)),
-                ProbeSnapshot { child, nlink },
+                ProbeSnapshot {
+                    child,
+                    nlink,
+                    status_seq,
+                },
             )
         };
 
@@ -1348,8 +1482,15 @@ impl NodeState {
             StatProbe::Hit(status) => return Ok(status),
             StatProbe::Miss { path, snapshot } => (path, snapshot),
         };
-        let mut status = self.fs.get_status(&path).await?;
+        let mut status = match self.fs.get_status(&path).await {
+            Ok(status) => status,
+            Err(e) => match self.pending_create_status(ino, &e).await {
+                Some(status) => status,
+                None => return Err(e.into()),
+            },
+        };
         self.apply_time_floor(ino, name, &mut status);
+        self.apply_time_override(ino, name, &mut status);
 
         self.cache_resolved_status(ino, name, &status, snapshot);
 
@@ -1377,6 +1518,9 @@ impl NodeState {
                 if let Some(status) = self.unlinked_status(ino) {
                     return Ok(status);
                 }
+                if let Some(status) = self.pending_create_status(ino, &e).await {
+                    return Ok(status);
+                }
                 return Err(e.into());
             }
         };
@@ -1384,6 +1528,7 @@ impl NodeState {
             return Ok(status);
         }
         self.apply_time_floor(ino, None, &mut status);
+        self.apply_time_override(ino, None, &mut status);
         // No-op for non-root inodes; the root refresh is required because
         // fs_lookup serves `.`/`..` to the root inode without a cache gate.
         self.cache_resolved_status(ino, None, &status, snapshot);
@@ -1414,6 +1559,11 @@ impl NodeState {
                 return;
             };
             if inode.is_unlinked() || snapshot.nlink.is_some_and(|nlink| nlink != inode.nlink) {
+                return;
+            }
+            // A refresh that started before the writer committed its length
+            // carries the pre-close size; storing it would undo the commit.
+            if inode.status_seq != snapshot.status_seq {
                 return;
             }
             inode.update_status(status.clone());
@@ -1498,45 +1648,142 @@ impl NodeState {
             .await)
     }
 
+    /// Apply a setattr request the backend mount ignored.
+    ///
+    /// An object store has no mtime, so `fuse_set_attr` returns `None` for a UFS
+    /// mount and the resolved status carries the object's LastModified. Keeping
+    /// the caller's times on the dcache status is what makes `utimensat`,
+    /// `futimens`, `rsync -a`, `rclone` and `touch -m` see the requested time
+    /// until the metadata cache expires; a later refresh or remount reports the
+    /// object's LastModified again.
+    ///
+    /// A time the request did not mention keeps the inode's explicit override
+    /// (recorded by either a path-level or an fd-level setattr), or the cached
+    /// status value while it is valid, instead of the backend LastModified, so
+    /// a mode/uid/gid-only SETATTR (POSIX `chmod`/`chown`, and `rsync -a`'s
+    /// `chmod` right after `utimensat`) does not clobber an explicit local time
+    /// override. Once the override and metadata cache TTL have expired the
+    /// backend LastModified wins again.
+    fn apply_setattr_times(
+        status: &mut FileStatus,
+        opts: &SetAttrOpts,
+        cached: Option<(i64, i64)>,
+        overridden: Option<(Option<i64>, Option<i64>)>,
+    ) {
+        let (override_mtime, override_atime) = overridden.unwrap_or((None, None));
+        if let Some(mtime) = opts.mtime.or(override_mtime) {
+            status.mtime = mtime;
+        } else if let Some((mtime, _)) = cached {
+            status.mtime = mtime;
+        }
+        if let Some(atime) = opts.atime.or(override_atime) {
+            status.atime = atime;
+        } else if let Some((_, atime)) = cached {
+            status.atime = atime;
+        }
+    }
+
     pub async fn fs_set_attr(&self, ino: u64, opts: SetAttrOpts) -> FuseResult<FileStatus> {
         let mtime = opts.mtime;
         let explicit_mtime = mtime.is_some();
         let path = self.get_path_common(ino, None)?;
+        let now = LocalTime::mills();
+        let (cached_times, override_times) = {
+            let dir = self.dir_read();
+            let cached = dir
+                .get_valid_inode(ino, None, self.meta_cache_ttl)
+                .map(|i| (i.status.mtime, i.status.atime));
+            let overridden = dir
+                .get_inode(ino, None)
+                .and_then(|i| i.active_time_override(now))
+                .map(|o| (o.mtime, o.atime));
+            (cached, overridden)
+        };
+        let mut backend_ignored = false;
         let status = if let Some(mtime) = mtime {
             let fs = self.fs.clone();
             let writer_path = path.clone();
             let writer_opts = opts.clone();
+            // A deferred create has not published the object yet; keep the
+            // dcache status so `futimens` on a fresh descriptor does not see
+            // ENOENT.
+            let pending_status = self
+                .dir_read()
+                .get_inode(ino, None)
+                .map(|i| i.clone_status());
             match self
                 .writers
                 .with_resource_result(&ino, |writer| async move {
                     // Serialize with RELEASE cleanup. Otherwise complete can
                     // overwrite an mtime that a following utimensat just set.
-                    let status = match fs.fuse_set_attr(&writer_path, writer_opts).await? {
-                        Some(status) => status,
-                        None => fs.get_status(&writer_path).await?,
-                    };
+                    let (status, ignored) =
+                        match fs.fuse_set_attr(&writer_path, writer_opts).await? {
+                            Some(status) => (status, false),
+                            None => {
+                                let status = match fs.get_status(&writer_path).await {
+                                    Ok(status) => status,
+                                    Err(e) => match (
+                                        pending_status,
+                                        matches!(e, FsError::FileNotFound(_)),
+                                    ) {
+                                        (Some(status), true) => status,
+                                        _ => return Err(e.into()),
+                                    },
+                                };
+                                (status, true)
+                            }
+                        };
                     let receiver = writer.enqueue_mtime(mtime).await?;
-                    Ok::<_, FuseError>((status, writer, receiver))
+                    Ok::<_, FuseError>((status, ignored, writer, receiver))
                 })
                 .await?
             {
-                Some((status, writer, receiver)) => {
+                Some((mut status, ignored, writer, receiver)) => {
                     // Queue ordering is established while the writer entry is
                     // locked; wait for older backend IO after releasing it.
                     writer.wait_mtime(receiver).await?;
+                    if ignored {
+                        Self::apply_setattr_times(&mut status, &opts, cached_times, override_times);
+                        backend_ignored = true;
+                    }
                     status
                 }
-                None => match self.fs.fuse_set_attr(&path, opts).await? {
+                None => match self.fs.fuse_set_attr(&path, opts.clone()).await? {
                     Some(status) => status,
-                    None => self.fs.get_status(&path).await?,
+                    None => {
+                        let mut status = match self.fs.get_status(&path).await {
+                            Ok(status) => status,
+                            Err(e) => match self.pending_create_status(ino, &e).await {
+                                Some(status) => status,
+                                None => return Err(e.into()),
+                            },
+                        };
+                        Self::apply_setattr_times(&mut status, &opts, cached_times, override_times);
+                        backend_ignored = true;
+                        status
+                    }
                 },
             }
         } else {
-            match self.fs.fuse_set_attr(&path, opts).await? {
+            match self.fs.fuse_set_attr(&path, opts.clone()).await? {
                 Some(status) => status,
-                None => self.fs.get_status(&path).await?,
+                None => {
+                    let mut status = match self.fs.get_status(&path).await {
+                        Ok(status) => status,
+                        Err(e) => match self.pending_create_status(ino, &e).await {
+                            Some(status) => status,
+                            None => return Err(e.into()),
+                        },
+                    };
+                    Self::apply_setattr_times(&mut status, &opts, cached_times, override_times);
+                    backend_ignored = true;
+                    status
+                }
             }
         };
+        if backend_ignored {
+            self.record_time_override(ino, &opts);
+        }
         if explicit_mtime {
             // A caller-set mtime (including a deliberately past one) wins over
             // the deferred-namespace floor.
@@ -2090,6 +2337,7 @@ mod test {
             ProbeSnapshot {
                 child: Some(FUSE_ROOT_ID),
                 nlink: None,
+                status_seq: 0,
             },
         );
 
@@ -2192,6 +2440,7 @@ mod test {
             ProbeSnapshot {
                 child: Some(FUSE_ROOT_ID),
                 nlink: None,
+                status_seq: 0,
             },
         );
         assert_eq!(
@@ -2304,6 +2553,7 @@ mod test {
             ProbeSnapshot {
                 child: Some(ino),
                 nlink: Some(2),
+                status_seq: 0,
             },
         );
 
@@ -2357,6 +2607,7 @@ mod test {
             ProbeSnapshot {
                 child: Some(ino),
                 nlink: Some(2),
+                status_seq: 0,
             },
         );
         let dir = state.dir_read();
@@ -2379,6 +2630,7 @@ mod test {
             ProbeSnapshot {
                 child: Some(ino),
                 nlink: Some(1),
+                status_seq: 0,
             },
         );
         let dir = state.dir_read();
@@ -2406,6 +2658,7 @@ mod test {
         let snapshot = ProbeSnapshot {
             child: Some(probed),
             nlink: Some(1),
+            status_seq: 0,
         };
 
         let replacement = {
@@ -3034,6 +3287,57 @@ mod test {
         });
     }
 
+    /// A stat that read the backend before a writer committed must not land
+    /// afterwards and shrink the cached length back to the pre-close value
+    /// (#2881).
+    #[test]
+    fn stale_status_refresh_does_not_undo_a_writer_commit() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut conf = ClusterConf::default();
+            conf.fuse.enable_meta_cache = Some(true);
+            conf.fuse.metrics_enabled = false;
+            let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut dir = state.dir_write();
+                dir.lookup(
+                    FUSE_ROOT_ID,
+                    "written",
+                    FileStatus::with_name(7, "written".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino
+            };
+
+            // Snapshot taken by a stat that started while the file was empty.
+            let stale = ProbeSnapshot {
+                child: Some(ino),
+                nlink: None,
+                status_seq: 0,
+            };
+
+            // The writer commits its length while that stat is in flight.
+            assert!(state.commit_written_len(ino, 65_536, 1_000));
+
+            // The stale reply arrives last and must be dropped.
+            state.cache_resolved_status(
+                ino,
+                None,
+                &FileStatus {
+                    len: 0,
+                    ..Default::default()
+                },
+                stale,
+            );
+
+            let dir = state.dir_read();
+            assert_eq!(dir.get_inode(ino, None).unwrap().status.len, 65_536);
+        });
+    }
+
     #[test]
     fn fs_lookup_child_of_root_dotdot_returns_root_attr() {
         let rt = Arc::new(AsyncRuntime::single());
@@ -3146,7 +3450,7 @@ mod test {
                 .await
                 .unwrap();
 
-            let (_, first_result) = state.release_handle(1, handle.fh()).await.unwrap();
+            let (_, first_result, _) = state.release_handle(1, handle.fh()).await.unwrap();
             assert!(first_result.is_err());
             assert!(state.find_handle(1, handle.fh()).is_err());
             assert!(!state.has_open_handles(1));
@@ -3239,7 +3543,7 @@ mod test {
             let handle = state
                 .insert_handle_with_writer(1, Some(reader), None, FileStatus::default())
                 .await;
-            let (released, result) = state.release_handle(1, handle.fh()).await.unwrap();
+            let (released, result, _) = state.release_handle(1, handle.fh()).await.unwrap();
             assert!(result.is_ok());
             assert!(!released.has_writer());
             assert!(state.find_handle(1, handle.fh()).is_err());
@@ -3289,14 +3593,14 @@ mod test {
                 .await
                 .unwrap();
 
-            let (_, first_result) = state.release_handle(1, first_handle.fh()).await.unwrap();
+            let (_, first_result, _) = state.release_handle(1, first_handle.fh()).await.unwrap();
             assert!(first_result.is_err());
             assert!(state.find_handle(1, first_handle.fh()).is_err());
             assert!(state.find_handle(1, second_handle.fh()).is_ok());
             assert!(state.has_open_handles(1));
             assert!(state.find_writer(1).await.is_some());
 
-            let (_, second_result) = state.release_handle(1, second_handle.fh()).await.unwrap();
+            let (_, second_result, _) = state.release_handle(1, second_handle.fh()).await.unwrap();
             assert!(second_result.is_err());
             assert!(state.find_handle(1, second_handle.fh()).is_err());
             assert!(!state.has_open_handles(1));
@@ -3342,7 +3646,7 @@ mod test {
             let path = state.get_path(ino);
             assert!(path.is_err(), "precondition: dcache path unavailable");
 
-            let (handle, result) = state.release_handle(ino, handle.fh()).await.unwrap();
+            let (handle, result, _) = state.release_handle(ino, handle.fh()).await.unwrap();
             assert!(result.is_ok());
             assert!(!state.has_open_handles(ino));
             assert!(state.find_handle(ino, handle.fh()).is_err());
@@ -3381,11 +3685,193 @@ mod test {
                 .unwrap();
 
             assert!(handle.has_writer());
-            let (handle, result) = state.release_handle(ino, handle.fh()).await.unwrap();
+            let (handle, result, _) = state.release_handle(ino, handle.fh()).await.unwrap();
             assert!(result.is_ok(), "writer complete must succeed: {:?}", result);
             assert!(!state.has_open_handles(ino));
             assert!(state.find_writer(ino).await.is_none());
             assert!(state.find_handle(ino, handle.fh()).is_err());
+        });
+    }
+
+    /// A native mount keeps the master's status authoritative: RELEASE must not
+    /// publish the client-side length and mtime for a local writer.
+    #[test]
+    fn release_does_not_publish_a_native_writer_length() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut dir = state.dir_write();
+                dir.lookup(
+                    FUSE_ROOT_ID,
+                    "native.bin",
+                    FileStatus::with_name(302, "native.bin".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino
+            };
+
+            let full_path = Path::from_str("/dev/null").unwrap();
+            let local_writer = LocalWriter::new(&full_path, 1).unwrap();
+            let status = local_writer.status().clone();
+            let fuse_writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(local_writer),
+            ));
+            state
+                .writers
+                .insert::<FuseError>(ino, fuse_writer.clone())
+                .await
+                .unwrap();
+            let handle = state
+                .insert_handle_with_writer(ino, None, Some(fuse_writer.clone()), status)
+                .await;
+            fuse_writer
+                .write(0, Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+
+            let (_, result, written) = state.release_handle(ino, handle.fh()).await.unwrap();
+            assert!(result.is_ok(), "writer complete must succeed: {:?}", result);
+            assert!(
+                written.is_none(),
+                "a native mount must not publish the client-side length"
+            );
+            assert_eq!(
+                state
+                    .dir_read()
+                    .get_inode(ino, None)
+                    .expect("the inode stays cached")
+                    .status
+                    .len,
+                0,
+                "the dcache length must stay master-owned"
+            );
+        });
+    }
+
+    /// The object-store arm of RELEASE publishes the length the writer made
+    /// durable, which is what makes the first stat after close report the real
+    /// size (#2881). A flipped `writer_is_ufs()` gate, or a `wrote` that never
+    /// turns true, leaves the old length in place with every other test green.
+    #[test]
+    fn release_publishes_a_ufs_writer_length() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut dir = state.dir_write();
+                let mut status = FileStatus::with_name(303, "ufs.bin".to_string(), false);
+                status.len = 7;
+                dir.lookup(FUSE_ROOT_ID, "ufs.bin", status, true)
+                    .unwrap()
+                    .ino
+            };
+
+            let local_path = Utils::temp_file();
+            let path = Path::from_str(format!("file://{}", local_path)).unwrap();
+            let local_writer = LocalWriter::new(&path, 4096).unwrap();
+            let status = local_writer.status().clone();
+            let fuse_writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(local_writer),
+            ));
+            assert!(fuse_writer.is_ufs(), "a file:// path is an object store");
+            state
+                .writers
+                .insert::<FuseError>(ino, fuse_writer.clone())
+                .await
+                .unwrap();
+            let handle = state
+                .insert_handle_with_writer(ino, None, Some(fuse_writer.clone()), status)
+                .await;
+            fuse_writer
+                .write(0, Bytes::from_static(b"bytes"), None)
+                .await
+                .unwrap();
+
+            let (_, result, written) = state.release_handle(ino, handle.fh()).await.unwrap();
+            assert!(result.is_ok(), "writer complete must succeed: {:?}", result);
+            let (len, mtime) = written.expect("an object-store writer publishes its length");
+            assert_eq!(len, 5, "a UFS write replaces the whole object");
+
+            let dir = state.dir_read();
+            let inode = dir.get_inode(ino, None).expect("the inode stays cached");
+            assert_eq!(inode.status.len, 5, "the committed length wins");
+            assert!(inode.status.is_complete);
+            assert_eq!(inode.status.mtime, mtime);
+            assert!(
+                inode.published_pending,
+                "lookups stay cached until the object is published"
+            );
+            let _ = std::fs::remove_file(&local_path);
+        });
+    }
+
+    /// A stat of a file whose object-store writer has not written yet must report
+    /// the inode's size and mtime: the deferred writer still carries the
+    /// placeholder status (length 0, mtime 0), and applying its mtime would move
+    /// an open-but-unwritten file to 1970.
+    #[test]
+    fn getattr_ignores_an_unwritten_ufs_writer_times() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let local_path = Utils::temp_file();
+            let path = Path::from_str(format!("file://{}", local_path)).unwrap();
+            let local_writer = LocalWriter::new(&path, 4096).unwrap();
+            let fuse_writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(local_writer),
+            ));
+            let ino = 42;
+            state
+                .writers
+                .insert::<FuseError>(ino, fuse_writer.clone())
+                .await
+                .unwrap();
+
+            let mut inode_status = FileStatus::with_name(ino as i64, "f".to_string(), false);
+            inode_status.len = 7;
+            inode_status.mtime = 1_700_000_000_000;
+
+            let mut attr = crate::FuseUtils::status_to_attr(&state.conf, &inode_status).unwrap();
+            state.update_writer_len(&mut attr).await;
+            assert_eq!(attr.size, 7, "an unwritten open keeps the length");
+            assert_eq!(attr.mtime, 1_700_000_000, "and the mtime");
+
+            fuse_writer
+                .write(0, Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+            // The flush is queued behind the write, so the writer's counters have
+            // absorbed it when it returns.
+            fuse_writer.flush(None).await.unwrap();
+            let mut attr = crate::FuseUtils::status_to_attr(&state.conf, &inode_status).unwrap();
+            state.update_writer_len(&mut attr).await;
+            let written_mtime = fuse_writer.mtime();
+            assert!(written_mtime > inode_status.mtime);
+            assert_eq!(attr.mtime as i64, written_mtime / 1000);
+            let _ = std::fs::remove_file(&local_path);
         });
     }
 
@@ -3442,6 +3928,392 @@ mod test {
             assert!(state.find_writer(ino).await.is_none());
 
             let _ = std::fs::remove_file(&local_path);
+        });
+    }
+
+    /// Set up a file:// cache-mode mount with one existing 6-byte object.
+    fn ufs_mount_with_file(
+        rt: Arc<AsyncRuntime>,
+        tag: &str,
+        backend_mtime_ms: i64,
+    ) -> (std::path::PathBuf, NodeState, u64) {
+        use curvine_model::{AccessMode, MountInfo, WriteType};
+
+        let dir = std::env::temp_dir().join(format!(
+            "curvine-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ufs_file = dir.join("existing.bin");
+        std::fs::write(&ufs_file, b"abcdef").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ufs_file)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(backend_mtime_ms as u64),
+            )
+            .unwrap();
+
+        let mut conf = ClusterConf::default();
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        conf.client.master_addrs = vec![InetAddr::new("127.0.0.1", 1)];
+        conf.client.conn_timeout_ms = 100;
+        conf.client.rpc_timeout_ms = 100;
+        conf.client.conn_retry_max_duration_ms = 100;
+        conf.client.rpc_retry_max_duration_ms = 100;
+        let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
+        fs.insert_mount_for_test(MountInfo {
+            mount_id: 1,
+            cv_path: "/mnt".to_string(),
+            ufs_path: format!("file://{}", dir.display()),
+            write_type: WriteType::CacheMode,
+            access_mode: AccessMode::ReadWrite,
+            ..Default::default()
+        })
+        .unwrap();
+        let state = NodeState::new(fs).unwrap();
+
+        let ino = {
+            let mut dcache = state.dir_write();
+            let mut mnt_status = FileStatus::with_name(1, "mnt".to_string(), true);
+            mnt_status.mode = 0o755;
+            mnt_status.nlink = 2;
+            let mnt = dcache
+                .lookup(FUSE_ROOT_ID, "mnt", mnt_status, true)
+                .unwrap()
+                .ino;
+            let mut file_status = FileStatus::with_name(2, "existing.bin".to_string(), false);
+            file_status.len = 6;
+            file_status.mode = 0o644;
+            file_status.mtime = backend_mtime_ms;
+            dcache
+                .lookup(mnt, "existing.bin", file_status, true)
+                .unwrap()
+                .ino
+        };
+
+        (dir, state, ino)
+    }
+
+    /// Post-close `utimensat(path)` on an object-store mount must keep the
+    /// caller's mtime on the dcache status. The object store has no mtime and
+    /// `fuse_set_attr` ignores the request, so resolving the backend
+    /// LastModified used to replace the explicit time immediately.
+    #[test]
+    fn post_close_explicit_mtime_is_kept_on_the_dcache_status() {
+        use curvine_model::SetAttrOpts;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let backend_mtime = 1_790_000_000_000i64;
+            let (dir, state, ino) = ufs_mount_with_file(rt.clone(), "utime", backend_mtime);
+
+            let requested = 1_000_000_000_000i64;
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mtime: Some(requested),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                returned.mtime, requested,
+                "setattr must return the caller's mtime on an object-store mount"
+            );
+            let cached = state
+                .get_cached_status(ino, None, false)
+                .unwrap()
+                .expect("the inode stays cached");
+            assert_eq!(cached.mtime, requested);
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(
+                stat.mtime, requested,
+                "the immediate stat must not revert to the object LastModified"
+            );
+
+            std::fs::remove_dir_all(&dir).ok();
+        });
+    }
+
+    /// `rsync -a` sets the mtime (`utimensat`) and then calls `fchmod` before
+    /// renaming the temp file. A mode/uid/gid-only SETATTR (no explicit times)
+    /// resolves the UFS status (LastModified), which must not clobber the
+    /// cached time override; POSIX chmod does not change a file's mtime.
+    #[test]
+    fn mode_only_setattr_keeps_cached_times_until_ttl() {
+        use curvine_model::SetAttrOpts;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let backend_mtime = 1_600_000_000_000i64;
+            let (dir, state, ino) = ufs_mount_with_file(rt.clone(), "chmod", backend_mtime);
+
+            // utimensat: explicit mtime and atime.
+            let requested_mtime = 1_000_000_000_000i64;
+            let requested_atime = 1_200_000_000_000i64;
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mtime: Some(requested_mtime),
+                        atime: Some(requested_atime),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(returned.mtime, requested_mtime);
+            assert_eq!(returned.atime, requested_atime);
+
+            // rsync's fchmod: mode only, no explicit times.
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mode: Some(0o600),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                returned.mtime, requested_mtime,
+                "a mode-only setattr must not revert mtime to LastModified"
+            );
+            assert_eq!(
+                returned.atime, requested_atime,
+                "a mode-only setattr must not revert atime to the backend"
+            );
+            let cached = state
+                .get_cached_status(ino, None, false)
+                .unwrap()
+                .expect("the inode stays cached");
+            assert_eq!(cached.mtime, requested_mtime);
+            assert_eq!(cached.atime, requested_atime);
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(stat.mtime, requested_mtime);
+            assert_eq!(stat.atime, requested_atime);
+
+            // chown (uid/gid only) follows the same path.
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        owner: Some("1".to_string()),
+                        group: Some("1".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(returned.mtime, requested_mtime);
+            assert_eq!(returned.atime, requested_atime);
+
+            // A later explicit utimensat still overrides the cached times.
+            let newer_mtime = 1_100_000_000_000i64;
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mtime: Some(newer_mtime),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(returned.mtime, newer_mtime);
+            assert_eq!(returned.atime, requested_atime);
+
+            // Once the override's metadata cache TTL expires, the backend
+            // LastModified wins again even for a subsequent mode-only setattr.
+            {
+                let mut dcache = state.dir_write();
+                let inode = dcache.get_inode_mut(ino, None).unwrap();
+                inode.last_access = 0;
+                inode.time_override.as_mut().unwrap().expires_at = 0;
+            }
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mode: Some(0o644),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                returned.mtime, backend_mtime,
+                "an expired dcache entry must not resurrect the time override"
+            );
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(stat.mtime, backend_mtime);
+
+            std::fs::remove_dir_all(&dir).ok();
+        });
+    }
+
+    /// `touch -m` sets mtime through an open descriptor (`futimens`) and then
+    /// closes it before `chmod`. Closing an unwritten UFS writer invalidates
+    /// the inode for the next stat; the explicit time override must survive
+    /// that invalidation (like a path-level utimensat) so the following
+    /// mode-only SETATTR and stat keep the requested mtime, until TTL expiry.
+    #[test]
+    fn fd_futimens_override_survives_release_invalidation_and_mode_setattr() {
+        use curvine_model::SetAttrOpts;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let backend_mtime = 1_600_000_000_000i64;
+            let (dir, state, ino) = ufs_mount_with_file(rt.clone(), "fdutime", backend_mtime);
+
+            // open(O_WRONLY) on the UFS inode creates a writer-backed handle.
+            let local_path = Utils::temp_file();
+            let writer_path = Path::from_str(format!("file://{}", local_path)).unwrap();
+            let local_writer = LocalWriter::new(&writer_path, 4096).unwrap();
+            let writer_status = local_writer.status().clone();
+            let fuse_writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                rt.clone(),
+                UnifiedWriter::Local(local_writer),
+            ));
+            state
+                .writers
+                .insert::<FuseError>(ino, fuse_writer.clone())
+                .await
+                .unwrap();
+            let handle = state
+                .insert_handle_with_writer(ino, None, Some(fuse_writer), writer_status)
+                .await;
+
+            // futimens(fd) on the O_WRONLY handle: explicit mtime only.
+            let requested_mtime = 1_000_000_000_000i64;
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mtime: Some(requested_mtime),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(returned.mtime, requested_mtime);
+
+            // close: no bytes were written, so release publishes no length and
+            // the FUSE release handler invalidates the dcache entry.
+            let (_, result, written) = state.release_handle(ino, handle.fh()).await.unwrap();
+            assert!(result.is_ok(), "writer complete must succeed: {:?}", result);
+            assert!(written.is_none());
+            state.invalid_cache(ino, None, crate::fuse_metrics::INVAL_REASON_RELEASE);
+
+            // A stat after close refreshes from the backend (LastModified) but
+            // must still overlay the active explicit time override.
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(
+                stat.mtime, requested_mtime,
+                "release invalidation must not drop the fd time override"
+            );
+
+            // chmod with no stat in between: invalidate again, then a
+            // mode-only SETATTR must keep the fd-set mtime.
+            state.invalid_cache(ino, None, crate::fuse_metrics::INVAL_REASON_RELEASE);
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mode: Some(0o644),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                returned.mtime, requested_mtime,
+                "mode-only setattr after close must keep the fd-set mtime"
+            );
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(stat.mtime, requested_mtime);
+
+            // After the override TTL expires, stat and chmod see the backend
+            // LastModified again (no override is resurrected).
+            {
+                let mut dcache = state.dir_write();
+                let inode = dcache.get_inode_mut(ino, None).unwrap();
+                inode.last_access = 0;
+                inode.time_override.as_mut().unwrap().expires_at = 0;
+            }
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(stat.mtime, backend_mtime);
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mode: Some(0o600),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(returned.mtime, backend_mtime);
+
+            let _ = std::fs::remove_file(&local_path);
+            std::fs::remove_dir_all(&dir).ok();
+        });
+    }
+
+    /// A mode-only SETATTR on a file with no explicit time override must not
+    /// fabricate one: it still takes the backend status and leaves no override
+    /// behind for later refreshes.
+    #[test]
+    fn mode_only_setattr_without_override_takes_backend_status() {
+        use curvine_model::SetAttrOpts;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let backend_mtime = 1_600_000_000_000i64;
+            let (dir, state, ino) = ufs_mount_with_file(rt.clone(), "nooverride", backend_mtime);
+
+            let returned = state
+                .fs_set_attr(
+                    ino,
+                    SetAttrOpts {
+                        mode: Some(0o640),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(returned.mtime, backend_mtime);
+            let cached = state.get_cached_status(ino, None, false).unwrap();
+            assert!(cached.is_some(), "the refreshed status stays cached");
+            assert!(
+                state
+                    .dir_read()
+                    .get_inode(ino, None)
+                    .unwrap()
+                    .time_override
+                    .is_none(),
+                "mode-only setattr must not create a time override"
+            );
+            let stat = state.fs_stat_guarded(ino).await.unwrap();
+            assert_eq!(stat.mtime, backend_mtime);
+
+            std::fs::remove_dir_all(&dir).ok();
         });
     }
 }
