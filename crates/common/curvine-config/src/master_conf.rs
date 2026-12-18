@@ -48,7 +48,9 @@ pub struct MasterConf {
     pub min_replication: u16,
     pub max_replication: u16,
 
+    /// Maximum path length in bytes for namespace writes.
     pub max_path_len: usize,
+    /// Maximum number of nonempty path components for namespace writes.
     pub max_path_depth: usize,
 
     // fs request to retry the configuration
@@ -379,7 +381,7 @@ impl MasterConf {
             max_subcompactions: 2,
             compression_type: DBConf::COMPRESSION_LZ4.to_string(),
             max_bytes_for_level_base: ByteUnit::gb(2),
-            enable_statistics: true,
+            enable_statistics: false,
             ..Default::default()
         }
     }
@@ -636,7 +638,7 @@ mod tests {
         assert_eq!(conf.rocksdb.max_background_jobs, 6);
         assert_eq!(conf.rocksdb.max_subcompactions, 2);
         assert_eq!(conf.rocksdb.max_bytes_for_level_base, ByteUnit::gb(2));
-        assert!(conf.rocksdb.enable_statistics);
+        assert!(!conf.rocksdb.enable_statistics);
         assert!(conf.rocksdb.use_bloom_filter);
     }
 
@@ -662,7 +664,7 @@ mod tests {
         assert_eq!(rocksdb.max_subcompactions, 2);
         assert_eq!(rocksdb.compression_type, DBConf::COMPRESSION_LZ4);
         assert_eq!(rocksdb.max_bytes_for_level_base, ByteUnit::gb(2));
-        assert!(rocksdb.enable_statistics);
+        assert!(!rocksdb.enable_statistics);
     }
 
     #[test]

@@ -24,7 +24,7 @@ mod rpc_code;
 pub use self::rpc_code::RpcCode;
 
 mod reader;
-pub use self::reader::Reader;
+pub use self::reader::{Reader, UfsReadSource};
 
 mod writer;
 pub use self::writer::Writer;
