@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"k8s.io/klog"
 )
 
@@ -59,9 +60,19 @@ type FuseManager struct {
 	processAliveFn       func(pid int) bool
 	listFuseProcsFn      func(mntPath string) []fuseProcInfo
 	probeMountRootFn     func(mntPath string) error
+	probeTimeout         time.Duration
+	probeMu              sync.Mutex
+	probes               map[string]*mountProbe
 	killPIDFn            func(pid int) error
+	killProcessFn        func(proc *FuseProcess) error
+	reapAdoptedFn        func(proc *FuseProcess)
 	spawnFuseFn          func(context.Context, fuseSpawnRequest) (*FuseProcess, error)
 	exitReconcileTimeout time.Duration
+}
+
+type mountProbe struct {
+	done chan struct{}
+	err  error
 }
 
 type fuseProcInfo struct {
@@ -134,16 +145,17 @@ func (fm *FuseManager) StartFuseProcess(ctx context.Context, mntPath, clusterID,
 			return fm.syncMountState(proc, masterAddrs, fsPath)
 		}
 		klog.Warningf("FUSE process %s (PID: %d) is alive but mount %s is not usable, restaging", key, proc.PID, mntPath)
-		fm.killProcessLocked(proc)
+		fm.retireProcessLocked(proc)
 		delete(fm.processes, key)
-	} else if _, exists := fm.processes[key]; exists {
+	} else if existing, exists := fm.processes[key]; exists {
+		fm.reapAdopted(existing)
 		delete(fm.processes, key)
 	}
 
 	// A stale daemon discovered outside the process map must not race with the
 	// replacement daemon on the same mount point.
 	for _, info := range fm.discoverFuseProcesses(mntPath) {
-		if err := fm.killPID(info.PID); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if err := fm.killFuseProcInfo(info); err != nil && !errors.Is(err, syscall.ESRCH) {
 			klog.Warningf("Failed to stop stray FUSE process %d for %s: %v", info.PID, mntPath, err)
 		}
 	}
@@ -385,15 +397,12 @@ func (fm *FuseManager) StopFuseProcess(mntPath, clusterID string) error {
 	}
 
 	if exists {
-		fm.killProcessLocked(proc)
-		if proc.adopted {
-			reapAdoptedProcess(proc)
-		}
+		fm.retireProcessLocked(proc)
 		delete(fm.processes, key)
 	}
 	// Stop a successor or stray daemon still serving this mount point.
 	for _, info := range fm.discoverFuseProcesses(mntPath) {
-		if err := fm.killPID(info.PID); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if err := fm.killFuseProcInfo(info); err != nil && !errors.Is(err, syscall.ESRCH) {
 			klog.Warningf("Failed to kill FUSE process %d for %s: %v", info.PID, mntPath, err)
 		}
 	}
@@ -451,23 +460,87 @@ func (fm *FuseManager) discoverFuseProcesses(mntPath string) []fuseProcInfo {
 	return listFuseProcesses(mntPath)
 }
 
-func (fm *FuseManager) killPID(pid int) error {
+func killPIDWithIdentity(pid int, startTime string) error {
 	if pid <= 0 {
 		return nil
 	}
-	if fm.killPIDFn != nil {
-		return fm.killPIDFn(pid)
+	if startTime == "" {
+		return fmt.Errorf("refusing to signal PID %d without a recorded start time", pid)
 	}
-	return syscall.Kill(pid, syscall.SIGKILL)
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	_, currentStart, err := procStat(pid)
+	if err != nil {
+		return err
+	}
+	if currentStart != startTime {
+		return fmt.Errorf("refusing to signal PID %d: start time changed", pid)
+	}
+	return unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0)
+}
+
+func killProcessIdentity(proc *FuseProcess) error {
+	if proc == nil || proc.PID <= 0 {
+		return nil
+	}
+	if proc.Cmd != nil && proc.Cmd.Process != nil {
+		if proc.Cmd.Process.Pid != proc.PID {
+			return fmt.Errorf("owned process handle PID %d does not match recorded PID %d", proc.Cmd.Process.Pid, proc.PID)
+		}
+		err := proc.Cmd.Process.Kill()
+		if errors.Is(err, os.ErrProcessDone) {
+			return syscall.ESRCH
+		}
+		return err
+	}
+	return killPIDWithIdentity(proc.PID, proc.StartTime)
+}
+
+func (fm *FuseManager) killFuseProcInfo(info fuseProcInfo) error {
+	if info.PID <= 0 {
+		return nil
+	}
+	if fm.killPIDFn != nil {
+		return fm.killPIDFn(info.PID)
+	}
+	return killPIDWithIdentity(info.PID, info.StartTime)
 }
 
 func (fm *FuseManager) killProcessLocked(proc *FuseProcess) {
 	if proc == nil {
 		return
 	}
-	if err := fm.killPID(proc.PID); err != nil && !errors.Is(err, syscall.ESRCH) {
+	var err error
+	switch {
+	case fm.killProcessFn != nil:
+		err = fm.killProcessFn(proc)
+	case fm.killPIDFn != nil:
+		err = fm.killPIDFn(proc.PID)
+	default:
+		err = killProcessIdentity(proc)
+	}
+	if err != nil && !errors.Is(err, syscall.ESRCH) {
 		klog.Warningf("Failed to kill FUSE process %d: %v", proc.PID, err)
 	}
+}
+
+func (fm *FuseManager) reapAdopted(proc *FuseProcess) {
+	if proc == nil || !proc.adopted {
+		return
+	}
+	if fm.reapAdoptedFn != nil {
+		fm.reapAdoptedFn(proc)
+		return
+	}
+	reapAdoptedProcess(proc)
+}
+
+func (fm *FuseManager) retireProcessLocked(proc *FuseProcess) {
+	fm.killProcessLocked(proc)
+	fm.reapAdopted(proc)
 }
 
 // reconcileLocked keeps the process map in sync with a live daemon for the
@@ -509,9 +582,58 @@ func (fm *FuseManager) reconcileLocked(key, mntPath, clusterID string, fallback 
 		}
 		adopted.MasterAddrs = old.MasterAddrs
 		adopted.FSPath = old.FSPath
+		fm.reapAdopted(old)
 	}
 	fm.processes[key] = adopted
 	return adopted, true
+}
+
+func (fm *FuseManager) effectiveProbeTimeout() time.Duration {
+	if fm.probeTimeout > 0 {
+		return fm.probeTimeout
+	}
+	return fuseProbeTimeout
+}
+
+func (fm *FuseManager) probeMountRoot(mntPath string) error {
+	probe := fm.probeMountRootFn
+	if probe == nil {
+		probe = probeFuseMountRoot
+	}
+	fm.probeMu.Lock()
+	if fm.probes == nil {
+		fm.probes = make(map[string]*mountProbe)
+	}
+	if inFlight, ok := fm.probes[mntPath]; ok {
+		fm.probeMu.Unlock()
+		select {
+		case <-inFlight.done:
+			return inFlight.err
+		case <-time.After(fm.effectiveProbeTimeout()):
+			return errFuseProbeTimeout
+		}
+	}
+	current := &mountProbe{done: make(chan struct{})}
+	fm.probes[mntPath] = current
+	fm.probeMu.Unlock()
+
+	go func() {
+		err := probe(mntPath)
+		fm.probeMu.Lock()
+		current.err = err
+		if fm.probes[mntPath] == current {
+			delete(fm.probes, mntPath)
+		}
+		close(current.done)
+		fm.probeMu.Unlock()
+	}()
+
+	select {
+	case <-current.done:
+		return current.err
+	case <-time.After(fm.effectiveProbeTimeout()):
+		return errFuseProbeTimeout
+	}
 }
 
 func (fm *FuseManager) mountReadyForReuse(mntPath string) (bool, error) {
@@ -523,11 +645,7 @@ func (fm *FuseManager) mountReadyForReuse(mntPath string) (bool, error) {
 		return false, nil
 	}
 
-	probe := fm.probeMountRootFn
-	if probe == nil {
-		probe = probeFuseMountRoot
-	}
-	if err := probe(mntPath); err != nil {
+	if err := fm.probeMountRoot(mntPath); err != nil {
 		if isDeadFuseProbeError(err) {
 			klog.Warningf("FUSE mount %s is attached but its connection is dead: %v", mntPath, err)
 			return false, nil
@@ -539,18 +657,11 @@ func (fm *FuseManager) mountReadyForReuse(mntPath string) (bool, error) {
 	return true, nil
 }
 
+// probeFuseMountRoot performs the bare stat; timeouts and single-flight are
+// owned by probeMountRoot so concurrent probes share one blocked call.
 func probeFuseMountRoot(mntPath string) error {
-	done := make(chan error, 1)
-	go func() {
-		_, err := os.Stat(mntPath)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(fuseProbeTimeout):
-		return errFuseProbeTimeout
-	}
+	_, err := os.Stat(mntPath)
+	return err
 }
 
 func isDeadFuseProbeError(err error) bool {
@@ -576,6 +687,7 @@ func (fm *FuseManager) prepareMountPoint(mntPath, key string) (bool, error) {
 			return true, nil
 		}
 		delete(fm.processes, key)
+		fm.reapAdopted(proc)
 	}
 
 	mounted, err := fm.mountedInTable(mntPath)
@@ -799,7 +911,7 @@ func (fm *FuseManager) handleProcessExit(key string, proc *FuseProcess) {
 	fm.mutex.Unlock()
 
 	if proc.adopted {
-		reapAdoptedProcess(proc)
+		fm.reapAdopted(proc)
 	}
 
 	deadline := time.Now().Add(fm.exitReconcileTimeout)
@@ -829,14 +941,20 @@ func (fm *FuseManager) handleProcessExit(key string, proc *FuseProcess) {
 
 	fm.mutex.Lock()
 	current, ok = fm.processes[key]
+	removed := false
 	if ok && current == proc {
 		delete(fm.processes, key)
+		removed = true
 	}
 	fm.mutex.Unlock()
 
-	klog.Warningf("FUSE process %s (PID: %d) exited without a successor, clearing FUSE PID", key, proc.PID)
-	if err := fm.updateStatePID(proc.MntPath, proc.ClusterID, 0); err != nil {
-		klog.Warningf("Failed to clear FUSE PID for %s: %v", proc.MntPath, err)
+	if removed {
+		klog.Warningf("FUSE process %s (PID: %d) exited without a successor, clearing FUSE PID", key, proc.PID)
+		if fm.mountState != nil {
+			if err := fm.mountState.ClearFusePIDIfMatches(proc.MntPath, proc.ClusterID, proc.PID); err != nil {
+				klog.Warningf("Failed to clear FUSE PID for %s: %v", proc.MntPath, err)
+			}
+		}
 	}
 }
 

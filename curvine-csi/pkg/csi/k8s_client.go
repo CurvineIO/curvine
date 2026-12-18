@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -148,30 +149,51 @@ func (c *K8sClient) GetSecretData(ctx context.Context, key string) (string, erro
 	return "", fmt.Errorf("key %s not found in secret", key)
 }
 
-// UpdateSecretData updates a specific key in Secret
+const maxSecretUpdateAttempts = 5
+
+// UpdateSecretData updates a specific key in Secret. The node shares one
+// Secret across every mount, so concurrent Get+Update calls can lose on a
+// resourceVersion conflict; retry those with a fresh read.
 func (c *K8sClient) UpdateSecretData(ctx context.Context, key, value string) error {
-	klog.Infof("Getting Secret %s/%s", c.namespace, c.secretName)
-	secret, err := c.GetSecret(ctx)
-	if err != nil {
-		// Secret doesn't exist, create it with this data
-		klog.Infof("Secret %s/%s not found, creating it", c.namespace, c.secretName)
-		return c.CreateOrUpdateSecret(ctx, map[string]string{key: value})
-	}
+	var lastConflict error
+	for attempt := 1; attempt <= maxSecretUpdateAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		klog.Infof("Getting Secret %s/%s", c.namespace, c.secretName)
+		secret, err := c.GetSecret(ctx)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				// Secret doesn't exist, create it with this data
+				klog.Infof("Secret %s/%s not found, creating it", c.namespace, c.secretName)
+				return c.CreateOrUpdateSecret(ctx, map[string]string{key: value})
+			}
+			return fmt.Errorf("failed to get secret: %v", err)
+		}
 
-	if secret.Data == nil {
-		secret.Data = make(map[string][]byte)
-	}
-	secret.Data[key] = []byte(value)
+		if secret.Data == nil {
+			secret.Data = make(map[string][]byte)
+		}
+		secret.Data[key] = []byte(value)
 
-	klog.Infof("Updating Secret %s/%s", c.namespace, c.secretName)
-	_, err = c.clientset.CoreV1().Secrets(c.namespace).Update(ctx, secret, metav1.UpdateOptions{})
-	if err != nil {
+		klog.Infof("Updating Secret %s/%s", c.namespace, c.secretName)
+		_, err = c.clientset.CoreV1().Secrets(c.namespace).Update(ctx, secret, metav1.UpdateOptions{})
+		if err == nil {
+			klog.Infof("Secret %s/%s updated successfully", c.namespace, c.secretName)
+			return nil
+		}
+		if apierrors.IsConflict(err) {
+			lastConflict = err
+			klog.Warningf("Secret %s/%s update conflict (attempt %d/%d), retrying: %v",
+				c.namespace, c.secretName, attempt, maxSecretUpdateAttempts, err)
+			continue
+		}
 		klog.Errorf("Failed to update secret data: %v", err)
 		return fmt.Errorf("failed to update secret data: %v", err)
 	}
-	klog.Infof("Secret %s/%s updated successfully", c.namespace, c.secretName)
 
-	return nil
+	klog.Errorf("Failed to update secret data after %d attempts: %v", maxSecretUpdateAttempts, lastConflict)
+	return fmt.Errorf("failed to update secret data after %d attempts: %v", maxSecretUpdateAttempts, lastConflict)
 }
 
 // DecodeBase64Data decodes base64 encoded data from Secret

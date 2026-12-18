@@ -48,7 +48,11 @@ type MountState struct {
 	client *K8sClient
 	mounts map[string]*MountInfo // key: mnt-path@cluster-id
 	mutex  sync.RWMutex
-	ctx    context.Context
+	// writeMu serializes read-modify-persist updates. Memory is committed only
+	// after the Secret write succeeds, so a failed save cannot leave an
+	// in-memory reference that is missing from the persisted state.
+	writeMu sync.Mutex
+	ctx     context.Context
 }
 
 // NewMountState creates a new MountState manager
@@ -105,13 +109,35 @@ func (ms *MountState) loadFromSecret() error {
 	return nil
 }
 
-// saveToSecret saves mount state to Kubernetes Secret
+// saveToSecret persists the current in-memory state. It is kept for callers
+// that construct MountState directly (tests/benchmarks).
 func (ms *MountState) saveToSecret() error {
-	ms.mutex.Lock()
-	defer ms.mutex.Unlock()
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
 
-	mountsList := make([]*MountInfo, 0, len(ms.mounts))
-	for _, mount := range ms.mounts {
+	ms.mutex.RLock()
+	snapshot := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+	return ms.persistMounts(snapshot)
+}
+
+// persistMounts writes next to the Secret and only then makes it the live
+// in-memory state. Callers must hold writeMu.
+func (ms *MountState) persistMounts(next map[string]*MountInfo) error {
+	if err := ms.saveMountsToSecret(next); err != nil {
+		return err
+	}
+	ms.mutex.Lock()
+	ms.mounts = next
+	ms.mutex.Unlock()
+	return nil
+}
+
+// saveMountsToSecret serializes a private snapshot and writes it to the Secret.
+// It does not take ms.mutex: the caller owns snapshot and holds writeMu.
+func (ms *MountState) saveMountsToSecret(mounts map[string]*MountInfo) error {
+	mountsList := make([]*MountInfo, 0, len(mounts))
+	for _, mount := range mounts {
 		mountsList = append(mountsList, mount)
 	}
 
@@ -127,7 +153,11 @@ func (ms *MountState) saveToSecret() error {
 	}
 
 	// Use context with timeout to avoid blocking indefinitely
-	ctx, cancel := context.WithTimeout(ms.ctx, 5*time.Second)
+	baseCtx := ms.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 	defer cancel()
 
 	klog.Infof("Saving mount state to Secret (timeout: 5s)")
@@ -138,6 +168,14 @@ func (ms *MountState) saveToSecret() error {
 	}
 	klog.Infof("Mount state saved to Secret successfully")
 	return nil
+}
+
+func cloneMounts(mounts map[string]*MountInfo) map[string]*MountInfo {
+	cloned := make(map[string]*MountInfo, len(mounts))
+	for key, mount := range mounts {
+		cloned[key] = copyMountInfo(mount)
+	}
+	return cloned
 }
 
 // GetMount retrieves mount information
@@ -227,9 +265,7 @@ func (ms *MountState) GetAllMounts() []*MountInfo {
 
 	mounts := make([]*MountInfo, 0, len(ms.mounts))
 	for _, mount := range ms.mounts {
-		// Return a copy to avoid race conditions
-		mountCopy := *mount
-		mounts = append(mounts, &mountCopy)
+		mounts = append(mounts, copyMountInfo(mount))
 	}
 	return mounts
 }
@@ -239,21 +275,25 @@ func (ms *MountState) GetAllMounts() []*MountInfo {
 // name anything in the new container; a zero PID routes NodePublishVolume
 // through NodeStageVolume, whose staging path restages a stale mount.
 func (ms *MountState) InvalidateFusePIDs() error {
-	ms.mutex.Lock()
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
 	invalidated := 0
-	for _, mount := range ms.mounts {
+	for _, mount := range next {
 		if mount.FusePID != 0 {
 			mount.FusePID = 0
 			invalidated++
 		}
 	}
-	ms.mutex.Unlock()
-
 	if invalidated == 0 {
 		return nil
 	}
 	klog.Infof("Invalidated %d persisted FUSE PID(s): they belong to a previous container", invalidated)
-	return ms.saveToSecret()
+	return ms.persistMounts(next)
 }
 
 // UpsertMountRuntime records the FUSE process serving a mount. An existing
@@ -261,9 +301,15 @@ func (ms *MountState) InvalidateFusePIDs() error {
 // list would let a later unstage stop this daemon while another volume still
 // uses it.
 func (ms *MountState) UpsertMountRuntime(info *MountInfo) error {
-	ms.mutex.Lock()
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
 	key := getMountKey(info.MntPath, info.ClusterID)
-	if mount, exists := ms.mounts[key]; exists {
+	if mount, exists := next[key]; exists {
 		mount.FusePID = info.FusePID
 		if mount.FSPath == "" {
 			mount.FSPath = info.FSPath
@@ -272,100 +318,113 @@ func (ms *MountState) UpsertMountRuntime(info *MountInfo) error {
 			mount.MasterAddrs = info.MasterAddrs
 		}
 	} else {
-		ms.mounts[key] = info
+		next[key] = copyMountInfo(info)
 	}
-	ms.mutex.Unlock()
-
-	return ms.saveToSecret()
+	return ms.persistMounts(next)
 }
 
 // AddMount adds or updates a mount point
 func (ms *MountState) AddMount(mount *MountInfo) error {
-	ms.mutex.Lock()
-	key := getMountKey(mount.MntPath, mount.ClusterID)
-	ms.mounts[key] = mount
-	ms.mutex.Unlock()
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
 
-	// Save to secret without holding the lock to avoid blocking
-	return ms.saveToSecret()
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
+	key := getMountKey(mount.MntPath, mount.ClusterID)
+	next[key] = copyMountInfo(mount)
+	return ms.persistMounts(next)
 }
 
 // RemoveMount removes a mount point
 func (ms *MountState) RemoveMount(mntPath, clusterID string) error {
-	ms.mutex.Lock()
-	key := getMountKey(mntPath, clusterID)
-	delete(ms.mounts, key)
-	ms.mutex.Unlock()
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
 
-	// Save to secret without holding the lock to avoid blocking
-	return ms.saveToSecret()
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
+	key := getMountKey(mntPath, clusterID)
+	delete(next, key)
+	return ms.persistMounts(next)
 }
 
 // IncrementRefCount increments reference count for a mount
 func (ms *MountState) IncrementRefCount(mntPath, clusterID string) error {
-	ms.mutex.Lock()
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
 	key := getMountKey(mntPath, clusterID)
-	mount, exists := ms.mounts[key]
+	mount, exists := next[key]
 	if !exists {
-		ms.mutex.Unlock()
 		return fmt.Errorf("mount not found: %s", key)
 	}
 
 	mount.RefCount++
-	ms.mutex.Unlock()
-
-	// Save to secret without holding the lock to avoid blocking
-	return ms.saveToSecret()
+	return ms.persistMounts(next)
 }
 
 // DecrementRefCount decrements reference count for a mount
 func (ms *MountState) DecrementRefCount(mntPath, clusterID string) error {
-	ms.mutex.Lock()
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
 
 	key := getMountKey(mntPath, clusterID)
-	mount, exists := ms.mounts[key]
+	mount, exists := next[key]
 	if !exists {
-		ms.mutex.Unlock()
 		return fmt.Errorf("mount not found: %s", key)
 	}
 
 	if mount.RefCount > 0 {
 		mount.RefCount--
 	}
-	// Release the lock before persisting: saveToSecret acquires the same
-	// mutex, so calling it while holding the lock deadlocks the node plugin.
-	ms.mutex.Unlock()
-
-	return ms.saveToSecret()
+	return ms.persistMounts(next)
 }
 
 // AddStageVolume records a Stage-to-Unstage reference without changing the
 // published ref-count/volumes projection.
 func (ms *MountState) AddStageVolume(mntPath, clusterID, volumeID string) error {
-	ms.mutex.Lock()
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
 	key := getMountKey(mntPath, clusterID)
-	mount, exists := ms.mounts[key]
+	mount, exists := next[key]
 	if !exists {
-		ms.mutex.Unlock()
 		return fmt.Errorf("mount not found: %s", key)
 	}
 	if containsVolume(mount.Volumes, volumeID) || containsVolume(mount.StageVolumes, volumeID) {
-		ms.mutex.Unlock()
 		return nil
 	}
 	mount.StageVolumes = append(mount.StageVolumes, volumeID)
-	ms.mutex.Unlock()
-
-	return ms.saveToSecret()
+	return ms.persistMounts(next)
 }
 
 // AddVolume promotes a staged reference into the published volume list.
 func (ms *MountState) AddVolume(mntPath, clusterID, volumeID string) error {
-	ms.mutex.Lock()
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
 	key := getMountKey(mntPath, clusterID)
-	mount, exists := ms.mounts[key]
+	mount, exists := next[key]
 	if !exists {
-		ms.mutex.Unlock()
 		return fmt.Errorf("mount not found: %s", key)
 	}
 
@@ -379,13 +438,10 @@ func (ms *MountState) AddVolume(mntPath, clusterID, volumeID string) error {
 		mount.StageVolumes = filtered
 		changed = true
 	}
-	ms.mutex.Unlock()
-
 	if !changed {
 		return nil
 	}
-	// Save to secret without holding the lock to avoid blocking
-	return ms.saveToSecret()
+	return ms.persistMounts(next)
 }
 
 func containsVolume(volumes []string, volumeID string) bool {
@@ -418,11 +474,16 @@ func removeVolume(volumes []string, volumeID string) ([]string, bool) {
 
 // RemoveVolume removes a volume from a mount's volume list
 func (ms *MountState) RemoveVolume(mntPath, clusterID, volumeID string) error {
-	ms.mutex.Lock()
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
 	key := getMountKey(mntPath, clusterID)
-	mount, exists := ms.mounts[key]
+	mount, exists := next[key]
 	if !exists {
-		ms.mutex.Unlock()
 		return fmt.Errorf("mount not found: %s", key)
 	}
 
@@ -433,34 +494,51 @@ func (ms *MountState) RemoveVolume(mntPath, clusterID, volumeID string) error {
 	newVolumes, removedPublished := removeVolume(mount.Volumes, volumeID)
 	newStaged, removedStaged := removeVolume(mount.StageVolumes, volumeID)
 	if !removedPublished && !removedStaged {
-		ms.mutex.Unlock()
 		return nil
 	}
 
 	mount.Volumes = newVolumes
 	mount.StageVolumes = newStaged
 	mount.RefCount = len(newVolumes)
-	ms.mutex.Unlock()
-
-	// Save to secret without holding the lock to avoid blocking
-	return ms.saveToSecret()
+	return ms.persistMounts(next)
 }
 
 // UpdateFusePID updates FUSE process ID for a mount
 func (ms *MountState) UpdateFusePID(mntPath, clusterID string, pid int) error {
-	ms.mutex.Lock()
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
 
 	key := getMountKey(mntPath, clusterID)
-	mount, exists := ms.mounts[key]
+	mount, exists := next[key]
 	if !exists {
-		ms.mutex.Unlock()
 		return fmt.Errorf("mount not found: %s", key)
 	}
 
 	mount.FusePID = pid
-	// Release the lock before persisting: saveToSecret acquires the same
-	// mutex, so calling it while holding the lock deadlocks the node plugin.
-	ms.mutex.Unlock()
+	return ms.persistMounts(next)
+}
 
-	return ms.saveToSecret()
+// ClearFusePIDIfMatches clears the persisted FUSE PID only while it still
+// equals pid. An exited process handler uses this so a replacement daemon that
+// already persisted its PID cannot be zeroed by stale cleanup.
+func (ms *MountState) ClearFusePIDIfMatches(mntPath, clusterID string, pid int) error {
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
+	key := getMountKey(mntPath, clusterID)
+	mount, exists := next[key]
+	if !exists || mount.FusePID != pid {
+		return nil
+	}
+
+	mount.FusePID = 0
+	return ms.persistMounts(next)
 }
