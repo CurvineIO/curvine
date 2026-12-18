@@ -624,11 +624,16 @@ func (ms *MountState) ReleaseVolume(mntPath, clusterID, volumeID string) (bool, 
 }
 
 // ReleaseStageVolume removes a staged reference only when it is still owned
-// by token. It leaves any published reference intact and reports whether a
-// staged entry was removed.
-func (ms *MountState) ReleaseStageVolume(mntPath, clusterID, volumeID string, token uint64) (bool, error) {
+// by token. When other references remain it persists the removal and reports
+// cleanup=false. When this is the last reference it preserves the persisted
+// entry and reports cleanup=true so the caller can stop the FUSE process and
+// retry teardown if stopping fails, matching ReleaseVolume's last-reference
+// contract. Tokens are process-local, so a reference restored from Secret has
+// no token and cannot be rolled back by a delayed request; its own Unstage
+// remains the owner that releases it.
+func (ms *MountState) ReleaseStageVolume(mntPath, clusterID, volumeID string, token uint64) (matched bool, cleanup bool, err error) {
 	if token == 0 {
-		return false, nil
+		return false, false, nil
 	}
 	ms.writeMu.Lock()
 	defer ms.writeMu.Unlock()
@@ -640,22 +645,22 @@ func (ms *MountState) ReleaseStageVolume(mntPath, clusterID, volumeID string, to
 	key := getMountKey(mntPath, clusterID)
 	mount, exists := next[key]
 	if !exists || !containsVolume(mount.StageVolumes, volumeID) || mount.stageOwnershipToken(volumeID) != token {
-		return false, nil
+		return false, false, nil
 	}
 
 	newStaged, removed := removeVolume(mount.StageVolumes, volumeID)
 	if !removed {
-		return false, nil
+		return false, false, nil
+	}
+	if len(mount.Volumes) == 0 && len(newStaged) == 0 {
+		return true, true, nil
 	}
 	mount.StageVolumes = newStaged
 	mount.clearStageOwnership(volumeID)
-	if len(mount.Volumes) == 0 && len(newStaged) == 0 && mount.FusePID == 0 {
-		delete(next, key)
-	}
 	if err := ms.persistMounts(next); err != nil {
-		return false, err
+		return false, false, err
 	}
-	return true, nil
+	return true, false, nil
 }
 
 // AddStageVolume records a Stage-to-Unstage reference without changing the

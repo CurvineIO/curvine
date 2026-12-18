@@ -453,8 +453,11 @@ func TestCanceledNodePublishDoesNotBindOrRecordVolume(t *testing.T) {
 	if _, ok := ms.FindMountForVolume(volumeID); ok {
 		t.Fatal("canceled publish recorded a volume reference")
 	}
-	if mount, ok := ms.GetMount(mnt, clusterID); !ok || mount.RefCount != 0 || len(mount.Volumes) != 0 {
-		t.Fatalf("canceled publish modified mount state: %+v ok=%v", mount, ok)
+	if mount, ok := ms.GetMount(mnt, clusterID); ok {
+		t.Fatalf("canceled publish leaked mount state after last-reference rollback: %+v", mount)
+	}
+	if process, ok := fm.GetFuseProcess(mnt, clusterID); ok {
+		t.Fatalf("canceled publish leaked FUSE process after last-reference rollback: %+v", process)
 	}
 }
 

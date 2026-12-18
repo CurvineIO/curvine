@@ -72,10 +72,10 @@ type nodeService struct {
 const targetLockStripeCount = 256
 
 type subPathOpKey struct {
-	operation string
-	mountKey  string
-	epoch     uint64
-	path      string
+	operation  string
+	mountKey   string
+	generation uint64
+	path       string
 }
 
 type subPathOpCall struct {
@@ -220,8 +220,8 @@ var errSubPathOperationTimeout = errors.New("FUSE sub-path operation timed out")
 // shared per FUSE connection generation, path, and operation and stays
 // registered until it actually finishes, so retries do not accumulate blocked
 // goroutines while a replacement connection cannot reuse stale results.
-func (n *nodeService) runSubPathOp(ctx context.Context, mountKey string, epoch uint64, operation, path string, op func() error) error {
-	key := subPathOpKey{operation: operation, mountKey: mountKey, epoch: epoch, path: path}
+func (n *nodeService) runSubPathOp(ctx context.Context, mountKey string, generation uint64, operation, path string, op func() error) error {
+	key := subPathOpKey{operation: operation, mountKey: mountKey, generation: generation, path: path}
 	n.subPathOpsMu.Lock()
 	if n.subPathOps == nil {
 		n.subPathOps = make(map[subPathOpKey]*subPathOpCall)
@@ -544,13 +544,20 @@ func (n *nodeService) releasePendingStageOwnership(requestID, volumeID, mntPath,
 	defer volumeUnlock()
 	unlock := n.lockMount(mntPath, clusterID)
 	defer unlock()
-	removed, err := n.mountState.ReleaseStageVolume(mntPath, clusterID, volumeID, token)
+	matched, cleanup, err := n.mountState.ReleaseStageVolume(mntPath, clusterID, volumeID, token)
 	if err != nil {
 		klog.Errorf("RequestID: %s, Failed to release pending stage reference for volume %s: %v", requestID, volumeID, err)
 		return
 	}
-	if removed {
+	if matched {
 		n.bumpMountEpoch(mntPath, clusterID)
+	}
+	if cleanup {
+		klog.Infof("RequestID: %s, No more volumes using mount point %s@%s after pending rollback, stopping FUSE process",
+			requestID, mntPath, clusterID)
+		if err := n.fuseManager.StopFuseProcess(mntPath, clusterID); err != nil {
+			klog.Errorf("RequestID: %s, Failed to stop FUSE process after pending rollback for volume %s: %v", requestID, volumeID, err)
+		}
 	}
 }
 

@@ -334,3 +334,150 @@ func TestNodePublishRepeatedSubPathTimeoutsSharePendingWork(t *testing.T) {
 		t.Fatalf("stat calls = %d, want 1", got)
 	}
 }
+
+func TestNodePublishPendingRollbackTearsDownMountAfterOwnerUnstage(t *testing.T) {
+	const (
+		master = "m1:8995"
+		fsPath = "/data"
+	)
+	ownerVolume := GenerateVolumeHandle(master, fsPath, "pvc-owner-interleave")
+	const pendingVolume = "opaque-pending-interleave"
+	statEntered := make(chan struct{})
+	releaseStat := make(chan struct{})
+	var (
+		statOnce    sync.Once
+		releaseOnce sync.Once
+	)
+	release := func() { releaseOnce.Do(func() { close(releaseStat) }) }
+	defer release()
+	var bindCalls atomic.Int32
+	ms, fm, n, mnt := newHealthySharedPublishNode(t, ownerVolume, master, fsPath, func(string) (os.FileInfo, error) {
+		statOnce.Do(func() { close(statEntered) })
+		<-releaseStat
+		return nil, errors.New("forced stat failure")
+	}, &bindCalls)
+	clusterID := GenerateClusterID(master)
+	target := filepath.Join(t.TempDir(), "target")
+
+	publishDone := make(chan error, 1)
+	go func() {
+		_, err := n.NodePublishVolume(context.Background(), publishRequest(
+			pendingVolume, target,
+			map[string]string{"master-addrs": master, "fs-path": fsPath, "curvine-path": "/data/pending"},
+		))
+		publishDone <- err
+	}()
+	select {
+	case <-statEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("NodePublishVolume did not reach sub-path I/O")
+	}
+
+	if _, err := n.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: ownerVolume}); err != nil {
+		release()
+		t.Fatalf("NodeUnstageVolume(owner): %v", err)
+	}
+	mount, ok := ms.GetMount(mnt, clusterID)
+	if !ok || len(mount.Volumes) != 0 || !containsVolume(mount.StageVolumes, pendingVolume) {
+		release()
+		t.Fatalf("mount after owner unstage = %+v ok=%v, want only pending staged ref", mount, ok)
+	}
+	if _, ok := fm.GetFuseProcess(mnt, clusterID); !ok {
+		release()
+		t.Fatal("owner unstage stopped FUSE while pending publish reference remained")
+	}
+
+	release()
+	select {
+	case err := <-publishDone:
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("NodePublishVolume error code = %v, want Unavailable (err=%v)", status.Code(err), err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("NodePublishVolume did not finish after sub-path failure")
+	}
+
+	if mount, ok := ms.GetMount(mnt, clusterID); ok {
+		t.Fatalf("last pending reference rollback leaked mount state: %+v", mount)
+	}
+	if process, ok := fm.GetFuseProcess(mnt, clusterID); ok {
+		t.Fatalf("last pending reference rollback leaked FUSE process: %+v", process)
+	}
+	if got := bindCalls.Load(); got != 0 {
+		t.Fatalf("bind calls = %d, want 0", got)
+	}
+}
+
+func TestNodePublishPendingRollbackKeepsReferenceUntilTeardownSucceeds(t *testing.T) {
+	const (
+		master = "m1:8995"
+		fsPath = "/data"
+	)
+	ownerVolume := GenerateVolumeHandle(master, fsPath, "pvc-owner-teardown-retry")
+	const pendingVolume = "opaque-pending-teardown-retry"
+	statEntered := make(chan struct{})
+	releaseStat := make(chan struct{})
+	var (
+		statOnce    sync.Once
+		releaseOnce sync.Once
+	)
+	release := func() { releaseOnce.Do(func() { close(releaseStat) }) }
+	defer release()
+	var bindCalls atomic.Int32
+	ms, fm, n, mnt := newHealthySharedPublishNode(t, ownerVolume, master, fsPath, func(string) (os.FileInfo, error) {
+		statOnce.Do(func() { close(statEntered) })
+		<-releaseStat
+		return nil, errors.New("forced stat failure")
+	}, &bindCalls)
+	clusterID := GenerateClusterID(master)
+	target := filepath.Join(t.TempDir(), "target")
+
+	publishDone := make(chan error, 1)
+	go func() {
+		_, err := n.NodePublishVolume(context.Background(), publishRequest(
+			pendingVolume, target,
+			map[string]string{"master-addrs": master, "fs-path": fsPath, "curvine-path": "/data/pending"},
+		))
+		publishDone <- err
+	}()
+	select {
+	case <-statEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("NodePublishVolume did not reach sub-path I/O")
+	}
+
+	if _, err := n.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: ownerVolume}); err != nil {
+		release()
+		t.Fatalf("NodeUnstageVolume(owner): %v", err)
+	}
+	fm.killPIDFn = func(int) error { return errors.New("forced kill failure") }
+
+	release()
+	select {
+	case err := <-publishDone:
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("NodePublishVolume error code = %v, want Unavailable (err=%v)", status.Code(err), err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("NodePublishVolume did not finish after sub-path failure")
+	}
+
+	if pending, ok := ms.FindMountForVolume(pendingVolume); !ok || pending.MntPath != mnt ||
+		pending.StageVolumes[0] != pendingVolume {
+		t.Fatalf("failed teardown dropped final pending reference: %+v ok=%v", pending, ok)
+	}
+
+	fm.killPIDFn = func(int) error { return nil }
+	if _, err := n.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: pendingVolume}); err != nil {
+		t.Fatalf("retried NodeUnstageVolume(pending): %v", err)
+	}
+	if mount, ok := ms.GetMount(mnt, clusterID); ok {
+		t.Fatalf("retried unstage left mount state behind: %+v", mount)
+	}
+	if process, ok := fm.GetFuseProcess(mnt, clusterID); ok {
+		t.Fatalf("retried unstage left FUSE process behind: %+v", process)
+	}
+	if got := bindCalls.Load(); got != 0 {
+		t.Fatalf("bind calls = %d, want 0", got)
+	}
+}
