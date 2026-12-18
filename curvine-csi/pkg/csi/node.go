@@ -64,9 +64,10 @@ type nodeService struct {
 	subPathOpsMu sync.Mutex
 	subPathOps   map[subPathOpKey]*subPathOpCall
 
-	targetLocksMu sync.Mutex
-	targetLocks   map[string]*sync.Mutex
+	targetLocks [targetLockStripeCount]sync.Mutex
 }
+
+const targetLockStripeCount = 256
 
 type subPathOpKey struct {
 	operation string
@@ -102,17 +103,20 @@ func (n *nodeService) lockMount(mntPath, clusterID string) func() {
 	return mu.Unlock
 }
 
+func targetLockStripe(targetPath string) int {
+	hash := uint32(2166136261)
+	for i := 0; i < len(targetPath); i++ {
+		hash ^= uint32(targetPath[i])
+		hash *= 16777619
+	}
+	return int(hash % targetLockStripeCount)
+}
+
 func (n *nodeService) lockTarget(targetPath string) func() {
-	n.targetLocksMu.Lock()
-	if n.targetLocks == nil {
-		n.targetLocks = make(map[string]*sync.Mutex)
-	}
-	mu := n.targetLocks[targetPath]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		n.targetLocks[targetPath] = mu
-	}
-	n.targetLocksMu.Unlock()
+	// Pod target paths churn for the process lifetime, so a keyed map would
+	// retain every path ever published. Fixed stripes bound memory and still
+	// serialize operations on the same target.
+	mu := &n.targetLocks[targetLockStripe(targetPath)]
 	mu.Lock()
 	return mu.Unlock
 }
