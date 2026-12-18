@@ -225,11 +225,7 @@ func targetBindMatchesData(data []byte, targetPath, mntPath, expectedRoot string
 		mounts[path] = true
 	}
 	lookup := func(path string) ([]mountInfoEntry, error) {
-		clean := filepath.Clean(path)
-		if list, ok := entries[clean]; ok {
-			return list, nil
-		}
-		resolved, err := newMountCleanup().resolveMountPath(context.Background(), clean, mounts)
+		resolved, err := newMountCleanup().resolveMountPath(context.Background(), path, mounts)
 		if err != nil {
 			if errors.Is(err, fs.ErrPermission) {
 				return nil, nil
