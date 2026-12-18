@@ -64,6 +64,21 @@ impl Clone for LookupCount {
     }
 }
 
+/// Explicit times this mount keeps locally because the backend ignored a setattr.
+///
+/// An object store has no mtime/atime, so a caller that sets them (utimensat,
+/// futimens, rsync/cp -p) only sees them from this mount's dcache. Storing the
+/// override apart from `status` lets it survive a backend status refresh (for
+/// example the RELEASE invalidation of an unwritten write handle) until the
+/// metadata cache TTL expires.
+#[derive(Default, Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeOverride {
+    pub mtime: Option<i64>,
+    pub atime: Option<i64>,
+    /// `LocalTime::mills()` after which the override no longer applies.
+    pub expires_at: u64,
+}
+
 #[derive(Default, Deserialize, Serialize, Clone, Debug)]
 pub struct Inode {
     pub ino: u64,
@@ -141,6 +156,14 @@ pub struct Inode {
     /// backwards.
     #[serde(default)]
     pub status_time_floor: Option<i64>,
+
+    /// Explicit local mtime/atime override that outlives cache invalidations.
+    ///
+    /// Path-level and fd-level setattr both record it here; `update_status`,
+    /// `fs_stat` and a mode-only SETATTR (chmod/chown) consult it until it
+    /// expires, so a backend LastModified refresh cannot clobber it.
+    #[serde(default)]
+    pub time_override: Option<TimeOverride>,
 }
 
 impl Inode {
@@ -278,6 +301,51 @@ impl Inode {
         self.status_time_floor = None;
     }
 
+    /// The still-valid explicit time override at `now`, if any.
+    pub fn active_time_override(&self, now: u64) -> Option<TimeOverride> {
+        self.time_override.filter(|ov| ov.expires_at >= now)
+    }
+
+    /// Record explicit times a backend-ignored setattr requested.
+    ///
+    /// Only fields present in the request are replaced (UTIME_OMIT leaves the
+    /// other time as it was); a stale override is discarded first. The expiry
+    /// is anchored to the setattr time so a later status refresh cannot extend
+    /// it.
+    pub fn set_time_override(
+        &mut self,
+        mtime: Option<i64>,
+        atime: Option<i64>,
+        now: u64,
+        ttl: u64,
+    ) {
+        if mtime.is_none() && atime.is_none() {
+            return;
+        }
+        let mut next = self.active_time_override(now).unwrap_or_default();
+        if mtime.is_some() {
+            next.mtime = mtime;
+        }
+        if atime.is_some() {
+            next.atime = atime;
+        }
+        next.expires_at = now.saturating_add(ttl);
+        self.time_override = Some(next);
+    }
+
+    /// Overlay the active explicit time override onto a status.
+    pub fn apply_time_override(&self, status: &mut FileStatus, now: u64) {
+        let Some(ov) = self.active_time_override(now) else {
+            return;
+        };
+        if let Some(mtime) = ov.mtime {
+            status.mtime = mtime;
+        }
+        if let Some(atime) = ov.atime {
+            status.atime = atime;
+        }
+    }
+
     /// Record the length and mtime a writer committed at close.
     ///
     /// The writer knows exactly how many bytes it made durable, so the inode can
@@ -286,6 +354,10 @@ impl Inode {
     /// the kernel keeps serving the create-time size of 0 for the whole attr
     /// timeout.
     pub fn commit_written_len(&mut self, len: i64, mtime: i64) {
+        // The writer's committed time now owns mtime (a write after futimens
+        // advances it; an explicit futimens after the last write is already
+        // folded into `mtime`), so a stale override must not outlive it.
+        self.time_override = None;
         self.status.len = len;
         self.status.is_complete = true;
         if mtime > self.status.mtime {
@@ -317,6 +389,12 @@ impl Inode {
         if self.is_dirty() {
             return;
         }
+
+        let now = LocalTime::mills();
+        if self.time_override.is_some_and(|ov| ov.expires_at < now) {
+            self.time_override = None;
+        }
+        self.apply_time_override(&mut status, now);
 
         if status.is_dir {
             let needs_fresh_dir = self.dir.is_none() || !self.status.is_dir;
@@ -454,8 +532,12 @@ impl Inode {
     }
 
     pub fn cache_valid(&self, ttl: u64) -> bool {
+        let now = LocalTime::mills();
         match self.lifecycle {
-            Lifecycle::Cached => self.last_access + ttl >= LocalTime::mills(),
+            Lifecycle::Cached => {
+                self.last_access + ttl >= now
+                    && self.time_override.is_none_or(|ov| ov.expires_at >= now)
+            }
             Lifecycle::Dirty => true,
             Lifecycle::Invalid => false,
         }
