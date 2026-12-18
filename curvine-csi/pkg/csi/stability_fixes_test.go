@@ -39,6 +39,7 @@ func newSeamFuseManager(ms *MountState) *FuseManager {
 		processAliveFn:       func(int) bool { return false },
 		listFuseProcsFn:      func(string) []fuseProcInfo { return nil },
 		killPIDFn:            func(int) error { return nil },
+		reapUnmanagedFn:      func(int) {},
 		probeMountRootFn:     func(string) error { return nil },
 		exitReconcileTimeout: 0,
 	}
@@ -557,7 +558,7 @@ func TestCmdlineServesMount(t *testing.T) {
 	}
 }
 
-func TestProcessAliveRejectsZombieAndReapsAdoptedSuccessor(t *testing.T) {
+func TestProcessAliveRejectsZombieAndUnmanagedReaperCollectsIt(t *testing.T) {
 	cmd := exec.Command("sh", "-c", "exit 0")
 	if err := cmd.Start(); err != nil {
 		t.Skipf("cannot start child: %v", err)
@@ -581,7 +582,11 @@ func TestProcessAliveRejectsZombieAndReapsAdoptedSuccessor(t *testing.T) {
 		_ = cmd.Wait()
 		t.Fatal("zombie process reported as alive")
 	}
-	reapAdoptedProcess(&FuseProcess{PID: pid, adopted: true})
+	if _, alive := procStartTimeIfLive(pid); alive {
+		_ = cmd.Wait()
+		t.Fatal("zombie process has a live identity")
+	}
+	fm.reapUnmanagedProcess(pid)
 	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("adopted successor was not reaped: kill(0) err=%v", err)
 	}

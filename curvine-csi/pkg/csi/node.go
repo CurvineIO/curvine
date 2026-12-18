@@ -84,6 +84,19 @@ func (n *nodeService) stageVolumeLocked(ctx context.Context, requestID, volumeID
 		}
 	}
 
+	// Persist the Stage-to-Unstage ownership before spawning. Once a daemon is
+	// running, an opaque static handle that was not recorded here cannot be
+	// resolved by a later Unstage, which would leave the daemon behind.
+	if err := n.mountState.EnsureStageVolume(&MountInfo{
+		MntPath:     mntPath,
+		FSPath:      fsPathToMount,
+		MasterAddrs: masterAddrs,
+		ClusterID:   clusterID,
+	}, volumeID); err != nil {
+		klog.Errorf("RequestID: %s, Failed to record stage volume reference: %v", requestID, err)
+		return status.Errorf(codes.Unavailable, "Failed to record stage volume reference: %v", err)
+	}
+
 	// Ensure a healthy FUSE process serves this mount key. StartFuseProcess
 	// verifies the live process, mount table and connection before reusing the
 	// mount, adopts a SIGUSR1 hot-restart successor, and restages a dead mount.
@@ -92,13 +105,6 @@ func (n *nodeService) stageVolumeLocked(ctx context.Context, requestID, volumeID
 	if err := n.fuseManager.StartFuseProcess(ctx, mntPath, clusterID, masterAddrs, fsPathToMount, fuseParams); err != nil {
 		klog.Errorf("RequestID: %s, Failed to start FUSE process: %v", requestID, err)
 		return status.Errorf(codes.Unavailable, "Failed to start FUSE process: %v", err)
-	}
-
-	// Register the Stage-to-Unstage reference before any later Stage step can
-	// fail, so a static PV with an opaque handle remains discoverable for cleanup.
-	if err := n.mountState.AddStageVolume(mntPath, clusterID, volumeID); err != nil {
-		klog.Errorf("RequestID: %s, Failed to record stage volume reference: %v", requestID, err)
-		return status.Errorf(codes.Unavailable, "Failed to record stage volume reference: %v", err)
 	}
 
 	// Create staging directory
@@ -303,19 +309,24 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 	unlock := n.lockMount(mntPath, clusterID)
 	defer unlock()
 
-	// Remove volume from mount state
-	if err := n.mountState.RemoveVolume(mntPath, clusterID, volumeID); err != nil {
-		klog.Warningf("RequestID: %s, Failed to remove volume from mount state: %v", requestID, err)
+	// Release this volume's reference. For the last reference the persisted
+	// entry is kept until teardown succeeds, so a retried Unstage can still
+	// resolve an opaque static handle.
+	cleanup, err := n.mountState.ReleaseVolume(mntPath, clusterID, volumeID)
+	if err != nil {
+		klog.Errorf("RequestID: %s, Failed to release volume reference: %v", requestID, err)
+		return nil, status.Errorf(codes.Unavailable, "Failed to release volume reference: %v", err)
 	}
 
-	// Check reference count
-	mountInfo, exists = n.mountState.GetMount(mntPath, clusterID)
-	if exists && mountInfo.RefCount == 0 && len(mountInfo.StageVolumes) == 0 {
+	if cleanup {
 		// No more published or staged volumes use this mount; stop FUSE process.
+		// Cleanup failures must reach kubelet so it retries instead of leaking
+		// the mount and its ownership record.
 		klog.Infof("RequestID: %s, No more volumes using mount point %s@%s, stopping FUSE process",
 			requestID, mntPath, clusterID)
 		if err := n.fuseManager.StopFuseProcess(mntPath, clusterID); err != nil {
-			klog.Warningf("RequestID: %s, Failed to stop FUSE process: %v", requestID, err)
+			klog.Errorf("RequestID: %s, Failed to stop FUSE process: %v", requestID, err)
+			return nil, status.Errorf(codes.Unavailable, "Failed to stop FUSE process: %v", err)
 		}
 	}
 
