@@ -41,10 +41,17 @@ use once_cell::sync::OnceCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 static CLUSTER_CONF: OnceCell<ClusterConf> = OnceCell::new();
 
 static WORKER_METRICS: OnceCell<WorkerMetrics> = OnceCell::new();
+
+// Bounds the control-plane tail of the worker shutdown. The ORPC shutdown hook
+// waits for the control gRPC task, so an unbounded wait there would turn a
+// rolling restart's SIGTERM into an indefinite hang.
+const CONTROL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const CONTROL_STOP_WAIT: Duration = Duration::from_secs(8);
 
 #[derive(Clone)]
 pub struct WorkerService {
@@ -493,18 +500,43 @@ impl Worker {
             }
             stop_orpc.send_replace(true);
             tracker.shutdown();
-            tracker.wait_drained().await;
+            if tokio::time::timeout(CONTROL_DRAIN_TIMEOUT, tracker.wait_drained())
+                .await
+                .is_err()
+            {
+                log::warn!(
+                    "worker control drain exceeded {:?} with requests still in flight",
+                    CONTROL_DRAIN_TIMEOUT
+                );
+            }
             if let Some(legacy) = legacy {
-                if let Err(error) = legacy.stop().await {
-                    log::error!("worker legacy tunnel shutdown: {error}");
+                match tokio::time::timeout(CONTROL_DRAIN_TIMEOUT, legacy.stop()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => log::error!("worker legacy tunnel shutdown: {error}"),
+                    Err(_) => log::warn!(
+                        "worker legacy tunnel shutdown exceeded {:?}",
+                        CONTROL_DRAIN_TIMEOUT
+                    ),
                 }
             }
             let _ = done_tx.send(());
         });
         // The server signals gRPC shutdown before draining ORPC requests;
-        // its hooks wait for the control drain before unregistering or closing storage.
+        // its hooks wait for the control drain before unregistering or closing
+        // storage, but only up to CONTROL_STOP_WAIT: the worker must terminate
+        // on SIGTERM even if a control request never completes.
         server.add_shutdown_hook(move || {
-            let _ = done_rx.lock().expect("control shutdown poisoned").recv();
+            if done_rx
+                .lock()
+                .expect("control shutdown poisoned")
+                .recv_timeout(CONTROL_STOP_WAIT)
+                .is_err()
+            {
+                log::warn!(
+                    "worker control gRPC task did not report shutdown within {:?}; exiting anyway",
+                    CONTROL_STOP_WAIT
+                );
+            }
         });
         info!("worker control gRPC listener started on {}", address);
         let rpc_server = self

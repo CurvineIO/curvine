@@ -57,13 +57,20 @@ fn test_node_with_app<B: AppStorage>(
         peer_ids.push(id);
     }
     peer_ids.sort_unstable();
+    let mut used = vec![conf.rpc_port, conf.snapshot_rpc_port];
     conf.journal_addrs = peer_ids
         .into_iter()
         .map(|peer_id| {
             let port = if peer_id == id {
                 conf.rpc_port
             } else {
-                NetUtils::get_available_port()
+                loop {
+                    let candidate = NetUtils::get_available_port();
+                    if !used.contains(&candidate) {
+                        used.push(candidate);
+                        break candidate;
+                    }
+                }
             };
             RaftPeer::new(peer_id, &conf.hostname, port)
         })
@@ -382,13 +389,20 @@ fn test_rocks_node_with_app<B: AppStorage>(
         peer_ids.push(id);
     }
     peer_ids.sort_unstable();
+    let mut used = vec![conf.rpc_port, conf.snapshot_rpc_port];
     conf.journal_addrs = peer_ids
         .into_iter()
         .map(|peer_id| {
             let port = if peer_id == id {
                 conf.rpc_port
             } else {
-                NetUtils::get_available_port()
+                loop {
+                    let candidate = NetUtils::get_available_port();
+                    if !used.contains(&candidate) {
+                        used.push(candidate);
+                        break candidate;
+                    }
+                }
             };
             RaftPeer::new(peer_id, &conf.hostname, port)
         })
