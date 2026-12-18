@@ -28,14 +28,19 @@ flate2 = { workspace = true }
 log = { workspace = true }
 mini-moka = { workspace = true }
 num_enum = { workspace = true }
+protobuf = "2.28"
 prost = { workspace = true }
 raft = { workspace = true }
+raft-engine = { version = "0.4.2", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
 slog = { workspace = true }
 slog-stdlog = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }
 
 [build-dependencies]
 prost-build = { workspace = true }

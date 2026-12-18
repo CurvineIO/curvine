@@ -27,6 +27,44 @@ fn test_conf(name: &str) -> DBConf {
     )))
 }
 
+#[test]
+fn snapshot_covered_entries_survive_reopen_until_compacted() -> CommonResult<()> {
+    let conf = test_conf("snapshot-replay-reopen");
+    let mut storage = RocksStorageCore::new(conf.clone(), true);
+    let entries: Vec<Entry> = (1..=10)
+        .map(|index| Entry {
+            index,
+            term: 1,
+            ..Default::default()
+        })
+        .collect();
+    storage.append(&entries)?;
+    storage.set_hard_state(HardState {
+        term: 1,
+        commit: 10,
+        ..Default::default()
+    })?;
+    let mut snapshot = Snapshot::default();
+    snapshot.mut_metadata().index = 6;
+    snapshot.mut_metadata().term = 1;
+    storage.apply_snapshot(snapshot)?;
+    drop(storage);
+
+    let mut storage = RocksStorageCore::new(conf.clone(), false);
+    storage.init_state()?;
+    assert_eq!(storage.first_index(), 7);
+    assert_eq!(storage.scan_entries(4, 8)?, entries[3..7]);
+    storage.compact(5)?;
+    drop(storage);
+
+    let mut storage = RocksStorageCore::new(conf, false);
+    storage.init_state()?;
+    assert_eq!(storage.first_index(), 7);
+    assert!(storage.scan_entries(1, 5)?.is_empty());
+    assert_eq!(storage.scan_entries(5, 8)?, entries[4..7]);
+    Ok(())
+}
+
 fn assert_reseed_required(error: impl ToString, commit: u64, lower: u64, upper: u64) {
     let message = error.to_string();
     assert!(

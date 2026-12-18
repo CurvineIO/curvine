@@ -15,6 +15,7 @@
 mod data_dir_tests {
     use super::super::*;
     use curvine_config::{JournalConf, MasterConf};
+    use curvine_raft::raft::storage::LogStore;
     use curvine_raft::raft::RaftPeer;
     use curvine_runtime::common::Utils;
 
@@ -38,6 +39,124 @@ mod data_dir_tests {
             journal,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn journal_backend_classification_accepts_matching_and_rejects_mismatched_store() -> FsResult<()>
+    {
+        for backend in [LogBackend::Rocksdb, LogBackend::RaftEngine] {
+            let mut conf =
+                non_format_master_conf(&format!("backend-{}", Utils::rand_str(8)), false);
+            conf.journal.log_backend = backend;
+            drop(LogStore::from_conf(&conf.journal, true));
+            let db = conf.journal.db_conf();
+            let state =
+                JournalSystem::classify_journal_data_dir(&db.base_dir, &db.data_dir, None, backend);
+            assert_eq!(
+                state,
+                match backend {
+                    LogBackend::Rocksdb => MasterDataDirState::RocksDb,
+                    LogBackend::RaftEngine => MasterDataDirState::RaftEngine,
+                }
+            );
+            let other = match backend {
+                LogBackend::Rocksdb => LogBackend::RaftEngine,
+                LogBackend::RaftEngine => LogBackend::Rocksdb,
+            };
+            let mismatched =
+                JournalSystem::classify_journal_data_dir(&db.base_dir, &db.data_dir, None, other);
+            assert_ne!(
+                mismatched,
+                match other {
+                    LogBackend::Rocksdb => MasterDataDirState::RocksDb,
+                    LogBackend::RaftEngine => MasterDataDirState::RaftEngine,
+                }
+            );
+            fs::remove_dir_all(&conf.journal.journal_dir)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn engine_lock_alone_is_not_an_initialized_journal() -> FsResult<()> {
+        let conf = non_format_master_conf(&format!("empty-engine-{}", Utils::rand_str(8)), false);
+        fs::create_dir_all(&conf.journal.journal_dir)?;
+        fs::write(Path::new(&conf.journal.journal_dir).join("LOCK"), b"")?;
+        let db = conf.journal.db_conf();
+        assert_eq!(
+            JournalSystem::classify_journal_data_dir(
+                &db.base_dir,
+                &db.data_dir,
+                None,
+                LogBackend::RaftEngine
+            ),
+            MasterDataDirState::Invalid
+        );
+        fs::write(
+            Path::new(&conf.journal.journal_dir).join("not-a-sequence.raftlog"),
+            b"",
+        )?;
+        assert_eq!(
+            JournalSystem::classify_journal_data_dir(
+                &db.base_dir,
+                &db.data_dir,
+                None,
+                LogBackend::RaftEngine
+            ),
+            MasterDataDirState::Invalid
+        );
+        fs::remove_dir_all(&conf.journal.journal_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn master_reopens_formatted_journal_with_either_backend() -> FsResult<()> {
+        const STAGE: &str = "CURVINE_TEST_RESTART_STAGE";
+        const NAME: &str = "CURVINE_TEST_RESTART_NAME";
+        const BACKEND: &str = "CURVINE_TEST_RESTART_BACKEND";
+        if let Ok(stage) = std::env::var(STAGE) {
+            let mut conf = non_format_master_conf(&std::env::var(NAME).unwrap(), false);
+            conf.journal.log_backend = if std::env::var(BACKEND).unwrap() == "engine" {
+                LogBackend::RaftEngine
+            } else {
+                LogBackend::Rocksdb
+            };
+            conf.journal.io_threads = 1;
+            conf.journal.worker_threads = 2;
+            conf.format_master = stage == "format";
+            let master = JournalSystem::from_conf(&conf)?;
+            if stage == "write" {
+                let store = master.raft_journal.log_store();
+                store.append(&[raft::eraftpb::Entry {
+                    index: 1,
+                    term: 1,
+                    ..Default::default()
+                }])?;
+                store.set_hard_state(&raft::eraftpb::HardState {
+                    term: 1,
+                    commit: 1,
+                    ..Default::default()
+                })?;
+            } else if stage == "verify" {
+                assert_eq!(master.raft_journal.log_store().scan_entries(1, 2)?.len(), 1);
+            }
+            master.shutdown();
+            return Ok(());
+        }
+        for backend in ["rocksdb", "engine"] {
+            let name = format!("restart-{}", Utils::rand_str(8));
+            for stage in ["format", "write", "verify"] {
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", "master::journal::journal_system::journal_system_tests::data_dir_tests::master_reopens_formatted_journal_with_either_backend"])
+                    .env(STAGE, stage).env(NAME, &name).env(BACKEND, backend)
+                    .status()?;
+                assert!(status.success(), "{backend} {stage} failed: {status}");
+            }
+            let conf = non_format_master_conf(&name, false);
+            fs::remove_dir_all(&conf.master.meta_dir)?;
+            fs::remove_dir_all(&conf.journal.journal_dir)?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -101,7 +220,7 @@ mod data_dir_tests {
         let _ = fs::remove_dir_all(&conf.master.meta_dir);
         let _ = fs::remove_dir_all(&conf.journal.journal_dir);
 
-        drop(RocksLogStorage::from_conf(&conf.journal, true));
+        drop(LogStore::from_conf(&conf.journal, true));
 
         // Simulate a crash between deleting the meta store and reopening it.
         let marker = InodeStore::rebuild_marker_path(&conf.db_conf());
