@@ -99,7 +99,8 @@ func NewDriver(endpoint string, nodeID string) *Driver {
 		requestID, DriverName, driverVersion, gitCommit, buildDate)
 
 	// Check mount mode via environment variable
-	// Options: "embedded" (FUSE in CSI container) or "standalone" (independent standalone pod)
+	// Options: "embedded" (FUSE in CSI container), "standalone" (independent
+	// standalone pod), or "none" (controller-only, node RPCs are disabled)
 	// Default: "standalone" for better lifecycle management
 	mountMode := os.Getenv("MOUNT_MODE")
 	if mountMode == "" {
