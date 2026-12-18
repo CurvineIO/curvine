@@ -58,6 +58,19 @@ type nodeService struct {
 	mountLocksMu sync.Mutex
 	mountLocks   map[string]*sync.Mutex
 	mountEpochs  map[string]uint64
+
+	subPathOpsMu sync.Mutex
+	subPathOps   map[subPathOpKey]*subPathOpCall
+}
+
+type subPathOpKey struct {
+	operation string
+	path      string
+}
+
+type subPathOpCall struct {
+	done chan struct{}
+	err  error
 }
 
 func mountLifecycleKey(mntPath, clusterID string) string {
@@ -154,21 +167,38 @@ func publishContextError(ctx context.Context, requestID, phase string) error {
 var errSubPathOperationTimeout = errors.New("FUSE sub-path operation timed out")
 
 // runSubPathOp bounds a potentially blocking FUSE metadata operation so a
-// stalled daemon cannot keep a publish request parked forever.
-func (n *nodeService) runSubPathOp(ctx context.Context, op func() error) error {
+// stalled daemon cannot keep a publish request parked forever. Pending work is
+// shared per path and operation and stays registered until it actually
+// finishes, so retries do not accumulate blocked goroutines.
+func (n *nodeService) runSubPathOp(ctx context.Context, operation, path string, op func() error) error {
+	key := subPathOpKey{operation: operation, path: path}
+	n.subPathOpsMu.Lock()
+	if n.subPathOps == nil {
+		n.subPathOps = make(map[subPathOpKey]*subPathOpCall)
+	}
+	call, ok := n.subPathOps[key]
+	if !ok {
+		call = &subPathOpCall{done: make(chan struct{})}
+		n.subPathOps[key] = call
+		go func() {
+			call.err = op()
+			n.subPathOpsMu.Lock()
+			delete(n.subPathOps, key)
+			n.subPathOpsMu.Unlock()
+			close(call.done)
+		}()
+	}
+	n.subPathOpsMu.Unlock()
+
 	timeout := n.subPathTimeout
 	if timeout <= 0 {
 		timeout = fuseProbeTimeout
 	}
-	done := make(chan error, 1)
-	go func() {
-		done <- op()
-	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case err := <-done:
-		return err
+	case <-call.done:
+		return call.err
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
@@ -608,7 +638,7 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		return nil, err
 	}
 	klog.Infof("RequestID: %s, Checking if sub-path exists: %s", requestID, hostSubPath)
-	statErr := n.runSubPathOp(ctx, func() error {
+	statErr := n.runSubPathOp(ctx, "stat", hostSubPath, func() error {
 		_, err := n.statPath(hostSubPath)
 		return err
 	})
@@ -627,7 +657,7 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 				"Attempting to create through FUSE as fallback...", requestID, hostSubPath)
 
 			// Try to create through FUSE (will create in remote storage)
-			mkdirErr := n.runSubPathOp(ctx, func() error {
+			mkdirErr := n.runSubPathOp(ctx, "mkdir-all", hostSubPath, func() error {
 				return n.mkdirAllPath(hostSubPath, 0750)
 			})
 			if mkdirErr != nil {
