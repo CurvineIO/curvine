@@ -216,6 +216,7 @@ impl TestEnv {
                 hostname: "127.0.0.1".into(),
                 ip_addr: "127.0.0.1".into(),
                 rpc_port: u32::from(port),
+                control_rpc_port: None,
                 web_port: 1,
             },
             observed,
@@ -618,6 +619,7 @@ fn spawn_mock_worker(
         ip_addr: "127.0.0.1".into(),
         rpc_port: u32::from(port),
         web_port: 1,
+        control_rpc_port: None,
     };
     (addr, observed)
 }
@@ -651,6 +653,7 @@ fn spawn_withheld_mock_worker(
         ip_addr: "127.0.0.1".into(),
         rpc_port: u32::from(port),
         web_port: 1,
+        control_rpc_port: None,
     };
     (addr, observed, release)
 }
