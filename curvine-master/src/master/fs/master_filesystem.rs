@@ -2717,6 +2717,11 @@ impl MasterFilesystem {
         fs_dir.block_inode_state(id)
     }
 
+    fn is_orphaned_writing_replica(&self, block_id: i64, worker_id: u32) -> FsResult<bool> {
+        let fs_dir = self.fs_dir.read();
+        fs_dir.is_committed_block_excluding_worker(block_id, worker_id)
+    }
+
     fn follower_worker_state_enabled(&self) -> bool {
         self.conf.follower_worker_state_enabled || self.conf.follower_reads_enabled
     }
@@ -3183,7 +3188,29 @@ impl MasterFilesystem {
                         }
                     };
                     match state {
-                        BlockInodeState::File => checked.push((item, Some(BlockInodeState::File))),
+                        BlockInodeState::File => {
+                            let is_replication_target = replication_handler
+                                .as_ref()
+                                .is_some_and(|h| h.is_active_target(item.id, list.worker_id));
+                            if item.status == BlockReportStatus::Writing
+                                && list.full_report
+                                && !is_replication_target
+                            {
+                                match self.is_orphaned_writing_replica(item.id, list.worker_id) {
+                                    Ok(true) => {
+                                        delete_blocks.push(item.id);
+                                        checked.push((item, Some(BlockInodeState::Missing)));
+                                    }
+                                    Ok(false) => checked.push((item, Some(BlockInodeState::File))),
+                                    Err(e) => {
+                                        warn!("block_report {item:?}: {e}");
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                checked.push((item, Some(BlockInodeState::File)));
+                            }
+                        }
                         BlockInodeState::Missing if defer_writing_delete => {
                             warn!(
                                 "block_report deferred deletion for writing block {} on worker {} because its inode is missing",
@@ -3259,10 +3286,14 @@ impl MasterFilesystem {
                         }
                     };
 
-                    // A live replica report supersedes any earlier quarantine.
+                    // A live replica report supersedes any earlier quarantine or
+                    // pending worker delete.
                     wm.release_quarantine(list.worker_id, item.id);
                     match state {
-                        BlockInodeState::File => batch.push((true, item.id, loc)),
+                        BlockInodeState::File => {
+                            wm.cancel_remove_block(list.worker_id, item.id);
+                            batch.push((true, item.id, loc));
+                        }
                         BlockInodeState::Missing | BlockInodeState::NotFile => {
                             batch.push((false, item.id, loc));
                             wm.remove_block(list.worker_id, item.id);
@@ -10440,11 +10471,6 @@ mod tests {
     #[test]
     fn full_block_report_does_not_register_evicted_writing_replica() {
         let fs = test_fs("full-block-report-evicted-writing");
-        let file = fs.create("/degraded.bin", false).unwrap();
-        let block_id = InodeId::create_block_id(file.id, 0).unwrap();
-
-        // Worker 1 is the committed survivor; worker 2 was evicted mid-write
-        // and still holds an unfinalized Writing replica.
         let mut w1 = WorkerInfo::default();
         w1.address.worker_id = 1;
         w1.address.hostname = "w1".into();
@@ -10458,6 +10484,104 @@ mod tests {
         fs.add_test_worker(w1);
         fs.add_test_worker(w2);
 
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(2)
+            .build();
+        fs.create_with_opts("/degraded.bin", opts, OpenFlags::new_create())
+            .unwrap();
+        let lb = fs
+            .add_block(
+                "/degraded.bin",
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        let block_id = lb.block.id;
+
+        // Worker 1 is the authoritatively committed survivor; worker 2 was evicted
+        // mid-write and still holds an unfinalized Writing replica.
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 64;
+        commit.locations = vec![BlockLocation::with_id(1)];
+        fs.complete_file("/degraded.bin", None, 64, vec![commit], "", false, None)
+            .unwrap();
+
+        let report_res = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 2,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 2,
+                    full_report: true,
+                    total_len: 1,
+                    blocks: vec![BlockReportInfo::new(
+                        block_id,
+                        BlockReportStatus::Writing,
+                        StorageType::Disk,
+                        16,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            report_res.delete_blocks,
+            vec![block_id],
+            "orphaned Writing replica excluded from committed locations must be scheduled for deletion on full report"
+        );
+
+        let locs = fs.fs_dir.read().get_block_locations(block_id).unwrap();
+        let worker_ids: Vec<u32> = locs.iter().map(|l| l.worker_id).collect();
+        assert_eq!(
+            worker_ids,
+            vec![1],
+            "evicted Writing replica must not be re-advertised by full block report"
+        );
+    }
+
+    #[test]
+    fn full_block_report_keeps_writing_replica_before_authoritative_commit() {
+        let fs = test_fs("full-block-report-staggered-finalize");
+        let mut w1 = WorkerInfo::default();
+        w1.address.worker_id = 1;
+        w1.address.hostname = "w1".into();
+        w1.address.ip_addr = "127.0.0.1".into();
+        w1.address.rpc_port = 9001;
+        let mut w2 = WorkerInfo::default();
+        w2.address.worker_id = 2;
+        w2.address.hostname = "w2".into();
+        w2.address.ip_addr = "127.0.0.1".into();
+        w2.address.rpc_port = 9002;
+        fs.add_test_worker(w1);
+        fs.add_test_worker(w2);
+
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(2)
+            .build();
+        fs.create_with_opts("/staggered.bin", opts, OpenFlags::new_create())
+            .unwrap();
+        let lb = fs
+            .add_block(
+                "/staggered.bin",
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        let block_id = lb.block.id;
+
+        // w1 finalizes and reports before the client calls complete_file().
         fs.block_report(
             BlockReportList {
                 report_id: 1,
@@ -10477,32 +10601,215 @@ mod tests {
         )
         .unwrap();
 
+        // w2 is still completing the same write and sends a full report with Writing.
+        // Because the client has not authoritatively committed the block yet, w2 must
+        // NOT be scheduled for deletion.
+        let report_res = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 2,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 2,
+                    full_report: true,
+                    total_len: 1,
+                    blocks: vec![BlockReportInfo::new(
+                        block_id,
+                        BlockReportStatus::Writing,
+                        StorageType::Disk,
+                        64,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            report_res.delete_blocks.is_empty(),
+            "staggered Finalized report before client commit must not delete healthy Writing replica"
+        );
+
+        // Preallocated blocks (BlockMeta::with_alloc) have len > 0 and locs == None,
+        // with alloc_opts == Some(...) until BlockMeta::commit clears alloc_opts.
+        // Staggered Finalized from w1 before complete_file must not delete w2 either.
+        let prealloc_opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(2)
+            .build();
+        fs.create_with_opts(
+            "/staggered-prealloc.bin",
+            prealloc_opts,
+            OpenFlags::new_create(),
+        )
+        .unwrap();
+        let prealloc_blocks = fs
+            .resize("/staggered-prealloc.bin", FileAllocOpts::with_truncate(64))
+            .unwrap();
+        let prealloc_block_id = prealloc_blocks.block_locs[0].block.id;
+
         fs.block_report(
             BlockReportList {
-                report_id: 2,
+                report_id: 3,
                 batch_index: None,
                 cluster_id: "curvine".into(),
-                worker_id: 2,
-                full_report: true,
+                worker_id: 1,
+                full_report: false,
                 total_len: 1,
                 blocks: vec![BlockReportInfo::new(
-                    block_id,
-                    BlockReportStatus::Writing,
+                    prealloc_block_id,
+                    BlockReportStatus::Finalized,
                     StorageType::Disk,
-                    16,
+                    64,
                 )],
             },
             None,
         )
         .unwrap();
 
-        let locs = fs.fs_dir.read().get_block_locations(block_id).unwrap();
-        let worker_ids: Vec<u32> = locs.iter().map(|l| l.worker_id).collect();
-        assert_eq!(
-            worker_ids,
-            vec![1],
-            "evicted Writing replica must not be re-advertised by full block report"
+        let prealloc_res = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 4,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 2,
+                    full_report: true,
+                    total_len: 1,
+                    blocks: vec![BlockReportInfo::new(
+                        prealloc_block_id,
+                        BlockReportStatus::Writing,
+                        StorageType::Disk,
+                        64,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            prealloc_res.delete_blocks.is_empty(),
+            "staggered Finalized report on uncommitted preallocated block must not delete healthy Writing replica"
         );
+    }
+
+    #[test]
+    fn full_block_report_skips_active_replication_target_and_cancels_stale_remove() {
+        use crate::master::replication::master_replication_manager::MasterReplicationManager;
+
+        let fs = test_fs("full-block-report-active-replication");
+        let block_id = replication_file(&fs, "/active-replication.bin");
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 64;
+        commit.locations = vec![BlockLocation::with_id(100)];
+        fs.complete_file(
+            "/active-replication.bin",
+            None,
+            64,
+            vec![commit],
+            "",
+            false,
+            None,
+        )
+        .unwrap();
+
+        let conf = ClusterConf::format();
+        let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+        let w200_addr = fs
+            .worker_manager
+            .read()
+            .get_worker(200)
+            .unwrap()
+            .address
+            .clone();
+        manager.insert_test_active_target(block_id, w200_addr);
+
+        // Active replication target reporting Writing must not be queued for deletion.
+        let report_res = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 1,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 200,
+                    full_report: true,
+                    total_len: 1,
+                    blocks: vec![BlockReportInfo::new(
+                        block_id,
+                        BlockReportStatus::Writing,
+                        StorageType::Disk,
+                        32,
+                    )],
+                },
+                Some(MasterReplicationHandler::new(manager.clone())),
+            )
+            .unwrap();
+        assert!(report_res.delete_blocks.is_empty());
+
+        // Even if a stale remove was queued before publication, publishing the
+        // replication location cancels it so a subsequent heartbeat emits no DeleteBlock.
+        fs.worker_manager.write().remove_block(200, block_id);
+        let session = fs
+            .worker_manager
+            .read()
+            .get_worker(200)
+            .unwrap()
+            .worker_session_id
+            .clone();
+        assert_eq!(
+            manager
+                .publish_test_location(block_id, BlockLocation::with_id(200), &session)
+                .unwrap(),
+            Some(true)
+        );
+        let cmds = fs.worker_manager.write().block_map.handle_heartbeat(200);
+        assert!(
+            cmds.is_empty(),
+            "stale pending remove must not outlive successful replication publication (got {} cmds)",
+            cmds.len()
+        );
+    }
+
+    #[test]
+    fn full_block_report_keeps_uncommitted_writing_replica() {
+        let fs = test_fs("full-block-report-uncommitted-writing");
+        let file = fs.create("/in-flight.bin", false).unwrap();
+        let block_id = InodeId::create_block_id(file.id, 0).unwrap();
+
+        let mut w1 = WorkerInfo::default();
+        w1.address.worker_id = 1;
+        w1.address.hostname = "w1".into();
+        w1.address.ip_addr = "127.0.0.1".into();
+        w1.address.rpc_port = 9001;
+        fs.add_test_worker(w1);
+
+        // No committed locations exist yet: full block report must not delete
+        // an actively writing replica.
+        let report_res = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 1,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 1,
+                    full_report: true,
+                    total_len: 1,
+                    blocks: vec![BlockReportInfo::new(
+                        block_id,
+                        BlockReportStatus::Writing,
+                        StorageType::Disk,
+                        16,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+        assert!(report_res.delete_blocks.is_empty());
+        assert!(fs
+            .fs_dir
+            .read()
+            .get_block_locations(block_id)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

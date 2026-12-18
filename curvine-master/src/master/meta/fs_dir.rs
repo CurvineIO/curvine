@@ -1138,6 +1138,28 @@ impl FsDir {
         Ok(self.store.get_block_locations(block_id)?)
     }
 
+    /// Returns true only when `block_id` belongs to a live file inode, has an
+    /// authoritative client commit (`len > 0 && locs.is_none() && alloc_opts.is_none()`),
+    /// and its committed location set is non-empty and excludes `worker_id`.
+    pub(crate) fn is_committed_block_excluding_worker(
+        &self,
+        block_id: i64,
+        worker_id: u32,
+    ) -> FsResult<bool> {
+        let inode_id = InodeId::get_id(block_id);
+        let Some(File(file)) = self.store.get_inode(inode_id, None)? else {
+            return Ok(false);
+        };
+        let Some(meta) = file.blocks.iter().find(|block| block.id == block_id) else {
+            return Ok(false);
+        };
+        if meta.len == 0 || meta.locs.is_some() || meta.alloc_opts.is_some() {
+            return Ok(false);
+        }
+        let locs = self.store.get_block_locations(block_id)?;
+        Ok(!locs.is_empty() && !locs.iter().any(|loc| loc.worker_id == worker_id))
+    }
+
     /// Returns replication state only when the block still belongs to the current file version.
     pub(crate) fn replication_block_state(
         &self,

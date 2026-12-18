@@ -194,6 +194,7 @@ where
     let mut first_err: Option<(WorkerAddress, FsError)> = None;
     let mut survivors = Vec::with_capacity(inners.len());
 
+    debug_assert_eq!(inners.len(), results.len());
     for (adapter, res) in inners.drain(..).zip(results) {
         match res {
             Ok(()) => survivors.push(adapter),

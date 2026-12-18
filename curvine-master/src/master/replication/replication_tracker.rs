@@ -157,6 +157,26 @@ impl ReplicationTracker {
         }
     }
 
+    pub(super) fn is_active_target(&self, block_id: BlockId, worker_id: WorkerId) -> bool {
+        let Some(state) = self.active.get(&block_id) else {
+            return false;
+        };
+        match state.value() {
+            ReplicationState::Inflight(job) => job.attempt.target_worker.worker_id == worker_id,
+            ReplicationState::Uncertain(job) => job.attempt.target_worker.worker_id == worker_id,
+            ReplicationState::Completing(job) => job.attempt.target_worker.worker_id == worker_id,
+            ReplicationState::Queued | ReplicationState::Quarantined { .. } => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_test_completing(&self, block_id: BlockId, attempt: ReplicationAttempt) {
+        self.active.insert(
+            block_id,
+            ReplicationState::Completing(CompletingReplicationJob { attempt }),
+        );
+    }
+
     pub(super) fn queue(&self, block_id: BlockId, now_ms: u64) -> bool {
         match self.active.entry(block_id) {
             Entry::Vacant(entry) => {
