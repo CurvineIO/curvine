@@ -76,6 +76,12 @@ pub enum RpcCode {
     ListTransfers = 52,
     ListTransferTenants = 53,
     RetryTransfer = 54,
+    // Worker -> transfer service: report admission state, receive a quota.
+    SyncTransferWorker = 66,
+    // Read (and optionally change) the cluster-wide transfer budget.
+    TransferConcurrency = 67,
+    // Debugging aid: set the budget the probe is at, once.
+    SetTransferConcurrencyTarget = 68,
     GetFileBlockDetails = 55,
     WorkerHeartbeat = 40,
     WorkerBlockReport = 41,
@@ -159,6 +165,92 @@ impl RpcCode {
 mod tests {
     use super::RpcCode;
     use curvine_model::OpenFlags;
+
+    #[test]
+    fn all_rpc_codes_have_distinct_discriminants() {
+        let codes = [
+            RpcCode::Undefined,
+            RpcCode::Heartbeat,
+            RpcCode::Mkdir,
+            RpcCode::Delete,
+            RpcCode::CreateFile,
+            RpcCode::OpenFile,
+            RpcCode::AppendFile,
+            RpcCode::FileStatus,
+            RpcCode::ListStatus,
+            RpcCode::Exists,
+            RpcCode::Rename,
+            RpcCode::AddBlock,
+            RpcCode::CompleteFile,
+            RpcCode::GetBlockLocations,
+            RpcCode::GetFilesystemInfo,
+            RpcCode::SetAttr,
+            RpcCode::Symlink,
+            RpcCode::Link,
+            RpcCode::ResizeFile,
+            RpcCode::AssignWorker,
+            RpcCode::GetLock,
+            RpcCode::SetLock,
+            RpcCode::ListLock,
+            RpcCode::CreateFilesBatch,
+            RpcCode::AddBlocksBatch,
+            RpcCode::CompleteFilesBatch,
+            RpcCode::Free,
+            RpcCode::ListOptions,
+            RpcCode::GetCvMetadataSnapshotPage,
+            RpcCode::GlobStatus,
+            RpcCode::Mount,
+            RpcCode::UnMount,
+            RpcCode::UpdateMount,
+            RpcCode::GetMountTable,
+            RpcCode::GetMountInfo,
+            RpcCode::CancelJob,
+            RpcCode::SubmitTask,
+            RpcCode::WorkerHeartbeat,
+            RpcCode::WorkerBlockReport,
+            RpcCode::SubmitBlockReplicationJob,
+            RpcCode::ReportBlockReplicationResult,
+            RpcCode::RequestReplacementWorker,
+            RpcCode::ReportUnderReplicatedBlocks,
+            RpcCode::SubmitTransfer,
+            RpcCode::GetTransferStatus,
+            RpcCode::CancelTransfer,
+            RpcCode::ReportTransferTask,
+            RpcCode::QueryTransferTask,
+            RpcCode::WatchTransfer,
+            RpcCode::ListTransfers,
+            RpcCode::ListTransferTenants,
+            RpcCode::RetryTransfer,
+            RpcCode::SyncTransferWorker,
+            RpcCode::TransferConcurrency,
+            RpcCode::SetTransferConcurrencyTarget,
+            RpcCode::GetFileBlockDetails,
+            RpcCode::PrepareReplication,
+            RpcCode::ReconcileReplication,
+            RpcCode::SubmitFencedReplication,
+            RpcCode::ClientHeartbeat,
+            RpcCode::MetricsReport,
+            RpcCode::ListTrash,
+            RpcCode::RestoreTrash,
+            RpcCode::EmptyTrash,
+            RpcCode::SubmitLoadHints,
+            RpcCode::CreateLeaderSnapshot,
+            RpcCode::BindMount,
+            RpcCode::WriteBlock,
+            RpcCode::ReadBlock,
+            RpcCode::WriteBlocksBatch,
+            RpcCode::WriteCommitsBatch,
+            RpcCode::WriteReplicationBlock,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for code in codes {
+            assert!(seen.insert(i8::from(code)), "duplicate RPC code {code:?}");
+        }
+        assert_eq!(i8::from(RpcCode::SubmitLoadHints), 65);
+        assert_eq!(i8::from(RpcCode::SyncTransferWorker), 66);
+        assert_eq!(i8::from(RpcCode::TransferConcurrency), 67);
+        assert_eq!(i8::from(RpcCode::SetTransferConcurrencyTarget), 68);
+    }
 
     #[test]
     fn follower_read_allowlist_is_explicit_and_excludes_trash_and_unknown_codes() {
