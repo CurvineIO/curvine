@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -699,6 +698,35 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		unlock()
 	}
 
+	// A retried Publish (kubelet timeout, plugin restart) would otherwise stack
+	// another bind mount on the target, and a single Unpublish would only
+	// remove the top layer. Detach every existing layer first.
+	mountedInTable := n.mountedInTable
+	if mountedInTable == nil {
+		mountedInTable = mountTableHas
+	}
+	lazyUnmount := n.lazyUnmount
+	if lazyUnmount == nil {
+		lazyUnmount = umountLazy
+	}
+	const maxExistingBindLayers = 8
+	for layer := 0; ; layer++ {
+		mounted, err := mountedInTable(targetPath)
+		if err != nil {
+			return nil, status.Errorf(codes.Unavailable, "Failed to inspect mount table for %s: %v", targetPath, err)
+		}
+		if !mounted {
+			break
+		}
+		if layer >= maxExistingBindLayers {
+			return nil, status.Errorf(codes.Unavailable, "Target %s still carries bind mounts after %d unmount attempts", targetPath, maxExistingBindLayers)
+		}
+		klog.Infof("RequestID: %s, Target %s already carries a bind mount, replacing it (layer %d)", requestID, targetPath, layer+1)
+		if err := lazyUnmount(targetPath); err != nil {
+			return nil, status.Errorf(codes.Unavailable, "Failed to clear existing bind at %s: %v", targetPath, err)
+		}
+	}
+
 	// Bind mount sub-path to target path
 	klog.Infof("RequestID: %s, Bind mounting %s to %s", requestID, hostSubPath, targetPath)
 	readOnly := IsReadOnlyRequest(request)
@@ -761,14 +789,24 @@ func (n *nodeService) NodeUnpublishVolume(ctx context.Context, request *csi.Node
 	if lazyUnmount == nil {
 		lazyUnmount = umountLazy
 	}
-	mounted, err := mountedInTable(target)
-	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to inspect mount table for %s: %v", target, err)
-	}
-	if !mounted {
-		klog.Infof("RequestID: %s, Target path %s is not in the mount table, treating as already unmounted", requestID, target)
-	} else {
-		klog.Infof("RequestID: %s, Unmounting volume %s from %s", requestID, volumeID, target)
+	// Unmount every layer: a retried publish could have stacked bind mounts on
+	// this target, and a single unmount would leave the older layers attached.
+	const maxUnmountLayers = 8
+	for layer := 0; ; layer++ {
+		mounted, err := mountedInTable(target)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "Failed to inspect mount table for %s: %v", target, err)
+		}
+		if !mounted {
+			if layer == 0 {
+				klog.Infof("RequestID: %s, Target path %s is not in the mount table, treating as already unmounted", requestID, target)
+			}
+			break
+		}
+		if layer >= maxUnmountLayers {
+			return nil, status.Errorf(codes.Internal, "Target %s still carries bind mounts after %d unmount attempts", target, maxUnmountLayers)
+		}
+		klog.Infof("RequestID: %s, Unmounting volume %s from %s (layer %d)", requestID, volumeID, target, layer+1)
 		if err := lazyUnmount(target); err != nil {
 			klog.Errorf("RequestID: %s, Failed to unmount volume %s from %s: %v", requestID, volumeID, target, err)
 			return nil, status.Errorf(codes.Internal, "Failed to unmount volume %s from %s: %v", volumeID, target, err)
@@ -862,51 +900,4 @@ func isValidVolumeCapabilities(volCaps []*csi.VolumeCapability) bool {
 		}
 	}
 	return foundAll
-}
-
-// getCurvinePath determines the curvine filesystem path to mount
-func getCurvinePath(publishContext, volumeContext map[string]string, volumeID, requestID string) string {
-	// First try to get curvinePath from publishContext
-	if curvinePath := publishContext["curvinePath"]; curvinePath != "" {
-		klog.Infof("RequestID: %s, Using curvinePath from publishContext: %s", requestID, curvinePath)
-		return curvinePath
-	}
-
-	// If not in publishContext, try to get from volumeContext
-	if curvinePath := volumeContext["curvinePath"]; curvinePath != "" {
-		klog.Infof("RequestID: %s, Using curvinePath from volumeContext: %s", requestID, curvinePath)
-		return curvinePath
-	}
-
-	// If neither exists, use volumeID as curvinePath
-	klog.Infof("RequestID: %s, curvinePath not found in contexts, using volumeID as curvinePath: %s", requestID, volumeID)
-	return volumeID
-}
-
-// buildMountOptions constructs mount options from the request
-func buildMountOptions(request *csi.NodePublishVolumeRequest, requestID string) string {
-	var mountFlags []string
-	volCap := request.GetVolumeCapability()
-
-	// Add mount flags from volume capability
-	if m := volCap.GetMount(); m != nil {
-		mountFlags = append(mountFlags, m.MountFlags...)
-	}
-
-	// Check if volume should be mounted as read-only
-	readOnly := request.GetReadonly() ||
-		volCap.AccessMode.GetMode() == csi.VolumeCapability_AccessMode_MULTI_NODE_READER_ONLY
-
-	if readOnly {
-		mountFlags = append(mountFlags, "ro")
-		klog.Infof("RequestID: %s, Volume will be mounted as read-only", requestID)
-	} else {
-		klog.Infof("RequestID: %s, Volume will be mounted as read-write", requestID)
-	}
-
-	// Format mount options as command line arguments
-	if len(mountFlags) > 0 {
-		return "-o " + strings.Join(mountFlags, ",")
-	}
-	return ""
 }

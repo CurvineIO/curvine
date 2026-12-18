@@ -113,8 +113,8 @@ func TestUpdateSecretDataRetriesConflict(t *testing.T) {
 		secretName: "curvine-csi-mount-node-1",
 	}
 	ctx := context.Background()
-	if err := client.CreateOrUpdateSecret(ctx, map[string]string{SecretDataKeyMounts: "initial"}); err != nil {
-		t.Fatalf("CreateOrUpdateSecret: %v", err)
+	if err := client.CreateSecret(ctx, map[string]string{SecretDataKeyMounts: "initial"}); err != nil {
+		t.Fatalf("CreateSecret: %v", err)
 	}
 	clientset, ok := client.clientset.(*fake.Clientset)
 	if !ok {

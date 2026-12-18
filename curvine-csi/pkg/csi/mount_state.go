@@ -18,10 +18,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/klog"
 )
 
@@ -66,7 +68,10 @@ type MountState struct {
 	ctx     context.Context
 }
 
-// NewMountState creates a new MountState manager
+// NewMountState creates a new MountState manager. A load failure is fatal for
+// the node plugin: starting with an empty map would let the first persist
+// overwrite the Secret with a table that lost every existing mount's ownership
+// record.
 func NewMountState(client *K8sClient) (*MountState, error) {
 	ms := &MountState{
 		client: client,
@@ -74,9 +79,8 @@ func NewMountState(client *K8sClient) (*MountState, error) {
 		ctx:    context.Background(),
 	}
 
-	// Load existing state from Secret
 	if err := ms.loadFromSecret(); err != nil {
-		klog.Warningf("Failed to load mount state from Secret: %v, starting with empty state", err)
+		return nil, fmt.Errorf("failed to load mount state from Secret: %w", err)
 	}
 
 	return ms, nil
@@ -87,17 +91,24 @@ func getMountKey(mntPath, clusterID string) string {
 	return fmt.Sprintf("%s@%s", mntPath, clusterID)
 }
 
-// loadFromSecret loads mount state from Kubernetes Secret
+// loadFromSecret loads mount state from Kubernetes Secret. A missing Secret or
+// key means this node has never staged a volume and is not an error; every
+// other failure (API error, corrupt JSON) is returned so the caller fails
+// closed instead of overwriting persisted ownership with an empty table.
 func (ms *MountState) loadFromSecret() error {
 	ms.mutex.Lock()
 	defer ms.mutex.Unlock()
 
-	data, err := ms.client.GetSecretData(ms.ctx, SecretDataKeyMounts)
+	secret, err := ms.client.GetSecret(ms.ctx)
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		return err
 	}
 
-	if data == "" {
+	data := secret.Data[SecretDataKeyMounts]
+	if len(data) == 0 {
 		klog.V(5).Infof("Secret data is empty, starting with empty mount state")
 		return nil
 	}
@@ -106,12 +117,15 @@ func (ms *MountState) loadFromSecret() error {
 		Mounts []*MountInfo `json:"mounts"`
 	}
 
-	if err := json.Unmarshal([]byte(data), &mountsData); err != nil {
+	if err := json.Unmarshal(data, &mountsData); err != nil {
 		return fmt.Errorf("failed to unmarshal mount state: %v", err)
 	}
 
 	ms.mounts = make(map[string]*MountInfo)
 	for _, mount := range mountsData.Mounts {
+		if mount == nil {
+			continue
+		}
 		key := getMountKey(mount.MntPath, mount.ClusterID)
 		ms.mounts[key] = mount
 	}
@@ -191,21 +205,16 @@ func cloneMounts(mounts map[string]*MountInfo) map[string]*MountInfo {
 
 // GetMount retrieves mount information
 func (ms *MountState) GetMount(mntPath, clusterID string) (*MountInfo, bool) {
-	klog.Infof("GetMount: acquiring RLock for mntPath: %s, clusterID: %s", mntPath, clusterID)
 	ms.mutex.RLock()
 	defer ms.mutex.RUnlock()
-	klog.Infof("GetMount: RLock acquired, checking mounts map")
 
 	key := getMountKey(mntPath, clusterID)
-	klog.Infof("GetMount: looking for key: %s", key)
 	mount, exists := ms.mounts[key]
-	if exists {
-		klog.Infof("GetMount: mount found, FusePID: %d", mount.FusePID)
-		// Return a copy to avoid race conditions
-		return copyMountInfo(mount), true
+	if !exists {
+		return nil, false
 	}
-	klog.Infof("GetMount: mount not found for key: %s", key)
-	return nil, false
+	// Return a copy to avoid race conditions
+	return copyMountInfo(mount), true
 }
 
 // GetMountByClusterID finds mount information by cluster-id (returns first match)
@@ -251,7 +260,9 @@ func (ms *MountState) FindMountsByClusterIDAndFSPath(clusterID, fsPath string) [
 
 	var matches []*MountInfo
 	for _, mount := range ms.mounts {
-		if mount.ClusterID == clusterID && mount.FSPath == fsPath {
+		// Volume handles carry the raw fs-path from the PV, which may not be
+		// cleaned ("/data/"); the staged entry stores the normalised form.
+		if mount.ClusterID == clusterID && path.Clean(mount.FSPath) == path.Clean(fsPath) {
 			matches = append(matches, copyMountInfo(mount))
 		}
 	}

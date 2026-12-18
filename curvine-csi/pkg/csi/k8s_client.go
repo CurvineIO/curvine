@@ -84,8 +84,11 @@ func (c *K8sClient) GetSecret(ctx context.Context) (*corev1.Secret, error) {
 	return secret, nil
 }
 
-// CreateOrUpdateSecret creates or updates the mount state Secret
-func (c *K8sClient) CreateOrUpdateSecret(ctx context.Context, data map[string]string) error {
+// CreateSecret creates the mount state Secret. It is only used when a read
+// reported NotFound; callers treat AlreadyExists as a raced creation and retry
+// the read-modify-write cycle. Updating here with a freshly built object would
+// drop the resourceVersion and every other key.
+func (c *K8sClient) CreateSecret(ctx context.Context, data map[string]string) error {
 	secretData := make(map[string][]byte)
 	for k, v := range data {
 		secretData[k] = []byte(v)
@@ -104,24 +107,13 @@ func (c *K8sClient) CreateOrUpdateSecret(ctx context.Context, data map[string]st
 		Data: secretData,
 	}
 
-	// Try to get existing secret
-	_, err := c.clientset.CoreV1().Secrets(c.namespace).Get(ctx, c.secretName, metav1.GetOptions{})
-	if err != nil {
-		// Secret doesn't exist, create it
-		_, err = c.clientset.CoreV1().Secrets(c.namespace).Create(ctx, secret, metav1.CreateOptions{})
-		if err != nil {
-			return fmt.Errorf("failed to create secret: %v", err)
+	if _, err := c.clientset.CoreV1().Secrets(c.namespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return err
 		}
-		klog.V(5).Infof("Created Secret: %s/%s", c.namespace, c.secretName)
-	} else {
-		// Secret exists, update it
-		_, err = c.clientset.CoreV1().Secrets(c.namespace).Update(ctx, secret, metav1.UpdateOptions{})
-		if err != nil {
-			return fmt.Errorf("failed to update secret: %v", err)
-		}
-		klog.V(5).Infof("Updated Secret: %s/%s", c.namespace, c.secretName)
+		return fmt.Errorf("failed to create secret: %w", err)
 	}
-
+	klog.V(5).Infof("Created Secret: %s/%s", c.namespace, c.secretName)
 	return nil
 }
 
@@ -164,9 +156,19 @@ func (c *K8sClient) UpdateSecretData(ctx context.Context, key, value string) err
 		secret, err := c.GetSecret(ctx)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
-				// Secret doesn't exist, create it with this data
+				// Secret doesn't exist; create it with this data. Another writer
+				// (a surge peer) may win the create, in which case retry the
+				// read-modify-write cycle instead of failing the mount.
 				klog.Infof("Secret %s/%s not found, creating it", c.namespace, c.secretName)
-				return c.CreateOrUpdateSecret(ctx, map[string]string{key: value})
+				createErr := c.CreateSecret(ctx, map[string]string{key: value})
+				if createErr == nil {
+					return nil
+				}
+				if apierrors.IsAlreadyExists(createErr) {
+					klog.Warningf("Secret %s/%s was created concurrently, retrying", c.namespace, c.secretName)
+					continue
+				}
+				return fmt.Errorf("failed to create secret: %w", createErr)
 			}
 			return fmt.Errorf("failed to get secret: %v", err)
 		}
