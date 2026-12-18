@@ -16,7 +16,7 @@ use curvine_client_core::file::CurvineFileSystem;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::Path;
-use curvine_model::{MountInfo, TransferKind, WorkerInfo};
+use curvine_model::{MountInfo, TransferKind, WorkerAddress, WorkerInfo};
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::RpcRuntime;
 use log::warn;
@@ -90,6 +90,20 @@ impl ClusterMetadataCache {
 
     pub fn snapshot(&self) -> ClusterSnapshot {
         self.snapshot.read().clone()
+    }
+
+    /// Address of the worker that ran a task attempt.
+    ///
+    /// An exact `(worker_id, session)` match is preferred. A restarted worker
+    /// keeps its numeric id but gets a new session, so the lookup falls back to
+    /// the id: the id identifies the node that ran the task, and historical
+    /// tasks keep their address after a restart. Only live workers are in the
+    /// snapshot, so a removed worker still resolves to `None`.
+    pub fn worker_address(&self, worker_id: u32, worker_session_id: &str) -> Option<WorkerAddress> {
+        if worker_id == 0 {
+            return None;
+        }
+        worker_address_in(&self.snapshot.read().workers, worker_id, worker_session_id)
     }
 
     #[cfg(test)]
@@ -486,6 +500,25 @@ fn worker_supports_task(worker: &WorkerInfo, task_type: TransferKind) -> bool {
     worker.transfer_capabilities.task_types.contains(&task_type)
 }
 
+fn worker_address_in(
+    workers: &[WorkerInfo],
+    worker_id: u32,
+    worker_session_id: &str,
+) -> Option<WorkerAddress> {
+    let exact = workers.iter().find(|worker| {
+        !worker_session_id.is_empty()
+            && worker.worker_id() == worker_id
+            && worker.worker_session_id == worker_session_id
+    });
+    exact
+        .or_else(|| {
+            workers
+                .iter()
+                .find(|worker| worker.worker_id() == worker_id)
+        })
+        .map(|worker| worker.address.clone())
+}
+
 fn missing_task_capability(task_type: TransferKind) -> FsError {
     FsError::common(format!(
         "No live worker supports transfer task type {}",
@@ -552,6 +585,37 @@ mod tests {
     fn legacy_worker_still_receives_load() {
         let legacy = worker(vec![TransferKind::Load, TransferKind::Export]);
         assert!(worker_supports_task(&legacy, TransferKind::Load));
+    }
+
+    #[test]
+    fn worker_address_requires_the_matching_session() {
+        let mut first = worker(vec![TransferKind::Load]);
+        first.address.worker_id = 7;
+        first.address.hostname = "host-a".to_string();
+        first.address.ip_addr = "192.0.2.7".to_string();
+        first.address.rpc_port = 8995;
+        first.worker_session_id = "session-a".to_string();
+        let mut second = first.clone();
+        second.worker_session_id = "session-b".to_string();
+
+        let workers = [first, second];
+        let address = worker_address_in(&workers, 7, "session-a").unwrap();
+        assert_eq!(address.worker_id, 7);
+        assert_eq!(address.ip_addr, "192.0.2.7");
+        assert_eq!(address.rpc_port, 8995);
+        // A restarted worker keeps the id with a new session; historical tasks
+        // still resolve to the node, while an unknown id resolves to nothing.
+        assert_eq!(
+            worker_address_in(&workers, 7, "session-old")
+                .unwrap()
+                .ip_addr,
+            "192.0.2.7"
+        );
+        assert_eq!(
+            worker_address_in(&workers, 7, "").unwrap().ip_addr,
+            "192.0.2.7"
+        );
+        assert!(worker_address_in(&workers, 8, "session-a").is_none());
     }
 }
 
