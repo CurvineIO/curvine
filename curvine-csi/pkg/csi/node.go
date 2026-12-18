@@ -665,9 +665,16 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	mountKey := GenerateMountKeyWithFuseParams(masterAddrs, fsPath, fuseParams)
 	mntPath := ComputeFuseMntPath(mountKey)
 
+	// The implicit Publish->Stage fallback records the volume's initial stage
+	// reference and may start the daemon. Take the per-volume lock before the
+	// mount lock (same order as Stage/Unstage), then release both before
+	// sub-path I/O so Unstage cannot acknowledge cleanup during that first
+	// ownership write.
+	volumeUnlock := n.lockVolume(volumeID)
 	unlock := n.lockMount(mntPath, clusterID)
 	epoch, err := n.ensurePublishMountLocked(ctx, requestID, volumeID, masterAddrs, fsPath, fuseParams, mntPath, clusterID, curvinePath)
 	unlock()
+	volumeUnlock()
 	if err != nil {
 		return nil, err
 	}
