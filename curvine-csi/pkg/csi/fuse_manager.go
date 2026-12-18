@@ -70,6 +70,7 @@ type FuseManager struct {
 	killProcessFn        func(proc *FuseProcess) error
 	reapAdoptedFn        func(proc *FuseProcess)
 	reapUnmanagedFn      func(pid int)
+	updateAdoptedPIDFn   func(mntPath, clusterID string, oldPID, newPID int) error
 	wait4Fn              func(pid int, status *syscall.WaitStatus, options int, rusage *syscall.Rusage) (int, error)
 	reapTimeout          time.Duration
 	reapInterval         time.Duration
@@ -380,6 +381,27 @@ func (fm *FuseManager) updateStatePID(mntPath, clusterID string, pid int) error 
 		return nil
 	}
 	return fm.mountState.UpdateFusePID(mntPath, clusterID, pid)
+}
+
+// updateAdoptedStatePID persists a hot-restart successor PID only while the
+// mount still records the exited process. A concurrent restage may already have
+// persisted a newer process, and this background path must not overwrite it.
+func (fm *FuseManager) updateAdoptedStatePID(mntPath, clusterID string, oldPID, newPID int) error {
+	if fm.updateAdoptedPIDFn != nil {
+		return fm.updateAdoptedPIDFn(mntPath, clusterID, oldPID, newPID)
+	}
+	if fm.mountState == nil {
+		return nil
+	}
+	updated, err := fm.mountState.UpdateFusePIDIfMatches(mntPath, clusterID, oldPID, newPID)
+	if err != nil {
+		return err
+	}
+	if !updated {
+		klog.Infof("Skipping stale adopted FUSE PID %d -> %d for %s@%s: mount state already records another process",
+			oldPID, newPID, mntPath, clusterID)
+	}
+	return nil
 }
 
 // MountReady reports whether the FUSE process and its kernel mount for this
@@ -1092,7 +1114,7 @@ func (fm *FuseManager) handleProcessExit(key string, proc *FuseProcess) {
 		if live {
 			fm.mutex.Unlock()
 			klog.Infof("Adopted FUSE successor for %s: PID %d -> %d", key, proc.PID, adopted.PID)
-			if err := fm.updateStatePID(proc.MntPath, adopted.ClusterID, adopted.PID); err != nil {
+			if err := fm.updateAdoptedStatePID(proc.MntPath, adopted.ClusterID, proc.PID, adopted.PID); err != nil {
 				klog.Warningf("Failed to persist adopted FUSE PID for %s: %v", proc.MntPath, err)
 			}
 			go fm.watchAdoptedProcess(key, adopted)
@@ -1169,6 +1191,7 @@ func listFuseProcesses(mntPath string) []fuseProcInfo {
 	if err != nil {
 		return nil
 	}
+	executableNames := fuseExecutableNames()
 	var procs []fuseProcInfo
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -1194,7 +1217,7 @@ func listFuseProcesses(mntPath string) []fuseProcInfo {
 			continue
 		}
 		args := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
-		if !cmdlineServesMount(args, mntPath) {
+		if !cmdlineServesMountWithExecutable(args, mntPath, executableNames) {
 			continue
 		}
 		procs = append(procs, fuseProcInfo{PID: pid, StartTime: startBefore})
@@ -1204,7 +1227,56 @@ func listFuseProcesses(mntPath string) []fuseProcInfo {
 }
 
 func cmdlineServesMount(args []string, mntPath string) bool {
-	if len(args) == 0 || filepath.Base(args[0]) != "curvine-fuse" {
+	return cmdlineServesMountWithExecutable(args, mntPath, fuseExecutableNames())
+}
+
+// fuseExecutableNames returns the accepted executable basenames for a FUSE
+// daemon: the configured binary path and its resolved symlink target. A hot
+// restart can re-exec either identity, and a renamed/symlinked launch can keep
+// either argv[0] basename.
+func fuseExecutableNames() map[string]struct{} {
+	names := make(map[string]struct{})
+	addPath := func(path string) {
+		if path == "" {
+			return
+		}
+		names[filepath.Base(path)] = struct{}{}
+	}
+	configured := ResolveFuseBinaryPath()
+	if configured == "" {
+		configured = "curvine-fuse"
+	}
+	addPath(configured)
+	if abs, err := filepath.Abs(configured); err == nil {
+		addPath(abs)
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			addPath(resolved)
+		}
+	}
+	if resolved, err := filepath.EvalSymlinks(configured); err == nil {
+		addPath(resolved)
+	}
+	return names
+}
+
+func fuseExecutableMatches(argv0 string, names map[string]struct{}) bool {
+	if argv0 == "" {
+		return false
+	}
+	if _, ok := names[filepath.Base(argv0)]; ok {
+		return true
+	}
+	// A renamed symlink to the configured binary may appear in argv[0] even
+	// though the configured path has a different basename.
+	if resolved, err := filepath.EvalSymlinks(argv0); err == nil {
+		_, ok := names[filepath.Base(resolved)]
+		return ok
+	}
+	return false
+}
+
+func cmdlineServesMountWithExecutable(args []string, mntPath string, executableNames map[string]struct{}) bool {
+	if len(args) == 0 || !fuseExecutableMatches(args[0], executableNames) {
 		return false
 	}
 	for i := 1; i < len(args); i++ {

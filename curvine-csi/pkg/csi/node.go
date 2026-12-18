@@ -49,15 +49,23 @@ type nodeService struct {
 	// Recovery seams; nil means the package implementations.
 	mountedInTable func(string) (bool, error)
 	lazyUnmount    func(string) error
+	statPathFn     func(string) (os.FileInfo, error)
+	mkdirAllFn     func(string, os.FileMode) error
+	bindMountFn    func(context.Context, string, string, bool) error
 
 	mountLocksMu sync.Mutex
 	mountLocks   map[string]*sync.Mutex
+	mountEpochs  map[string]uint64
+}
+
+func mountLifecycleKey(mntPath, clusterID string) string {
+	return mntPath + "@" + clusterID
 }
 
 var _ csi.NodeServer = &nodeService{}
 
 func (n *nodeService) lockMount(mntPath, clusterID string) func() {
-	key := mntPath + "@" + clusterID
+	key := mountLifecycleKey(mntPath, clusterID)
 	n.mountLocksMu.Lock()
 	if n.mountLocks == nil {
 		n.mountLocks = make(map[string]*sync.Mutex)
@@ -70,6 +78,75 @@ func (n *nodeService) lockMount(mntPath, clusterID string) func() {
 	n.mountLocksMu.Unlock()
 	mu.Lock()
 	return mu.Unlock
+}
+
+func (n *nodeService) getMountEpoch(mntPath, clusterID string) uint64 {
+	key := mountLifecycleKey(mntPath, clusterID)
+	n.mountLocksMu.Lock()
+	defer n.mountLocksMu.Unlock()
+	return n.mountEpochs[key]
+}
+
+func (n *nodeService) bumpMountEpoch(mntPath, clusterID string) {
+	key := mountLifecycleKey(mntPath, clusterID)
+	n.mountLocksMu.Lock()
+	if n.mountEpochs == nil {
+		n.mountEpochs = make(map[string]uint64)
+	}
+	n.mountEpochs[key]++
+	n.mountLocksMu.Unlock()
+}
+
+func (n *nodeService) lockMountEpoch(ctx context.Context, mntPath, clusterID string, epoch uint64) (func(), error) {
+	unlock := n.lockMount(mntPath, clusterID)
+	if err := ctx.Err(); err != nil {
+		unlock()
+		return nil, status.FromContextError(err).Err()
+	}
+	if n.getMountEpoch(mntPath, clusterID) != epoch {
+		unlock()
+		return nil, status.Errorf(codes.Unavailable, "FUSE mount %s changed while publishing", mntPath)
+	}
+	return unlock, nil
+}
+
+func (n *nodeService) statPath(path string) (os.FileInfo, error) {
+	if n.statPathFn != nil {
+		return n.statPathFn(path)
+	}
+	return os.Stat(path)
+}
+
+func (n *nodeService) mkdirAllPath(path string, perm os.FileMode) error {
+	if n.mkdirAllFn != nil {
+		return n.mkdirAllFn(path, perm)
+	}
+	return os.MkdirAll(path, perm)
+}
+
+func (n *nodeService) bindMountPath(ctx context.Context, source, target string, readOnly bool) error {
+	if n.bindMountFn != nil {
+		return n.bindMountFn(ctx, source, target, readOnly)
+	}
+	return BindMountContext(ctx, source, target, readOnly)
+}
+
+func (n *nodeService) rollbackTargetPath(requestID, targetPath string) {
+	lazyUnmount := n.lazyUnmount
+	if lazyUnmount == nil {
+		lazyUnmount = umountLazy
+	}
+	if err := lazyUnmount(targetPath); err != nil {
+		klog.Warningf("RequestID: %s, Failed to roll back bind mount at %s: %v", requestID, targetPath, err)
+	}
+}
+
+func publishContextError(ctx context.Context, requestID, phase string) error {
+	if err := ctx.Err(); err != nil {
+		klog.Errorf("RequestID: %s, NodePublishVolume canceled during %s: %v", requestID, phase, err)
+		return status.FromContextError(err).Err()
+	}
+	return nil
 }
 
 // stageVolumeLocked ensures the shared FUSE mount is live and records the
@@ -96,6 +173,7 @@ func (n *nodeService) stageVolumeLocked(ctx context.Context, requestID, volumeID
 		klog.Errorf("RequestID: %s, Failed to record stage volume reference: %v", requestID, err)
 		return status.Errorf(codes.Unavailable, "Failed to record stage volume reference: %v", err)
 	}
+	n.bumpMountEpoch(mntPath, clusterID)
 
 	// Ensure a healthy FUSE process serves this mount key. StartFuseProcess
 	// verifies the live process, mount table and connection before reusing the
@@ -322,6 +400,9 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 		// No more published or staged volumes use this mount; stop FUSE process.
 		// Cleanup failures must reach kubelet so it retries instead of leaking
 		// the mount and its ownership record.
+		// Advance the mount generation so a publish stalled in sub-path or bind
+		// work cannot later publish into the mount this teardown is stopping.
+		n.bumpMountEpoch(mntPath, clusterID)
 		klog.Infof("RequestID: %s, No more volumes using mount point %s@%s, stopping FUSE process",
 			requestID, mntPath, clusterID)
 		if err := n.fuseManager.StopFuseProcess(mntPath, clusterID); err != nil {
@@ -332,6 +413,39 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 
 	klog.Infof("RequestID: %s, Successfully unstaged volume: %s", requestID, volumeID)
 	return &csi.NodeUnstageVolumeResponse{}, nil
+}
+
+// ensurePublishMountLocked verifies or stages the shared FUSE mount and returns
+// the mount generation captured under the lifecycle lock. Callers must hold the
+// per-mount lifecycle lock.
+func (n *nodeService) ensurePublishMountLocked(ctx context.Context, requestID, volumeID, masterAddrs, fsPath string, fuseParams map[string]string, mntPath, clusterID, curvinePath string) (uint64, error) {
+	// Ensure the shared mount point is live before publishing. State alone is
+	// not evidence: after a FUSE connection abort the persisted PID can be
+	// stale while the mount is dead, and binding its ordinary directory would
+	// silently publish an empty local filesystem.
+	klog.Infof("RequestID: %s, Checking mount liveness for mntPath: %s, clusterID: %s, curvine-path: %s",
+		requestID, mntPath, clusterID, curvinePath)
+	ready, err := n.fuseManager.MountReady(mntPath, clusterID)
+	if err != nil {
+		klog.Errorf("RequestID: %s, Failed to verify FUSE mount: %v", requestID, err)
+		return 0, status.Errorf(codes.Unavailable, "Failed to verify FUSE mount: %v", err)
+	}
+	if !ready {
+		klog.Infof("RequestID: %s, FUSE mount is not live, staging volume", requestID)
+		klog.Infof("RequestID: %s, Calling NodeStageVolume from NodePublishVolume", requestID)
+		if err := n.stageVolumeLocked(ctx, requestID, volumeID, masterAddrs, fsPath, fuseParams, mntPath, clusterID, mntPath); err != nil {
+			klog.Errorf("RequestID: %s, Failed to stage volume: %v", requestID, err)
+			return 0, err
+		}
+		ready, err = n.fuseManager.MountReady(mntPath, clusterID)
+		if err != nil || !ready {
+			klog.Errorf("RequestID: %s, FUSE mount %s is not ready after staging: ready=%v err=%v",
+				requestID, mntPath, ready, err)
+			return 0, status.Errorf(codes.Unavailable, "FUSE mount not ready after staging")
+		}
+		klog.Infof("RequestID: %s, NodeStageVolume completed successfully", requestID)
+	}
+	return n.getMountEpoch(mntPath, clusterID), nil
 }
 
 // NodePublishVolume mounts the volume on the node.
@@ -440,33 +554,10 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	mntPath := ComputeFuseMntPath(mountKey)
 
 	unlock := n.lockMount(mntPath, clusterID)
-	defer unlock()
-
-	// Ensure the shared mount point is live before publishing. State alone is
-	// not evidence: after a FUSE connection abort the persisted PID can be
-	// stale while the mount is dead, and binding its ordinary directory would
-	// silently publish an empty local filesystem.
-	klog.Infof("RequestID: %s, Checking mount liveness for mntPath: %s, clusterID: %s, curvine-path: %s",
-		requestID, mntPath, clusterID, curvinePath)
-	ready, err := n.fuseManager.MountReady(mntPath, clusterID)
+	epoch, err := n.ensurePublishMountLocked(ctx, requestID, volumeID, masterAddrs, fsPath, fuseParams, mntPath, clusterID, curvinePath)
+	unlock()
 	if err != nil {
-		klog.Errorf("RequestID: %s, Failed to verify FUSE mount: %v", requestID, err)
-		return nil, status.Errorf(codes.Unavailable, "Failed to verify FUSE mount: %v", err)
-	}
-	if !ready {
-		klog.Infof("RequestID: %s, FUSE mount is not live, staging volume", requestID)
-		klog.Infof("RequestID: %s, Calling NodeStageVolume from NodePublishVolume", requestID)
-		if err := n.stageVolumeLocked(ctx, requestID, volumeID, masterAddrs, fsPath, fuseParams, mntPath, clusterID, mntPath); err != nil {
-			klog.Errorf("RequestID: %s, Failed to stage volume: %v", requestID, err)
-			return nil, err
-		}
-		ready, err = n.fuseManager.MountReady(mntPath, clusterID)
-		if err != nil || !ready {
-			klog.Errorf("RequestID: %s, FUSE mount %s is not ready after staging: ready=%v err=%v",
-				requestID, mntPath, ready, err)
-			return nil, status.Errorf(codes.Unavailable, "FUSE mount not ready after staging")
-		}
-		klog.Infof("RequestID: %s, NodeStageVolume completed successfully", requestID)
+		return nil, err
 	}
 
 	hostSubPath, err := JoinMountSubPath(mntPath, relativePath)
@@ -477,16 +568,24 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	klog.Infof("RequestID: %s, Calculated host sub-path: %s (mnt-path: %s, fs-path: %s, curvine-path: %s)",
 		requestID, hostSubPath, mntPath, fsPath, curvinePath)
 
-	// Check if sub-path exists (should be created by Controller in remote storage)
+	// Sub-path stat/creation and bind work may block on an unresponsive FUSE
+	// daemon. Do not hold the per-mount lifecycle lock across them: teardown
+	// must be able to stop the daemon and advance the mount generation.
+	if err := publishContextError(ctx, requestID, "sub-path preparation"); err != nil {
+		return nil, err
+	}
 	klog.Infof("RequestID: %s, Checking if sub-path exists: %s", requestID, hostSubPath)
-	if _, err := os.Stat(hostSubPath); os.IsNotExist(err) {
+	if _, err := n.statPath(hostSubPath); os.IsNotExist(err) {
+		if err := publishContextError(ctx, requestID, "sub-path stat"); err != nil {
+			return nil, err
+		}
 		// Sub-path not found - Controller may have failed to create it, or FUSE hasn't synced yet
 		klog.Warningf("RequestID: %s, Sub-path %s not found in FUSE mount point. "+
 			"This may indicate Controller CreateVolume failed. "+
 			"Attempting to create through FUSE as fallback...", requestID, hostSubPath)
 
 		// Try to create through FUSE (will create in remote storage)
-		if err := os.MkdirAll(hostSubPath, 0750); err != nil {
+		if err := n.mkdirAllPath(hostSubPath, 0750); err != nil {
 			klog.Errorf("RequestID: %s, Failed to create sub-path %s through FUSE: %v",
 				requestID, hostSubPath, err)
 			return nil, status.Errorf(codes.Unavailable,
@@ -503,29 +602,53 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		klog.Infof("RequestID: %s, Sub-path already exists (created by Controller): %s",
 			requestID, hostSubPath)
 	}
+	if err := publishContextError(ctx, requestID, "sub-path setup"); err != nil {
+		return nil, err
+	}
+	if unlock, err := n.lockMountEpoch(ctx, mntPath, clusterID, epoch); err != nil {
+		return nil, err
+	} else {
+		unlock()
+	}
 
 	// Re-check liveness before bind-mounting: if the FUSE connection died while
 	// the sub-path was being checked/created, binding now would expose the
 	// underlying ordinary directory instead of Curvine storage.
-	ready, err = n.fuseManager.MountReady(mntPath, clusterID)
+	ready, err := n.fuseManager.MountReady(mntPath, clusterID)
 	if err != nil || !ready {
 		klog.Errorf("RequestID: %s, FUSE mount %s became unavailable before bind mount: ready=%v err=%v",
 			requestID, mntPath, ready, err)
 		return nil, status.Errorf(codes.Unavailable, "FUSE mount became unavailable before bind mount")
 	}
+	if err := publishContextError(ctx, requestID, "mount liveness recheck"); err != nil {
+		return nil, err
+	}
+	if unlock, err := n.lockMountEpoch(ctx, mntPath, clusterID, epoch); err != nil {
+		return nil, err
+	} else {
+		unlock()
+	}
 
 	// Ensure target path exists
 	klog.Infof("RequestID: %s, Creating target path: %s", requestID, targetPath)
-	if err := os.MkdirAll(targetPath, 0750); err != nil {
+	if err := n.mkdirAllPath(targetPath, 0750); err != nil {
 		klog.Errorf("RequestID: %s, Failed to create target path %s: %v", requestID, targetPath, err)
 		return nil, status.Errorf(codes.Internal, "Failed to create target path: %v", err)
 	}
 	klog.Infof("RequestID: %s, Target path created successfully", requestID)
+	if err := publishContextError(ctx, requestID, "target path creation"); err != nil {
+		return nil, err
+	}
+	if unlock, err := n.lockMountEpoch(ctx, mntPath, clusterID, epoch); err != nil {
+		return nil, err
+	} else {
+		unlock()
+	}
 
 	// Bind mount sub-path to target path
 	klog.Infof("RequestID: %s, Bind mounting %s to %s", requestID, hostSubPath, targetPath)
 	readOnly := IsReadOnlyRequest(request)
-	if err := BindMount(hostSubPath, targetPath, readOnly); err != nil {
+	if err := n.bindMountPath(ctx, hostSubPath, targetPath, readOnly); err != nil {
 		klog.Errorf("RequestID: %s, %v", requestID, err)
 		return nil, status.Errorf(codes.Unavailable, "Failed to bind mount: %v", err)
 	}
@@ -533,17 +656,20 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 
 	// Record the volume reference synchronously. Publishing must not
 	// acknowledge success while the shared mount still has no reference: a
-	// later unstage or publish would otherwise race the state update.
+	// later unstage or publish would otherwise race the state update. Re-check
+	// the generation while holding the lifecycle lock so canceled or superseded
+	// publishes cannot attach a reference to a replacement mount.
 	klog.Infof("RequestID: %s, Updating mount state for volume", requestID)
+	unlock, err = n.lockMountEpoch(ctx, mntPath, clusterID, epoch)
+	if err != nil {
+		klog.Warningf("RequestID: %s, Aborting publish after bind mount because the mount was superseded: %v", requestID, err)
+		n.rollbackTargetPath(requestID, targetPath)
+		return nil, err
+	}
+	defer unlock()
 	if err := n.mountState.AddVolume(mntPath, clusterID, volumeID); err != nil {
 		klog.Errorf("RequestID: %s, Failed to update mount state: %v", requestID, err)
-		lazyUnmount := n.lazyUnmount
-		if lazyUnmount == nil {
-			lazyUnmount = umountLazy
-		}
-		if unmountErr := lazyUnmount(targetPath); unmountErr != nil {
-			klog.Warningf("RequestID: %s, Failed to roll back bind mount at %s: %v", requestID, targetPath, unmountErr)
-		}
+		n.rollbackTargetPath(requestID, targetPath)
 		return nil, status.Errorf(codes.Unavailable, "Failed to record volume reference: %v", err)
 	}
 	klog.Infof("RequestID: %s, Mount state updated successfully", requestID)

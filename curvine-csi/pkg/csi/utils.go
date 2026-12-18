@@ -351,7 +351,13 @@ func IsReadOnlyRequest(request *csi.NodePublishVolumeRequest) bool {
 
 // BindMount performs a bind mount and applies the read-only flag when needed.
 func BindMount(source, target string, readOnly bool) error {
-	output, err := exec.Command("mount", "--bind", source, target).CombinedOutput()
+	return BindMountContext(context.Background(), source, target, readOnly)
+}
+
+// BindMountContext is BindMount with cancellation support for long-running or
+// stalled FUSE operations.
+func BindMountContext(ctx context.Context, source, target string, readOnly bool) error {
+	output, err := exec.CommandContext(ctx, "mount", "--bind", source, target).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("failed to bind mount %s to %s: %v, output: %s", source, target, err, string(output))
 	}
@@ -362,7 +368,7 @@ func BindMount(source, target string, readOnly bool) error {
 	// A bind mount does not inherit the source mount's read-only state, so the
 	// target has to be remounted explicitly. Roll back on failure instead of
 	// returning success to kubelet with a writable mount.
-	output, err = exec.Command("mount", "-o", "remount,bind,ro", target).CombinedOutput()
+	output, err = exec.CommandContext(ctx, "mount", "-o", "remount,bind,ro", target).CombinedOutput()
 	if err != nil {
 		_ = exec.Command("umount", target).Run()
 		return fmt.Errorf("failed to remount %s read-only: %v, output: %s", target, err, string(output))

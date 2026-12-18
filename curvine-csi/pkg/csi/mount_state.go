@@ -603,6 +603,31 @@ func (ms *MountState) UpdateFusePID(mntPath, clusterID string, pid int) error {
 	return ms.persistMounts(next)
 }
 
+// UpdateFusePIDIfMatches updates the persisted FUSE PID only while it still
+// equals oldPID. A background exit handler uses this so a replacement process
+// that already persisted its own PID is not overwritten with a stale adopted
+// successor. It reports whether the update was persisted.
+func (ms *MountState) UpdateFusePIDIfMatches(mntPath, clusterID string, oldPID, newPID int) (bool, error) {
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
+	key := getMountKey(mntPath, clusterID)
+	mount, exists := next[key]
+	if !exists || mount.FusePID != oldPID {
+		return false, nil
+	}
+
+	mount.FusePID = newPID
+	if err := ms.persistMounts(next); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // ClearFusePIDIfMatches clears the persisted FUSE PID only while it still
 // equals pid. An exited process handler uses this so a replacement daemon that
 // already persisted its PID cannot be zeroed by stale cleanup.
