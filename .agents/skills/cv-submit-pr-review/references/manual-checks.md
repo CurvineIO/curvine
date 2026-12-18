@@ -103,6 +103,38 @@ Curvine ships a versioned wire format (proto2) and versioned Rust APIs (`curvine
 2. Diff public Rust signatures in `*-api` crates and confirm new parameters are trailing and defaultable.
 3. Grep for `reserved` near deleted fields; flag any tag that was previously used and is now reused.
 4. Trace the changed RPC end-to-end and confirm both peers tolerate the field's absence.
+5. Confirm every new message field ships the backward-compatibility test described below.
+
+### Compatibility tests for new message fields
+
+Adding a field to a proto message or a persisted metadata record is not done until the PR ships a backward-compatibility test. Type checking is not a compatibility guarantee: mixed-version upgrades and on-disk data outlive a single release. Require a test that covers:
+
+* **Old payload, new code.** Decode bytes/messages produced by the previous version (new field absent) through the new code path and assert the documented default and unchanged behavior. Existing fixtures such as the `Legacy*` structs in `curvine-master/src/master/journal/tests/journal_entry_compat_test.rs` show the pattern.
+* **Proto fields (new payload, old reader).** The field is appended with the next unused tag as `optional`, and the peer tolerates it being set or absent; confirm the test exercises the absent case (old client -> new server) and the populated case (new client -> new server), and that the server does not require the field.
+* **Persisted records (`curvine-codec`).** Field encodings are frozen and evolution only appends fields; writers stamp the record's schema version and decoders gate appended fields on `reader.version() >= N`, filling documented defaults for older records. Reads strictly reject trailing bytes and newer schema versions, so an unversioned append either fails on old data or breaks old binaries — require a version bump and a test decoding a previous-version record (see `curvine-master/src/master/metadata_codec.rs`).
+
+A PR that adds a message field without such a test is `must-fix`.
+
+## Master RocksDB structure changes
+
+Master metadata lives in RocksDB (`curvine-master/src/master/meta/store/rocks_inode_store.rs`) across the `inodes`, `edges`, `block`, `location`, and `common` column families, with records encoded by `MetadataCodec` (`curvine-codec`, versioned header) and options from `curvine-rocksdb::DBConf`. Treat any of these as a **structure change**:
+
+* adding, removing, or renaming a column family (`add_cf` in `RocksInodeStore::new`)
+* adding, removing, or retyping fields in persisted records (`InodeView`, `InodeFile`, `InodeDir`, features, `MountInfo`, `LockMeta`, `BlockLocation`)
+* changing key layout or prefix tags (`PREFIX_MOUNT`, `PREFIX_LOCK`, `PREFIX_CLIENT_OWNER`, `KEY_LAST_INODE_ID`, key byte order)
+* changing `DBConf` or table options that affect write, compaction, memory, or statistics behavior
+
+These run on every metadata write or read and can silently move write amplification, SST/compaction volume, scan cost, and startup time, so the PR **must** include test result data in its Test verified table:
+
+* before/after benchmark on the same workload for the affected metadata operations (`cv bench` or a targeted benchmark; create/stat/rename/delete, list/scan), with latency and throughput
+* RocksDB metrics for write amplification and compaction (bytes written, SST size, compaction bytes/time from `curvine-rocksdb` statistics)
+* master startup/replay time over a populated database
+* an upgrade check: a database written by the previous version is opened, read, and updated by the new binary with the documented default behavior and no data loss
+
+During review:
+
+* confirm old records still decode (schema version bump + `reader.version()` gate + defaults) and removed column families/fields are reserved and never reused
+* a structure change with no test result data is `must-fix`; a likely performance regression without a quantified measurement is `Required:`
 
 ## Author verification story
 

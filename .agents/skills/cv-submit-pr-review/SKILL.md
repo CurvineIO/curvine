@@ -47,6 +47,7 @@ Focus **exclusively on code content**:
 | Design | Naming, module boundaries, abstractions, consistency with existing patterns; challenge speculative generality; a refactor must **reduce** the concepts a reader holds, not relocate the same branches |
 | Tests | Assertions fail on the intended regression; real entry path (client/fuse/CSI/CLI) where the bug lives |
 | Performance | Potential performance impact on critical paths: **data read/write** (block I/O patterns, extra buffer copies, sync/fsync frequency, read amplification), **message communication** (RPC payload size, serialization/deserialization overhead, extra network round trips, connection churn), and **metadata operations** (inode lookup cost, lock granularity and hold time, journal/rocksdb write amplification). Trace hot-path call chains to judge whether the change adds work per request/block/message. Any change likely to cause a significant performance regression **must** generate a comment with concrete improvement suggestions (e.g., batching, caching, avoiding copies, narrowing locks, async-ifying blocking calls). |
+| Schema changes | **Master RocksDB structure** — column family additions/removals, persisted record field changes (`MetadataCodec` / `curvine-codec`), key-layout or `DBConf` changes — requires performance test result data (before/after metadata benchmark, write amplification/compaction, startup/replay, upgrade over existing data). **New message fields** — proto messages and persisted records — require a backward-compatibility test (old payload decoded by new code with documented defaults; unknown-field tolerance). |
 | Dependencies | `Cargo.toml` / `Cargo.lock` additions and version bumps; changelog, lockfile diff, and whether the existing stack already solves the need |
 
 **Ignore:** commit message quality, PR description wording, pure formatting nits (run `make format` separately), and issues already enforced by a green gate (`cargo fmt`, clippy, PR title check, compile CI). Ignore PR wording as a review axis; still **read** the PR body to reconstruct intent and the author's verification story.
@@ -77,6 +78,8 @@ Prefer the remedy that removes moving pieces over one that spreads the same comp
 6. **Wire compatibility.** Breaking proto/RPC/SDK changes are called out with a migration path or an explicit compatibility decision.
 7. **Backward-compatible evolution of functions and proto messages.** New parameters on Rust functions and public struct fields **must** be appended at the end and be defaultable. New proto fields **must** use the next unused (highest) field number and be `optional` (proto2) or `optional`/without `required`-style semantics (proto3), never `required`. Reordering, renumbering, reusing, or retagging existing proto fields, and inserting new `required` fields into an existing message, are blockers. See [references/manual-checks.md](references/manual-checks.md#backward-compatible-evolution).
 8. **No deferred cleanup.** "I'll clean it up later" is not acceptable unless this PR files or links a follow-up issue with an owner. Wire-compat leftovers and incomplete detach cleanup must be fixed here.
+9. **Master RocksDB structure changes carry test result data.** Any PR that changes the master's RocksDB structure — adding or removing a column family, adding or removing fields in persisted records (`InodeView` / features / `MountInfo` / `LockMeta` via `MetadataCodec`), changing the key-prefix layout, or changing `DBConf` options — **must** include the corresponding test result data, because RocksDB metadata sits on the hottest path and structure changes can regress write amplification, compaction, and scan cost broadly. Require before/after numbers for the affected metadata operations, RocksDB write-amplification/compaction metrics, master startup/replay over a populated database, and an upgrade/restart check over data written by the previous version. A structure change with no test result data is `must-fix`. See [references/manual-checks.md](references/manual-checks.md#master-rocksdb-structure-changes).
+10. **New message fields carry a backward-compatibility test.** Adding a field to a proto message or a persisted metadata record **must** include a compatibility test: the new code decodes a payload produced by the previous version (field absent) with the documented default and unchanged behavior, and peers tolerate the field's presence or absence per the wire rules. A PR that adds a message field without such a test is `must-fix`. See [references/manual-checks.md](references/manual-checks.md#compatibility-tests-for-new-message-fields).
 
 ## Communication Rules
 
@@ -179,7 +182,7 @@ The map orients the review; it does not replace reading surrounding code.
 
 **Reconstruct intent before reading production code.** From the PR title, body, and linked issue, write one sentence: what behavior should change, and why. If that sentence cannot be formed, stop and ask — do not review hunks against an invented spec.
 
-**Inspect the verification story** in the same pass: which tests the author ran, which dirty crates they cover, and any manual check. A green CI job is not a substitute. Missing crate-level evidence for a behavior change is `must-fix`.
+**Inspect the verification story** in the same pass: which tests the author ran, which dirty crates they cover, and any manual check. A green CI job is not a substitute. Missing crate-level evidence for a behavior change is `must-fix`. When the diff touches the master RocksDB structure or adds message fields, the PR body must also carry the benchmark test data and compatibility tests required by blocking requirements 9 and 10.
 
 Ignore comments authored by:
 
@@ -216,6 +219,8 @@ Inspect the actual code changes using [references/manual-checks.md](references/m
 * lifecycle / concurrency defects (races, cancellation, incomplete cleanup)
 * interface-contract mismatches (proto, fs-api, SDK both sides)
 * backward-compatibility violations: new function/struct/proto parameters not appended at the end; new proto fields marked `required` instead of `optional`; reordered/renumbered/reused field numbers
+* master RocksDB structure changes (column families, persisted record fields, key layout, `DBConf` options) without the required test result data
+* new message/proto fields without a backward-compatibility test (old payload decoded by new code with documented defaults; unknown-field tolerance)
 * performance regressions in critical paths — if the impact is significant, drafting a **quantified** comment with improvement suggestions is mandatory
 * missing validation or edge-case handling
 * unsafe or brittle logic (`unwrap` on hot paths, `unsafe`, lock order)
@@ -409,6 +414,8 @@ Post only the comments the user approved.
 - [ ] Module conventions verified (sources of truth / existing patterns)
 - [ ] Manual checks applied for contracts, lifecycle, consumer fit, test strength
 - [ ] Backward compatibility verified: new function/struct/proto parameters appended at the end; new proto fields are `optional`/`repeated` with new field numbers; no reordered/renumbered/reused fields
+- [ ] Master RocksDB structure changes (column families, persisted fields, key layout, `DBConf`) carry the required test result data: before/after metadata benchmark, write amplification/compaction metrics, startup/replay, upgrade over existing data
+- [ ] New message/proto fields carry a backward-compatibility test: old payload (field absent) decoded by the new code with documented defaults, and unknown-field tolerance on the other side
 - [ ] Cargo.toml / Cargo.lock reviewed when present
 - [ ] Performance impact assessed for data read/write, RPC, and metadata paths; significant regressions have mandatory quantified comments with suggestions
 - [ ] Structural findings include a named remedy
