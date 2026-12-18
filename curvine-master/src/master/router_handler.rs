@@ -855,6 +855,11 @@ fn free_cache_mode(
 /// (7d TTL, fs mode, read-only, auto-cache on). For an update, absent
 /// optional fields keep the stored mount's values, and the stored UFS path and
 /// write type are never changed.
+///
+/// An update can also delete properties: `properties` are inserted first and
+/// every key in `remove_properties` is deleted afterwards, so a key sent in
+/// both ends up removed. `remove_properties` is rejected on a create (HTTP
+/// 400), where there is no stored property set to delete from.
 #[derive(Deserialize)]
 struct MountRequest {
     cv_path: String,
@@ -867,6 +872,15 @@ struct MountRequest {
     update: bool,
     #[serde(default)]
     properties: HashMap<String, String>,
+    /// Property keys to delete from an existing mount (update only). Applied
+    /// after `properties`: a key named in both ends up removed.
+    ///
+    /// Disabling a data endpoint needs the whole `ufs.data_endpoint.*` group in
+    /// one request: deleting only `ufs.data_endpoint` leaves the other keys set,
+    /// and `DataEndpoint::from_properties` rejects that combination with
+    /// "…is set but ufs.data_endpoint is not".
+    #[serde(default)]
+    remove_properties: Vec<String>,
     /// Require the UFS authority path and the Curvine path to match, as
     /// `cv mount --check-path-consist` does by default.
     check_path_consist: Option<bool>,
@@ -906,7 +920,7 @@ fn mount_options(req: &MountRequest) -> MountOptions {
             storage_type: req.storage_type,
             block_size: req.block_size,
             replicas: req.replicas,
-            remove_properties: Vec::new(),
+            remove_properties: req.remove_properties.clone(),
             // An update never changes the write type: absent means "keep the
             // stored one" (`MountManager::update_mount` rejects any change).
             write_type: req.write_type.unwrap_or(WriteType::FsMode),
@@ -926,7 +940,9 @@ fn mount_options(req: &MountRequest) -> MountOptions {
         storage_type: req.storage_type,
         block_size: req.block_size,
         replicas: req.replicas,
-        remove_properties: Vec::new(),
+        // `MountManager::add_mount` rejects a non-empty list: the stored
+        // property set it would delete from does not exist yet.
+        remove_properties: req.remove_properties.clone(),
         write_type: req.write_type.unwrap_or(WriteType::FsMode),
         write_type_explicit: req.write_type.is_some(),
         provider: req.provider,
@@ -1019,6 +1035,25 @@ async fn mount(
         .mount(None, &cv_path_text, &ufs_uri, &opts)?;
     let info = instance.mount_manager.get_mount_info(&cv_path)?;
     Ok(Json(json!({ "mount": info.map(masked_mount_info) })))
+}
+
+/// Router entry for `POST /api/mount`. `mount` cannot report a client error
+/// as HTTP 400 (`FsError` maps to 500), so the mount manager's rule that a
+/// create carries no `remove_properties` is applied here first.
+async fn mount_http(
+    Extension(instance): Extension<Arc<MasterRouterHandler>>,
+    Json(req): Json<MountRequest>,
+) -> Response {
+    if !req.update {
+        if let Err(err) = MountManager::check_create_removals(&req.remove_properties) {
+            let message = err.to_string();
+            return (StatusCode::BAD_REQUEST, Json(json!({ "message": message }))).into_response();
+        }
+    }
+    match mount(Extension(instance), Json(req)).await {
+        Ok(body) => body.into_response(),
+        Err(err) => err.into_response(),
+    }
 }
 
 /// Body of `POST /api/umount`: remove a mount point by Curvine path or by mount
@@ -1114,7 +1149,7 @@ impl RouterHandler for MasterRouterHandler {
             .route("/api/sessions", get(sessions))
             .route("/api/mount_info", get(mount_info))
             .route("/api/free", post(free))
-            .route("/api/mount", post(mount))
+            .route("/api/mount", post(mount_http))
             .route("/api/umount", post(umount))
             .layer(middleware::from_fn_with_state(
                 instance.clone(),
@@ -1292,6 +1327,22 @@ worker_num{tag=\"lost\"} 1
                     "s3.endpoint_url".to_string(),
                     "https://example.com".to_string(),
                 ),
+                (
+                    "ufs.data_endpoint".to_string(),
+                    "https://cdn.example.com".to_string(),
+                ),
+                (
+                    "ufs.data_endpoint.header.authorization".to_string(),
+                    "Bearer header-secret".to_string(),
+                ),
+                (
+                    "ufs.data_endpoint.header.cookie".to_string(),
+                    "session=cookie-secret".to_string(),
+                ),
+                (
+                    "ufs.data_endpoint.query.Signature".to_string(),
+                    "query-secret".to_string(),
+                ),
             ]),
             ..Default::default()
         };
@@ -1301,6 +1352,20 @@ worker_num{tag=\"lost\"} 1
         assert_eq!(masked.properties["s3.credentials.secret"], "******");
         assert_eq!(masked.properties["s3.credentials.type"], "static");
         assert_eq!(masked.properties["s3.endpoint_url"], "https://example.com");
+        assert_eq!(
+            masked.properties["ufs.data_endpoint"],
+            "https://cdn.example.com"
+        );
+        for key in [
+            "ufs.data_endpoint.header.authorization",
+            "ufs.data_endpoint.header.cookie",
+            "ufs.data_endpoint.query.Signature",
+        ] {
+            assert_eq!(masked.properties[key], "******", "{key}");
+        }
+        // The redacted view is what the API serializes: no secret may survive in it.
+        let body = serde_json::to_string(&masked).unwrap();
+        assert!(!body.contains("-secret"), "{body}");
     }
 
     fn web_gate_handler(web_write_enabled: bool) -> MasterRouterHandler {
@@ -1710,6 +1775,7 @@ worker_num{tag=\"lost\"} 1
             ufs_path: Some(ufs.to_string()),
             update: false,
             properties: HashMap::new(),
+            remove_properties: Vec::new(),
             check_path_consist: None,
             skip_ufs_probe: None,
             ttl_ms: None,
@@ -2009,6 +2075,180 @@ worker_num{tag=\"lost\"} 1
         assert_eq!(opts.read_verify_ufs, Some(true));
         // ttl_action is never sent on update: the stored write type is immutable.
         assert_eq!(opts.ttl_action, None);
+    }
+
+    #[test]
+    fn mount_options_update_carries_remove_properties() {
+        let mut req = mount_request("/mnt", "file:///tmp/mnt");
+        req.update = true;
+        req.properties = HashMap::from([("s3.region_name".to_string(), "cn-test-1".to_string())]);
+        req.remove_properties = vec![
+            "ufs.data_endpoint".to_string(),
+            "s3.region_name".to_string(),
+        ];
+        let opts = mount_options(&req);
+        assert_eq!(
+            opts.remove_properties,
+            vec![
+                "ufs.data_endpoint".to_string(),
+                "s3.region_name".to_string()
+            ]
+        );
+        // merge_with inserts `properties` first, then deletes the removals: a
+        // key sent in both ends up removed.
+        let mut stored = MountOptions::builder()
+            .build()
+            .to_info(1, "/mnt", "file:///tmp/mnt");
+        stored.properties = HashMap::from([
+            ("ufs.data_endpoint".to_string(), "old".to_string()),
+            ("s3.region_name".to_string(), "cn-test-1".to_string()),
+            (
+                "s3.endpoint_url".to_string(),
+                "http://s3.example.com".to_string(),
+            ),
+        ]);
+        let merged = stored.merge_with(opts);
+        assert!(!merged.properties.contains_key("ufs.data_endpoint"));
+        assert!(!merged.properties.contains_key("s3.region_name"));
+        assert_eq!(
+            merged.properties["s3.endpoint_url"],
+            "http://s3.example.com"
+        );
+    }
+
+    /// Seed an S3-backed mount with a few properties, the state an update
+    /// deletes from, without running the create path's UFS probe.
+    ///
+    /// The seed must be a legal s3 configuration: `merge_with` deletes the
+    /// removals first, then `normalize_mount_config` validates the merged
+    /// result, and the keep test stores the data endpoint unchanged. A
+    /// `file://` mount cannot carry that property at all.
+    fn seed_property_mount(handler: &MasterRouterHandler, cv_path: &str) {
+        let mut info =
+            MountOptions::builder()
+                .build()
+                .to_info(1, cv_path, &format!("s3://bucket{cv_path}"));
+        info.properties = HashMap::from([
+            (
+                "ufs.data_endpoint".to_string(),
+                "https://data.example.com".to_string(),
+            ),
+            ("s3.region_name".to_string(), "cn-test-1".to_string()),
+            (
+                "s3.endpoint_url".to_string(),
+                "http://s3.example.com".to_string(),
+            ),
+            (
+                "s3.credentials.access".to_string(),
+                "test-access".to_string(),
+            ),
+            (
+                "s3.credentials.secret".to_string(),
+                "test-secret".to_string(),
+            ),
+        ]);
+        handler.mount_manager.unprotected_add_mount(info).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mount_update_removes_properties_and_keeps_the_rest() {
+        let handler = test_handler(true, true);
+        seed_property_mount(&handler, "/web-rmprop");
+
+        let mut upd = mount_request("/web-rmprop", "");
+        upd.update = true;
+        upd.properties = HashMap::from([("s3.region_name".to_string(), "cn-test-2".to_string())]);
+        upd.remove_properties = vec!["ufs.data_endpoint".to_string()];
+        let Json(res) = call_mount(&handler, upd).await.unwrap();
+        let props = &res["mount"]["properties"];
+        assert!(
+            props.get("ufs.data_endpoint").is_none(),
+            "removed key survived: {props}"
+        );
+        // The removal must not stop the same update from writing `properties`.
+        assert_eq!(props["s3.region_name"], "cn-test-2");
+        assert_eq!(props["s3.endpoint_url"], "http://s3.example.com");
+    }
+
+    #[tokio::test]
+    async fn mount_update_remove_wins_over_add_for_the_same_key() {
+        let handler = test_handler(true, true);
+        seed_property_mount(&handler, "/web-rmprop-both");
+
+        let mut upd = mount_request("/web-rmprop-both", "");
+        upd.update = true;
+        // The same key in both lists: merge_with inserts then deletes.
+        upd.properties = HashMap::from([(
+            "ufs.data_endpoint".to_string(),
+            "https://new.example.com".to_string(),
+        )]);
+        upd.remove_properties = vec!["ufs.data_endpoint".to_string()];
+        let Json(res) = call_mount(&handler, upd).await.unwrap();
+        let props = &res["mount"]["properties"];
+        assert!(
+            props.get("ufs.data_endpoint").is_none(),
+            "re-added key was not removed: {props}"
+        );
+        assert_eq!(props["s3.region_name"], "cn-test-1");
+    }
+
+    #[tokio::test]
+    async fn mount_update_without_remove_properties_keeps_stored_properties() {
+        let handler = test_handler(true, true);
+        seed_property_mount(&handler, "/web-rmprop-keep");
+
+        let mut upd = mount_request("/web-rmprop-keep", "");
+        upd.update = true;
+        upd.auto_cache = Some(true);
+        let Json(res) = call_mount(&handler, upd).await.unwrap();
+        let props = &res["mount"]["properties"];
+        assert_eq!(props["ufs.data_endpoint"], "https://data.example.com");
+        assert_eq!(props["s3.region_name"], "cn-test-1");
+        assert_eq!(props["s3.endpoint_url"], "http://s3.example.com");
+    }
+
+    #[tokio::test]
+    async fn mount_rejects_remove_properties_without_update() {
+        let response = web_gate_handler(true)
+            .router()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/mount")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"cv_path":"/web-rmprop","ufs_path":"file:///tmp/web-rmprop","remove_properties":["ufs.data_endpoint"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let message = value["message"].as_str().unwrap_or_default();
+        assert!(message.contains("remove_properties"), "{message}");
+        assert!(message.contains("update=true"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn mount_manager_rejects_remove_properties_on_a_create() {
+        // Called below the HTTP entry, as the RPC path does: the rule must hold
+        // in the mount manager, not only in the route that answers 400.
+        let handler = test_handler(true, true);
+        let mut req = mount_request("/mgr-rmprop", "file:///tmp/mgr-rmprop");
+        req.check_path_consist = Some(false);
+        req.skip_ufs_probe = Some(true);
+        req.remove_properties = vec!["ufs.data_endpoint".to_string()];
+
+        let err = call_mount(&handler, req).await.unwrap_err();
+        assert!(err.to_string().contains("remove_properties"), "{err}");
+        let path = FsPath::from_str("/mgr-rmprop").unwrap();
+        assert!(handler
+            .mount_manager
+            .get_mount_info(&path)
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
