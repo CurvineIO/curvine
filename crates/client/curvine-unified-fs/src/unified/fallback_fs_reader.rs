@@ -247,6 +247,18 @@ impl Reader for FallbackFsReader {
         }
     }
 
+    async fn reclaim_idle(&mut self) -> bool {
+        // Give back the UFS reader's prefetch window (and its buffered chunk)
+        // while the handle stays open. The reader itself is kept on purpose:
+        // Curvine block locations are snapshotted when the reader opens, so a
+        // copy the cache materialises later is invisible to it, and dropping the
+        // reader here would only buy a failed Curvine attempt per idle period.
+        match self.ufs_reader.as_mut() {
+            Some(ufs) => ufs.reclaim_idle().await,
+            None => false,
+        }
+    }
+
     async fn complete(&mut self) -> FsResult<()> {
         let fell_back = match self.ufs_reader.take() {
             Some(mut ufs) => {

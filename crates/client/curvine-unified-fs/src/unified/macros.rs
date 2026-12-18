@@ -256,6 +256,15 @@ macro_rules! impl_reader_for_enum {
                 }
             }
 
+            async fn reclaim_idle(&mut self) -> bool {
+                match self {
+                    $(
+                        $(#[$cfg])*
+                        Self::$variant(v) => v.reclaim_idle().await,
+                    )+
+                }
+            }
+
             // Forward default methods explicitly to ensure they work correctly
             fn async_read(&mut self, len: Option<usize>) -> impl ::std::future::Future<Output = ::curvine_error::FsResult<::curvine_io::DataSlice>> + Send {
                 async move {

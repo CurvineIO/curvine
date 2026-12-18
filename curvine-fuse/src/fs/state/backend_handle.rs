@@ -231,6 +231,37 @@ impl BackendHandle {
         Ok(())
     }
 
+    /// Sweep pre-filter for [`Self::reclaim_reader_idle`]: true when this
+    /// handle's reader has served a read since its last visit and is past the
+    /// idle TTL. Reaches the reader only to load its stamps; a reader that is
+    /// being replaced is skipped until a later sweep.
+    pub fn needs_reader_reclaim(&self, now_ms: u64, ttl_ms: u64) -> bool {
+        let Some(reader) = &self.reader else {
+            return false;
+        };
+        match reader.try_lock() {
+            Ok(state) => state.reader.needs_reclaim(now_ms, ttl_ms),
+            Err(_) => false,
+        }
+    }
+
+    /// Idle-reclaim entry point: ask this handle's current reader to give back
+    /// prefetch memory. The `Arc` is cloned out of the handle lock first — the
+    /// reclaim may wait on the reader's own task, and holding the lock would
+    /// block a concurrent read. A handle whose reader is being replaced is
+    /// skipped and picked up on a later sweep. Returns whether anything was
+    /// released.
+    pub async fn reclaim_reader_idle(&self, now_ms: u64, ttl_ms: u64) -> bool {
+        let Some(reader) = &self.reader else {
+            return false;
+        };
+        let reader = match reader.try_lock() {
+            Ok(state) => state.reader.clone(),
+            Err(_) => return false,
+        };
+        reader.reclaim_idle(now_ms, ttl_ms).await
+    }
+
     /// A clone of the current lock-guarded file status.
     pub fn status(&self) -> FileStatus {
         self.status.read().unwrap().clone()
