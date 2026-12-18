@@ -257,11 +257,19 @@ func (fm *FuseManager) StartFuseProcess(ctx context.Context, mntPath, clusterID,
 			return err
 		}
 		if existing, ok := fm.processes[key]; ok && existing != proc && !existing.exiting && fm.processAlive(existing) {
-			// A concurrent start won the race. Keep its daemon and discard ours
-			// rather than replacing a mount other requests may already use.
-			fm.mutex.Unlock()
-			stopSpawnedProcess(proc)
-			return fmt.Errorf("FUSE process for %s was started concurrently (PID: %d)", key, existing.PID)
+			if !sameProcessIdentity(existing.PID, existing.StartTime, proc.PID, proc.StartTime) {
+				// A concurrent start won the race. Keep its daemon and discard ours
+				// rather than replacing a mount other requests may already use.
+				fm.mutex.Unlock()
+				stopSpawnedProcess(proc)
+				return fmt.Errorf("FUSE process for %s was started concurrently (PID: %d)", key, existing.PID)
+			}
+			// A concurrent MountReady adopted this child and stored an unowned entry
+			// for the same daemon. Keep the spawned entry so its owned Cmd drives
+			// monitoring, and preserve the generation for the same process instance.
+			if proc.generation == 0 {
+				proc.generation = existing.generation
+			}
 		}
 		if proc.MntPath == "" {
 			proc.MntPath = mntPath
@@ -743,14 +751,18 @@ func (fm *FuseManager) retireProcessLocked(proc *FuseProcess) error {
 	return nil
 }
 
-func sameFuseProcess(info fuseProcInfo, proc *FuseProcess) bool {
-	if proc == nil || info.PID != proc.PID {
+func sameProcessIdentity(pid int, startTime string, otherPID int, otherStartTime string) bool {
+	if pid != otherPID {
 		return false
 	}
-	if info.StartTime != "" && proc.StartTime != "" {
-		return info.StartTime == proc.StartTime
+	if startTime != "" && otherStartTime != "" {
+		return startTime == otherStartTime
 	}
 	return true
+}
+
+func sameFuseProcess(info fuseProcInfo, proc *FuseProcess) bool {
+	return proc != nil && sameProcessIdentity(info.PID, info.StartTime, proc.PID, proc.StartTime)
 }
 
 // newestFuseProcInfo returns the match with the latest start time so a hot
