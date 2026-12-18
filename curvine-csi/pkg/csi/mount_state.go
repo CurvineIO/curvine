@@ -460,6 +460,15 @@ func (ms *MountState) DecrementRefCount(mntPath, clusterID string) error {
 // replaces an existing entry's runtime or published references, so a concurrent
 // consumer of the same mount is preserved.
 func (ms *MountState) EnsureStageVolume(info *MountInfo, volumeID string) error {
+	_, err := ms.ensureStageVolume(info, volumeID)
+	return err
+}
+
+// ensureStageVolume is EnsureStageVolume with a report of whether it added a
+// new stage reference for volumeID. Callers that persist temporary publish-side
+// ownership use the report to roll their own addition back on failure without
+// touching a reference that already existed.
+func (ms *MountState) ensureStageVolume(info *MountInfo, volumeID string) (bool, error) {
 	ms.writeMu.Lock()
 	defer ms.writeMu.Unlock()
 
@@ -477,10 +486,14 @@ func (ms *MountState) EnsureStageVolume(info *MountInfo, volumeID string) error 
 			ClusterID:    info.ClusterID,
 			StageVolumes: []string{volumeID},
 		}
-		return ms.persistMounts(next)
+		if err := ms.persistMounts(next); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 
 	changed := false
+	added := false
 	if mount.FSPath == "" && info.FSPath != "" {
 		mount.FSPath = info.FSPath
 		changed = true
@@ -492,11 +505,15 @@ func (ms *MountState) EnsureStageVolume(info *MountInfo, volumeID string) error 
 	if !containsVolume(mount.Volumes, volumeID) && !containsVolume(mount.StageVolumes, volumeID) {
 		mount.StageVolumes = append(mount.StageVolumes, volumeID)
 		changed = true
+		added = true
 	}
 	if !changed {
-		return nil
+		return false, nil
 	}
-	return ms.persistMounts(next)
+	if err := ms.persistMounts(next); err != nil {
+		return false, err
+	}
+	return added, nil
 }
 
 // ReleaseVolume removes a volume's published and staged references. When this
@@ -534,6 +551,36 @@ func (ms *MountState) ReleaseVolume(mntPath, clusterID, volumeID string) (bool, 
 		return false, err
 	}
 	return false, nil
+}
+
+// ReleaseStageVolume removes only a staged reference, leaving any published
+// reference intact. It reports whether a staged entry was removed.
+func (ms *MountState) ReleaseStageVolume(mntPath, clusterID, volumeID string) (bool, error) {
+	ms.writeMu.Lock()
+	defer ms.writeMu.Unlock()
+
+	ms.mutex.RLock()
+	next := cloneMounts(ms.mounts)
+	ms.mutex.RUnlock()
+
+	key := getMountKey(mntPath, clusterID)
+	mount, exists := next[key]
+	if !exists {
+		return false, nil
+	}
+
+	newStaged, removed := removeVolume(mount.StageVolumes, volumeID)
+	if !removed {
+		return false, nil
+	}
+	mount.StageVolumes = newStaged
+	if len(mount.Volumes) == 0 && len(newStaged) == 0 && mount.FusePID == 0 {
+		delete(next, key)
+	}
+	if err := ms.persistMounts(next); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // AddStageVolume records a Stage-to-Unstage reference without changing the

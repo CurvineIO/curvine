@@ -527,10 +527,33 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 	return &csi.NodeUnstageVolumeResponse{}, nil
 }
 
-// ensurePublishMountLocked verifies or stages the shared FUSE mount and returns
-// the mount generation captured under the lifecycle lock. Callers must hold the
-// per-mount lifecycle lock.
-func (n *nodeService) ensurePublishMountLocked(ctx context.Context, requestID, volumeID, masterAddrs, fsPath string, fuseParams map[string]string, mntPath, clusterID, curvinePath string) (uint64, error) {
+// releasePendingStageOwnership rolls back the pending stage reference added by
+// a Publish that failed before it could promote the volume to published. The
+// epoch guard avoids deleting a reference established by a later Stage or
+// Publish after an Unstage superseded this request.
+func (n *nodeService) releasePendingStageOwnership(requestID, volumeID, mntPath, clusterID string, epoch uint64) {
+	volumeUnlock := n.lockVolume(volumeID)
+	defer volumeUnlock()
+	unlock := n.lockMount(mntPath, clusterID)
+	defer unlock()
+	if n.getMountEpoch(mntPath, clusterID) != epoch {
+		return
+	}
+	removed, err := n.mountState.ReleaseStageVolume(mntPath, clusterID, volumeID)
+	if err != nil {
+		klog.Errorf("RequestID: %s, Failed to release pending stage reference for volume %s: %v", requestID, volumeID, err)
+		return
+	}
+	if removed {
+		n.bumpMountEpoch(mntPath, clusterID)
+	}
+}
+
+// ensurePublishMountLocked verifies or stages the shared FUSE mount, records
+// the volume's pending stage ownership, and returns the mount generation
+// captured under the lifecycle lock. Callers must hold the per-volume lock and
+// the per-mount lifecycle lock.
+func (n *nodeService) ensurePublishMountLocked(ctx context.Context, requestID, volumeID, masterAddrs, fsPath string, fuseParams map[string]string, mntPath, clusterID, curvinePath string) (uint64, bool, error) {
 	// Ensure the shared mount point is live before publishing. State alone is
 	// not evidence: after a FUSE connection abort the persisted PID can be
 	// stale while the mount is dead, and binding its ordinary directory would
@@ -540,24 +563,40 @@ func (n *nodeService) ensurePublishMountLocked(ctx context.Context, requestID, v
 	ready, err := n.fuseManager.MountReady(mntPath, clusterID)
 	if err != nil {
 		klog.Errorf("RequestID: %s, Failed to verify FUSE mount: %v", requestID, err)
-		return 0, status.Errorf(codes.Unavailable, "Failed to verify FUSE mount: %v", err)
+		return 0, false, status.Errorf(codes.Unavailable, "Failed to verify FUSE mount: %v", err)
 	}
 	if !ready {
 		klog.Infof("RequestID: %s, FUSE mount is not live, staging volume", requestID)
 		klog.Infof("RequestID: %s, Calling NodeStageVolume from NodePublishVolume", requestID)
 		if err := n.stageVolumeLocked(ctx, requestID, volumeID, masterAddrs, fsPath, fuseParams, mntPath, clusterID, mntPath); err != nil {
 			klog.Errorf("RequestID: %s, Failed to stage volume: %v", requestID, err)
-			return 0, err
+			return 0, false, err
 		}
 		ready, err = n.fuseManager.MountReady(mntPath, clusterID)
 		if err != nil || !ready {
 			klog.Errorf("RequestID: %s, FUSE mount %s is not ready after staging: ready=%v err=%v",
 				requestID, mntPath, ready, err)
-			return 0, status.Errorf(codes.Unavailable, "FUSE mount not ready after staging")
+			return 0, false, status.Errorf(codes.Unavailable, "FUSE mount not ready after staging")
 		}
 		klog.Infof("RequestID: %s, NodeStageVolume completed successfully", requestID)
+		return n.getMountEpoch(mntPath, clusterID), false, nil
 	}
-	return n.getMountEpoch(mntPath, clusterID), nil
+
+	// Record pending ownership even when the shared mount is already live.
+	// Otherwise an Unstage for this volume can find no reference during the
+	// unlocked sub-path work, return success, and let this publish record the
+	// volume afterward.
+	added, err := n.mountState.ensureStageVolume(&MountInfo{
+		MntPath:     mntPath,
+		FSPath:      fsPath,
+		MasterAddrs: masterAddrs,
+		ClusterID:   clusterID,
+	}, volumeID)
+	if err != nil {
+		klog.Errorf("RequestID: %s, Failed to record stage volume reference: %v", requestID, err)
+		return 0, false, status.Errorf(codes.Unavailable, "Failed to record stage volume reference: %v", err)
+	}
+	return n.getMountEpoch(mntPath, clusterID), added, nil
 }
 
 // NodePublishVolume mounts the volume on the node.
@@ -672,11 +711,18 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	// ownership write.
 	volumeUnlock := n.lockVolume(volumeID)
 	unlock := n.lockMount(mntPath, clusterID)
-	epoch, err := n.ensurePublishMountLocked(ctx, requestID, volumeID, masterAddrs, fsPath, fuseParams, mntPath, clusterID, curvinePath)
+	epoch, pendingStageAdded, err := n.ensurePublishMountLocked(ctx, requestID, volumeID, masterAddrs, fsPath, fuseParams, mntPath, clusterID, curvinePath)
 	unlock()
 	volumeUnlock()
 	if err != nil {
 		return nil, err
+	}
+	if pendingStageAdded {
+		defer func() {
+			if pendingStageAdded {
+				n.releasePendingStageOwnership(requestID, volumeID, mntPath, clusterID, epoch)
+			}
+		}()
 	}
 
 	hostSubPath, err := JoinMountSubPath(mntPath, relativePath)
@@ -886,6 +932,7 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 		}
 		return nil, status.Errorf(codes.Unavailable, "Failed to record volume reference: %v", err)
 	}
+	pendingStageAdded = false
 	klog.Infof("RequestID: %s, Mount state updated successfully", requestID)
 
 	klog.Infof("RequestID: %s, Successfully published volume %s at %s", requestID, volumeID, targetPath)
