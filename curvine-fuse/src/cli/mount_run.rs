@@ -90,6 +90,11 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
 
         ensure_fs_path_exists(&fs, &conf).await?;
 
+        // Attribute the master-side session to this mount: the heartbeat now
+        // carries the local mount path, so `/api/sessions` can identify a
+        // zombie mount (#2930).
+        fs.set_session_mount_point(conf.mnt_path.clone());
+
         let node_state = fs.state().clone();
         let web_port = conf.web_port;
         // Start metrics before session construction so Prometheus can observe

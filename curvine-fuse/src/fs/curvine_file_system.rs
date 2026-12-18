@@ -149,6 +149,13 @@ impl CurvineFileSystem {
         &self.conf
     }
 
+    /// Record the local mount path this daemon serves. Reported with each
+    /// client heartbeat so `/api/sessions` can attribute the session to a
+    /// mount (#2930). Called by the mount entry point before the session runs.
+    pub fn set_session_mount_point(&self, mount_point: impl Into<String>) {
+        self.fs.set_session_mount_point(mount_point);
+    }
+
     fn setattr_size_needs_resize(
         target_len: u64,
         status_len: i64,

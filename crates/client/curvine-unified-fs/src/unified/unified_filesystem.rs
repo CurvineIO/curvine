@@ -333,6 +333,13 @@ impl UnifiedFileSystem {
         self.track("GetFilesystemInfo", "", "", fut).await
     }
 
+    /// Record the local mount path this session serves (FUSE only).
+    /// Reported with each client heartbeat so `/api/sessions` can attribute
+    /// the session to a mount (#2930).
+    pub fn set_session_mount_point(&self, mount_point: impl Into<String>) {
+        self.cv.set_session_mount_point(mount_point);
+    }
+
     /// Client-master version handshake: report this client's `component_info`
     /// and cache the master's advertised version / protocol / capabilities.
     pub async fn handshake(&self) -> FsResult<MasterHandshake> {

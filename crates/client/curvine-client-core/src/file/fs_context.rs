@@ -96,6 +96,11 @@ pub struct FsContext {
     // false and is cleared on any failure, so a lock is only stamped
     // session-owned while a lease is actually confirmed (#1878).
     session_active: AtomicBool,
+    // Local mount path reported with each `ClientHeartbeat` (FUSE only knows
+    // it). The master surfaces it in `/api/sessions` so an operator can tell
+    // which mount a zombie session belongs to (#2930). Empty for SDK/CLI
+    // sessions, which have no mount point.
+    mount_point: FastRwLock<Option<String>>,
 }
 
 impl FsContext {
@@ -193,12 +198,29 @@ impl FsContext {
             handshake_lock: tokio::sync::Mutex::new(()),
             handshake_started: AtomicBool::new(false),
             session_active: AtomicBool::new(false),
+            mount_point: FastRwLock::new(None),
         };
         Ok(context)
     }
 
     pub fn clone_client_name(&self) -> String {
         self.client_addr.client_name.clone()
+    }
+
+    /// Record the local mount path this session serves. Only the FUSE mount
+    /// entry point knows it; SDK/CLI sessions never call this and report
+    /// `None`. An empty path is ignored.
+    pub fn set_session_mount_point(&self, mount_point: impl Into<String>) {
+        let mount_point = mount_point.into();
+        let mount_point = mount_point.trim();
+        if !mount_point.is_empty() {
+            *self.mount_point.write() = Some(mount_point.to_owned());
+        }
+    }
+
+    /// Local mount path to carry on `ClientHeartbeat`, or `None`.
+    pub fn session_mount_point(&self) -> Option<String> {
+        self.mount_point.read().clone()
     }
 
     /// Cache the master's advertised version / protocol / capabilities from
@@ -510,7 +532,7 @@ impl FsContext {
             client: context.client_addr_pb(),
             heartbeat_interval_ms: context.heartbeat_interval_ms(),
             pid: std::process::id().into(),
-            mount_point: None,
+            mount_point: context.session_mount_point(),
             client_version: Some(curvine_sys::version::PKG_VERSION.to_string()),
         };
         let rep: ClientHeartbeatResponse = FsClient::new(context.clone())
@@ -595,6 +617,21 @@ mod tests {
         // renews the session lease under it (#2693).
         let ctx = context_with_client_name(Some("reload-inherited-name"));
         assert_eq!(ctx.clone_client_name(), "reload-inherited-name");
+    }
+
+    #[test]
+    fn session_mount_point_is_trimmed_and_blank_is_ignored() {
+        // Only the FUSE mount entry point sets this; SDK/CLI sessions never
+        // do and must keep reporting `None` on the heartbeat (#2930).
+        let ctx = context(12_000);
+        assert_eq!(ctx.session_mount_point(), None);
+
+        ctx.set_session_mount_point("  /mnt/curvine  ");
+        assert_eq!(ctx.session_mount_point().as_deref(), Some("/mnt/curvine"));
+
+        // A later blank value must not clear a recorded mount path.
+        ctx.set_session_mount_point("   ");
+        assert_eq!(ctx.session_mount_point().as_deref(), Some("/mnt/curvine"));
     }
 
     #[test]
