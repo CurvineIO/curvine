@@ -20,7 +20,7 @@ use crate::master::meta::inode::InodeView;
 use crate::master::quota::eviction::evictor::Evictor;
 use crate::master::quota::eviction::types::EvictPlan;
 use crate::master::quota::eviction::EvictionConf;
-use crate::master::Master;
+use crate::master::{Master, MountManager};
 use curvine_error::FsError;
 use curvine_model::FilesystemInfo;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
@@ -33,6 +33,7 @@ pub struct QuotaManager {
     eviction_conf: EvictionConf,
     fs: MasterFilesystem,
     evictor: Arc<dyn Evictor>,
+    mount_manager: Arc<MountManager>,
     ttl_executor: RwLock<Option<InodeTtlExecutor>>,
     tx: Sender<Option<FilesystemInfo>>,
 }
@@ -42,6 +43,7 @@ impl QuotaManager {
         eviction_conf: EvictionConf,
         fs: MasterFilesystem,
         evictor: Arc<dyn Evictor>,
+        mount_manager: Arc<MountManager>,
         rt: Arc<Runtime>,
         testing: bool,
     ) -> Arc<Self> {
@@ -52,6 +54,7 @@ impl QuotaManager {
 
         let manager = Arc::new(QuotaManager {
             evictor,
+            mount_manager,
             eviction_conf,
             fs: fs.clone(),
             ttl_executor: RwLock::new(None),
@@ -149,6 +152,7 @@ impl QuotaManager {
             self.evictor.as_ref(),
             ttl_executor,
             &self.eviction_conf,
+            Some(self.mount_manager.as_ref()),
             &mut plan,
         );
         if reclaimed > 0 {
@@ -194,13 +198,18 @@ impl QuotaManager {
 /// advances with an explicit skip set: candidates that are not reclaimable now
 /// stay in the evictor but are not revisited within this trigger. Only bytes
 /// that were actually released count toward the target.
+///
+/// `mounts` is consulted only when `conf.evict_unexpired` is set, to tell
+/// whether an unexpired cached copy may be deleted early.
 fn run_eviction_plan(
     fs: &MasterFilesystem,
     evictor: &dyn Evictor,
     ttl_executor: &InodeTtlExecutor,
     conf: &EvictionConf,
+    mounts: Option<&MountManager>,
     plan: &mut EvictPlan,
 ) -> (usize, i64) {
+    let unexpired_mounts = if conf.evict_unexpired { mounts } else { None };
     let mut skipped: HashSet<i64> = HashSet::new();
     let mut examined = 0usize;
     let mut total_reclaimed = 0i64;
@@ -237,7 +246,7 @@ fn run_eviction_plan(
         }
 
         examined += inode_ids.len();
-        let step = execute_eviction_step(fs, evictor, ttl_executor, &inode_ids);
+        let step = execute_eviction_step(fs, evictor, ttl_executor, &inode_ids, unexpired_mounts);
         // Staged victims have already left the namespace and are reclaimed by
         // the purger within a cycle, so they reduce the remaining target too;
         // only `total_reclaimed` (and the freed-bytes metric) may not count them
@@ -258,12 +267,15 @@ fn run_eviction_plan(
 /// held are reported as `staged_bytes`, so the caller can still converge on the
 /// byte target instead of scanning the whole candidate set. Candidates that are
 /// not expirable yet, and directories, are reported as skipped so the caller can
-/// advance past them without dropping them from the evictor.
+/// advance past them without dropping them from the evictor. With
+/// `unexpired_mounts` set, unexpired cached copies that UFS still holds are
+/// evicted too (see [`InodeTtlExecutor::evict_by_id`]).
 fn execute_eviction_step(
     fs: &MasterFilesystem,
     evictor: &dyn Evictor,
     ttl_executor: &InodeTtlExecutor,
     inode_ids: &[i64],
+    unexpired_mounts: Option<&MountManager>,
 ) -> EvictionStep {
     let mut step = EvictionStep::default();
     let mut reclaimed_files = 0i64;
@@ -290,7 +302,7 @@ fn execute_eviction_step(
         // Evict into the async purge lane: the entry is renamed immediately and
         // reclaimed by the purger within a cycle, instead of waiting out
         // `trash_retention` while the cluster stays over quota.
-        match ttl_executor.execute_by_id_with_mode(inode_id, DeleteMode::AsyncPurge) {
+        match ttl_executor.evict_by_id(inode_id, DeleteMode::AsyncPurge, unexpired_mounts) {
             Ok((true, _, reclaimed)) => {
                 step.consumed.push(inode_id);
                 if reclaimed > 0 {
@@ -302,8 +314,9 @@ fn execute_eviction_step(
                     step.staged_bytes += planned_bytes;
                 }
             }
-            // Not expirable yet, or a hard-linked name that keeps its blocks:
-            // leave it in the evictor for a later trigger.
+            // Not evictable yet (unexpired and not eligible for early
+            // eviction), or a hard-linked name that keeps its blocks: leave it
+            // in the evictor for a later trigger.
             Ok((false, _, _)) => step.skipped.push(inode_id),
             Err(FsError::FileNotFound(_)) => step.consumed.push(inode_id),
             Err(e) => {
@@ -361,7 +374,10 @@ mod tests {
     use crate::master::quota::eviction::{EvictionConf, EvictionMode, EvictionPolicy};
     use crate::master::Master;
     use curvine_config::ClusterConf;
-    use curvine_model::{CreateFileOptsBuilder, ListOptions, OpenFlags, TtlAction};
+    use curvine_model::{
+        CreateFileOptsBuilder, ListOptions, MountOptions, OpenFlags, SetAttrOptsBuilder, TtlAction,
+        WriteType,
+    };
     use curvine_runtime::common::Utils;
     use std::time::Duration;
 
@@ -393,6 +409,7 @@ mod tests {
             low_watermark: 0.6,
             candidate_scan_page: page,
             max_scan,
+            evict_unexpired: false,
             dry_run: false,
             capacity: 1_000,
         }
@@ -404,6 +421,34 @@ mod tests {
             quota_size: 0,
             target_free_bytes: target,
         }
+    }
+
+    // A completed, unexpired file whose data is a cached copy of a UFS object
+    // (`Both` state), as a load leaves it.
+    fn create_cached_copy(fs: &MasterFilesystem, path: &str, len: i64, action: TtlAction) -> i64 {
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .ttl_ms(3_600_000)
+            .ttl_action(action)
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create().set_overwrite(true))
+            .unwrap();
+        let attrs = SetAttrOptsBuilder::new().ufs_mtime(1_234).build();
+        fs.complete_file(path, None, len, vec![], "", false, Some(attrs))
+            .unwrap();
+        let status = fs.file_status(path).unwrap();
+        assert!(
+            status.storage_policy.both_exists(),
+            "{} must be a cached copy",
+            path
+        );
+        status.id
+    }
+
+    fn mount(mounts: &MountManager, cv_path: &str, write_type: WriteType) {
+        let opts = MountOptions::builder().write_type(write_type).build();
+        let ufs_path = format!("file:///tmp/quota-evict-ufs{}", cv_path);
+        mounts.mount(None, cv_path, &ufs_path, &opts).unwrap();
     }
 
     fn create_expired_file(fs: &MasterFilesystem, path: &str) -> i64 {
@@ -443,7 +488,8 @@ mod tests {
 
         let executor = InodeTtlExecutor::with_managers(fs.clone());
         let mut plan = plan_with_target(1);
-        let (examined, reclaimed) = run_eviction_plan(&fs, &evictor, &executor, &conf, &mut plan);
+        let (examined, reclaimed) =
+            run_eviction_plan(&fs, &evictor, &executor, &conf, None, &mut plan);
 
         assert!(
             fs.file_status("/scan/expired.log").is_err(),
@@ -477,7 +523,7 @@ mod tests {
         evictor.on_access(victim);
 
         let executor = InodeTtlExecutor::with_managers(fs.clone());
-        let step = execute_eviction_step(&fs, &evictor, &executor, &[victim]);
+        let step = execute_eviction_step(&fs, &evictor, &executor, &[victim], None);
 
         assert_eq!(step.reclaimed_bytes, 0, "a trashed file frees nothing");
         assert_eq!(
@@ -504,7 +550,7 @@ mod tests {
         evictor.on_access(live);
 
         let executor = InodeTtlExecutor::with_managers(fs.clone());
-        let step = execute_eviction_step(&fs, &evictor, &executor, &[live]);
+        let step = execute_eviction_step(&fs, &evictor, &executor, &[live], None);
 
         assert_eq!(step.reclaimed_bytes, 0);
         assert!(step.consumed.is_empty());
@@ -524,7 +570,8 @@ mod tests {
 
         let executor = InodeTtlExecutor::with_managers(fs.clone());
         let mut plan = plan_with_target(1_000_000);
-        let (examined, reclaimed) = run_eviction_plan(&fs, &evictor, &executor, &conf, &mut plan);
+        let (examined, reclaimed) =
+            run_eviction_plan(&fs, &evictor, &executor, &conf, None, &mut plan);
 
         assert_eq!(
             examined, 2,
@@ -555,7 +602,7 @@ mod tests {
         evictor.on_access(victim);
 
         let executor = InodeTtlExecutor::with_managers(fs.clone());
-        let step = execute_eviction_step(&fs, &evictor, &executor, &[victim]);
+        let step = execute_eviction_step(&fs, &evictor, &executor, &[victim], None);
 
         assert_eq!(step.reclaimed_bytes, 0, "a staged victim frees nothing yet");
         assert_eq!(
@@ -617,7 +664,8 @@ mod tests {
 
         let executor = InodeTtlExecutor::with_managers(fs.clone());
         let mut plan = plan_with_target(150);
-        let (examined, reclaimed) = run_eviction_plan(&fs, &evictor, &executor, &conf, &mut plan);
+        let (examined, reclaimed) =
+            run_eviction_plan(&fs, &evictor, &executor, &conf, None, &mut plan);
 
         assert_eq!(
             examined, 2,
@@ -635,5 +683,151 @@ mod tests {
             "the untouched candidates stay for a later trigger"
         );
         assert_eq!(pending_entries(&fs).len(), 2, "only one page is staged");
+    }
+
+    // With `evict_unexpired`, an unexpired cached copy under a cache_mode mount
+    // is evicted like an expired one: its name leaves the namespace and it is
+    // staged for the purger, which releases its blocks.
+    #[test]
+    fn unexpired_eviction_reclaims_cache_mode_copies() {
+        let fs = test_fs("unexpired-cache-mode", true);
+        fs.master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        let mounts = MountManager::new(fs.clone());
+        mount(&mounts, "/cache", WriteType::CacheMode);
+        let victim = create_cached_copy(&fs, "/cache/a.bin", 100, TtlAction::Delete);
+
+        let mut conf = eviction_conf(1, 0);
+        conf.evict_unexpired = true;
+        let evictor = LRUEvictor::new(conf.clone());
+        evictor.on_access(victim);
+
+        let executor = InodeTtlExecutor::with_managers(fs.clone());
+        let mut plan = plan_with_target(100);
+        let (examined, _) =
+            run_eviction_plan(&fs, &evictor, &executor, &conf, Some(&mounts), &mut plan);
+
+        assert_eq!(examined, 1);
+        assert!(
+            plan.target_free_bytes <= 0,
+            "the staged bytes meet the target"
+        );
+        assert!(
+            fs.file_status("/cache/a.bin").is_err(),
+            "the cached copy's metadata must leave the namespace"
+        );
+        assert_eq!(
+            evictor.cache_size(),
+            0,
+            "the victim leaves the candidate set"
+        );
+        assert_eq!(
+            pending_entries(&fs).len(),
+            1,
+            "the victim is staged for the purger"
+        );
+        fs.drain_pending_trash().unwrap().unwrap();
+        assert!(pending_entries(&fs).is_empty());
+    }
+
+    // Early eviction must never lose data or touch UFS. Pinned files, data that
+    // exists only in Curvine, and deletes that a fs_mode mount would replay to
+    // UFS (or that are outside any mount) stay; a `Free` drops only the blocks
+    // of a copy that UFS still holds.
+    #[test]
+    fn unexpired_eviction_keeps_what_ufs_cannot_restore() {
+        let fs = test_fs("unexpired-guards", true);
+        fs.master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        let mounts = MountManager::new(fs.clone());
+        mount(&mounts, "/cache", WriteType::CacheMode);
+        mount(&mounts, "/fs", WriteType::FsMode);
+
+        let pinned = create_cached_copy(&fs, "/cache/pinned.bin", 10, TtlAction::None);
+        let cv_only = {
+            let opts = CreateFileOptsBuilder::new()
+                .create_parent(true)
+                .ttl_ms(3_600_000)
+                .ttl_action(TtlAction::Delete)
+                .build();
+            let status = fs
+                .create_with_opts("/cache/cv-only.bin", opts, OpenFlags::new_create())
+                .unwrap();
+            fs.complete_file("/cache/cv-only.bin", None, 10, vec![], "", false, None)
+                .unwrap();
+            status.id
+        };
+        let unmounted = create_cached_copy(&fs, "/plain/copy.bin", 10, TtlAction::Delete);
+        let fs_mode_delete = create_cached_copy(&fs, "/fs/delete.bin", 10, TtlAction::Delete);
+        let fs_mode_free = create_cached_copy(&fs, "/fs/free.bin", 10, TtlAction::Free);
+
+        let mut conf = eviction_conf(5, 0);
+        conf.evict_unexpired = true;
+        let evictor = LRUEvictor::new(conf.clone());
+        for id in [pinned, cv_only, unmounted, fs_mode_delete, fs_mode_free] {
+            evictor.on_access(id);
+        }
+
+        let executor = InodeTtlExecutor::with_managers(fs.clone());
+        let step = execute_eviction_step(
+            &fs,
+            &evictor,
+            &executor,
+            &[pinned, cv_only, unmounted, fs_mode_delete, fs_mode_free],
+            Some(&mounts),
+        );
+
+        assert_eq!(step.consumed, vec![fs_mode_free], "only the free is safe");
+        assert_eq!(step.reclaimed_bytes, 10);
+        let mut skipped = step.skipped.clone();
+        skipped.sort();
+        let mut expected = vec![pinned, cv_only, unmounted, fs_mode_delete];
+        expected.sort();
+        assert_eq!(skipped, expected);
+        for path in [
+            "/cache/pinned.bin",
+            "/cache/cv-only.bin",
+            "/plain/copy.bin",
+            "/fs/delete.bin",
+        ] {
+            let status = fs.file_status(path).unwrap();
+            assert!(
+                status.storage_policy.cv_exists(),
+                "{} must keep its data",
+                path
+            );
+        }
+        let freed = fs.file_status("/fs/free.bin").unwrap();
+        assert!(
+            freed.storage_policy.ufs_only(),
+            "a free keeps the metadata and drops Curvine's copy"
+        );
+        assert!(pending_entries(&fs).is_empty(), "nothing was deleted");
+    }
+
+    // The option is off by default: an unexpired cached copy stays even when
+    // the mount table is available.
+    #[test]
+    fn unexpired_eviction_is_opt_in() {
+        let fs = test_fs("unexpired-off", true);
+        fs.master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        let mounts = MountManager::new(fs.clone());
+        mount(&mounts, "/cache", WriteType::CacheMode);
+        let copy = create_cached_copy(&fs, "/cache/a.bin", 100, TtlAction::Delete);
+
+        let conf = eviction_conf(1, 0);
+        let evictor = LRUEvictor::new(conf.clone());
+        evictor.on_access(copy);
+
+        let executor = InodeTtlExecutor::with_managers(fs.clone());
+        let mut plan = plan_with_target(100);
+        let (examined, reclaimed) =
+            run_eviction_plan(&fs, &evictor, &executor, &conf, Some(&mounts), &mut plan);
+
+        assert_eq!((examined, reclaimed), (1, 0));
+        assert_eq!(plan.target_free_bytes, 100);
+        assert!(fs.file_status("/cache/a.bin").is_ok());
+        assert_eq!(evictor.cache_size(), 1, "the copy stays a candidate");
     }
 }

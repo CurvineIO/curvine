@@ -249,7 +249,7 @@ mod tests {
     use crate::master::journal::JournalSystem;
     use crate::master::quota::eviction::evictor::{Evictor, LRUEvictor};
     use crate::master::quota::eviction::EvictionConf;
-    use crate::master::Master;
+    use crate::master::{Master, MountManager};
     use curvine_config::{ClusterConf, JournalConf, MasterConf};
     use curvine_model::{BlockLocation, StorageType, WorkerAddress, WorkerInfo};
     use curvine_raft::raft::RoleState;
@@ -297,7 +297,15 @@ mod tests {
         let rt = Arc::new(AsyncRuntime::single());
         let eviction_conf = EvictionConf::from_conf(&conf);
         let evictor: Arc<dyn Evictor> = Arc::new(LRUEvictor::new(eviction_conf.clone()));
-        let quota_manager = QuotaManager::new(eviction_conf, fs.clone(), evictor, rt.clone(), true);
+        let mount_manager = Arc::new(MountManager::new(fs.clone()));
+        let quota_manager = QuotaManager::new(
+            eviction_conf,
+            fs.clone(),
+            evictor,
+            mount_manager,
+            rt.clone(),
+            true,
+        );
         let replication_manager =
             MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
 

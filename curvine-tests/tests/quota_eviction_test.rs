@@ -30,6 +30,7 @@ fn create_test_eviction_conf() -> EvictionConf {
         low_watermark: 0.6,
         candidate_scan_page: 10,
         max_scan: 0,
+        evict_unexpired: false,
         dry_run: false,
         capacity: 1_000_000,
     }
