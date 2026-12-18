@@ -50,10 +50,12 @@ type nodeService struct {
 	// Recovery seams; nil means the package implementations.
 	mountedInTable func(string) (bool, error)
 	lazyUnmount    func(string) error
-	statPathFn     func(string) (os.FileInfo, error)
-	mkdirAllFn     func(string, os.FileMode) error
-	bindMountFn    func(context.Context, string, string, bool) error
-	subPathTimeout time.Duration
+	// targetBindMatchesFn overrides detection of an already-published target.
+	targetBindMatchesFn func(targetPath, mntPath, expectedRoot string, readOnly bool) (bool, error)
+	statPathFn          func(string) (os.FileInfo, error)
+	mkdirAllFn          func(string, os.FileMode) error
+	bindMountFn         func(context.Context, string, string, bool) error
+	subPathTimeout      time.Duration
 
 	mountLocksMu sync.Mutex
 	mountLocks   map[string]*sync.Mutex
@@ -740,61 +742,77 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	targetUnlock := n.lockTarget(targetPath)
 	defer targetUnlock()
 
-	// A target can still carry a bind to a dead FUSE connection; creating or
-	// statting the directory through it returns ENOTCONN before the cleanup
-	// loop would run. Detach every existing layer before preparing the target,
-	// which also flattens the bind layers a retried Publish (kubelet timeout,
-	// plugin restart) may have stacked.
-	mountedInTable := n.mountedInTable
-	if mountedInTable == nil {
-		mountedInTable = mountTableHas
-	}
-	lazyUnmount := n.lazyUnmount
-	if lazyUnmount == nil {
-		lazyUnmount = umountLazy
-	}
-	const maxExistingBindLayers = 8
-	for layer := 0; ; layer++ {
-		mounted, err := mountedInTable(targetPath)
-		if err != nil {
-			return nil, status.Errorf(codes.Unavailable, "Failed to inspect mount table for %s: %v", targetPath, err)
-		}
-		if !mounted {
-			break
-		}
-		if layer >= maxExistingBindLayers {
-			return nil, status.Errorf(codes.Unavailable, "Target %s still carries bind mounts after %d unmount attempts", targetPath, maxExistingBindLayers)
-		}
-		klog.Infof("RequestID: %s, Target %s already carries a bind mount, replacing it (layer %d)", requestID, targetPath, layer+1)
-		if err := lazyUnmount(targetPath); err != nil {
-			return nil, status.Errorf(codes.Unavailable, "Failed to clear existing bind at %s: %v", targetPath, err)
-		}
-	}
-
-	// Ensure target path exists
-	klog.Infof("RequestID: %s, Creating target path: %s", requestID, targetPath)
-	if err := n.mkdirAllPath(targetPath, 0750); err != nil {
-		klog.Errorf("RequestID: %s, Failed to create target path %s: %v", requestID, targetPath, err)
-		return nil, status.Errorf(codes.Internal, "Failed to create target path: %v", err)
-	}
-	klog.Infof("RequestID: %s, Target path created successfully", requestID)
-	if err := publishContextError(ctx, requestID, "target path creation"); err != nil {
-		return nil, err
-	}
-	if unlock, err := n.lockMountEpoch(ctx, mntPath, clusterID, epoch); err != nil {
-		return nil, err
-	} else {
-		unlock()
-	}
-
-	// Bind mount sub-path to target path
-	klog.Infof("RequestID: %s, Bind mounting %s to %s", requestID, hostSubPath, targetPath)
 	readOnly := IsReadOnlyRequest(request)
-	if err := n.bindMountPath(ctx, hostSubPath, targetPath, readOnly); err != nil {
-		klog.Errorf("RequestID: %s, %v", requestID, err)
-		return nil, status.Errorf(codes.Unavailable, "Failed to bind mount: %v", err)
+	expectedTargetRoot := "/"
+	if relativePath != "" {
+		expectedTargetRoot = "/" + relativePath
 	}
-	klog.Infof("RequestID: %s, Bound %s at %s (readOnly=%v)", requestID, hostSubPath, targetPath, readOnly)
+	matchingTargetBind := n.targetBindMatchesFn
+	if matchingTargetBind == nil {
+		matchingTargetBind = targetBindMatches
+	}
+	alreadyPublished, err := matchingTargetBind(targetPath, mntPath, expectedTargetRoot, readOnly)
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "Failed to inspect existing target mount %s: %v", targetPath, err)
+	}
+	if alreadyPublished {
+		klog.Infof("RequestID: %s, Target %s already has a matching healthy bind; reusing it", requestID, targetPath)
+	} else {
+		// A target can still carry a bind to a dead FUSE connection; creating or
+		// statting the directory through it returns ENOTCONN before the cleanup
+		// loop would run. Detach every existing layer before preparing the target,
+		// which also flattens the bind layers a retried Publish (kubelet timeout,
+		// plugin restart) may have stacked.
+		mountedInTable := n.mountedInTable
+		if mountedInTable == nil {
+			mountedInTable = mountTableHas
+		}
+		lazyUnmount := n.lazyUnmount
+		if lazyUnmount == nil {
+			lazyUnmount = umountLazy
+		}
+		const maxExistingBindLayers = 8
+		for layer := 0; ; layer++ {
+			mounted, err := mountedInTable(targetPath)
+			if err != nil {
+				return nil, status.Errorf(codes.Unavailable, "Failed to inspect mount table for %s: %v", targetPath, err)
+			}
+			if !mounted {
+				break
+			}
+			if layer >= maxExistingBindLayers {
+				return nil, status.Errorf(codes.Unavailable, "Target %s still carries bind mounts after %d unmount attempts", targetPath, maxExistingBindLayers)
+			}
+			klog.Infof("RequestID: %s, Target %s already carries a bind mount, replacing it (layer %d)", requestID, targetPath, layer+1)
+			if err := lazyUnmount(targetPath); err != nil {
+				return nil, status.Errorf(codes.Unavailable, "Failed to clear existing bind at %s: %v", targetPath, err)
+			}
+		}
+
+		// Ensure target path exists
+		klog.Infof("RequestID: %s, Creating target path: %s", requestID, targetPath)
+		if err := n.mkdirAllPath(targetPath, 0750); err != nil {
+			klog.Errorf("RequestID: %s, Failed to create target path %s: %v", requestID, targetPath, err)
+			return nil, status.Errorf(codes.Internal, "Failed to create target path: %v", err)
+		}
+		klog.Infof("RequestID: %s, Target path created successfully", requestID)
+		if err := publishContextError(ctx, requestID, "target path creation"); err != nil {
+			return nil, err
+		}
+		if unlock, err := n.lockMountEpoch(ctx, mntPath, clusterID, epoch); err != nil {
+			return nil, err
+		} else {
+			unlock()
+		}
+
+		// Bind mount sub-path to target path
+		klog.Infof("RequestID: %s, Bind mounting %s to %s", requestID, hostSubPath, targetPath)
+		if err := n.bindMountPath(ctx, hostSubPath, targetPath, readOnly); err != nil {
+			klog.Errorf("RequestID: %s, %v", requestID, err)
+			return nil, status.Errorf(codes.Unavailable, "Failed to bind mount: %v", err)
+		}
+		klog.Infof("RequestID: %s, Bound %s at %s (readOnly=%v)", requestID, hostSubPath, targetPath, readOnly)
+	}
 
 	// Record the volume reference synchronously. Publishing must not
 	// acknowledge success while the shared mount still has no reference: a
@@ -805,13 +823,17 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	unlock, err = n.lockMountEpoch(ctx, mntPath, clusterID, epoch)
 	if err != nil {
 		klog.Warningf("RequestID: %s, Aborting publish after bind mount because the mount was superseded: %v", requestID, err)
-		n.rollbackTargetPath(requestID, targetPath)
+		if !alreadyPublished {
+			n.rollbackTargetPath(requestID, targetPath)
+		}
 		return nil, err
 	}
 	defer unlock()
 	if err := n.mountState.AddVolume(mntPath, clusterID, volumeID); err != nil {
 		klog.Errorf("RequestID: %s, Failed to update mount state: %v", requestID, err)
-		n.rollbackTargetPath(requestID, targetPath)
+		if !alreadyPublished {
+			n.rollbackTargetPath(requestID, targetPath)
+		}
 		return nil, status.Errorf(codes.Unavailable, "Failed to record volume reference: %v", err)
 	}
 	klog.Infof("RequestID: %s, Mount state updated successfully", requestID)
