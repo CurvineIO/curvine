@@ -35,7 +35,7 @@ use curvine_runtime::common::{ByteUnit, TimeSpent, Utils};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_sys as sys;
 use curvine_sys::version::git_info;
-use curvine_sys::{RawIO, SignalKind, SignalWatch};
+use curvine_sys::{RawIO, SignalGuard, SignalKind};
 use libc::{EAGAIN, EINTR, ENODEV, ENOENT};
 use log::{debug, error, info, warn};
 use std::collections::HashMap;
@@ -534,7 +534,7 @@ impl<T: FileSystem> FuseSession<T> {
         )
     }
 
-    pub async fn run(&mut self) -> CommonResult<()> {
+    pub async fn run(&mut self, signals: SignalGuard) -> CommonResult<()> {
         info!("fuse session started running");
         let channels = std::mem::take(&mut self.channels);
         let mnts = std::mem::take(&mut self.mnts);
@@ -543,6 +543,13 @@ impl<T: FileSystem> FuseSession<T> {
         // One ShutdownOnce records the first shutdown cause; metrics stay a
         // single increment per session.
         let shutdown_once = ShutdownOnce::new(enabled);
+
+        // The receivers behind these futures were created before any startup
+        // work began (mount_run hands in an installed SignalGuard), so a
+        // signal that arrived while the master handshake or the restore was
+        // still running is already queued and handled here instead of having
+        // killed the process (#2715).
+        let (mut quit_signals, mut user1_signal) = signals.split();
 
         #[cfg(target_os = "linux")]
         let (device_lost_tx, device_lost_rx) = oneshot::channel::<DeviceLostEvent>();
@@ -593,7 +600,7 @@ impl<T: FileSystem> FuseSession<T> {
                 }
             }
 
-            signal_result = SignalWatch::wait_quit() => {
+            signal_result = quit_signals.wait_quit() => {
                 match signal_result {
                     Ok(kind) => {
                         info!("received termination signal {}, initiating graceful shutdown of FUSE session...", kind);
@@ -614,7 +621,7 @@ impl<T: FileSystem> FuseSession<T> {
                 .await
             }
 
-            signal_result = SignalWatch::wait_one(SignalKind::User1) => {
+            signal_result = user1_signal.wait_user1() => {
                 match signal_result {
                     Ok(kind) => {
                         info!("received user signal {}, initiating graceful shutdown and persisting FUSE session state...", kind);
