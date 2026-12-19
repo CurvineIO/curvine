@@ -14,7 +14,7 @@
 
 use crate::worker::block::{BlockStore, BlockWriteLease};
 use crate::worker::handler::WriteContext;
-use crate::worker::handler::WriteHandler;
+use crate::worker::session::{BlockWriteSession, WriteChunkCmd};
 use crate::worker::storage::BlockWriteContext;
 use curvine_core_error::err_box;
 use curvine_core_error::CommonResult;
@@ -23,9 +23,9 @@ use curvine_fs_api::RpcCode;
 use curvine_io::DataSlice;
 use curvine_model::{ExtendedBlock, ProtoUtils};
 use curvine_proto::{
-    BlockWriteRequest, BlockWriteResponse, BlocksBatchCommitRequest, BlocksBatchCommitResponse,
-    BlocksBatchWriteRequest, BlocksBatchWriteResponse, DataHeaderProto, ExtendedBlockProto,
-    FilesBatchWriteRequest, FilesBatchWriteResponse,
+    BlocksBatchCommitRequest, BlocksBatchCommitResponse, BlocksBatchWriteRequest,
+    BlocksBatchWriteResponse, DataHeaderProto, ExtendedBlockProto, FilesBatchWriteRequest,
+    FilesBatchWriteResponse,
 };
 use curvine_rpc::message::{Builder, Message, RequestStatus};
 
@@ -40,13 +40,13 @@ pub struct BatchWriteHandler {
     /// `BlockClient::write_commit_batch()` treat an aborted batch as
     /// committed); Cancel stays idempotent and successful.
     rolled_back: bool,
-    pub(crate) write_handler: WriteHandler,
+    session: BlockWriteSession,
 }
 
 impl Drop for BatchWriteHandler {
     fn drop(&mut self) {
         self.file.take();
-        self.write_handler.file.take();
+        self.session.file.take();
         self.leases.clear();
     }
 }
@@ -61,19 +61,8 @@ impl BatchWriteHandler {
             leases: Vec::new(),
             is_commit: false,
             rolled_back: false,
-            write_handler: WriteHandler::new(store_clone, client_addr)?,
+            session: BlockWriteSession::new(store_clone, client_addr)?,
         })
-    }
-
-    fn check_context(context: &WriteContext, expected_req_id: i64) -> FsResult<()> {
-        if context.req_id != expected_req_id {
-            return err_box!(
-                "Request id mismatch, expected {}, actual {}",
-                context.req_id,
-                expected_req_id
-            );
-        }
-        Ok(())
     }
 
     /// Rolls back blocks `start..` after a fatal `complete_batch` failure.
@@ -175,35 +164,19 @@ impl BatchWriteHandler {
         }
         let mut leases = Vec::new();
         self.is_commit = false;
+        self.rolled_back = false;
 
-        for (i, block_proto) in header.blocks.iter().cloned().enumerate() {
-            let unique_req_id = msg.req_id() + i as i64;
-            // Create a single BlockWriteRequest from the block; propagate the
-            // client's component_info so the per-block open carries the same
-            // peer metadata as the outer batch frame. Named `block_header` (not
-            // `header`) so it cannot be confused with the outer
-            // BlocksBatchWriteRequest.
-            let block_header = BlockWriteRequest {
-                block: block_proto,
-                off: header.off,
-                block_size: header.block_size,
-                short_circuit: header.short_circuit,
-                client_name: header.client_name.clone(),
-                chunk_size: header.chunk_size,
-                pipeline_stream: Vec::new(),
-                component_info: header.component_info.clone(),
-            };
-
-            // Create single request message for each block
-            let single_msg_req = Builder::new()
-                .code(msg.code())
-                .request(RequestStatus::Open)
-                .req_id(unique_req_id)
-                .seq_id(msg.seq_id())
-                .proto_header(block_header)
-                .build();
-
-            let response = match self.write_handler.open(&single_msg_req) {
+        // Peer metadata has already been handled on the outer batch frame.
+        for (i, block) in header.blocks.into_iter().enumerate() {
+            let context = WriteContext::from_block(
+                block,
+                msg.req_id() + i as i64,
+                header.chunk_size,
+                header.short_circuit,
+                header.off,
+                header.block_size,
+            );
+            let response = match self.session.open(context) {
                 Ok(response) => response,
                 Err(e) => {
                     files.clear();
@@ -212,8 +185,8 @@ impl BatchWriteHandler {
                 }
             };
 
-            // Extract file and context from handler and store in batch vectors
-            let Some(context) = self.write_handler.context.take() else {
+            // Keep each block and lease in batch order until commit or rollback.
+            let Some(context) = self.session.context.take() else {
                 files.clear();
                 Self::abort_open_contexts(&self.store, &contexts);
                 return err_box!(
@@ -221,26 +194,10 @@ impl BatchWriteHandler {
                     i
                 );
             };
-            let block_response: BlockWriteResponse = match response.parse_header() {
-                Ok(response) => response,
-                Err(e) => {
-                    self.write_handler.file.take();
-                    if let Err(abort_err) = self.store.abort_block(&context.block) {
-                        log::warn!(
-                            "failed to abort batch-opened block {} after response parse error: {}",
-                            context.block.id,
-                            abort_err
-                        );
-                    }
-                    files.clear();
-                    Self::abort_open_contexts(&self.store, &contexts);
-                    return Err(e.into());
-                }
-            };
-            responses.push(block_response);
-            files.push(self.write_handler.file.take());
+            responses.push(response.into());
+            files.push(self.session.file.take());
             contexts.push(context);
-            leases.push(self.write_handler.lease.take());
+            leases.push(self.session.lease.take());
         }
         self.file = Some(files);
         self.leases = leases;
@@ -273,7 +230,7 @@ impl BatchWriteHandler {
                 return err_box!("missing batch write context at index {}", i);
             };
             let expected_req_id = req_id + i as i64;
-            Self::check_context(context, expected_req_id)?;
+            BlockWriteSession::check_context(context, expected_req_id)?;
 
             let block = ProtoUtils::extend_block_from_pb(block_proto.clone());
             if block.id != context.block.id
@@ -353,9 +310,9 @@ impl BatchWriteHandler {
         for (file, context) in files.iter_mut().zip(contexts.iter()) {
             let Some(file) = file.as_mut() else { continue };
             if let Err(e) = file.flush() {
-                WriteHandler::record_write_error(self.write_handler.metrics, context.dir_id, &e);
+                BlockWriteSession::record_write_error(self.session.metrics, context.dir_id, &e);
                 // Pin now, while the handle is alive; do not rely on the rollback.
-                WriteHandler::quarantine_if_uncertain(&self.store, &context.block, file);
+                BlockWriteSession::quarantine_if_uncertain(&self.store, &context.block, file);
                 flush_error = Some(e);
                 break;
             }
@@ -431,7 +388,7 @@ impl BatchWriteHandler {
     pub fn write_batch(&mut self, msg: &Message) -> FsResult<Message> {
         let header: FilesBatchWriteRequest = msg.parse_header()?;
 
-        // Use drain to extract elements while preserving the vector's allocated memory
+        // Check the whole batch before transferring any state to the session.
         let Some(files_vec) = self.file.as_mut() else {
             return err_box!("batch write without open files");
         };
@@ -464,15 +421,6 @@ impl BatchWriteHandler {
             let data_slice = DataSlice::Bytes(bytes::Bytes::from(file_data.content));
 
             let unique_req_id = header.req_id + i as i64;
-            // Create a temporary message for each file
-            let single_msg = Builder::new()
-                .code(RpcCode::WriteBlock)
-                .request(RequestStatus::Running)
-                .req_id(unique_req_id)
-                .seq_id(header.seq_id)
-                .data(data_slice)
-                .build();
-
             // Get the next file and context from iterators (preserves original order)
             let Some(file) = files_iter.next() else {
                 return err_box!("missing batch write file at index {}", i);
@@ -484,38 +432,26 @@ impl BatchWriteHandler {
                 return err_box!("missing batch write context at index {}", i);
             };
 
-            self.write_handler.file = Some(file);
-            self.write_handler.context = Some(context);
+            self.session.file = Some(file);
+            self.session.context = Some(context);
 
-            if let Err(e) = self.write_handler.write(&single_msg) {
-                let Some(file) = self.write_handler.file.take() else {
-                    return err_box!(
-                        "batch write lost file state after write error at index {}",
-                        i
-                    );
-                };
-                let Some(context) = self.write_handler.context.take() else {
-                    return err_box!(
-                        "batch write lost context state after write error at index {}",
-                        i
-                    );
-                };
-                files_vec.push(Some(file));
-                contexts_vec.push(context);
-                files_vec.extend(files_iter);
-                contexts_vec.extend(contexts_iter);
-                return Err(e);
-            }
-
-            let Some(file) = self.write_handler.file.take() else {
+            let result =
+                self.session
+                    .write_chunk(unique_req_id, || Ok(WriteChunkCmd::Append), &data_slice);
+            let Some(file) = self.session.file.take() else {
                 return err_box!("batch write lost file state at index {}", i);
             };
-            let Some(context) = self.write_handler.context.take() else {
+            let Some(context) = self.session.context.take() else {
                 return err_box!("batch write lost context state at index {}", i);
             };
 
             files_vec.push(Some(file));
             contexts_vec.push(context);
+            if let Err(e) = result {
+                files_vec.extend(files_iter);
+                contexts_vec.extend(contexts_iter);
+                return Err(e);
+            }
         }
 
         let batch_response = FilesBatchWriteResponse {
@@ -545,17 +481,13 @@ impl BatchWriteHandler {
         }
         for (i, (file, context)) in files.iter_mut().zip(contexts.iter()).enumerate() {
             let expected_req_id = msg.req_id() + i as i64;
-            Self::check_context(context, expected_req_id)?;
+            BlockWriteSession::check_context(context, expected_req_id)?;
             if let Some(file) = file.as_mut() {
                 if let Err(e) = file.flush() {
-                    WriteHandler::record_write_error(
-                        self.write_handler.metrics,
-                        context.dir_id,
-                        &e,
-                    );
+                    BlockWriteSession::record_write_error(self.session.metrics, context.dir_id, &e);
                     // Batch stays open, but pin the extent now rather than
                     // when (if) the client comes back.
-                    WriteHandler::quarantine_if_uncertain(&self.store, &context.block, file);
+                    BlockWriteSession::quarantine_if_uncertain(&self.store, &context.block, file);
                     return Err(e.into());
                 }
             }
@@ -1485,6 +1417,57 @@ mod tests {
         store.retry_uncertain_unquarantined();
         assert_eq!(raw_state(&store, 1)?, Some(BlockState::Quarantined));
         assert!(store.uncertain_unquarantined_for_test().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn running_error_preserves_batch_order_files_and_leases() -> CommonResult<()> {
+        let store = store()?;
+        let mut handler = BatchWriteHandler::new(store.clone(), "test".into())?;
+        open_batch(&mut handler)?;
+        let frame = |payloads: [&str; 3]| {
+            let files = payloads
+                .into_iter()
+                .map(|data| curvine_proto::FileWriteData {
+                    path: String::new(),
+                    content: data.as_bytes().to_vec(),
+                })
+                .collect();
+            Builder::new()
+                .code(RpcCode::WriteBlocksBatch)
+                .request(RequestStatus::Running)
+                .req_id(7)
+                .proto_header(FilesBatchWriteRequest {
+                    files,
+                    req_id: 7,
+                    seq_id: 1,
+                    component_info: None,
+                })
+                .build()
+        };
+        // Block 1 advanced, block 2 failed, block 3 has not been visited yet.
+        let err = handler.handle(&frame(["a", "large", "x"])).unwrap_err();
+        assert!(err.to_string().contains("exceeds block size"));
+        assert!(handler.leases.iter().all(Option::is_some));
+        let reply = handler.handle(&frame(["", "b", "c"]))?;
+        let result: FilesBatchWriteResponse = reply.parse_header()?;
+        assert_eq!(result.results, [true; 3]);
+        let mut commit: BlocksBatchCommitRequest = commit_msg(&[1, 2, 3], 7).parse_header()?;
+        for block in &mut commit.blocks {
+            block.block_size = 1;
+        }
+        let msg = Builder::new()
+            .code(RpcCode::WriteBlocksBatch)
+            .request(RequestStatus::Complete)
+            .req_id(7)
+            .proto_header(commit)
+            .build();
+        handler.handle(&msg)?;
+        assert!(handler.leases.is_empty());
+        for (id, expected) in [(1, b"a"), (2, b"b"), (3, b"c")] {
+            let (_, mut file) = store.open_reader_by_id_at_stored_len(id, 0)?;
+            assert_eq!(file.read_region(false, 1)?.as_slice(), expected);
+        }
         Ok(())
     }
 }

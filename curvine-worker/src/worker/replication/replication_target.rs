@@ -75,22 +75,12 @@ impl ReplicationTarget {
     fn revoke(&self, block_id: i64, attempt: &mut TargetAttempt) -> FsResult<()> {
         attempt.retired = true;
         if let Some(mut writer) = attempt.writer.take() {
-            // A timed-out write that failed to quarantine leaves its only evidence on
-            // the file's sticky flag: record it on the attempt before the handle is dropped.
-            attempt.uncertain |= writer
-                .pending_abort
-                .as_ref()
-                .is_some_and(|pending| pending.uncertain)
-                || writer
-                    .file
-                    .as_ref()
-                    .is_some_and(|f| f.has_uncertain_writes());
             // Close raw-device handles BEFORE releasing their allocations or lease.
-            writer.file.take();
+            attempt.uncertain |= writer.session.close_file_for_revoke();
             // is_commit also covers an aborted close, which is only set once
             // the block was terminal (removed/quarantined/finalized), so
             // skipping the abort is safe in both cases.
-            if !writer.is_commit {
+            if !writer.session.is_commit {
                 let result = if attempt.uncertain {
                     attempt
                         .store
@@ -305,6 +295,7 @@ impl ReplicationTarget {
 mod tests {
     use super::*;
     use crate::worker::block::BlockState;
+    use crate::worker::session::BlockWriteSession;
     use crate::worker::storage::Dataset;
     use crate::worker::Worker;
     use curvine_config::{ClusterConf, WorkerConf};
@@ -802,7 +793,7 @@ mod tests {
             let mut attempts = target.stripe(1).lock();
             let attempt = attempts.get_mut(&1).unwrap();
             attempt.store.open_block(&block)?;
-            attempt.writer = Some(WriteHandler {
+            attempt.writer = Some(WriteHandler::from_session(BlockWriteSession {
                 store: attempt.store.clone(),
                 context: Some(crate::worker::handler::WriteContext {
                     block: block.clone(),
@@ -827,7 +818,7 @@ mod tests {
                 client_addr: "test".into(),
                 pending_abort: None,
                 aborted: false,
-            });
+            }));
         }
         assert_eq!(raw_state(&store, 1)?, Some(BlockState::Writing));
         let available_before = store.read()?.available();
@@ -863,7 +854,7 @@ mod tests {
             let mut attempts = target.stripe(1).lock();
             let attempt = attempts.get_mut(&1).unwrap();
             attempt.store.open_block(&block)?;
-            attempt.writer = Some(WriteHandler {
+            attempt.writer = Some(WriteHandler::from_session(BlockWriteSession {
                 store: attempt.store.clone(),
                 context: Some(crate::worker::handler::WriteContext {
                     block: block.clone(),
@@ -888,7 +879,7 @@ mod tests {
                 client_addr: "test".into(),
                 pending_abort: None,
                 aborted: false,
-            });
+            }));
         }
         let available_before = store.read()?.available();
 
@@ -924,7 +915,7 @@ mod tests {
             let attempt = attempts.get_mut(&1).unwrap();
             attempt.store.open_block(&block)?;
             // Running-timeout shape: sticky flag on the file, no PendingAbort.
-            attempt.writer = Some(WriteHandler {
+            attempt.writer = Some(WriteHandler::from_session(BlockWriteSession {
                 store: attempt.store.clone(),
                 context: None,
                 file: Some(crate::worker::storage::BlockWriteContext::new(
@@ -940,7 +931,7 @@ mod tests {
                 client_addr: "test".into(),
                 pending_abort: None,
                 aborted: false,
-            });
+            }));
         }
         let available_before = store.read()?.available();
 
@@ -1122,7 +1113,7 @@ mod tests {
         drop(lease);
         let available = store.read()?.available();
 
-        let mut writer_a = WriteHandler {
+        let mut writer_a = WriteHandler::from_session(BlockWriteSession {
             store: fenced.clone(),
             context: Some(crate::worker::handler::WriteContext {
                 block: block.clone(),
@@ -1147,7 +1138,7 @@ mod tests {
             client_addr: "writer-a".into(),
             pending_abort: None,
             aborted: false,
-        };
+        });
         let data = Builder::new()
             .code(RpcCode::WriteBlock)
             .request(RequestStatus::Running)
@@ -1204,7 +1195,7 @@ mod tests {
             let mut attempts = target.stripe(1).lock();
             let attempt = attempts.get_mut(&1).unwrap();
             attempt.store.open_block(&block)?;
-            attempt.writer = Some(WriteHandler {
+            attempt.writer = Some(WriteHandler::from_session(BlockWriteSession {
                 store: attempt.store.clone(),
                 context: None,
                 file: None,
@@ -1215,7 +1206,7 @@ mod tests {
                 client_addr: "test".into(),
                 pending_abort: None,
                 aborted: false,
-            });
+            }));
         }
         assert_eq!(raw_state(&store, 1)?, Some(BlockState::Writing));
         let available_before = store.read()?.available();

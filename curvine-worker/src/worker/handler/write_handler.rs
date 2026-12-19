@@ -12,663 +12,77 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::worker::block::{BlockStore, BlockWriteLease};
-use crate::worker::handler::{DirWriteMetrics, WriteContext};
-use crate::worker::storage::write_watermark;
-use crate::worker::storage::BlockChecksum;
+use crate::worker::block::BlockStore;
+use crate::worker::handler::WriteContext;
+use crate::worker::session::{BlockWriteSession, WriteChunkCmd, WriteOpenResult};
 use crate::worker::storage::BlockWriteContext;
-use crate::worker::{Worker, WorkerMetrics};
-use curvine_core_error::{err_box, ternary, try_option_mut, CommonResult};
-use curvine_error::{ErrorKind, FsError, FsResult};
-use curvine_model::{ExtendedBlock, FileAllocMode};
+use curvine_core_error::{err_box, CommonResult};
+use curvine_error::FsResult;
 use curvine_proto::{BlockWriteResponse, DataHeaderProto};
 use curvine_rpc::message::{Builder, Message, RequestStatus};
-use curvine_runtime::common::{ByteUnit, TimeSpent};
-use log::{info, warn};
-use std::mem;
 
-/// Returns true if `e` is a "no storage space" admission rejection from the
-/// worker storage layer. `CommonError` is a type-erased `Box<dyn Error>` whose
-/// payload is a formatted string (see `curvine_core_error::err_box!`), so we
-/// match on the stable substrings emitted by `VfsDataset`/`DirList`/
-/// `RobinChoosingPolicy`:
-///   - "Not enough space in storage dir ..." (VfsDataset / DirList)
-///   - "Not enough {:?} storage capacity for ... bytes" (RobinChoosingPolicy)
-pub(crate) fn is_no_storage_space(e: &curvine_core_error::CommonError) -> bool {
-    let msg = e.to_string();
-    msg.contains("Not enough space")
-        || (msg.contains("Not enough") && msg.contains("storage capacity"))
-}
-
-fn map_storage_open_error(e: curvine_core_error::CommonError) -> FsError {
-    if is_no_storage_space(&e) {
-        FsError::disk_out_of_space(e.to_string())
-    } else {
-        e.into()
-    }
-}
-
-/// How a block left the Writing state, as seen by the raw meta.
-#[derive(Clone, Copy, Debug)]
-enum Terminal {
-    Removed,
-    Quarantined,
-    /// A committed generation survives (rollback or another writer's
-    /// replica); this writer's data still did not land.
-    Finalized,
-}
-
-impl Terminal {
-    fn as_str(self) -> &'static str {
-        match self {
-            Terminal::Removed => "removed",
-            Terminal::Quarantined => "quarantined",
-            Terminal::Finalized => "finalized",
-        }
-    }
-}
-
-/// An abort that failed non-terminally and must be retried as-is on the
-/// next Complete/Cancel, instead of falling through to commit_block().
-/// A replay that lands answers Ok to Cancel and the original error to
-/// Complete; the handler then refuses any later Complete.
-pub(crate) struct PendingAbort {
-    pub(crate) block: ExtendedBlock,
-    /// Retry with abort_block_uncertain() instead of abort_block().
-    pub(crate) uncertain: bool,
-    /// Short tag for logs: why the abort was needed.
-    pub(crate) reason: &'static str,
-    /// The original failure, re-returned on every retry. Only `IO` keeps its kind;
-    /// every other kind is answered as `Common` with the same message.
-    /// TODO: store the error wire-encoded (`ErrorExt::encode`/`decode`) to preserve every kind.
-    pub(crate) kind: ErrorKind,
-    pub(crate) error: String,
-}
-
-impl PendingAbort {
-    fn new(block: &ExtendedBlock, uncertain: bool, reason: &'static str, error: &FsError) -> Self {
-        debug_assert!(
-            matches!(error.kind(), ErrorKind::IO | ErrorKind::Common),
-            "to_error() only round-trips IO and Common"
-        );
+impl From<WriteOpenResult> for BlockWriteResponse {
+    fn from(opened: WriteOpenResult) -> Self {
         Self {
-            block: block.clone(),
-            uncertain,
-            reason,
-            kind: error.kind(),
-            error: Self::source_message(error),
-        }
-    }
-
-    /// The source message only, matching what ErrorEncoder puts on the wire;
-    /// Display would append ": " plus context.
-    fn source_message(error: &FsError) -> String {
-        match error {
-            FsError::IO(e) => e.source.to_string(),
-            FsError::Common(e) => e.source.to_string(),
-            other => other.to_string(),
-        }
-    }
-
-    // Only IO vs Common is distinguished; the call sites produce no other kinds.
-    fn to_error(&self) -> FsError {
-        match self.kind {
-            ErrorKind::IO => FsError::io(std::io::Error::other(self.error.clone())),
-            _ => FsError::common(&self.error),
+            id: opened.id,
+            path: opened.path,
+            off: opened.off,
+            block_size: opened.block_size,
+            storage_type: opened.storage_type.into(),
+            pipeline_status: None,
         }
     }
 }
 
 pub struct WriteHandler {
-    pub(crate) store: BlockStore,
-    pub(crate) context: Option<WriteContext>,
-    pub(crate) file: Option<BlockWriteContext>,
-    pub(crate) lease: Option<BlockWriteLease>,
-    /// Handler is closed: by this writer's commit, or (with `aborted`) by
-    /// Cancel or an error exit on a terminal block.
-    pub(crate) is_commit: bool,
-    pub(crate) io_slow_us: u64,
-    pub(crate) metrics: &'static WorkerMetrics,
-    pub(crate) client_addr: String,
-    pub(crate) pending_abort: Option<PendingAbort>,
-    /// Closed without this writer's commit (Cancel succeeded, an abort landed,
-    /// or finalize was refused on a terminal block): refuse a later Complete.
-    /// Per handler object: `WorkerHandler::handle` keeps the handler after an error reply so the retry lands here.
-    pub(crate) aborted: bool,
+    pub(crate) session: BlockWriteSession,
 }
 
 impl WriteHandler {
     pub fn new(store: BlockStore, client_addr: String) -> CommonResult<Self> {
-        let conf = Worker::get_conf()?;
-        let metrics = Worker::get_metrics()?;
-        Ok(Self {
+        Ok(Self::from_session(BlockWriteSession::new(
             store,
-            context: None,
-            file: None,
-            lease: None,
-            is_commit: false,
-            io_slow_us: conf.worker.io_slow_us(),
-            metrics,
             client_addr,
-            pending_abort: None,
-            aborted: false,
-        })
+        )?))
     }
 
-    pub(crate) fn record_write_error(
-        metrics: &WorkerMetrics,
-        dir_id: u32,
-        e: &impl std::fmt::Display,
-    ) {
-        let dir_id = dir_id.to_string();
-        warn!("Write to storage dir {} failed: {}", dir_id, e);
-        metrics
-            .write_error_count
-            .with_label_values(&[dir_id.as_str()])
-            .inc();
+    pub(crate) fn from_session(session: BlockWriteSession) -> Self {
+        Self { session }
     }
 
     pub fn resize(file: &mut BlockWriteContext, ctx: &WriteContext) -> FsResult<()> {
-        let opts = if let Some(opts) = &ctx.block.alloc_opts {
-            opts
-        } else {
-            return Ok(());
-        };
-        opts.validate()?;
-        if opts.len > ctx.block_size {
-            return err_box!(
-                "Invalid resize operation: allocation size {} > block size {}",
-                opts.len,
-                ctx.block_size
-            );
-        }
-        if !file.supports_resize() {
-            return Ok(());
-        }
-
-        let mut mode = opts.mode;
-        mode.remove(FileAllocMode::KEEP_SIZE);
-        file.resize(opts.truncate, opts.off, opts.len, mode.bits())?;
-
-        if opts.len != file.device_len() {
-            return err_box!(
-                "invalid resize file {} operation: resize {} != actual {}, opts={:?}",
-                file.path(),
-                opts.len,
-                file.device_len(),
-                opts
-            );
-        }
-
-        Ok(())
+        BlockWriteSession::resize(file, ctx)
     }
 
     pub fn open(&mut self, msg: &Message) -> FsResult<Message> {
-        let mut context = WriteContext::from_req(msg)?;
-        if context.off < 0 || context.off > context.block_size {
-            return err_box!(
-                "Invalid write offset: {}, block size: {}",
-                context.off,
-                context.block_size
-            );
-        }
-        if self.lease.is_some() {
-            return err_box!("previous write lease is still active");
-        }
-        let lease = self.store.ordinary_write_lease(context.block.id)?;
-        self.is_commit = false;
-        self.pending_abort = None;
-        self.aborted = false;
-
-        let open_block = ExtendedBlock {
-            len: context.block_size,
-            ..context.block.clone()
-        };
-
-        let meta = match self.store.open_block(&open_block) {
-            Ok(m) => m,
-            Err(e) => {
-                // `CommonError` is a type-erased string error (see
-                // curvine_core_error::err_box!), so match on the stable
-                // rejection messages emitted by the storage layer.
-                if is_no_storage_space(&e) {
-                    self.metrics.disk_full_rejected_writes.inc();
-                }
-                return Err(map_storage_open_error(e));
-            }
-        };
-        context.dir_id = meta.dir_id();
-        context.dir_metrics = Some(DirWriteMetrics::new(self.metrics, context.dir_id));
-        let mut file = match self.store.open_writer(&meta, context.off) {
-            Ok(file) => file,
-            Err(e) => {
-                if let Err(abort_err) = self.store.abort_block(&context.block) {
-                    log::warn!(
-                        "failed to abort block {} after open_writer error: {}",
-                        context.block.id,
-                        abort_err
-                    );
-                }
-                return Err(e.into());
-            }
-        };
-        if let Err(e) = Self::resize(&mut file, &context) {
-            drop(file);
-            if let Err(abort_err) = self.store.abort_block(&context.block) {
-                log::warn!(
-                    "failed to abort block {} after resize error: {}",
-                    context.block.id,
-                    abort_err
-                );
-            }
-            return Err(e);
-        }
-
-        // Same source of truth as the read path: layout decides short-circuit
-        // eligibility and the local path (None for layouts without one, e.g. bdev).
-        let sc_path = if context.short_circuit {
-            match self.store.short_circuit(&meta) {
-                Ok(path) => path,
-                Err(e) => {
-                    drop(file);
-                    if let Err(abort_err) = self.store.abort_block(&context.block) {
-                        log::warn!(
-                            "failed to abort block {} after short_circuit error: {}",
-                            context.block.id,
-                            abort_err
-                        );
-                    }
-                    return Err(e.into());
-                }
-            }
-        } else {
-            None
-        };
-        let is_short_circuit = sc_path.is_some();
-        let (label, path, file) = if let Some(path) = sc_path {
-            ("local", path, None)
-        } else {
-            ("remote", file.path().to_string(), Some(file))
-        };
-
-        let log_msg = format!(
-            "Write {}-block start req_id: {}, path: {:?}, chunk_size: {}, off: {}, block_size: {}, client: {}",
-            label,
-            context.req_id,
-            path,
-            context.chunk_size,
-            context.off,
-            ByteUnit::byte_to_string(context.block_size as u64),
-            self.client_addr
-        );
-
-        let response = BlockWriteResponse {
-            id: meta.id,
-            path: ternary!(is_short_circuit, Some(path), None),
-            off: context.off,
-            block_size: context.block_size,
-            storage_type: meta.storage_type().into(),
-            pipeline_status: None,
-        };
-
-        let _ = mem::replace(&mut self.file, file);
-        let dir_id = context.dir_id.to_string();
-        let _ = self.context.replace(context);
-        self.lease = lease;
-
-        self.metrics
-            .write_blocks
-            .with_label_values(&[dir_id.as_str(), label])
-            .inc();
-
-        info!("{}", log_msg);
-        Ok(Builder::success(msg).proto_header(response).build())
-    }
-
-    fn check_context(context: &WriteContext, msg: &Message) -> FsResult<()> {
-        if context.req_id != msg.req_id() {
-            return err_box!(
-                "Request id mismatch, expected {}, actual {}",
-                context.req_id,
-                msg.req_id()
-            );
-        }
-        Ok(())
-    }
-
-    /// The Complete header must name the block this session opened; otherwise
-    /// finalize would commit, and checksum, a block it never wrote. Same rule
-    /// as `BatchWriteHandler`.
-    fn check_complete_block(opened: &ExtendedBlock, committed: &ExtendedBlock) -> FsResult<()> {
-        if committed.id != opened.id {
-            return err_box!(
-                "Block id mismatch, expected {}, actual {}",
-                opened.id,
-                committed.id
-            );
-        }
-        if committed.storage_type != opened.storage_type || committed.file_type != opened.file_type
-        {
-            return err_box!(
-                "commit block mismatch: opened={:?}, committed={:?}",
-                opened,
-                committed
-            );
-        }
-        Ok(())
-    }
-
-    fn handle_data_header(
-        file: &mut BlockWriteContext,
-        context: &WriteContext,
-        header: DataHeaderProto,
-    ) -> FsResult<bool> {
-        if header.flush {
-            return Ok(true);
-        }
-
-        if header.offset < 0 || header.offset >= context.block_size {
-            return err_box!(
-                "Invalid seek offset: {}, block length: {}",
-                header.offset,
-                context.block_size
-            );
-        }
-
-        file.seek_to(header.offset)?;
-        Ok(false)
-    }
-
-    /// Quarantine as soon as a write is known uncertain, so the state lives in
-    /// the dataset even if the client never sends Complete/Cancel. Shared
-    /// with the batch handler, which calls it per sibling.
-    pub(crate) fn quarantine_if_uncertain(
-        store: &BlockStore,
-        block: &ExtendedBlock,
-        file: &BlockWriteContext,
-    ) {
-        if !file.has_uncertain_writes() {
-            return;
-        }
-        if let Err(e) = store.abort_block_uncertain(block) {
-            warn!(
-                "failed to quarantine block {} after uncertain write: {}",
-                block.id, e
-            );
-            // The flag dies with the handler; the store retries.
-            store.note_uncertain_unquarantined(block.id);
-        }
+        let opened = self.session.open(WriteContext::from_req(msg)?)?;
+        Ok(Builder::success(msg)
+            .proto_header(BlockWriteResponse::from(opened))
+            .build())
     }
 
     pub fn write(&mut self, msg: &Message) -> FsResult<Message> {
-        let file = try_option_mut!(self.file);
-        let context = try_option_mut!(self.context);
-        Self::check_context(context, msg)?;
-
-        let mut need_flush = false;
-        if msg.header_len() > 0 {
-            let header: DataHeaderProto = msg.parse_header()?;
-            need_flush = Self::handle_data_header(file, context, header)?;
-        }
-
-        let data_len = msg.data_len() as i64;
-        if data_len > 0 {
-            let spend = TimeSpent::new();
-            if let Err(e) = file.write_region(&msg.data) {
-                Self::record_write_error(self.metrics, context.dir_id, &e);
-                Self::quarantine_if_uncertain(&self.store, &context.block, file);
-                return Err(e.into());
-            }
-
-            let used = spend.used_us();
-            let dir_metrics = context.dir_metrics.as_ref();
-            if used >= self.io_slow_us {
-                warn!(
-                    "Slow write data from disk cost: {}us (threshold={}us), dir: {}, path: {} ",
-                    used,
-                    self.io_slow_us,
-                    context.dir_id,
-                    file.path()
-                );
-                if let Some(dir_metrics) = dir_metrics {
-                    dir_metrics.slow_write_count.inc();
+        self.session.write_chunk(
+            msg.req_id(),
+            || {
+                if msg.header_len() == 0 {
+                    return Ok(WriteChunkCmd::Append);
                 }
-            }
-            if let Some(dir_metrics) = dir_metrics {
-                dir_metrics.write_bytes.inc_by(data_len);
-                dir_metrics.write_time_us.inc_by(used as i64);
-                dir_metrics.write_count.inc();
-            }
-        }
-
-        if need_flush {
-            if let Err(e) = file.flush() {
-                Self::record_write_error(self.metrics, context.dir_id, &e);
-                Self::quarantine_if_uncertain(&self.store, &context.block, file);
-                return Err(e.into());
-            }
-            // The watermark is only meaningful once the bytes it covers reached
-            // stable storage, so sync the block before recording its length.
-            if let Err(e) = file.sync_data() {
-                Self::record_write_error(self.metrics, context.dir_id, &e);
-                return Err(e.into());
-            }
-            // Record the durable extent so recovery cannot advertise bytes that
-            // were never fsynced. The cursor is not a safe record: a client can
-            // seek backwards, which would move the watermark behind bytes that
-            // were already flushed. A stale watermark must not survive either,
-            // because recovery would truncate acknowledged bytes, so a failed
-            // persist fails the flush.
-            // Layout block paths are absolute; a relative one means a test
-            // device, which has no staging file to protect.
-            let path = std::path::Path::new(file.path());
-            if path.is_absolute() {
-                let durable_len = match file.durable_len() {
-                    Ok(len) => len,
-                    Err(e) => {
-                        Self::record_write_error(self.metrics, context.dir_id, &e);
-                        return Err(e.into());
-                    }
-                };
-                if let Err(e) = write_watermark::write(path, durable_len as u64) {
-                    Self::record_write_error(self.metrics, context.dir_id, &e);
-                    return Err(e.into());
-                }
-            }
-        }
-
+                let header: DataHeaderProto = msg.parse_header()?;
+                Ok(if header.flush {
+                    WriteChunkCmd::Flush
+                } else {
+                    WriteChunkCmd::Seek(header.offset)
+                })
+            },
+            &msg.data,
+        )?;
         Ok(msg.success())
     }
 
-    fn commit_block(
-        &self,
-        block: &ExtendedBlock,
-        commit: bool,
-        checksum_hint: Option<BlockChecksum>,
-    ) -> FsResult<()> {
-        if commit {
-            self.store
-                .finalize_block_with_checksum(block, checksum_hint)?;
-        } else {
-            self.store.abort_block(block)?;
-        }
-        Ok(())
-    }
-
-    /// Raw-meta verdict after an abort/finalize attempt. `Some` is terminal
-    /// (safe to latch is_commit); `None` means still Writing or unreadable,
-    /// so stay retryable.
-    fn terminal_state(&self, block_id: i64) -> Option<Terminal> {
-        match self.store.get_raw_block_opt(block_id) {
-            Ok(Some(meta)) if meta.is_quarantined() => Some(Terminal::Quarantined),
-            Ok(Some(meta)) if meta.is_final() => Some(Terminal::Finalized),
-            Ok(Some(_)) => None,
-            Ok(None) => Some(Terminal::Removed),
-            Err(_) => None,
-        }
-    }
-
-    /// Close the handler with this writer's data aborted.
-    fn close_aborted(&mut self) {
-        self.is_commit = true;
-        self.aborted = true;
-        self.lease.take();
-    }
-
-    /// Abort (quarantine if `pending.uncertain`), then latch if terminal or
-    /// park `pending` unchanged for the next retry. Returns the client error,
-    /// never re-derived, so the message is stable across retries.
-    fn abort_or_defer(&mut self, pending: PendingAbort) -> FsError {
-        let abort_result = if pending.uncertain {
-            self.store.abort_block_uncertain(&pending.block)
-        } else {
-            self.store.abort_block(&pending.block)
-        };
-        if let Err(abort_err) = abort_result {
-            log::warn!(
-                "failed to abort block {} after {}, client {}: {}",
-                pending.block.id,
-                pending.reason,
-                self.client_addr,
-                abort_err
-            );
-            if pending.uncertain {
-                self.store.note_uncertain_unquarantined(pending.block.id);
-            }
-        }
-        let error = pending.to_error();
-        match self.terminal_state(pending.block.id) {
-            Some(state) => {
-                info!(
-                    "abort of block {} after {} landed: {}, client {}",
-                    pending.block.id,
-                    pending.reason,
-                    state.as_str(),
-                    self.client_addr
-                );
-                self.close_aborted();
-            }
-            None => self.pending_abort = Some(pending),
-        }
-        error
-    }
-
     pub fn complete(&mut self, msg: &Message, commit: bool) -> FsResult<Message> {
-        if self.is_commit {
-            return if !msg.data.is_empty() {
-                if self.aborted {
-                    err_box!("The block write was aborted and data cannot be written anymore.")
-                } else {
-                    err_box!("The block has been committed and data cannot be written anymore.")
-                }
-            } else if self.aborted && commit {
-                // Closed without a commit: never let a Complete read as "committed".
-                // Per handler only; after a successful close the next Complete gets a fresh handler.
-                err_box!("The block write was aborted and cannot be committed.")
-            } else {
-                Ok(msg.success())
-            };
-        }
-
-        // A prior abort failed non-terminally: self.file is already gone, so
-        // retry only that abort. Never fall through to commit_block().
-        if let Some(pending) = self.pending_abort.take() {
-            let error = self.abort_or_defer(pending);
-            // Terminal replay answers by intent: a Cancel got what it asked
-            // for; a Complete did not.
-            return if self.is_commit && !commit && msg.data.is_empty() {
-                Ok(msg.success())
-            } else {
-                Err(error)
-            };
-        }
-
-        let context = WriteContext::from_req(msg)?;
-        if let Some(opened) = self.context.as_ref() {
-            Self::check_context(opened, msg)?;
-            // Commit/abort act on the header's block, so it must be the opened
-            // one, including its storage and file type; this only guards
-            // crafted frames on the unauthenticated data port.
-            Self::check_complete_block(&opened.block, &context.block)?;
-        }
-        // Borrow, not take(): a retryable failure keeps the handler, and the retry must re-run the checks above.
-        let write_dir_id = self.context.as_ref().map(|c| c.dir_id);
-
-        let file = self.file.take();
-        // Only a session that wrote the block sequentially from offset 0 has a
-        // checksum covering the published bytes; `take_checksum` returns None
-        // for every other session and finalize falls back to a streaming read.
-        let mut checksum_hint = None;
-        if let Some(mut file) = file {
-            let flush_result = file.flush();
-            // Sticky flag from a mid-stream timeout; read it even if flush is Ok.
-            let uncertain = file.has_uncertain_writes();
-            checksum_hint = file.take_checksum();
-            drop(file);
-            if let Err(flush_err) = flush_result {
-                if let Some(dir_id) = write_dir_id {
-                    Self::record_write_error(self.metrics, dir_id, &flush_err);
-                }
-                let error: FsError = flush_err.into();
-                let pending = PendingAbort::new(&context.block, uncertain, "flush error", &error);
-                return Err(self.abort_or_defer(pending));
-            }
-            if uncertain {
-                // Data may still be in flight: never free or publish this extent.
-                let error = FsError::io(std::io::Error::other(format!(
-                    "block {} write outcome uncertain, extent quarantined",
-                    context.block.id
-                )));
-                let pending = PendingAbort::new(&context.block, true, "uncertain write", &error);
-                return Err(self.abort_or_defer(pending));
-            }
-        }
-
-        if context.block.len > context.block_size {
-            let error = FsError::common(format!(
-                "Invalid block length: {}, block size: {}",
-                context.block.len, context.block_size
-            ));
-            let pending = PendingAbort::new(&context.block, false, "length check failed", &error);
-            return Err(self.abort_or_defer(pending));
-        }
-
-        if let Err(commit_err) = self.commit_block(&context.block, commit, checksum_hint) {
-            log::warn!(
-                "failed to commit block {} (commit={}): {}",
-                context.block.id,
-                commit,
-                commit_err
-            );
-            // Only latch if truly terminal; stay retryable otherwise. Use the
-            // raw pending meta, not the readable view: during a rewrite it can
-            // mask a transient rollback.
-            if self.terminal_state(context.block.id).is_some() {
-                self.close_aborted();
-                // Same rule as the replay: a Cancel that ended terminal got
-                // what it asked for.
-                if !commit && msg.data.is_empty() {
-                    return Ok(msg.success());
-                }
-            }
-            return Err(commit_err);
-        }
-        if commit {
-            self.is_commit = true;
-            self.lease.take();
-        } else {
-            self.close_aborted();
-        }
-
-        info!(
-            "write block end for req_id {}, is commit: {}, off: {}, len: {}, client: {}",
-            msg.req_id(),
-            commit,
-            context.off,
-            context.block.len,
-            self.client_addr
-        );
-
+        self.session
+            .complete(commit, !msg.data.is_empty(), || WriteContext::from_req(msg))?;
         Ok(msg.success())
     }
 
@@ -691,7 +105,7 @@ impl WriteHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::{map_storage_open_error, WriteHandler};
+    use super::{BlockWriteSession, WriteHandler};
     use crate::worker::block::BlockStore;
     use crate::worker::handler::WriteContext;
     use crate::worker::storage::{BlockWriteContext, Dataset};
@@ -703,28 +117,6 @@ mod tests {
     use curvine_proto::DataHeaderProto;
     use curvine_rpc::message::{Builder, Message, RequestStatus};
     use std::sync::{Arc, Mutex};
-
-    #[test]
-    fn storage_capacity_rejection_maps_to_disk_out_of_space() {
-        let error = curvine_core_error::err_msg!(
-            "Not enough space in storage dir 1 for block 2 rewrite: need 20, available 10"
-        );
-
-        assert!(matches!(
-            map_storage_open_error(error.into()),
-            FsError::DiskOutOfSpace(_)
-        ));
-    }
-
-    #[test]
-    fn unrelated_storage_error_remains_common() {
-        let error = curvine_core_error::err_msg!("failed to open staging file");
-
-        assert!(matches!(
-            map_storage_open_error(error.into()),
-            FsError::Common(_)
-        ));
-    }
 
     // Same construction pattern already used by
     // curvine-worker/src/worker/block/block_store.rs (`create_store_with_capacity`)
@@ -1096,7 +488,7 @@ mod tests {
             .map_err(FsError::from)?;
         let store = BlockStore::from_dataset_for_test(dataset);
         store.open_block(block).map_err(FsError::from)?;
-        let handler = WriteHandler {
+        let handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: block.clone(),
@@ -1116,7 +508,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
         Ok((store, handler))
     }
 
@@ -1169,7 +561,7 @@ mod tests {
 
         let store = create_test_store("flush-order")?;
 
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store,
             context: Some(context),
             file: Some(file),
@@ -1180,7 +572,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         let header = DataHeaderProto {
             offset: block_size,
@@ -1231,7 +623,7 @@ mod tests {
 
         let store = create_test_store("flush-error")?;
 
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store,
             context: Some(context),
             file: Some(file),
@@ -1242,7 +634,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         let header = DataHeaderProto {
             offset: block_size,
@@ -1272,6 +664,7 @@ mod tests {
         // default `dir_id` of a freshly built context.
         assert_eq!(
             handler
+                .session
                 .metrics
                 .write_error_count
                 .with_label_values(&["4242"])
@@ -1338,6 +731,7 @@ mod tests {
         handler.write(&msg)?;
 
         let path = handler
+            .session
             .file
             .as_ref()
             .expect("open must keep the block writer")
@@ -1434,8 +828,13 @@ mod tests {
 
         handler.open(&msg)?;
 
-        let meta = handler.store.get_block(block.id).map_err(FsError::from)?;
+        let meta = handler
+            .session
+            .store
+            .get_block(block.id)
+            .map_err(FsError::from)?;
         let context = handler
+            .session
             .context
             .as_ref()
             .expect("open must keep the write context");
@@ -1472,7 +871,7 @@ mod tests {
             dir_metrics: None,
         };
 
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(context),
             file: Some(file),
@@ -1483,7 +882,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -1553,7 +952,7 @@ mod tests {
             dir_metrics: None,
         };
 
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(context),
             file: Some(file),
@@ -1564,7 +963,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -1639,7 +1038,10 @@ mod tests {
             available_before,
             "quarantine must keep the extent reserved"
         );
-        assert!(handler.is_commit, "quarantine is terminal: must latch");
+        assert!(
+            handler.session.is_commit,
+            "quarantine is terminal: must latch"
+        );
         Ok(())
     }
 
@@ -1666,7 +1068,10 @@ mod tests {
             Some(curvine_storage_local::BlockState::Quarantined),
             "Complete after an uncertain write must quarantine, not finalize"
         );
-        assert!(handler.is_commit, "quarantine is terminal: must latch");
+        assert!(
+            handler.session.is_commit,
+            "quarantine is terminal: must latch"
+        );
         Ok(())
     }
 
@@ -1754,7 +1159,7 @@ mod tests {
                 .map(|m| *m.state()),
             Some(curvine_storage_local::BlockState::Quarantined),
         );
-        assert!(handler.is_commit, "must latch");
+        assert!(handler.session.is_commit, "must latch");
         Ok(())
     }
 
@@ -1790,7 +1195,7 @@ mod tests {
             dir_metrics: None,
         };
 
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(context),
             file: Some(file),
@@ -1801,7 +1206,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -1923,7 +1328,7 @@ mod tests {
             .ordinary_write_lease(handler_block.id)
             .map_err(FsError::from)?;
 
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(context),
             file: Some(file),
@@ -1934,7 +1339,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -1962,12 +1367,12 @@ mod tests {
 
         // The guard must be set even though commit_block() itself failed.
         assert!(
-            handler.is_commit,
+            handler.session.is_commit,
             "is_commit must be set to true even when commit_block() fails, \
              to prevent a re-entrant completion call from reaching it again"
         );
         assert!(
-            handler.lease.is_none(),
+            handler.session.lease.is_none(),
             "the write lease must be released even when commit_block() fails"
         );
 
@@ -1981,7 +1386,7 @@ mod tests {
                 .map(|m| *m.state()),
             Some(curvine_storage_local::BlockState::Finalized)
         );
-        assert!(handler.aborted);
+        assert!(handler.session.aborted);
         let second = handler.complete(&msg, true).unwrap_err();
         assert!(
             second
@@ -2006,7 +1411,7 @@ mod tests {
         store.open_block(&block).map_err(FsError::from)?;
 
         // Flush succeeds but writes nothing: finalize sees 0 bytes vs len 1024.
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: block.clone(),
@@ -2035,7 +1440,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
         let msg = complete_msg(&block, block_size, 1);
 
         handler.complete(&msg, true).unwrap_err();
@@ -2046,7 +1451,7 @@ mod tests {
                 .is_none(),
             "mismatch on a fresh block must remove it"
         );
-        assert!(handler.is_commit && handler.aborted);
+        assert!(handler.session.is_commit && handler.session.aborted);
 
         let second = handler.complete(&msg, true).unwrap_err();
         assert!(
@@ -2095,7 +1500,7 @@ mod tests {
             .ordinary_write_lease(block.id)
             .map_err(FsError::from)?;
 
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(context),
             file: Some(file),
@@ -2106,7 +1511,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -2137,11 +1542,11 @@ mod tests {
 
         // Must NOT be latched: the block rolled back to Writing, not terminal.
         assert!(
-            !handler.is_commit,
+            !handler.session.is_commit,
             "is_commit must stay false after a transient (retryable) finalize failure"
         );
         assert!(
-            handler.lease.is_some(),
+            handler.session.lease.is_some(),
             "the write lease must stay held after a transient finalize failure"
         );
         let meta = store.get_block(block.id).map_err(FsError::from)?;
@@ -2174,8 +1579,8 @@ mod tests {
                 "block {id} must be untouched by a mismatched retry"
             );
         }
-        assert!(!handler.is_commit);
-        assert!(handler.lease.is_some());
+        assert!(!handler.session.is_commit);
+        assert!(handler.session.lease.is_some());
 
         // A retried Complete on the same handler must reach commit_block()
         // again (not report false success), and now succeed since the fault
@@ -2186,11 +1591,11 @@ mod tests {
             "retried completion must actually finalize the block: {retried:?}"
         );
         assert!(
-            handler.is_commit,
+            handler.session.is_commit,
             "is_commit must be set once the retry actually finalizes the block"
         );
         assert!(
-            handler.lease.is_none(),
+            handler.session.lease.is_none(),
             "the write lease must be released once the block is actually finalized"
         );
         let meta = store.get_block(block.id).map_err(FsError::from)?;
@@ -2225,7 +1630,7 @@ mod tests {
         let first_lease = store
             .ordinary_write_lease(block.id)
             .map_err(FsError::from)?;
-        let mut first_handler = WriteHandler {
+        let mut first_handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: block.clone(),
@@ -2252,7 +1657,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
         let first_msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
             .request(RequestStatus::Complete)
@@ -2294,7 +1699,7 @@ mod tests {
         let lease = store
             .ordinary_write_lease(block.id)
             .map_err(FsError::from)?;
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: block.clone(),
@@ -2321,7 +1726,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
             .request(RequestStatus::Complete)
@@ -2352,11 +1757,11 @@ mod tests {
         // The fix: get_raw_block_opt() sees Writing, not the stale
         // Finalized entry the readable view resolves via committed_rewrites.
         assert!(
-            !handler.is_commit,
+            !handler.session.is_commit,
             "is_commit must stay false after a transient finalize failure on a rewrite"
         );
         assert!(
-            handler.lease.is_some(),
+            handler.session.lease.is_some(),
             "the write lease must stay held after a transient finalize failure on a rewrite"
         );
         assert_eq!(
@@ -2379,11 +1784,11 @@ mod tests {
             "retried completion must actually finalize the rewrite: {retried:?}"
         );
         assert!(
-            handler.is_commit,
+            handler.session.is_commit,
             "is_commit must be set once the retry actually finalizes the rewrite"
         );
         assert!(
-            handler.lease.is_none(),
+            handler.session.lease.is_none(),
             "the write lease must be released once the rewrite is actually finalized"
         );
         // The rewrite must be published: pending copy finalized, no stale
@@ -2427,7 +1832,7 @@ mod tests {
         let lease = store
             .ordinary_write_lease(block.id)
             .map_err(FsError::from)?;
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(context),
             file: Some(file),
@@ -2438,7 +1843,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -2467,11 +1872,11 @@ mod tests {
         );
 
         assert!(
-            !handler.is_commit,
+            !handler.session.is_commit,
             "is_commit must stay false after a transient abort failure"
         );
         assert!(
-            handler.lease.is_some(),
+            handler.session.lease.is_some(),
             "the write lease must stay held after a transient abort failure"
         );
         assert_eq!(
@@ -2507,11 +1912,11 @@ mod tests {
             .complete(&cancel_msg, false)
             .expect("terminal Cancel replay must report success");
         assert!(
-            handler.is_commit,
+            handler.session.is_commit,
             "is_commit must be set once the retry actually aborts the block"
         );
         assert!(
-            handler.lease.is_none(),
+            handler.session.lease.is_none(),
             "the write lease must be released once the block is actually aborted"
         );
         assert!(
@@ -2561,7 +1966,7 @@ mod tests {
         let lease = store
             .ordinary_write_lease(block.id)
             .map_err(FsError::from)?;
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(context),
             file: Some(file),
@@ -2572,7 +1977,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -2601,11 +2006,11 @@ mod tests {
         );
 
         assert!(
-            !handler.is_commit,
+            !handler.session.is_commit,
             "is_commit must stay false after a transient abort failure"
         );
         assert!(
-            handler.lease.is_some(),
+            handler.session.lease.is_some(),
             "the write lease must stay held after a transient abort failure"
         );
         assert_eq!(
@@ -2624,11 +2029,11 @@ mod tests {
             "the length-mismatch error is reported on every attempt"
         );
         assert!(
-            handler.is_commit,
+            handler.session.is_commit,
             "is_commit must be set once the retry actually aborts the block"
         );
         assert!(
-            handler.lease.is_none(),
+            handler.session.lease.is_none(),
             "the write lease must be released once the block is actually aborted"
         );
         assert!(
@@ -2685,7 +2090,7 @@ mod tests {
         store.open_block(&block).map_err(FsError::from)?;
         let available_before = store.read().map_err(FsError::from)?.available();
 
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: block.clone(),
@@ -2710,7 +2115,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         // RPC 1: uncertain flush, and the quarantine-abort itself fails.
         store.set_force_transient_abort_failure_for_test(true);
@@ -2718,9 +2123,9 @@ mod tests {
             .complete(&complete_msg(&block, block_size, 1), true)
             .unwrap_err();
         assert!(err.to_string().contains("flush timed out"), "{err}");
-        assert!(!handler.is_commit, "must stay retryable");
+        assert!(!handler.session.is_commit, "must stay retryable");
         assert!(
-            handler.pending_abort.is_some(),
+            handler.session.pending_abort.is_some(),
             "must remember the pending abort"
         );
         assert_eq!(
@@ -2737,9 +2142,12 @@ mod tests {
         handler
             .complete(&complete_msg(&block, block_size, 2), false)
             .expect("terminal Cancel replay must report success");
-        assert!(handler.is_commit, "quarantine is terminal: must latch");
         assert!(
-            handler.pending_abort.is_none(),
+            handler.session.is_commit,
+            "quarantine is terminal: must latch"
+        );
+        assert!(
+            handler.session.pending_abort.is_none(),
             "pending abort must be cleared"
         );
         assert_eq!(
@@ -2774,7 +2182,7 @@ mod tests {
         let lease = store
             .ordinary_write_lease(block.id)
             .map_err(FsError::from)?;
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: block.clone(),
@@ -2799,7 +2207,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         // RPC 1: flush fails, abort fails too.
         store.set_force_transient_abort_failure_for_test(true);
@@ -2808,9 +2216,9 @@ mod tests {
             .unwrap_err();
         assert!(first.to_string().contains("flush failed"), "{first}");
         assert!(matches!(first.kind(), ErrorKind::IO), "{:?}", first.kind());
-        assert!(!handler.is_commit, "must stay retryable");
+        assert!(!handler.session.is_commit, "must stay retryable");
         assert!(
-            handler.pending_abort.is_some(),
+            handler.session.pending_abort.is_some(),
             "must remember the pending abort"
         );
 
@@ -2833,9 +2241,12 @@ mod tests {
             first.to_string().matches("ERROR:").count(),
             "retry must not re-wrap the message: {err}"
         );
-        assert!(handler.is_commit, "removed block is terminal: must latch");
         assert!(
-            handler.lease.is_none(),
+            handler.session.is_commit,
+            "removed block is terminal: must latch"
+        );
+        assert!(
+            handler.session.lease.is_none(),
             "lease must be released once terminal"
         );
         assert!(
@@ -2858,7 +2269,7 @@ mod tests {
 
         let store = create_test_store("pending-abort-stable-message")?;
         store.open_block(&block).map_err(FsError::from)?;
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: block.clone(),
@@ -2885,7 +2296,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         store.set_force_transient_abort_failure_for_test(true);
         let first = handler
@@ -2893,7 +2304,7 @@ mod tests {
             .unwrap_err();
         // Stored as the wire message (source only), not Display with ": ".
         assert_eq!(
-            handler.pending_abort.as_ref().unwrap().error,
+            handler.session.pending_abort.as_ref().unwrap().error,
             "flush failed"
         );
         store.set_force_transient_abort_failure_for_test(true);
@@ -2901,14 +2312,14 @@ mod tests {
             .complete(&complete_msg(&block, block_size, 2), false)
             .unwrap_err();
         assert!(
-            !handler.is_commit,
+            !handler.session.is_commit,
             "second abort also failed: stay retryable"
         );
         // Third abort succeeds: the Cancel is answered Ok and the handler latches.
         handler
             .complete(&complete_msg(&block, block_size, 3), false)
             .expect("terminal Cancel replay must report success");
-        assert!(handler.is_commit, "third abort succeeded: latch");
+        assert!(handler.session.is_commit, "third abort succeeded: latch");
 
         assert_eq!(second.to_string(), first.to_string());
         Ok(())
@@ -2923,7 +2334,7 @@ mod tests {
         let block = ExtendedBlock::new(id, block_size, StorageType::Disk, FileType::File);
         let store = create_test_store(tag)?;
         store.open_block(&block).map_err(FsError::from)?;
-        let handler = WriteHandler {
+        let handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: block.clone(),
@@ -2950,7 +2361,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
         Ok((store, block, handler))
     }
 
@@ -2963,14 +2374,14 @@ mod tests {
         handler
             .complete(&complete_msg(&block, 0, 1), false)
             .unwrap_err();
-        assert!(handler.pending_abort.is_some());
+        assert!(handler.session.pending_abort.is_some());
 
         handler
             .complete(&complete_msg(&block, 0, 2), false)
             .expect("terminal Cancel replay must report success");
 
-        assert!(handler.is_commit && handler.aborted);
-        assert!(handler.lease.is_none());
+        assert!(handler.session.is_commit && handler.session.aborted);
+        assert!(handler.session.lease.is_none());
         assert!(store
             .get_raw_block_opt(block.id)
             .map_err(FsError::from)?
@@ -2994,7 +2405,7 @@ mod tests {
             .complete(&complete_msg(&block, 0, 2), true)
             .unwrap_err();
         assert_eq!(second.to_string(), first.to_string());
-        assert!(handler.is_commit && handler.aborted);
+        assert!(handler.session.is_commit && handler.session.aborted);
 
         // Third Complete must not take the is_commit Ok path.
         let third = handler
@@ -3022,7 +2433,7 @@ mod tests {
         let block = ExtendedBlock::new(58, block_size, StorageType::Disk, FileType::File);
         let store = create_test_store("complete-after-cancel")?;
         store.open_block(&block).map_err(FsError::from)?;
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: block.clone(),
@@ -3051,12 +2462,12 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         handler
             .complete(&complete_msg(&block, block_size, 1), false)
             .expect("Cancel is Ok");
-        assert!(handler.is_commit && handler.aborted);
+        assert!(handler.session.is_commit && handler.session.aborted);
         assert!(store
             .get_raw_block_opt(block.id)
             .map_err(FsError::from)?
@@ -3087,7 +2498,7 @@ mod tests {
 
         // Reopen for rewrite; this writer's flush will fail.
         store.open_block(&block).map_err(FsError::from)?;
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: block.clone(),
@@ -3114,7 +2525,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         let first = handler
             .complete(&complete_msg(&block, block_size, 1), true)
@@ -3129,11 +2540,11 @@ mod tests {
             "abort must restore the committed generation"
         );
         assert!(
-            handler.is_commit,
+            handler.session.is_commit,
             "Finalized is terminal: close the handler"
         );
         assert!(
-            handler.aborted,
+            handler.session.aborted,
             "this write never landed: must be abort-latched"
         );
 
@@ -3167,7 +2578,7 @@ mod tests {
         let lease_a = store
             .ordinary_write_lease(block.id)
             .map_err(FsError::from)?;
-        let mut handler_a = WriteHandler {
+        let mut handler_a = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: block.clone(),
@@ -3192,12 +2603,15 @@ mod tests {
             client_addr: "writer-a".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
         store.set_force_transient_abort_failure_for_test(true);
         handler_a
             .complete(&complete_msg(&block, block_size, 1), true)
             .unwrap_err();
-        assert!(handler_a.pending_abort.is_some(), "A must defer its abort");
+        assert!(
+            handler_a.session.pending_abort.is_some(),
+            "A must defer its abort"
+        );
 
         // Writer B: second ordinary lease is allowed; B finalizes the block.
         let lease_b = store
@@ -3228,10 +2642,13 @@ mod tests {
             "B's finalized replica must survive A's retried abort"
         );
         assert!(
-            handler_a.is_commit,
+            handler_a.session.is_commit,
             "finalized block is terminal: must latch"
         );
-        assert!(handler_a.lease.is_none(), "A's lease must be released");
+        assert!(
+            handler_a.session.lease.is_none(),
+            "A's lease must be released"
+        );
 
         Ok(())
     }
@@ -3248,7 +2665,7 @@ mod tests {
             &block,
             FailingFlushUncertainBlockIO,
         )?;
-        handler_a.lease = store
+        handler_a.session.lease = store
             .ordinary_write_lease(block.id)
             .map_err(FsError::from)?;
 
@@ -3258,6 +2675,7 @@ mod tests {
             .complete(&spdk_complete_msg(&block), false)
             .unwrap_err();
         let pending = handler_a
+            .session
             .pending_abort
             .as_ref()
             .expect("A must defer its abort");
@@ -3302,10 +2720,13 @@ mod tests {
             "quarantine must keep the extent reserved"
         );
         assert!(
-            handler_a.is_commit,
+            handler_a.session.is_commit,
             "quarantined block is terminal: must latch"
         );
-        assert!(handler_a.lease.is_none(), "A's lease must be released");
+        assert!(
+            handler_a.session.lease.is_none(),
+            "A's lease must be released"
+        );
 
         Ok(())
     }
@@ -3319,7 +2740,7 @@ mod tests {
         let store = create_test_store("pending-abort-two-writers-uncertain-disk")?;
         store.open_block(&block).map_err(FsError::from)?;
 
-        let mut handler_a = WriteHandler {
+        let mut handler_a = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: block.clone(),
@@ -3346,12 +2767,13 @@ mod tests {
             client_addr: "writer-a".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
         store.set_force_transient_abort_failure_for_test(true);
         handler_a
             .complete(&complete_msg(&block, block_size, 1), true)
             .unwrap_err();
         let pending = handler_a
+            .session
             .pending_abort
             .as_ref()
             .expect("A must defer its abort");
@@ -3376,7 +2798,7 @@ mod tests {
             Some(curvine_storage_local::BlockState::Finalized),
             "Disk fallback must still skip B's finalized replica"
         );
-        assert!(handler_a.is_commit, "finalized block is terminal");
+        assert!(handler_a.session.is_commit, "finalized block is terminal");
         Ok(())
     }
 
@@ -3391,7 +2813,7 @@ mod tests {
         store.open_block(&opened).map_err(FsError::from)?;
         store.open_block(&other).map_err(FsError::from)?;
 
-        let mut handler = WriteHandler {
+        let mut handler = WriteHandler::from_session(BlockWriteSession {
             store: store.clone(),
             context: Some(WriteContext {
                 block: opened.clone(),
@@ -3416,7 +2838,7 @@ mod tests {
             client_addr: "test".to_string(),
             pending_abort: None,
             aborted: false,
-        };
+        });
 
         // Cancel naming block 55 with the opened writer's req_id.
         let err = handler
@@ -3437,9 +2859,15 @@ mod tests {
                 "block {id} must be untouched"
             );
         }
-        assert!(handler.context.is_some(), "the opened context is kept");
-        assert!(handler.file.is_some(), "the file is not flushed or dropped");
-        assert!(!handler.is_commit);
+        assert!(
+            handler.session.context.is_some(),
+            "the opened context is kept"
+        );
+        assert!(
+            handler.session.file.is_some(),
+            "the file is not flushed or dropped"
+        );
+        assert!(!handler.session.is_commit);
         Ok(())
     }
 
@@ -3528,7 +2956,11 @@ mod tests {
             err.to_string().contains("Block id mismatch"),
             "unexpected error: {err}"
         );
-        let other_state = handler.store.get_block(other.id).map_err(FsError::from)?;
+        let other_state = handler
+            .session
+            .store
+            .get_block(other.id)
+            .map_err(FsError::from)?;
         assert!(
             !other_state.is_final(),
             "the mismatched block must stay Writing"
@@ -3561,6 +2993,7 @@ mod tests {
             true,
         )?;
         assert!(handler
+            .session
             .store
             .get_block(opened.id)
             .map_err(FsError::from)?
@@ -3626,7 +3059,7 @@ mod tests {
             &block,
             UncertainWriteBlockIO,
         )?;
-        handler.lease = store
+        handler.session.lease = store
             .ordinary_write_lease(block.id)
             .map_err(FsError::from)?;
         let available_before = store.read().map_err(FsError::from)?.available();
@@ -3660,7 +3093,7 @@ mod tests {
             &block,
             UncertainWriteBlockIO,
         )?;
-        handler.lease = store
+        handler.session.lease = store
             .ordinary_write_lease(block.id)
             .map_err(FsError::from)?;
 
@@ -3698,7 +3131,7 @@ mod tests {
             spdk_handler("write-handler-retry-missing", &block, UncertainWriteBlockIO)?;
         store.set_force_transient_abort_failure_for_test(true);
         let _ = handler.write(&spdk_data_frame()).unwrap_err();
-        handler.file.take();
+        handler.session.file.take();
         assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
 
         // Freed behind the store's back (U2 closes this path for deletes).
@@ -3720,7 +3153,7 @@ mod tests {
         )?;
         store.set_force_transient_abort_failure_for_test(true);
         let _ = handler.write(&spdk_data_frame()).unwrap_err();
-        handler.file.take();
+        handler.session.file.take();
         assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
 
         store
@@ -3754,7 +3187,7 @@ mod tests {
             spdk_handler("write-handler-retry-several", &a, UncertainWriteBlockIO)?;
         store.set_force_transient_abort_failure_for_test(true);
         let _ = handler.write(&spdk_data_frame()).unwrap_err();
-        handler.file.take();
+        handler.session.file.take();
         let b = ExtendedBlock::new(67, 4096, StorageType::SpdkDisk, FileType::File);
         store.open_block(&b).map_err(FsError::from)?;
         store.note_uncertain_unquarantined(b.id);

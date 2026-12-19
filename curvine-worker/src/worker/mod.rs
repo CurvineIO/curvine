@@ -24,4 +24,5 @@ pub use self::worker_metrics::WorkerMetrics;
 
 pub mod handler;
 mod replication;
+pub(crate) mod session;
 pub mod task;
