@@ -1536,7 +1536,14 @@ impl MasterFilesystem {
             let inp = self.resolve_path(&fs_dir, path)?;
             return match inp.get_last_inode() {
                 Some(inode) => Ok(inode.to_file_status(path)?),
-                None => err_ext!(FsError::file_not_found(path)),
+                None => {
+                    // A missing path over the namespace limit can never be
+                    // created, so report ENAMETOOLONG instead of ENOENT. Paths
+                    // that already exist (written before the limit) are served
+                    // above, so stat/rename/delete cleanup is not blocked.
+                    self.check_path_length(inp.canonical_path())?;
+                    err_ext!(FsError::file_not_found(path))
+                }
             };
         }
         let inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
@@ -5105,6 +5112,28 @@ mod tests {
         assert_name_too_long(fs.create("/éééééé", false).unwrap_err());
         assert_name_too_long(fs.mkdir("/123456789012", false).unwrap_err());
         assert!(!fs.exists("/x").unwrap());
+    }
+
+    #[test]
+    fn file_status_of_a_missing_overlong_path_is_name_too_long() {
+        let fs = test_fs_with_conf("status-path-limits", |conf| {
+            conf.master.max_path_len = 12;
+            conf.master.max_path_depth = 2;
+        });
+        fs.create("/12345678901", false).unwrap();
+        fs.mkdir("/a/b", true).unwrap();
+
+        // Existing paths at or under the limit keep resolving.
+        fs.file_status("/12345678901").unwrap();
+        fs.file_status("/a/b").unwrap();
+
+        // A missing path over the byte limit or the depth limit is ENAMETOOLONG.
+        assert_name_too_long(fs.file_status("/123456789012").unwrap_err());
+        assert_name_too_long(fs.file_status("/a/b/c").unwrap_err());
+
+        // A missing path within the limits is still a plain not-found.
+        let err = fs.file_status("/short").unwrap_err();
+        assert!(matches!(err, FsError::FileNotFound(_)), "got {err:?}");
     }
 
     #[test]
