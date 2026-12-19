@@ -35,7 +35,7 @@ use curvine_runtime::common::{ByteUnit, TimeSpent, Utils};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_sys as sys;
 use curvine_sys::version::git_info;
-use curvine_sys::{RawIO, SignalKind, SignalWatch};
+use curvine_sys::{RawIO, SignalGuard};
 use libc::{EAGAIN, EINTR, ENODEV, ENOENT};
 use log::{debug, error, info, warn};
 use std::collections::HashMap;
@@ -534,7 +534,16 @@ impl<T: FileSystem> FuseSession<T> {
         )
     }
 
-    pub async fn run(&mut self) -> CommonResult<()> {
+    /// Drives the session until it ends.
+    ///
+    /// `signals` comes from [`SignalGuard::install`], called before the startup
+    /// work that precedes this method: the streams already catch their signals,
+    /// so one that arrives during startup (a hot-reload successor restoring its
+    /// state) is queued here instead of killing the process and leaving a dead
+    /// mount behind (#2715).
+    pub async fn run(&mut self, signals: SignalGuard) -> CommonResult<()> {
+        let (mut quit_signals, mut user1_signal) = signals.split();
+
         info!("fuse session started running");
         let channels = std::mem::take(&mut self.channels);
         let mnts = std::mem::take(&mut self.mnts);
@@ -593,7 +602,7 @@ impl<T: FileSystem> FuseSession<T> {
                 }
             }
 
-            signal_result = SignalWatch::wait_quit() => {
+            signal_result = quit_signals.wait_quit() => {
                 match signal_result {
                     Ok(kind) => {
                         info!("received termination signal {}, initiating graceful shutdown of FUSE session...", kind);
@@ -614,7 +623,7 @@ impl<T: FileSystem> FuseSession<T> {
                 .await
             }
 
-            signal_result = SignalWatch::wait_one(SignalKind::User1) => {
+            signal_result = user1_signal.wait_user1() => {
                 match signal_result {
                     Ok(kind) => {
                         info!("received user signal {}, initiating graceful shutdown and persisting FUSE session state...", kind);

@@ -24,6 +24,7 @@ use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_runtime::common::Logger;
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+use curvine_sys::SignalGuard;
 use log::{info, warn};
 use std::sync::Arc;
 
@@ -72,6 +73,14 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
     }
 
     rt.block_on(async move {
+        // Catch the lifecycle signals before any startup work: the streams have
+        // to exist before the master handshake and, for a hot-reload successor,
+        // the state restore, because until then every one of those signals takes
+        // its default action and kills the process without a log line and
+        // without unmounting (#2715). The signals that arrive in between are
+        // queued and handled once the session runs.
+        let signals = SignalGuard::install()?;
+
         let fs = CurvineFileSystem::new_with_client_name(
             cluster_conf,
             fuse_rt.clone(),
@@ -110,7 +119,7 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
 
         let mut session = FuseSession::new(fuse_rt.clone(), fs, conf).await?;
 
-        session.run().await
+        session.run(signals).await
     })?;
 
     Ok(())
