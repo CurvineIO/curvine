@@ -12,12 +12,7 @@
 //  See the License for the specific language governing permissions and
 //  limitations under the License.
 
-#![allow(unused)]
-
 use crate::SysResult;
-use futures::future::{select_all, BoxFuture};
-use futures::FutureExt;
-use std::future::Future;
 
 /// Signal kinds that can be received by the process
 /// Values match the standard Linux signal numbers
@@ -74,114 +69,22 @@ impl std::fmt::Display for SignalKind {
     }
 }
 
-pub struct SignalWatch;
-
-impl SignalWatch {
-    fn signal_future(kind: SignalKind) -> SysResult<BoxFuture<'static, Option<()>>> {
-        #[cfg(target_os = "linux")]
-        {
-            use tokio::signal::unix::{signal, SignalKind as TokioSignalKind};
-
-            let tokio_kind = match kind {
-                SignalKind::Hangup => TokioSignalKind::hangup(),
-                SignalKind::Interrupt => TokioSignalKind::interrupt(),
-                SignalKind::Quit => TokioSignalKind::quit(),
-                SignalKind::Terminate => TokioSignalKind::terminate(),
-                SignalKind::User1 => TokioSignalKind::user_defined1(),
-                SignalKind::User2 => TokioSignalKind::user_defined2(),
-            };
-
-            let mut sig = signal(tokio_kind)?;
-            Ok(async move { sig.recv().await }.boxed())
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            match kind {
-                SignalKind::Interrupt => {
-                    let ctrl_c = tokio::signal::ctrl_c();
-                    Ok(async move { ctrl_c.await.ok() }.boxed())
-                }
-                _ => {
-                    sys_error!(
-                        std::io::ErrorKind::Unsupported,
-                        "signal {:?} not supported on non-Linux platforms",
-                        kind
-                    )
-                }
-            }
-        }
-    }
-
-    fn signal_futures(
-        kinds: &[SignalKind],
-    ) -> SysResult<Vec<(SignalKind, BoxFuture<'static, Option<()>>)>> {
-        if kinds.is_empty() {
-            return sys_error!(
-                std::io::ErrorKind::InvalidInput,
-                "no signals to create futures for"
-            );
-        }
-
-        let mut futures = Vec::with_capacity(kinds.len());
-        for &kind in kinds.iter() {
-            let fut = Self::signal_future(kind)?;
-            futures.push((kind, fut));
-        }
-
-        Ok(futures)
-    }
-
-    pub async fn wait_one(target: SignalKind) -> SysResult<SignalKind> {
-        let fut = Self::signal_future(target)?;
-        match fut.await {
-            Some(_) => Ok(target),
-            None => sys_error!(std::io::ErrorKind::BrokenPipe, "signal stream closed"),
-        }
-    }
-
-    pub async fn wait_quit() -> SysResult<SignalKind> {
-        #[cfg(target_os = "linux")]
-        {
-            let quit_signals = [
-                SignalKind::Terminate,
-                SignalKind::Interrupt,
-                SignalKind::Quit,
-                SignalKind::Hangup,
-            ];
-
-            let futures = Self::signal_futures(&quit_signals)?;
-            let futures: Vec<_> = futures
-                .into_iter()
-                .map(|(kind, fut)| fut.map(move |opt| (kind, opt)).boxed())
-                .collect();
-
-            let ((kind, opt), _, _) = select_all(futures).await;
-            match opt {
-                Some(_) => Ok(kind),
-                None => sys_error!(std::io::ErrorKind::BrokenPipe, "signal stream closed"),
-            }
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            Self::wait_one(SignalKind::Interrupt).await
-        }
-    }
-}
-
 /// Signal receivers registered before the FUSE daemon does any startup work.
 ///
-/// The [`SignalWatch`] helpers create their tokio signal streams lazily, so
-/// until `FuseSession::run` first polls them, SIGTERM/SIGINT/SIGQUIT/SIGHUP
-/// and SIGUSR1 keep their default dispositions and terminate the process
-/// without a log line (#2715). A hot-restart successor spends that window on
+/// A signal stream is only caught once it exists: a stream created lazily on
+/// first poll leaves SIGTERM/SIGINT/SIGQUIT/SIGHUP and SIGUSR1 at their default
+/// dispositions until then, which terminates the process without a log line and
+/// without unmounting (#2715). A hot-restart successor spends that window on
 /// the master handshake and the state restore, so `run_mount` installs this
-/// guard at the start of the runtime and hands it to `run()`: a signal that
-/// arrives during startup is queued in the pre-created receivers and handled
-/// by `run()` like one that arrives afterwards.
+/// guard at the start of the runtime and hands it to
+/// `FuseSession::run_with_signals`: a signal that arrives during startup is
+/// queued in the pre-created receivers and handled like one that arrives
+/// afterwards.
 ///
-/// Must be installed inside the runtime and at most once per process.
+/// Must be called inside a running tokio runtime, which is where `signal()`
+/// registers the process-wide handler (`signal()` fails with `io::Error`
+/// outside one). Installing it again is harmless: each call adds receivers that
+/// all observe the same process-wide registration.
 pub struct SignalGuard {
     quit: QuitSignals,
     user1: User1Signal,
@@ -209,8 +112,8 @@ impl SignalGuard {
         })
     }
 
-    /// Split into the two arms `FuseSession::run` selects on. The parts own
-    /// their receivers, so the `select!` arms borrow disjoint values.
+    /// Split into the two arms `FuseSession::run_with_signals` selects on. The
+    /// parts own their receivers, so the `select!` arms borrow disjoint values.
     pub fn split(self) -> (QuitSignals, User1Signal) {
         (self.quit, self.user1)
     }
@@ -238,18 +141,31 @@ impl QuitSignals {
         Ok(Self {})
     }
 
-    /// Same contract as [`SignalWatch::wait_quit`], on receivers created by
-    /// [`SignalGuard::install`] instead of lazily created ones.
+    /// Resolves to the first quit signal received since
+    /// [`SignalGuard::install`], including one that arrived before this call.
+    /// A stream closed by the runtime shutdown reports `BrokenPipe` rather than
+    /// a signal that never arrived.
     pub async fn wait_quit(&mut self) -> SysResult<SignalKind> {
         #[cfg(target_os = "linux")]
         {
+            use futures::future::select_all;
+            use futures::FutureExt;
+
             let futures: Vec<_> = self
                 .receivers
                 .iter_mut()
-                .map(|(kind, receiver)| receiver.recv().map(move |_| *kind).boxed())
+                .map(|(kind, receiver)| {
+                    receiver
+                        .recv()
+                        .map(move |received| (*kind, received))
+                        .boxed()
+                })
                 .collect();
-            let (kind, _, _) = select_all(futures).await;
-            Ok(kind)
+            let ((kind, received), _, _) = select_all(futures).await;
+            match received {
+                Some(()) => Ok(kind),
+                None => sys_error!(std::io::ErrorKind::BrokenPipe, "signal stream closed"),
+            }
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -276,9 +192,8 @@ impl User1Signal {
         Ok(Self {})
     }
 
-    /// Same contract as [`SignalWatch::wait_one(SignalKind::User1)`], on a
-    /// receiver created by [`SignalGuard::install`] instead of lazily created
-    /// ones.
+    /// Resolves with `SIGUSR1` received since [`SignalGuard::install`],
+    /// including one that arrived before this call.
     pub async fn wait_user1(&mut self) -> SysResult<SignalKind> {
         #[cfg(target_os = "linux")]
         {

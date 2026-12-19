@@ -534,7 +534,24 @@ impl<T: FileSystem> FuseSession<T> {
         )
     }
 
-    pub async fn run(&mut self, signals: SignalGuard) -> CommonResult<()> {
+    /// Drives the session until it ends, installing the signal handlers here.
+    ///
+    /// Kept for callers outside this crate. A stream installed at this point
+    /// cannot catch a signal that arrived during their own startup work, so
+    /// callers that do such work should install a guard first and call
+    /// [`Self::run_with_signals`] instead (#2715).
+    pub async fn run(&mut self) -> CommonResult<()> {
+        self.run_with_signals(SignalGuard::install()?).await
+    }
+
+    /// Drives the session until it ends, on the signal receivers of `signals`.
+    ///
+    /// `signals` must come from [`SignalGuard::install`] called before the
+    /// startup work that precedes this method (see `run_mount`): its receivers
+    /// already catch their signals, so one that arrives during the master
+    /// handshake or a hot-restart restore is queued here instead of killing the
+    /// process and leaving a dead mount behind (#2715).
+    pub async fn run_with_signals(&mut self, signals: SignalGuard) -> CommonResult<()> {
         info!("fuse session started running");
         let channels = std::mem::take(&mut self.channels);
         let mnts = std::mem::take(&mut self.mnts);
@@ -578,7 +595,13 @@ impl<T: FileSystem> FuseSession<T> {
         #[cfg(not(target_os = "linux"))]
         let device_lost = std::future::pending::<Option<DeviceLostEvent>>();
 
+        // Biased on purpose: when several arms are ready, the earlier one wins.
+        // A quit signal queued during startup must outrank the reload arm, or a
+        // stop request is dropped while the successor reloads and keeps the
+        // mount alive.
         let run_result: CommonResult<()> = tokio::select! {
+            biased;
+
             res = &mut run_all_handle => {
                 match res {
                     Ok(Ok(())) => {

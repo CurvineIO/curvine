@@ -118,7 +118,7 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
 
         let mut session = FuseSession::new(fuse_rt.clone(), fs, conf).await?;
 
-        session.run(signals).await
+        session.run_with_signals(signals).await
     })?;
 
     Ok(())
