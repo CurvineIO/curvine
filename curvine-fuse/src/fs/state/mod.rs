@@ -13,6 +13,8 @@
 // limitations under the License.
 
 mod node_state;
+#[cfg(test)]
+pub(crate) use self::node_state::export_test_support;
 pub use self::node_state::{EvictStats, NodeState};
 
 mod file_handle;

@@ -367,7 +367,7 @@ impl BackendHandle {
         };
 
         let reader = if has_reader {
-            let reader = state.new_reader(&path).await?;
+            let reader = state.new_reader_for(Some(ino), &path).await?;
             Some(Arc::new(reader))
         } else {
             None

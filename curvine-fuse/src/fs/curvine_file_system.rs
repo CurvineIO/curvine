@@ -267,7 +267,7 @@ impl CurvineFileSystem {
     }
 
     fn ensure_writable_path(&self, path: &Path) -> FuseResult<()> {
-        if self.conf.readonly {
+        if self.conf.readonly || self.conf.export_mode {
             return Err(FsError::read_only(path.full_path()).into());
         }
         Ok(())
@@ -654,6 +654,35 @@ impl CurvineFileSystem {
         }
 
         Ok(())
+    }
+
+    /// Search permission for `LOOKUP`.
+    ///
+    /// The export profile receives `LOOKUP(nodeid, ".")` for a node the kernel's
+    /// inode cache lost, and the node may be a file, so asking the node itself
+    /// for an execute bit refuses every readable file (#782). Such a lookup is
+    /// the same access as `LOOKUP(parent, name)`, so it is held to search
+    /// permission on the parent, once the node is back in the dcache to name it.
+    async fn check_lookup_permissions(
+        &self,
+        header: &fuse_in_header,
+        name: &str,
+    ) -> FuseResult<()> {
+        let x_ok = libc::X_OK as u32;
+        let recovers = self.conf.export_mode
+            && (name == FUSE_CURRENT_DIR || name == FUSE_PARENT_DIR)
+            && header.uid != 0
+            && self.conf.check_permission;
+        if !recovers {
+            return self.check_permissions(header, x_ok).await;
+        }
+
+        self.state.ensure_export_node(header.nodeid).await?;
+        if name == FUSE_CURRENT_DIR {
+            let parent = self.state.export_search_dir(header.nodeid)?;
+            return self.check_permissions_on_node(header, parent, x_ok).await;
+        }
+        self.check_permissions(header, x_ok).await
     }
 
     async fn check_permissions(&self, header: &fuse_in_header, mask: u32) -> FuseResult<()> {
@@ -1315,7 +1344,7 @@ impl fs::FileSystem for CurvineFileSystem {
             return err_fuse!(libc::ENAMETOOLONG);
         }
 
-        self.check_permissions(op.header, libc::X_OK as u32).await?;
+        self.check_lookup_permissions(op.header, name).await?;
 
         let negative_entry = || fuse_entry_out {
             entry_valid: self.conf.negative_ttl.as_secs(),
@@ -2651,6 +2680,24 @@ mod tests {
     use curvine_config::FuseConf;
     use curvine_model::{FileAllocMode, FileStatus, FileType, INTERNAL_CTIME_XATTR};
 
+    #[test]
+    fn export_mode_rejects_namespace_mutations() {
+        use super::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::Path;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let mut conf = ClusterConf::default();
+        conf.fuse.export_mode = true;
+        let fs = CurvineFileSystem::new(conf, Arc::new(AsyncRuntime::single())).unwrap();
+        let path = Path::from_str("/data/file").unwrap();
+        assert_eq!(
+            fs.ensure_writable_path(&path).unwrap_err().errno(),
+            libc::EROFS
+        );
+    }
+
     /// Build a minimal `fuse_in_header` for permission-check tests. Only uid/gid/pid
     /// matter for the checks under test; other fields are zeroed.
     fn hdr(uid: u32, gid: u32, pid: u32) -> fuse_in_header {
@@ -2774,6 +2821,311 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Build a minimal header for one nodeid. Permission checks read uid/gid and
+    /// the target nodeid only.
+    fn hdr_for(nodeid: u64, uid: u32, gid: u32) -> fuse_in_header {
+        fuse_in_header {
+            nodeid,
+            ..hdr(uid, gid, 0)
+        }
+    }
+
+    /// Permission checking on, metrics singleton off: what the export cases need.
+    fn export_permission_conf() -> curvine_config::ClusterConf {
+        let mut conf = curvine_config::ClusterConf::default();
+        conf.fuse.check_permission = true;
+        conf.fuse.metrics_enabled = false;
+        conf
+    }
+
+    /// Outside the export profile `.` keeps its POSIX meaning: search permission
+    /// on the node itself, so a readable file without an execute bit is refused.
+    /// The export profile moves the check to the parent (see
+    /// `export_dot_lookup_checks_search_permission_on_the_parent`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_mode_dot_lookup_on_a_readable_file_is_denied_by_the_execute_gate() {
+        use super::CurvineFileSystem;
+        use crate::fs::operator::Lookup;
+        use crate::fs::FileSystem;
+        use crate::FUSE_ROOT_ID;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::ffi::OsStr;
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = CurvineFileSystem::new(export_permission_conf(), rt.clone()).unwrap();
+            let mut status = FileStatus::with_name(2, "data.log".to_string(), false);
+            status.path = "/data.log".to_string();
+            status.mode = 0o644;
+            status.owner = "1001".to_string();
+            status.group = "1001".to_string();
+            let ino = {
+                let mut tree = fs.state().dir_write();
+                tree.lookup(FUSE_ROOT_ID, "data.log", status, true)
+                    .unwrap()
+                    .ino
+            };
+
+            // The owner reads/writes but does not search; everyone else only
+            // reads. Neither has X, and both are refused.
+            for uid in [1001_u32, 2002] {
+                let header = hdr_for(ino, uid, uid);
+                let err = FileSystem::lookup(
+                    &fs,
+                    Lookup {
+                        header: &header,
+                        name: OsStr::new(crate::FUSE_CURRENT_DIR),
+                    },
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.errno(),
+                    libc::EACCES,
+                    "uid {uid} must be refused by the execute gate, not by recovery"
+                );
+            }
+        });
+    }
+
+    /// Outside the export profile the gate stats the incoming nodeid before
+    /// `resolve_dot` runs, so a node the daemon has forgotten fails there with
+    /// ENOENT and nothing recovers it.
+    #[test]
+    fn default_mode_dot_lookup_of_a_forgotten_inode_fails_at_the_permission_gate() {
+        use super::CurvineFileSystem;
+        use crate::fs::operator::Lookup;
+        use crate::fs::FileSystem;
+        use crate::FUSE_ROOT_ID;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::ffi::OsStr;
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut conf = export_permission_conf();
+            conf.fuse.negative_ttl = std::time::Duration::from_secs(1);
+            let fs = CurvineFileSystem::new(conf, rt.clone()).unwrap();
+            let mut status = FileStatus::with_name(2, "gone.log".to_string(), false);
+            status.path = "/gone.log".to_string();
+            status.mode = 0o755;
+            status.owner = "1001".to_string();
+            status.group = "1001".to_string();
+            let ino = {
+                let mut tree = fs.state().dir_write();
+                let ino = tree
+                    .lookup(FUSE_ROOT_ID, "gone.log", status, true)
+                    .unwrap()
+                    .ino;
+                tree.forget(ino, 1).unwrap();
+                tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+                ino
+            };
+            fs.state().clear().unwrap();
+
+            let header = hdr_for(ino, 1001, 1001);
+            let err = FileSystem::lookup(
+                &fs,
+                Lookup {
+                    header: &header,
+                    name: OsStr::new(crate::FUSE_CURRENT_DIR),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.errno(), libc::ENOENT);
+
+            // Root bypasses the permission gate, exposing the negative entry
+            // returned by fs_lookup for the same forgotten node.
+            let root_header = hdr_for(ino, 0, 0);
+            let entry = FileSystem::lookup(
+                &fs,
+                Lookup {
+                    header: &root_header,
+                    name: OsStr::new(crate::FUSE_CURRENT_DIR),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(entry.nodeid, 0);
+            assert_eq!(entry.entry_valid, 1);
+        });
+    }
+
+    /// An export-profile filesystem whose master answers with the first `keep`
+    /// entries of the canned chain `export/a/b/leaf.bin` (ids 10, 20, 30, 40),
+    /// owned by uid 1001 under directories of `dir_mode`.
+    fn cold_export_fs(
+        rt: &std::sync::Arc<curvine_runtime::runtime::AsyncRuntime>,
+        keep: usize,
+        dir_mode: u32,
+    ) -> super::CurvineFileSystem {
+        use crate::fs::state::export_test_support::{export_chain, export_state_for};
+
+        let mut conf = export_permission_conf();
+        conf.fuse.export_mode = true;
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.negative_ttl = std::time::Duration::from_secs(1);
+        let mut fs = super::CurvineFileSystem::new(conf, rt.clone()).unwrap();
+        let (state, _) = export_state_for(fs.fs.clone(), move || {
+            let mut chain = export_chain();
+            chain.truncate(keep);
+            for status in chain.iter_mut() {
+                status.owner = "1001".to_string();
+                status.group = "1001".to_string();
+                if status.is_dir {
+                    status.mode = dir_mode;
+                }
+            }
+            Ok(chain)
+        });
+        fs.state = std::sync::Arc::new(state);
+        fs
+    }
+
+    async fn export_lookup(
+        fs: &super::CurvineFileSystem,
+        nodeid: u64,
+        uid: u32,
+        name: &str,
+    ) -> crate::FuseResult<crate::raw::fuse_abi::fuse_entry_out> {
+        use crate::fs::operator::Lookup;
+        use crate::fs::FileSystem;
+        use std::ffi::OsStr;
+
+        let header = hdr_for(nodeid, uid, uid);
+        FileSystem::lookup(
+            fs,
+            Lookup {
+                header: &header,
+                name: OsStr::new(name),
+            },
+        )
+        .await
+    }
+
+    /// A readable file without any execute bit, behind searchable directories,
+    /// is recovered for owner and stranger alike: `.` on it is a lookup through
+    /// its parent, not a search of the file itself (#782).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn export_dot_lookup_of_a_cold_readable_file_succeeds() {
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = cold_export_fs(&rt, 4, 0o755);
+            for uid in [1001_u32, 2002] {
+                let entry = export_lookup(&fs, 40, uid, crate::FUSE_CURRENT_DIR)
+                    .await
+                    .unwrap();
+                assert_eq!(entry.nodeid, 40, "uid {uid}");
+            }
+            assert_eq!(
+                fs.state()
+                    .dir_read()
+                    .get_inode(40, None)
+                    .unwrap()
+                    .n_lookup(),
+                2
+            );
+        });
+    }
+
+    /// The permission model survives recovery: a caller who could not look the
+    /// name up through its parent cannot decode the handle either.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn export_dot_lookup_checks_search_permission_on_the_parent() {
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = cold_export_fs(&rt, 4, 0o700);
+
+            let err = export_lookup(&fs, 40, 2002, crate::FUSE_CURRENT_DIR)
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno(), libc::EACCES);
+            assert_eq!(
+                fs.state()
+                    .dir_read()
+                    .get_inode(40, None)
+                    .unwrap()
+                    .n_lookup(),
+                0
+            );
+
+            let entry = export_lookup(&fs, 40, 1001, crate::FUSE_CURRENT_DIR)
+                .await
+                .unwrap();
+            assert_eq!(entry.nodeid, 40);
+            let entry = export_lookup(&fs, 40, 0, crate::FUSE_CURRENT_DIR)
+                .await
+                .unwrap();
+            assert_eq!(entry.nodeid, 40);
+        });
+    }
+
+    /// `..` is a search of the directory itself, as POSIX has it, but it must
+    /// first bring a forgotten directory back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn export_dotdot_lookup_of_a_cold_directory_checks_the_directory() {
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let open = cold_export_fs(&rt, 3, 0o755);
+            let entry = export_lookup(&open, 30, 2002, crate::FUSE_PARENT_DIR)
+                .await
+                .unwrap();
+            assert_eq!(entry.nodeid, 20);
+
+            let closed = cold_export_fs(&rt, 3, 0o700);
+            let err = export_lookup(&closed, 30, 2002, crate::FUSE_PARENT_DIR)
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno(), libc::EACCES);
+            assert_eq!(
+                export_lookup(&closed, 30, 1001, crate::FUSE_PARENT_DIR)
+                    .await
+                    .unwrap()
+                    .nodeid,
+                20
+            );
+        });
+    }
+
+    /// A handle the master no longer proves live must stay a stale handle for
+    /// the permission-checked caller too, not turn into a permission error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn export_dot_lookup_of_a_dead_handle_is_stale() {
+        use crate::fs::state::export_test_support::export_state_for;
+        use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+        use std::sync::Arc;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut fs = cold_export_fs(&rt, 4, 0o755);
+            let (state, _) = export_state_for(fs.fs.clone(), || {
+                Err(curvine_error::FsError::file_expired("replaced"))
+            });
+            fs.state = Arc::new(state);
+
+            let err = export_lookup(&fs, 40, 1001, crate::FUSE_CURRENT_DIR)
+                .await
+                .unwrap_err();
+            assert_eq!(err.errno(), libc::ESTALE);
+        });
     }
 
     #[test]

@@ -371,6 +371,48 @@ impl FsClient {
         Ok(status)
     }
 
+    /// Resolve a file handle's backend inode id to its live namespace chain
+    /// inside one export scope (NFS export, issue #782).
+    ///
+    /// The returned chain runs from the export root down to the inode and is
+    /// only produced when every `(parent, name) -> id` edge is still live.
+    pub async fn resolve_export_inode(
+        &self,
+        inode_id: i64,
+        scope_id: Option<i64>,
+        scope_path: Option<&str>,
+    ) -> FsResult<Vec<FileStatus>> {
+        let header = ResolveInodeRequest {
+            inode_id,
+            scope_id,
+            scope_path: scope_path.map(|v| v.to_string()),
+        };
+        let rep_header: ResolveInodeResponse = self.rpc(RpcCode::ResolveInode, header).await?;
+        Ok(rep_header
+            .chain
+            .into_iter()
+            .map(ProtoUtils::file_status_from_pb)
+            .collect())
+    }
+
+    /// Block locations pinned to one inode, for export reads.
+    pub async fn get_block_locations_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+    ) -> FsResult<FileBlocks> {
+        let header = GetBlockLocationsRequest {
+            path: path.encode(),
+            inode_id: Some(inode_id),
+        };
+        let rep: GetBlockLocationsResponse = self.rpc(RpcCode::GetBlockLocations, header).await?;
+        let blocks = ProtoUtils::file_blocks_from_pb(rep.blocks);
+        if blocks.status.id != inode_id {
+            return Err(FsError::file_expired(path.path()));
+        }
+        Ok(blocks)
+    }
+
     pub async fn file_status_bytes(&self, path: &Path) -> FsResult<BytesMut> {
         let header = GetFileStatusRequest {
             path: path.encode(),
@@ -891,6 +933,7 @@ impl FsClient {
     pub async fn get_block_locations(&self, path: &Path) -> FsResult<FileBlocks> {
         let header = GetBlockLocationsRequest {
             path: path.encode(),
+            inode_id: None,
         };
 
         let rep: GetBlockLocationsResponse = self.rpc(RpcCode::GetBlockLocations, header).await?;
@@ -1635,7 +1678,13 @@ fn follower_read_path(code: RpcCode, msg: &Message) -> Option<Path> {
         RpcCode::Exists => ExistsRequest::decode(header).ok()?.path,
         RpcCode::ListStatus => ListStatusRequest::decode(header).ok()?.path,
         RpcCode::ListOptions => ListOptionsRequest::decode(header).ok()?.path,
-        RpcCode::GetBlockLocations => GetBlockLocationsRequest::decode(header).ok()?.path,
+        RpcCode::GetBlockLocations => {
+            let request = GetBlockLocationsRequest::decode(header).ok()?;
+            if request.inode_id.is_some() {
+                return None;
+            }
+            request.path
+        }
         RpcCode::GetMountInfo => GetMountInfoRequest::decode(header).ok()?.path,
         _ => return None,
     };
@@ -1716,6 +1765,27 @@ mod tests {
 
     fn path(value: &str) -> Path {
         Path::from_str(value).unwrap()
+    }
+
+    #[test]
+    fn pinned_block_locations_are_not_routed_to_followers() {
+        for inode_id in [Some(42), Some(0), Some(-1)] {
+            let request = GetBlockLocationsRequest {
+                path: "/data/file".to_string(),
+                inode_id,
+            };
+            let msg = MessageBuilder::new_rpc(RpcCode::GetBlockLocations)
+                .proto_header(request)
+                .build();
+            assert!(follower_read_path(RpcCode::GetBlockLocations, &msg).is_none());
+        }
+        let msg = MessageBuilder::new_rpc(RpcCode::GetBlockLocations)
+            .proto_header(GetBlockLocationsRequest {
+                path: "/data/file".to_string(),
+                inode_id: None,
+            })
+            .build();
+        assert!(follower_read_path(RpcCode::GetBlockLocations, &msg).is_some());
     }
 
     const FAKE_LEADER: usize = 0;
@@ -1824,6 +1894,15 @@ mod tests {
                 return Ok(msg.success_with_header(BytesMut::from(bytes.as_slice())));
             }
 
+            if code == RpcCode::GetBlockLocations {
+                let status = FileStatus::with_name(123, "file".to_string(), false);
+                let response = GetBlockLocationsResponse {
+                    blocks: ProtoUtils::file_blocks_to_pb(FileBlocks::new(status, vec![])),
+                };
+                let bytes = response.encode_to_vec();
+                return Ok(msg.success_with_header(BytesMut::from(bytes.as_slice())));
+            }
+
             Ok(msg.success())
         }
     }
@@ -1848,6 +1927,36 @@ mod tests {
         let mut listener = RpcServer::run_server(server);
         listener.wait_startup().await.unwrap();
         address
+    }
+
+    #[test]
+    fn pinned_read_rejects_a_response_for_another_inode() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtimes = Arc::new(Mutex::new(Vec::new()));
+        let keep_runtimes = runtimes.clone();
+        runtime.block_on(async {
+            let address = start_fake_rpc_server(FakeRpcState::new(FAKE_LEADER)).await;
+            let (context, context_runtime) = follower_route_context(false, 250, &address);
+            keep_runtimes.lock().unwrap().push(context_runtime);
+            let client = FsClient::new(context);
+            let file = path("/data/file");
+            assert_eq!(
+                client
+                    .get_block_locations_by_id(&file, 123)
+                    .await
+                    .unwrap()
+                    .status
+                    .id,
+                123
+            );
+            assert!(matches!(
+                client
+                    .get_block_locations_by_id(&file, 124)
+                    .await
+                    .unwrap_err(),
+                FsError::Expired(_)
+            ));
+        });
     }
 
     fn follower_route_context(

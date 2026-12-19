@@ -609,7 +609,7 @@ jobs:
   # in series here and away from the unit suites' CPU pressure.
   cluster-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     container:
       image: ghcr.io/curvineio/curvine-tests:rocky9
       options: --privileged --device /dev/fuse
@@ -667,3 +667,16 @@ jobs:
       - name: Namespace path-limit RPC tests
         run: |
           cargo test -p curvine-tests --features fault-injection --test path_limits_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
+
+      # export_mode (#782): the only place a real kernel nfsd decodes Curvine
+      # file handles. Needs the privileged runner for mount/nfsd and the nfs
+      # userspace tools for exportfs. This job runs in a container, where nfsd
+      # usually cannot resolve the FUSE mount path, so it runs with
+      # --allow-skip-nfsd: the export-profile mount is still asserted, and a
+      # host that cannot serve the export prints why instead of failing the job.
+      # The full matrix belongs on a real host (see curvine-fuse/docs/nfs-export.md).
+      - name: Kernel NFS export qualification
+        run: |
+          dnf install -y nfs-utils >/dev/null
+          cargo build --jobs ${{ env.CARGO_BUILD_JOBS }} -p curvine-server -p curvine-fuse
+          bash build/tests/nfs_export_test.sh --allow-skip-nfsd

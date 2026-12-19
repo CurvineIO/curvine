@@ -106,6 +106,23 @@ pub struct FuseConf {
     #[client_cli]
     pub fs_path: String,
 
+    /// Export profile for native NFS service over this mount (#782).
+    ///
+    /// A file handle carries only the node id the daemon handed the kernel, so a
+    /// node id the daemon invents itself is not stable: it changes when the
+    /// dcache entry is evicted, and a restart reuses the same numbers for
+    /// different files. In export mode node ids are the backend inode ids
+    /// instead, which the master allocates monotonically and never reuses, so a
+    /// handle still names the same file after eviction or restart.
+    ///
+    /// Off by default. Export-mode mounts reject writes and namespace mutations.
+    /// Enable it only for a dedicated export mount: review the
+    /// dataset, access policy and client allowlist before serving handles from
+    /// it. See the export tasks in #782 for the FUSE rehydration work this
+    /// profile still requires.
+    #[serde(default)]
+    pub export_mode: bool,
+
     // Number of mount points
     #[client_cli]
     pub mnt_number: usize,
@@ -660,6 +677,9 @@ impl FuseConf {
                 "FUSE mount option 'rw' conflicts with fuse.readonly=true; remove 'rw' or disable fuse.readonly"
             );
         }
+        if self.export_mode && opts.iter().any(|option| option == "rw") {
+            return err_box!("FUSE mount option 'rw' conflicts with fuse.export_mode=true");
+        }
 
         Ok(())
     }
@@ -734,6 +754,7 @@ impl Default for FuseConf {
 
             mnt_path: "/curvine-fuse".to_string(),
             fs_path: "/".to_string(),
+            export_mode: false,
             mnt_number: 1,
             tasks_per_mnt: 0,
             clone_fd: true,

@@ -19,13 +19,14 @@ use crate::fs::state::{DirTreeLock, DirTreeReadGuard, DirTreeWriteGuard};
 use crate::fs::{FuseReader, FuseWriter};
 use crate::fuse_metrics::{
     StateStageTimer, CACHE_RESULT_HIT, CACHE_RESULT_MISS, CACHE_RESULT_PUT, CACHE_STATUS,
-    INVAL_REASON_RMDIR, INVAL_REASON_UNLINK, STATE_KIND_DIR_HANDLES, STATE_KIND_FILE_HANDLES,
-    STATE_KIND_NODE_MAP, STATE_STAGE_DIR_HANDLES, STATE_STAGE_FILE_HANDLES, STATE_STAGE_NODE_MAP,
+    EXPORT_RESOLVE_HIT, EXPORT_RESOLVE_MISS, EXPORT_RESOLVE_STALE, INVAL_REASON_RMDIR,
+    INVAL_REASON_UNLINK, STATE_KIND_DIR_HANDLES, STATE_KIND_FILE_HANDLES, STATE_KIND_NODE_MAP,
+    STATE_STAGE_DIR_HANDLES, STATE_STAGE_FILE_HANDLES, STATE_STAGE_NODE_MAP,
 };
 use crate::raw::fuse_abi::{fuse_attr, fuse_forget_one};
 use crate::{
     err_fuse, FuseError, FuseMetrics, FuseResult, FuseUtils, FUSE_CURRENT_DIR, FUSE_PARENT_DIR,
-    FUSE_ROOT_ID, STATE_FILE_MAGIC, STATE_FILE_VERSION,
+    FUSE_ROOT_ID, FUSE_UNKNOWN_INO, STATE_FILE_MAGIC, STATE_FILE_VERSION,
 };
 use curvine_client::unified::UnifiedFileSystem;
 use curvine_config::ClusterConf;
@@ -43,7 +44,13 @@ use curvine_runtime::sync::{AsyncMutex, AsyncSharedMap, AtomicCounter, RwLockHas
 use futures::stream::{self, StreamExt};
 use log::{debug, error, info, warn};
 use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use tokio::sync::OnceCell;
+
+const READONLY_EXPORT_STATE_VERSION: u64 = 3;
 
 #[derive(Clone, Copy)]
 struct ProbeSnapshot {
@@ -62,6 +69,99 @@ struct DotTarget<'a> {
     root_status: Option<FileStatus>,
 }
 
+type ChainFuture<'a> = Pin<Box<dyn Future<Output = FsResult<Vec<FileStatus>>> + Send + 'a>>;
+
+/// Source of the master-proven ancestry of an export node (#782).
+///
+/// The chain runs from the export root down to `inode_id`, and exists only when
+/// every `(parent, name) -> id` edge on it is live. Kept behind a trait so the
+/// recovery rules can be tested without a cluster.
+pub trait ExportResolver: Send + Sync {
+    fn resolve<'a>(&'a self, inode_id: i64, scope_id: i64, scope_path: &'a str) -> ChainFuture<'a>;
+}
+
+struct MasterResolver {
+    fs: UnifiedFileSystem,
+}
+
+impl ExportResolver for MasterResolver {
+    fn resolve<'a>(&'a self, inode_id: i64, scope_id: i64, scope_path: &'a str) -> ChainFuture<'a> {
+        Box::pin(async move {
+            self.fs
+                .fs_client()
+                .resolve_export_inode(inode_id, Some(scope_id), Some(scope_path))
+                .await
+        })
+    }
+}
+
+/// How long a chain the master proved may answer a repeat lookup, and how many
+/// chains are kept. Both are deliberately small: the cache absorbs the per-RPC
+/// decode of a hot cold handle, it does not remember the namespace.
+const EXPORT_HANDLE_CACHE_TTL_MS: u64 = 250;
+const EXPORT_HANDLE_CACHE_CAPACITY: usize = 256;
+
+struct CachedExportChain {
+    chain: Vec<FileStatus>,
+    saved_ms: u64,
+}
+
+/// Bounded, short-lived cache of resolved export chains, in front of the export
+/// resolver (#782).
+///
+/// `nfsd` decodes a file handle on every RPC, so a handle that is cold in the
+/// FUSE inode cache would otherwise cost one `ResolveInode` per NFS request. The
+/// master stays the source of truth: an entry is reused only while
+/// [`NodeState::cached_chain_places_nothing_else`] shows the dcache does not
+/// disagree, and it expires after [`EXPORT_HANDLE_CACHE_TTL_MS`]. Both failure
+/// modes cost one RPC, never a wrong answer.
+#[derive(Default)]
+struct ExportHandleCache {
+    entries: FastHashMap<u64, CachedExportChain>,
+    order: VecDeque<u64>,
+}
+
+impl ExportHandleCache {
+    fn get(&mut self, ino: u64, now_ms: u64) -> Option<Vec<FileStatus>> {
+        let saved_ms = self.entries.get(&ino)?.saved_ms;
+        if now_ms.saturating_sub(saved_ms) > EXPORT_HANDLE_CACHE_TTL_MS {
+            self.remove(ino);
+            return None;
+        }
+        self.entries.get(&ino).map(|entry| entry.chain.clone())
+    }
+
+    fn put(&mut self, ino: u64, chain: &[FileStatus], now_ms: u64) {
+        if self.entries.contains_key(&ino) {
+            self.order.retain(|id| *id != ino);
+        } else if self.entries.len() >= EXPORT_HANDLE_CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            ino,
+            CachedExportChain {
+                chain: chain.to_vec(),
+                saved_ms: now_ms,
+            },
+        );
+        self.order.push_back(ino);
+    }
+
+    fn remove(&mut self, ino: u64) {
+        self.entries.remove(&ino);
+        self.order.retain(|id| *id != ino);
+    }
+}
+
+/// The dataset an export profile serves, pinned on first contact with the
+/// master: the backend id of the mount root and the path that names it.
+struct ExportScope {
+    id: i64,
+    path: String,
+}
+
 /// Outcome of one `NodeState::clear` sweep over the dcache.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EvictStats {
@@ -72,6 +172,11 @@ pub struct EvictStats {
     /// Inodes removed during each write-lock hold, in order. `sum() == evicted`.
     pub batches: Vec<usize>,
 }
+
+/// Test seam: replaces the backend stat, so a test can reject a stale path the
+/// way a master without it would.
+#[cfg(test)]
+type StatErrorSeam = Arc<dyn Fn(&Path) -> FsError + Send + Sync>;
 
 pub struct NodeState {
     dir_tree: DirTreeLock,
@@ -84,6 +189,14 @@ pub struct NodeState {
     conf: FuseConf,
     enable_meta_cache: bool,
     meta_cache_ttl: u64,
+    export_resolver: Arc<dyn ExportResolver>,
+    export_scope: OnceCell<ExportScope>,
+    export_handle_cache: std::sync::Mutex<ExportHandleCache>,
+    /// Test seam: answer every backend stat with the error this returns, so a
+    /// test can reject a stale path the way a master without it would. See
+    /// [`Self::backend_status`].
+    #[cfg(test)]
+    stat_error_seam: Option<StatErrorSeam>,
 }
 
 impl NodeState {
@@ -101,6 +214,11 @@ impl NodeState {
                 .map(|_| AsyncMutex::new(()))
                 .collect(),
             fh_creator: AtomicCounter::new(0),
+            export_resolver: Arc::new(MasterResolver { fs: fs.clone() }),
+            export_scope: OnceCell::new(),
+            export_handle_cache: std::sync::Mutex::new(ExportHandleCache::default()),
+            #[cfg(test)]
+            stat_error_seam: None,
             fs,
             conf,
             enable_meta_cache,
@@ -515,7 +633,23 @@ impl NodeState {
     }
 
     pub async fn new_reader(&self, path: &Path) -> FuseResult<FuseReader> {
-        let reader = self.fs.open(path).await?;
+        self.new_reader_for(None, path).await
+    }
+
+    /// Opens a reader for `path`. In the export profile a known `ino` is the
+    /// backend inode id, so the open is pinned to it: the master returns that
+    /// inode's blocks or the stale verdict, never the blocks of whatever
+    /// replaced it at the path since the node was resolved.
+    pub async fn new_reader_for(&self, ino: Option<u64>, path: &Path) -> FuseResult<FuseReader> {
+        let reader = match ino {
+            Some(ino) if self.conf.export_mode => {
+                let Ok(inode_id) = i64::try_from(ino) else {
+                    return err_fuse!(libc::ESTALE, "node {} is not a backend inode id", ino);
+                };
+                self.fs.open_by_id(path, inode_id).await?
+            }
+            _ => self.fs.open(path).await?,
+        };
         let reader = FuseReader::new(&self.conf, self.fs.clone_runtime(), reader);
         Ok(reader)
     }
@@ -538,12 +672,15 @@ impl NodeState {
 
         // Read-only: only a reader, no writer to register in the writers map.
         if mode == OpenFlags::RDONLY {
-            let reader = self.new_reader(path).await?;
+            let reader = self.new_reader_for(ino, path).await?;
             let mut status = reader.status().clone();
             let ino = match ino {
                 Some(ino) => ino,
                 None => self.next_ino(&status)?,
             };
+            if self.conf.export_mode && status.id != ino as i64 {
+                return err_fuse!(libc::EIO, "backend identity changed for {}", path);
+            }
             status.id = ino as i64;
             let handle = self
                 .insert_handle_with_writer(ino, Some(Arc::new(reader)), None, status)
@@ -553,6 +690,10 @@ impl NodeState {
 
         if mode != OpenFlags::WRONLY && mode != OpenFlags::RDWR {
             return err_fuse!(libc::EINVAL, "Invalid access mode: {:?}", mode);
+        }
+
+        if self.conf.export_mode {
+            return Err(FsError::read_only(path.full_path()).into());
         }
 
         // Resolve inode once so the writer-map key always equals the handle ino.
@@ -1214,9 +1355,253 @@ impl NodeState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_export_resolver(mut self, resolver: Arc<dyn ExportResolver>) -> Self {
+        self.export_resolver = resolver;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_export_scope(self, id: i64, path: &str) -> Self {
+        let scope = ExportScope {
+            id,
+            path: path.to_owned(),
+        };
+        assert!(self.export_scope.set(scope).is_ok(), "scope already pinned");
+        self
+    }
+
+    fn export_scope_of(path: &Path, status: &FileStatus) -> FuseResult<ExportScope> {
+        if !path.is_cv() || !status.is_dir || status.id <= FUSE_ROOT_ID as i64 {
+            return err_fuse!(
+                libc::EIO,
+                "export root {} must be a native Curvine directory, got backend id {}",
+                path,
+                status.id
+            );
+        }
+        Ok(ExportScope {
+            id: status.id,
+            path: path.encode(),
+        })
+    }
+
+    /// Pin the dataset on the first backend status of the mount root, and hold
+    /// every later one to it. A root that now has another backend id means the
+    /// dataset behind the export was replaced, so every handle minted against
+    /// the old one is stale.
+    fn pin_export_root(&self, status: &FileStatus) -> FuseResult<()> {
+        if !self.conf.export_mode {
+            return Ok(());
+        }
+        if self.export_scope.get().is_none() {
+            let scope = Self::export_scope_of(&self.get_path(FUSE_ROOT_ID)?, status)?;
+            // Losing the race to another pinner is fine: the comparison below
+            // holds this status to whichever scope won.
+            let _ = self.export_scope.set(scope);
+        }
+        match self.export_scope.get() {
+            Some(pinned) if pinned.id != status.id => err_fuse!(
+                libc::ESTALE,
+                "export root {} is now backend inode {} (pinned {})",
+                pinned.path,
+                status.id,
+                pinned.id
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    async fn export_scope(&self) -> FuseResult<&ExportScope> {
+        self.export_scope
+            .get_or_try_init(|| async {
+                let path = self.get_path(FUSE_ROOT_ID)?;
+                let status = self.fs.get_status(&path).await?;
+                Self::export_scope_of(&path, &status)
+            })
+            .await
+    }
+
+    /// Make sure the daemon holds `ino`, rebuilding its ancestry from the
+    /// master when it does not (export profile, #782).
+    ///
+    /// The kernel decodes a file handle with `LOOKUP(nodeid, ".")` whenever its
+    /// own inode cache is cold, and the nodeid is the backend inode id. A node
+    /// the dcache has already dropped is recovered from the master's proof of
+    /// the live ancestry, never from a cached path. No kernel reference is
+    /// taken here: the lookup that follows takes it. The RPC runs outside the
+    /// dcache lock; the graft then re-validates and applies under it.
+    pub async fn ensure_export_node(&self, ino: u64) -> FuseResult<()> {
+        self.resolve_export_node(ino, false).await
+    }
+
+    /// [`Self::ensure_export_node`] ignoring the dcache: the node may be present
+    /// under a path the master no longer proves (another client renamed it), and
+    /// only the resolver can say where it lives now.
+    pub async fn reexport_export_node(&self, ino: u64) -> FuseResult<()> {
+        self.resolve_export_node(ino, true).await
+    }
+
+    async fn resolve_export_node(&self, ino: u64, force: bool) -> FuseResult<()> {
+        if !self.conf.export_mode || (!force && self.dir_read().get_inode(ino, None).is_some()) {
+            return Ok(());
+        }
+        if ino <= FUSE_ROOT_ID || ino == FUSE_UNKNOWN_INO || ino > i64::MAX as u64 {
+            return err_fuse!(libc::ESTALE, "node {} is not a backend inode id", ino);
+        }
+
+        let scope = self.export_scope().await?;
+        if ino as i64 == scope.id {
+            return err_fuse!(libc::ESTALE, "node {} is the export root's backend id", ino);
+        }
+
+        // A hot cold handle repeats within a fraction of a second: `nfsd`
+        // decodes per RPC. Reuse the chain the master proved, but only while
+        // every name it places is still free or already this node — the master
+        // stays the source of truth, and any doubt costs one RPC.
+        let now = LocalTime::mills();
+        let cached = if force {
+            None
+        } else {
+            self.export_handle_cache.lock().unwrap().get(ino, now)
+        };
+        if let Some(chain) = cached {
+            if self.cached_chain_places_nothing_else(&chain) {
+                if self.conf.metrics_enabled {
+                    FuseMetrics::with(|m| m.record_export_resolve(EXPORT_RESOLVE_HIT));
+                }
+                self.dir_write().graft_export_chain(&chain)?;
+                self.sync_legacy_gauges();
+                return Ok(());
+            }
+            self.export_handle_cache.lock().unwrap().remove(ino);
+            if self.conf.metrics_enabled {
+                FuseMetrics::with(|m| m.record_export_resolve(EXPORT_RESOLVE_STALE));
+            }
+        }
+
+        if self.conf.metrics_enabled {
+            FuseMetrics::with(|m| {
+                m.record_export_resolve(EXPORT_RESOLVE_MISS);
+                m.record_export_resolve_rpc();
+            });
+        }
+        let chain = self
+            .export_resolver
+            .resolve(ino as i64, scope.id, &scope.path)
+            .await?;
+        if chain.first().map(|s| s.id) != Some(scope.id)
+            || chain.last().map(|s| s.id) != Some(ino as i64)
+        {
+            return err_fuse!(
+                libc::EIO,
+                "export resolver answered for another node than {}",
+                ino
+            );
+        }
+
+        self.export_handle_cache
+            .lock()
+            .unwrap()
+            .put(ino, &chain, now);
+        self.dir_write().graft_export_chain(&chain)?;
+        self.sync_legacy_gauges();
+        Ok(())
+    }
+
+    /// Whether a cached chain would place its nodes only where the dcache agrees:
+    /// the name is free, or it already names that node. A name held by another
+    /// inode means the namespace moved under the chain, so the cache must not be
+    /// used.
+    fn cached_chain_places_nothing_else(&self, chain: &[FileStatus]) -> bool {
+        if chain.len() < 2 {
+            return false;
+        }
+        let dir = self.dir_read();
+        chain.windows(2).all(|pair| {
+            let (parent, child) = (&pair[0], &pair[1]);
+            match dir.get_inode(parent.id as u64, Some(&child.name)) {
+                Some(occupant) => occupant.ino == child.id as u64,
+                None => true,
+            }
+        })
+    }
+
+    /// Answer a stat for `ino` by proving it through the export resolver instead
+    /// of its cached path (#782).
+    ///
+    /// Used when the dcache path disagrees with the inode: in the export profile
+    /// a rename by another client is normal and must not fail the handle. The
+    /// graft installs the live ancestry, so the status returned is the one the
+    /// master just proved, under its current path.
+    async fn export_status_by_id(&self, ino: u64) -> FuseResult<FileStatus> {
+        self.reexport_export_node(ino).await?;
+        let dir = self.dir_read();
+        Ok(dir.get_inode_check(ino, None)?.status.clone())
+    }
+
+    /// Whether a backend stat error means "prove this inode by id".
+    ///
+    /// An export handle names the inode, not the path: when another client moves
+    /// a file to a name nobody else holds, the cached path stops existing and the
+    /// backend answers `NotFound` while the file is still live. The stat falls
+    /// through to the resolver instead of reporting `ENOENT`. A rename-over needs
+    /// no fall-through — the path exists and names another inode, which the
+    /// identity check in each stat path already catches.
+    ///
+    /// `NameTooLong` falls through as well. The master reports it for a missing
+    /// path over the namespace limit (a name that could never have been
+    /// created) before it reports `ENOENT`, but the limit describes the path,
+    /// not the inode the handle names, so the resolver can still answer.
+    ///
+    /// The mount root is excluded: a missing export root is a real error, not a
+    /// moved handle.
+    fn export_stat_falls_through(&self, ino: u64, err: &FsError) -> bool {
+        self.conf.export_mode
+            && ino != FUSE_ROOT_ID
+            && matches!(err, FsError::FileNotFound(_) | FsError::NameTooLong(_))
+    }
+
+    /// Test seam: make every backend stat fail with what `seam` returns.
+    ///
+    /// The export fallback only fires on a real `NotFound` from the master, which
+    /// a unit test cannot produce: `NodeState` holds a concrete
+    /// `UnifiedFileSystem` and the tests run without a master. With this seam
+    /// `fs_stat` and `fs_stat_guarded` can be driven down the missing-path branch,
+    /// so removing either fall-through fails a test.
+    #[cfg(test)]
+    pub(crate) fn with_stat_error_seam(mut self, seam: StatErrorSeam) -> Self {
+        self.stat_error_seam = Some(seam);
+        self
+    }
+
+    /// The backend stat shared by the two export stat paths.
+    async fn backend_status(&self, path: &Path) -> FsResult<FileStatus> {
+        #[cfg(test)]
+        if let Some(seam) = &self.stat_error_seam {
+            return Err(seam(path));
+        }
+        self.fs.get_status(path).await
+    }
+
+    /// The directory whose search permission governs reaching `ino` by name:
+    /// its parent, or the mount root itself.
+    pub fn export_search_dir(&self, ino: u64) -> FuseResult<u64> {
+        let dir = self.dir_read();
+        let inode = dir.get_inode_check(ino, None)?;
+        Ok(if inode.is_root() { ino } else { inode.parent })
+    }
+
     pub async fn fs_lookup(&self, ino: u64, name: &str) -> FuseResult<fuse_attr> {
         let (ino, cow_name, root_status) = if name == FUSE_CURRENT_DIR || name == FUSE_PARENT_DIR {
-            let dot = self.resolve_dot(ino, name)?;
+            let first = self.resolve_dot(ino, name);
+            let dot = match first {
+                Err(e) if self.conf.export_mode && e.errno == libc::ENOENT => {
+                    self.ensure_export_node(ino).await?;
+                    self.resolve_dot(ino, name)?
+                }
+                other => other?,
+            };
             (dot.ino, dot.name, dot.root_status)
         } else {
             (ino, Cow::Borrowed(name), None)
@@ -1348,7 +1733,26 @@ impl NodeState {
             StatProbe::Hit(status) => return Ok(status),
             StatProbe::Miss { path, snapshot } => (path, snapshot),
         };
-        let mut status = self.fs.get_status(&path).await?;
+        let mut status = match self.backend_status(&path).await {
+            Ok(status) => status,
+            Err(e) if self.export_stat_falls_through(ino, &e) => {
+                return self.export_status_by_id(ino).await;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if ino == FUSE_ROOT_ID && name.is_none() {
+            self.pin_export_root(&status)?;
+        }
+        if self.conf.export_mode
+            && snapshot
+                .child
+                .is_some_and(|id| id != FUSE_ROOT_ID && status.id != id as i64)
+        {
+            // The cached path no longer names this inode — another client renamed
+            // it, which is the case an export handle has to survive. Prove the
+            // inode by id and answer from the chain the master returns.
+            return self.export_status_by_id(ino).await;
+        }
         self.apply_time_floor(ino, name, &mut status);
 
         self.cache_resolved_status(ino, name, &status, snapshot);
@@ -1371,17 +1775,28 @@ impl NodeState {
         if let Some(status) = self.unlinked_status(ino) {
             return Ok(status);
         }
-        let mut status = match self.fs.get_status(&path).await {
+        let mut status = match self.backend_status(&path).await {
             Ok(status) => status,
             Err(e) => {
                 if let Some(status) = self.unlinked_status(ino) {
                     return Ok(status);
+                }
+                // Same case as `fs_stat`: in export mode a moved name must not
+                // turn a live handle into ENOENT.
+                if self.export_stat_falls_through(ino, &e) {
+                    return self.export_status_by_id(ino).await;
                 }
                 return Err(e.into());
             }
         };
         if let Some(status) = self.unlinked_status(ino) {
             return Ok(status);
+        }
+        if ino == FUSE_ROOT_ID {
+            self.pin_export_root(&status)?;
+        }
+        if self.conf.export_mode && ino != FUSE_ROOT_ID && status.id != ino as i64 {
+            return self.export_status_by_id(ino).await;
         }
         self.apply_time_floor(ino, None, &mut status);
         // No-op for non-root inodes; the root refresh is required because
@@ -1617,7 +2032,14 @@ impl NodeState {
         }
 
         writer.write_all(STATE_FILE_MAGIC)?;
-        writer.write_len(STATE_FILE_VERSION)?;
+        // Version 3 identifies read-only export snapshots. Version 2 could
+        // contain writers, so it cannot be restored into the read-only profile.
+        let version = if self.conf.export_mode {
+            READONLY_EXPORT_STATE_VERSION
+        } else {
+            STATE_FILE_VERSION
+        };
+        writer.write_len(version)?;
 
         {
             let stage = StateStageTimer::start(metrics_enabled, true, STATE_STAGE_NODE_MAP);
@@ -1763,10 +2185,15 @@ impl NodeState {
         }
 
         let version: u64 = reader.read_len()?;
-        if version != STATE_FILE_VERSION {
+        let expected_version = if self.conf.export_mode {
+            READONLY_EXPORT_STATE_VERSION
+        } else {
+            STATE_FILE_VERSION
+        };
+        if version != expected_version {
             return err_box!(
                 "unsupported version: expected {}, got {}",
-                STATE_FILE_VERSION,
+                expected_version,
                 version
             );
         }
@@ -1862,8 +2289,91 @@ impl NodeState {
 }
 
 #[cfg(test)]
+pub(crate) mod export_test_support {
+    use super::NodeState;
+    use curvine_client::unified::UnifiedFileSystem;
+    use curvine_error::FsResult;
+    use curvine_model::FileStatus;
+    use std::sync::Arc;
+
+    pub(crate) fn export_dir(name: &str, id: i64) -> FileStatus {
+        let mut status = FileStatus::with_name(id, name.to_string(), true);
+        status.mode = 0o755;
+        status
+    }
+
+    pub(crate) fn export_file(name: &str, id: i64) -> FileStatus {
+        let mut status = FileStatus::with_name(id, name.to_string(), false);
+        status.mode = 0o644;
+        status
+    }
+
+    /// Export root 10 (the mount root) holds `a/b/leaf.bin`.
+    pub(crate) fn export_chain() -> Vec<FileStatus> {
+        vec![
+            export_dir("export", 10),
+            export_dir("a", 20),
+            export_dir("b", 30),
+            export_file("leaf.bin", 40),
+        ]
+    }
+
+    /// Answers every `ResolveInode` with a canned reply and records the asks.
+    pub(crate) struct CannedResolver {
+        reply: Box<dyn Fn() -> FsResult<Vec<FileStatus>> + Send + Sync>,
+        asked: std::sync::Mutex<Vec<(i64, i64, String)>>,
+    }
+
+    impl CannedResolver {
+        pub(crate) fn new(
+            reply: impl Fn() -> FsResult<Vec<FileStatus>> + Send + Sync + 'static,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                reply: Box::new(reply),
+                asked: Default::default(),
+            })
+        }
+
+        pub(crate) fn asked(&self) -> Vec<(i64, i64, String)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl super::ExportResolver for CannedResolver {
+        fn resolve<'a>(
+            &'a self,
+            inode_id: i64,
+            scope_id: i64,
+            scope_path: &'a str,
+        ) -> super::ChainFuture<'a> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((inode_id, scope_id, scope_path.to_owned()));
+            let reply = (self.reply)();
+            Box::pin(async move { reply })
+        }
+    }
+
+    pub(crate) fn export_state_for(
+        fs: UnifiedFileSystem,
+        reply: impl Fn() -> FsResult<Vec<FileStatus>> + Send + Sync + 'static,
+    ) -> (NodeState, Arc<CannedResolver>) {
+        let resolver = CannedResolver::new(reply);
+        let state = NodeState::new(fs)
+            .unwrap()
+            .with_export_resolver(resolver.clone())
+            .with_export_scope(10, "/");
+        (state, resolver)
+    }
+}
+
+#[cfg(test)]
 mod test {
     use crate::fs::state::file_handle::FileHandle;
+    use crate::fs::state::node_state::export_test_support::{
+        export_chain, export_dir, export_file, export_state_for, CannedResolver,
+    };
     use crate::fs::state::node_state::ProbeSnapshot;
     use crate::fs::state::{DirHandle, NodeState};
     #[cfg(target_os = "linux")]
@@ -1878,7 +2388,7 @@ mod test {
     #[cfg(target_os = "linux")]
     use curvine_client::unified::UnifiedWriter;
     use curvine_config::ClusterConf;
-    use curvine_error::FsError;
+    use curvine_error::{FsError, FsResult};
     #[cfg(target_os = "linux")]
     use curvine_fs_api::local::LocalWriter;
     #[cfg(target_os = "linux")]
@@ -3324,6 +3834,853 @@ mod test {
         state.clear().unwrap();
         assert!(state.get_path(ino).is_err(), "ancestor must be evicted");
         (ino, status)
+    }
+
+    /// Same eviction as [`cached_then_forgotten_file`], for a directory handle.
+    /// The kernel reconnects a directory with `LOOKUP(nodeid, "..")`, so the
+    /// directory case is the `..` twin of the file case.
+    fn cached_then_forgotten_dir(state: &NodeState, name: &str, id: i64) -> u64 {
+        let mut status = FileStatus::with_name(id, name.to_string(), true);
+        status.path = format!("/{}", name);
+        let ino = {
+            let mut tree = state.dir_write();
+            let ino = tree.lookup(FUSE_ROOT_ID, name, status, true).unwrap().ino;
+            tree.forget(ino, 1).unwrap();
+            tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+            ino
+        };
+        state.clear().unwrap();
+        assert!(state.get_path(ino).is_err(), "ancestor must be evicted");
+        ino
+    }
+
+    /// Export-relevant cache settings: the meta-cache gates `.` lookups and the
+    /// metrics singleton is irrelevant here.
+    fn export_meta_cache_conf() -> ClusterConf {
+        let mut conf = ClusterConf::default();
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        conf
+    }
+
+    fn export_mode_conf() -> ClusterConf {
+        let mut conf = ClusterConf::default();
+        conf.fuse.export_mode = true;
+        conf.fuse.enable_meta_cache = Some(true);
+        conf.fuse.metrics_enabled = false;
+        conf
+    }
+
+    /// The export profile names a node by its backend inode id, so the nodeid a
+    /// file handle carries is the id the master allocates.
+    #[test]
+    fn export_mode_names_nodes_by_backend_id() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "a.log",
+                    FileStatus::with_name(5000, "a.log".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino
+            };
+            assert_eq!(ino, 5000);
+        });
+    }
+
+    #[test]
+    fn export_mode_rejects_writer_before_backend_open() {
+        use curvine_model::{CreateFileOptsBuilder, OpenFlags};
+
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            let path = Path::from_str("/data/file").unwrap();
+            let opts = CreateFileOptsBuilder::with_conf(state.client_conf()).build();
+            let error = match state
+                .new_handle(Some(42), &path, OpenFlags::new(libc::O_WRONLY as u32), opts)
+                .await
+            {
+                Ok(_) => panic!("export mode accepted a writer"),
+                Err(error) => error,
+            };
+            assert_eq!(error.errno(), libc::EROFS);
+            assert!(state.find_writer(42).await.is_none());
+        });
+    }
+
+    /// A node id the daemon invents would name whatever file holds it after the
+    /// next eviction or restart, and the kernel cannot tell the reuse apart
+    /// (generations are always zero here). Export mode must refuse, while the
+    /// default profile keeps the fallback it has always had.
+    #[test]
+    fn export_mode_refuses_to_invent_a_node_id() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "a.log",
+                    FileStatus::with_name(5000, "a.log".to_string(), false),
+                    true,
+                )
+                .unwrap();
+            }
+
+            // 0 is not a backend inode id, and 5000 is already this tree's own
+            // node: neither may be papered over with a synthetic id.
+            for cv_id in [0, 5000] {
+                let err = state.dir_read().next_id(cv_id).unwrap_err();
+                assert_eq!(err.errno(), libc::EIO, "cv_id {cv_id}");
+            }
+
+            // Default profile: the same call still falls back to a local id.
+            let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
+            let plain_fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+            let plain = NodeState::new(plain_fs).unwrap();
+            {
+                let mut tree = plain.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "a.log",
+                    FileStatus::with_name(5000, "a.log".to_string(), false),
+                    true,
+                )
+                .unwrap();
+            }
+            let synthetic = plain.dir_read().next_id(5000).unwrap();
+            assert_ne!(synthetic, 5000, "the default profile keeps its fallback");
+        });
+    }
+
+    /// Namespace churn: drop the entry, re-add it, restart from a snapshot. The
+    /// node id is the backend id every time, so no id is ever handed to a second
+    /// file and a handle minted before the eviction still names the same inode.
+    #[test]
+    fn export_mode_node_ids_survive_eviction_and_restart() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            for round in 0..3 {
+                {
+                    let mut tree = state.dir_write();
+                    let ino = tree
+                        .lookup(
+                            FUSE_ROOT_ID,
+                            "churn.log",
+                            FileStatus::with_name(5100, "churn.log".to_string(), false),
+                            true,
+                        )
+                        .unwrap()
+                        .ino;
+                    assert_eq!(ino, 5100, "round {round}");
+                    // Kernel FORGET, then the entry ages out entirely.
+                    tree.forget(ino, 1).unwrap();
+                    tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+                }
+                let stats = state.clear().unwrap();
+                assert!(stats.evicted >= 1, "round {round}: entry must age out");
+            }
+
+            let state_path = Utils::temp_file();
+            let _ = std::fs::remove_file(&state_path);
+            {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "kept.log",
+                    FileStatus::with_name(5200, "kept.log".to_string(), false),
+                    true,
+                )
+                .unwrap();
+            }
+            let mut writer = StateWriter::new(&state_path).unwrap();
+            state.persist(&mut writer).await.unwrap();
+            writer.flush().unwrap();
+            drop(writer);
+
+            let restored_fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let restored = NodeState::new(restored_fs).unwrap();
+            let mut reader = StateReader::new(&state_path).unwrap();
+            restored.restore(&mut reader).await.unwrap();
+
+            // Same backend inode, same node id, after a restart.
+            let ino = restored
+                .dir_read()
+                .get_inode(5200, None)
+                .map(|inode| inode.ino)
+                .unwrap();
+            assert_eq!(ino, 5200);
+            let _ = std::fs::remove_file(&state_path);
+        });
+    }
+
+    /// A snapshot written outside export mode carries ids the daemon invented.
+    /// Restoring it would put one backend inode under two node ids, so export
+    /// mode refuses to start rather than serve ambiguous handles.
+    #[test]
+    fn export_mode_refuses_to_restore_a_non_export_snapshot() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
+            let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            // Simulate a UFS open that re-stamps its status with the synthetic
+            // node id, making the old per-inode equality check appear valid.
+            let ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "legacy.log",
+                    FileStatus::with_name(0, "legacy.log".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino
+            };
+            let stamped = FileStatus::with_name(ino as i64, "legacy.log".to_string(), false);
+            state.update_status(ino, None, &stamped);
+            assert_eq!(state.master_id(ino), Some(ino as i64));
+
+            let state_path = Utils::temp_file();
+            let _ = std::fs::remove_file(&state_path);
+            let mut writer = StateWriter::new(&state_path).unwrap();
+            state.persist(&mut writer).await.unwrap();
+            writer.flush().unwrap();
+            drop(writer);
+
+            let export_fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let export_state = NodeState::new(export_fs).unwrap();
+            let mut reader = StateReader::new(&state_path).unwrap();
+            let err = export_state.restore(&mut reader).await.unwrap_err();
+            assert_eq!(err.errno(), libc::EIO);
+            let _ = std::fs::remove_file(&state_path);
+        });
+    }
+
+    #[test]
+    fn export_mode_rejects_snapshot_that_may_contain_writers() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            let state_path = Utils::temp_file();
+            let _ = std::fs::remove_file(&state_path);
+            let mut writer = StateWriter::new(&state_path).unwrap();
+            writer.write_all(crate::STATE_FILE_MAGIC).unwrap();
+            writer.write_len(2).unwrap();
+            writer.flush().unwrap();
+            drop(writer);
+            let mut reader = StateReader::new(&state_path).unwrap();
+            assert!(state.restore(&mut reader).await.is_err());
+            let _ = std::fs::remove_file(&state_path);
+        });
+    }
+
+    /// The baseline the recovery cases are compared against: a live inode still
+    /// has its dcache entry, so `.` resolves without any reconstruction.
+    #[test]
+    fn export_dot_lookup_of_a_live_file_returns_the_same_inode() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_meta_cache_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut status = FileStatus::with_name(420, "live.log".to_string(), false);
+                status.path = "/live.log".to_string();
+                let mut tree = state.dir_write();
+                tree.lookup(FUSE_ROOT_ID, "live.log", status, true)
+                    .unwrap()
+                    .ino
+            };
+
+            let attr = state.fs_lookup(ino, crate::FUSE_CURRENT_DIR).await.unwrap();
+            assert_eq!(attr.ino, ino);
+        });
+    }
+
+    /// Outside the export profile nothing recovers a node the daemon has
+    /// forgotten: `.` reports ENOENT, as it did before #782. The export profile
+    /// rehydrates it instead (see the `export_rehydrates_*` cases).
+    #[test]
+    fn default_mode_dot_lookup_of_a_forgotten_inode_returns_enoent() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_meta_cache_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            let (ino, _) = cached_then_forgotten_file(&state, "forgotten", 421);
+
+            let error = state
+                .fs_lookup(ino, crate::FUSE_CURRENT_DIR)
+                .await
+                .unwrap_err();
+            assert_eq!(error.errno(), libc::ENOENT);
+        });
+    }
+
+    /// The idle-TTL route into the same state: the kernel never sent FORGET, the
+    /// dcache simply aged the entry out.
+    #[test]
+    fn default_mode_dot_lookup_of_a_ttl_evicted_inode_returns_enoent() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_meta_cache_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+
+            let ino = {
+                let mut status = FileStatus::with_name(422, "idle.log".to_string(), false);
+                status.path = "/idle.log".to_string();
+                let mut tree = state.dir_write();
+                // No lookup reference: only the TTL decides this entry's fate.
+                let ino = tree
+                    .lookup(FUSE_ROOT_ID, "idle.log", status, false)
+                    .unwrap()
+                    .ino;
+                tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+                ino
+            };
+            let stats = state.clear().unwrap();
+            assert_eq!(stats.evicted, 1, "the idle entry must age out");
+
+            let error = state
+                .fs_lookup(ino, crate::FUSE_CURRENT_DIR)
+                .await
+                .unwrap_err();
+            assert_eq!(error.errno(), libc::ENOENT);
+        });
+    }
+
+    /// Directory reconnection uses `..`, and it starts from the cached inode the
+    /// same way `.` does, so a forgotten directory is unreachable too.
+    #[test]
+    fn default_mode_dotdot_lookup_of_a_forgotten_directory_returns_enoent() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_meta_cache_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            let ino = cached_then_forgotten_dir(&state, "gone", 423);
+
+            let error = state
+                .fs_lookup(ino, crate::FUSE_PARENT_DIR)
+                .await
+                .unwrap_err();
+            assert_eq!(error.errno(), libc::ENOENT);
+        });
+    }
+
+    fn export_state(
+        rt: &Arc<AsyncRuntime>,
+        reply: impl Fn() -> FsResult<Vec<FileStatus>> + Send + Sync + 'static,
+    ) -> (NodeState, Arc<CannedResolver>) {
+        let fs = UnifiedFileSystem::with_rt(export_mode_conf(), rt.clone()).unwrap();
+        export_state_for(fs, reply)
+    }
+
+    fn n_lookup(state: &NodeState, ino: u64) -> u64 {
+        state.dir_read().get_inode(ino, None).unwrap().n_lookup()
+    }
+
+    /// A handle for a file the daemon has never seen (or has long forgotten)
+    /// decodes with `LOOKUP(nodeid, ".")`; the master proves the live ancestry
+    /// and the lookup then answers like any other (#782).
+    #[test]
+    fn export_rehydrates_a_cold_file_on_dot_lookup() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_state(&rt, || Ok(export_chain()));
+
+            let attr = state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+            assert_eq!(attr.ino, 40);
+            assert_eq!(resolver.asked(), vec![(40, 10, "/".to_string())]);
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/leaf.bin");
+            // Only the node handed to the kernel carries a lookup reference.
+            assert_eq!(n_lookup(&state, 40), 1);
+            assert_eq!(n_lookup(&state, 30), 0);
+            assert_eq!(n_lookup(&state, 20), 0);
+        });
+    }
+
+    #[test]
+    fn export_rehydrates_a_cold_directory_on_dotdot_lookup() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_state(&rt, || Ok(export_chain()[..3].to_vec()));
+
+            let attr = state.fs_lookup(30, crate::FUSE_PARENT_DIR).await.unwrap();
+            assert_eq!(attr.ino, 20);
+            assert_eq!(resolver.asked(), vec![(30, 10, "/".to_string())]);
+            assert_eq!(n_lookup(&state, 20), 1);
+            assert_eq!(n_lookup(&state, 30), 0);
+        });
+    }
+
+    #[test]
+    fn export_dotdot_of_a_top_level_directory_is_the_mount_root() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, _) = export_state(&rt, || Ok(export_chain()[..2].to_vec()));
+            let attr = state.fs_lookup(20, crate::FUSE_PARENT_DIR).await.unwrap();
+            assert_eq!(attr.ino, FUSE_ROOT_ID);
+        });
+    }
+
+    #[test]
+    fn export_does_not_ask_the_master_for_a_cached_node() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_state(&rt, || Ok(export_chain()));
+            state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+            state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+
+            assert_eq!(resolver.asked().len(), 1);
+            assert_eq!(n_lookup(&state, 40), 2);
+        });
+    }
+
+    /// Drop the grafted ancestry the way idle TTL eviction does, so the next
+    /// lookup has to answer for a cold nodeid again.
+    #[cfg(test)]
+    fn evict_export_ancestry(state: &NodeState, inos: &[u64]) {
+        let last = inos[inos.len() - 1];
+        let refs = {
+            let dir = state.dir_read();
+            dir.get_inode(last, None).map(|inode| inode.n_lookup())
+        };
+        if let Some(refs) = refs.filter(|refs| *refs > 0) {
+            state.forget(last, refs).unwrap();
+        }
+        {
+            let mut tree = state.dir_write();
+            for ino in inos {
+                if let Some(inode) = tree.get_inode_mut(*ino, None) {
+                    inode.last_access = 0;
+                }
+            }
+        }
+        for _ in 0..3 {
+            state.clear().unwrap();
+        }
+    }
+
+    /// `nfsd` decodes a handle per RPC, so the same cold nodeid arrives again
+    /// within milliseconds. The bounded cache answers it without a second RPC.
+    #[test]
+    fn export_handle_cache_answers_a_repeat_cold_lookup_without_an_rpc() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_state(&rt, || Ok(export_chain()));
+            state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+            assert_eq!(resolver.asked().len(), 1);
+
+            evict_export_ancestry(&state, &[20, 30, 40]);
+            assert!(
+                state.dir_read().get_inode(40, None).is_none(),
+                "the node must be cold before the cache can answer"
+            );
+
+            state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+            assert_eq!(resolver.asked().len(), 1, "the resolution cache answered");
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/leaf.bin");
+        });
+    }
+
+    /// A stat whose cached path no longer names the inode (another client
+    /// renamed it) proves the inode by id instead of failing, and the graft
+    /// moves the node to the name the master returns.
+    #[test]
+    fn export_status_by_id_reexports_a_node_whose_path_moved() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = moved.clone();
+            let (state, resolver) = export_state(&rt, move || {
+                let mut chain = export_chain();
+                if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    chain[3] = export_file("renamed.bin", 40);
+                }
+                Ok(chain)
+            });
+
+            state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/leaf.bin");
+            assert_eq!(resolver.asked().len(), 1);
+
+            moved.store(true, std::sync::atomic::Ordering::SeqCst);
+            let status = state.export_status_by_id(40).await.unwrap();
+            assert_eq!(status.id, 40);
+            assert_eq!(resolver.asked().len(), 2, "the mismatch is resolved by id");
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
+        });
+    }
+
+    /// The fall-through itself, not just the predicate: the backend rejects the
+    /// stale path with `FileNotFound` the way a master would, and the stat has to
+    /// answer from the chain the resolver returns. Deleting either call site
+    /// fails one of these tests.
+    ///
+    /// The stale path is seeded through the dcache rather than through
+    /// `fs_lookup`, so nothing here reaches a master that does not exist.
+    fn export_stat_seam_state(rt: &Arc<AsyncRuntime>) -> (NodeState, Arc<CannedResolver>) {
+        export_stat_seam_state_with(rt, |_path: &Path| FsError::file_not_found("/a/b/leaf.bin"))
+    }
+
+    fn export_stat_seam_state_with<F>(
+        rt: &Arc<AsyncRuntime>,
+        err: F,
+    ) -> (NodeState, Arc<CannedResolver>)
+    where
+        F: Fn(&Path) -> FsError + Send + Sync + 'static,
+    {
+        let mut conf = export_mode_conf();
+        // The cached path has to be read again for the missing-path branch. The
+        // window is zeroed rather than the cache disabled, because a disabled
+        // cache sends the lookup itself to the backend.
+        conf.fuse.meta_cache_timeout = Some(DurationUnit::new(0));
+        let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+        let (state, resolver) = export_state_for(fs, || {
+            let mut chain = export_chain();
+            chain[3] = export_file("renamed.bin", 40);
+            Ok(chain)
+        });
+        let state = state.with_stat_error_seam(Arc::new(err));
+        state
+            .dir_write()
+            .graft_export_chain(&export_chain())
+            .unwrap();
+        assert_eq!(state.get_path(40).unwrap().path(), "/a/b/leaf.bin");
+        // A zero window still counts an entry stored this instant as fresh, so
+        // let it age past the window before the stat.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        (state, resolver)
+    }
+
+    #[test]
+    fn export_stat_guarded_proves_a_moved_inode_by_id() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_stat_seam_state(&rt);
+            let status = state.fs_stat_guarded(40).await.unwrap();
+            assert_eq!(status.id, 40);
+            assert_eq!(
+                resolver.asked().len(),
+                1,
+                "the missing name is proved by id"
+            );
+            // The graft is what renames the cached node, so the answer is
+            // observable through the dcache rather than the status payload.
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
+        });
+    }
+
+    #[test]
+    fn export_stat_proves_a_moved_inode_by_id() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_stat_seam_state(&rt);
+            let status = state.fs_stat(40, None).await.unwrap();
+            assert_eq!(status.id, 40);
+            assert_eq!(
+                resolver.asked().len(),
+                1,
+                "the missing name is proved by id"
+            );
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
+        });
+    }
+
+    /// The master now reports `NameTooLong` for a missing path over the
+    /// namespace limit before it reports `ENOENT`, and that limit is about the
+    /// name, not the live inode the handle names.
+    #[test]
+    fn export_stat_proves_a_moved_inode_by_id_when_its_name_is_over_the_limit() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_stat_seam_state_with(&rt, |_path: &Path| {
+                FsError::name_too_long("/a/b/leaf.bin")
+            });
+            let status = state.fs_stat(40, None).await.unwrap();
+            assert_eq!(status.id, 40);
+            assert_eq!(
+                resolver.asked().len(),
+                1,
+                "the over-limit name is proved by id"
+            );
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
+        });
+    }
+
+    /// A move to a free name leaves the cached path dead while the inode is still
+    /// live, so an export stat proves the inode by id instead of reporting
+    /// ENOENT. A missing name over the namespace limit is the same case dressed
+    /// in a different error: the master says `NameTooLong`, but the handle still
+    /// names a live inode. Everything else still surfaces: another error kind,
+    /// the mount root (a missing export root is a real error), and a mount
+    /// outside the profile.
+    #[test]
+    fn export_stat_falls_through_only_for_a_missing_name() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, _) = export_state(&rt, || Ok(export_chain()));
+            let missing = FsError::file_not_found("/a/b/leaf.bin");
+
+            assert!(state.export_stat_falls_through(40, &missing));
+            assert!(
+                state.export_stat_falls_through(40, &FsError::name_too_long("/a/b/leaf.bin")),
+                "an over-limit name says nothing about the live inode"
+            );
+            assert!(
+                !state.export_stat_falls_through(FUSE_ROOT_ID, &missing),
+                "a missing export root is a real error"
+            );
+            assert!(
+                !state.export_stat_falls_through(40, &FsError::invalid_argument("boom")),
+                "only a missing name means the inode moved"
+            );
+
+            let plain = NodeState::new(
+                UnifiedFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                !plain.export_stat_falls_through(40, &missing),
+                "no fall-through outside the export profile"
+            );
+        });
+    }
+
+    /// The cache is not the source of truth: an entry older than its TTL costs
+    /// one RPC, exactly as if it had never been cached.
+    #[test]
+    fn export_handle_cache_expires_after_its_ttl() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_state(&rt, || Ok(export_chain()));
+            state
+                .export_handle_cache
+                .lock()
+                .unwrap()
+                .put(40, &export_chain(), 0);
+
+            state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+            assert_eq!(resolver.asked().len(), 1, "an expired entry asks again");
+        });
+    }
+
+    /// A cached chain may only be reused while the names it places agree with the
+    /// dcache; a name another inode took means the namespace moved.
+    #[test]
+    fn export_chain_guard_rejects_a_name_another_inode_holds() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, _) = export_state(&rt, || Ok(export_chain()));
+            state
+                .dir_write()
+                .graft_export_chain(&export_chain())
+                .unwrap();
+            assert!(state.cached_chain_places_nothing_else(&export_chain()));
+
+            let mut replacement = export_chain();
+            replacement[3] = export_file("leaf.bin", 41);
+            state.dir_write().graft_export_chain(&replacement).unwrap();
+            assert!(
+                !state.cached_chain_places_nothing_else(&export_chain()),
+                "a name held by another inode must invalidate the cached chain"
+            );
+        });
+    }
+
+    /// Bounded: the oldest chain leaves when the cache is full.
+    #[test]
+    fn export_handle_cache_is_bounded() {
+        let chain = export_chain();
+        let capacity = super::EXPORT_HANDLE_CACHE_CAPACITY as u64;
+        let mut cache = super::ExportHandleCache::default();
+        for id in 0..(capacity + 8) {
+            cache.put(1000 + id, &chain, 1);
+        }
+        assert_eq!(cache.entries.len(), capacity as usize);
+        assert!(cache.get(1000, 1).is_none(), "the oldest chain was evicted");
+        assert!(cache.get(1000 + capacity + 7, 1).is_some());
+    }
+
+    /// The kernel balances every lookup reply with a FORGET, so a recovered node
+    /// must leave the dcache again once the kernel lets go and the TTL passes.
+    #[test]
+    fn export_rehydrated_nodes_are_released_by_forget_and_ttl() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, _) = export_state(&rt, || Ok(export_chain()));
+            state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+            state.forget(40, 1).unwrap();
+            {
+                let mut tree = state.dir_write();
+                for ino in [20, 30, 40] {
+                    tree.get_inode_mut(ino, None).unwrap().last_access = 0;
+                }
+            }
+
+            // A directory leaves only after its children, one level per sweep.
+            for _ in 0..3 {
+                state.clear().unwrap();
+            }
+            assert_eq!(
+                state.dir_read().inode_lens(),
+                1,
+                "only the mount root remains"
+            );
+        });
+    }
+
+    #[test]
+    fn export_rehydration_replaces_a_stale_cached_dentry() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, _) = export_state(&rt, || Ok(export_chain()));
+            {
+                let mut tree = state.dir_write();
+                tree.lookup(FUSE_ROOT_ID, "a", export_dir("a", 99), true)
+                    .unwrap();
+            }
+
+            let attr = state.fs_lookup(40, crate::FUSE_CURRENT_DIR).await.unwrap();
+            assert_eq!(attr.ino, 40);
+            assert_eq!(
+                state.dir_read().get_ino(FUSE_ROOT_ID, Some("a")),
+                Some(20),
+                "the master's answer wins over the cached name"
+            );
+        });
+    }
+
+    #[test]
+    fn export_replaced_scope_is_stale() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, _) =
+                export_state(&rt, || Err(FsError::file_expired("export root replaced")));
+
+            let error = state
+                .fs_lookup(40, crate::FUSE_CURRENT_DIR)
+                .await
+                .unwrap_err();
+            assert_eq!(error.errno(), libc::ESTALE);
+            assert!(state.dir_read().get_inode(20, None).is_none());
+        });
+    }
+
+    #[test]
+    fn export_refuses_a_chain_for_another_node_or_scope() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let mut other_root = export_chain();
+            other_root[0] = export_dir("export", 11);
+            let mut other_leaf = export_chain();
+            other_leaf[3] = export_file("leaf.bin", 41);
+
+            for chain in [other_root, other_leaf, export_chain()[..3].to_vec(), vec![]] {
+                let (state, _) = export_state(&rt, move || Ok(chain.clone()));
+                let error = state
+                    .fs_lookup(40, crate::FUSE_CURRENT_DIR)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.errno(), libc::EIO);
+                assert_eq!(state.dir_read().inode_lens(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn export_refuses_ids_that_are_not_backend_inodes() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_state(&rt, || Ok(export_chain()));
+            for ino in [10, crate::FUSE_UNKNOWN_INO, u64::MAX, 0] {
+                let error = state
+                    .fs_lookup(ino, crate::FUSE_CURRENT_DIR)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.errno(), libc::ESTALE, "ino {ino}");
+            }
+            assert!(resolver.asked().is_empty());
+        });
+    }
+
+    /// A backend that cannot answer right now is not proof the handle is dead:
+    /// the error reaches the caller untouched, and nothing is cached.
+    #[test]
+    fn export_resolver_failures_leave_the_tree_untouched() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, _) = export_state(&rt, || Err(FsError::not_leader("no leader")));
+
+            let error = state
+                .fs_lookup(40, crate::FUSE_CURRENT_DIR)
+                .await
+                .unwrap_err();
+            assert_ne!(error.errno(), libc::ENOENT);
+            assert_ne!(error.errno(), libc::ESTALE);
+            assert_eq!(state.dir_read().inode_lens(), 1);
+        });
+    }
+
+    #[test]
+    fn export_root_replacement_is_detected_on_the_next_root_status() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, _) = export_state(&rt, || Ok(export_chain()));
+            state.pin_export_root(&export_dir("export", 10)).unwrap();
+
+            let error = state
+                .pin_export_root(&export_dir("export", 11))
+                .unwrap_err();
+            assert_eq!(error.errno(), libc::ESTALE);
+        });
+    }
+
+    /// A node id that cannot be a backend inode id is never sent to the master
+    /// as one: the open fails with the stale verdict before any RPC.
+    #[test]
+    fn export_reader_open_refuses_a_node_that_is_not_a_backend_inode() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, _) = export_state(&rt, || Ok(export_chain()));
+            let path = Path::from_str("/a/b/leaf.bin").unwrap();
+
+            let error = match state.new_reader_for(Some(u64::MAX), &path).await {
+                Ok(_) => panic!("opened a reader for a node that is not a backend inode"),
+                Err(error) => error,
+            };
+            assert_eq!(error.errno(), libc::ESTALE);
+        });
+    }
+
+    #[test]
+    fn default_mode_never_pins_a_scope_or_asks_the_master() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let fs = UnifiedFileSystem::with_rt(export_meta_cache_conf(), rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            state.pin_export_root(&export_dir("export", 10)).unwrap();
+            state.pin_export_root(&export_dir("export", 11)).unwrap();
+            state.ensure_export_node(40).await.unwrap();
+            assert_eq!(state.dir_read().inode_lens(), 1);
+        });
     }
 
     #[test]
