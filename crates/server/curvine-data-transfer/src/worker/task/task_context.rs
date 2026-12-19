@@ -128,9 +128,7 @@ impl TaskContext {
             || (current.is_finish() && current != progress.state)
             || progress.update_time < lock.progress.update_time
         {
-            return Err(FsError::common(
-                "cannot publish a result for stale task progress",
-            ));
+            return Err(FsError::common("cannot publish stale task progress"));
         }
         Ok(())
     }
