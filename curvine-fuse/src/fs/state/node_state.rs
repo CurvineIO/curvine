@@ -1549,10 +1549,17 @@ impl NodeState {
     /// no fall-through — the path exists and names another inode, which the
     /// identity check in each stat path already catches.
     ///
+    /// `NameTooLong` falls through as well. The master reports it for a missing
+    /// path over the namespace limit (a name that could never have been
+    /// created) before it reports `ENOENT`, but the limit describes the path,
+    /// not the inode the handle names, so the resolver can still answer.
+    ///
     /// The mount root is excluded: a missing export root is a real error, not a
     /// moved handle.
     fn export_stat_falls_through(&self, ino: u64, err: &FsError) -> bool {
-        self.conf.export_mode && ino != FUSE_ROOT_ID && matches!(err, FsError::FileNotFound(_))
+        self.conf.export_mode
+            && ino != FUSE_ROOT_ID
+            && matches!(err, FsError::FileNotFound(_) | FsError::NameTooLong(_))
     }
 
     /// Test seam: make every backend stat fail with what `seam` returns.
@@ -4330,6 +4337,16 @@ mod test {
     /// The stale path is seeded through the dcache rather than through
     /// `fs_lookup`, so nothing here reaches a master that does not exist.
     fn export_stat_seam_state(rt: &Arc<AsyncRuntime>) -> (NodeState, Arc<CannedResolver>) {
+        export_stat_seam_state_with(rt, |_path: &Path| FsError::file_not_found("/a/b/leaf.bin"))
+    }
+
+    fn export_stat_seam_state_with<F>(
+        rt: &Arc<AsyncRuntime>,
+        err: F,
+    ) -> (NodeState, Arc<CannedResolver>)
+    where
+        F: Fn(&Path) -> FsError + Send + Sync + 'static,
+    {
         let mut conf = export_mode_conf();
         // The cached path has to be read again for the missing-path branch. The
         // window is zeroed rather than the cache disabled, because a disabled
@@ -4341,9 +4358,7 @@ mod test {
             chain[3] = export_file("renamed.bin", 40);
             Ok(chain)
         });
-        let state = state.with_stat_error_seam(Arc::new(|_path: &Path| {
-            FsError::file_not_found("/a/b/leaf.bin")
-        }));
+        let state = state.with_stat_error_seam(Arc::new(err));
         state
             .dir_write()
             .graft_export_chain(&export_chain())
@@ -4389,10 +4404,34 @@ mod test {
         });
     }
 
+    /// The master now reports `NameTooLong` for a missing path over the
+    /// namespace limit before it reports `ENOENT`, and that limit is about the
+    /// name, not the live inode the handle names.
+    #[test]
+    fn export_stat_proves_a_moved_inode_by_id_when_its_name_is_over_the_limit() {
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let (state, resolver) = export_stat_seam_state_with(&rt, |_path: &Path| {
+                FsError::name_too_long("/a/b/leaf.bin")
+            });
+            let status = state.fs_stat(40, None).await.unwrap();
+            assert_eq!(status.id, 40);
+            assert_eq!(
+                resolver.asked().len(),
+                1,
+                "the over-limit name is proved by id"
+            );
+            assert_eq!(state.get_path(40).unwrap().path(), "/a/b/renamed.bin");
+        });
+    }
+
     /// A move to a free name leaves the cached path dead while the inode is still
     /// live, so an export stat proves the inode by id instead of reporting
-    /// ENOENT. Everything else still surfaces: another error kind, the mount root
-    /// (a missing export root is a real error), and a mount outside the profile.
+    /// ENOENT. A missing name over the namespace limit is the same case dressed
+    /// in a different error: the master says `NameTooLong`, but the handle still
+    /// names a live inode. Everything else still surfaces: another error kind,
+    /// the mount root (a missing export root is a real error), and a mount
+    /// outside the profile.
     #[test]
     fn export_stat_falls_through_only_for_a_missing_name() {
         let rt = Arc::new(AsyncRuntime::single());
@@ -4401,6 +4440,10 @@ mod test {
             let missing = FsError::file_not_found("/a/b/leaf.bin");
 
             assert!(state.export_stat_falls_through(40, &missing));
+            assert!(
+                state.export_stat_falls_through(40, &FsError::name_too_long("/a/b/leaf.bin")),
+                "an over-limit name says nothing about the live inode"
+            );
             assert!(
                 !state.export_stat_falls_through(FUSE_ROOT_ID, &missing),
                 "a missing export root is a real error"
