@@ -98,6 +98,8 @@ pub enum RpcCode {
     EmptyTrash = 63,
     SubmitLoadHints = 65,
 
+    GetFilesystemCapacity = 64,
+
     CreateLeaderSnapshot = 70,
     BindMount = 71,
 
