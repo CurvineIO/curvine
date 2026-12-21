@@ -12,12 +12,13 @@ A [Container Storage Interface](https://github.com/container-storage-interface/s
 
 ### Mount modes
 
-The `MOUNT_MODE` environment variable of the node plugin chooses where `curvine-fuse` runs:
+The `MOUNT_MODE` environment variable chooses where `curvine-fuse` runs:
 
 | `MOUNT_MODE` | Where `curvine-fuse` runs | Code |
 | --- | --- | --- |
 | `standalone` (default) | In a separate mount pod per FUSE mount, created by the node plugin in its own namespace from `STANDALONE_IMAGE` with `STANDALONE_SERVICE_ACCOUNT`. Mount state is kept in a ConfigMap, and the pod restarts if its FUSE mount becomes unhealthy. | [`pkg/csi/node_standalone.go`](pkg/csi/node_standalone.go), [`pkg/csi/standalone_manager.go`](pkg/csi/standalone_manager.go) |
 | `embedded` | Inside the CSI node container (legacy) | [`pkg/csi/node.go`](pkg/csi/node.go) |
+| `none` | Nowhere; controller-only. Node mount state is not initialized, so the controller ServiceAccount needs no Secret access. Used by `deployment.yaml`. | [`pkg/csi/driver.go`](pkg/csi/driver.go) |
 
 ### Abandoned staging in standalone mode
 
@@ -112,7 +113,7 @@ kubectl apply -f curvine-csi/deploy/serviceaccount.yaml
 kubectl apply -f curvine-csi/deploy/clusterrole.yaml
 kubectl apply -f curvine-csi/deploy/clusterrolebinding.yaml
 kubectl apply -f curvine-csi/deploy/csidriver.yaml
-kubectl apply -f curvine-csi/deploy/deployment.yaml   # controller: CSI plugin, csi-provisioner, csi-attacher
+kubectl apply -f curvine-csi/deploy/deployment.yaml   # controller: CSI plugin, csi-provisioner, liveness-probe
 kubectl apply -f curvine-csi/deploy/daemonset.yaml    # node plugin, plus the ClusterRole and binding for mount pods
 ```
 
