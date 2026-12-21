@@ -495,7 +495,7 @@ impl Default for MasterConf {
             max_block_size: 100 * 1024 * 1024 * 1024,
             min_replication: 1,
             max_replication: 100,
-            max_path_len: 8000,
+            max_path_len: 4096,
             max_path_depth: 1000,
 
             retry_cache_enable: true,
