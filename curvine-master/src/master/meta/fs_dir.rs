@@ -1138,24 +1138,11 @@ impl FsDir {
         Ok(self.store.get_block_locations(block_id)?)
     }
 
-    /// Returns true only when `block_id` belongs to a live file inode, has an
-    /// authoritative client commit (`len > 0 && locs.is_none() && alloc_opts.is_none()`),
-    /// and its committed location set is non-empty and excludes `worker_id`.
-    pub(crate) fn is_committed_block_excluding_worker(
+    pub(crate) fn has_committed_locations_excluding_worker(
         &self,
         block_id: i64,
         worker_id: u32,
     ) -> FsResult<bool> {
-        let inode_id = InodeId::get_id(block_id);
-        let Some(File(file)) = self.store.get_inode(inode_id, None)? else {
-            return Ok(false);
-        };
-        let Some(meta) = file.blocks.iter().find(|block| block.id == block_id) else {
-            return Ok(false);
-        };
-        if meta.len == 0 || meta.locs.is_some() || meta.alloc_opts.is_some() {
-            return Ok(false);
-        }
         let locs = self.store.get_block_locations(block_id)?;
         Ok(!locs.is_empty() && !locs.iter().any(|loc| loc.worker_id == worker_id))
     }
@@ -1238,17 +1225,33 @@ impl FsDir {
     }
 
     pub(crate) fn block_inode_state(&self, block_id: i64) -> FsResult<BlockInodeState> {
+        Ok(self.block_inode_committed_status(block_id)?.0)
+    }
+
+    /// Resolves the inode state for `block_id` in a single inode read, and also
+    /// reports whether `block_id` has an authoritative client commit
+    /// (`len > 0 && locs.is_none() && alloc_opts.is_none()`).
+    pub(crate) fn block_inode_committed_status(
+        &self,
+        block_id: i64,
+    ) -> FsResult<(BlockInodeState, bool)> {
         let file_id = InodeId::get_id(block_id);
         let inode = self.store.get_inode(file_id, None)?;
         match inode {
-            None => Ok(BlockInodeState::Missing),
-            Some(v) => {
-                if v.is_file() {
-                    Ok(BlockInodeState::File)
-                } else {
-                    Ok(BlockInodeState::NotFile)
+            None => Ok((BlockInodeState::Missing, false)),
+            Some(v) => match v.as_file_ref() {
+                Ok(file) => {
+                    let committed = file
+                        .blocks
+                        .iter()
+                        .find(|block| block.id == block_id)
+                        .is_some_and(|meta| {
+                            meta.len > 0 && meta.locs.is_none() && meta.alloc_opts.is_none()
+                        });
+                    Ok((BlockInodeState::File, committed))
                 }
-            }
+                Err(_) => Ok((BlockInodeState::NotFile, false)),
+            },
         }
     }
 

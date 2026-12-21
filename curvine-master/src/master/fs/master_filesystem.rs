@@ -2699,14 +2699,18 @@ impl MasterFilesystem {
         fs_dir.restore_from_rocksdb()
     }
 
-    fn block_inode_state(&self, id: i64) -> FsResult<BlockInodeState> {
+    fn block_inode_committed_status(&self, id: i64) -> FsResult<(BlockInodeState, bool)> {
         let fs_dir = self.fs_dir.read();
-        fs_dir.block_inode_state(id)
+        fs_dir.block_inode_committed_status(id)
     }
 
-    fn is_orphaned_writing_replica(&self, block_id: i64, worker_id: u32) -> FsResult<bool> {
+    fn has_committed_locations_excluding_worker(
+        &self,
+        block_id: i64,
+        worker_id: u32,
+    ) -> FsResult<bool> {
         let fs_dir = self.fs_dir.read();
-        fs_dir.is_committed_block_excluding_worker(block_id, worker_id)
+        fs_dir.has_committed_locations_excluding_worker(block_id, worker_id)
     }
 
     fn follower_worker_state_enabled(&self) -> bool {
@@ -3146,6 +3150,13 @@ impl MasterFilesystem {
             return Ok(BlockReportResult::default());
         }
 
+        enum CheckedBlockState {
+            File,
+            Missing,
+            NotFile,
+            OrphanedWriting,
+        }
+
         //(Whether to increase, block id, block location)
         let mut checked = Vec::with_capacity(list.blocks.len());
         let mut delete_blocks = Vec::new();
@@ -3163,7 +3174,7 @@ impl MasterFilesystem {
                     // its delete until the extent is released.
                     let defer_writing_delete =
                         item.status == BlockReportStatus::Writing && !list.full_report;
-                    let state = match self.block_inode_state(item.id) {
+                    let (state, is_committed) = match self.block_inode_committed_status(item.id) {
                         Ok(v) => v,
                         // Store failure only (RocksDB read/decode); payload cannot cause it.
                         // Pre-existing: item skipped, report acks, worker never resends, so a
@@ -3181,21 +3192,28 @@ impl MasterFilesystem {
                                 .is_some_and(|h| h.is_active_target(item.id, list.worker_id));
                             if item.status == BlockReportStatus::Writing
                                 && list.full_report
+                                && is_committed
                                 && !is_replication_target
                             {
-                                match self.is_orphaned_writing_replica(item.id, list.worker_id) {
+                                match self.has_committed_locations_excluding_worker(
+                                    item.id,
+                                    list.worker_id,
+                                ) {
                                     Ok(true) => {
                                         delete_blocks.push(item.id);
-                                        checked.push((item, Some(BlockInodeState::Missing)));
+                                        checked
+                                            .push((item, Some(CheckedBlockState::OrphanedWriting)));
                                     }
-                                    Ok(false) => checked.push((item, Some(BlockInodeState::File))),
+                                    Ok(false) => {
+                                        checked.push((item, Some(CheckedBlockState::File)))
+                                    }
                                     Err(e) => {
                                         warn!("block_report {item:?}: {e}");
                                         continue;
                                     }
                                 }
                             } else {
-                                checked.push((item, Some(BlockInodeState::File)));
+                                checked.push((item, Some(CheckedBlockState::File)));
                             }
                         }
                         BlockInodeState::Missing if defer_writing_delete => {
@@ -3213,12 +3231,12 @@ impl MasterFilesystem {
                         BlockInodeState::Missing => {
                             missing_blocks += 1;
                             delete_blocks.push(item.id);
-                            checked.push((item, Some(BlockInodeState::Missing)));
+                            checked.push((item, Some(CheckedBlockState::Missing)));
                         }
                         BlockInodeState::NotFile => {
                             not_file_blocks += 1;
                             delete_blocks.push(item.id);
-                            checked.push((item, Some(BlockInodeState::NotFile)));
+                            checked.push((item, Some(CheckedBlockState::NotFile)));
                         }
                     }
                 }
@@ -3277,11 +3295,13 @@ impl MasterFilesystem {
                     // pending worker delete.
                     wm.release_quarantine(list.worker_id, item.id);
                     match state {
-                        BlockInodeState::File => {
+                        CheckedBlockState::File => {
                             wm.cancel_remove_block(list.worker_id, item.id);
                             batch.push((true, item.id, loc));
                         }
-                        BlockInodeState::Missing | BlockInodeState::NotFile => {
+                        CheckedBlockState::Missing
+                        | CheckedBlockState::NotFile
+                        | CheckedBlockState::OrphanedWriting => {
                             batch.push((false, item.id, loc));
                             wm.remove_block(list.worker_id, item.id);
                         }
@@ -3305,8 +3325,15 @@ impl MasterFilesystem {
                     };
 
                     match state {
-                        BlockInodeState::File => {}
-                        BlockInodeState::Missing | BlockInodeState::NotFile => {
+                        CheckedBlockState::File => {}
+                        CheckedBlockState::OrphanedWriting => {
+                            // Do not emit delete_location: the orphan check already
+                            // proved this worker is not in committed locations, so
+                            // emitting a location delete could only drop a location
+                            // added concurrently between classify and apply.
+                            wm.remove_block(list.worker_id, item.id);
+                        }
+                        CheckedBlockState::Missing | CheckedBlockState::NotFile => {
                             batch.push((false, item.id, loc));
                             wm.remove_block(list.worker_id, item.id);
                         }
@@ -3332,11 +3359,15 @@ impl MasterFilesystem {
                         }
                     };
                     batch.push((false, item.id, loc));
-                    let was_file = matches!(state, BlockInodeState::File);
+                    let was_file = matches!(state, CheckedBlockState::File);
                     let recheck = match (state, fs_dir_guard.as_ref()) {
-                        (BlockInodeState::File, Some(fs_dir)) => {
+                        (CheckedBlockState::File, Some(fs_dir)) => {
                             match fs_dir.block_inode_state(item.id) {
-                                Ok(v) => v,
+                                Ok(v) => match v {
+                                    BlockInodeState::File => CheckedBlockState::File,
+                                    BlockInodeState::Missing => CheckedBlockState::Missing,
+                                    BlockInodeState::NotFile => CheckedBlockState::NotFile,
+                                },
                                 Err(e) => {
                                     // Not reachable in-tree: only a RocksDB read/decode fault on the
                                     // master fails this lookup; no report payload can (an unknown id
@@ -3350,13 +3381,15 @@ impl MasterFilesystem {
                     };
                     match recheck {
                         // Not a location; repair once per marker.
-                        BlockInodeState::File => {
+                        CheckedBlockState::File => {
                             if wm.quarantine_block(list.worker_id, item.id) {
                                 quarantined_blocks.push(item.id);
                             }
                         }
                         // File gone: no marker, no repair; delete is parked by the worker.
-                        BlockInodeState::Missing | BlockInodeState::NotFile => {
+                        CheckedBlockState::Missing
+                        | CheckedBlockState::NotFile
+                        | CheckedBlockState::OrphanedWriting => {
                             wm.release_quarantine(list.worker_id, item.id);
                             wm.remove_block(list.worker_id, item.id);
                             // The classify loop above already queued the delete unless
@@ -10681,6 +10714,43 @@ mod tests {
         assert!(
             cmds.is_empty(),
             "stale pending remove must not outlive successful replication publication (got {} cmds)",
+            cmds.len()
+        );
+    }
+
+    #[test]
+    fn finalized_block_report_cancels_stale_remove_on_live_file() {
+        let fs = test_fs("finalized-cancels-stale-remove");
+        let block_id = replication_file(&fs, "/finalized-cancel.bin");
+
+        // Seed a stale pending delete on worker 100, then report Finalized
+        // for the live file block. The pending delete must be cancelled so
+        // the next heartbeat emits no DeleteBlock.
+        fs.worker_manager.write().remove_block(100, block_id);
+        let report_res = fs
+            .block_report(
+                BlockReportList {
+                    report_id: 1,
+                    batch_index: None,
+                    cluster_id: "curvine".into(),
+                    worker_id: 100,
+                    full_report: false,
+                    total_len: 1,
+                    blocks: vec![BlockReportInfo::new(
+                        block_id,
+                        BlockReportStatus::Finalized,
+                        StorageType::Disk,
+                        64,
+                    )],
+                },
+                None,
+            )
+            .unwrap();
+        assert!(report_res.delete_blocks.is_empty());
+        let cmds = fs.worker_manager.write().block_map.handle_heartbeat(100);
+        assert!(
+            cmds.is_empty(),
+            "Finalized report for live file must cancel stale pending remove (got {} cmds)",
             cmds.len()
         );
     }
