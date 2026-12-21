@@ -30,7 +30,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func TestCSILockDirRejectsRelativeEnvAndUnavailablePaths(t *testing.T) {
+func TestCSILockDirRejectsInvalidConfiguredRoot(t *testing.T) {
 	t.Run("relative env", func(t *testing.T) {
 		t.Setenv(EnvCSILockDir, "relative/locks")
 		unlock, err := acquireCrossProcessLock(context.Background(), "lifecycle", "key")
@@ -56,23 +56,6 @@ func TestCSILockDirRejectsRelativeEnvAndUnavailablePaths(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "create CSI lock directory") {
 			t.Fatalf("error = %v, want lock directory creation failure", err)
-		}
-	})
-
-	t.Run("blocked staging base", func(t *testing.T) {
-		blocked := filepath.Join(t.TempDir(), "not-a-directory")
-		if err := os.WriteFile(blocked, []byte("x"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv(EnvCSILockDir, "")
-		t.Setenv(EnvFuseStagingBaseDir, blocked)
-		unlock, err := acquireCrossProcessLock(context.Background(), "lifecycle", "key")
-		if err == nil {
-			unlock()
-			t.Fatal("blocked staging base was accepted as lock root")
-		}
-		if !strings.Contains(err.Error(), "create shared CSI lock directory") {
-			t.Fatalf("error = %v, want shared lock directory failure", err)
 		}
 	})
 }
@@ -120,24 +103,43 @@ func TestCSILockFileLivesUnderConfiguredRootAndSerializes(t *testing.T) {
 }
 
 func TestCSILockDefaultsUnderStagingBase(t *testing.T) {
-	base := filepath.Join(t.TempDir(), "staging")
-	t.Setenv(EnvCSILockDir, "")
-	t.Setenv(EnvFuseStagingBaseDir, base)
-	dir, err := csiLockDir()
-	if err != nil {
-		t.Fatalf("csiLockDir: %v", err)
-	}
-	if want := filepath.Join(base, ".locks"); dir != want {
-		t.Fatalf("default lock directory = %q, want %q", dir, want)
-	}
-	unlock, err := acquireCrossProcessLock(context.Background(), "target", "/target/path")
-	if err != nil {
-		t.Fatalf("acquire default lock: %v", err)
-	}
-	defer unlock()
-	if _, err := os.Stat(dir); err != nil {
-		t.Fatalf("default lock directory missing: %v", err)
-	}
+	t.Run("default directory", func(t *testing.T) {
+		base := filepath.Join(t.TempDir(), "staging")
+		t.Setenv(EnvCSILockDir, "")
+		t.Setenv(EnvFuseStagingBaseDir, base)
+		dir, err := csiLockDir()
+		if err != nil {
+			t.Fatalf("csiLockDir: %v", err)
+		}
+		if want := filepath.Join(base, ".locks"); dir != want {
+			t.Fatalf("default lock directory = %q, want %q", dir, want)
+		}
+		unlock, err := acquireCrossProcessLock(context.Background(), "target", "/target/path")
+		if err != nil {
+			t.Fatalf("acquire default lock: %v", err)
+		}
+		defer unlock()
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("default lock directory missing: %v", err)
+		}
+	})
+
+	t.Run("blocked staging base", func(t *testing.T) {
+		blocked := filepath.Join(t.TempDir(), "not-a-directory")
+		if err := os.WriteFile(blocked, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvCSILockDir, "")
+		t.Setenv(EnvFuseStagingBaseDir, blocked)
+		unlock, err := acquireCrossProcessLock(context.Background(), "lifecycle", "key")
+		if err == nil {
+			unlock()
+			t.Fatal("blocked staging base was accepted as lock root")
+		}
+		if !strings.Contains(err.Error(), "create shared CSI lock directory") {
+			t.Fatalf("error = %v, want shared lock directory failure", err)
+		}
+	})
 }
 
 func TestNodeStageAndUnstageFailClosedWhenLifecycleLockUnavailable(t *testing.T) {
