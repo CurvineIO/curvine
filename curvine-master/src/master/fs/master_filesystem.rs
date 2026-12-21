@@ -2699,6 +2699,11 @@ impl MasterFilesystem {
         fs_dir.restore_from_rocksdb()
     }
 
+    fn block_inode_state(&self, id: i64) -> FsResult<BlockInodeState> {
+        let fs_dir = self.fs_dir.read();
+        fs_dir.block_inode_state(id)
+    }
+
     fn block_inode_committed_status(&self, id: i64) -> FsResult<(BlockInodeState, bool)> {
         let fs_dir = self.fs_dir.read();
         fs_dir.block_inode_committed_status(id)
