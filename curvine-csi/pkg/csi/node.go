@@ -50,13 +50,10 @@ type nodeService struct {
 	// Recovery seams; nil means the package implementations.
 	mountedInTable func(string) (bool, error)
 	lazyUnmount    func(string) error
-	statPathFn     func(string) (os.FileInfo, error)
 	mkdirAllFn     func(string, os.FileMode) error
-	bindMountFn    func(context.Context, string, string, bool) error
 
 	mountLocksMu sync.Mutex
 	mountLocks   map[string]*sync.Mutex
-	mountEpochs  map[string]uint64
 
 	volumeLocks [targetLockStripeCount]sync.Mutex
 }
@@ -94,10 +91,6 @@ func lockStripe(key string) int {
 	return int(hash % targetLockStripeCount)
 }
 
-func targetLockStripe(targetPath string) int {
-	return lockStripe(targetPath)
-}
-
 func (n *nodeService) lockVolume(volumeID string) func() {
 	// Stage and Unstage discovery must be serialized per volume from request
 	// entry, including the first Stage ownership persistence window, so an
@@ -106,43 +99,6 @@ func (n *nodeService) lockVolume(volumeID string) func() {
 	mu := &n.volumeLocks[lockStripe(volumeID)]
 	mu.Lock()
 	return mu.Unlock
-}
-
-func (n *nodeService) getMountEpoch(mntPath, clusterID string) uint64 {
-	key := mountLifecycleKey(mntPath, clusterID)
-	n.mountLocksMu.Lock()
-	defer n.mountLocksMu.Unlock()
-	return n.mountEpochs[key]
-}
-
-func (n *nodeService) bumpMountEpoch(mntPath, clusterID string) {
-	key := mountLifecycleKey(mntPath, clusterID)
-	n.mountLocksMu.Lock()
-	if n.mountEpochs == nil {
-		n.mountEpochs = make(map[string]uint64)
-	}
-	n.mountEpochs[key]++
-	n.mountLocksMu.Unlock()
-}
-
-func (n *nodeService) lockMountEpoch(ctx context.Context, mntPath, clusterID string, epoch uint64) (func(), error) {
-	unlock := n.lockMount(mntPath, clusterID)
-	if err := ctx.Err(); err != nil {
-		unlock()
-		return nil, status.FromContextError(err).Err()
-	}
-	if n.getMountEpoch(mntPath, clusterID) != epoch {
-		unlock()
-		return nil, status.Errorf(codes.Unavailable, "FUSE mount %s changed while publishing", mntPath)
-	}
-	return unlock, nil
-}
-
-func (n *nodeService) statPath(path string) (os.FileInfo, error) {
-	if n.statPathFn != nil {
-		return n.statPathFn(path)
-	}
-	return os.Stat(path)
 }
 
 func (n *nodeService) mkdirAllPath(path string, perm os.FileMode) error {
@@ -214,8 +170,6 @@ func (n *nodeService) stageVolumeLocked(ctx context.Context, requestID, volumeID
 		klog.Errorf("RequestID: %s, Failed to record stage volume reference: %v", requestID, err)
 		return 0, status.Errorf(codes.Unavailable, "Failed to record stage volume reference: %v", err)
 	}
-	n.bumpMountEpoch(mntPath, clusterID)
-
 	// Ensure a healthy FUSE process serves this mount key. StartFuseProcess
 	// verifies the live process, mount table and connection before reusing the
 	// mount, adopts a SIGUSR1 hot-restart successor, and restages a dead mount.
@@ -457,11 +411,6 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 		klog.Errorf("RequestID: %s, Failed to release volume reference: %v", requestID, err)
 		return nil, status.Errorf(codes.Unavailable, "Failed to release volume reference: %v", err)
 	}
-
-	// Advance the mount generation after every successful release, including
-	// shared mounts, so a stalled publish cannot restore a released volume
-	// reference on the same mount generation.
-	n.bumpMountEpoch(mntPath, clusterID)
 
 	if cleanup {
 		// No more published or staged volumes use this mount; stop FUSE process.
