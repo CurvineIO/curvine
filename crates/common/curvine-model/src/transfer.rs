@@ -476,9 +476,13 @@ pub struct TransferProgress {
     /// Planned files that have completed.
     #[serde(default)]
     pub loaded_files: u64,
-    /// Files skipped by an incremental plan (`--refresh`), not part of `total_files`.
+    /// Files an incremental plan skipped instead of transferring: load skips
+    /// targets that are already cached; resync skips unchanged entries and
+    /// entries it must leave alone. Not part of `total_files`.
     #[serde(default)]
     pub skipped_files: u64,
+    /// Bytes covered by `skipped_files` when the planner knows them; resync
+    /// counts entries only and leaves this at 0.
     #[serde(default)]
     pub skipped_size: i64,
     pub update_time: i64,
