@@ -14,8 +14,10 @@
 
 use crate::codec::{FullSnapshot, LabCodec, ReportSnapshotRequest, ReportSnapshotResponse};
 use crate::rpc::RaftCode;
-use crate::{Config, LabError, LabGroup, LabNode, LabResult, SnapshotData, StoredSnapshot};
-use curvine_core_error::err_box;
+use crate::snapshot::SnapshotClient;
+use crate::{
+    Config, LabError, LabGroup, LabNode, LabResult, SnapshotData, SnapshotFileInfo, StoredSnapshot,
+};
 use curvine_net::net::NodeAddr;
 use curvine_rpc::client::{ClientConf, ClusterConnector, RpcClient};
 use curvine_rpc::message::Builder;
@@ -87,10 +89,10 @@ impl RaftClient {
             },
         }
         let response = result.map_err(|(_, e)| e)?;
+        response.check_error_ext::<LabError>()?;
 
-        let Some(header) = response.header else {
-            return err_box!("raft rpc response header is missing");
-        };
+        // proto3 omits defaults, so `{ accepted: false }` arrives without a header.
+        let header = response.header.unwrap_or_default();
         Rep::decode(&header)
     }
 }
@@ -184,7 +186,10 @@ impl RaftClientFactory {
     pub fn new(rt: Arc<Runtime>, conf: ClientConf, group: LabGroup) -> LabResult<Self> {
         let connector = Arc::new(ClusterConnector::with_rt(conf, rt.clone()));
         for (id, addr) in group.nodes().iter() {
-            let node_addr = NodeAddr::new(*id, &addr.hostname, addr.port as u16);
+            let port = u16::try_from(addr.port).map_err(|_| {
+                LabError::input(format!("node {} has out-of-range port {}", id, addr.port))
+            })?;
+            let node_addr = NodeAddr::new(*id, &addr.hostname, port);
             connector.add_node(node_addr)?;
         }
 
@@ -204,6 +209,23 @@ impl RaftClientFactory {
         Ok(client)
     }
 
+    pub async fn snapshot_client(
+        &self,
+        node_id: u64,
+        dir: impl Into<String>,
+        file: SnapshotFileInfo,
+        chunk_size: usize,
+    ) -> LabResult<SnapshotClient> {
+        let client = self.create_client(node_id).await?;
+        Ok(SnapshotClient::new(
+            dir.into(),
+            file,
+            client,
+            chunk_size,
+            self.connector.data_timeout(),
+        ))
+    }
+
     pub fn client(&self, target: u64) -> RaftClient {
         RaftClient {
             connector: self.connector.clone(),
@@ -217,9 +239,19 @@ impl RaftNetworkFactory<Config> for RaftClientFactory {
     type Network = RaftClient;
 
     async fn new_client(&mut self, target: u64, node: &LabNode) -> RaftClient {
-        let peer = NodeAddr::new(target, node.hostname.clone(), node.port as u16);
-        if let Err(e) = self.connector.add_node(peer) {
-            warn!("raft node {target} address {} is rejected: {e}", node);
+        match u16::try_from(node.port) {
+            Ok(port) => {
+                let peer = NodeAddr::new(target, node.hostname.clone(), port);
+                if let Err(e) = self.connector.add_node(peer) {
+                    warn!("raft node {target} address {} is rejected: {e}", node);
+                }
+            }
+            // Leave the node unregistered so a dial fails with an explicit
+            // "node not exist" instead of reaching a truncated address.
+            Err(_) => warn!(
+                "raft node {target} has out-of-range port {}; not registering it",
+                node.port
+            ),
         }
 
         RaftClient {
@@ -227,5 +259,43 @@ impl RaftNetworkFactory<Config> for RaftClientFactory {
             source: self.source,
             target,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use curvine_config::{JournalBackend, JournalConf};
+    use curvine_runtime::common::FastHashMap;
+    use curvine_runtime::runtime::Runtime;
+
+    use crate::{LabGroup, LabNode, LabResult};
+
+    use super::RaftClientFactory;
+
+    fn factory(port: u32) -> LabResult<RaftClientFactory> {
+        let conf = JournalConf {
+            backend: JournalBackend::OpenRaft,
+            ..Default::default()
+        };
+        let mut nodes = FastHashMap::default();
+        nodes.insert(1, LabNode::new("127.0.0.1", port));
+        let rt = Arc::new(Runtime::new("openraft-client-test", 2, 4));
+        RaftClientFactory::new(rt, conf.new_client_conf(), LabGroup::new(nodes))
+    }
+
+    #[test]
+    fn an_out_of_range_node_port_is_rejected() {
+        assert!(factory(9000).is_ok());
+
+        let Err(err) = factory(65537) else {
+            panic!("a port above 65535 must be rejected");
+        };
+        assert_eq!(
+            err.io_kind(),
+            std::io::ErrorKind::InvalidInput,
+            "unexpected error: {err}"
+        );
     }
 }

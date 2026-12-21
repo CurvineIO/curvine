@@ -28,34 +28,6 @@ use crate::snapshot::{FileWriter, SnapshotClient};
 use crate::types::{SnapshotFileInfo, SnapshotFileList};
 use crate::{LabError, LabResult, RaftUtils};
 
-struct StagingGuard {
-    dir: String,
-    keep: bool,
-}
-
-impl StagingGuard {
-    fn new(dir: impl Into<String>) -> Self {
-        Self {
-            dir: dir.into(),
-            keep: false,
-        }
-    }
-}
-
-impl Drop for StagingGuard {
-    fn drop(&mut self) {
-        if self.keep {
-            return;
-        }
-        if let Err(e) = FileUtils::delete_path(&self.dir, true) {
-            warn!(
-                "failed to clean up snapshot staging directory {}: {}",
-                self.dir, e
-            );
-        }
-    }
-}
-
 /// Downloads every file of one snapshot in parallel into `snapshot_dir`.
 ///
 /// Each file is pulled over its own connection in chunks; the last chunk
@@ -90,12 +62,26 @@ impl DownloadJob {
         }
     }
 
-    pub async fn run(&mut self) -> LabResult<String> {
-        let dir = self.snapshot_dir.clone();
-        let mut guard = StagingGuard::new(dir.as_str());
-        self.run0().await?;
-        guard.keep = true;
-        Ok(dir)
+    /// The staging directory this job writes into.
+    pub fn dir(&self) -> &str {
+        &self.snapshot_dir
+    }
+
+    /// Downloads the snapshot into its staging directory; a failed download
+    /// removes the partial directory.
+    pub async fn run(&mut self) -> LabResult<()> {
+        match self.run0().await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Err(err) = FileUtils::delete_path(&self.snapshot_dir, true) {
+                    warn!(
+                        "failed to clean up snapshot staging directory {}: {}",
+                        self.snapshot_dir, err
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     fn get_write_path(&self, file: &SnapshotFileInfo) -> LabResult<String> {
@@ -147,8 +133,11 @@ impl DownloadJob {
                     .await
                     .map_err(|e| LabError::other(format!("Snapshot download cancelled: {}", e)))?;
 
+                let client = factory
+                    .snapshot_client(node_id, dir, file, chunk_size)
+                    .await?;
                 let writer = FileWriter::from_file(&path, chunk_size)?;
-                Self::download_file(&factory, node_id, &dir, file, writer).await
+                Self::download_file(client, writer).await
             });
         }
 
@@ -181,16 +170,8 @@ impl DownloadJob {
         }
     }
 
-    async fn download_file(
-        factory: &RaftClientFactory,
-        node_id: u64,
-        dir: &str,
-        file: SnapshotFileInfo,
-        writer: FileWriter,
-    ) -> LabResult<()> {
-        let client = factory.create_client(node_id).await?;
-        let mtime = file.mtime;
-        let client = SnapshotClient::new(dir.to_string(), file, client);
+    async fn download_file(client: SnapshotClient, writer: FileWriter) -> LabResult<()> {
+        let mtime = client.file_mtime();
         let writer = Arc::new(Mutex::new(writer));
         let spend = TimeSpent::new();
         let mut seq_id = 0;
@@ -251,15 +232,25 @@ impl DownloadJob {
 
             match msg.data {
                 DataSlice::Buffer(buf) => {
+                    // Bound the staging file by the manifest length: a faulty
+                    // sender must not grow it without bound.
+                    let expected = client.file_len();
                     let writer = writer.clone();
-                    spawn_blocking(move || {
-                        writer
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .write_chunk(&buf[..])
+                    let written = spawn_blocking(move || {
+                        let mut writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                        writer.write_chunk(&buf[..])
                     })
                     .await
                     .map_err(LabError::other)??;
+
+                    if written > expected {
+                        return err_box!(
+                            "snapshot file {} exceeds the expected length {}, got {}",
+                            client.file_path(),
+                            expected,
+                            written
+                        );
+                    }
                 }
                 _ => return err_box!("Unsupported data transfer method"),
             }
@@ -284,7 +275,7 @@ mod tests {
 
     use crate::codec::SnapshotDownloadResponseProto;
     use crate::rpc::RaftClientFactory;
-    use crate::snapshot::{SnapshotDirManager, SnapshotDownloadHandler};
+    use crate::snapshot::SnapshotDownloadHandler;
     use crate::{LabError, LabGroup, LabNode, LabResult, SnapshotFileList};
     use curvine_runtime::common::FastHashMap;
 
@@ -308,8 +299,8 @@ mod tests {
     }
 
     struct DownloadTestService {
-        dirs: SnapshotDirManager,
         chunk_size: usize,
+        checkpoint_root: String,
         stats: Arc<DownloadStats>,
         open_delay: Duration,
         corrupt_checksum: bool,
@@ -329,7 +320,7 @@ mod tests {
             DownloadTestHandler {
                 inner: Mutex::new(SnapshotDownloadHandler::new(
                     self.chunk_size,
-                    self.dirs.clone(),
+                    self.checkpoint_root.clone(),
                 )),
                 stats: self.stats.clone(),
                 open_delay: self.open_delay,
@@ -415,8 +406,8 @@ mod tests {
         let port = NetUtils::hold_available_port();
         let stats = Arc::new(DownloadStats::default());
         let service = DownloadTestService {
-            dirs: SnapshotDirManager::new(),
             chunk_size: 1024,
+            checkpoint_root: Path::new(&source).parent().unwrap().display().to_string(),
             stats: stats.clone(),
             open_delay: Duration::from_millis(150),
             corrupt_checksum: false,
@@ -437,8 +428,7 @@ mod tests {
             .expect("parallel download must not hang");
         stop.notify_waiters();
 
-        let dir = result.unwrap();
-        assert_eq!(dir, snapshot_dir);
+        result.unwrap();
         let max_active = stats.max_active.load(Ordering::SeqCst);
         assert_eq!(
             max_active, 2,
@@ -471,8 +461,8 @@ mod tests {
         let snapshot_dir = format!("{}/ck-1", target_root);
         let port = NetUtils::hold_available_port();
         let service = DownloadTestService {
-            dirs: SnapshotDirManager::new(),
             chunk_size: 1024,
+            checkpoint_root: Path::new(&source).parent().unwrap().display().to_string(),
             stats: Arc::new(DownloadStats::default()),
             open_delay: Duration::ZERO,
             corrupt_checksum: true,

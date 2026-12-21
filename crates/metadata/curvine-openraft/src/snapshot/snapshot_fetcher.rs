@@ -19,7 +19,7 @@ use log::info;
 use crate::rpc::RaftClientFactory;
 use crate::snapshot::DownloadJob;
 use crate::types::SnapshotData;
-use crate::LabResult;
+use crate::{LabResult, RaftUtils};
 
 pub enum SnapshotFetcher {
     Local(u64, SnapshotData),
@@ -34,6 +34,13 @@ impl SnapshotFetcher {
         data: SnapshotData,
     ) -> LabResult<Self> {
         if data.node_id == node_id {
+            // A peer can claim this node as the owner, so confine the local
+            // directory and every manifest path before trusting them.
+            let root = conf.db_conf().checkpoint_dir;
+            let dir = RaftUtils::confined_dir(&root, &data.files_data.dir)?;
+            for file in &data.files_data.files {
+                RaftUtils::confined_file(&dir, &file.path)?;
+            }
             data.files_data.check_ready()?;
             info!(
                 "snapshot from node {} is readable at {}, using it in place",
@@ -50,8 +57,10 @@ impl SnapshotFetcher {
         Ok(Self::Remote(node_id, data, job))
     }
 
+    /// Returns the snapshot data; for a remote source its files now live in a
+    /// local staging directory.
     pub async fn fetch(self) -> LabResult<SnapshotData> {
-        let (node_id, source, data, job) = match self {
+        let (node_id, source, mut data, job) = match self {
             Self::Local(node_id, data) => (node_id, data.node_id, data, None),
             Self::Remote(node_id, data, job) => (node_id, data.node_id, data, Some(job)),
         };
@@ -69,9 +78,8 @@ impl SnapshotFetcher {
 
         let result = match job {
             Some(mut job) => match job.run().await {
-                Ok(dir) => {
-                    let mut data = data;
-                    data.files_data.dir = dir;
+                Ok(()) => {
+                    data.files_data.dir = job.dir().to_string();
                     Ok(data)
                 }
                 Err(e) => Err(e),
@@ -90,5 +98,82 @@ impl SnapshotFetcher {
             },
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use curvine_config::{JournalBackend, JournalConf};
+    use curvine_runtime::common::{FastHashMap, FileUtils, Utils};
+    use curvine_runtime::runtime::Runtime;
+
+    use crate::rpc::RaftClientFactory;
+    use crate::snapshot::SnapshotFetcher;
+    use crate::{LabGroup, LabNode, SnapshotData, SnapshotFileList};
+
+    const NODE_ID: u64 = 1;
+
+    fn test_conf(base: &str) -> JournalConf {
+        JournalConf {
+            backend: JournalBackend::OpenRaft,
+            journal_dir: base.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn factory(conf: &JournalConf) -> RaftClientFactory {
+        let mut nodes = FastHashMap::default();
+        nodes.insert(NODE_ID, LabNode::new("127.0.0.1", 9000));
+        let group = LabGroup::new(nodes);
+        let rt = Arc::new(Runtime::new("openraft-fetch-test", 2, 4));
+        RaftClientFactory::new(rt, conf.new_client_conf(), group).unwrap()
+    }
+
+    /// A peer can claim this node as the snapshot owner, so the local branch
+    /// must still refuse a directory that escapes the checkpoint root.
+    #[test]
+    fn a_local_snapshot_outside_the_checkpoint_root_is_refused() {
+        let base = Utils::test_sub_dir(format!("openraft-fetch-{}", Utils::rand_id()));
+        let conf = test_conf(&base);
+        let root = conf.db_conf().checkpoint_dir;
+        FileUtils::create_dir(&root, true).unwrap();
+
+        let ck = format!("{root}/ck-1");
+        FileUtils::create_dir(&ck, true).unwrap();
+        std::fs::write(Path::new(&ck).join("000005.sst"), b"sst").unwrap();
+        let accepted = SnapshotData {
+            node_id: NODE_ID,
+            files_data: SnapshotFileList::scan(&ck).unwrap(),
+            ..Default::default()
+        };
+        assert!(
+            SnapshotFetcher::new(NODE_ID, &conf, factory(&conf), accepted).is_ok(),
+            "a checkpoint under the root must be accepted"
+        );
+
+        let outside = format!("{base}/outside");
+        FileUtils::create_dir(&outside, true).unwrap();
+        let forged = SnapshotData {
+            node_id: NODE_ID,
+            files_data: SnapshotFileList {
+                dir: outside,
+                files: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let Err(err) = SnapshotFetcher::new(NODE_ID, &conf, factory(&conf), forged) else {
+            panic!("a directory outside the checkpoint root must be refused");
+        };
+        assert!(
+            err.to_string().contains("escapes the checkpoint root"),
+            "unexpected error: {}",
+            err
+        );
+
+        let _ = FileUtils::delete_path(format!("{base}_openraft"), true);
+        let _ = FileUtils::delete_path(&base, true);
     }
 }

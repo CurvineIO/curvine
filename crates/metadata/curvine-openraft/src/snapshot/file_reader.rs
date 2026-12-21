@@ -15,6 +15,7 @@
 use bytes::BytesMut;
 use curvine_core_error::{err_box, CommonResult};
 use curvine_io::LocalFile;
+use curvine_rpc::message::MAX_DATE_SIZE;
 use curvine_runtime::common::Utils;
 use flate2::read::ZlibEncoder;
 use flate2::Compression;
@@ -29,6 +30,18 @@ pub struct FileReader {
 
 impl FileReader {
     pub fn from_file<T: AsRef<str>>(file: T, offset: u64, chunk_size: usize) -> LabResult<Self> {
+        if chunk_size == 0 {
+            return err_box!("snapshot chunk size must be greater than zero");
+        }
+        // A compressed chunk must fit in one rpc data frame.
+        if RaftUtils::compress_bound(chunk_size) > MAX_DATE_SIZE as usize {
+            return err_box!(
+                "snapshot chunk size {} exceeds the transfer limit {}",
+                chunk_size,
+                MAX_DATE_SIZE
+            );
+        }
+
         let inner = LocalFile::with_read(file, offset)?;
         if offset > inner.len() as u64 {
             return err_box!(

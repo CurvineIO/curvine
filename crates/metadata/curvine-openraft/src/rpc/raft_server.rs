@@ -16,10 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::codec::{FullSnapshot, LabCodec, ReportSnapshotRequest, ReportSnapshotResponse};
 use crate::rpc::{RaftClientFactory, RaftCode};
-use crate::snapshot::{
-    SnapshotDirManager, SnapshotDownloadHandler, SnapshotFetcher, SnapshotReportHandler,
-};
-use crate::{Config, JournalConfExt, LabError, LabRaft, LabResult};
+use crate::snapshot::{SnapshotDownloadHandler, SnapshotFetcher, SnapshotReportHandler};
+use crate::{Config, LabError, LabRaft, LabResult};
 use curvine_config::JournalConf;
 use curvine_core_error::{err_box, err_ext};
 use curvine_net::net::ConnState;
@@ -29,8 +27,8 @@ use curvine_rpc::server::{RpcServer, ServerStateListener};
 use openraft_core::raft::{
     AppendEntriesRequest, StreamAppendError, StreamAppendResult, TransferLeaderRequest, VoteRequest,
 };
+use openraft_core::rt::watch::WatchReceiver;
 use openraft_core::storage::Snapshot;
-use tokio::task::spawn_blocking;
 
 pub struct RaftServer<SM: SnapshotReportHandler> {
     server: RpcServer<RaftService<SM>>,
@@ -41,18 +39,16 @@ impl<SM: SnapshotReportHandler> RaftServer<SM> {
         node_id: u64,
         raft: LabRaft<SM>,
         factory: RaftClientFactory,
-        snapshot_dirs: SnapshotDirManager,
         conf: Arc<JournalConf>,
         limit: LimitConf,
     ) -> Self {
-        Self::build(node_id, raft, factory, snapshot_dirs, conf, limit)
+        Self::build(node_id, raft, factory, conf, limit)
     }
 
     fn build(
         node_id: u64,
         raft: LabRaft<SM>,
         factory: RaftClientFactory,
-        snapshot_dirs: SnapshotDirManager,
         conf: Arc<JournalConf>,
         limit: LimitConf,
     ) -> Self {
@@ -61,7 +57,6 @@ impl<SM: SnapshotReportHandler> RaftServer<SM> {
             node_id,
             raft,
             factory,
-            snapshot_dirs,
             conf,
             limit,
         };
@@ -84,7 +79,6 @@ pub struct RaftService<SM: SnapshotReportHandler> {
     node_id: u64,
     raft: LabRaft<SM>,
     factory: RaftClientFactory,
-    snapshot_dirs: SnapshotDirManager,
     conf: Arc<JournalConf>,
     limit: LimitConf,
 }
@@ -100,7 +94,7 @@ impl<SM: SnapshotReportHandler> HandlerService for RaftService<SM> {
             conf: self.conf.clone(),
             download_handler: Arc::new(Mutex::new(SnapshotDownloadHandler::new(
                 self.conf.snapshot_read_chunk_size,
-                self.snapshot_dirs.clone(),
+                self.conf.db_conf().checkpoint_dir,
             ))),
         }
     }
@@ -128,16 +122,7 @@ impl<SM: SnapshotReportHandler> RaftHandler<SM> {
         req: ReportSnapshotRequest,
     ) -> LabResult<ReportSnapshotResponse> {
         if !self.raft.is_leader() {
-            if let Some(leader_id) = self.raft.current_leader().await {
-                if leader_id != self.node_id {
-                    if let Ok(group) = self.conf.get_group() {
-                        if let Some(node) = group.nodes().get(&leader_id).cloned() {
-                            return Err(LabError::not_leader(leader_id, node));
-                        }
-                    }
-                }
-            }
-            return Err(LabError::leader_not_ready());
+            return Err(self.leader_hint().await);
         }
 
         let snapshot = req.snapshot;
@@ -150,17 +135,43 @@ impl<SM: SnapshotReportHandler> RaftHandler<SM> {
 
         Ok(ReportSnapshotResponse { accepted })
     }
+
+    /// Redirects a non-leader report to the live leader; retry if its address is unknown.
+    async fn leader_hint(&self) -> LabError {
+        let leader_id = match self.raft.current_leader().await {
+            Some(leader_id) if leader_id != self.node_id => leader_id,
+            _ => return LabError::leader_not_ready(),
+        };
+
+        let node = self
+            .raft
+            .metrics()
+            .borrow_watched()
+            .membership_config
+            .get_node(&leader_id)
+            .cloned();
+
+        match node {
+            Some(node) => LabError::not_leader(leader_id, node),
+            None => LabError::leader_not_ready(),
+        }
+    }
 }
 
 impl<SM: SnapshotReportHandler> MessageHandler for RaftHandler<SM> {
     type Error = LabError;
 
-    fn is_sync(&self, _msg: &Message) -> bool {
-        false
+    fn is_sync(&self, msg: &Message) -> bool {
+        // Keep the connection permit with the blocking read if the caller is cancelled.
+        RaftCode::from(msg.code()) == RaftCode::SnapshotDownload
     }
 
     fn handle(&self, msg: &Message) -> LabResult<Message> {
         let code = RaftCode::from(msg.code());
+        if code == RaftCode::SnapshotDownload {
+            // Chunk read requests carry no header; only the open request does.
+            return self.download_handler.lock().unwrap().handle(msg);
+        }
         err_ext!(LabError::invalid(format!(
             "raft rpc {code:?} must be handled asynchronously"
         )))
@@ -169,14 +180,6 @@ impl<SM: SnapshotReportHandler> MessageHandler for RaftHandler<SM> {
     async fn async_handle(&self, msg: Message) -> LabResult<Message> {
         let code = RaftCode::from(msg.code());
         let raft = &self.raft;
-
-        if code == RaftCode::SnapshotDownload {
-            // Chunk read requests carry no header; only the open request does.
-            let handler = self.download_handler.clone();
-            return spawn_blocking(move || handler.lock().unwrap().handle(&msg))
-                .await
-                .map_err(LabError::from)?;
-        }
 
         let Some(header) = &msg.header else {
             return err_box!("missing message header");
@@ -202,6 +205,9 @@ impl<SM: SnapshotReportHandler> MessageHandler for RaftHandler<SM> {
 
             RaftCode::FullSnapshot => {
                 let req = FullSnapshot::decode(header)?;
+                // Every chunk RPC carries its own io timeout, so the fetch is
+                // already bounded; a wall-clock cap over the whole download
+                // would only falsely fail a large but healthy transfer.
                 let mut data = SnapshotFetcher::new(
                     self.node_id,
                     &self.conf,
@@ -226,7 +232,7 @@ impl<SM: SnapshotReportHandler> MessageHandler for RaftHandler<SM> {
                 raft.handle_transfer_leader(req).await?.encode()?
             }
 
-            RaftCode::SnapshotDownload => unreachable!("handled before the header check"),
+            RaftCode::SnapshotDownload => unreachable!("handled on the synchronous path"),
 
             RaftCode::ReportSnapshot => {
                 let req = ReportSnapshotRequest::decode(header)?;
@@ -242,5 +248,29 @@ impl<SM: SnapshotReportHandler> MessageHandler for RaftHandler<SM> {
         };
 
         Ok(msg.success_with_header(payload))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raft_code_covers_every_protocol_code() {
+        assert_eq!(RaftCode::from(0), RaftCode::Unknown);
+        assert_eq!(RaftCode::from(1), RaftCode::AppendEntries);
+        assert_eq!(RaftCode::from(2), RaftCode::Vote);
+        assert_eq!(RaftCode::from(3), RaftCode::PreVote);
+        assert_eq!(RaftCode::from(4), RaftCode::FullSnapshot);
+        assert_eq!(RaftCode::from(5), RaftCode::TransferLeader);
+        assert_eq!(RaftCode::from(6), RaftCode::SnapshotDownload);
+        assert_eq!(RaftCode::from(7), RaftCode::ReportSnapshot);
+    }
+
+    #[test]
+    fn unknown_raft_codes_collapse_to_unknown() {
+        assert_eq!(RaftCode::from(-1), RaftCode::Unknown);
+        assert_eq!(RaftCode::from(8), RaftCode::Unknown);
+        assert_eq!(RaftCode::from(i8::MAX), RaftCode::Unknown);
     }
 }

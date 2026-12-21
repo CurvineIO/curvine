@@ -46,8 +46,17 @@ impl SnapshotDirManager {
         }
     }
 
+    /// Canonical key for a checkpoint directory so aliases (trailing slash, a
+    /// relative spelling) share one registry entry. Falls back to the raw string
+    /// when the path no longer resolves, e.g. after removal.
+    fn normalize(dir: &str) -> String {
+        std::fs::canonicalize(dir)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| dir.to_string())
+    }
+
     pub fn pin(&self, dir: impl Into<String>) -> Option<SnapshotDirGuard> {
-        let dir = dir.into();
+        let dir = Self::normalize(&dir.into());
         if dir.is_empty() {
             return None;
         }
@@ -67,19 +76,20 @@ impl SnapshotDirManager {
     /// directory is missing or a sweep already owns it, so the caller must not
     /// serve or restore it.
     pub fn keep(&self, dir: &str) -> bool {
+        let dir = Self::normalize(dir);
         if dir.is_empty() {
             return false;
         }
         let mut state = self.state.lock_or_panic();
-        if state.deleting.contains(dir) || !Path::new(dir).exists() {
+        if state.deleting.contains(&dir) || !Path::new(&dir).exists() {
             return false;
         }
-        state.retired.remove(dir);
+        state.retired.remove(&dir);
         true
     }
 
     pub fn retire(&self, dir: impl Into<String>) {
-        let dir = dir.into();
+        let dir = Self::normalize(&dir.into());
         if dir.is_empty() {
             return;
         }
@@ -150,18 +160,28 @@ impl SnapshotDirManager {
             }
             ready
         };
+        if ready.is_empty() {
+            return;
+        }
 
+        // One blocking task deletes the whole batch and reconciles the
+        // registry, so it reaches completion even when the awaiting caller is
+        // cancelled.
+        let mgr = self.clone();
+        let _ = spawn_blocking(move || mgr.delete_claimed(ready)).await;
+    }
+
+    fn delete_claimed(&self, ready: Vec<String>) {
         for dir in ready {
-            let path = dir.clone();
-            let res = spawn_blocking(move || FileUtils::delete_path(&path, true)).await;
+            let error = FileUtils::delete_path(&dir, true)
+                .err()
+                .map(|e| e.to_string());
             let mut state = self.state.lock_or_panic();
             state.deleting.remove(&dir);
-            if let Some(error) = match res {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e.to_string()),
-                Err(e) => Some(e.to_string()),
-            } {
+            if let Some(error) = error {
                 warn!("failed to remove retired snapshot dir {}: {}", dir, error);
+                // Re-arm: a transient failure must not drop the directory from the retired set.
+                state.retired.insert(dir);
             }
         }
     }
@@ -259,9 +279,36 @@ mod tests {
     fn pin_is_refused_while_a_directory_is_being_deleted() {
         let mgr = SnapshotDirManager::new();
         let dir = temp_dir("deleting");
-        mgr.state.lock_or_panic().deleting.insert(dir.clone());
+        let key = SnapshotDirManager::normalize(&dir);
+        mgr.state.lock_or_panic().deleting.insert(key);
 
         assert!(mgr.pin(dir.as_str()).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_alias_spelling_shares_the_pinned_directory() {
+        let mgr = SnapshotDirManager::new();
+        let dir = temp_dir("alias");
+        // Pin with a trailing slash, retire with the bare spelling.
+        let guard = mgr
+            .pin(format!("{dir}{}", std::path::MAIN_SEPARATOR))
+            .unwrap();
+
+        mgr.retire(dir.as_str());
+        mgr.sweep().await;
+        assert!(
+            FileUtils::exists(&dir),
+            "the alias pin must protect the directory"
+        );
+
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while FileUtils::exists(&dir) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropping the alias guard should trigger a sweep");
     }
 
     #[tokio::test]
@@ -307,5 +354,33 @@ mod tests {
 
         assert!(FileUtils::exists(&current));
         assert!(!FileUtils::exists(&stale));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_sweep_still_finishes_its_batch() {
+        let mgr = SnapshotDirManager::new();
+        let dir = temp_dir("cancel");
+        let key = SnapshotDirManager::normalize(&dir);
+
+        // As if `sweep()` had claimed this directory and then ran its batch in a
+        // detached blocking task because the awaiting caller was cancelled.
+        {
+            let mut state = mgr.state.lock_or_panic();
+            state.retired.remove(&key);
+            state.deleting.insert(key.clone());
+        }
+        {
+            let mgr = mgr.clone();
+            let _detached = tokio::task::spawn_blocking(move || mgr.delete_claimed(vec![key]));
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while FileUtils::exists(&dir) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a cancelled sweep must still finish its batch");
+        assert!(mgr.pin(dir.as_str()).is_none());
     }
 }

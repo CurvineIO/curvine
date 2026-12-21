@@ -29,7 +29,8 @@ pub struct FileWriter {
 
 impl FileWriter {
     pub fn from_file<T: AsRef<str>>(file: T, chunk_size: usize) -> LabResult<Self> {
-        let inner = LocalFile::with_write(file, false)?;
+        // Overwrite: a retried download reuses the staging path.
+        let inner = LocalFile::with_write(file, true)?;
 
         Ok(Self {
             inner,
@@ -38,7 +39,7 @@ impl FileWriter {
         })
     }
 
-    pub fn write_chunk(&mut self, chunk: &[u8]) -> LabResult<()> {
+    pub fn write_chunk(&mut self, chunk: &[u8]) -> LabResult<u64> {
         if chunk.is_empty() {
             return err_box!("Snapshot chunk is empty");
         }
@@ -55,12 +56,13 @@ impl FileWriter {
         self.inner.write_all(&decompress_data)?;
         self.checksum += Utils::crc32(&decompress_data) as u64;
 
-        Ok(())
+        Ok(self.write_len())
     }
 
     pub fn complete(&mut self, mtime: u64) -> LabResult<()> {
-        self.sync()?;
-        self.restore_mtime(mtime)
+        // `sync_data` does not persist the restored mtime; `sync_all` does.
+        self.restore_mtime(mtime)?;
+        self.sync_all()
     }
 
     fn restore_mtime(&self, mtime: u64) -> LabResult<()> {
@@ -75,6 +77,11 @@ impl FileWriter {
 
     pub fn sync(&mut self) -> LabResult<()> {
         self.inner.sync_data()?;
+        Ok(())
+    }
+
+    pub fn sync_all(&mut self) -> LabResult<()> {
+        self.inner.sync_all()?;
         Ok(())
     }
 

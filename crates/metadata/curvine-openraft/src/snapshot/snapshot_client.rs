@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use curvine_net::net::InetAddr;
 use curvine_rpc::client::RpcClient;
 use curvine_rpc::message::{Builder, Message, RequestStatus};
-use curvine_runtime::common::Utils;
 
 use crate::codec::{SnapshotDownloadRequestProto, SnapshotDownloadResponseProto};
 use crate::rpc::RaftCode;
@@ -25,16 +26,24 @@ use crate::{LabError, LabResult, ProtoUtils};
 pub struct SnapshotClient {
     dir: String,
     file: SnapshotFileInfo,
-    req_id: i64,
+    chunk_size: usize,
+    timeout: Duration,
     client: RpcClient,
 }
 
 impl SnapshotClient {
-    pub fn new(dir: impl Into<String>, file: SnapshotFileInfo, client: RpcClient) -> Self {
+    pub fn new(
+        dir: impl Into<String>,
+        file: SnapshotFileInfo,
+        client: RpcClient,
+        chunk_size: usize,
+        timeout: Duration,
+    ) -> Self {
         Self {
             dir: dir.into(),
             file,
-            req_id: Utils::req_id(),
+            chunk_size,
+            timeout,
             client,
         }
     }
@@ -43,7 +52,6 @@ impl SnapshotClient {
         Builder::new()
             .code(RaftCode::SnapshotDownload)
             .request(status)
-            .req_id(self.req_id)
             .seq_id(seq_id)
     }
 
@@ -52,13 +60,14 @@ impl SnapshotClient {
             dir: self.dir.clone(),
             snapshot_file: Some(ProtoUtils::snapshot_file_info_to_proto(&self.file)),
             offset: 0,
+            chunk_size: self.chunk_size as u32,
         };
         let msg = self
             .message(RequestStatus::Open, seq_id)
             .proto_header(header)
             .build();
 
-        let rep = self.client.rpc(msg).await?;
+        let rep = self.client.timeout_rpc(self.timeout, msg).await?;
         rep.check_error_ext::<LabError>()?;
         Ok(rep.parse_header()?)
     }
@@ -66,13 +75,17 @@ impl SnapshotClient {
     pub async fn read_data(&self, seq_id: i32) -> LabResult<Message> {
         let msg = self.message(RequestStatus::Running, seq_id).build();
 
-        let rep = self.client.rpc(msg).await?;
+        let rep = self.client.timeout_rpc(self.timeout, msg).await?;
         rep.check_error_ext::<LabError>()?;
         Ok(rep)
     }
 
     pub fn file_len(&self) -> u64 {
         self.file.len
+    }
+
+    pub fn file_mtime(&self) -> u64 {
+        self.file.mtime
     }
 
     pub fn file_path(&self) -> &str {
