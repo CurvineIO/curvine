@@ -99,12 +99,23 @@ The normal test suite is hermetic. A gated integration test exercises
 `NodeStageVolume` -> `NodePublishVolume` (read-write and read-only) ->
 `NodeUnpublishVolume` -> `NodeUnstageVolume` against a live `libfuse3` test
 filesystem and the real kernel mount namespace, checking `/proc/self/mountinfo`.
+It also pins a tmpfs root to exercise `openat2` and the `openat` fallback,
+`mkdirat`, mount-ID verification, and symlink-escape rejection.
 It needs Linux, root, `/dev/fuse`, a C compiler, `pkg-config`, the `libfuse3`
 development package, and the `mountpoint`, `mount` and `fusermount3` commands:
 
 ```bash
 sudo env CURVINE_CSI_KERNEL_INTEGRATION=1 "$(command -v go)" test ./pkg/csi \
   -count=1 -run TestKernelStagePublishUnstageWithLiveFUSE -v
+```
+
+On a Linux host with unprivileged user namespaces enabled, the same test can run
+without host root by mapping the current user to root inside a throwaway user and
+mount namespace:
+
+```bash
+unshare -Urm bash -c 'CURVINE_CSI_KERNEL_INTEGRATION=1 go test ./pkg/csi \
+  -count=1 -run TestKernelStagePublishUnstageWithLiveFUSE -v'
 ```
 
 The test logs the kernel, util-linux and libfuse3 versions it ran against.
