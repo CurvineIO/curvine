@@ -112,7 +112,7 @@ func (n *nodeService) mkdirAllPath(path string, perm os.FileMode) error {
 // claimed teardown left by a failed last-reference rollback before retrying.
 // It reports whether teardown side effects ran so callers can re-check mount
 // liveness before continuing.
-func (n *nodeService) ensureStageVolumeWithResume(info *MountInfo, volumeID string, claim bool) (bool, uint64, bool, error) {
+func (n *nodeService) ensureStageVolumeWithResume(ctx context.Context, info *MountInfo, volumeID string, claim bool) (bool, uint64, bool, error) {
 	resumed := false
 	var (
 		added bool
@@ -134,7 +134,7 @@ func (n *nodeService) ensureStageVolumeWithResume(info *MountInfo, volumeID stri
 		if n.fuseManager == nil {
 			return false, 0, resumed, errMountTeardownActive
 		}
-		if stopErr := n.fuseManager.StopFuseProcessFenced(info.MntPath, info.ClusterID, claimID); stopErr != nil {
+		if stopErr := n.fuseManager.StopFuseProcessFenced(ctx, info.MntPath, info.ClusterID, claimID); stopErr != nil {
 			return false, 0, resumed, stopErr
 		}
 		resumed = true
@@ -160,7 +160,7 @@ func (n *nodeService) stageVolumeLocked(ctx context.Context, requestID, volumeID
 	// resolved by a later Unstage, which would leave the daemon behind. If a
 	// failed last-reference rollback left a teardown claim, finish that teardown
 	// first so the retried Stage can restage safely.
-	_, token, _, err := n.ensureStageVolumeWithResume(&MountInfo{
+	_, token, _, err := n.ensureStageVolumeWithResume(ctx, &MountInfo{
 		MntPath:     mntPath,
 		FSPath:      fsPathToMount,
 		MasterAddrs: masterAddrs,
@@ -418,7 +418,7 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 		// the mount and its ownership record.
 		klog.Infof("RequestID: %s, No more volumes using mount point %s@%s, stopping FUSE process",
 			requestID, mntPath, clusterID)
-		if err := n.fuseManager.StopFuseProcessFenced(mntPath, clusterID, teardownClaim); err != nil {
+		if err := n.fuseManager.StopFuseProcessFenced(ctx, mntPath, clusterID, teardownClaim); err != nil {
 			klog.Errorf("RequestID: %s, Failed to stop FUSE process: %v", requestID, err)
 			return nil, status.Errorf(codes.Unavailable, "Failed to stop FUSE process: %v", err)
 		}
