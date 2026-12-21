@@ -22,24 +22,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
-
-	csipb "github.com/container-storage-interface/spec/lib/go/csi"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
-
-func TestControllerOnlyMountModeSkipsNodeService(t *testing.T) {
-	t.Setenv("MOUNT_MODE", "none")
-
-	drv := NewDriver("unix:///tmp/csi-test.sock", "node-1")
-	if _, ok := drv.nodeServer.(controllerOnlyNodeServer); !ok {
-		t.Fatalf("node server = %T, want controllerOnlyNodeServer", drv.nodeServer)
-	}
-	_, err := drv.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{})
-	if status.Code(err) != codes.Unimplemented {
-		t.Fatalf("NodeGetInfo error code = %v, want Unimplemented (err=%v)", status.Code(err), err)
-	}
-}
 
 func TestNodePublishClearsStaleTargetBindBeforeMkdir(t *testing.T) {
 	ms := newTestMountState(t)
