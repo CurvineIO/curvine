@@ -165,6 +165,14 @@ pub struct MasterConf {
     // admin-only.
     pub s3_allow_env_credentials: bool,
 
+    // Whether a COSN UFS mount may use `cosn.credentials.type = auto`, i.e.
+    // read all COS configuration from the worker's classpath `core-site.xml`
+    // instead of carrying it on the mount. Off by default: like S3 env
+    // credentials, this lets a mount borrow the node's own cloud identity, and
+    // the mount RPC is not authenticated. Turn it on only where the master RPC
+    // is restricted to trusted operators.
+    pub cosn_allow_env_credentials: bool,
+
     // Whether the master's Web port may serve the mutating web routes
     // (POST /api/mounts, DELETE /api/mounts/:mount_id, POST /api/fs/free).
     // Off by default: the Web port has no authentication, so enabling it lets
@@ -527,6 +535,8 @@ impl Default for MasterConf {
             audit_log: Default::default(),
 
             s3_allow_env_credentials: false,
+
+            cosn_allow_env_credentials: false,
 
             web_write_enabled: false,
 
