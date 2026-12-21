@@ -378,7 +378,7 @@ func TestNodeUnpublishRemovesStackedBindLayers(t *testing.T) {
 	target := "/stacked/target"
 	layers := 2
 	calls := 0
-	n := &nodeService{
+	n := &nodeService{publishOps: newTestPublishOps(t),
 		mountedInTable: func(string) (bool, error) { return layers > 0, nil },
 		lazyUnmount: func(string) error {
 			calls++
@@ -423,7 +423,7 @@ func TestNodePublishReplacesExistingBindBeforeBind(t *testing.T) {
 
 	existingDir := t.TempDir()
 	var order []string
-	n := &nodeService{
+	n := &nodeService{publishOps: newTestPublishOps(t),
 		mountState:  ms,
 		fuseManager: fm,
 		statPathFn: func(string) (os.FileInfo, error) {
@@ -564,7 +564,7 @@ func TestRunPublishSourceOpSharesPinnedHandleUntilLastRelease(t *testing.T) {
 		t.Fatalf("resolved root = %q, want /vol", resolvedRoot)
 	}
 
-	n := &nodeService{}
+	n := &nodeService{publishOps: newTestPublishOps(t)}
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var opCalls atomic.Int32
@@ -724,7 +724,7 @@ func TestNodePublishClearsStaleTargetBindBeforeMkdir(t *testing.T) {
 	staleBind := true
 	var unmountCalls atomic.Int32
 
-	n := &nodeService{
+	n := &nodeService{publishOps: newTestPublishOps(t),
 		mountState:  ms,
 		fuseManager: fm,
 		statPathFn:  func(string) (os.FileInfo, error) { return os.Stat(existingDir) },
@@ -886,7 +886,7 @@ func TestEnsurePublishSubPathUsesPinnedRootAfterPathReuse(t *testing.T) {
 		t.Fatalf("MkdirAll reused path: %v", err)
 	}
 	hostSubPath := filepath.Join(oldRoot, "vol")
-	n := &nodeService{}
+	n := &nodeService{publishOps: newTestPublishOps(t)}
 	if err := n.ensurePublishSubPath(oldRoot, hostSubPath, state.rootFd, 0750); err != nil {
 		t.Fatalf("ensurePublishSubPath: %v", err)
 	}
@@ -931,7 +931,7 @@ func TestNodePublishBlockedSubPathTimesOutAndReleasesLock(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(releaseStat) }) }
 	defer release()
 	var bindCalls atomic.Int32
-	n := &nodeService{
+	n := &nodeService{publishOps: newTestPublishOps(t),
 		mountState:     ms,
 		fuseManager:    fm,
 		subPathTimeout: 50 * time.Millisecond,
@@ -1015,7 +1015,7 @@ func TestOpenPublishFallbackWhenOpenat2Unsupported(t *testing.T) {
 			}
 			defer unix.Close(rootFd)
 
-			n := &nodeService{}
+			n := &nodeService{publishOps: newTestPublishOps(t)}
 			if err := n.ensurePublishSubPath(mntPath, hostSubPath, rootFd, 0750); err != nil {
 				t.Fatalf("ensurePublishSubPath: %v", err)
 			}
@@ -1063,7 +1063,7 @@ func TestOpenPublishFallbackRejectsEscapingSymlinkWhenOpenat2Unsupported(t *test
 	}
 	defer unix.Close(rootFd)
 
-	n := &nodeService{}
+	n := &nodeService{publishOps: newTestPublishOps(t)}
 	if err := n.ensurePublishSubPath(mntPath, hostSubPath, rootFd, 0750); !errors.Is(err, errBindSourceOutsideMount) {
 		t.Fatalf("ensurePublishSubPath error = %v, want errBindSourceOutsideMount", err)
 	}
@@ -1093,7 +1093,7 @@ func TestOpenPublishFallbackRejectsInMountSymlinkWhenOpenat2Unsupported(t *testi
 	}
 	defer unix.Close(rootFd)
 
-	n := &nodeService{}
+	n := &nodeService{publishOps: newTestPublishOps(t)}
 	if err := n.ensurePublishSubPath(mntPath, hostSubPath, rootFd, 0750); !errors.Is(err, errBindSourceOutsideMount) {
 		t.Fatalf("ensurePublishSubPath error = %v, want errBindSourceOutsideMount", err)
 	}
@@ -1132,7 +1132,7 @@ func TestSharedSubPathWorkerKeepsDuplicatedRootAfterCallerReturns(t *testing.T) 
 		}
 	}()
 
-	n := &nodeService{subPathTimeout: 30 * time.Millisecond}
+	n := &nodeService{publishOps: newTestPublishOps(t), subPathTimeout: 30 * time.Millisecond}
 	entered := make(chan int, 1)
 	releaseWorker := make(chan struct{})
 	var releaseOnce sync.Once
@@ -1247,7 +1247,7 @@ func TestSharedPublishSourceWorkerKeepsDuplicatedRootAfterCallerReturns(t *testi
 		}
 	}()
 
-	n := &nodeService{subPathTimeout: 30 * time.Millisecond}
+	n := &nodeService{publishOps: newTestPublishOps(t), subPathTimeout: 30 * time.Millisecond}
 	entered := make(chan int, 1)
 	releaseWorker := make(chan struct{})
 	var releaseOnce sync.Once
@@ -1352,7 +1352,7 @@ func TestSharedPublishSourceWorkerKeepsDuplicatedRootAfterCallerReturns(t *testi
 
 func TestPinMountRootRejectsMissingMountIDInProduction(t *testing.T) {
 	dir := t.TempDir()
-	n := &nodeService{}
+	var n nodeService
 	fd, mountID, err := n.pinMountRoot(dir)
 	if fd >= 0 {
 		_ = unix.Close(fd)
@@ -1438,12 +1438,12 @@ func TestNodePublishRebindsPinValidationBeforePromotion(t *testing.T) {
 		return nil
 	}
 	var pinChanged atomic.Bool
-	n.verifyPinnedMountRootFn = func(int, string, string) error {
+	n.publishOps.(*testPublishOps).setVerify(func(int, string, string) error {
 		if pinChanged.Load() {
 			return fmt.Errorf("%w: pinned root mount id changed", errStageOwnershipLost)
 		}
 		return nil
-	}
+	})
 	n.bindMountFn = func(context.Context, string, string, bool) error {
 		bindCalls.Add(1)
 		pinChanged.Store(true)
@@ -1476,7 +1476,7 @@ func TestNodePublishRebindsPinValidationBeforePromotion(t *testing.T) {
 }
 
 func TestRunSubPathOpSharesPendingWorkAcrossRetries(t *testing.T) {
-	n := &nodeService{subPathTimeout: 25 * time.Millisecond}
+	n := &nodeService{publishOps: newTestPublishOps(t), subPathTimeout: 25 * time.Millisecond}
 
 	opErr := errors.New("sub-path operation completed")
 	started := make(chan struct{}, 1)
@@ -1554,7 +1554,7 @@ func TestRunSubPathOpSharesPendingWorkAcrossRetries(t *testing.T) {
 }
 
 func TestRunSubPathOpIsolatesReplacementMountGenerations(t *testing.T) {
-	n := &nodeService{subPathTimeout: 25 * time.Millisecond}
+	n := &nodeService{publishOps: newTestPublishOps(t), subPathTimeout: 25 * time.Millisecond}
 	const scope = "/mnt@cluster-1"
 
 	oldStarted := make(chan struct{})

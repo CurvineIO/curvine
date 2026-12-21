@@ -61,30 +61,22 @@ func TestLockTargetUsesFixedStripes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lockTarget(%q): %v", pathA, err)
 	}
-	acquired := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		unlockB, err := n.lockTarget(context.Background(), pathB)
-		if err != nil {
-			t.Errorf("lockTarget(%q): %v", pathB, err)
-			return
-		}
-		close(acquired)
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancelWait()
+	unlockB, err := n.lockTarget(waitCtx, pathB)
+	if err == nil {
 		unlockB()
-	}()
-	select {
-	case <-acquired:
 		t.Fatal("targets sharing a stripe acquired their lock concurrently")
-	case <-time.After(50 * time.Millisecond):
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lockTarget(%q) while stripe held error = %v, want deadline exceeded", pathB, err)
 	}
 	unlockA()
-	select {
-	case <-acquired:
-	case <-time.After(time.Second):
-		t.Fatal("target lock was not released")
+	unlockB, err = n.lockTarget(context.Background(), pathB)
+	if err != nil {
+		t.Fatalf("lockTarget(%q) after release: %v", pathB, err)
 	}
-	<-done
+	unlockB()
 }
 
 func TestNodeUnstageWaitsForMountLifecycleLock(t *testing.T) {
@@ -109,14 +101,16 @@ func TestNodeUnstageWaitsForMountLifecycleLock(t *testing.T) {
 	}
 	n := &nodeService{mountState: ms, fuseManager: fm}
 
-	unlock := n.lockMount(mnt, cluster)
-	done := make(chan error, 1)
-	go func() {
-		_, err := n.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: volume})
-		done <- err
-	}()
-
-	time.Sleep(30 * time.Millisecond)
+	unlockLifecycle, err := acquireCrossProcessLock(context.Background(), "lifecycle", mountLifecycleKey(mnt, cluster))
+	if err != nil {
+		t.Fatalf("acquire lifecycle lock: %v", err)
+	}
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancelWait()
+	_, err = n.NodeUnstageVolume(waitCtx, &csipb.NodeUnstageVolumeRequest{VolumeId: volume})
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("NodeUnstageVolume while lifecycle lock held code = %v, want DeadlineExceeded (err=%v)", status.Code(err), err)
+	}
 	if got := atomic.LoadInt32(&unmounts); got != 0 {
 		t.Fatalf("unstage bypassed lifecycle lock: unmounts=%d", got)
 	}
@@ -124,7 +118,12 @@ func TestNodeUnstageWaitsForMountLifecycleLock(t *testing.T) {
 		t.Fatalf("unstage mutated state while lock held: %+v ok=%v", mount, ok)
 	}
 
-	unlock()
+	unlockLifecycle()
+	done := make(chan error, 1)
+	go func() {
+		_, err := n.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: volume})
+		done <- err
+	}()
 	select {
 	case err := <-done:
 		if err != nil {
@@ -241,28 +240,25 @@ func TestNodeUnpublishWaitsForAliasedTargetPublish(t *testing.T) {
 		t.Fatal("failed to construct alias with a distinct raw lock stripe")
 	}
 
-	var inBind atomic.Bool
 	bindStarted := make(chan struct{})
 	releaseBind := make(chan struct{})
-	inspectedAfterBind := make(chan struct{})
-	var inspectOnce sync.Once
+	var unmountCalls atomic.Int32
 	env.n.targetBindMatchesFn = func(string, string, string, bool) (bool, error) {
 		return false, nil
 	}
 	env.n.mountedInTable = func(string) (bool, error) {
-		if inBind.Load() {
-			inspectOnce.Do(func() { close(inspectedAfterBind) })
-		}
 		return false, nil
+	}
+	env.n.lazyUnmount = func(string) error {
+		unmountCalls.Add(1)
+		return nil
 	}
 	env.n.mkdirAllFn = func(path string, perm os.FileMode) error {
 		return os.MkdirAll(path, perm)
 	}
 	env.n.bindMountFn = func(context.Context, string, string, bool) error {
-		inBind.Store(true)
 		close(bindStarted)
 		<-releaseBind
-		inBind.Store(false)
 		return nil
 	}
 
@@ -280,21 +276,17 @@ func TestNodeUnpublishWaitsForAliasedTargetPublish(t *testing.T) {
 		t.Fatal("NodePublishVolume never reached its bind mount")
 	}
 
-	unpublishDone := make(chan error, 1)
-	go func() {
-		_, err := env.n.NodeUnpublishVolume(context.Background(), &csipb.NodeUnpublishVolumeRequest{
-			VolumeId:   volume,
-			TargetPath: aliasTarget,
-		})
-		unpublishDone <- err
-	}()
-	select {
-	case <-inspectedAfterBind:
-		close(releaseBind)
-		<-publishDone
-		<-unpublishDone
-		t.Fatal("NodeUnpublishVolume inspected the target while an aliased publish held the target lock")
-	case <-time.After(150 * time.Millisecond):
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancelWait()
+	_, err = env.n.NodeUnpublishVolume(waitCtx, &csipb.NodeUnpublishVolumeRequest{
+		VolumeId:   volume,
+		TargetPath: aliasTarget,
+	})
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("NodeUnpublishVolume while aliased target lock held code = %v, want DeadlineExceeded (err=%v)", status.Code(err), err)
+	}
+	if got := unmountCalls.Load(); got != 0 {
+		t.Fatalf("unmount calls = %d, want 0 while aliased target lock held", got)
 	}
 	close(releaseBind)
 
@@ -306,13 +298,11 @@ func TestNodeUnpublishWaitsForAliasedTargetPublish(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("NodePublishVolume did not finish after bind release")
 	}
-	select {
-	case err := <-unpublishDone:
-		if err != nil {
-			t.Fatalf("NodeUnpublishVolume: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("NodeUnpublishVolume did not finish after target lock release")
+	if _, err := env.n.NodeUnpublishVolume(context.Background(), &csipb.NodeUnpublishVolumeRequest{
+		VolumeId:   volume,
+		TargetPath: aliasTarget,
+	}); err != nil {
+		t.Fatalf("NodeUnpublishVolume after target lock release: %v", err)
 	}
 }
 

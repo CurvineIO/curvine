@@ -60,6 +60,7 @@ func newPublishTestEnv(t *testing.T, volume, fsPath, master string) *publishTest
 	n := &nodeService{
 		mountState:  ms,
 		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
 		statPathFn:  func(string) (os.FileInfo, error) { return os.Stat(existingDir) },
 	}
 	return &publishTestEnv{ms: ms, n: n, mnt: mnt, clusterID: clusterID, existingDir: existingDir}
@@ -91,6 +92,7 @@ func newHealthySharedPublishNode(t *testing.T, ownerVolume, master, fsPath strin
 	n := &nodeService{
 		mountState:  ms,
 		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
 		statPathFn:  statFn,
 		targetBindMatchesFn: func(string, string, string, bool) (bool, error) {
 			return false, nil

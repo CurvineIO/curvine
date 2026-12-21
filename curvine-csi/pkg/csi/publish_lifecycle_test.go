@@ -502,7 +502,7 @@ func TestNodePublishHealthySharedMountPersistsPendingOwnership(t *testing.T) {
 		bindCalls     atomic.Int32
 		targetMounted atomic.Bool
 	)
-	n := &nodeService{
+	n := &nodeService{publishOps: newTestPublishOps(t),
 		mountState:  ms,
 		fuseManager: fm,
 		statPathFn: func(string) (os.FileInfo, error) {
@@ -765,7 +765,7 @@ func TestStalePublishRollbackDoesNotUnmountNewerPublish(t *testing.T) {
 	releaseOnce := sync.OnceFunc(func() { close(releaseFirstBind) })
 	defer releaseOnce()
 
-	n := &nodeService{
+	n := &nodeService{publishOps: newTestPublishOps(t),
 		mountState:  ms,
 		fuseManager: fm,
 		statPathFn: func(string) (os.FileInfo, error) {
@@ -985,7 +985,7 @@ func TestNodeUnstageNotBlockedByStalledPublishAndRestagedPublishAborts(t *testin
 	releaseStat := make(chan struct{})
 	var statOnce sync.Once
 	var bindCalls atomic.Int32
-	n := &nodeService{
+	n := &nodeService{publishOps: newTestPublishOps(t),
 		mountState:  ms,
 		fuseManager: fm,
 		statPathFn: func(string) (os.FileInfo, error) {
@@ -1098,7 +1098,7 @@ func TestCanceledNodePublishDoesNotBindOrRecordVolume(t *testing.T) {
 	releaseStat := make(chan struct{})
 	var statOnce sync.Once
 	var bindCalls atomic.Int32
-	n := &nodeService{
+	n := &nodeService{publishOps: newTestPublishOps(t),
 		mountState:  ms,
 		fuseManager: fm,
 		statPathFn: func(string) (os.FileInfo, error) {
@@ -1185,7 +1185,7 @@ func TestNodePublishRollsBackBindWhenMountGenerationChanges(t *testing.T) {
 	releaseBind := make(chan struct{})
 	var bindOnce sync.Once
 	var rolledBack atomic.Int32
-	n := &nodeService{
+	n := &nodeService{publishOps: newTestPublishOps(t),
 		mountState:  ms,
 		fuseManager: fm,
 		statPathFn: func(string) (os.FileInfo, error) {
@@ -1263,7 +1263,7 @@ func TestNodePublishRollsBackBindWhenMountGenerationChanges(t *testing.T) {
 }
 
 func TestNodePublishAndStageRejectDisallowedParameters(t *testing.T) {
-	n := &nodeService{}
+	n := &nodeService{publishOps: newTestPublishOps(t)}
 	rejected := map[string]string{
 		"master-addrs": "m1:8995",
 		"curvine-path": "/data/vol",
@@ -1304,7 +1304,7 @@ func TestNodePublishDoesNotTrustStaleFuseStateAndFailsWhenRestageFails(t *testin
 	fm.spawnFuseFn = func(context.Context, fuseSpawnRequest) (*FuseProcess, error) {
 		return nil, errors.New("spawn failed")
 	}
-	n := &nodeService{mountState: ms, fuseManager: fm}
+	n := &nodeService{publishOps: newTestPublishOps(t), mountState: ms, fuseManager: fm}
 	target := filepath.Join(t.TempDir(), "target")
 
 	_, err := n.NodePublishVolume(context.Background(), publishRequest(
@@ -1540,7 +1540,7 @@ func TestNodeUnstageSharedMountAdvancesEpoch(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(releaseStat) }) }
 	defer release()
 	var bindCalls atomic.Int32
-	n := &nodeService{
+	n := &nodeService{publishOps: newTestPublishOps(t),
 		mountState:  ms,
 		fuseManager: fm,
 		statPathFn: func(string) (os.FileInfo, error) {
@@ -1643,7 +1643,7 @@ func TestNodePublishImplicitStageSerializesWithUnstage(t *testing.T) {
 		}, nil
 	}
 	existingDir := t.TempDir()
-	n := &nodeService{
+	n := &nodeService{publishOps: newTestPublishOps(t),
 		mountState:          ms,
 		fuseManager:         fm,
 		statPathFn:          func(string) (os.FileInfo, error) { return os.Stat(existingDir) },
@@ -1774,7 +1774,7 @@ func TestNodePublishImplicitStageCarriesTokenAcrossRestage(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(releaseStat) }) }
 	defer release()
 	var mkdirCalls, bindCalls atomic.Int32
-	n := &nodeService{
+	n := &nodeService{publishOps: newTestPublishOps(t),
 		mountState:  ms,
 		fuseManager: fm,
 		statPathFn: func(path string) (os.FileInfo, error) {

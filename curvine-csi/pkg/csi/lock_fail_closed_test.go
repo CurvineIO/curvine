@@ -24,6 +24,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	csipb "github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestCSILockDirRejectsRelativeEnvAndUnavailablePaths(t *testing.T) {
@@ -133,6 +137,51 @@ func TestCSILockDefaultsUnderStagingBase(t *testing.T) {
 	defer unlock()
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("default lock directory missing: %v", err)
+	}
+}
+
+func TestNodeStageAndUnstageFailClosedWhenLifecycleLockUnavailable(t *testing.T) {
+	const (
+		master = "m1:8995"
+		fsPath = "/data"
+		mnt    = "/mnt/lock-fail-closed"
+	)
+	t.Setenv(EnvCSILockDir, "relative-lock-dir")
+	ms := newTestMountState(t)
+	fm := newSeamFuseManager(ms)
+	fm.spawnFuseFn = func(context.Context, fuseSpawnRequest) (*FuseProcess, error) {
+		t.Fatal("FUSE spawn must not run without the lifecycle lock")
+		return nil, errors.New("unreachable")
+	}
+	n := &nodeService{mountState: ms, fuseManager: fm}
+
+	volumeID := GenerateVolumeHandle(master, fsPath, "pvc-lock-fail-closed")
+	_, err := n.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+		VolumeId:          volumeID,
+		StagingTargetPath: filepath.Join(t.TempDir(), "stage"),
+		VolumeContext: map[string]string{
+			"master-addrs": master,
+			"fs-path":      fsPath,
+		},
+	})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("NodeStageVolume code = %v, want Unavailable (err=%v)", status.Code(err), err)
+	}
+	if len(ms.GetAllMounts()) != 0 {
+		t.Fatalf("NodeStageVolume persisted state without lifecycle lock: %+v", ms.GetAllMounts())
+	}
+
+	if err := ms.AddMount(&MountInfo{
+		MntPath: mnt, ClusterID: "cluster-lock", FSPath: fsPath, MasterAddrs: master, StageVolumes: []string{volumeID},
+	}); err != nil {
+		t.Fatalf("AddMount: %v", err)
+	}
+	_, err = n.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: volumeID})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("NodeUnstageVolume code = %v, want Unavailable (err=%v)", status.Code(err), err)
+	}
+	if _, ok := ms.GetMount(mnt, "cluster-lock"); !ok {
+		t.Fatal("NodeUnstageVolume removed mount state without lifecycle lock")
 	}
 }
 
