@@ -16,14 +16,9 @@ package csi
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"strconv"
 )
-
-func procFDPath(fd int) string {
-	return fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), fd)
-}
 
 func mountIDForPath(target string) (string, error) {
 	data, err := os.ReadFile("/proc/self/mountinfo")

@@ -796,8 +796,8 @@ func (fm *FuseManager) MountReady(mntPath, clusterID string) (bool, error) {
 }
 
 // StopFuseProcess stops a FUSE process and clears its mount state.
-func (fm *FuseManager) StopFuseProcess(mntPath, clusterID string) error {
-	return fm.StopFuseProcessFenced(mntPath, clusterID, "")
+func (fm *FuseManager) StopFuseProcess(ctx context.Context, mntPath, clusterID string) error {
+	return fm.StopFuseProcessFenced(ctx, mntPath, clusterID, "")
 }
 
 func (fm *FuseManager) verifyTeardownClaim(mntPath, clusterID, claimID string) (bool, error) {
@@ -819,7 +819,7 @@ func (fm *FuseManager) verifyTeardownClaim(mntPath, clusterID, claimID string) (
 // destructive step so a delayed instance cannot unmount or signal a replacement
 // mount created after another owner completed teardown. A missing mount record
 // means teardown already completed and returns success before side effects.
-func (fm *FuseManager) StopFuseProcessFenced(mntPath, clusterID, claimID string) error {
+func (fm *FuseManager) StopFuseProcessFenced(ctx context.Context, mntPath, clusterID, claimID string) error {
 	key := getProcessKey(mntPath, clusterID)
 	unlockMount := fm.lockMountOp(key)
 	defer unlockMount()
@@ -896,7 +896,7 @@ func (fm *FuseManager) StopFuseProcessFenced(mntPath, clusterID, claimID string)
 	if err := verifyMountIdentity(false); err != nil {
 		return err
 	}
-	unlockLifecycle, err := fm.lockMountLifecycle(context.Background(), mntPath, clusterID)
+	unlockLifecycle, err := fm.lockMountLifecycle(ctx, mntPath, clusterID)
 	if err != nil {
 		return fmt.Errorf("failed to lock mount lifecycle for %s: %w", key, err)
 	}

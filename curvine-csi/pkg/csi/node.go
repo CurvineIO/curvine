@@ -256,7 +256,7 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 		// No more volumes using this mount, stop FUSE process
 		klog.Infof("RequestID: %s, No more volumes using mount point %s@%s, stopping FUSE process",
 			requestID, mntPath, clusterID)
-		if err := n.fuseManager.StopFuseProcess(mntPath, clusterID); err != nil {
+		if err := n.fuseManager.StopFuseProcess(ctx, mntPath, clusterID); err != nil {
 			klog.Warningf("RequestID: %s, Failed to stop FUSE process: %v", requestID, err)
 		}
 	}
