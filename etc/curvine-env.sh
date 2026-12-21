@@ -51,10 +51,11 @@ export CURVINE_LOG_DIR=${CURVINE_LOG_DIR:-$CURVINE_HOME/logs}
 # stopped, even with the flag off, so it cannot be left behind.
 export CURVINE_ENABLE_S3_GATEWAY=${CURVINE_ENABLE_S3_GATEWAY:-0}
 
-# COSN mounts create an embedded libhdfs JVM inside the worker/transfer
-# process. Without this, HotSpot caps its heap at 1/4 of physical RAM and that
-# committed heap stays resident after a load. Uncomment to size it explicitly;
-# keep at least 4g for concurrent 8 MiB preads and restart the process after
-# changing it. See crates/adapters/curvine-ufs-cosn/README.md,
-# "Embedded libhdfs JVM".
+# COSN mounts create an embedded libhdfs JVM inside every Curvine process that
+# opens one (worker, transfer, or a fuse client built with --ufs cosn).
+# Without this, HotSpot caps its heap at 1/4 of physical RAM and that committed
+# heap stays resident after a load. Uncomment to size it explicitly; keep at
+# least 4g for concurrent 8 MiB preads and restart the worker, transfer, and
+# fuse client processes after changing it. See
+# crates/adapters/curvine-ufs-cosn/README.md, "Embedded libhdfs JVM".
 # export LIBHDFS_OPTS="-Xmx4g -XX:MaxMetaspaceSize=512m"
