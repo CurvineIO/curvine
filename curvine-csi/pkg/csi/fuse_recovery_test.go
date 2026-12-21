@@ -61,7 +61,7 @@ func TestStopFuseProcessFencedSkipsCompletedAndReplacementMounts(t *testing.T) {
 	if err := ms.RemoveMountIfClaimed(mnt, cluster, claim); err != nil {
 		t.Fatalf("RemoveMountIfClaimed: %v", err)
 	}
-	if err := fm.StopFuseProcessFenced(mnt, cluster, claim); err != nil {
+	if err := fm.StopFuseProcessFenced(context.Background(), mnt, cluster, claim); err != nil {
 		t.Fatalf("StopFuseProcessFenced completed: %v", err)
 	}
 	if unmountCalls.Load() != 0 {
@@ -82,7 +82,7 @@ func TestStopFuseProcessFencedSkipsCompletedAndReplacementMounts(t *testing.T) {
 	}, "vol-new"); err != nil {
 		t.Fatalf("EnsureStageVolume replacement: %v", err)
 	}
-	if err := fm.StopFuseProcessFenced(mnt, cluster, claim); !errors.Is(err, errMountTeardownFenced) {
+	if err := fm.StopFuseProcessFenced(context.Background(), mnt, cluster, claim); !errors.Is(err, errMountTeardownFenced) {
 		t.Fatalf("delayed Stop error = %v, want errMountTeardownFenced", err)
 	}
 	if unmountCalls.Load() != 0 {
@@ -90,6 +90,41 @@ func TestStopFuseProcessFencedSkipsCompletedAndReplacementMounts(t *testing.T) {
 	}
 	if mount, ok := msB.GetMount(mnt, cluster); !ok || !containsVolume(mount.StageVolumes, "vol-new") {
 		t.Fatalf("replacement mount changed by delayed Stop: %+v ok=%v", mount, ok)
+	}
+}
+
+func TestStopFuseProcessFencedLifecycleLockWaitHonorsContext(t *testing.T) {
+	lockRoot := t.TempDir()
+	t.Setenv(EnvCSILockDir, lockRoot)
+	ms := newTestMountState(t)
+	const (
+		mnt     = "/mnt/stop-fence-context"
+		cluster = "cluster-stop-fence-context"
+	)
+	if err := ms.AddMount(&MountInfo{MntPath: mnt, ClusterID: cluster, FusePID: 11}); err != nil {
+		t.Fatalf("AddMount: %v", err)
+	}
+	if err := ms.AddVolume(mnt, cluster, "vol-a"); err != nil {
+		t.Fatalf("AddVolume: %v", err)
+	}
+	cleanup, claim, err := ms.ReleaseVolumeForTeardown(mnt, cluster, "vol-a")
+	if err != nil || !cleanup || claim == "" {
+		t.Fatalf("ReleaseVolumeForTeardown = (cleanup=%v claim=%q err=%v)", cleanup, claim, err)
+	}
+	fm := newSeamFuseManager(ms)
+	key := getProcessKey(mnt, cluster)
+	fm.processes[key] = &FuseProcess{MntPath: mnt, ClusterID: cluster, PID: 11, StartTime: "11"}
+
+	unlock, err := acquireCrossProcessLock(context.Background(), "mount", mountLifecycleKey(mnt, cluster))
+	if err != nil {
+		t.Fatalf("hold lifecycle lock: %v", err)
+	}
+	defer unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	if err := fm.StopFuseProcessFenced(ctx, mnt, cluster, claim); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("StopFuseProcessFenced while lifecycle lock held error = %v, want context deadline", err)
 	}
 }
 
@@ -404,7 +439,7 @@ func TestStopFuseProcessFencedRejectsReplacementAfterPausedClaimCheck(t *testing
 
 	done := make(chan error, 1)
 	go func() {
-		done <- fmA.StopFuseProcessFenced(mnt, cluster, claimA)
+		done <- fmA.StopFuseProcessFenced(context.Background(), mnt, cluster, claimA)
 	}()
 	select {
 	case <-entered:
@@ -419,7 +454,7 @@ func TestStopFuseProcessFencedRejectsReplacementAfterPausedClaimCheck(t *testing
 	if err != nil || !cleanupB || claimB == "" || claimB == claimA {
 		t.Fatalf("takeover release on B = (cleanup=%v claim=%q prev=%q err=%v)", cleanupB, claimB, claimA, err)
 	}
-	if err := fmB.StopFuseProcessFenced(mnt, cluster, claimB); err != nil {
+	if err := fmB.StopFuseProcessFenced(context.Background(), mnt, cluster, claimB); err != nil {
 		t.Fatalf("takeover StopFuseProcessFenced B: %v", err)
 	}
 	if err := msB.EnsureStageVolume(&MountInfo{
@@ -490,7 +525,7 @@ func TestStopFuseProcessFencedSecretValidationDoesNotHoldGlobalMutex(t *testing.
 
 	done := make(chan error, 1)
 	go func() {
-		done <- fm.StopFuseProcessFenced(mnt, cluster, claim)
+		done <- fm.StopFuseProcessFenced(context.Background(), mnt, cluster, claim)
 	}()
 	select {
 	case <-blocked:
@@ -561,7 +596,7 @@ func TestStopFuseProcessFencedRevalidatesProcessEntryAfterPause(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- fm.StopFuseProcessFenced(mnt, cluster, claim)
+		done <- fm.StopFuseProcessFenced(context.Background(), mnt, cluster, claim)
 	}()
 	select {
 	case <-entered:
@@ -863,7 +898,7 @@ func TestStopFuseProcessKeepsTrackingWhenKillFails(t *testing.T) {
 		return nil
 	}
 
-	if err := fm.StopFuseProcess(mnt, cluster); err == nil {
+	if err := fm.StopFuseProcess(context.Background(), mnt, cluster); err == nil {
 		t.Fatal("StopFuseProcess succeeded although the daemon was not signalled")
 	}
 	if _, ok := fm.GetFuseProcess(mnt, cluster); !ok {
@@ -877,7 +912,7 @@ func TestStopFuseProcessKeepsTrackingWhenKillFails(t *testing.T) {
 	}
 
 	fm.killPIDFn = func(int) error { return nil }
-	if err := fm.StopFuseProcess(mnt, cluster); err != nil {
+	if err := fm.StopFuseProcess(context.Background(), mnt, cluster); err != nil {
 		t.Fatalf("StopFuseProcess retry: %v", err)
 	}
 	if _, ok := fm.GetFuseProcess(mnt, cluster); ok {
@@ -910,7 +945,7 @@ func TestStopFuseProcessKeepsOwnershipWhenMountStateRemovalFails(t *testing.T) {
 	failNext := injectSecretUpdateFailure(t, ms)
 	failNext.Store(true)
 
-	if err := fm.StopFuseProcess(mnt, cluster); err == nil {
+	if err := fm.StopFuseProcess(context.Background(), mnt, cluster); err == nil {
 		t.Fatal("StopFuseProcess succeeded although mount-state removal failed")
 	}
 	if mount, ok := ms.GetMount(mnt, cluster); !ok || mount.RefCount != 1 {
@@ -921,7 +956,7 @@ func TestStopFuseProcessKeepsOwnershipWhenMountStateRemovalFails(t *testing.T) {
 		t.Fatalf("failed removal changed persisted state: %+v ok=%v", mount, ok)
 	}
 
-	if err := fm.StopFuseProcess(mnt, cluster); err != nil {
+	if err := fm.StopFuseProcess(context.Background(), mnt, cluster); err != nil {
 		t.Fatalf("StopFuseProcess retry: %v", err)
 	}
 	if _, ok := ms.GetMount(mnt, cluster); ok {
@@ -958,7 +993,7 @@ func TestStopFuseProcessPropagatesStrayKillFailure(t *testing.T) {
 		return nil
 	}
 
-	if err := fm.StopFuseProcess(mnt, cluster); err == nil {
+	if err := fm.StopFuseProcess(context.Background(), mnt, cluster); err == nil {
 		t.Fatal("StopFuseProcess succeeded although the stray daemon survived")
 	}
 	if _, ok := ms.GetMount(mnt, cluster); !ok {
@@ -969,7 +1004,7 @@ func TestStopFuseProcessPropagatesStrayKillFailure(t *testing.T) {
 	}
 
 	fm.listFuseProcsFn = func(string) []fuseProcInfo { return nil }
-	if err := fm.StopFuseProcess(mnt, cluster); err != nil {
+	if err := fm.StopFuseProcess(context.Background(), mnt, cluster); err != nil {
 		t.Fatalf("StopFuseProcess retry: %v", err)
 	}
 	if _, ok := ms.GetMount(mnt, cluster); ok {
