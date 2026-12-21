@@ -606,6 +606,7 @@ pub fn is_sensitive_config_key(key: &str) -> bool {
         "s3.credentials.external_id",
         "s3.credentials.disable_config_load",
         "s3.credentials.disable_ec2_metadata",
+        "cosn.credentials.type",
     ];
     if NON_SECRET.contains(&key.as_str()) {
         return false;
@@ -985,6 +986,7 @@ mod tests {
             "s3.credentials.disable_config_load",
             "s3.credentials.disable_ec2_metadata",
             "s3.endpoint_url",
+            "cosn.credentials.type",
         ] {
             assert!(!is_sensitive_config_key(key), "{key} must not be masked");
         }

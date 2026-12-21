@@ -3633,6 +3633,117 @@ fn test_reject_s3_mount_auto_with_static_credentials_before_persist() -> CommonR
 }
 
 #[test]
+fn test_cosn_mount_auto_is_gated_and_rejected_before_persist() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (fs, js, _loader, _js2, _fs2) = setup_pair("reject-cosn-mount-auto");
+    let mnt_mgr = js.mount_manager();
+    let mount_path = "/mnt/cosn";
+    let mount = Path::from_str(mount_path)?;
+    let opts = MountOptions::builder()
+        .add_property("cosn.credentials.type", "auto")
+        .build();
+
+    let err = mnt_mgr
+        .mount(None, mount_path, "cosn://bucket-1250000000/path", &opts)
+        .expect_err("a COSN auto mount must be gated by the master");
+
+    assert!(
+        err.to_string()
+            .contains("master.cosn_allow_env_credentials"),
+        "unexpected error: {}",
+        err
+    );
+    assert!(mnt_mgr.get_mount_info(&mount)?.is_none());
+    assert!(!fs.exists(mount_path)?);
+    Ok(())
+}
+
+#[test]
+fn test_cosn_mount_auto_is_accepted_with_opt_in() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (fs, js, _loader, _js2, _fs2) = setup_pair_with_conf("cosn-mount-auto", |conf| {
+        conf.master.cosn_allow_env_credentials = true
+    });
+    let mnt_mgr = js.mount_manager();
+    let mount_path = "/mnt/cosn";
+    let mount = Path::from_str(mount_path)?;
+    let opts = MountOptions::builder()
+        .add_property("cosn.credentials.type", "auto")
+        .build();
+
+    mnt_mgr.mount(None, mount_path, "cosn://bucket-1250000000/path", &opts)?;
+
+    let info = mnt_mgr
+        .get_mount_info(&mount)?
+        .expect("an opted-in COSN auto mount must be stored");
+    assert_eq!(
+        info.properties
+            .get("cosn.credentials.type")
+            .map(String::as_str),
+        Some("auto")
+    );
+    assert_eq!(info.properties.len(), 1);
+    assert!(fs.exists(mount_path)?);
+    Ok(())
+}
+
+#[test]
+fn test_reject_cosn_mount_auto_with_cos_properties_before_persist() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (fs, js, _loader, _js2, _fs2) =
+        setup_pair_with_conf("reject-cosn-mount-auto-property", |conf| {
+            conf.master.cosn_allow_env_credentials = true
+        });
+    let mnt_mgr = js.mount_manager();
+    let mount_path = "/mnt/cosn";
+    let mount = Path::from_str(mount_path)?;
+    let opts = MountOptions::builder()
+        .add_property("cosn.credentials.type", "auto")
+        .add_property("cosn.appid", "1250000000")
+        .build();
+
+    let err = mnt_mgr
+        .mount(None, mount_path, "cosn://bucket-1250000000/path", &opts)
+        .expect_err("auto must not silently ignore COS configuration on the mount");
+
+    assert!(
+        err.to_string().contains("cosn.appid"),
+        "unexpected error: {}",
+        err
+    );
+    assert!(mnt_mgr.get_mount_info(&mount)?.is_none());
+    assert!(!fs.exists(mount_path)?);
+    Ok(())
+}
+
+#[test]
+fn test_cosn_static_mount_needs_no_environment_opt_in() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (fs, js, _loader, _js2, _fs2) = setup_pair("cosn-mount-static");
+    let mnt_mgr = js.mount_manager();
+    let mount_path = "/mnt/cosn";
+    let mount = Path::from_str(mount_path)?;
+    let opts = MountOptions::builder()
+        .add_property("cosn.secretId", "AKIDxxx")
+        .add_property("cosn.secretKey", "secret")
+        .add_property("cosn.region", "ap-guangzhou")
+        .add_property("cosn.appid", "1250000000")
+        .build();
+
+    mnt_mgr.mount(None, mount_path, "cosn://bucket-1250000000/path", &opts)?;
+
+    let info = mnt_mgr
+        .get_mount_info(&mount)?
+        .expect("a static COSN mount must be stored");
+    assert_eq!(
+        info.properties.get("cosn.secretId").map(String::as_str),
+        Some("AKIDxxx")
+    );
+    assert!(fs.exists(mount_path)?);
+    Ok(())
+}
+
+#[test]
 fn test_s3_mount_update_rotates_session_token_through_legacy_alias() -> CommonResult<()> {
     let _serial = master_fs_test_serial();
     let (_fs, js, _loader, _js2, _fs2) = setup_pair("s3-mount-update-token-alias");
