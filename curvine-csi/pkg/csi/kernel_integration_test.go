@@ -16,6 +16,7 @@ package csi
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
+	"golang.org/x/sys/unix"
 )
 
 // TestKernelStagePublishUnstageWithLiveFUSE exercises the production
@@ -195,6 +197,73 @@ func TestKernelStagePublishUnstageWithLiveFUSE(t *testing.T) {
 	}
 	waitProcessGone(t, helperPID, 5*time.Second, true)
 	t.Logf("unpublish and unstage ok: mount and FUSE daemon removed")
+
+	exercisePinnedPathKernelOps(t, root)
+}
+
+func exercisePinnedPathKernelOps(t *testing.T, root string) {
+	t.Helper()
+	mountRoot := filepath.Join(root, "pinned-root")
+	if err := os.MkdirAll(mountRoot, 0700); err != nil {
+		t.Fatalf("mkdir tmpfs root: %v", err)
+	}
+	if err := unix.Mount("tmpfs", mountRoot, "tmpfs", 0, ""); err != nil {
+		t.Fatalf("mount tmpfs at %s: %v", mountRoot, err)
+	}
+	defer func() {
+		if err := umountLazy(mountRoot); err != nil {
+			t.Logf("unmount tmpfs %s: %v", mountRoot, err)
+		}
+	}()
+	rootFd, err := openMountRootHandle(mountRoot)
+	if err != nil {
+		t.Fatalf("pin tmpfs root: %v", err)
+	}
+	defer unix.Close(rootFd)
+
+	outside := filepath.Join(root, "outside")
+	if err := os.MkdirAll(outside, 0700); err != nil {
+		t.Fatalf("mkdir outside tree: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(mountRoot, "escape")); err != nil {
+		t.Fatalf("create escape symlink: %v", err)
+	}
+
+	if _, _, err := openPublishSourceBeneath(rootFd, "escape"); !errors.Is(err, errBindSourceOutsideMount) {
+		t.Fatalf("openat2 escape symlink error = %v, want errBindSourceOutsideMount", err)
+	}
+	if err := mkdirAllBeneathRoot(rootFd, "escape/child", 0750); !errors.Is(err, errBindSourceOutsideMount) {
+		t.Fatalf("mkdirat escape symlink error = %v, want errBindSourceOutsideMount", err)
+	}
+
+	previousOpenat2 := openat2Path
+	openat2Path = func(int, string, *unix.OpenHow) (int, error) {
+		return -1, unix.ENOSYS
+	}
+	defer func() { openat2Path = previousOpenat2 }()
+
+	if _, _, err := openPublishSourceBeneath(rootFd, "escape"); !errors.Is(err, errBindSourceOutsideMount) {
+		t.Fatalf("openat fallback escape symlink error = %v, want errBindSourceOutsideMount", err)
+	}
+	if err := mkdirAllBeneathRoot(rootFd, "escape/child", 0750); !errors.Is(err, errBindSourceOutsideMount) {
+		t.Fatalf("openat fallback mkdir escape symlink error = %v, want errBindSourceOutsideMount", err)
+	}
+	if err := mkdirAllBeneathRoot(rootFd, "nested/child", 0750); err != nil {
+		t.Fatalf("openat fallback mkdirat: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(mountRoot, "nested", "child"))
+	if err != nil || !info.IsDir() {
+		t.Fatalf("stat created tmpfs sub-path: info=%v err=%v", info, err)
+	}
+	srcFd, rootRel, err := openPublishSourceBeneath(rootFd, "nested/child")
+	if err != nil {
+		t.Fatalf("openat fallback open source: %v", err)
+	}
+	_ = unix.Close(srcFd)
+	if rootRel != "/nested/child" {
+		t.Fatalf("openat fallback source root = %q, want /nested/child", rootRel)
+	}
+	t.Logf("pinned path kernel ops ok: openat2/fallback symlink escape rejected, fallback mkdirat/open succeeded")
 }
 
 type integrationMountEntry struct {
