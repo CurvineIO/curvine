@@ -27,29 +27,31 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-	"k8s.io/klog"
 )
 
 const EnvCSILockDir = "CURVINE_CSI_LOCK_DIR"
 
 var errCrossProcessLockInterrupted = errors.New("cross-process lock interrupted")
 
-func csiLockDir() string {
-	if value := strings.TrimSpace(os.Getenv(EnvCSILockDir)); value != "" && filepath.IsAbs(value) {
-		dir := filepath.Join(filepath.Clean(value), ".locks")
-		if err := os.MkdirAll(dir, 0700); err == nil {
-			return dir
-		} else {
-			klog.Warningf("Failed to create lock directory %s: %v", dir, err)
+// csiLockDir returns the shared directory for cross-process lock files. Locking
+// is fail-closed: an unusable directory fails the operation instead of falling
+// back to a per-container path that other CSI plugin instances cannot see.
+func csiLockDir() (string, error) {
+	if value := strings.TrimSpace(os.Getenv(EnvCSILockDir)); value != "" {
+		if !filepath.IsAbs(value) {
+			return "", fmt.Errorf("%s must be an absolute path, got %q", EnvCSILockDir, value)
 		}
+		dir := filepath.Join(filepath.Clean(value), ".locks")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return "", fmt.Errorf("create CSI lock directory %s: %w", dir, err)
+		}
+		return dir, nil
 	}
 	shared := filepath.Join(ResolveFuseStagingBaseDir(), ".locks")
-	if err := os.MkdirAll(shared, 0700); err == nil {
-		return shared
-	} else {
-		klog.Warningf("Shared CSI lock directory %s unavailable, falling back to per-container lock directory: %v", shared, err)
+	if err := os.MkdirAll(shared, 0700); err != nil {
+		return "", fmt.Errorf("create shared CSI lock directory %s: %w", shared, err)
 	}
-	return filepath.Join(os.TempDir(), fmt.Sprintf("curvine-csi-locks-%d", os.Getuid()))
+	return shared, nil
 }
 
 func acquireCrossProcessLock(ctx context.Context, kind, key string) (func(), error) {
@@ -59,9 +61,9 @@ func acquireCrossProcessLock(ctx context.Context, kind, key string) (func(), err
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	dir := csiLockDir()
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, fmt.Errorf("create CSI lock directory %s: %w", dir, err)
+	dir, err := csiLockDir()
+	if err != nil {
+		return nil, err
 	}
 	sum := sha256.Sum256([]byte(key))
 	lockPath := filepath.Join(dir, fmt.Sprintf("%s-%s.lock", kind, hex.EncodeToString(sum[:16])))
