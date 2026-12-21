@@ -147,6 +147,8 @@ What to edit before you apply, if your cluster differs:
   If the node plugin mounts the host kubelet root at `/var/lib/kubelet` inside the container (as the stock manifests do), keep `FUSE_STAGING_BASE_DIR` at its default; only the host-side value needs changing.
 
   Both values are read when the node plugin starts and must be absolute; the plugin refuses to start otherwise. Changing them on a running node does not migrate existing mounts: mount state is keyed by the full staging path (`<base>/<mount-key>/fuse-mount`), so the old entries and the FUSE mounts under the previous base stay behind — drain the node before changing them.
+
+  Cross-process mount lifecycle and target locks are stored under `CURVINE_CSI_LOCK_DIR` when set to an absolute path, otherwise under `<FUSE_STAGING_BASE_DIR>/.locks`. Set `CURVINE_CSI_LOCK_DIR` explicitly if the staging base is read-only. The lock directory must be on a filesystem with working `flock(2)` support; mount and publish/unpublish operations fail closed when locking is unavailable.
 - **Images.** `deployment.yaml` and `daemonset.yaml` use `ghcr.io/curvineio/curvine-csi:latest`. `STANDALONE_IMAGE` sets the mount pod image; when it is empty, the node plugin uses its own image. Mount pods run on the node that needs the mount and use `imagePullPolicy: Never`, so their image must already be on every node. The node plugin's own image is, because the DaemonSet pulled it; load any other image onto every node first.
 - **Mount mode.** Set `MOUNT_MODE` in `daemonset.yaml`. `STANDALONE_SERVICE_ACCOUNT` must stay equal to the node plugin's ServiceAccount, `curvine-csi-node-sa`.
 
