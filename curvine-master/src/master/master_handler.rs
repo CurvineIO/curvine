@@ -796,7 +796,7 @@ impl MasterHandler {
         } else {
             req.set_attr_opts.map(ProtoUtils::set_attr_opts_from_pb)
         };
-        self.fs.complete_file_with_replication(
+        self.fs.complete_file_with_opts(
             req.path,
             req.inode_id,
             req.len,

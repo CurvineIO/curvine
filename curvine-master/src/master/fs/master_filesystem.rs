@@ -2310,28 +2310,8 @@ impl MasterFilesystem {
         .map(|_| ())
     }
 
-    pub fn complete_file_with_opts<T: AsRef<str>>(
-        &self,
-        path: T,
-        inode_id: Option<i64>,
-        len: i64,
-        commit_blocks: Vec<CommitBlock>,
-        client_name: T,
-        options: CompleteFileOptions,
-    ) -> FsResult<Option<FileBlocks>> {
-        self.complete_file0(
-            path,
-            inode_id,
-            len,
-            commit_blocks,
-            client_name,
-            options,
-            None,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn complete_file_with_replication<T: AsRef<str>>(
+    pub fn complete_file_with_opts<T: AsRef<str>>(
         &self,
         path: T,
         inode_id: Option<i64>,
@@ -6604,7 +6584,7 @@ mod tests {
             block_len: 128,
             locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
         };
-        fs.complete_file_with_replication(
+        fs.complete_file_with_opts(
             path,
             None,
             128,
@@ -6620,6 +6600,14 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(
+            fs.fs_dir
+                .read()
+                .get_block_locations(block_id)
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(manager.has_pending_repair(block_id));
     }
 
@@ -6637,7 +6625,7 @@ mod tests {
                 BlockLocation::with_id(300),
             ],
         };
-        fs.complete_file_with_replication(
+        fs.complete_file_with_opts(
             path,
             None,
             128,
@@ -6668,7 +6656,7 @@ mod tests {
             locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
         };
         // Flush must not trigger replication while the file is still open.
-        fs.complete_file_with_replication(
+        fs.complete_file_with_opts(
             path,
             None,
             128,
@@ -6687,7 +6675,7 @@ mod tests {
 
         // Closing from an unrelated writer leaves `client-1` open (`!is_complete()`),
         // so repair must still wait until the last writer closes the file.
-        fs.complete_file_with_replication(
+        fs.complete_file_with_opts(
             path,
             None,
             128,
@@ -6705,7 +6693,7 @@ mod tests {
         assert!(!manager.has_pending_repair(block_id));
 
         // Closing later with no new commits still catches the degraded tail block.
-        fs.complete_file_with_replication(
+        fs.complete_file_with_opts(
             path,
             None,
             128,
@@ -6720,6 +6708,14 @@ mod tests {
             Some(&handler),
         )
         .unwrap();
+        assert_eq!(
+            fs.fs_dir
+                .read()
+                .get_block_locations(block_id)
+                .unwrap()
+                .len(),
+            2
+        );
         assert!(manager.has_pending_repair(block_id));
     }
 
@@ -6765,7 +6761,7 @@ mod tests {
                 BlockLocation::with_id(300),
             ],
         };
-        fs.complete_file_with_replication(
+        fs.complete_file_with_opts(
             path,
             None,
             384,
@@ -6797,7 +6793,7 @@ mod tests {
             block_len: 256,
             locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
         };
-        fs.complete_file_with_replication(
+        fs.complete_file_with_opts(
             path,
             None,
             256,
@@ -6844,7 +6840,7 @@ mod tests {
                 BlockLocation::with_id(300),
             ],
         };
-        fs.complete_file_with_replication(
+        fs.complete_file_with_opts(
             path,
             None,
             384,
@@ -6877,7 +6873,7 @@ mod tests {
             block_len: 128,
             locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
         };
-        fs.complete_file_with_replication(
+        fs.complete_file_with_opts(
             path,
             None,
             128,
@@ -6905,7 +6901,7 @@ mod tests {
         assert!(!fs.has_deferred_under_replicated(inode_id));
 
         // Closing the remaining writer must not emit a stale repair for deleted block_0.
-        fs.complete_file_with_replication(
+        fs.complete_file_with_opts(
             path,
             None,
             0,
@@ -6973,7 +6969,7 @@ mod tests {
             block_len: 128,
             locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
         };
-        fs.complete_file_with_replication(
+        fs.complete_file_with_opts(
             path,
             None,
             128,
@@ -6994,6 +6990,61 @@ mod tests {
         let free_res = fs.free(path, false).unwrap();
         assert_eq!(free_res.inodes, 1);
         assert!(!fs.has_deferred_under_replicated(inode_id));
+        assert!(!manager.has_pending_repair(block_0));
+    }
+
+    #[test]
+    fn rename_replace_clears_deferred_under_replicated_blocks() {
+        let dst_path = "/rename-dst.log";
+        let src_path = "/rename-src.log";
+        let (fs, block_0, manager, handler) =
+            three_replica_test_env("rename-replace-clears-deferred", dst_path);
+        let dst_inode_id = InodeId::get_id(block_0);
+
+        // Defer block_0 at 2/3 replicas while the destination file remains open.
+        let commit_0 = CommitBlock {
+            block_id: block_0,
+            block_len: 128,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        fs.complete_file_with_opts(
+            dst_path,
+            None,
+            128,
+            vec![commit_0],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: true,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(fs.has_deferred_under_replicated(dst_inode_id));
+        assert!(!manager.has_pending_repair(block_0));
+
+        // Replacing dst via rename must prune block_0 from deferred_under_replicated.
+        let src_opts = CreateFileOptsBuilder::new()
+            .replicas(3)
+            .client_name("client-2".to_string())
+            .build();
+        fs.create_with_opts(src_path, src_opts, OpenFlags::new_create())
+            .unwrap();
+        fs.complete_file_with_opts(
+            src_path,
+            None,
+            0,
+            vec![],
+            "client-2",
+            CompleteFileOptions::default(),
+            Some(&handler),
+        )
+        .unwrap();
+
+        fs.rename(src_path, dst_path, RenameFlags::empty()).unwrap();
+        assert!(!fs.has_deferred_under_replicated(dst_inode_id));
         assert!(!manager.has_pending_repair(block_0));
     }
 
@@ -9851,6 +9902,7 @@ mod tests {
             vec![],
             "",
             close_opts(Some(block.block.id)),
+            None,
         )
         .unwrap();
 
@@ -9883,6 +9935,7 @@ mod tests {
             vec![commit],
             "",
             close_opts(Some(block.block.id)),
+            None,
         )
         .unwrap();
 
@@ -9908,6 +9961,7 @@ mod tests {
             vec![],
             "",
             close_opts(Some(block.block.id)),
+            None,
         );
         assert!(err.is_err());
 
@@ -10003,6 +10057,7 @@ mod tests {
             vec![],
             "",
             close_opts(Some(first.block.id)),
+            None,
         )
         .unwrap();
 
@@ -10037,6 +10092,7 @@ mod tests {
             vec![],
             "",
             close_opts(Some(first.block.id)),
+            None,
         )
         .unwrap();
         let fs_dir = fs.fs_dir.read();
@@ -10081,6 +10137,7 @@ mod tests {
             vec![],
             "",
             close_opts(Some(block_a.block.id)),
+            None,
         )
         .unwrap();
         // A's metadata is still dropped, but B keeps its reservation.
@@ -10116,6 +10173,7 @@ mod tests {
             vec![],
             "",
             close_opts(Some(first.block.id)),
+            None,
         )
         .unwrap();
         let assigned = fs
