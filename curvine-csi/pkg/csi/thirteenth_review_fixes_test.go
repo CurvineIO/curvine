@@ -56,6 +56,7 @@ func TestNodePublishImplicitStageSerializesWithUnstage(t *testing.T) {
 	n := &nodeService{
 		mountState:          ms,
 		fuseManager:         fm,
+		publishOps:          newTestPublishOps(t),
 		statPathFn:          func(string) (os.FileInfo, error) { return os.Stat(existingDir) },
 		targetBindMatchesFn: func(string, string, string, bool) (bool, error) { return true, nil },
 	}

@@ -555,6 +555,65 @@ func TestReapUnmanagedProcessRetriesDelayedReparenting(t *testing.T) {
 	}
 }
 
+func TestReapUnmanagedProcessStopsWhenPIDIsReused(t *testing.T) {
+	fm := &FuseManager{reapTimeout: 200 * time.Millisecond, reapInterval: time.Millisecond}
+	var calls int32
+	fm.wait4Fn = func(int, *syscall.WaitStatus, int, *syscall.Rusage) (int, error) {
+		atomic.AddInt32(&calls, 1)
+		return 0, syscall.ECHILD
+	}
+
+	var stats int32
+	fm.procStatFn = func(pid int) (string, string, error) {
+		if atomic.AddInt32(&stats, 1) == 1 {
+			return "S", "111", nil
+		}
+		return "S", "222", nil
+	}
+	fm.reapUnmanagedProcess(4321)
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("Wait4 calls = %d after PID identity changed before Wait4, want 0", got)
+	}
+
+	atomic.StoreInt32(&stats, 0)
+	atomic.StoreInt32(&calls, 0)
+	fm.procStatFn = func(pid int) (string, string, error) {
+		if atomic.AddInt32(&stats, 1) == 1 {
+			return "S", "111", nil
+		}
+		return "S", "222", nil
+	}
+	fm.reapUnmanagedProcess(4321, "111")
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("Wait4 calls = %d before PID identity changed after ECHILD, want 1", got)
+	}
+
+	atomic.StoreInt32(&calls, 0)
+	fm.procStatFn = func(int) (string, string, error) { return "", "", errors.New("gone") }
+	fm.reapUnmanagedProcess(4321, "111")
+	if got := atomic.LoadInt32(&calls); got != 0 {
+		t.Fatalf("Wait4 calls = %d for an unreadable process, want 0", got)
+	}
+
+	atomic.StoreInt32(&calls, 0)
+	var statsAfterWait int32
+	fm.procStatFn = func(int) (string, string, error) {
+		atomic.AddInt32(&statsAfterWait, 1)
+		return "S", "555", nil
+	}
+	fm.wait4Fn = func(int, *syscall.WaitStatus, int, *syscall.Rusage) (int, error) {
+		atomic.AddInt32(&calls, 1)
+		return 4321, nil
+	}
+	fm.reapUnmanagedProcess(4321, "555")
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("Wait4 calls for matching start time = %d, want 1", got)
+	}
+	if got := atomic.LoadInt32(&statsAfterWait); got != 1 {
+		t.Fatalf("procStat calls before successful reap = %d, want 1", got)
+	}
+}
+
 func TestReapAdoptedUsesUnmanagedReaper(t *testing.T) {
 	fm := newSeamFuseManager(nil)
 	var reaped []int

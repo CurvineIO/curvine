@@ -36,15 +36,30 @@ type publishSource struct {
 	fd   int
 	refs int
 	root string
-	path string // fallback lexical source used only by test seams
 }
 
 func newPinnedPublishSource(fd int, root string) *publishSource {
 	return &publishSource{fd: fd, root: root}
 }
 
-func newFallbackPublishSource(path, root string) *publishSource {
-	return &publishSource{fd: -1, path: path, root: root}
+// publishOps isolates the kernel-facing pinned-mount operations from the node
+// publish state machine. Production always uses hostPublishOps; tests inject a
+// fake that follows the same pinned-handle control flow instead of a separate
+// lexical fallback path.
+type publishOps interface {
+	pinMountRoot(mntPath string) (int, string, error)
+	verifyPinnedMountRoot(rootFd int, expectedID, mntPath string) error
+	ensureSubPath(mntPath, hostSubPath string, rootFd int, perm os.FileMode) error
+	openSource(mntPath, hostSubPath string, rootFd int) (*publishSource, error)
+}
+
+type hostPublishOps struct{}
+
+func (n *nodeService) publishOperations() publishOps {
+	if n.publishOps != nil {
+		return n.publishOps
+	}
+	return hostPublishOps{}
 }
 
 func (s *publishSource) setRefs(n int) {
@@ -81,9 +96,6 @@ func (s *publishSource) bindPath() string {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.path != "" {
-		return s.path
-	}
 	if s.fd < 0 {
 		return ""
 	}
@@ -204,32 +216,24 @@ func (s *publishMountState) closePinnedRoot() {
 }
 
 func (n *nodeService) pinMountRoot(mntPath string) (int, string, error) {
+	return n.publishOperations().pinMountRoot(mntPath)
+}
+
+func (hostPublishOps) pinMountRoot(mntPath string) (int, string, error) {
 	expectedID, err := mountIDForPath(mntPath)
 	if err != nil {
-		if n.publishSeamsPresent() {
-			return -1, "", nil
-		}
 		return -1, "", fmt.Errorf("resolve mount id for %s: %w", mntPath, err)
 	}
 	if expectedID == "" {
-		if n.publishSeamsPresent() {
-			return -1, "", nil
-		}
 		return -1, "", fmt.Errorf("mount %s is not present in the mount table", mntPath)
 	}
 	fd, err := openMountRootHandle(mntPath)
 	if err != nil {
-		if n.publishSeamsPresent() && mountRootUnavailableForSeam(err) {
-			return -1, expectedID, nil
-		}
 		return -1, "", fmt.Errorf("open mount root %s: %w", mntPath, err)
 	}
 	actual, idErr := pinnedMountRootID(fd)
 	if idErr != nil {
 		_ = unix.Close(fd)
-		if n.publishSeamsPresent() {
-			return -1, expectedID, nil
-		}
 		return -1, "", fmt.Errorf("read pinned mount root id for %s: %w", mntPath, idErr)
 	}
 	if actual != expectedID {
@@ -237,6 +241,10 @@ func (n *nodeService) pinMountRoot(mntPath string) (int, string, error) {
 		return -1, "", fmt.Errorf("pinned mount root %s changed: expected mount id %s, got %s", mntPath, expectedID, actual)
 	}
 	return fd, expectedID, nil
+}
+
+func (hostPublishOps) verifyPinnedMountRoot(rootFd int, expectedID, mntPath string) error {
+	return verifyPinnedMountRoot(rootFd, expectedID, mntPath)
 }
 
 // openat2Path is a seam so tests can exercise kernels without openat2.
@@ -429,126 +437,35 @@ func mkdirAllBeneathRoot(rootFd int, rel string, perm fs.FileMode) error {
 	return nil
 }
 
-func (n *nodeService) publishSeamsPresent() bool {
-	return n.statPathFn != nil || n.mkdirAllFn != nil || n.bindMountFn != nil ||
-		n.targetBindMatchesFn != nil || n.mountedInTable != nil || n.lazyUnmount != nil
-}
-
-func mountRootUnavailableForSeam(err error) bool {
-	return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) ||
-		errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM)
-}
-
-func validateFallbackMountSubPath(mntPath, hostSubPath string) error {
-	cleanMount := filepath.Clean(mntPath)
-	cleanHost := filepath.Clean(hostSubPath)
-	rel, err := filepath.Rel(cleanMount, cleanHost)
-	if err != nil || filepath.IsAbs(rel) || relativeEscapesBase(rel) {
-		return fmt.Errorf("%w: %s", errBindSourceOutsideMount, hostSubPath)
-	}
-	if rel == "." {
-		return nil
-	}
-	resolvedMount, err := filepath.EvalSymlinks(cleanMount)
-	if err != nil {
-		return fmt.Errorf("resolve mount path %s: %w", cleanMount, err)
-	}
-	current := cleanMount
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
-		current = filepath.Join(current, part)
-		if _, err := os.Lstat(current); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return fmt.Errorf("inspect mount sub-path %s: %w", current, err)
-		}
-		resolved, err := filepath.EvalSymlinks(current)
-		if err != nil {
-			return fmt.Errorf("resolve mount sub-path %s: %w", current, err)
-		}
-		within, err := filepath.Rel(resolvedMount, resolved)
-		if err != nil || filepath.IsAbs(within) || relativeEscapesBase(within) {
-			return fmt.Errorf("%w: %s resolves to %s", errBindSourceOutsideMount, current, resolved)
-		}
-	}
-	return nil
-}
-
-func fallbackPublishRoot(mntPath, hostSubPath string) (string, error) {
-	if err := validateFallbackMountSubPath(mntPath, hostSubPath); err != nil {
-		return "", err
-	}
-	return resolveBindRootPath(mntPath, hostSubPath)
-}
-
-func fallbackPublishSource(mntPath, hostSubPath string) (*publishSource, error) {
-	root, err := fallbackPublishRoot(mntPath, hostSubPath)
-	if err != nil {
-		return nil, err
-	}
-	return newFallbackPublishSource(hostSubPath, root), nil
-}
-
 func (n *nodeService) ensurePublishSubPath(mntPath, hostSubPath string, pinnedRootFd int, perm os.FileMode) error {
+	return n.publishOperations().ensureSubPath(mntPath, hostSubPath, pinnedRootFd, perm)
+}
+
+func (hostPublishOps) ensureSubPath(mntPath, hostSubPath string, rootFd int, perm os.FileMode) error {
+	if rootFd < 0 {
+		return fmt.Errorf("pinned mount root unavailable for %s", mntPath)
+	}
 	rel, err := relativeMountSubPath(mntPath, hostSubPath)
 	if err != nil {
 		return err
 	}
-	if pinnedRootFd >= 0 {
-		return mkdirAllBeneathRoot(pinnedRootFd, rel, perm)
-	}
-	rootFd, err := openMountRootHandle(mntPath)
-	if err != nil {
-		if n.publishSeamsPresent() && mountRootUnavailableForSeam(err) {
-			return n.mkdirAllPath(hostSubPath, perm)
-		}
-		return fmt.Errorf("open mount root %s: %w", mntPath, err)
-	}
-	defer unix.Close(rootFd)
 	return mkdirAllBeneathRoot(rootFd, rel, perm)
 }
 
 func (n *nodeService) openPinnedPublishSource(mntPath, hostSubPath string, pinnedRootFd int) (*publishSource, error) {
+	return n.publishOperations().openSource(mntPath, hostSubPath, pinnedRootFd)
+}
+
+func (hostPublishOps) openSource(mntPath, hostSubPath string, rootFd int) (*publishSource, error) {
+	if rootFd < 0 {
+		return nil, fmt.Errorf("pinned mount root unavailable for %s", mntPath)
+	}
 	rel, err := relativeMountSubPath(mntPath, hostSubPath)
 	if err != nil {
 		return nil, err
 	}
-	if pinnedRootFd >= 0 {
-		srcFd, root, openErr := openPublishSourceBeneath(pinnedRootFd, rel)
-		if openErr != nil {
-			if n.publishSeamsPresent() && (errors.Is(openErr, unix.ENOENT) || errors.Is(openErr, unix.ENOTDIR)) {
-				fallbackRoot, resolveErr := resolveBindRootPath(mntPath, hostSubPath)
-				if resolveErr != nil {
-					return nil, resolveErr
-				}
-				return newFallbackPublishSource(hostSubPath, fallbackRoot), nil
-			}
-			return nil, openErr
-		}
-		return newPinnedPublishSource(srcFd, root), nil
-	}
-	rootFd, err := openMountRootHandle(mntPath)
-	if err != nil {
-		if n.publishSeamsPresent() && mountRootUnavailableForSeam(err) {
-			root, resolveErr := resolveBindRootPath(mntPath, hostSubPath)
-			if resolveErr != nil {
-				return nil, resolveErr
-			}
-			return newFallbackPublishSource(hostSubPath, root), nil
-		}
-		return nil, fmt.Errorf("open mount root %s: %w", mntPath, err)
-	}
-	defer unix.Close(rootFd)
-
 	srcFd, root, err := openPublishSourceBeneath(rootFd, rel)
 	if err != nil {
-		if n.publishSeamsPresent() && (errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR)) {
-			fallbackRoot, resolveErr := resolveBindRootPath(mntPath, hostSubPath)
-			if resolveErr != nil {
-				return nil, resolveErr
-			}
-			return newFallbackPublishSource(hostSubPath, fallbackRoot), nil
-		}
 		return nil, err
 	}
 	return newPinnedPublishSource(srcFd, root), nil

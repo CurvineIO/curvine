@@ -194,6 +194,7 @@ func TestNodeUnstageNotBlockedByStalledPublishAndRestagedPublishAborts(t *testin
 	n := &nodeService{
 		mountState:  ms,
 		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
 		statPathFn: func(string) (os.FileInfo, error) {
 			statOnce.Do(func() { close(statStarted) })
 			<-releaseStat
@@ -314,6 +315,7 @@ func TestNodePublishBlockedSubPathTimesOutAndReleasesLock(t *testing.T) {
 	n := &nodeService{
 		mountState:     ms,
 		fuseManager:    fm,
+		publishOps:     newTestPublishOps(t),
 		subPathTimeout: 50 * time.Millisecond,
 		statPathFn: func(string) (os.FileInfo, error) {
 			statOnce.Do(func() { close(statStarted) })
@@ -407,6 +409,7 @@ func TestCanceledNodePublishDoesNotBindOrRecordVolume(t *testing.T) {
 	n := &nodeService{
 		mountState:  ms,
 		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
 		statPathFn: func(string) (os.FileInfo, error) {
 			statOnce.Do(func() { close(statStarted) })
 			<-releaseStat
@@ -494,6 +497,7 @@ func TestNodePublishRollsBackBindWhenMountGenerationChanges(t *testing.T) {
 	n := &nodeService{
 		mountState:  ms,
 		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
 		statPathFn: func(string) (os.FileInfo, error) {
 			return os.Stat(existingDir)
 		},

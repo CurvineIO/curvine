@@ -95,6 +95,24 @@ GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/csi .
 
 The result is a Linux executable. Cross-compiling tests is not enough to run them: `GOOS=linux` does not make the test binary executable on macOS. Run `go test`, `go vet`, and `make format-csi` in a Linux container/VM or on a Linux host.
 
+The normal test suite is hermetic. A gated integration test exercises
+`NodeStageVolume` -> `NodePublishVolume` (read-write and read-only) ->
+`NodeUnpublishVolume` -> `NodeUnstageVolume` against a live `libfuse3` test
+filesystem and the real kernel mount namespace, checking `/proc/self/mountinfo`.
+It needs Linux, root, `/dev/fuse`, a C compiler, `pkg-config`, the `libfuse3`
+development package, and the `mountpoint`, `mount` and `fusermount3` commands:
+
+```bash
+sudo env CURVINE_CSI_KERNEL_INTEGRATION=1 "$(command -v go)" test ./pkg/csi \
+  -count=1 -run TestKernelStagePublishUnstageWithLiveFUSE -v
+```
+
+The test logs the kernel, util-linux and libfuse3 versions it ran against.
+Pinned volume binds call `mount(2)` directly with `/proc/self/fd/<N>` sources,
+so they do not depend on util-linux's `mount -c` / `--no-canonicalize` extension;
+the node plugin still uses `mountpoint(1)` for mount verification and the
+standard mount table for recovery.
+
 The container image needs the rest of the repository, because it also builds `curvine-fuse` and `curvine-cli`. Build it from the repository root:
 
 ```bash
@@ -148,9 +166,55 @@ What to edit before you apply, if your cluster differs:
 
   Both values are read when the node plugin starts and must be absolute; the plugin refuses to start otherwise. Changing them on a running node does not migrate existing mounts: mount state is keyed by the full staging path (`<base>/<mount-key>/fuse-mount`), so the old entries and the FUSE mounts under the previous base stay behind — drain the node before changing them.
 
-  Cross-process mount lifecycle and target locks are stored under `CURVINE_CSI_LOCK_DIR` when set to an absolute path, otherwise under `<FUSE_STAGING_BASE_DIR>/.locks`. Set `CURVINE_CSI_LOCK_DIR` explicitly if the staging base is read-only. The lock directory must be on a filesystem with working `flock(2)` support; mount and publish/unpublish operations fail closed when locking is unavailable.
+  Cross-process mount lifecycle and target locks live under
+  `<CURVINE_CSI_LOCK_DIR>/.locks` when `CURVINE_CSI_LOCK_DIR` is set. That
+  variable must be an absolute path; the plugin rejects a relative value and
+  has no `/tmp` fallback. When it is unset, locks live under
+  `<FUSE_STAGING_BASE_DIR>/.locks`. Every CSI instance that can act on the same
+  mount or target must resolve to the same lock directory: with the stock
+  DaemonSet, `/var/lib/kubelet` is mounted with `mountPropagation: Bidirectional`,
+  so the default under the kubelet plugin directory is shared with the host and
+  a restarted container. Set `CURVINE_CSI_LOCK_DIR` when the staging base is
+  read-only or when multiple node plugin instances share mounts, on a filesystem
+  with working `flock(2)` support across those instances. Mount, publish and
+  unpublish operations fail closed when the lock directory cannot be created or
+  locked.
 - **Images.** `deployment.yaml` and `daemonset.yaml` use `ghcr.io/curvineio/curvine-csi:latest`. `STANDALONE_IMAGE` sets the mount pod image; when it is empty, the node plugin uses its own image. Mount pods run on the node that needs the mount and use `imagePullPolicy: Never`, so their image must already be on every node. The node plugin's own image is, because the DaemonSet pulled it; load any other image onto every node first.
 - **Mount mode.** Set `MOUNT_MODE` in `daemonset.yaml`. `STANDALONE_SERVICE_ACCOUNT` must stay equal to the node plugin's ServiceAccount, `curvine-csi-node-sa`.
+
+### Upgrading the controller manifest
+
+`deploy/deployment.yaml` changes the controller from an embedded node plugin to
+a controller-only pod and updates its sidecars:
+
+- `MOUNT_MODE` changes from `embedded` to `none`. The old embedded controller
+  initialized node mount state by reading a Secret that the controller
+  ServiceAccount in `clusterrole.yaml` cannot access; the controller now serves
+  only controller RPCs and does not initialize node mount state or read
+  mount-state Secrets.
+- `csi-provisioner` changes from `quay.io/k8scsi/csi-provisioner:v1.6.0` to
+  `registry.k8s.io/sig-storage/csi-provisioner:v5.0.1`. The manifest keeps the
+  existing `--csi-address=$(ADDRESS)`, `--timeout=300s` and `--v=5` arguments,
+  which v5.0.1 supports. That release supports CSI spec v1.7.0 and requires
+  Kubernetes 1.20 or newer (1.27+ recommended); a cluster older than 1.20 needs
+  a supported Kubernetes version before applying this manifest.
+- The `csi-attacher` sidecar is removed along with its attach flags. `CSIDriver`
+  sets `attachRequired: false` and
+  `ControllerPublishVolume`/`ControllerUnpublishVolume` return `Unimplemented`,
+  so no attacher is needed; remove any custom attacher sidecar or separate
+  attacher deployment you added for this driver.
+
+Do not rely on a default rolling update for this transition. The Deployment has
+one replica, a default `RollingUpdate` strategy and no provisioner leader
+election; an old pod still runs the embedded template (and fails if it tries to
+read mount-state Secrets) while a new pod has no Secret permissions and a
+different provisioner version, and both can issue provisioning calls at once.
+Before applying the new manifest, stop the old controller (`kubectl -n curvine
+scale deployment curvine-csi-controller --replicas=0`), then apply the manifest
+and scale back to `1` (or use a `Recreate` strategy). Node plugins and existing
+mounts are unaffected by this controller restart. If an attacher sidecar or
+deployment was added outside this manifest, remove it only after confirming it
+manages no other driver's attachments.
 
 ## Use
 
@@ -165,6 +229,21 @@ Volumes are configured through StorageClass `parameters` for dynamic provisionin
 - **No volume expansion.** `ControllerExpandVolume` in [`pkg/csi/controller.go`](pkg/csi/controller.go) and `NodeExpandVolume` in both node services return `Unimplemented`, and `deploy/` has no `csi-resizer` sidecar, so a PVC cannot be resized. [`examples/storage-class.yaml`](examples/storage-class.yaml) sets `allowVolumeExpansion: false` for this reason.
 - **No volume stats.** `NodeGetVolumeStats` returns `Unimplemented`, so kubelet reports no capacity or usage metrics for these volumes.
 - **No snapshots or capacity reporting.** The snapshot RPCs, `ListVolumes`, `GetCapacity` and `ControllerGetVolume` return `Unimplemented`.
+
+#### Mount-state schema compatibility and downgrade
+
+Mount rows written to the mount-state Secret (`mounts.json`) include optional
+fields added for stage-only cleanup, ownership and concurrency fencing:
+`staged-volumes`, `teardown-claim`, `teardown-claim-owner`,
+`teardown-claim-expires-at`, `stage-ownership` and `runtime-generation`. New
+binaries decode older rows and default missing fields to empty/zero, so upgrades
+can keep existing mount state. Older binaries ignore these keys while reading,
+but rewrite a row without them on the next state update. After a downgrade, a
+staged-but-unpublished opaque static volume can lose its only ownership record,
+teardown claims and lease takeover stop fencing concurrent instances, and
+runtime generation ordering is lost, allowing a delayed publish to overwrite
+newer runtime state. Drain and unstage volumes before running an older binary on
+a node.
 
 #### Ownership-state loss and host mount verification
 

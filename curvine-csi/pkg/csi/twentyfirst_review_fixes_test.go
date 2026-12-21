@@ -159,6 +159,7 @@ func TestNodePublishImplicitStageCarriesTokenAcrossRestage(t *testing.T) {
 	n := &nodeService{
 		mountState:  ms,
 		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
 		statPathFn: func(path string) (os.FileInfo, error) {
 			statOnce.Do(func() { close(statEntered) })
 			<-releaseStat

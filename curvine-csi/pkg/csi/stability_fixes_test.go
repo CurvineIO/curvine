@@ -523,7 +523,7 @@ func TestNodePublishDoesNotTrustStaleFuseStateAndFailsWhenRestageFails(t *testin
 	fm.spawnFuseFn = func(context.Context, fuseSpawnRequest) (*FuseProcess, error) {
 		return nil, errors.New("spawn failed")
 	}
-	n := &nodeService{mountState: ms, fuseManager: fm}
+	n := &nodeService{mountState: ms, fuseManager: fm, publishOps: newTestPublishOps(t)}
 	target := filepath.Join(t.TempDir(), "target")
 
 	_, err := n.NodePublishVolume(context.Background(), publishRequest(

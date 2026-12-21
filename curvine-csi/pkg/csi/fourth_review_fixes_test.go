@@ -257,6 +257,7 @@ func TestNodeUnstageSharedMountAdvancesEpoch(t *testing.T) {
 	n := &nodeService{
 		mountState:  ms,
 		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
 		statPathFn: func(string) (os.FileInfo, error) {
 			statOnce.Do(func() { close(statStarted) })
 			<-releaseStat

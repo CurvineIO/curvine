@@ -77,6 +77,7 @@ type FuseManager struct {
 	beforeSyncMountStateFn    func(proc *FuseProcess)
 	beforeMountReadyStateSync func()
 	wait4Fn                   func(pid int, status *syscall.WaitStatus, options int, rusage *syscall.Rusage) (int, error)
+	procStatFn                func(pid int) (string, string, error)
 	reapTimeout               time.Duration
 	reapInterval              time.Duration
 	spawnFuseFn               func(context.Context, fuseSpawnRequest) (*FuseProcess, error)
@@ -936,7 +937,8 @@ func (fm *FuseManager) StopFuseProcessFenced(mntPath, clusterID, claimID string)
 	// persisted entry remains the ownership record for a retried Unstage. The
 	// Secret write has its own conflict retries, so it runs outside fm.mutex:
 	// a slow API server must not block lifecycle operations for other mounts.
-	// Stage/Unstage for this mount stay serialized by the node lifecycle lock.
+	// Stage/Unstage for this mount stay serialized by the node lifecycle lock;
+	// the node service holds a cross-process lifecycle lock across this call.
 	if fm.mountState != nil {
 		var err error
 		if claimID != "" {
@@ -1107,7 +1109,7 @@ func (fm *FuseManager) reapAdopted(proc *FuseProcess) {
 		fm.reapAdoptedFn(proc)
 		return
 	}
-	fm.reapUnmanagedProcessAsync(proc.PID)
+	fm.reapUnmanagedProcessAsync(proc.PID, proc.StartTime)
 }
 
 func (fm *FuseManager) retireProcessLocked(proc *FuseProcess) error {
@@ -1189,7 +1191,7 @@ func (fm *FuseManager) killStrayProcessesLocked(mntPath string, retired []*FuseP
 		if fm.hasOwnedChildLocked(info.PID) {
 			continue
 		}
-		fm.reapUnmanagedProcessAsync(info.PID)
+		fm.reapUnmanagedProcessAsync(info.PID, info.StartTime)
 	}
 	return nil
 }
@@ -1198,7 +1200,7 @@ func (fm *FuseManager) killStrayProcessesLocked(mntPath string, retired []*FuseP
 // start, either found by scanning /proc or adopted after a hot restart.
 // Reparenting can be delayed, so the reaper retries ECHILD instead of leaving
 // the killed process as a zombie.
-func (fm *FuseManager) reapUnmanagedProcessAsync(pid int) {
+func (fm *FuseManager) reapUnmanagedProcessAsync(pid int, startTime ...string) {
 	if pid <= 0 {
 		return
 	}
@@ -1206,7 +1208,7 @@ func (fm *FuseManager) reapUnmanagedProcessAsync(pid int) {
 		fm.reapUnmanagedFn(pid)
 		return
 	}
-	go fm.reapUnmanagedProcess(pid)
+	go fm.reapUnmanagedProcess(pid, startTime...)
 }
 
 func (fm *FuseManager) ownsChildPID(pid int) bool {
@@ -1219,7 +1221,7 @@ func (fm *FuseManager) ownsChildPID(pid int) bool {
 // a monitor. Delayed reparenting makes Wait4 report ECHILD for a process that
 // is about to become our child, so it retries until the PID is collected or
 // disappears.
-func (fm *FuseManager) reapUnmanagedProcess(pid int) {
+func (fm *FuseManager) reapUnmanagedProcess(pid int, startTime ...string) {
 	timeout := fm.reapTimeout
 	if timeout <= 0 {
 		timeout = defaultReapTimeout
@@ -1233,9 +1235,30 @@ func (fm *FuseManager) reapUnmanagedProcess(pid int) {
 	if fm.wait4Fn != nil {
 		wait4 = fm.wait4Fn
 	}
+	statProcess := fm.procStatFn
+	if statProcess == nil {
+		statProcess = procStat
+	}
+	expectedStart := ""
+	if len(startTime) > 0 {
+		expectedStart = startTime[0]
+	}
+	if expectedStart == "" {
+		_, start, err := statProcess(pid)
+		if err != nil || start == "" {
+			return
+		}
+		expectedStart = start
+	}
 
 	for {
 		if fm.ownsChildPID(pid) {
+			return
+		}
+		// A PID can be recycled while reparenting is delayed; only wait on the
+		// same process instance we were asked to reap.
+		_, currentStart, statErr := statProcess(pid)
+		if statErr != nil || currentStart != expectedStart {
 			return
 		}
 		var status syscall.WaitStatus
@@ -1246,7 +1269,7 @@ func (fm *FuseManager) reapUnmanagedProcess(pid int) {
 		if err != nil && !errors.Is(err, syscall.EINTR) && !errors.Is(err, syscall.ECHILD) {
 			return
 		}
-		if _, _, statErr := procStat(pid); statErr != nil {
+		if _, afterStart, statErr := statProcess(pid); statErr != nil || afterStart != expectedStart {
 			return
 		}
 		if time.Now().After(deadline) {

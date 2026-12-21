@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
@@ -299,18 +300,33 @@ func TestUnstageAmbiguousStructuredFallbackLeavesMountsUntouched(t *testing.T) {
 func TestMountSecretStageVolumesCompatibility(t *testing.T) {
 	ms := newTestMountState(t)
 	if err := ms.AddMount(&MountInfo{
-		MntPath:      "/mnt/curvine",
-		FSPath:       "/data",
-		MasterAddrs:  "m1:8995",
-		ClusterID:    "72b342c5",
-		FusePID:      42,
-		StageVolumes: []string{"opaque-static"},
+		MntPath:                "/mnt/curvine",
+		FSPath:                 "/data",
+		MasterAddrs:            "m1:8995",
+		ClusterID:              "72b342c5",
+		FusePID:                42,
+		RefCount:               1,
+		Volumes:                []string{"72b342c5@/data@pvc-a"},
+		StageVolumes:           []string{"opaque-static"},
+		TeardownClaim:          "claim-1",
+		TeardownClaimOwner:     "instance-1",
+		TeardownClaimExpiresAt: 123456789,
+		StageOwnership:         map[string]uint64{"opaque-static": 99},
+		runtimeGeneration:      17,
 	}); err != nil {
 		t.Fatalf("AddMount: %v", err)
 	}
 	raw, err := ms.client.GetSecretData(context.Background(), SecretDataKeyMounts)
 	if err != nil {
 		t.Fatalf("GetSecretData: %v", err)
+	}
+	for _, key := range []string{
+		`"staged-volumes"`, `"teardown-claim"`, `"teardown-claim-owner"`,
+		`"teardown-claim-expires-at"`, `"stage-ownership"`, `"runtime-generation"`,
+	} {
+		if !strings.Contains(raw, key) {
+			t.Fatalf("new writer omitted %s from %s", key, raw)
+		}
 	}
 
 	var legacy struct {
@@ -331,8 +347,46 @@ func TestMountSecretStageVolumesCompatibility(t *testing.T) {
 		t.Fatalf("legacy reader mounts = %+v", legacy.Mounts)
 	}
 	got := legacy.Mounts[0]
-	if got.MntPath != "/mnt/curvine" || got.ClusterID != "72b342c5" || got.FusePID != 42 || got.RefCount != 0 || len(got.Volumes) != 0 {
+	if got.MntPath != "/mnt/curvine" || got.ClusterID != "72b342c5" || got.FusePID != 42 ||
+		got.RefCount != 1 || !reflect.DeepEqual(got.Volumes, []string{"72b342c5@/data@pvc-a"}) {
 		t.Fatalf("legacy reader changed fields: %+v raw=%s", got, raw)
+	}
+
+	// An older binary ignores the new keys and rewrites the Secret without
+	// them, dropping stage-only cleanup, teardown fencing and token ordering.
+	downgraded, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("legacy writer marshal: %v", err)
+	}
+	if string(downgraded) == raw {
+		t.Fatal("legacy writer unexpectedly preserved new fields")
+	}
+	for _, key := range []string{
+		`"staged-volumes"`, `"teardown-claim"`, `"teardown-claim-owner"`,
+		`"teardown-claim-expires-at"`, `"stage-ownership"`, `"runtime-generation"`,
+	} {
+		if strings.Contains(string(downgraded), key) {
+			t.Fatalf("legacy rewrite kept %s in %s", key, downgraded)
+		}
+	}
+	roundTripped, err := decodeMounts(downgraded)
+	if err != nil {
+		t.Fatalf("new reader decode downgraded state: %v", err)
+	}
+	restored, ok := roundTripped[getMountKey("/mnt/curvine", "72b342c5")]
+	if !ok {
+		t.Fatalf("downgraded state lost mount: %s", downgraded)
+	}
+	if len(restored.StageVolumes) != 0 || restored.TeardownClaim != "" ||
+		restored.TeardownClaimOwner != "" || restored.TeardownClaimExpiresAt != 0 ||
+		restored.StageOwnership != nil || restored.runtimeGeneration != 0 {
+		t.Fatalf("downgraded state new fields not defaulted: %+v", restored)
+	}
+	if restored.MntPath != "/mnt/curvine" || restored.FSPath != "/data" ||
+		restored.MasterAddrs != "m1:8995" || restored.ClusterID != "72b342c5" ||
+		restored.FusePID != 42 || restored.RefCount != 1 ||
+		!reflect.DeepEqual(restored.Volumes, []string{"72b342c5@/data@pvc-a"}) {
+		t.Fatalf("downgraded state changed legacy fields: %+v", restored)
 	}
 
 	var legacyState struct {
@@ -343,6 +397,9 @@ func TestMountSecretStageVolumesCompatibility(t *testing.T) {
 		t.Fatalf("new reader unmarshal legacy: %v", err)
 	}
 	if len(legacyState.Mounts) != 1 || len(legacyState.Mounts[0].StageVolumes) != 0 ||
+		legacyState.Mounts[0].TeardownClaim != "" || legacyState.Mounts[0].TeardownClaimOwner != "" ||
+		legacyState.Mounts[0].TeardownClaimExpiresAt != 0 || legacyState.Mounts[0].StageOwnership != nil ||
+		legacyState.Mounts[0].runtimeGeneration != 0 ||
 		!reflect.DeepEqual(legacyState.Mounts[0].Volumes, []string{"72b342c5@/data@pvc-a"}) {
 		t.Fatalf("new reader legacy state = %+v", legacyState.Mounts)
 	}

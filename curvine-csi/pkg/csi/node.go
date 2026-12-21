@@ -52,13 +52,13 @@ type nodeService struct {
 	mountedInTable func(string) (bool, error)
 	lazyUnmount    func(string) error
 	// targetBindMatchesFn overrides detection of an already-published target.
-	targetBindMatchesFn     func(targetPath, mntPath, expectedRoot string, readOnly bool) (bool, error)
-	beforeTargetLockFn      func(targetPath string)
-	statPathFn              func(string) (os.FileInfo, error)
-	mkdirAllFn              func(string, os.FileMode) error
-	bindMountFn             func(context.Context, string, string, bool) error
-	verifyPinnedMountRootFn func(rootFd int, expectedID, mntPath string) error
-	subPathTimeout          time.Duration
+	targetBindMatchesFn func(targetPath, mntPath, expectedRoot string, readOnly bool) (bool, error)
+	beforeTargetLockFn  func(targetPath string)
+	statPathFn          func(string) (os.FileInfo, error)
+	mkdirAllFn          func(string, os.FileMode) error
+	bindMountFn         func(context.Context, string, string, bool) error
+	publishOps          publishOps
+	subPathTimeout      time.Duration
 
 	mountLocksMu sync.Mutex
 	mountLocks   map[string]*sync.Mutex
@@ -119,6 +119,24 @@ func (n *nodeService) lockMount(mntPath, clusterID string) func() {
 	n.mountLocksMu.Unlock()
 	mu.Lock()
 	return mu.Unlock
+}
+
+// lockMountLifecycle serializes Stage, Unstage, Publish and teardown state
+// transitions for one mount both inside this process and across CSI plugin
+// instances sharing the lock directory. FuseManager uses a separate "mount"
+// lock kind internally, so holding this lock while calling into FuseManager
+// does not self-deadlock.
+func (n *nodeService) lockMountLifecycle(ctx context.Context, mntPath, clusterID string) (func(), error) {
+	unlockLocal := n.lockMount(mntPath, clusterID)
+	unlockCrossProcess, err := acquireCrossProcessLock(ctx, "lifecycle", mountLifecycleKey(mntPath, clusterID))
+	if err != nil {
+		unlockLocal()
+		return nil, err
+	}
+	return func() {
+		unlockCrossProcess()
+		unlockLocal()
+	}, nil
 }
 
 func lockStripe(key string) int {
@@ -183,7 +201,13 @@ func (n *nodeService) bumpMountEpoch(mntPath, clusterID string) {
 }
 
 func (n *nodeService) lockMountEpoch(ctx context.Context, mntPath, clusterID string, epoch uint64) (func(), error) {
-	unlock := n.lockMount(mntPath, clusterID)
+	unlock, err := n.lockMountLifecycle(ctx, mntPath, clusterID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		return nil, status.Errorf(codes.Unavailable, "Failed to lock mount lifecycle for %s: %v", mntPath, err)
+	}
 	if err := ctx.Err(); err != nil {
 		unlock()
 		return nil, status.FromContextError(err).Err()
@@ -228,10 +252,7 @@ func (n *nodeService) bindMountPublishSource(ctx context.Context, source *publis
 }
 
 func (n *nodeService) verifyPublishMountRoot(rootFd int, expectedID, mntPath string) error {
-	if n.verifyPinnedMountRootFn != nil {
-		return n.verifyPinnedMountRootFn(rootFd, expectedID, mntPath)
-	}
-	return verifyPinnedMountRoot(rootFd, expectedID, mntPath)
+	return n.publishOperations().verifyPinnedMountRoot(rootFd, expectedID, mntPath)
 }
 
 func (n *nodeService) mountRuntimeGeneration(mntPath, clusterID string) uint64 {
@@ -642,7 +663,14 @@ func (n *nodeService) NodeStageVolume(ctx context.Context, request *csi.NodeStag
 	klog.Infof("RequestID: %s, Generated mnt-path: %s (mount-key: %s, cluster-id: %s, master-addrs: %s, fs-path: %s)",
 		requestID, mntPath, mountKey, clusterID, masterAddrs, fsPathToMount)
 
-	unlock := n.lockMount(mntPath, clusterID)
+	unlock, err := n.lockMountLifecycle(ctx, mntPath, clusterID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		klog.Errorf("RequestID: %s, Failed to lock mount lifecycle for %s: %v", requestID, mntPath, err)
+		return nil, status.Errorf(codes.Unavailable, "Failed to lock mount lifecycle: %v", err)
+	}
 	defer unlock()
 	if _, err := n.stageVolumeLocked(ctx, requestID, volumeID, masterAddrs, fsPathToMount, fuseParams, mntPath, clusterID, stagingTargetPath); err != nil {
 		return nil, err
@@ -717,7 +745,14 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 		return &csi.NodeUnstageVolumeResponse{}, nil
 	}
 
-	unlock := n.lockMount(mntPath, clusterID)
+	unlock, err := n.lockMountLifecycle(ctx, mntPath, clusterID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		klog.Errorf("RequestID: %s, Failed to lock mount lifecycle for %s: %v", requestID, mntPath, err)
+		return nil, status.Errorf(codes.Unavailable, "Failed to acquire mount lifecycle lock: %v", err)
+	}
 	defer unlock()
 
 	// Release this volume's reference. For the last reference the persisted
@@ -758,7 +793,11 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 func (n *nodeService) releasePendingStageOwnership(requestID, volumeID, mntPath, clusterID string, token uint64) {
 	volumeUnlock := n.lockVolume(volumeID)
 	defer volumeUnlock()
-	unlock := n.lockMount(mntPath, clusterID)
+	unlock, err := n.lockMountLifecycle(context.Background(), mntPath, clusterID)
+	if err != nil {
+		klog.Errorf("RequestID: %s, Failed to lock mount lifecycle for %s: %v", requestID, mntPath, err)
+		return
+	}
 	defer unlock()
 	matched, cleanup, teardownClaim, err := n.mountState.ReleaseStageVolumeForTeardown(mntPath, clusterID, volumeID, token)
 	if err != nil {
@@ -995,7 +1034,15 @@ func (n *nodeService) NodePublishVolume(ctx context.Context, request *csi.NodePu
 	// sub-path I/O so Unstage cannot acknowledge cleanup during that first
 	// ownership write.
 	volumeUnlock := n.lockVolume(volumeID)
-	unlock := n.lockMount(mntPath, clusterID)
+	unlock, lockErr := n.lockMountLifecycle(ctx, mntPath, clusterID)
+	if lockErr != nil {
+		volumeUnlock()
+		if ctx.Err() != nil {
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+		klog.Errorf("RequestID: %s, Failed to lock mount lifecycle for %s: %v", requestID, mntPath, lockErr)
+		return nil, status.Errorf(codes.Unavailable, "Failed to lock mount lifecycle: %v", lockErr)
+	}
 	publishState, err := n.ensurePublishMountLocked(ctx, requestID, volumeID, masterAddrs, fsPath, fuseParams, mntPath, clusterID, curvinePath)
 	unlock()
 	volumeUnlock()

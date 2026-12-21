@@ -55,6 +55,7 @@ func newHealthySharedPublishNode(t *testing.T, ownerVolume, master, fsPath strin
 	n := &nodeService{
 		mountState:  ms,
 		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
 		statPathFn:  statFn,
 		targetBindMatchesFn: func(string, string, string, bool) (bool, error) {
 			return false, nil

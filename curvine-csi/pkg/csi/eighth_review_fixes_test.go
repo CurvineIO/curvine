@@ -126,6 +126,7 @@ func newPublishTestEnv(t *testing.T, volume, fsPath, master string) *publishTest
 	n := &nodeService{
 		mountState:  ms,
 		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
 		statPathFn:  func(string) (os.FileInfo, error) { return os.Stat(existingDir) },
 	}
 	return &publishTestEnv{ms: ms, n: n, mnt: mnt, clusterID: clusterID, existingDir: existingDir}

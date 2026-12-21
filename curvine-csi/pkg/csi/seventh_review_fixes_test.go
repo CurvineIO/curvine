@@ -72,6 +72,7 @@ func TestNodePublishClearsStaleTargetBindBeforeMkdir(t *testing.T) {
 	n := &nodeService{
 		mountState:  ms,
 		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
 		statPathFn:  func(string) (os.FileInfo, error) { return os.Stat(existingDir) },
 		mkdirAllFn: func(path string, perm os.FileMode) error {
 			stateMu.Lock()

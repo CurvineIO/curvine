@@ -539,12 +539,12 @@ func TestNodePublishRebindsPinValidationBeforePromotion(t *testing.T) {
 		return nil
 	}
 	var pinChanged atomic.Bool
-	n.verifyPinnedMountRootFn = func(int, string, string) error {
+	n.publishOps.(*testPublishOps).setVerify(func(int, string, string) error {
 		if pinChanged.Load() {
 			return fmt.Errorf("%w: pinned root mount id changed", errStageOwnershipLost)
 		}
 		return nil
-	}
+	})
 	n.bindMountFn = func(context.Context, string, string, bool) error {
 		bindCalls.Add(1)
 		pinChanged.Store(true)
