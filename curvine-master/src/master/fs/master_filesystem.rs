@@ -215,6 +215,9 @@ pub struct BlockReportResult {
 pub struct LostWorkerLocationCleanup {
     pub removed_block_ids: Vec<i64>,
     pub replication_block_ids: Vec<i64>,
+    /// UFS-backed cache files invalidated to UFS-only because their last
+    /// readable cache block location went away with the worker.
+    pub invalidated_files: usize,
 }
 
 pub(crate) enum BlockInodeState {
@@ -3453,7 +3456,14 @@ impl MasterFilesystem {
             reason,
             block_ids
         );
-        let replication_block_ids = self.recover_removed_locations(worker_id, block_ids);
+        let (replication_block_ids, invalidated_files) =
+            self.recover_removed_locations(worker_id, block_ids);
+        if invalidated_files > 0 {
+            warn!(
+                "worker {} {} invalidated {} cache files to UFS-only",
+                worker_id, reason, invalidated_files
+            );
+        }
         if replication_block_ids.is_empty() {
             return;
         }
@@ -4354,18 +4364,25 @@ impl MasterFilesystem {
             }
             removed
         };
-        let replication_block_ids = self.recover_removed_locations(worker_id, &removed_block_ids);
+        let (replication_block_ids, invalidated_files) =
+            self.recover_removed_locations(worker_id, &removed_block_ids);
 
         Ok(LostWorkerLocationCleanup {
             removed_block_ids,
             replication_block_ids,
+            invalidated_files,
         })
     }
 
     /// After `worker_id` lost the given block locations, invalidate cache
     /// files that no replica can serve any more and schedule their surviving
-    /// replicas for deletion. Returns the blocks that still need repair.
-    fn recover_removed_locations(&self, worker_id: u32, removed_block_ids: &[i64]) -> Vec<i64> {
+    /// replicas for deletion. Returns the blocks that still need repair and
+    /// how many cache files were invalidated to UFS-only.
+    fn recover_removed_locations(
+        &self,
+        worker_id: u32,
+        removed_block_ids: &[i64],
+    ) -> (Vec<i64>, usize) {
         let mut invalidated = CacheInvalidationResult::default();
 
         for chunk in removed_block_ids.chunks(Self::LOST_WORKER_INVALIDATION_CHUNK) {
@@ -4397,7 +4414,7 @@ impl MasterFilesystem {
                 .remove_blocks(&invalidated.delete_result);
         }
 
-        replication_block_ids
+        (replication_block_ids, invalidated.invalidated_files)
     }
 
     pub fn set_attr<T: AsRef<str>>(&self, path: T, opts: SetAttrOpts) -> FsResult<FileStatus> {
@@ -6363,10 +6380,46 @@ mod tests {
             .unwrap();
 
         assert!(result.invalidated_block_ids.contains(&block_id));
+        assert_eq!(result.invalidated_files, 1);
         assert_eq!(
             result.delete_result.blocks.get(&block_id).map(Vec::len),
             Some(0)
         );
+    }
+
+    #[test]
+    fn lost_worker_cleanup_reports_invalidated_cache_files() {
+        let fs = test_fs("lost-worker-invalidated-cache");
+        let path = "/lost-worker-invalidated-cache.log";
+        let block_id = replication_file(&fs, path);
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 4096;
+        commit.locations = vec![BlockLocation::with_id(100)];
+        fs.complete_file(path, None, 4096, vec![commit], "", false, None)
+            .unwrap();
+        fs.set_attr(
+            path,
+            SetAttrOptsBuilder::new()
+                .ttl_action(TtlAction::Delete)
+                .ufs_mtime(123)
+                .build(),
+        )
+        .unwrap();
+        assert!(fs.file_status(path).unwrap().storage_policy.both_exists());
+
+        let cleanup = fs.delete_locations(100).unwrap();
+
+        assert_eq!(cleanup.removed_block_ids, vec![block_id]);
+        assert_eq!(cleanup.invalidated_files, 1);
+        assert!(cleanup.replication_block_ids.is_empty());
+        assert!(fs.file_status(path).unwrap().storage_policy.ufs_only());
+        assert!(fs
+            .fs_dir
+            .read()
+            .get_block_locations(block_id)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
