@@ -39,9 +39,9 @@ use url::Url;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, is_store_unavailable_error, TransferPlanBatch,
-    TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskOutcome,
-    TransferTaskStateUpdate,
+    apply_task_report_progress, failed_task_can_retry, is_store_unavailable_error,
+    FailedRequeuePage, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
+    TransferRequeueUpdate, TransferStore, TransferTaskOutcome, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
@@ -54,6 +54,9 @@ const MIN_SERVER_VERSION_NUM: u32 = 120_000;
 /// million-task cancel is a few hundred statements, small enough that one
 /// statement stays a short transaction.
 const BULK_TASK_PAGE: usize = 50_000;
+
+#[path = "postgres_batch_load.rs"]
+mod batch;
 
 type PgConnection = pg::Client;
 
@@ -72,6 +75,7 @@ impl PostgresTransferStore {
             pg::Client::connect(config, MakeTlsConnector::new(tls)).map_err(FsError::common)?;
         check_server_version(&client)?;
         init_schema(&mut client)?;
+        ensure_ordering_index(&mut client)?;
         Ok(Self { client })
     }
 
@@ -244,6 +248,173 @@ fn require_supported_server(version_num: &str, version: &str) -> FsResult<()> {
     Ok(())
 }
 
+/// Serializes the one-time concurrent rebuild of the failed-sample ordering
+/// index between instances opening the same resolved table. The two-key
+/// advisory form pairs this classid with a hash of the relation's resolved
+/// OID, so a rebuild of `transfer_tasks` in one schema never suppresses the
+/// rebuild for a same-named table resolved through another connection's
+/// `search_path`.
+const ORDERING_INDEX_LOCK_CLASS: i32 = 0x7472_6E73;
+
+/// The failed-task sample orders by `(updated_at, task_id)`; without the task
+/// id in the key an equal-timestamp failure batch is read whole before the
+/// limit applies. Building the replacement inside `init_schema`'s transaction
+/// takes an ACCESS EXCLUSIVE lock and stalls every task write for the whole
+/// build, so rebuild it here: concurrently, outside the transaction, and
+/// serialized across instances that open the same table together. An invalid
+/// index left by an interrupted build is dropped and rebuilt, and the old
+/// four-column index is dropped only after the five-column one is valid.
+/// A failed rebuild leaves the store running on the old index (correct, just
+/// an unbounded sample read) and retries on the next open.
+fn ensure_ordering_index(conn: &mut PgConnection) -> FsResult<()> {
+    let result = (|| -> FsResult<()> {
+        let locked: bool = conn
+            .query_one(
+                "select pg_try_advisory_lock($1, \
+                 ('x' || substr(md5('transfer_tasks'::regclass::oid::text), 1, 8))::bit(32)::int)",
+                &[&ORDERING_INDEX_LOCK_CLASS],
+            )
+            .map_err(postgres_err)?
+            .get(0);
+        if !locked {
+            return Ok(());
+        }
+        let outcome = (|| -> FsResult<()> {
+            let previous: String = conn
+                .query_one("show lock_timeout", &[])
+                .map_err(postgres_err)?
+                .get(0);
+            // Every migration statement can wait on locks held by a busy
+            // table (each concurrent build and drop also takes brief
+            // exclusive locks at its start and end); cap the wait so startup
+            // cannot park indefinitely, and restore the configured value
+            // whether the migration succeeds or fails - the session keeps
+            // serving this store.
+            let migrated = conn
+                .batch_execute("set lock_timeout = '10s'")
+                .map_err(postgres_err)
+                .and_then(|()| migrate_ordering_index(conn));
+            let _ = conn.execute("select set_config('lock_timeout', $1, false)", &[&previous]);
+            migrated
+        })();
+        let _ = conn.execute(
+            "select pg_advisory_unlock($1, \
+             ('x' || substr(md5('transfer_tasks'::regclass::oid::text), 1, 8))::bit(32)::int)",
+            &[&ORDERING_INDEX_LOCK_CLASS],
+        );
+        outcome
+    })();
+    if let Err(err) = result {
+        log::warn!(
+            "transfer PostgreSQL store could not rebuild the failed-sample ordering index \
+             without blocking the table: {}. The store keeps running on the old index; \
+             during a maintenance window, in this order: inspect the replacement with \
+             select i.indisvalid, pg_get_indexdef(i.indexrelid) from pg_index i where \
+             i.indexrelid = 'transfer_tasks_job_state_updated_task_idx'::regclass; \
+             drop it concurrently only if it is invalid or does not index \
+             (job_id, run_id, state, updated_at, task_id); create it concurrently with \
+             create index concurrently transfer_tasks_job_state_updated_task_idx \
+             on transfer_tasks(job_id, run_id, state, updated_at, task_id); and drop the \
+             old transfer_tasks_job_state_updated_idx only after the replacement \
+             reports valid",
+            err
+        );
+    }
+    Ok(())
+}
+
+/// The bounded-timeout migration body; the caller holds the ordering lock and
+/// restores `lock_timeout` afterwards.
+fn migrate_ordering_index(conn: &mut PgConnection) -> FsResult<()> {
+    const REPLACEMENT: &str = "transfer_tasks_job_state_updated_task_idx";
+    const LEGACY: &str = "transfer_tasks_job_state_updated_idx";
+
+    let mut ready = false;
+    let existing = conn
+        .query_opt(
+            "select i.indisvalid, pg_get_indexdef(i.indexrelid)
+               from pg_index i
+               join pg_class c on c.oid = i.indexrelid
+              where i.indrelid = 'transfer_tasks'::regclass
+                and c.relname = $1",
+            &[&REPLACEMENT],
+        )
+        .map_err(postgres_err)?;
+    if let Some(row) = existing {
+        let valid: bool = row.get(0);
+        let definition: String = row.get(1);
+        if valid && failed_sample_order_key(&definition) {
+            ready = true;
+        } else if let Some(identity) = quoted_index_identity(conn, REPLACEMENT)? {
+            conn.batch_execute(&format!("drop index concurrently {identity}"))
+                .map_err(postgres_err)?;
+        }
+    }
+    if !ready {
+        // Deliberately without IF NOT EXISTS: a same-named index in the way
+        // must fail this migration instead of silently skipping the build,
+        // because the legacy index is dropped only behind a replacement
+        // that was just validated.
+        conn.batch_execute(&format!(
+            "create index concurrently {REPLACEMENT} \
+             on transfer_tasks(job_id, run_id, state, updated_at, task_id)"
+        ))
+        .map_err(postgres_err)?;
+        let rebuilt = conn
+            .query_opt(
+                "select i.indisvalid, pg_get_indexdef(i.indexrelid)
+                   from pg_index i
+                   join pg_class c on c.oid = i.indexrelid
+                  where i.indrelid = 'transfer_tasks'::regclass
+                    and c.relname = $1",
+                &[&REPLACEMENT],
+            )
+            .map_err(postgres_err)?
+            .is_some_and(|row| {
+                let valid: bool = row.get(0);
+                let definition: String = row.get(1);
+                valid && failed_sample_order_key(&definition)
+            });
+        if !rebuilt {
+            return Err(FsError::common(
+                "the transfer_tasks ordering index was not built on the resolved table",
+            ));
+        }
+    }
+    if let Some(identity) = quoted_index_identity(conn, LEGACY)? {
+        conn.batch_execute(&format!("drop index concurrently {identity}"))
+            .map_err(postgres_err)?;
+    }
+    Ok(())
+}
+
+/// The schema-qualified, quoted identity of `name` when that index belongs to
+/// the resolved `transfer_tasks` table. An unqualified name would follow
+/// search_path and could name another schema's index for a different table.
+fn quoted_index_identity(conn: &mut PgConnection, name: &str) -> FsResult<Option<String>> {
+    Ok(conn
+        .query_opt(
+            "select format('%I.%I', n.nspname, c.relname)
+               from pg_index i
+               join pg_class c on c.oid = i.indexrelid
+               join pg_namespace n on n.oid = c.relnamespace
+              where i.indrelid = 'transfer_tasks'::regclass
+                and c.relname = $1",
+            &[&name],
+        )
+        .map_err(postgres_err)?
+        .map(|row| row.get(0)))
+}
+
+/// The replacement must be a plain five-column B-tree: an INCLUDE column or
+/// a partial predicate can mention the same columns while not ordering the
+/// failed-task sample.
+fn failed_sample_order_key(definition: &str) -> bool {
+    definition.contains("USING btree (job_id, run_id, state, updated_at, task_id)")
+        && !definition.contains(" INCLUDE (")
+        && !definition.contains(" WHERE ")
+}
+
 fn init_schema(conn: &mut PgConnection) -> FsResult<()> {
     let tx = conn.transaction().map_err(postgres_err)?;
     // Keep the database-local key for mixed-version migrations.
@@ -315,8 +486,6 @@ fn init_schema(conn: &mut PgConnection) -> FsResult<()> {
             on transfer_jobs(submitter, state, updated_at);
         create index if not exists transfer_tasks_job_state_idx
             on transfer_tasks(job_id, run_id, state);
-        create index if not exists transfer_tasks_job_state_updated_idx
-            on transfer_tasks(job_id, run_id, state, updated_at);
         create index if not exists transfer_tasks_worker_idx
             on transfer_tasks(worker_id, worker_session_id, state);
         create index if not exists transfer_tasks_stale_idx
@@ -766,11 +935,15 @@ fn select_job_by_id_for_update(
     conn: &mut impl GenericClient,
     job_id: &str,
 ) -> FsResult<Option<TransferJobRecord>> {
-    select_job(
-        conn,
-        "select record_json, spec_version, spec_blob from transfer_jobs where job_id = $1 for update",
+    // Mutations only need the fields stored in record_json. Keep the immutable
+    // batch command in its dedicated column when updating the record.
+    conn.query_opt(
+        "select record_json from transfer_jobs where job_id = $1 for update",
         &[&job_id],
     )
+    .map_err(postgres_err)?
+    .map(|row| job_metadata(&row))
+    .transpose()
 }
 
 /// Lock the job row and tell whether this lease may still write the job.
@@ -1043,14 +1216,32 @@ fn count_rows(
         .map_err(|_| FsError::common("Transfer store returned a negative row count"))
 }
 
+// Batch replay needs the original command. Status and list only return public
+// fields; redact legacy inline manifests on the database side as well.
+const DISPLAY_METADATA: &str = "case when starts_with(job_id,'batch-run-')
+    then jsonb_set(record_json::jsonb,'{command_json}',to_jsonb(''::text))::text
+    else record_json end";
+
+fn job_metadata(row: &Row) -> FsResult<TransferJobRecord> {
+    let value: &str = row.try_get(0).map_err(postgres_err)?;
+    serde_json::from_str(value).map_err(json_err)
+}
+
 // The dedicated columns are authoritative, even after a legacy writer updates JSON.
 fn job_from_row(row: &Row) -> FsResult<TransferJobRecord> {
-    let value: &str = row.try_get(0).map_err(postgres_err)?;
-    let mut job: TransferJobRecord = serde_json::from_str(value).map_err(json_err)?;
+    let mut job = job_metadata(row)?;
     let version: i64 = row.try_get(1).map_err(postgres_err)?;
     job.spec_version = u32::try_from(version)
         .map_err(|_| FsError::common("Invalid PostgreSQL transfer job spec version"))?;
     job.spec_blob = row.try_get(2).map_err(postgres_err)?;
+    if job.job_id.starts_with(super::BATCH_RUN_PREFIX)
+        && job.command_json.is_empty()
+        && job.spec_version == batch::MANIFEST_VERSION
+    {
+        job.command_json = String::from_utf8(std::mem::take(&mut job.spec_blob))
+            .map_err(|_| FsError::common("invalid batch Load command encoding"))?;
+        job.spec_version = 0;
+    }
     Ok(job)
 }
 
@@ -1069,6 +1260,64 @@ fn task_from_columns(row: &Row, first: usize) -> FsResult<TransferTaskRecord> {
         String::new()
     };
     Ok(task)
+}
+
+/// Ids of failed tasks that hold partial data and still have retries left,
+/// filtered in Rust so a malformed `record_json` is skipped instead of failing
+/// a throwing SQL cast. One call reads at most one keyset page of `limit`
+/// failed rows via the `(job_id, run_id, task_id)` primary key; the returned
+/// cursor advances across every examined row, including rows the filter
+/// rejects, so a run whose failed records all have zero progress still moves
+/// forward in bounded chunks instead of being re-read end to end on each tick.
+/// Returns the ids and the task-id cursor to resume from; `None` means the
+/// failed set is exhausted.
+fn failed_retry_candidates(
+    conn: &(impl GenericClient + ?Sized),
+    job_id: &str,
+    run_id: i64,
+    max_retries: usize,
+    after_task_id: &str,
+    limit: usize,
+) -> FsResult<(Vec<String>, Option<String>)> {
+    let chunk = db_limit(limit)?;
+    // Filtering happens in Rust on purpose: a regex in this statement would be
+    // evaluated for every failed row before `limit` applies, so a run with no
+    // retryable row left would scan its whole failed set on every call.
+    let rows = conn
+        .query(
+            "select task_id, record_json from transfer_tasks
+              where job_id = $1 and run_id = $2 and state = $3
+                and task_id > $4
+              order by task_id asc
+              limit $5",
+            &[
+                &job_id,
+                &run_id,
+                &(TransferTaskState::Failed as i32),
+                &after_task_id,
+                &chunk,
+            ],
+        )
+        .map_err(postgres_err)?;
+    let Some(last) = rows.last() else {
+        return Ok((Vec::new(), None));
+    };
+    let resume_after = (rows.len() == limit).then(|| last.get(0));
+    let mut ids = Vec::new();
+    for row in &rows {
+        let task_id: String = row.get(0);
+        let value: &str = row.get(1);
+        match serde_json::from_str::<TransferTaskRecord>(value) {
+            Ok(task) if failed_task_can_retry(&task, max_retries) => ids.push(task_id),
+            Ok(_) => {}
+            Err(e) => log::warn!(
+                "skipping unparsable failed transfer task {}: {}",
+                task_id,
+                e
+            ),
+        }
+    }
+    Ok((ids, resume_after))
 }
 
 fn tenant_summary_from_row(row: &Row) -> FsResult<TransferTenantSummary> {
@@ -1091,29 +1340,50 @@ fn read_u64(row: &Row, index: usize) -> FsResult<u64> {
     })
 }
 
+/// How many failed records are sampled for the summary message. The terminal
+/// transition runs inside one async worker call with a 30s budget, so the
+/// scan must stay bounded: a run where no failed record carries a message
+/// must not parse every failed row.
+const FAILED_MESSAGE_SCAN_LIMIT: i64 = 100;
+
+#[derive(serde::Deserialize)]
+struct FailedTaskRecord {
+    progress: Option<FailedTaskProgress>,
+}
+
+#[derive(serde::Deserialize)]
+struct FailedTaskProgress {
+    #[serde(default)]
+    message: String,
+}
+
 /// Summary message of a run with `failed` failed tasks: the count and the
-/// first non-empty error by task id.
+/// first non-empty error among a bounded sample of failed records. Parsing
+/// happens here, not in SQL: `record_json::jsonb` raises on a malformed row
+/// and would fail the terminal transition for good; an unparsable record is
+/// skipped instead.
 fn failed_tasks_message(
     conn: &PgConnection,
     job_id: &str,
     run_id: i64,
     failed: u64,
 ) -> FsResult<String> {
-    let first_error = conn
-        .query_opt(
-            "select coalesce(record_json::jsonb->'progress'->>'message', '')
+    let rows = conn
+        .query(
+            "select record_json
                from transfer_tasks
               where job_id = $1 and run_id = $2 and state = 4
-                and coalesce(record_json::jsonb->'progress'->>'message', '') <> ''
-              order by task_id asc
-              limit 1",
-            &[&job_id, &run_id],
+              order by updated_at asc, task_id asc
+              limit $3",
+            &[&job_id, &run_id, &FAILED_MESSAGE_SCAN_LIMIT],
         )
-        .map_err(postgres_err)?
-        .map(|row| {
-            let message: String = row.get(0);
-            message
-        });
+        .map_err(postgres_err)?;
+    let first_error = rows.iter().find_map(|row| {
+        let record: &str = row.get(0);
+        let record: FailedTaskRecord = serde_json::from_str(record).ok()?;
+        let message = record.progress?.message;
+        (!message.trim().is_empty()).then_some(message)
+    });
     let first_error = first_error.unwrap_or_else(|| "transfer task failed".to_string());
     Ok(format!(
         "{} transfer task(s) failed: {}",
@@ -1223,6 +1493,10 @@ fn is_postgres_connectivity_error(code: &SqlState) -> bool {
 }
 
 impl TransferStore for PostgresTransferStore {
+    fn load_batches(&self) -> Option<&dyn super::LoadBatchStore> {
+        Some(self)
+    }
+
     fn check_available(&self) -> FsResult<()> {
         self.conn()?
             .query_one("select 1", &[])
@@ -1338,6 +1612,7 @@ impl TransferStore for PostgresTransferStore {
         let state = filter.state.map(|value| value as i32);
         let has_submitter = filter.submitter.is_some();
         let submitter = filter.submitter.unwrap_or_default();
+        let excluded_submitters = filter.excluded_submitters;
         let has_tenant = filter.tenant.is_some();
         let tenant = filter.tenant.unwrap_or_default();
         let has_path = filter.path.is_some();
@@ -1368,6 +1643,10 @@ impl TransferStore for PostgresTransferStore {
             clauses.push(format!("submitter = ${}", params.len() + 1));
             params.push(&submitter);
         }
+        if !excluded_submitters.is_empty() {
+            clauses.push(format!("submitter <> all(${})", params.len() + 1));
+            params.push(&excluded_submitters);
+        }
         if has_tenant {
             clauses.push(format!("tenant = ${}", params.len() + 1));
             params.push(&tenant);
@@ -1385,7 +1664,10 @@ impl TransferStore for PostgresTransferStore {
             format!("where {}", clauses.join(" and "))
         };
         let sql = format!(
-            "select record_json, spec_version, spec_blob from transfer_jobs {where_sql}
+            "select {DISPLAY_METADATA},
+                case when starts_with(job_id,'batch-run-') then 0::bigint else spec_version end,
+                case when starts_with(job_id,'batch-run-') then ''::bytea else spec_blob end
+             from transfer_jobs {where_sql}
              order by updated_at desc, created_at desc, job_id desc
              limit ${} offset ${}",
             params.len() + 1,
@@ -1459,11 +1741,17 @@ impl TransferStore for PostgresTransferStore {
     }
 
     fn list_transfer_tasks(&self, job_id: &str, run_id: u64) -> FsResult<Vec<TransferTaskRecord>> {
+        if job_id.starts_with(super::BATCH_RUN_PREFIX) {
+            return self.batch_tasks(job_id, run_id, 0, i64::MAX);
+        }
         let mut conn = self.conn()?;
         select_tasks(&mut conn, job_id, run_id, None, None, true)
     }
 
     fn list_task_progress(&self, job_id: &str, run_id: u64) -> FsResult<Vec<TransferTaskRecord>> {
+        if job_id.starts_with(super::BATCH_RUN_PREFIX) {
+            return self.batch_tasks(job_id, run_id, 0, i64::MAX);
+        }
         let mut conn = self.conn()?;
         select_tasks(&mut conn, job_id, run_id, None, None, false)
     }
@@ -1475,6 +1763,9 @@ impl TransferStore for PostgresTransferStore {
         offset: usize,
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>> {
+        if job_id.starts_with(super::BATCH_RUN_PREFIX) {
+            return self.batch_tasks(job_id, run_id, offset, db_limit(limit)?);
+        }
         let rows = self
             .conn()?
             .query(
@@ -1528,6 +1819,13 @@ impl TransferStore for PostgresTransferStore {
                 Some(job) if job.run_id == run_id && !job.state.is_terminal() => job,
                 _ => return Ok(false),
             };
+            if job_id.starts_with(super::BATCH_RUN_PREFIX) {
+                tx.execute(
+                    "update transfer_load_runs set next_check=now() where job_id=$1",
+                    &[&job_id],
+                )
+                .map_err(postgres_err)?;
+            }
             job.cancel_requested = true;
             job.state = TransferState::Canceling;
             job.summary.message = "cancel requested".to_string();
@@ -2005,7 +2303,7 @@ impl TransferStore for PostgresTransferStore {
         run_id: u64,
         after_ms: i64,
         limit: usize,
-    ) -> FsResult<Vec<TransferTaskRecord>> {
+    ) -> FsResult<FailedTaskScan> {
         let conn = self.conn()?;
         let run_id = db_u64(run_id)?;
         let limit = db_limit(limit)?;
@@ -2013,7 +2311,7 @@ impl TransferStore for PostgresTransferStore {
         let rows = conn
             .query(
                 &format!(
-                    "select {columns} from transfer_tasks
+                    "select {columns}, updated_at from transfer_tasks
                      where job_id = $1 and run_id = $2 and state = $3
                        and updated_at > $4
                      order by updated_at asc
@@ -2028,7 +2326,24 @@ impl TransferStore for PostgresTransferStore {
                 ],
             )
             .map_err(postgres_err)?;
-        rows.iter().map(task_from_row).collect()
+        let mut tasks = Vec::with_capacity(rows.len());
+        let mut through_ms = after_ms;
+        for row in &rows {
+            // Appended last so `task_from_row` keeps its column layout. The
+            // watermark must include a row this loop skips: otherwise one
+            // unparsable record with the lowest `updated_at` selects the same
+            // page on every tick and newer failures are never retried.
+            let updated_at: i64 = row.get(3);
+            through_ms = through_ms.max(updated_at);
+            match task_from_row(row) {
+                Ok(task) => tasks.push(task),
+                Err(e) => log::warn!(
+                    "skipping unparsable failed transfer task while retrying: {}",
+                    e
+                ),
+            }
+        }
+        Ok(FailedTaskScan { tasks, through_ms })
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {
@@ -2057,9 +2372,9 @@ impl TransferStore for PostgresTransferStore {
             .map_err(postgres_err)
     }
 
-    /// Counts come from the `(job_id, run_id, state)` index and only failed
-    /// rows are parsed for the message, so a multi-million-task run is not
-    /// read row by row.
+    /// Counts come from the `(job_id, run_id, state)` index; the failure
+    /// message is parsed from a bounded sample of failed records, so a
+    /// multi-million-task run is not read row by row.
     fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskOutcome> {
         let run_id = db_u64(run_id)?;
         let conn = self.conn()?;
@@ -2092,8 +2407,13 @@ impl TransferStore for PostgresTransferStore {
         Ok(outcome)
     }
 
-    /// Move the failed tasks that hold partial data back to Pending in one
-    /// update per chunk, instead of one transaction per task.
+    /// Move the failed tasks that hold partial data back to Pending, instead
+    /// of one transaction per task. Candidates are parsed in Rust, so a
+    /// malformed `record_json` is skipped instead of failing a throwing
+    /// `::jsonb` cast; the update only casts records this method has parsed.
+    /// One call examines one bounded chunk of the failed set; the returned
+    /// cursor tells the caller whether the scan is finished.
+    #[allow(clippy::too_many_arguments)]
     fn requeue_failed_tasks_with_progress(
         &self,
         job_id: &str,
@@ -2102,23 +2422,41 @@ impl TransferStore for PostgresTransferStore {
         lease_epoch: u64,
         max_retries: usize,
         now_ms: i64,
-    ) -> FsResult<usize> {
+        after_task_id: &str,
+        limit: usize,
+    ) -> FsResult<FailedRequeuePage> {
         let run_id = db_u64(run_id)?;
         let lease_epoch = db_u64(lease_epoch)?;
-        let max_retries = i64::try_from(max_retries).unwrap_or(i64::MAX);
-        let limit = db_limit(BULK_TASK_PAGE)?;
         self.transaction(|tx| {
-            // Locking the job row keeps this statement, which locks a chunk of
-            // task rows, ordered with batched reports and attempt starts.
+            // Locking the job row keeps the candidate scan and the update,
+            // which locks a chunk of task rows, ordered with batched reports
+            // and attempt starts.
             if !lock_writable_job(tx, job_id, run_id, owner, lease_epoch, now_ms)? {
-                return Ok(0);
+                return Ok(FailedRequeuePage {
+                    requeued: 0,
+                    resume_after: None,
+                });
+            }
+            let (retryable, resume_after) = failed_retry_candidates(
+                tx,
+                job_id,
+                run_id,
+                max_retries,
+                after_task_id,
+                limit,
+            )?;
+            if retryable.is_empty() {
+                return Ok(FailedRequeuePage {
+                    requeued: 0,
+                    resume_after,
+                });
             }
             let updated = tx
                 .execute(
                     "update transfer_tasks t
                         set state = 1,
                             result_json = '',
-                            updated_at = $4,
+                            updated_at = $3,
                             record_json = jsonb_set(
                                 jsonb_set(
                                     jsonb_set(
@@ -2129,27 +2467,22 @@ impl TransferStore for PostgresTransferStore {
                                             to_jsonb(coalesce(
                                                 (t.record_json::jsonb->>'retry_count')::bigint, 0)
                                                 + 1)),
-                                        '{updated_at}', to_jsonb($4::bigint)),
-                                    '{progress,update_time}', to_jsonb($4::bigint)),
+                                        '{updated_at}', to_jsonb($3::bigint)),
+                                    '{progress,update_time}', to_jsonb($3::bigint)),
                                 '{progress,message}',
                                 to_jsonb('retrying failed task after receiving '
                                     || coalesce(t.record_json::jsonb->'progress'->>'loaded_size', '0')
                                     || ' bytes'))
-                      from (
-                          select task_id from transfer_tasks
-                           where job_id = $1 and run_id = $2 and state = 4
-                             and coalesce((record_json::jsonb->>'retry_count')::bigint, 0) < $3
-                             and coalesce((record_json::jsonb->'progress'->>'loaded_size')::bigint, 0) > 0
-                           limit $5
-                      ) s
+                      from unnest($4::text[]) as s(task_id)
                      where t.job_id = $1 and t.run_id = $2 and t.task_id = s.task_id
-                       and t.state = 4
-                       and coalesce((t.record_json::jsonb->>'retry_count')::bigint, 0) < $3
-                       and coalesce((t.record_json::jsonb->'progress'->>'loaded_size')::bigint, 0) > 0",
-                    &[&job_id, &run_id, &max_retries, &now_ms, &limit],
+                       and t.state = 4",
+                    &[&job_id, &run_id, &now_ms, &retryable],
                 )
                 .map_err(postgres_err)?;
-            Ok(usize::try_from(updated).unwrap_or(usize::MAX))
+            Ok(FailedRequeuePage {
+                requeued: usize::try_from(updated).unwrap_or(usize::MAX),
+                resume_after,
+            })
         })
     }
 
@@ -2237,6 +2570,9 @@ impl TransferStore for PostgresTransferStore {
     }
 
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool> {
+        if report.job_id.starts_with(super::BATCH_FILE_PREFIX) {
+            return super::LoadBatchStore::report(self, report);
+        }
         self.transaction(|tx| {
             let mut job = match select_job_by_id_for_update(tx, &report.job_id)? {
                 Some(job) if job.run_id == report.run_id => job,
@@ -2286,15 +2622,20 @@ impl TransferStore for PostgresTransferStore {
     fn update_task_reports(&self, reports: Vec<TransferTaskReport>) -> Vec<FsResult<bool>> {
         let mut results: Vec<FsResult<bool>> = reports.iter().map(|_| Ok(false)).collect();
         for (positions, group) in group_by_job(reports, |report| &report.job_id) {
-            let applied = match self.transaction(|tx| apply_job_reports(tx, &group)) {
-                Ok(applied) => applied,
-                Err(err) if group.len() == 1 || is_store_unavailable_error(&err) => {
-                    repeat_store_error(&err, group.len())
+            let applied = if group[0].job_id.starts_with(super::BATCH_FILE_PREFIX) {
+                // File leases and retries live in transfer_load_files.
+                self.update_task_reports_singly(group)
+            } else {
+                match self.transaction(|tx| apply_job_reports(tx, &group)) {
+                    Ok(applied) => applied,
+                    Err(err) if group.len() == 1 || is_store_unavailable_error(&err) => {
+                        repeat_store_error(&err, group.len())
+                    }
+                    // The batch rolled back as a whole although the store answers.
+                    // Applying each report alone confines a report that cannot be
+                    // written to its own result.
+                    Err(_) => self.update_task_reports_singly(group),
                 }
-                // The batch rolled back as a whole although the store answers.
-                // Applying each report alone confines a report that cannot be
-                // written to its own result.
-                Err(_) => self.update_task_reports_singly(group),
             };
             for (position, result) in positions.into_iter().zip(applied) {
                 results[position] = result;

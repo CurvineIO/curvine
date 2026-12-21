@@ -368,6 +368,16 @@ pub fn covering_mount_for_cv<'a, 'p>(
 }
 
 impl MountInfo {
+    /// Stable across map iteration order. Used to discard a hint observed under
+    /// an obsolete mount configuration, including changes which reuse its ID.
+    pub fn load_hint_fingerprint(&self) -> Result<String, serde_json::Error> {
+        let mut canonical = serde_json::to_value(self)?;
+        canonical.sort_all_objects();
+        Ok(curvine_runtime::common::Utils::md5(serde_json::to_string(
+            &canonical,
+        )?))
+    }
+
     /// Whether a cache miss should automatically submit a cache job.
     ///
     /// Controlled only by the `auto_cache` mount option. `ttl_ms` is the
@@ -596,6 +606,7 @@ pub fn is_sensitive_config_key(key: &str) -> bool {
         "s3.credentials.external_id",
         "s3.credentials.disable_config_load",
         "s3.credentials.disable_ec2_metadata",
+        "cosn.credentials.type",
     ];
     if NON_SECRET.contains(&key.as_str()) {
         return false;
@@ -975,6 +986,7 @@ mod tests {
             "s3.credentials.disable_config_load",
             "s3.credentials.disable_ec2_metadata",
             "s3.endpoint_url",
+            "cosn.credentials.type",
         ] {
             assert!(!is_sensitive_config_key(key), "{key} must not be masked");
         }

@@ -104,7 +104,7 @@ pub(super) fn assert_records(
     assert_eq!(pending, std::slice::from_ref(task));
 }
 
-fn job_with_paths(
+pub(super) fn job_with_paths(
     kind: TransferKind,
     job_id: &str,
     request_id: &str,
@@ -192,6 +192,87 @@ fn assert_path_filter(store: &dyn TransferStore) {
     // LIKE wildcards in the input are matched literally.
     assert!(list(Some("%")).is_empty());
     assert!(list(Some("part_0001")).is_empty());
+}
+
+/// The exclusion hides the jobs Curvine starts on its own and keeps everything
+/// else, also when combined with the explicit submitter filter and a page limit.
+pub(crate) fn assert_excluded_submitters(store: &dyn TransferStore) {
+    let user = job_with_paths(
+        TransferKind::Load,
+        "job-user",
+        "request-user",
+        "s3://bucket/data/user",
+        "/cv/data/user",
+    );
+    let mut internal = job_with_paths(
+        TransferKind::Export,
+        "job-internal",
+        "request-internal",
+        "/cv/data/internal",
+        "s3://bucket/data/internal",
+    );
+    internal.submitter = curvine_model::INTERNAL_SUBMITTERS[0].to_string();
+    store.create_or_get_by_request_id(user).unwrap();
+    store.create_or_get_by_request_id(internal).unwrap();
+
+    let ids = |filter: TransferListFilter| -> Vec<String> {
+        store
+            .list_transfers(filter)
+            .unwrap()
+            .into_iter()
+            .map(|job| job.job_id)
+            .collect()
+    };
+    let excluded = || {
+        curvine_model::INTERNAL_SUBMITTERS
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let mut all = ids(TransferListFilter {
+        limit: 10,
+        ..Default::default()
+    });
+    all.sort();
+    assert_eq!(
+        all,
+        vec!["job-internal".to_string(), "job-user".to_string()]
+    );
+
+    assert_eq!(
+        ids(TransferListFilter {
+            excluded_submitters: excluded(),
+            limit: 10,
+            ..Default::default()
+        }),
+        vec!["job-user".to_string()]
+    );
+
+    // The exclusion is ANDed with an explicit submitter, so asking for the
+    // internal submitter and excluding it is empty rather than contradictory.
+    assert!(ids(TransferListFilter {
+        submitter: Some(curvine_model::INTERNAL_SUBMITTERS[0].to_string()),
+        excluded_submitters: excluded(),
+        limit: 10,
+        ..Default::default()
+    })
+    .is_empty());
+
+    // A page still fills with the filtered rows.
+    assert_eq!(
+        ids(TransferListFilter {
+            excluded_submitters: excluded(),
+            limit: 1,
+            ..Default::default()
+        }),
+        vec!["job-user".to_string()]
+    );
+}
+
+#[test]
+fn memory_list_excludes_internal_submitters() {
+    assert_excluded_submitters(&MemoryTransferStore::new());
 }
 
 #[test]
@@ -293,11 +374,61 @@ fn failed_scan_query_filters_by_watermark() {
     completed.updated_at = 30;
     store.insert_tasks(vec![old, new, completed]).unwrap();
 
-    let tasks = store
+    let scan = store
         .list_failed_tasks_updated_after(&job.job_id, job.run_id, 10, 10)
         .unwrap();
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].task_id, "new");
+    assert_eq!(scan.tasks.len(), 1);
+    assert_eq!(scan.tasks[0].task_id, "new");
+    assert_eq!(scan.through_ms, 20);
+}
+
+#[test]
+fn bulk_requeue_scan_resumes_from_cursor() {
+    let mut job = job(TransferKind::Load);
+    job.state = TransferState::Running;
+    job.owner = "owner".into();
+    job.lease_epoch = 1;
+    job.lease_expire_at = 10_000;
+    let store = MemoryTransferStore::new();
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let mut skipped = task(&job);
+    skipped.task_id = "task-a".into();
+    skipped.state = TransferTaskState::Failed;
+    let mut retryable = task(&job);
+    retryable.task_id = "task-b".into();
+    retryable.state = TransferTaskState::Failed;
+    retryable.progress.loaded_size = 5;
+    let mut tail = task(&job);
+    tail.task_id = "task-c".into();
+    tail.state = TransferTaskState::Failed;
+    store.insert_tasks(vec![skipped, retryable, tail]).unwrap();
+
+    let page = store
+        .requeue_failed_tasks_with_progress(&job.job_id, job.run_id, "owner", 1, 1, 100, "", 2)
+        .unwrap();
+    assert_eq!(page.requeued, 1);
+    assert_eq!(page.resume_after.as_deref(), Some("task-b"));
+
+    let page = store
+        .requeue_failed_tasks_with_progress(
+            &job.job_id,
+            job.run_id,
+            "owner",
+            1,
+            1,
+            100,
+            page.resume_after.as_deref().unwrap(),
+            2,
+        )
+        .unwrap();
+    assert_eq!(page.requeued, 0);
+    assert_eq!(page.resume_after, None, "the second chunk is exhausted");
+
+    let pending = store
+        .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].task_id, "task-b");
 }
 
 #[test]
@@ -598,6 +729,11 @@ mod sqlite {
             store.get_transfer(&job.job_id).unwrap().unwrap().state,
             TransferState::Dispatching
         );
+    }
+
+    #[test]
+    fn sqlite_list_excludes_internal_submitters() {
+        assert_excluded_submitters(&SqliteTransferStore::open(":memory:").unwrap());
     }
 
     #[test]

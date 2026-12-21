@@ -27,8 +27,8 @@ use super::sql_record::{job_record_json, task_record_json, SCHEMA_LOCK_WAIT_SECS
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
-    TransferStore, TransferTaskStateUpdate,
+    apply_task_report_progress, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
+    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 5;
@@ -982,7 +982,7 @@ impl TransferStore for MysqlTransferStore {
         run_id: u64,
         after_ms: i64,
         limit: usize,
-    ) -> FsResult<Vec<TransferTaskRecord>> {
+    ) -> FsResult<FailedTaskScan> {
         let rows: Vec<TaskRow> = self
             .conn()?
             .exec(
@@ -1000,7 +1000,12 @@ impl TransferStore for MysqlTransferStore {
                 },
             )
             .map_err(mysql_err)?;
-        rows.into_iter().map(decode_task).collect()
+        let tasks = rows
+            .into_iter()
+            .map(decode_task)
+            .collect::<FsResult<Vec<_>>>()?;
+        let through_ms = tasks.last().map(|task| task.updated_at).unwrap_or(after_ms);
+        Ok(FailedTaskScan { tasks, through_ms })
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {
@@ -1629,28 +1634,35 @@ fn select_jobs(
 }
 
 fn list_filter_mysql_params(filter: &TransferListFilter) -> (String, Vec<MysqlValue>) {
-    let mut clauses = Vec::new();
+    let mut clauses: Vec<String> = Vec::new();
     let mut values = Vec::new();
     if let Some(kind) = filter.kind {
-        clauses.push("kind = ?");
+        clauses.push("kind = ?".to_string());
         values.push(MysqlValue::from(kind as i32));
     }
     if let Some(state) = filter.state {
-        clauses.push("state = ?");
+        clauses.push("state = ?".to_string());
         values.push(MysqlValue::from(state as i32));
     }
     if let Some(submitter) = &filter.submitter {
-        clauses.push("submitter = ?");
+        clauses.push("submitter = ?".to_string());
         values.push(MysqlValue::from(submitter.as_str()));
     }
+    if !filter.excluded_submitters.is_empty() {
+        let placeholders = vec!["?"; filter.excluded_submitters.len()].join(", ");
+        clauses.push(format!("submitter not in ({})", placeholders));
+        for submitter in &filter.excluded_submitters {
+            values.push(MysqlValue::from(submitter.as_str()));
+        }
+    }
     if let Some(tenant) = &filter.tenant {
-        clauses.push("tenant = ?");
+        clauses.push("tenant = ?".to_string());
         values.push(MysqlValue::from(tenant.as_str()));
     }
     if let Some(path) = &filter.path {
         // Escape with '!' instead of '\' so the pattern is unaffected by the
         // MySQL NO_BACKSLASH_ESCAPES SQL mode.
-        clauses.push("lower(target_path) like ? escape '!'");
+        clauses.push("lower(target_path) like ? escape '!'".to_string());
         let pattern = format!(
             "%{}%",
             path.to_lowercase()

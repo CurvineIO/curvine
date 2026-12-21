@@ -27,8 +27,8 @@ use parking_lot::Mutex;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
-    TransferStore, TransferTaskStateUpdate,
+    apply_task_report_progress, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
+    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 
 #[derive(Default)]
@@ -140,6 +140,8 @@ impl TransferStore for MemoryTransferStore {
         &self,
         job: TransferJobRecord,
     ) -> FsResult<TransferJobRecord> {
+        #[cfg(all(test, feature = "transfer-web"))]
+        self.wait_gate();
         let mut inner = self.inner.lock();
         let request_key = (job.submitter.clone(), job.client_request_id.clone());
         if let Some(job_id) = inner.request_index.get(&request_key) {
@@ -289,6 +291,7 @@ impl TransferStore for MemoryTransferStore {
                     .as_ref()
                     .is_none_or(|submitter| job.submitter == *submitter)
             })
+            .filter(|job| !filter.excluded_submitters.contains(&job.submitter))
             .filter(|job| {
                 filter
                     .tenant
@@ -920,7 +923,7 @@ impl TransferStore for MemoryTransferStore {
         run_id: u64,
         after_ms: i64,
         limit: usize,
-    ) -> FsResult<Vec<TransferTaskRecord>> {
+    ) -> FsResult<FailedTaskScan> {
         let mut tasks: Vec<_> = self
             .inner
             .lock()
@@ -936,7 +939,8 @@ impl TransferStore for MemoryTransferStore {
             .collect();
         tasks.sort_by_key(|task| task.updated_at);
         tasks.truncate(limit);
-        Ok(tasks)
+        let through_ms = tasks.last().map(|task| task.updated_at).unwrap_or(after_ms);
+        Ok(FailedTaskScan { tasks, through_ms })
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {

@@ -244,8 +244,10 @@ impl InodeStore {
         Ok(())
     }
 
-    /// Record one ownership hint. Used by the rebuild path (the lock table is the
-    /// source of truth) and by the apply paths above.
+    /// Record one ownership hint. The lock table is the source of truth, so the
+    /// lock-owner index is always derivable from it; the rebuild is exercised
+    /// only by `client_owner_tests`. The apply paths above ride in the same
+    /// batch through [`InodeWriteBatch::add_client_owner`].
     pub fn add_client_owner(&self, client_id: &str, kind: OwnerKind, ino: i64) -> CommonResult<()> {
         self.store.add_client_owner(client_id, kind, ino)
     }
@@ -448,21 +450,52 @@ impl InodeStore {
         Ok(del_res)
     }
 
+    /// Refresh TTL bucket entries for a batch of persisted inodes. Single-inode
+    /// updates stay allocation-free; multi-inode batches acquire the TTL index
+    /// lock once.
+    fn refresh_ttl_inodes(&self, inodes: &[InodeView]) {
+        if inodes.is_empty() {
+            return;
+        }
+        if inodes.len() == 1 {
+            self.ttl_bucket_list.add(&inodes[0]);
+            return;
+        }
+        let mut updates = Vec::with_capacity(inodes.len());
+        for inode in inodes {
+            if inode.is_file_entry() {
+                self.ttl_bucket_list.add(inode);
+                continue;
+            }
+            match inode.expiration_ms() {
+                Ok(expiration_ms) => updates.push((inode.id(), expiration_ms)),
+                Err(_) => self.ttl_bucket_list.add(inode),
+            }
+        }
+        self.ttl_bucket_list.add_expirations(updates);
+    }
+
     pub fn apply_free(&self, inodes: Vec<InodeView>) -> CommonResult<()> {
         let mut batch = self.store.new_batch();
-        for inode in inodes {
-            batch.write_inode(&inode)?;
+        for inode in &inodes {
+            batch.write_inode(inode)?;
         }
         batch.commit()?;
+        // A released `Free` file no longer owes TTL work, and a deferred free
+        // may now be worth retrying: let the index re-read the expiration.
+        self.refresh_ttl_inodes(&inodes);
         Ok(())
     }
 
     pub fn apply_cache_invalidations(&self, inodes: Vec<InodeView>) -> CommonResult<()> {
         let mut batch = self.store.new_batch();
-        for inode in inodes {
-            batch.write_inode(&inode)?;
+        for inode in &inodes {
+            batch.write_inode(inode)?;
         }
         batch.commit()?;
+        // A failed or re-opened invalidation changes what the TTL scan may
+        // retry, so the index must not keep the pre-write entry.
+        self.refresh_ttl_inodes(&inodes);
         Ok(())
     }
 
@@ -497,6 +530,12 @@ impl InodeStore {
         batch.write_inode(dst_parent)?;
 
         batch.commit()?;
+
+        // Moving a name into or out of trash changes whether the inode owes
+        // TTL cleanup at all, so the live index has to follow the move.
+        if src_inode.is_trash_entry() != dst_inode.is_trash_entry() {
+            self.ttl_bucket_list.add(dst_inode);
+        }
 
         Ok(())
     }
@@ -609,10 +648,12 @@ impl InodeStore {
         let mut batch = self.store.new_batch();
         for inode in &inodes {
             batch.write_inode(inode)?;
-            self.ttl_bucket_list.add(inode);
         }
         batch.commit()?;
 
+        // The whole batch was written; refresh once instead of taking the TTL
+        // index lock per inode.
+        self.refresh_ttl_inodes(&inodes);
         Ok(())
     }
 
@@ -1432,7 +1473,14 @@ impl InodeStore {
     fn rebuild_store(conf: DBConf, source: Option<&str>) -> CommonResult<Arc<RocksInodeStore>> {
         FileUtils::delete_path(&conf.data_dir, true)?;
         if let Some(path) = source {
-            FileUtils::copy_dir(path, &conf.data_dir)?;
+            // A metadata snapshot directory also carries the journal entries
+            // the UFS replayer still owes. That payload is installed into the
+            // log store, not into the metadata database.
+            FileUtils::copy_dir_skipping(
+                path,
+                &conf.data_dir,
+                &[curvine_raft::raft::OWED_ENTRIES_FILE],
+            )?;
         }
         Ok(Arc::new(RocksInodeStore::new(conf, false)?))
     }
@@ -1780,12 +1828,39 @@ mod tests {
             batch.commit()?;
         }
 
-        let (_, _restored) = store.create_tree()?;
-        // get_file_counts() returns (dir_count, file_count)
-        let (dir_count, file_count) = store.get_file_counts();
+        let (_, restored) = store.create_tree()?;
 
-        assert_eq!(file_count, (num_dirs * files_per_dir) as i64);
-        assert_eq!(dir_count, num_dirs as i64);
+        // create_tree ends by publishing the restored totals through
+        // FileSystemStats, which is what the overview endpoint reports
+        // (router_handler.rs). The counters are instance-local since #2888
+        // (`6c6209c6`), so this reads only this store's numbers.
+        assert_eq!(
+            store.get_file_counts(),
+            (num_dirs as i64, (num_dirs * files_per_dir) as i64)
+        );
+
+        // The same totals counted from the tree. This also fails when a restore
+        // drops one directory edge and duplicates another, which a count alone
+        // cannot see.
+        let mut names: Vec<String> = restored
+            .children()
+            .into_iter()
+            .map(|c| c.name().to_string())
+            .collect();
+        names.sort();
+        let mut expected_dirs: Vec<String> = (0..num_dirs).map(|i| format!("d{}", i)).collect();
+        expected_dirs.sort();
+        assert_eq!(names, expected_dirs);
+
+        for dir in restored.children() {
+            assert!(dir.is_dir(), "{} should be a directory", dir.name());
+            assert_eq!(dir.children().len(), files_per_dir as usize);
+            assert!(
+                dir.children().iter().all(|child| child.is_file()),
+                "{} should hold files only",
+                dir.name()
+            );
+        }
 
         Ok(())
     }
@@ -1866,7 +1941,9 @@ mod tests {
             .map(|c| (c.name(), c.id()))
             .collect();
         assert_eq!(children, vec![("a", 6001), ("b", 6001), ("p", 6002)]);
+        // create_tree publishes the restored totals; instance-local since #2888.
         assert_eq!(store.get_file_counts(), (0, 3));
+        assert!(restored.children().iter().all(|child| child.is_file()));
         assert_eq!(store.get_ttl_bucket_list().total_inodes(), 1);
 
         Ok(())
@@ -1909,7 +1986,19 @@ mod tests {
             assert_eq!(files, vec!["f0", "f1", "f2"], "under {}", dir.name());
             assert!(dir.get_child("f1").is_some());
         }
+        // create_tree publishes the restored totals; instance-local since #2888.
         assert_eq!(store.get_file_counts(), (300, 900));
+
+        // And the same counts taken from the tree itself.
+        assert_eq!(restored.children().len(), 300);
+        assert_eq!(
+            restored
+                .children()
+                .iter()
+                .map(|dir| dir.children().len())
+                .sum::<usize>(),
+            900
+        );
         // Every file carries a TTL; directories do not.
         assert_eq!(store.get_ttl_bucket_list().total_inodes(), 900);
 

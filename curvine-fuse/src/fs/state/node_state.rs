@@ -758,29 +758,44 @@ impl NodeState {
         // Find the handle without removing it yet.
         let handle = self.find_handle(ino, fh)?;
 
-        let close_result: FuseResult<()> = match handle.as_ref() {
-            FileHandle::Backend(_) if handle.has_writer() => {
-                let cleanup_handle = handle.clone();
-                let (_, cleanup_result) = self
-                    .writers
-                    .release_with_cleanup(handle.ino(), move |last| async move {
-                        if last {
-                            cleanup_handle.complete(None).await
-                        } else {
-                            cleanup_handle.flush(None).await
-                        }
-                    })
-                    .await;
-                cleanup_result
-            }
+        let FileHandle::Backend(backend) = handle.as_ref();
+        let reader_result = backend.complete_reader().await;
+        // A failed reader close must not strand a shared writer reference.
+        let writer_result = if handle.has_writer() {
+            let cleanup_handle = handle.clone();
+            let (_, cleanup_result) = self
+                .writers
+                .release_with_cleanup(handle.ino(), move |last| async move {
+                    if last {
+                        cleanup_handle.complete(None).await
+                    } else {
+                        cleanup_handle.flush(None).await
+                    }
+                })
+                .await;
+            cleanup_result
+        } else {
+            Ok(())
+        };
 
-            _ => Ok(()),
+        // RELEASE is not retried and a read-only handle has no pending data:
+        // a failed reader completion (dead session, cancelled worker) is a
+        // teardown detail, not a close error the caller can act on.
+        let release_result = match reader_result {
+            Err(e) if !handle.has_writer() => {
+                warn!(
+                    "release ino={} fh={}: reader completion failed: {}",
+                    ino, fh, e
+                );
+                Ok(())
+            }
+            reader_result => reader_result.and(writer_result),
         };
 
         // RELEASE is not retried; remove the handle regardless of close result.
         let _ = self.remove_handle(ino, fh);
 
-        Ok((handle, close_result))
+        Ok((handle, release_result))
     }
 
     pub fn has_open_handles(&self, ino: u64) -> bool {
@@ -3136,6 +3151,99 @@ mod test {
             assert!(state.find_handle(1, handle.fh()).is_err());
             assert!(!state.has_open_handles(1));
             assert!(state.find_writer(1).await.is_none());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reader_completion_failure_still_releases_shared_writer_reference() {
+        use crate::fs::FuseReader;
+        use curvine_client::unified::UnifiedReader;
+        use curvine_fs_api::local::LocalReader;
+
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        // Closing this reader's runtime cancels its worker, so Complete cannot
+        // be delivered. The writable handle sharing the inode must survive.
+        let reader = {
+            let rt = Arc::new(AsyncRuntime::single());
+            let local = LocalReader::new(&Path::from_str("/dev/null").unwrap(), 1).unwrap();
+            Arc::new(FuseReader::new(&conf.fuse, rt, UnifiedReader::Local(local)))
+        };
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap()).unwrap();
+            let path =
+                std::env::temp_dir().join(format!("fuse-shared-release-{}", Utils::rand_id()));
+            let local =
+                LocalWriter::new(&Path::from_str(path.to_str().unwrap()).unwrap(), 1).unwrap();
+            let status = local.status().clone();
+            let writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                rt.clone(),
+                UnifiedWriter::Local(local),
+            ));
+            state.insert_shared_writer_for_test(1, writer.clone()).await;
+            let rdwr = state
+                .insert_handle_with_writer(1, Some(reader), Some(writer.clone()), status.clone())
+                .await;
+            let shared = state
+                .writers
+                .get_or_create(1, async { Ok::<_, FuseError>(writer.clone()) })
+                .await
+                .unwrap();
+            let other = state
+                .insert_handle_with_writer(1, None, Some(shared), status)
+                .await;
+            assert!(state.release_handle(1, rdwr.fh()).await.unwrap().1.is_err());
+            assert!(state.find_handle(1, rdwr.fh()).is_err());
+            assert!(state.find_writer(1).await.is_some());
+            writer
+                .write(0, Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+            state
+                .release_handle(1, other.fh())
+                .await
+                .unwrap()
+                .1
+                .unwrap();
+            assert!(state.find_writer(1).await.is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), b"x");
+            std::fs::remove_file(path).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_only_release_tolerates_reader_completion_failure() {
+        use crate::fs::FuseReader;
+        use curvine_client::unified::UnifiedReader;
+        use curvine_fs_api::local::LocalReader;
+
+        let mut conf = ClusterConf::default();
+        conf.fuse.metrics_enabled = false;
+        // Closing this reader's runtime cancels its worker, so Complete cannot
+        // be delivered. A read-only handle has nothing to flush, so RELEASE
+        // must still report success and drop the handle.
+        let reader = {
+            let rt = Arc::new(AsyncRuntime::single());
+            let local = LocalReader::new(&Path::from_str("/dev/null").unwrap(), 1).unwrap();
+            Arc::new(FuseReader::new(&conf.fuse, rt, UnifiedReader::Local(local)))
+        };
+        let rt = Arc::new(AsyncRuntime::single());
+        rt.block_on(async {
+            let state =
+                NodeState::new(UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap()).unwrap();
+            let handle = state
+                .insert_handle_with_writer(1, Some(reader), None, FileStatus::default())
+                .await;
+            let (released, result) = state.release_handle(1, handle.fh()).await.unwrap();
+            assert!(result.is_ok());
+            assert!(!released.has_writer());
+            assert!(state.find_handle(1, handle.fh()).is_err());
+            assert!(!state.has_open_handles(1));
         });
     }
 
