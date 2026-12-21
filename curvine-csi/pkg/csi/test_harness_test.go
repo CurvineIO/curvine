@@ -15,7 +15,13 @@
 package csi
 
 import (
+	"errors"
+	"sync/atomic"
+	"testing"
+
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 func newTestK8sClient() *K8sClient {
@@ -24,5 +30,37 @@ func newTestK8sClient() *K8sClient {
 		namespace:  "curvine",
 		nodeName:   "node-1",
 		secretName: "curvine-csi-mount-node-1",
+	}
+}
+
+func injectSecretUpdateFailure(t *testing.T, ms *MountState) *atomic.Bool {
+	t.Helper()
+	clientset, ok := ms.client.clientset.(*fake.Clientset)
+	if !ok {
+		t.Fatal("expected fake clientset")
+	}
+	var fail atomic.Bool
+	clientset.PrependReactor("update", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if fail.Swap(false) {
+			return true, nil, errors.New("injected secret update failure")
+		}
+		return false, nil, nil
+	})
+	return &fail
+}
+
+func newSeamFuseManager(ms *MountState) *FuseManager {
+	return &FuseManager{
+		mountState:           ms,
+		processes:            make(map[string]*FuseProcess),
+		mountedInTable:       func(string) (bool, error) { return false, nil },
+		lazyUnmount:          func(string) error { return nil },
+		processAliveFn:       func(int) bool { return false },
+		listFuseProcsFn:      func(string) []fuseProcInfo { return nil },
+		killPIDFn:            func(int) error { return nil },
+		reapUnmanagedFn:      func(int) {},
+		probeMountRootFn:     func(string) error { return nil },
+		mountIdentityFn:      func(string) (string, error) { return "", nil },
+		exitReconcileTimeout: 0,
 	}
 }

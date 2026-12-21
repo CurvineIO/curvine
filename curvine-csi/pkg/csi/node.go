@@ -50,6 +50,10 @@ type nodeService struct {
 	lazyUnmount    func(string) error
 }
 
+func mountLifecycleKey(mntPath, clusterID string) string {
+	return mntPath + "@" + clusterID
+}
+
 var _ csi.NodeServer = &nodeService{}
 
 func newNodeService(nodeID string) (*nodeService, error) {
