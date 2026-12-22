@@ -741,6 +741,7 @@ fn resolve_dir_id(fs_dir: &crate::master::meta::FsDir, path: &str) -> CommonResu
 mod tests {
     use super::*;
     use crate::master::journal::JournalSystem;
+    use crate::master::space::scheduler::DirSpaceCoordinatorTask;
     use crate::master::space::store::SnapshotMiss;
     use crate::master::{Master, MasterMonitor, MountManager};
     use curvine_config::{ClusterConf, JournalConf, MasterConf};
@@ -1220,6 +1221,53 @@ mod tests {
             manager.query("/"),
             Err(DirSpaceQueryError::SnapshotMiss(_))
         ));
+    }
+
+    fn serving_manager(name: &str) -> (Arc<DirSpaceManager>, MasterMonitor) {
+        let (fs, conf) = test_fs(name, true);
+        let monitor = monitor_for(&fs);
+        seed_tree(&fs);
+        (manager_for(&fs, &conf), monitor)
+    }
+
+    #[test]
+    fn leader_with_lagging_applied_term_does_not_serve_scans_or_queries() {
+        let (manager, monitor) = serving_manager("lagging-term");
+        assert_eq!(manager.try_scan_global(), ScanOutcome::Success);
+        let old = manager.store().global().expect("old generation");
+        let term = monitor.serving_term().expect("serving term");
+        monitor.set_term_for_test(term + 1);
+        assert!(monitor.is_active());
+        assert_eq!(monitor.serving_term(), None);
+        let task = DirSpaceCoordinatorTask::new(manager.clone(), monitor.clone());
+        task.run().unwrap();
+        assert_eq!(manager.try_scan_global(), ScanOutcome::RoleLost);
+        assert!(Arc::ptr_eq(&old, &manager.store().global().unwrap()));
+        assert!(manager.query("/a").is_err());
+    }
+
+    #[test]
+    fn term_change_mid_scan_aborts_without_publish() {
+        let (manager, monitor) = serving_manager("term-mid-scan");
+        assert_eq!(manager.try_scan_global(), ScanOutcome::Success);
+        let old = manager.store().global().expect("old generation");
+        let term = monitor.serving_term().expect("serving term");
+        let switched = Arc::new(AtomicBool::new(false));
+        let context = ScanContext {
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+            is_active: Box::new(move || {
+                if switched.fetch_or(true, Ordering::SeqCst) {
+                    monitor.set_term_for_test(term + 1);
+                    monitor.set_applied_term_for_test(term + 1);
+                }
+                monitor.serving_term() == Some(term)
+            }),
+            limits: manager.global_limits(),
+        };
+        let err = manager.run_scan(&context, None, term).unwrap_err();
+        assert!(err.to_string().contains("role lost"), "{err}");
+        assert!(Arc::ptr_eq(&old, &manager.store().global().unwrap()));
+        assert!(manager.query("/a").is_err());
     }
 
     #[test]
