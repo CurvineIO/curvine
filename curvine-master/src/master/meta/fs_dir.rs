@@ -53,6 +53,8 @@ pub struct FsDir {
     preapply_epoch: AtomicCounter,
     /// Width of the `/.Trash/<checkpoint>` directories new entries land in.
     pub(crate) trash_checkpoint_ms: i64,
+    /// Bound on how long a restore waits for active metadata scans to drop.
+    restore_wait_timeout: std::time::Duration,
 }
 
 #[derive(Default)]
@@ -153,6 +155,9 @@ impl FsDir {
                 .master
                 .trash_checkpoint_interval_ms()
                 .min(i64::MAX as u64) as i64,
+            restore_wait_timeout: std::time::Duration::from_millis(
+                conf.master.dir_space.restore_wait_timeout_ms(),
+            ),
         };
         fs_dir.update_last_inode_id(last_inode_id)?;
 
@@ -166,6 +171,14 @@ impl FsDir {
 
     pub fn root_ptr(&self) -> InodePtr {
         InodePtr::from_ref(&self.root_dir)
+    }
+
+    pub fn store_ref(&self) -> &InodeStore {
+        &self.store
+    }
+
+    pub fn begin_snapshot_scan(&self) -> CommonResult<crate::master::space::MetadataScanLease> {
+        self.store.begin_snapshot_scan()
     }
 
     pub fn root_dir(&self) -> &InodeView {
@@ -1340,11 +1353,17 @@ impl FsDir {
         let mut spend = TimeSpent::new();
         let path = path.as_ref();
 
+        // Cancel any active metadata snapshot scan lease and wait (bounded) for
+        // scanners to release the store before touching anything. A timeout
+        // leaves the original RocksDB and in-memory tree untouched and
+        // queryable.
+        let restore_guard = self.store.begin_restore(self.restore_wait_timeout)?;
+
         // Set to other value first to facilitate memory recycling.
         self.root_dir = Self::create_root();
 
         // Reset rocksdb
-        self.store.restore(path)?;
+        self.store.restore_with_guard(&restore_guard, path)?;
         self.preapply_epoch.incr();
         let time1 = spend.used_ms();
         spend.reset();
