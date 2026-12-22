@@ -47,7 +47,7 @@ pub struct MasterConf {
     pub min_replication: u16,
     pub max_replication: u16,
 
-    /// Maximum path length in bytes for namespace writes.
+    /// Maximum accepted path length in bytes (inclusive) for namespace writes.
     pub max_path_len: usize,
     /// Maximum number of nonempty path components for namespace writes.
     pub max_path_depth: usize,
@@ -503,7 +503,7 @@ impl Default for MasterConf {
             max_block_size: 100 * 1024 * 1024 * 1024,
             min_replication: 1,
             max_replication: 100,
-            max_path_len: 4096,
+            max_path_len: 4095,
             max_path_depth: 1000,
 
             retry_cache_enable: true,
