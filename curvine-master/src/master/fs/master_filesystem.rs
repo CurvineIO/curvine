@@ -4959,6 +4959,18 @@ mod tests {
     }
 
     #[test]
+    fn default_max_path_len_leaves_room_for_the_nul_terminator() {
+        let fs = test_fs("default-path-max");
+        let at_limit = format!("/{}", "a".repeat(4094));
+        let over_limit = format!("/{}", "a".repeat(4095));
+        assert_eq!(at_limit.len(), 4095);
+
+        fs.create(&at_limit, false).unwrap();
+        assert_name_too_long(fs.create(&over_limit, false).unwrap_err());
+        assert!(!fs.exists(&over_limit).unwrap());
+    }
+
+    #[test]
     fn file_status_of_a_missing_overlong_path_is_name_too_long() {
         let fs = test_fs_with_conf("status-path-limits", |conf| {
             conf.master.max_path_len = 12;
