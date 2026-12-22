@@ -21,9 +21,8 @@
 //!
 //! Invariants (design doc §9, §12):
 //!
-//! - Scans only run while [`MasterMonitor::is_active`] holds; a scan running
-//!   when the role is lost aborts cooperatively inside the scanner and never
-//!   publishes.
+//! - Scans only run while [`MasterMonitor::serving_term`] yields the captured
+//!   serving term; a scan running when the term changes never publishes.
 //! - Failed rounds never publish: the previous good generation stays
 //!   queryable. The generation counter only advances on successful publish.
 //! - Queries never fabricate zero values: a directory not covered by any
@@ -252,10 +251,10 @@ impl DirSpaceManager {
         if !self.tracking_enabled() {
             return (ScanOutcome::Disabled, start_index, false);
         }
-        if !self.fs.master_monitor.is_active() {
+        let Some(term) = self.fs.master_monitor.serving_term() else {
             self.record_simple_outcome_for_scope("point", ScanOutcome::RoleLost);
             return (ScanOutcome::RoleLost, start_index, false);
-        }
+        };
         if self
             .scan_permit
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -277,7 +276,7 @@ impl DirSpaceManager {
         let monitor_for_ctx = monitor.clone();
         let context = ScanContext {
             deadline,
-            is_active: Box::new(move || monitor_for_ctx.is_active()),
+            is_active: Box::new(move || monitor_for_ctx.serving_term() == Some(term)),
             limits: self.point_limits(),
         };
         let mut index = start_index % paths.len();
@@ -288,7 +287,7 @@ impl DirSpaceManager {
             if Instant::now() >= deadline {
                 break;
             }
-            if !monitor.is_active() {
+            if monitor.serving_term() != Some(term) {
                 self.record_simple_outcome_for_scope("point", ScanOutcome::RoleLost);
                 return (ScanOutcome::RoleLost, index, false);
             }
@@ -308,10 +307,14 @@ impl DirSpaceManager {
             };
 
             let started_ms = LocalTime::mills() as i64;
-            let result = self.run_scan(&context, Some(root_id));
+            let result = self.run_scan(&context, Some(root_id), term);
             let duration_ms = (LocalTime::mills() as i64 - started_ms).max(0) as u64;
             match result {
                 Ok(snapshot) => {
+                    if monitor.serving_term() != Some(term) {
+                        Self::record_failure("point", ScanOutcome::RoleLost, duration_ms);
+                        return (ScanOutcome::RoleLost, index, false);
+                    }
                     if epoch != self.config_epoch() {
                         return (ScanOutcome::Success, 0, false);
                     }
@@ -420,10 +423,10 @@ impl DirSpaceManager {
         if !self.tracking_enabled() {
             return ScanOutcome::Disabled;
         }
-        if !self.fs.master_monitor.is_active() {
+        let Some(term) = self.fs.master_monitor.serving_term() else {
             self.record_simple_outcome_for_scope("global", ScanOutcome::RoleLost);
             return ScanOutcome::RoleLost;
-        }
+        };
         if !self.tracks_root() {
             return ScanOutcome::Success;
         }
@@ -441,20 +444,21 @@ impl DirSpaceManager {
         let monitor = self.fs.master_monitor.clone();
         let context = ScanContext {
             deadline: Instant::now() + std::time::Duration::from_millis(timeout_ms),
-            is_active: Box::new(move || monitor.is_active()),
+            is_active: Box::new(move || monitor.serving_term() == Some(term)),
             limits: self.global_limits(),
         };
 
         let started_ms = LocalTime::mills() as i64;
-        let result = self.run_scan(&context, None);
+        let result = self.run_scan(&context, None, term);
         let duration_ms = (LocalTime::mills() as i64 - started_ms).max(0) as u64;
-        self.record_outcome(result, duration_ms)
+        self.record_outcome(result, duration_ms, term)
     }
 
     fn run_scan(
         &self,
         context: &ScanContext,
         point: Option<i64>,
+        term: u64,
     ) -> CommonResult<DirSpaceSnapshot> {
         // One short store clone; the lease (and its store Arc) is dropped
         // before returning so a pending restore can proceed.
@@ -490,6 +494,7 @@ impl DirSpaceManager {
             },
             root_id,
             source: unpublished.source,
+            term,
             config_epoch,
             entries,
         })
@@ -499,9 +504,14 @@ impl DirSpaceManager {
         &self,
         result: CommonResult<DirSpaceSnapshot>,
         duration_ms: u64,
+        term: u64,
     ) -> ScanOutcome {
         match result {
             Ok(snapshot) => {
+                if self.fs.master_monitor.serving_term() != Some(term) || snapshot.term != term {
+                    Self::record_failure("global", ScanOutcome::RoleLost, duration_ms);
+                    return ScanOutcome::RoleLost;
+                }
                 if snapshot.config_epoch == self.config_epoch() && self.tracks_root() {
                     let snapshot = self.store.publish_global(snapshot);
                     info!(
@@ -542,6 +552,11 @@ impl DirSpaceManager {
         if !self.tracking_enabled() {
             return Err(DirSpaceQueryError::Disabled);
         }
+        let Some(term) = self.fs.master_monitor.serving_term() else {
+            return Err(snapshot_miss());
+        };
+        let config_epoch = self.config_epoch();
+        let usable = |s: &DirSpaceSnapshot| s.term == term && s.config_epoch == config_epoch;
 
         let normalized = normalize_dir_path(path)?;
 
@@ -550,10 +565,17 @@ impl DirSpaceManager {
         let fs_dir = self.fs.fs_dir.read();
         let dir_id = resolve_dir_id(&fs_dir, &normalized)
             .map_err(|_| DirSpaceQueryError::Path(path.to_string()))?;
-        let point = Self::select_point_locked(&fs_dir, &normalized, |p| self.store.point(p));
-        self.store
+        let point = Self::select_point_locked(&fs_dir, &normalized, |p| {
+            self.store.point(p).filter(|s| usable(s.as_ref()))
+        });
+        let result = self
+            .store
             .query(dir_id, point.map(|(path, _)| path))
-            .map_err(DirSpaceQueryError::SnapshotMiss)
+            .map_err(DirSpaceQueryError::SnapshotMiss)?;
+        if !usable(&result.snapshot) || self.fs.master_monitor.serving_term() != Some(term) {
+            return Err(snapshot_miss());
+        }
+        Ok(result)
     }
 
     // Only ancestors can cover this path. Reject renamed or replaced point roots.
@@ -601,6 +623,10 @@ impl Drop for PermitGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+fn snapshot_miss() -> DirSpaceQueryError {
+    DirSpaceQueryError::SnapshotMiss(crate::master::space::store::SnapshotMiss::NoSnapshot)
 }
 
 /// Normalize a queried directory path to a component-level absolute form.
