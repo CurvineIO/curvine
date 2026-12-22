@@ -227,8 +227,7 @@ impl InodeStore {
         &self,
         wait_timeout: std::time::Duration,
     ) -> CommonResult<MetadataRestoreGuard> {
-        self.scan_control.begin_restore(wait_timeout)?;
-        Ok(MetadataRestoreGuard::new(self.scan_control.clone()))
+        self.scan_control.begin_restore(wait_timeout)
     }
 
     pub fn scan_control(&self) -> &Arc<MetadataScanControl> {

@@ -18,10 +18,6 @@ mod store;
 mod types;
 
 pub use agg::{AggregationOutput, SubtreeAggregator};
-pub use scan_lease::{
-    LeaseTicket, MetadataRestoreGuard, MetadataScanControl, MetadataScanLease, RestoreTicket,
-};
+pub use scan_lease::{LeaseTicket, MetadataRestoreGuard, MetadataScanControl, MetadataScanLease};
 pub use store::{DirSpaceQueryResult, DirSpaceSnapshotStore, SnapshotMiss};
-pub use types::{
-    AggregationStats, DirAgg, DirSpaceSnapshot, ScanAbortReason, SnapshotMeta, SnapshotSource,
-};
+pub use types::{AggregationStats, DirAgg, DirSpaceSnapshot, SnapshotMeta, SnapshotSource};

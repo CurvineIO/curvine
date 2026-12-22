@@ -82,7 +82,9 @@ impl MetadataScanControl {
     }
 
     /// Current cancel epoch. A lease created under epoch N is cancelled as
-    /// soon as the epoch differs from N.
+    /// soon as the epoch differs from N. A timed-out restore may leave the
+    /// epoch advanced while `restoring` is rolled back; that only invalidates
+    /// older leases, which are already gone, so no cancellation is lost.
     pub fn cancel_epoch(&self) -> u64 {
         self.state.lock().cancel_epoch
     }
@@ -113,9 +115,15 @@ impl MetadataScanControl {
     /// active leases to be dropped (scanners observe the epoch change and
     /// cancel). On timeout the restore is aborted and the state cleaned up, so
     /// scans can continue against the untouched store.
-    pub fn begin_restore(&self, wait_timeout: Duration) -> CommonResult<RestoreTicket> {
+    pub fn begin_restore(
+        self: &Arc<Self>,
+        wait_timeout: Duration,
+    ) -> CommonResult<MetadataRestoreGuard> {
         let deadline = std::time::Instant::now() + wait_timeout;
         let mut state = self.state.lock();
+        if state.restoring {
+            return err_box!("metadata snapshot restore already in progress");
+        }
 
         state.restoring = true;
         state.cancel_epoch = state.cancel_epoch.wrapping_add(1);
@@ -136,7 +144,7 @@ impl MetadataScanControl {
             self.idle.wait_for(&mut state, deadline - now);
         }
 
-        Ok(RestoreTicket)
+        Ok(MetadataRestoreGuard::new(Arc::clone(self)))
     }
 
     fn release_lease(&self) {
@@ -175,18 +183,15 @@ impl LeaseTicket {
     }
 }
 
-/// Marker returned by a successful `MetadataScanControl::begin_restore`.
-#[derive(Debug)]
-pub struct RestoreTicket;
-
 /// A live metadata scan lease.
 ///
 /// Holds the store Arc (so the scanner can read through it), the shared
-/// control and the lease ticket. Dropping the lease releases both the ticket
-/// and the store reference, allowing a pending restore to proceed.
+/// control and the lease ticket. Dropping the lease drops the store reference
+/// before releasing the lease slot, so a waiting restore sees one strong store
+/// reference when it wakes.
 pub struct MetadataScanLease {
     control: Arc<MetadataScanControl>,
-    store: Arc<RocksInodeStore>,
+    store: Option<Arc<RocksInodeStore>>,
     ticket: Option<LeaseTicket>,
 }
 
@@ -198,7 +203,7 @@ impl MetadataScanLease {
     ) -> Self {
         Self {
             control,
-            store,
+            store: Some(store),
             ticket: Some(ticket),
         }
     }
@@ -207,14 +212,14 @@ impl MetadataScanLease {
     /// temporarily hold this Arc; scanners must not clone it out.
     #[allow(dead_code)]
     pub(crate) fn store(&self) -> &RocksInodeStore {
-        &self.store
+        self.store.as_deref().expect("metadata scan lease store")
     }
 
     /// Create a typed consistent-read snapshot over the inode/edge column
     /// families. The returned reader borrows from this lease; the underlying
     /// RocksDB snapshot is released when the reader (then the lease) drops.
     pub fn snapshot_reader(&self) -> CommonResult<InodeStoreSnapshot<'_>> {
-        Ok(InodeStoreSnapshot::new(self.store.read_snapshot()))
+        Ok(InodeStoreSnapshot::new(self.store().read_snapshot()))
     }
 
     /// Whether a restore has started after this lease was acquired. Scanners
@@ -226,6 +231,7 @@ impl MetadataScanLease {
 
 impl Drop for MetadataScanLease {
     fn drop(&mut self) {
+        drop(self.store.take());
         if self.ticket.take().is_some() {
             self.control.release_lease();
         }

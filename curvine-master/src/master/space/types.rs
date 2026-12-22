@@ -85,13 +85,6 @@ impl AggregationStats {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ScanAbortReason {
-    MaxDirs { limit: u64, observed: u64 },
-    MaxDepth { limit: u32, observed: u32 },
-    Overflow,
-}
-
 /// Where a served content-summary result came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotSource {
@@ -99,10 +92,6 @@ pub enum SnapshotSource {
     Global,
     /// Snapshot rooted at a tracked point (mount or configured path).
     TrackedPoint,
-    /// A single file resolved live from the inode tree (no snapshot behind it).
-    LiveFile,
-    /// Client-side recursive fallback built by the CLI.
-    LiveRecursive,
 }
 
 impl SnapshotSource {
@@ -110,8 +99,6 @@ impl SnapshotSource {
         match self {
             SnapshotSource::Global => "GLOBAL",
             SnapshotSource::TrackedPoint => "TRACKED_POINT",
-            SnapshotSource::LiveFile => "LIVE_FILE",
-            SnapshotSource::LiveRecursive => "LIVE_RECURSIVE",
         }
     }
 }
