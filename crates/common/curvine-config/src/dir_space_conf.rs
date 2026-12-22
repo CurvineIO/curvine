@@ -288,3 +288,111 @@ impl DirSpaceConf {
         defaults.try_into().map_err(serde::de::Error::custom)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_disabled_with_design_values() {
+        let conf = DirSpaceConf::default();
+        assert!(!conf.enabled);
+        assert_eq!(conf.global_scan_interval, "10m");
+        assert_eq!(conf.global_scan_timeout, "5m");
+        assert_eq!(conf.tracked_scan_interval, "2m");
+        assert_eq!(conf.tracked_scan_timeout, "90s");
+        assert_eq!(conf.max_inodes, 5_000_000);
+        assert_eq!(conf.max_edges, 10_000_000);
+        assert_eq!(conf.max_dirs, 1_000_000);
+        assert_eq!(conf.memory_budget, "768MB");
+        assert_eq!(conf.max_depth, 1024);
+        assert_eq!(conf.track_max_inodes, 1_000_000);
+        assert_eq!(conf.track_max_edges, 2_000_000);
+        assert_eq!(conf.track_memory_budget, "256MB");
+        assert_eq!(conf.track_max_depth, 1024);
+        assert_eq!(conf.max_tracked_points, 128);
+        assert_eq!(conf.max_inode_record_bytes, "16MB");
+        assert!(!conf.auto_track_mounts);
+        assert_eq!(conf.restore_wait_timeout, "30s");
+        assert_eq!(conf.global_scan_interval_ms(), 600_000);
+        assert_eq!(conf.memory_budget_bytes(), ByteUnit::mb(768).as_byte());
+    }
+
+    #[test]
+    fn zero_limits_rejected() {
+        let mut conf = DirSpaceConf {
+            max_inodes: 0,
+            ..Default::default()
+        };
+        let err = conf.init().unwrap_err();
+        assert!(err.to_string().contains("dir_space.max_inodes"));
+    }
+
+    #[test]
+    fn invalid_duration_rejected() {
+        let mut conf = DirSpaceConf {
+            global_scan_interval: "not-a-duration".to_string(),
+            ..Default::default()
+        };
+        assert!(conf.init().is_err());
+    }
+
+    #[test]
+    fn global_timeout_must_not_exceed_interval() {
+        let mut conf = DirSpaceConf {
+            global_scan_interval: "1m".to_string(),
+            global_scan_timeout: "2m".to_string(),
+            ..Default::default()
+        };
+        let err = conf.init().unwrap_err();
+        assert!(err.to_string().contains("dir_space.global_scan_timeout"));
+    }
+
+    #[test]
+    fn relative_tracked_path_rejected() {
+        let mut conf = DirSpaceConf {
+            tracked_paths: vec!["relative/path".to_string()],
+            ..Default::default()
+        };
+        let err = conf.init().unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("dir_space.tracked_paths entries must be absolute"));
+    }
+
+    #[test]
+    fn tracked_paths_deduped_and_root_kept() {
+        let mut conf = DirSpaceConf {
+            tracked_paths: vec![
+                "/".to_string(),
+                "/data/".to_string(),
+                "/data".to_string(),
+                "/other".to_string(),
+            ],
+            ..Default::default()
+        };
+        conf.init().unwrap();
+        assert_eq!(
+            conf.tracked_paths_normalized,
+            vec!["/".to_string(), "/data".to_string(), "/other".to_string()]
+        );
+    }
+
+    #[test]
+    fn parent_tracking_prunes_descendants_and_duplicate_add_is_noop() {
+        let normalized = DirSpaceConf::normalize_tracked_path_list(
+            &[
+                "/data//a".into(),
+                "/data".into(),
+                "/database".into(),
+                "/data///a/".into(),
+            ],
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            normalized,
+            vec!["/data".to_string(), "/database".to_string()]
+        );
+    }
+}
