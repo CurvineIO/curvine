@@ -17,8 +17,11 @@ use curvine_core_error::try_err;
 use curvine_io::{IOError, IOResult};
 use curvine_runtime::common::SerdeUtils;
 use serde::{Deserialize, Serialize};
-use std::fs::{File, Metadata, OpenOptions};
+#[cfg(unix)]
+use std::fs::Metadata;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 pub struct StateWriter {
@@ -38,10 +41,13 @@ impl StateWriter {
     /// existing entry, including a symlink, so a name planted in a shared
     /// directory cannot redirect the write or truncate another file.
     pub fn create_private<T: AsRef<str>>(path: T) -> IOResult<Self> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // Only unix exposes the permission bits; elsewhere the file inherits
+        // the directory's default ACLs.
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options
             .open(path.as_ref())
             .map_err(|e| IOError::with_ctx(e, format!("create state file {}", path.as_ref())))?;
         Ok(Self::from_file(path, file))
@@ -111,15 +117,29 @@ impl StateReader {
     /// opened file itself, so the path cannot be swapped after the check.
     pub fn open_private<T: AsRef<str>>(path: T) -> IOResult<Self> {
         let ctx = |e: io::Error| IOError::with_ctx(e, format!("open state file {}", path.as_ref()));
+
+        #[cfg(unix)]
+        let file = {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path.as_ref())
+                .map_err(ctx)?;
+            let meta = file.metadata().map_err(ctx)?;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let euid = unsafe { libc::geteuid() };
+            check_private_state_file(&meta, euid).map_err(ctx)?;
+            file
+        };
+
+        // Without unix metadata there is no owner/mode check to apply; open the
+        // file read-only and leave the security guarantees to the unix path.
+        #[cfg(not(unix))]
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path.as_ref())
             .map_err(ctx)?;
-        let meta = file.metadata().map_err(ctx)?;
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let euid = unsafe { libc::geteuid() };
-        check_private_state_file(&meta, euid).map_err(ctx)?;
+
         Ok(Self::from_file(path, file))
     }
 
@@ -173,6 +193,7 @@ impl StateReader {
 // (0644 under 022, 0664 under 002), and a hot upgrade restores the file that
 // the previous version wrote; refusing it would leave the mount without a
 // daemon.
+#[cfg(unix)]
 fn check_private_state_file(meta: &Metadata, euid: u32) -> io::Result<()> {
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
@@ -204,24 +225,31 @@ fn check_private_state_file(meta: &Metadata, euid: u32) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_private_state_file, StateReader, StateWriter};
+    #[cfg(unix)]
+    use super::check_private_state_file;
+    use super::{StateReader, StateWriter};
     use curvine_runtime::common::{FastHashMap, FastHashSet, Utils};
+    #[cfg(unix)]
     use std::ffi::CString;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
+    #[cfg(unix)]
     fn private_dir(name: &str) -> String {
         let dir = Utils::test_sub_dir(format!("state-file-{}-{}", name, Utils::rand_id()));
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }
 
+    #[cfg(unix)]
     fn write_private(path: &str, value: u64) {
         let mut writer = StateWriter::create_private(path).unwrap();
         writer.write_len(value).unwrap();
         writer.flush().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn create_private_round_trips_with_owner_only_mode() {
         let path = format!("{}/state.data", private_dir("round-trip"));
@@ -233,6 +261,7 @@ mod tests {
         assert_eq!(reader.read_len().unwrap(), 42);
     }
 
+    #[cfg(unix)]
     #[test]
     fn create_private_refuses_an_existing_file() {
         let path = format!("{}/state.data", private_dir("existing"));
@@ -242,6 +271,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"keep");
     }
 
+    #[cfg(unix)]
     #[test]
     fn create_private_does_not_follow_a_symlink() {
         let dir = private_dir("symlink");
@@ -259,6 +289,7 @@ mod tests {
         assert!(fs::symlink_metadata(&dangling).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn open_private_rejects_a_symlink_to_a_valid_state_file() {
         let dir = private_dir("open-symlink");
@@ -271,6 +302,7 @@ mod tests {
         assert!(StateReader::open_private(&real).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn open_private_rejects_non_regular_files_without_blocking() {
         let dir = private_dir("non-regular");
@@ -284,6 +316,7 @@ mod tests {
         assert!(StateReader::open_private(&fifo).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn open_private_rejects_files_writable_by_others() {
         let path = format!("{}/state.data", private_dir("writable"));
@@ -300,6 +333,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_check_rejects_a_file_owned_by_another_user() {
         let path = format!("{}/state.data", private_dir("owner"));

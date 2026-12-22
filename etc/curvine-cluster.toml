@@ -222,7 +222,24 @@ log = { level = "info", log_dir = "logs", file_name = "mds.log" }
 
 
 # masta ha raft configuration.
+# openraft is the default backend; raft-rs remains available during migration.
+# openraft writes wait for a quorum by default (`write_acks = "quorum"`; set
+# "leader" to acknowledge writes once the leader applies and enqueues them).
+# openraft stores its journal in `<journal_dir>_openraft`. At startup, an existing
+# legacy raft-rs journal under `journal_dir` is converted to the openraft format
+# with progress logs, then `journal_dir` is renamed to `<journal_dir>-raftrs`.
+# Conversion is one-way: going back to raft-rs means restoring that backup and
+# losing the entries written afterwards. Legacy state openraft cannot represent
+# (pending config changes, joint or learner membership, in-memory snapshot
+# payloads) is refused instead of reshaped, as is a journal whose log terms or
+# stored entries contradict its snapshot and index range. The two backends give
+# different meanings to the same raft RPC codes (1 is Propose on raft-rs and
+# AppendEntries on openraft), so a mixed group can misinterpret each other's
+# requests: stop the whole group, switch every member to openraft, then start
+# them together.
 [journal]
+# backend = "openraft"
+# write_acks = "quorum"
 journal_addrs = [
     {id = 1, hostname = "localhost", port = 8996}
 ]

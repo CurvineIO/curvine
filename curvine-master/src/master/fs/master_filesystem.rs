@@ -20,7 +20,7 @@ use crate::master::fs::full_block_report::{
     FullReportInventory, FullReportProgress, FullReportTracker,
 };
 use crate::master::fs::policy::ChooseContext;
-use crate::master::journal::JournalSystem;
+use crate::master::journal::{JournalSystem, JournalTicket, JournalWriter};
 use crate::master::meta::inode::{
     InodeFile, InodePath, InodePtr, InodeView, ViewAlias, PATH_SEPARATOR, ROOT_INODE_ID,
 };
@@ -159,6 +159,7 @@ pub struct CompleteFileOptions {
 #[derive(Clone)]
 pub struct MasterFilesystem {
     pub fs_dir: SyncFsDir,
+    journal_writer: Arc<JournalWriter>,
     /// Mount and bind-view records. Shared with `MountManager`; read paths
     /// canonicalize through it before taking `fs_dir` (lock order).
     pub mount_table: Arc<MountTable>,
@@ -385,6 +386,14 @@ impl MasterFilesystem {
     // Max lost-worker block ids inspected under a single fs_dir write lock.
     const LOST_WORKER_INVALIDATION_CHUNK: usize = Self::BLOCK_REPORT_WRITE_CHUNK;
 
+    pub(crate) fn track_request<R>(&self, f: impl FnOnce() -> R) -> (R, Option<JournalTicket>) {
+        self.journal_writer.track_request(f)
+    }
+
+    pub(crate) async fn wait_journal_confirmed(&self, ticket: JournalTicket) -> FsResult<()> {
+        self.journal_writer.wait_confirmed(ticket).await
+    }
+
     fn validate_alloc_capacity(
         current_len: i64,
         replicas: u8,
@@ -418,8 +427,10 @@ impl MasterFilesystem {
             .follower_read_contact_timeout_ms()
             .unwrap_or_default();
         let mount_table = Arc::new(MountTable::new(fs_dir.clone()));
+        let journal_writer = fs_dir.read().journal_writer.clone();
         Self {
             fs_dir,
+            journal_writer,
             mount_table,
             worker_manager,
             master_monitor,
@@ -459,6 +470,7 @@ impl MasterFilesystem {
             .unwrap_or_default();
         Self {
             fs_dir: js.fs().fs_dir.clone(),
+            journal_writer: js.fs().journal_writer.clone(),
             mount_table: js.fs().mount_table.clone(),
             worker_manager: js.worker_manager(),
             master_monitor: js.master_monitor(),

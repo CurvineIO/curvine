@@ -14,8 +14,8 @@
 
 use crate::common::UfsFactory;
 use crate::master::journal::{
-    CompleteFileEntry, DeleteEntry, JournalBatch, JournalEntry, JournalWriter, MkdirEntry,
-    ReleaseWriterEntry, RenameEntry,
+    CompleteFileEntry, DeleteEntry, JournalApplier, JournalBatch, JournalEntry, JournalStore,
+    JournalWriter, MkdirEntry, ReleaseWriterEntry, RenameEntry,
 };
 use crate::master::meta::inode::InodeDir;
 use crate::master::{Master, MasterMetrics, MountManager, SyncFsDir};
@@ -25,16 +25,16 @@ use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_model::{TransferCommand, TransferKind, TransferState, SOURCE_NOT_FOUND_MARKER};
-use curvine_raft::proto::raft::{AppliedIndex, FsmState};
-use curvine_raft::raft::storage::{LogStorage, RocksLogStorage};
+use curvine_raft::proto::raft::AppliedIndex;
 use curvine_runtime::common::DurationUnit;
 use curvine_runtime::runtime::Runtime;
+use curvine_runtime::sync::AtomicBool;
 use curvine_transfer_client::TransferClient;
 use curvine_unified_fs::MountValue;
 use log::{debug, error, info, warn};
 use raft::eraftpb::{Entry, EntryType};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -102,9 +102,9 @@ pub struct UfsLoader {
     stopped: Arc<AtomicBool>,
     /// The log is the work queue: `(ufs_applied, applied]` needs its UFS side
     /// effects, and this worker reads it directly instead of buffering entries.
-    log_store: RocksLogStorage,
+    log_store: JournalStore,
     journal_writer: Arc<JournalWriter>,
-    fsm_state: Arc<Mutex<FsmState>>,
+    applier: JournalApplier,
     retry_interval: Duration,
     metrics: &'static MasterMetrics,
     /// Independent entries applied concurrently; `1` is the historical
@@ -245,9 +245,9 @@ impl UfsLoader {
         transfer: TransferClient,
         fs_dir: SyncFsDir,
         conf: &JournalConf,
-        log_store: RocksLogStorage,
+        log_store: JournalStore,
         journal_writer: Arc<JournalWriter>,
-        fsm_state: Arc<Mutex<FsmState>>,
+        applier: JournalApplier,
     ) -> CommonResult<Self> {
         let copy_timeout = match DurationUnit::from_str(&conf.ufs_copy_timeout) {
             Ok(unit) => unit.as_duration(),
@@ -280,7 +280,7 @@ impl UfsLoader {
             stopped: Arc::new(AtomicBool::new(false)),
             log_store,
             journal_writer,
-            fsm_state,
+            applier,
             retry_interval: Duration::from_secs(conf.retry_interval_secs),
             metrics: Master::get_metrics()?,
             window,
@@ -292,19 +292,16 @@ impl UfsLoader {
     /// Publish local leadership. UFS is a single writer shared by the whole
     /// cluster, so the worker only replays while this node leads.
     pub fn set_leader(&self, is_leader: bool) {
-        self.is_leader.store(is_leader, Ordering::Release);
+        self.is_leader.set(is_leader);
     }
 
     /// Ask the replayer to exit. It notices within one poll interval.
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
+        self.stopped.set(true);
     }
 
-    fn fsm_state_snapshot(&self) -> CommonResult<FsmState> {
-        match self.fsm_state.lock() {
-            Ok(state) => Ok(state.clone()),
-            Err(e) => err_box!("fsm_state lock poisoned: {}", e),
-        }
+    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stopped.clone()
     }
 
     fn publish_ufs(&self, kind: &str, value: i64) {
@@ -342,7 +339,7 @@ impl UfsLoader {
 
     /// One poll cycle: replay the single entry the watermarks owe next.
     async fn cycle(&self) -> bool {
-        if !self.is_leader.load(Ordering::Acquire) {
+        if !self.is_leader.get() {
             self.clear_progress();
             return self.idle().await;
         }
@@ -360,8 +357,12 @@ impl UfsLoader {
         // that never ran; a single index makes the hole impossible to miss, and
         // losing leadership then abandons at most one entry.
         let next = from + 1;
-        let mut entries = match self.log_store.scan_entries(next, next + 1) {
-            Ok(entries) => entries,
+        let entry = match self.log_store.entry_at(next).await {
+            Ok(Some(entry)) if entry.index == next => entry,
+            Ok(_) => {
+                self.report_gap(from, next);
+                return self.idle().await;
+            }
             Err(e) => {
                 error!(
                     "ufs replay: scanning journal entry {} failed, retrying: {}",
@@ -370,12 +371,6 @@ impl UfsLoader {
                 return self.sleep_or_stop().await;
             }
         };
-        if entries.len() != 1 || entries[0].index != next {
-            self.report_gap(from, next);
-            return self.idle().await;
-        }
-
-        let entry = entries.remove(0);
         match self.replay_one(&entry).await {
             Step::Applied(reached) => {
                 self.record_watermark(reached);
@@ -442,8 +437,17 @@ impl UfsLoader {
                 continue;
             }
 
-            let mut scanned = match self.log_store.scan_entries(next, next + 1) {
-                Ok(entries) => entries,
+            let entry = match self.log_store.entry_at(next).await {
+                Ok(Some(entry)) if entry.index == next => entry,
+                Ok(_) => {
+                    // A hole in front of readable entries: stop in front of it, as
+                    // the sequential path does, but keep what is already planned.
+                    if entries.is_empty() {
+                        self.report_gap(from, next);
+                        return self.idle().await;
+                    }
+                    break;
+                }
                 Err(e) => {
                     self.note_replay_failure();
                     warn!(
@@ -453,16 +457,6 @@ impl UfsLoader {
                     return self.sleep_or_stop().await;
                 }
             };
-            if scanned.len() != 1 || scanned[0].index != next {
-                // A hole in front of readable entries: stop in front of it, as
-                // the sequential path does, but keep what is already planned.
-                if entries.is_empty() {
-                    self.report_gap(from, next);
-                    return self.idle().await;
-                }
-                break;
-            }
-            let entry = scanned.remove(0);
 
             // A decode failure is surfaced by applying the entry on its own.
             let plan = match Self::decode_ufs_ops(&entry) {
@@ -701,7 +695,7 @@ impl UfsLoader {
             }
         }
         .await;
-        self.is_leader.store(was_leader, Ordering::Release);
+        self.is_leader.set(was_leader);
         result
     }
 
@@ -757,7 +751,7 @@ impl UfsLoader {
     /// watermark to resume from. Losing a marker is harmless because a follower
     /// that promotes replays the unmarked suffix, which is idempotent.
     fn record_watermark(&self, reached: Option<AppliedIndex>) {
-        if !self.is_leader.load(Ordering::Acquire) {
+        if !self.is_leader.get() {
             return;
         }
         let Some(applied) = reached else {
@@ -776,11 +770,11 @@ impl UfsLoader {
 
     /// Sleep one poll interval. Returns false when shutdown was requested.
     async fn idle(&self) -> bool {
-        if self.stopped.load(Ordering::Acquire) {
+        if self.stopped.get() {
             return false;
         }
         tokio::time::sleep(POLL_INTERVAL).await;
-        !self.stopped.load(Ordering::Acquire)
+        !self.stopped.get()
     }
 
     /// Back off before retrying a failed entry, in poll sized steps so shutdown
@@ -790,7 +784,7 @@ impl UfsLoader {
         while !left.is_zero() {
             let step = left.min(POLL_INTERVAL);
             tokio::time::sleep(step).await;
-            if self.stopped.load(Ordering::Acquire) {
+            if self.stopped.get() {
                 return false;
             }
             left = left.saturating_sub(step);
@@ -801,7 +795,7 @@ impl UfsLoader {
     /// `(ufs_applied, applied]`: what metadata apply already committed but the
     /// UFS side effect has not caught up with yet.
     pub(super) fn replay_range(&self) -> CommonResult<(u64, u64)> {
-        let state = self.fsm_state_snapshot()?;
+        let state = self.applier.fsm_state_snapshot()?;
         Ok((state.ufs_applied.index, state.applied.index))
     }
 
@@ -811,10 +805,10 @@ impl UfsLoader {
         let mut stall_logged = false;
 
         loop {
-            if !self.is_leader.load(Ordering::Acquire) {
+            if !self.is_leader.get() {
                 return Step::Paused;
             }
-            if self.stopped.load(Ordering::Acquire) {
+            if self.stopped.get() {
                 return Step::Stop;
             }
 
@@ -829,10 +823,10 @@ impl UfsLoader {
                     // not failing, so do not count it, do not sleep, and do not
                     // touch the watermark: the next leader redoes the entry
                     // and its own submit dedups onto the same transfer job.
-                    if !self.is_leader.load(Ordering::Acquire) {
+                    if !self.is_leader.get() {
                         return Step::Paused;
                     }
-                    if self.stopped.load(Ordering::Acquire) {
+                    if self.stopped.get() {
                         return Step::Stop;
                     }
 
@@ -914,17 +908,7 @@ impl UfsLoader {
 
     /// Advance `ufs_applied` for one replayed entry.
     fn advance(&self, applied: AppliedIndex) -> CommonResult<()> {
-        let mut state = match self.fsm_state.lock() {
-            Ok(state) => state,
-            Err(e) => return err_box!("fsm_state lock poisoned: {}", e),
-        };
-        if applied.index >= state.ufs_applied.index {
-            state.ufs_applied = applied;
-        }
-        self.metrics
-            .journal_ufs_applied
-            .set(state.ufs_applied.index as i64);
-        Ok(())
+        self.applier.advance_ufs_applied(applied)
     }
 
     pub fn get_real_path(&self, inode_id: i64) -> FsResult<Path> {
@@ -1097,7 +1081,7 @@ impl UfsLoader {
             // idempotent copy. Return an error the caller maps to `Step::Paused`
             // so the watermark stays put. The transfer itself is deliberately
             // left running -- cancelling it could race the new leader's submit.
-            if !self.is_leader.load(Ordering::Acquire) {
+            if !self.is_leader.get() {
                 return err_box!(
                     "leadership lost while waiting for export transfer {}; leaving the entry to the next leader",
                     job.job_id

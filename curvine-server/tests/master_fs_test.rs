@@ -343,31 +343,26 @@ fn test_master_sync_and_async_rpc_points_follow_dispatch_paths() -> CommonResult
 }
 
 #[test]
-fn control_plane_requests_use_the_async_handler() {
+fn all_rpc_requests_use_the_async_handler_and_pin_runtime_routing() {
     let _serial = master_fs_test_serial();
     let handler = new_handler();
 
-    let code = RpcCode::GetCvMetadataSnapshotPage;
-    let msg = Builder::new_rpc(code).build();
-    assert!(
-        !handler.is_sync(&msg),
-        "{code:?} must use the async handler"
-    );
-
     for code in [
+        RpcCode::GetCvMetadataSnapshotPage,
         RpcCode::GetBlockLocations,
         RpcCode::ListStatus,
         RpcCode::ListOptions,
         RpcCode::WorkerHeartbeat,
         RpcCode::WorkerBlockReport,
         RpcCode::GetFilesystemInfo,
+        RpcCode::Mkdir,
     ] {
         let msg = Builder::new_rpc(code).build();
-        assert!(handler.is_sync(&msg), "{code:?} must use the sync handler");
+        assert!(
+            !handler.is_sync(&msg),
+            "{code:?} must use the async handler"
+        );
     }
-
-    let mkdir = Builder::new_rpc(RpcCode::Mkdir).build();
-    assert!(handler.is_sync(&mkdir));
 
     // Pin the actor-runtime routing: worker heartbeats, block reports and client
     // session heartbeats must use actor_rt; GetFilesystemInfo (statfs) must run on
@@ -429,8 +424,8 @@ fn client_heartbeat_rpc_registers_session_on_leader() -> CommonResult<()> {
     let handler = new_handler_with_active_master("client-heartbeat", |_| {});
     let msg = client_heartbeat_msg("client-heartbeat-1");
     assert!(
-        handler.is_sync(&msg),
-        "ClientHeartbeat must use the sync handler"
+        !handler.is_sync(&msg),
+        "ClientHeartbeat must use the async handler"
     );
 
     let first: ClientHeartbeatResponse = handler.handle(&msg)?.parse_header()?;

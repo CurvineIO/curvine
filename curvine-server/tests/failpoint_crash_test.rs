@@ -35,6 +35,12 @@
 //!
 //! Set `CURVINE_FAILPOINT_TEST_FILTER=<substring>` (or `=<exact name>`) to
 //! iterate over a subset while debugging.
+//!
+//! Set `CURVINE_FAILPOINT_BACKEND=openraft` to run the openraft journal
+//! backend; the default is raft-rs.
+//!
+//! Set `CURVINE_WRITE_ACKS=leader|quorum` to select the openraft write
+//! acknowledgement mode; the default is `leader`.
 
 #![cfg(all(target_os = "linux", feature = "fault-injection"))]
 
@@ -83,6 +89,173 @@ struct Point {
     expected: Expected,
     snapshot_entries: u64,
 }
+
+fn use_openraft() -> bool {
+    std::env::var("CURVINE_FAILPOINT_BACKEND")
+        .map(|value| value.eq_ignore_ascii_case("openraft"))
+        .unwrap_or(false)
+}
+
+fn write_acks() -> &'static str {
+    match std::env::var("CURVINE_WRITE_ACKS") {
+        Ok(value) if value.eq_ignore_ascii_case("quorum") => "quorum",
+        _ => "leader",
+    }
+}
+
+const OPENRAFT_POST_STARTUP: &[Point] = &[
+    Point {
+        name: "master.journal.before_enqueue",
+        expected: Expected::Absent,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+    Point {
+        name: "master.journal.after_enqueue",
+        expected: Expected::Either,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+    Point {
+        name: "master.journal.before_flush",
+        expected: Expected::Absent,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+    Point {
+        name: "master.journal.after_flush",
+        expected: Expected::Present,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+    Point {
+        name: "openraft.storage.before_append",
+        expected: Expected::Either,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+    Point {
+        name: "openraft.storage.after_append",
+        expected: Expected::Either,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+    Point {
+        name: "openraft.storage.before_commit",
+        expected: Expected::Either,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+    Point {
+        name: "openraft.storage.after_commit",
+        expected: Expected::Either,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+    Point {
+        name: "openraft.journal.apply.before_batch",
+        expected: Expected::Present,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+    Point {
+        name: "openraft.journal.apply.before_watermark",
+        expected: Expected::Present,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+    Point {
+        name: "openraft.journal.apply.after_batch",
+        expected: Expected::Present,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+    Point {
+        name: "openraft.journal.apply.before_ack",
+        expected: Expected::Present,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+    Point {
+        name: "openraft.journal.apply.after_ack",
+        expected: Expected::Present,
+        snapshot_entries: NO_SNAPSHOT_ENTRIES,
+    },
+];
+
+const OPENRAFT_SNAPSHOT: &[Point] = &[
+    Point {
+        name: "master.snapshot.before_checkpoint",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "master.snapshot.after_checkpoint",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.snapshot.create.before",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.snapshot.create.after_app_snapshot",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.storage.before_save_snapshot",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.storage.after_save_snapshot",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.snapshot.create.before_compact",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.snapshot.create.after_compact",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+];
+
+const OPENRAFT_MULTI: &[Point] = &[
+    Point {
+        name: "openraft.snapshot.create.before",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.snapshot.create.after_app_snapshot",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.snapshot.create.before_log_snapshot",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.snapshot.create.after_log_snapshot",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.storage.before_save_snapshot",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.storage.after_save_snapshot",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.snapshot.create.before_compact",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+    Point {
+        name: "openraft.snapshot.create.after_compact",
+        expected: Expected::Either,
+        snapshot_entries: 1,
+    },
+];
 
 const POST_STARTUP: &[Point] = &[
     Point {
@@ -265,6 +438,72 @@ const CATALOG_ONLY: &[&str] = &[
     "raft.snapshot.install.after_log_apply",
     "raft.snapshot.install.before_app_apply",
     "raft.snapshot.install.after_app_apply",
+];
+
+const OPENRAFT_CATALOG_ONLY: &[&str] = &[
+    "openraft.storage.before_vote",
+    "openraft.storage.after_vote",
+    "openraft.storage.before_truncate",
+    "openraft.storage.after_truncate",
+    "openraft.snapshot.install.before_fetch",
+    "openraft.snapshot.install.after_fetch",
+    "openraft.network.before_send",
+    "openraft.network.after_send",
+];
+
+const OPENRAFT_STARTUP: &[StartupPoint] = &[
+    StartupPoint {
+        name: "openraft.recovery.before_install",
+        with_snapshot: false,
+    },
+    StartupPoint {
+        name: "openraft.recovery.no_snapshot.before_reset",
+        with_snapshot: false,
+    },
+    StartupPoint {
+        name: "openraft.recovery.no_snapshot.after_reset",
+        with_snapshot: false,
+    },
+    StartupPoint {
+        name: "openraft.recovery.before_scan",
+        with_snapshot: false,
+    },
+    StartupPoint {
+        name: "openraft.recovery.after_scan",
+        with_snapshot: false,
+    },
+    StartupPoint {
+        name: "openraft.journal.replay.before_entry",
+        with_snapshot: false,
+    },
+    StartupPoint {
+        name: "openraft.journal.replay.after_entry",
+        with_snapshot: false,
+    },
+    StartupPoint {
+        name: "openraft.recovery.snapshot.before_apply",
+        with_snapshot: true,
+    },
+    StartupPoint {
+        name: "openraft.recovery.snapshot.after_apply",
+        with_snapshot: true,
+    },
+    StartupPoint {
+        name: "openraft.snapshot.install.before_app_apply",
+        with_snapshot: true,
+    },
+    StartupPoint {
+        name: "openraft.snapshot.install.after_app_apply",
+        with_snapshot: true,
+    },
+    StartupPoint {
+        name: "openraft.snapshot.install.before_log_apply",
+        with_snapshot: true,
+    },
+    StartupPoint {
+        name: "openraft.snapshot.install.after_log_apply",
+        with_snapshot: true,
+    },
 ];
 
 struct StartupPoint {
@@ -476,10 +715,20 @@ fn offline_state(conf: &ClusterConf) -> OfflineState {
         }
         Err(error) => panic!("offline JournalSystem failed: {error}"),
     };
-    let applied = install_snapshot(conf, &js).expect("offline snapshot install/replay");
+    // openraft restores the snapshot and committed tail while building its
+    // state machine inside `JournalSystem::from_conf`; raft-rs needs the
+    // explicit install/replay driver below.
+    let applied = if use_openraft() {
+        0
+    } else {
+        install_snapshot(conf, &js).expect("offline snapshot install/replay")
+    };
     let master_fs = js.fs();
     let baseline = master_fs.exists(BASELINE).expect("offline baseline lookup");
     let target = master_fs.exists(TARGET).unwrap_or(false);
+    let after_restart = master_fs
+        .exists(AFTER_RESTART)
+        .expect("offline after-restart lookup");
     let statuses = master_fs.list_status("/fp").expect("offline /fp listing");
     let mut ids = HashSet::new();
     let mut duplicate = false;
@@ -495,6 +744,7 @@ fn offline_state(conf: &ClusterConf) -> OfflineState {
         applied,
         baseline,
         target,
+        after_restart,
         duplicate,
         hash,
         last_inode_id,
@@ -580,6 +830,7 @@ struct OfflineState {
     applied: u64,
     baseline: bool,
     target: bool,
+    after_restart: bool,
     duplicate: bool,
     hash: u128,
     last_inode_id: i64,
@@ -595,6 +846,12 @@ fn master_toml(
     let meta_dir = toml_path(&root.join("master/meta"));
     let journal_dir = toml_path(&root.join("master/journal"));
     let log_dir = toml_path(&root.join("master/logs"));
+    let backend = if use_openraft() {
+        "backend = \"openraft\"\nopenraft_election_timeout_min_ms = 1000\nopenraft_election_timeout_max_ms = 2000\nopenraft_heartbeat_interval_ms = 200\nopenraft_heartbeat_min_interval_ms = 400\nopenraft_max_in_snapshot_log_to_keep = 0"
+    } else {
+        "backend = \"raft-rs\""
+    };
+    let write_acks = write_acks();
     format!(
         r#"# Generated by failpoint_crash_test; one single-voter raft group.
 format_master = false
@@ -616,6 +873,8 @@ log = {{ level = "info", log_dir = "{log_dir}", file_name = "master.log" }}
 
 [journal]
 enable = true
+{backend}
+write_acks = "{write_acks}"
 hostname = "127.0.0.1"
 rpc_port = {raft_port}
 journal_dir = "{journal_dir}"
@@ -948,9 +1207,20 @@ fn check_offline(env: &ClusterEnv, point: &str, failed: &mut Vec<String>) {
             state.applied, state.hash, state.last_inode_id
         ));
     }
+    if write_acks() == "quorum" && !state.after_restart {
+        failed.push(format!(
+            "{point}: quorum-acknowledged write after restart was lost (applied={}, hash={:x})",
+            state.applied, state.hash
+        ));
+    }
     println!(
-        "{point}: offline applied={} hash={:x} baseline={} target={} last_inode_id={}",
-        state.applied, state.hash, state.baseline, state.target, state.last_inode_id
+        "{point}: offline applied={} hash={:x} baseline={} target={} after_restart={} last_inode_id={}",
+        state.applied,
+        state.hash,
+        state.baseline,
+        state.target,
+        state.after_restart,
+        state.last_inode_id
     );
 }
 
@@ -1121,6 +1391,12 @@ fn multi_master_toml(
         .map(|port| format!("{{ hostname = \"127.0.0.1\", port = {port} }}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let backend = if use_openraft() {
+        "backend = \"openraft\"\nopenraft_election_timeout_min_ms = 1000\nopenraft_election_timeout_max_ms = 2000\nopenraft_heartbeat_interval_ms = 200\nopenraft_heartbeat_min_interval_ms = 400\nopenraft_max_in_snapshot_log_to_keep = 0"
+    } else {
+        "backend = \"raft-rs\""
+    };
+    let write_acks = write_acks();
     format!(
         r#"# Generated by failpoint_crash_test; three voters.
 format_master = false
@@ -1142,6 +1418,8 @@ log = {{ level = "info", log_dir = "{log_dir}", file_name = "master.log" }}
 
 [journal]
 enable = true
+{backend}
+write_acks = "{write_acks}"
 hostname = "127.0.0.1"
 rpc_port = {raft_port}
 journal_dir = "{journal_dir}"
@@ -1266,11 +1544,26 @@ async fn prepare_multi_baseline(env: &MultiClusterEnv, rt: &Arc<Runtime>) -> Cur
         let _ = tokio::time::timeout(Duration::from_secs(5), fs.mkdir(&path, true)).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    let _ = wait_log_contains(
-        &env.log_paths[leader],
-        "register snapshot",
-        Duration::from_secs(10),
-    );
+    if use_openraft() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let created = env.log_paths.iter().any(|path| {
+                fs::read_to_string(path)
+                    .map(|text| text.contains("journal snapshot created: node"))
+                    .unwrap_or(false)
+            });
+            if created || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    } else {
+        let _ = wait_log_contains(
+            &env.log_paths[leader],
+            "register snapshot",
+            Duration::from_secs(10),
+        );
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
     fs
 }
@@ -1352,14 +1645,20 @@ fn failpoint_catalog_links_every_matrix_point() {
         .into_iter()
         .map(|view| view.name)
         .collect::<HashSet<_>>();
-    let expected = POST_STARTUP
-        .iter()
-        .map(|point| point.name)
-        .chain(SNAPSHOT.iter().map(|point| point.name))
-        .chain(MULTI.iter().map(|point| point.name))
-        .chain(STARTUP.iter().map(|point| point.name))
-        .chain(CATALOG_ONLY.iter().copied())
-        .collect::<Vec<_>>();
+    let mut expected: Vec<&str> = Vec::new();
+    if use_openraft() {
+        expected.extend(OPENRAFT_POST_STARTUP.iter().map(|point| point.name));
+        expected.extend(OPENRAFT_SNAPSHOT.iter().map(|point| point.name));
+        expected.extend(OPENRAFT_MULTI.iter().map(|point| point.name));
+        expected.extend(OPENRAFT_STARTUP.iter().map(|point| point.name));
+        expected.extend(OPENRAFT_CATALOG_ONLY.iter().copied());
+    } else {
+        expected.extend(POST_STARTUP.iter().map(|point| point.name));
+        expected.extend(SNAPSHOT.iter().map(|point| point.name));
+        expected.extend(MULTI.iter().map(|point| point.name));
+        expected.extend(STARTUP.iter().map(|point| point.name));
+        expected.extend(CATALOG_ONLY.iter().copied());
+    }
     let missing = expected
         .iter()
         .filter(|name| !linked.contains(**name))
@@ -1378,7 +1677,12 @@ fn failpoint_crash_matrix_post_startup() {
     let rt = Arc::new(Runtime::new("failpoint-post-startup", 2, 4));
     let mut failed = Vec::new();
 
-    for point in POST_STARTUP.iter().filter(|point| selected(point.name)) {
+    let points: &[Point] = if use_openraft() {
+        OPENRAFT_POST_STARTUP
+    } else {
+        POST_STARTUP
+    };
+    for point in points.iter().filter(|point| selected(point.name)) {
         println!("\n=== {} ({:?}) ===", point.name, point.expected);
         let env = ClusterEnv::new(point.snapshot_entries);
 
@@ -1415,7 +1719,12 @@ fn failpoint_crash_matrix_snapshots() {
     let rt = Arc::new(Runtime::new("failpoint-snapshots", 2, 4));
     let mut failed = Vec::new();
 
-    for point in SNAPSHOT.iter().filter(|point| selected(point.name)) {
+    let points: &[Point] = if use_openraft() {
+        OPENRAFT_SNAPSHOT
+    } else {
+        SNAPSHOT
+    };
+    for point in points.iter().filter(|point| selected(point.name)) {
         println!("\n=== {} ({:?}) ===", point.name, point.expected);
         let env = ClusterEnv::new(point.snapshot_entries);
 
@@ -1454,7 +1763,12 @@ fn failpoint_crash_matrix_startup() {
     let rt = Arc::new(Runtime::new("failpoint-startup", 2, 4));
     let mut failed = Vec::new();
 
-    for point in STARTUP.iter().filter(|point| selected(point.name)) {
+    let points: &[StartupPoint] = if use_openraft() {
+        OPENRAFT_STARTUP
+    } else {
+        STARTUP
+    };
+    for point in points.iter().filter(|point| selected(point.name)) {
         println!(
             "\n=== {} (snapshot={}) ===",
             point.name, point.with_snapshot
@@ -1473,12 +1787,13 @@ fn failpoint_crash_matrix_startup() {
             prepare_baseline(&env, &rt).await;
         });
         if point.with_snapshot {
+            let snapshot_log = if use_openraft() {
+                "journal snapshot created: node"
+            } else {
+                "create leader snapshot, dir="
+            };
             assert!(
-                wait_log_contains(
-                    &env.log_path,
-                    "create leader snapshot, dir=",
-                    Duration::from_secs(20)
-                ),
+                wait_log_contains(&env.log_path, snapshot_log, Duration::from_secs(20)),
                 "{}: no snapshot was persisted before the restart; log tail:\n{}",
                 point.name,
                 tail(&env.log_path, 80)
@@ -1540,26 +1855,41 @@ fn failpoint_crash_matrix_multi_node_snapshots() {
     let rt = Arc::new(Runtime::new("failpoint-multi-snapshots", 2, 4));
     let mut failed = Vec::new();
 
-    for point in MULTI.iter().filter(|point| selected(point.name)) {
+    let points: &[Point] = if use_openraft() {
+        OPENRAFT_MULTI
+    } else {
+        MULTI
+    };
+    for point in points.iter().filter(|point| selected(point.name)) {
         println!("\n=== {} ({:?}) ===", point.name, point.expected);
         let env = MultiClusterEnv::new(point.snapshot_entries);
         let mut nodes: Vec<Node> = (0..3).map(|index| env.spawn(index, None, false)).collect();
 
         let fs = rt.block_on(async { prepare_multi_baseline(&env, &rt).await });
         let leader = rt.block_on(async { wait_multi_leader(&env, Duration::from_secs(30)).await });
-        let target = if point.name.starts_with("raft.snapshot.create.") {
+        let follower_snapshot = if use_openraft() {
+            point.name.starts_with("openraft.snapshot.create.")
+                || point.name.starts_with("openraft.storage.")
+        } else {
+            point.name.starts_with("raft.snapshot.create.")
+        };
+        let target = if follower_snapshot {
             (leader + 1) % 3
         } else {
             leader
         };
         println!("leader={leader} target={target}");
 
-        if point.name.starts_with("raft.snapshot.create.") {
+        if follower_snapshot {
             // Best effort: the spaced trigger writes also produce opportunities
             // if the baseline snapshot job was skipped or still running.
             let _ = wait_log_contains(
                 &env.log_paths[target],
-                "report snapshot",
+                if use_openraft() {
+                    "journal snapshot created: node"
+                } else {
+                    "report snapshot"
+                },
                 Duration::from_secs(5),
             );
             std::thread::sleep(Duration::from_millis(300));

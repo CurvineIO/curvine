@@ -131,6 +131,7 @@ curvine-io = { path = "crates/core/curvine-io" }
 curvine-rocksdb = { path = "crates/adapters/curvine-rocksdb" }
 curvine-service-discovery = { path = "crates/adapters/curvine-service-discovery" }
 curvine-raft = { path = "crates/metadata/curvine-raft" }
+curvine-openraft = { path = "crates/metadata/curvine-openraft" }
 curvine-storage-local = { path = "crates/adapters/curvine-storage-local" }
 curvine-storage-spdk = { path = "crates/adapters/curvine-storage-spdk" }
 curvine-ufs-opendal = { path = "crates/adapters/curvine-ufs-opendal" }

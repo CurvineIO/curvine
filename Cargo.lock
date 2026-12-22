@@ -2557,6 +2557,7 @@ dependencies = [
  "curvine-metrics",
  "curvine-model",
  "curvine-net",
+ "curvine-openraft",
  "curvine-proto",
  "curvine-raft",
  "curvine-rocksdb",
@@ -2658,9 +2659,26 @@ name = "curvine-openraft"
 version = "0.6.1-alpha"
 dependencies = [
  "bincode",
+ "bytes",
+ "curvine-config",
+ "curvine-core-error",
+ "curvine-error",
+ "curvine-fault",
+ "curvine-io",
+ "curvine-net",
+ "curvine-rocksdb",
+ "curvine-rpc",
+ "curvine-runtime",
+ "flate2",
+ "futures",
+ "log",
  "openraft",
+ "prost 0.11.9",
+ "prost-build 0.11.9",
  "serde",
+ "tempfile",
  "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]

@@ -1,0 +1,231 @@
+// Copyright 2026 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use crate::codec::{FullSnapshot, LabCodec, ReportSnapshotRequest, ReportSnapshotResponse};
+use crate::rpc::RaftCode;
+use crate::{Config, LabError, LabGroup, LabNode, LabResult, SnapshotData, StoredSnapshot};
+use curvine_core_error::err_box;
+use curvine_net::net::NodeAddr;
+use curvine_rpc::client::{ClientConf, ClusterConnector, RpcClient};
+use curvine_rpc::message::Builder;
+use curvine_runtime::runtime::Runtime;
+use futures::future::Either;
+use log::warn;
+use openraft_core::error::{RPCError, ReplicationClosed, StreamingError};
+use openraft_core::network::RPCOption;
+use openraft_core::raft::{
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, StreamAppendResult,
+    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
+};
+use openraft_core::type_config::alias::{SnapshotOf, VoteOf};
+use openraft_core::{OptionalSend, RaftNetworkFactory, RaftNetworkV2};
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub struct RaftClient {
+    pub connector: Arc<ClusterConnector>,
+    source: u64,
+    target: u64,
+}
+
+impl RaftClient {
+    async fn call<Rq, Rep>(&self, code: RaftCode, req: &Rq, option: RPCOption) -> LabResult<Rep>
+    where
+        Rq: LabCodec,
+        Rep: LabCodec,
+    {
+        let source = self.source;
+        let target = self.target;
+        let code_value = code as i8 as i64;
+        let _ = (source, target, code_value);
+        crate::fault_point! {
+            async,
+            name: "openraft.network.before_send",
+            description: "Before a raft RPC is sent to a peer",
+            context: {
+                "source" => source as i64,
+                "target" => target as i64,
+                "code" => code_value,
+            },
+            return_error: |fault| async move { Err(LabError::other(fault.message)) },
+        }
+
+        let header = req.encode()?;
+        let msg = Builder::new_rpc(code).header(header).build();
+
+        let ttl = option.soft_ttl();
+        let result = if ttl.is_zero() {
+            self.connector
+                .timeout_rpc::<LabError>(self.target, msg)
+                .await
+        } else {
+            self.connector
+                .timeout_rpc_with_timeout::<LabError>(self.target, msg, ttl)
+                .await
+        };
+        crate::fault_point! {
+            async,
+            name: "openraft.network.after_send",
+            description: "After a raft RPC was sent to a peer",
+            context: {
+                "source" => source as i64,
+                "target" => target as i64,
+                "code" => code_value,
+                "ok" => result.is_ok(),
+            },
+        }
+        let response = result.map_err(|(_, e)| e)?;
+
+        let Some(header) = response.header else {
+            return err_box!("raft rpc response header is missing");
+        };
+        Rep::decode(&header)
+    }
+}
+
+impl RaftClient {
+    pub async fn report_snapshot(&self, snapshot: &StoredSnapshot) -> LabResult<bool> {
+        let req = ReportSnapshotRequest {
+            snapshot: snapshot.clone(),
+        };
+        let resp: ReportSnapshotResponse = self
+            .call(
+                RaftCode::ReportSnapshot,
+                &req,
+                RPCOption::new(Duration::ZERO),
+            )
+            .await?;
+        Ok(resp.accepted)
+    }
+}
+
+impl RaftNetworkV2<Config> for RaftClient {
+    type SnapshotData = SnapshotData;
+
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<Config>,
+        option: RPCOption,
+    ) -> Result<AppendResult<Config>, RPCError<Config>> {
+        let result: StreamAppendResult<Config> = self
+            .call(RaftCode::AppendEntries, &rpc, option)
+            .await
+            .map_err(|e| e.into_rpc_error(self.target))?;
+        Ok(result.map_err(AppendError::from))
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<Config>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<Config>, RPCError<Config>> {
+        self.call(RaftCode::Vote, &rpc, option)
+            .await
+            .map_err(|e| e.into_rpc_error(self.target))
+    }
+
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<Config>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<Config>, RPCError<Config>> {
+        self.call(RaftCode::PreVote, &rpc, option)
+            .await
+            .map_err(|e| e.into_rpc_error(self.target))
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: VoteOf<Config>,
+        snapshot: SnapshotOf<Config, SnapshotData>,
+        cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        option: RPCOption,
+    ) -> Result<SnapshotResponse<Config>, StreamingError<Config>> {
+        let req = FullSnapshot { vote, snapshot };
+        let call = std::pin::pin!(self.call(RaftCode::FullSnapshot, &req, option));
+        let cancel = std::pin::pin!(cancel);
+
+        match futures::future::select(call, cancel).await {
+            Either::Left((result, _)) => result.map_err(|e| e.into_streaming_error(self.target)),
+            Either::Right((closed, _)) => Err(StreamingError::Closed(closed)),
+        }
+    }
+
+    async fn transfer_leader(
+        &mut self,
+        req: TransferLeaderRequest<Config>,
+        option: RPCOption,
+    ) -> Result<TransferLeaderResponse<Config>, RPCError<Config>> {
+        self.call(RaftCode::TransferLeader, &req, option)
+            .await
+            .map_err(|e| e.into_rpc_error(self.target))
+    }
+}
+
+#[derive(Clone)]
+pub struct RaftClientFactory {
+    connector: Arc<ClusterConnector>,
+    source: u64,
+}
+
+impl RaftClientFactory {
+    pub fn new(rt: Arc<Runtime>, conf: ClientConf, group: LabGroup) -> LabResult<Self> {
+        let connector = Arc::new(ClusterConnector::with_rt(conf, rt.clone()));
+        for (id, addr) in group.nodes().iter() {
+            let node_addr = NodeAddr::new(*id, &addr.hostname, addr.port as u16);
+            connector.add_node(node_addr)?;
+        }
+
+        Ok(RaftClientFactory {
+            connector,
+            source: 0,
+        })
+    }
+
+    pub fn with_source_node_id(mut self, node_id: u64) -> Self {
+        self.source = node_id;
+        self
+    }
+
+    pub async fn create_client(&self, node_id: u64) -> LabResult<RpcClient> {
+        let client = self.connector.create_client_with_id(node_id, false).await?;
+        Ok(client)
+    }
+
+    pub fn client(&self, target: u64) -> RaftClient {
+        RaftClient {
+            connector: self.connector.clone(),
+            source: self.source,
+            target,
+        }
+    }
+}
+
+impl RaftNetworkFactory<Config> for RaftClientFactory {
+    type Network = RaftClient;
+
+    async fn new_client(&mut self, target: u64, node: &LabNode) -> RaftClient {
+        let peer = NodeAddr::new(target, node.hostname.clone(), node.port as u16);
+        if let Err(e) = self.connector.add_node(peer) {
+            warn!("raft node {target} address {} is rejected: {e}", node);
+        }
+
+        RaftClient {
+            connector: self.connector.clone(),
+            source: self.source,
+            target,
+        }
+    }
+}

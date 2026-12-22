@@ -260,14 +260,17 @@ pub enum JournalEntry {
 pub struct JournalBatch {
     pub(crate) seq_id: u64,
     pub(crate) batch: Vec<JournalEntry>,
+    /// Nonzero means a leader pre-applied this batch under that local writer
+    /// session. Kept out of bincode so the legacy layout stays unchanged.
+    #[serde(skip)]
+    pub(crate) session_id: u64,
 }
 
 impl JournalBatch {
     /// Encodes the batch as a `JournalBatchProto` payload. Heavy inode
     /// metadata travels as `MetadataCodec` bytes inside the protobuf.
     ///
-    /// The batch is left intact, so a failed propose can be retried with the
-    /// same entries and origin.
+    /// The batch is left intact, so a failed propose can be retried.
     pub fn encode(&self) -> CommonResult<Vec<u8>> {
         let mut entries = Vec::with_capacity(self.batch.len());
         for entry in &self.batch {
@@ -277,6 +280,7 @@ impl JournalBatch {
         Ok(JournalBatchProto {
             seq_id: self.seq_id,
             batch: entries,
+            session_id: (self.session_id != 0).then_some(self.session_id),
         }
         .encode_to_vec())
     }
@@ -301,6 +305,7 @@ impl JournalBatch {
         Ok(Self {
             seq_id: proto.seq_id,
             batch,
+            session_id: proto.session_id.unwrap_or_default(),
         })
     }
 
@@ -308,6 +313,7 @@ impl JournalBatch {
         Self {
             seq_id,
             batch: Vec::new(),
+            session_id: 0,
         }
     }
 
@@ -326,6 +332,7 @@ impl JournalBatch {
     pub fn next(&mut self) {
         self.seq_id += 1;
         self.batch.clear();
+        self.session_id = 0;
     }
 }
 
@@ -1264,6 +1271,7 @@ mod legacy {
             Ok(JournalBatch {
                 seq_id: self.seq_id,
                 batch: self.batch.into_iter().map(Entry::into_current).collect(),
+                session_id: 0,
             })
         }
     }

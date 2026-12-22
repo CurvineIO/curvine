@@ -54,6 +54,10 @@ impl<T> StdMutex<T> {
     pub fn new(t: T) -> Self {
         StdMutex(StdSyncMutex::new(t))
     }
+
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        self.0.lock().unwrap()
+    }
 }
 
 impl<T> Deref for StdMutex<T> {

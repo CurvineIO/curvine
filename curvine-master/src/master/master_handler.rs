@@ -17,6 +17,7 @@ use crate::master::fs::{
     BlockReportResult, CompleteFileOptions, DeleteMode, FsRetryCache, MasterFilesystem,
     OperationStatus,
 };
+use crate::master::journal::JournalTicket;
 use crate::master::meta::trash::TrashCursor;
 use crate::master::meta::TrashListing;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
@@ -40,13 +41,15 @@ use curvine_proto::*;
 use curvine_raft::raft::FollowerReadRefusal;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Message, FOLLOWER_READ_SEQ_ID, WORKER_MIRROR_SEQ_ID};
-use curvine_runtime::runtime::{GroupExecutor, Runtime};
+use curvine_runtime::common::TimeSpent;
+use curvine_runtime::runtime::{GroupExecutor, RpcRuntime, Runtime};
 use dashmap::DashMap;
 use prost::Message as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
+#[derive(Clone)]
 pub struct MasterHandler {
     pub(crate) fs: MasterFilesystem,
     pub(crate) retry_cache: Option<FsRetryCache>,
@@ -57,6 +60,7 @@ pub struct MasterHandler {
     pub(crate) control_rpc_executor: Arc<GroupExecutor>,
     pub(crate) replication_handler: Option<MasterReplicationHandler>,
     pub(crate) actor_rt: Arc<Runtime>,
+    _active_connection: Arc<ActiveConnectionGuard>,
     // In-process transfer service. `Some` when `transfer.mode=embedded`; the
     // master routes transfer RPC codes here instead of running a second server.
     embedded_transfer: Option<Arc<EmbeddedTransfer>>,
@@ -72,7 +76,15 @@ pub struct MasterHandler {
     // address). Diagnose-mode warnings are deduped so a persistently
     // incompatible or legacy peer does not spam identical warnings on every
     // heartbeat or statfs call.
-    compat_warned: DashMap<String, CompatibilityVerdict>,
+    compat_warned: Arc<DashMap<String, CompatibilityVerdict>>,
+}
+
+struct ActiveConnectionGuard(&'static MasterMetrics);
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.active_connections.dec();
+    }
 }
 
 impl MasterHandler {
@@ -271,7 +283,8 @@ impl MasterHandler {
             embedded_transfer: None,
             master_compatibility,
             compatibility_policy,
-            compat_warned: DashMap::new(),
+            compat_warned: Arc::new(DashMap::new()),
+            _active_connection: Arc::new(ActiveConnectionGuard(metrics)),
         }
     }
 
@@ -904,6 +917,80 @@ impl MasterHandler {
         fs.get_file_block_details(path)
     }
 
+    // Worker heartbeats, worker block reports and client heartbeats are routed to
+    // actor_rt; GetFilesystemInfo (statfs) deliberately runs on the main RPC
+    // blocking pool so that FUSE/kubelet statfs bursts cannot delay heartbeats.
+    // Client heartbeats belong there for the same reason: a main-pool burst longer
+    // than `master.client_session_timeout` would expire every client session, and
+    // once lock validity is session-aware that becomes a mass lock release.
+    //
+    // Transfer RPCs run on the embedded transfer runtime: SubmitTransfer may
+    // issue loopback metadata RPCs (GetMountTable / GetFilesystemInfo /
+    // GetFileStatus) to this same master while it holds a blocking thread. On the
+    // master pool a cold-snapshot submit burst would occupy every blocking
+    // thread with requests waiting for a thread of that same pool, stalling all
+    // metadata RPCs until the loopback timed out. Two disjoint pools remove that
+    // cycle: the transfer pool waits, the master pool serves the loopback.
+    fn get_rt_for_code(&self, code: RpcCode) -> Option<&Runtime> {
+        if Self::uses_actor_rt(code) {
+            Some(&self.actor_rt)
+        } else if Self::is_transfer_rpc(code) {
+            self.embedded_transfer
+                .as_ref()
+                .map(|transfer| transfer.runtime())
+        } else {
+            None
+        }
+    }
+
+    fn create_rpc_task(
+        handler: Arc<MasterHandler>,
+        msg: Message,
+        code: RpcCode,
+    ) -> impl FnOnce() -> (Message, Option<JournalTicket>) + Send + 'static {
+        move || {
+            let request = &msg;
+            let run = || match handler.handle_inner(request) {
+                Ok(v) => v,
+                Err(e) => request.error_ext(&e),
+            };
+            if Self::is_metadata_mutation(&RpcContext::new(request), code) {
+                handler.fs.track_request(run)
+            } else {
+                (run(), None)
+            }
+        }
+    }
+
+    async fn execute_rpc_task<G>(
+        self: &Arc<Self>,
+        code: RpcCode,
+        msg: Message,
+        guard: G,
+    ) -> FsResult<((Message, Option<JournalTicket>), G)>
+    where
+        G: Send + 'static,
+    {
+        let task = Self::create_rpc_task(self.clone(), msg, code);
+
+        let rt = self.get_rt_for_code(code);
+        let task = move || (task(), guard);
+
+        let res = if let Some(rt) = rt {
+            rt.spawn_blocking(task).await?
+        } else if code == RpcCode::GetCvMetadataSnapshotPage {
+            Self::run_master_rpc_task(
+                self.control_rpc_executor.clone(),
+                move || -> FsResult<((Message, Option<JournalTicket>), G)> { Ok(task()) },
+            )
+            .await?
+        } else {
+            tokio::task::spawn_blocking(task).await?
+        };
+
+        Ok(res)
+    }
+
     async fn run_master_rpc_task<T, F>(executor: Arc<GroupExecutor>, task: F) -> FsResult<T>
     where
         T: Send + 'static,
@@ -967,32 +1054,24 @@ impl MasterHandler {
         rep_header
     }
 
-    async fn async_get_cv_metadata_snapshot_page(
-        &self,
-        ctx: &mut RpcContext<'_>,
-    ) -> FsResult<Message> {
+    fn get_cv_metadata_snapshot_page(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let req: GetCvMetadataSnapshotPageRequest = ctx.parse_header()?;
         ctx.set_audit(Some("cv-metadata-snapshot".to_string()), None);
-        let fs = self.fs.clone();
-        let response = Self::run_master_rpc_task(self.control_rpc_executor.clone(), move || {
-            let page = fs.cv_metadata_snapshot_page(
-                req.page_token,
-                req.page_size.unwrap_or(10_000) as usize,
-            )?;
-            Ok(GetCvMetadataSnapshotPageResponse {
-                entries: page
-                    .entries
-                    .into_iter()
-                    .map(|entry| CvMetadataSnapshotEntryProto {
-                        status: ProtoUtils::file_status_to_pb(entry.status),
-                        blocks: entry.blocks.map(ProtoUtils::file_blocks_to_pb),
-                    })
-                    .collect(),
-                next_page_token: page.next_page_token,
-                epoch: page.epoch,
-            })
-        })
-        .await?;
+        let page = self
+            .fs
+            .cv_metadata_snapshot_page(req.page_token, req.page_size.unwrap_or(10_000) as usize)?;
+        let response = GetCvMetadataSnapshotPageResponse {
+            entries: page
+                .entries
+                .into_iter()
+                .map(|entry| CvMetadataSnapshotEntryProto {
+                    status: ProtoUtils::file_status_to_pb(entry.status),
+                    blocks: entry.blocks.map(ProtoUtils::file_blocks_to_pb),
+                })
+                .collect(),
+            next_page_token: page.next_page_token,
+            epoch: page.epoch,
+        };
         ctx.response(response)
     }
 
@@ -1809,25 +1888,12 @@ fn encode_trash_page(
     (protos, next)
 }
 
-impl Drop for MasterHandler {
-    fn drop(&mut self) {
-        self.metrics.active_connections.dec();
-    }
-}
-
-impl MessageHandler for MasterHandler {
-    type Error = FsError;
-
-    fn is_sync(&self, msg: &Message) -> bool {
-        let code = RpcCode::from(msg.code());
-        !matches!(code, RpcCode::GetCvMetadataSnapshotPage)
-    }
-
-    fn handle(&self, msg: &Message) -> FsResult<Message> {
+impl MasterHandler {
+    fn handle_inner(&self, msg: &Message) -> FsResult<Message> {
         crate::fault_point! {
             sync,
             name: "master.rpc.before_sync_dispatch",
-            description: "Before a synchronous Master RPC is dispatched to its business handler",
+            description: "Before a Master RPC is dispatched to its business handler",
             context: {
                 "req_id" => msg.req_id(),
                 "rpc_code" => msg.code() as i32,
@@ -1841,8 +1907,8 @@ impl MessageHandler for MasterHandler {
 
         self.record_rpc_queue_duration(ctx);
 
-        // Unified processing of all RPC requests (standby NotLeader uses the same
-        // observability + error_ext conversion path as async_handle).
+        // Unified processing of all RPC requests; observability recording
+        // happens before returning the response.
         let mut follower_read_snapshot = None;
         let active = self.fs.master_monitor.is_active();
         let mut response = if Self::active_worker_mirror_rpc_rejected(active, msg, code) {
@@ -1930,6 +1996,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::ListOptions => self.list_options(ctx),
                 RpcCode::GetBlockLocations => self.get_block_locations(ctx),
                 RpcCode::GetFileBlockDetails => self.get_file_block_details(ctx),
+                RpcCode::GetCvMetadataSnapshotPage => self.get_cv_metadata_snapshot_page(ctx),
                 RpcCode::GetFilesystemInfo => self.get_filesystem_info(ctx),
                 RpcCode::SetAttr => self.set_attr_retry_check(ctx),
                 RpcCode::Symlink => self.symlink_retry_check(ctx),
@@ -1995,13 +2062,34 @@ impl MessageHandler for MasterHandler {
 
         self.record_rpc_observability(ctx, &response);
 
-        match response {
+        response
+    }
+}
+
+impl MessageHandler for MasterHandler {
+    type Error = FsError;
+
+    fn is_sync(&self, _msg: &Message) -> bool {
+        false
+    }
+
+    fn handle(&self, msg: &Message) -> FsResult<Message> {
+        match self.handle_inner(msg) {
             Ok(v) => Ok(v),
             Err(e) => Ok(msg.error_ext(&e)),
         }
     }
 
     async fn async_handle(&self, msg: Message) -> FsResult<Message> {
+        let handler = Arc::new(self.clone());
+        handler.async_handle_with_guard(msg, ()).await
+    }
+
+    async fn async_handle_with_guard<G: Send + 'static>(
+        self: &Arc<Self>,
+        msg: Message,
+        guard: G,
+    ) -> FsResult<Message> {
         crate::fault_point! {
             async,
             name: "master.rpc.before_async_dispatch",
@@ -2015,60 +2103,23 @@ impl MessageHandler for MasterHandler {
             },
         }
 
-        let mut rpc_context = RpcContext::new(&msg);
-        let ctx = &mut rpc_context;
         let code = RpcCode::from(msg.code());
+        let ((response, ticket), guard) = self.execute_rpc_task(code, msg, guard).await?;
+        let _guard = guard;
 
-        let res = if !self.fs.master_monitor.is_active() {
-            if Self::is_follower_read_candidate(code) {
-                Self::record_follower_read_refused(self.metrics, code, "async_rpc_not_allowlisted");
-            }
-            Err(FsError::not_leader_master(ctx.code, self.client_ip()))
-        } else {
-            match code {
-                RpcCode::GetCvMetadataSnapshotPage => {
-                    self.async_get_cv_metadata_snapshot_page(ctx).await
-                }
-
-                code if Self::is_transfer_rpc(code) => self.handle_transfer(&msg),
-
-                v => err_box!("unsupported operation {:?}", v),
-            }
-        };
-
-        self.record_rpc_observability(ctx, &res);
-
-        match res {
-            Ok(v) => Ok(v),
-            Err(e) => Ok(msg.error_ext(&e)),
+        if let Some(ticket) = ticket {
+            let wait = TimeSpent::new();
+            let result = self.fs.wait_journal_confirmed(ticket).await;
+            self.metrics
+                .rpc_wait_journal_duration
+                .observe(wait.used_us() as f64);
+            result?;
         }
+        Ok(response)
     }
 
-    // Worker heartbeats, worker block reports and client heartbeats are routed to
-    // actor_rt; GetFilesystemInfo (statfs) deliberately runs on the main RPC
-    // blocking pool so that FUSE/kubelet statfs bursts cannot delay heartbeats.
-    // Client heartbeats belong there for the same reason: a main-pool burst longer
-    // than `master.client_session_timeout` would expire every client session, and
-    // once lock validity is session-aware that becomes a mass lock release.
-    //
-    // Transfer RPCs run on the embedded transfer runtime: SubmitTransfer may
-    // issue loopback metadata RPCs (GetMountTable / GetFilesystemInfo /
-    // GetFileStatus) to this same master while it holds a blocking thread. On the
-    // master pool a cold-snapshot submit burst would occupy every blocking
-    // thread with requests waiting for a thread of that same pool, stalling all
-    // metadata RPCs until the loopback timed out. Two disjoint pools remove that
-    // cycle: the transfer pool waits, the master pool serves the loopback.
     fn get_rt(&self, msg: &Message) -> Option<&Runtime> {
-        let code = RpcCode::from(msg.code());
-        if Self::uses_actor_rt(code) {
-            Some(&self.actor_rt)
-        } else if Self::is_transfer_rpc(code) {
-            self.embedded_transfer
-                .as_ref()
-                .map(|transfer| transfer.runtime())
-        } else {
-            None
-        }
+        self.get_rt_for_code(RpcCode::from(msg.code()))
     }
 }
 
@@ -2188,6 +2239,76 @@ mod tests {
                 .as_deref()
                 .is_some_and(|err| err.contains("not serving transfer RPCs")),
             "the write gate must be open: {after:?}"
+        );
+    }
+
+    struct DropProbe(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn async_guard_is_held_until_the_blocking_handler_finishes() {
+        use crate::master::Master;
+        use curvine_config::JournalConf;
+        use curvine_raft::raft::RoleState;
+        use curvine_rpc::handler::HandlerService;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::future::{poll_fn, Future};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Poll;
+
+        Master::init_test_metrics();
+        let mut conf = ClusterConf {
+            testing: true,
+            format_master: true,
+            ..Default::default()
+        };
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("guard-lifecycle/meta-{}", Utils::rand_str(6)));
+        conf.journal = JournalConf::with_test();
+        conf.journal.journal_dir =
+            Utils::test_sub_dir(format!("guard-lifecycle/journal-{}", Utils::rand_str(6)));
+        let master = Master::with_conf(conf).expect("test master must build");
+        let handler = master.service().get_message_handler(None);
+        master
+            .service()
+            .master_monitor()
+            .set_role_for_test(RoleState::Leader);
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let msg = Builder::new_rpc(RpcCode::GetFilesystemInfo as i8)
+            .proto_header(GetFilesystemInfoRequest::default())
+            .build();
+
+        let handler = Arc::new(handler);
+        // Keep worker_manager locked so the blocking handler cannot finish.
+        let worker_lock = handler.fs.worker_manager.write();
+        let mut future = Box::pin(handler.async_handle_with_guard(msg, DropProbe(dropped.clone())));
+        let rt = AsyncRuntime::single();
+        rt.block_on(poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }));
+
+        // Cancel the caller future like a dropped connection task.
+        drop(future);
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "guard must stay alive while the blocking handler is still blocked"
+        );
+
+        drop(worker_lock);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !dropped.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "guard must be released once the blocking handler finishes"
         );
     }
 

@@ -15,16 +15,17 @@
 #![allow(unused)]
 
 use crate::master::fs::MasterFilesystem;
+use crate::master::journal::JournalStore;
 use crate::master::meta::inode::ttl::TtlBucket;
 use crate::master::Master;
 use curvine_core_error::CommonResult;
 use curvine_metrics::{
-    Counter, CounterVec, Gauge, GaugeVec, HistogramVec, MetricFamilyType, Metrics, Metrics as m,
+    Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramVec, MetricFamilyType, Metrics,
+    Metrics as m,
 };
 use curvine_model::{
     MetricType, MetricValue, ReadCacheReservationEvents, ReadCacheSkipReason, WorkerInfo,
 };
-use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_runtime::sync::FastDashMap;
 use curvine_sys::version::ReleaseVersion;
 use dashmap::DashMap;
@@ -239,6 +240,8 @@ pub struct MasterMetrics {
     // expire every session and release its lock ownership.
     pub(crate) rpc_queue_duration: HistogramVec,
 
+    pub(crate) rpc_wait_journal_duration: Histogram,
+
     // for quota eviction (LRU)
     pub(crate) eviction_lru_cache_size: Gauge,
     pub(crate) eviction_trigger_count: Counter,
@@ -447,6 +450,12 @@ impl MasterMetrics {
                 &buckets,
             )?,
 
+            rpc_wait_journal_duration: m::new_histogram_with_buckets(
+                "rpc_wait_journal_duration",
+                "Latency(us) waiting for journal confirmation before reply",
+                &buckets,
+            )?,
+
             // Quota eviction metrics
             eviction_lru_cache_size: m::new_gauge(
                 "eviction_lru_cache_size",
@@ -622,7 +631,7 @@ impl MasterMetrics {
     pub fn text_output(
         &self,
         fs: MasterFilesystem,
-        journal_store: Option<&RocksLogStorage>,
+        journal_store: Option<&JournalStore>,
     ) -> CommonResult<String> {
         let filesystem_info = fs.filesystem_info()?;
         self.refresh_client_verdicts();
@@ -795,6 +804,7 @@ mod tests {
     use super::*;
     use curvine_config::JournalConf;
     use curvine_model::WorkerAddress;
+    use curvine_raft::raft::storage::RocksLogStorage;
     use curvine_runtime::common::Utils;
 
     #[test]
@@ -1056,7 +1066,7 @@ mod tests {
             journal_dir: Utils::test_sub_dir(format!("journal-metrics-{}", Utils::rand_str(6))),
             ..Default::default()
         };
-        let journal_store = RocksLogStorage::from_conf(&conf, true);
+        let journal_store = JournalStore::RaftRs(RocksLogStorage::from_conf(&conf, true));
 
         let values = journal_store.get_rocksdb_metrics().unwrap();
         MasterMetrics::refresh_rocksdb_metrics(&metric, "journal_", values);

@@ -37,7 +37,6 @@ use curvine_model::{
     WorkerInfo, WriteType,
 };
 use curvine_raft::conf::JournalConfExt;
-use curvine_raft::raft::storage::RocksLogStorage;
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::Runtime;
 use curvine_transfer_client::TransferClient;
@@ -46,7 +45,7 @@ use curvine_web::router::RouterHandler;
 use futures::future::BoxFuture;
 
 use crate::master::fs::{DeleteMode, MasterFilesystem, SessionSummary};
-use crate::master::journal::master_transfer_client;
+use crate::master::journal::{master_transfer_client, JournalStore};
 use crate::master::meta::parse_glob_pattern;
 use crate::master::mount::{normalize_cv_path, MountManager};
 use crate::master::MasterMetrics;
@@ -103,7 +102,7 @@ pub struct MasterRouterHandler {
     start_time_ms: i64,
     metrics: &'static MasterMetrics,
     fault_http: FaultHttpControl,
-    journal_store: RocksLogStorage,
+    journal_store: JournalStore,
     /// A standby's worker manager and inode gauges are empty, so `/api/overview`
     /// must ask the active master through the normal client RPC path.
     standby_client: Option<Arc<dyn OverviewInfoSource>>,
@@ -122,7 +121,7 @@ impl MasterRouterHandler {
         mount_manager: Arc<MountManager>,
         metrics: &'static MasterMetrics,
         fault_http: FaultHttpControl,
-        journal_store: RocksLogStorage,
+        journal_store: JournalStore,
         rt: Arc<Runtime>,
     ) -> Self {
         // `/api/overview` is polled by the UI every few seconds. Do not inherit
@@ -1240,6 +1239,7 @@ mod tests {
     use super::*;
     use crate::master::journal::JournalSystem;
     use crate::master::Master;
+    use curvine_raft::raft::storage::RocksLogStorage;
     use curvine_runtime::common::Utils;
     use tower::ServiceExt;
 
@@ -1426,7 +1426,7 @@ worker_num{tag=\"lost\"} 1
             start_time_ms: LocalTime::mills() as i64,
             metrics: Master::get_metrics().unwrap(),
             fault_http: FaultHttpControl::default(),
-            journal_store: RocksLogStorage::from_conf(&conf.journal, true),
+            journal_store: JournalStore::RaftRs(RocksLogStorage::from_conf(&conf.journal, true)),
             standby_client: None,
             render_lock: Arc::new(Mutex::new(())),
             transfer: None,
@@ -1658,7 +1658,7 @@ worker_num{tag=\"lost\"} 1
                 .set_role_for_test(curvine_raft::raft::RoleState::Follower);
         }
         let mount_manager = Arc::new(MountManager::new(fs.clone()));
-        let journal_store = RocksLogStorage::from_conf(&conf.journal, true);
+        let journal_store = JournalStore::RaftRs(RocksLogStorage::from_conf(&conf.journal, true));
         let rt = Arc::new(Runtime::single());
         MasterRouterHandler::new(
             conf,

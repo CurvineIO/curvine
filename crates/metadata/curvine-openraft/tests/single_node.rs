@@ -1,0 +1,134 @@
+// Copyright 2026 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use curvine_config::JournalConf;
+use curvine_openraft::log::RocksLogStorage;
+use curvine_openraft::rpc::RaftClientFactory;
+use curvine_openraft::state_machine::{KVStateMachine, KvCommand};
+use curvine_openraft::{LabGroup, LabNode, LabResponse, RaftNode};
+use curvine_rocksdb::{DBConf, DBEngine};
+use curvine_runtime::common::{FastHashMap, Utils};
+use curvine_runtime::runtime::Runtime;
+use openraft_core::ReadPolicy;
+
+/// A group of one: the factory is never asked for a client.
+fn test_factory(conf: &JournalConf) -> RaftClientFactory {
+    let mut nodes = FastHashMap::new();
+    nodes.insert(1, LabNode::new(conf.hostname.clone(), conf.rpc_port as u32));
+    let group = LabGroup::new(nodes);
+    let rt = Arc::new(Runtime::new("openraft-single-node", 2, 2));
+    RaftClientFactory::new(rt, conf.new_client_conf(), group)
+        .unwrap()
+        .with_source_node_id(1)
+}
+
+fn test_conf() -> Arc<JournalConf> {
+    let dir = Utils::test_sub_dir(format!("openraft-single-{}", Utils::rand_id()));
+    Arc::new(JournalConf {
+        journal_dir: format!("{dir}/journal"),
+        openraft_election_timeout_min_ms: 1_000,
+        openraft_election_timeout_max_ms: 2_000,
+        openraft_heartbeat_interval_ms: 250,
+        openraft_heartbeat_min_interval_ms: 500,
+        ..Default::default()
+    })
+}
+
+async fn start_node() -> RaftNode<RocksLogStorage, KVStateMachine> {
+    let conf = test_conf();
+    let factory = test_factory(&conf);
+    let log_storage = RocksLogStorage::new(conf.db_conf(), true)
+        .unwrap()
+        .with_node_id(1);
+    let kv_dir = Utils::test_sub_dir(format!("openraft-single-kv-{}", Utils::rand_id()));
+    let db = DBEngine::new(DBConf::new(kv_dir), true).unwrap();
+    let sm = KVStateMachine::new(db, log_storage.clone(), 1);
+
+    let node = RaftNode::build(conf, log_storage, sm, factory)
+        .await
+        .unwrap();
+    node.start(Duration::from_secs(10)).await.unwrap();
+    node
+}
+
+async fn read(node: &RaftNode<RocksLogStorage, KVStateMachine>, key: &str) -> Option<Vec<u8>> {
+    let key = key.to_string();
+    node.with_state_machine(move |sm| Box::pin(async move { sm.get(&key) }))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Authorize on the (single) node, wait for its own apply barrier, then read.
+async fn linearizable_read(
+    node: &RaftNode<RocksLogStorage, KVStateMachine>,
+    key: &str,
+) -> Option<Vec<u8>> {
+    let auth = node
+        .authorize_read(ReadPolicy::ReadIndex, Duration::from_secs(5))
+        .await
+        .unwrap();
+    node.wait_read_ready(auth, Duration::from_secs(5))
+        .await
+        .unwrap();
+    read(node, key).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submit_write_reports_commit_before_completion() {
+    let node = start_node().await;
+
+    let handle = node
+        .submit_write(KvCommand::set("k1", "v1").encode())
+        .await
+        .unwrap();
+    let (log_id, complete) = handle.wait_commit().await.unwrap();
+    assert!(log_id.index > 0);
+    assert_eq!(complete.wait().await.unwrap(), LabResponse::Applied);
+    assert_eq!(read(&node, "k1").await, Some(b"v1".to_vec()));
+
+    let handle = node
+        .submit_write(KvCommand::delete("k1").encode())
+        .await
+        .unwrap();
+    let response = handle.wait_complete().await.unwrap();
+    assert_eq!(response, LabResponse::Applied);
+    assert_eq!(read(&node, "k1").await, None);
+
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_node_applies_writes_and_serves_reads() {
+    let node = start_node().await;
+
+    let response = node
+        .client_write(KvCommand::set("k1", "v1").encode())
+        .await
+        .unwrap();
+    assert_eq!(response, LabResponse::Applied);
+    assert_eq!(linearizable_read(&node, "k1").await, Some(b"v1".to_vec()));
+
+    let response = node
+        .client_write(KvCommand::delete("k1").encode())
+        .await
+        .unwrap();
+    assert_eq!(response, LabResponse::Applied);
+    assert_eq!(linearizable_read(&node, "k1").await, None);
+
+    node.shutdown().await.unwrap();
+}

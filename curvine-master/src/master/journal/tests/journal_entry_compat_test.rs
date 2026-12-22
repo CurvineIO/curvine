@@ -131,6 +131,7 @@ fn legacy_rename_batch_uses_zero_exchange_inode_ids() {
 fn current_rename_batch_keeps_exchange_inode_ids() {
     let current = JournalBatch {
         seq_id: 43,
+        session_id: 0,
         batch: vec![JournalEntry::Rename(RenameEntry {
             op_id: 8,
             rpc_id: 10,
@@ -156,6 +157,7 @@ fn current_rename_batch_keeps_exchange_inode_ids() {
 fn current_free_batch_keeps_recursive_flag() {
     let current = JournalBatch {
         seq_id: 44,
+        session_id: 0,
         batch: vec![JournalEntry::Free(FreeEntry {
             op_id: 9,
             rpc_id: 11,
@@ -294,6 +296,7 @@ fn trash_purge_variant_is_appended_after_existing_discriminants() {
 fn release_writer_batch_round_trips() {
     let current = JournalBatch {
         seq_id: 46,
+        session_id: 0,
         batch: vec![JournalEntry::ReleaseWriter(ReleaseWriterEntry {
             op_id: 21,
             rpc_id: 0,
@@ -317,6 +320,7 @@ fn release_writer_batch_round_trips() {
 fn trash_purge_batch_round_trips_its_paths() {
     let current = JournalBatch {
         seq_id: 45,
+        session_id: 0,
         batch: vec![JournalEntry::TrashPurge(TrashPurgeEntry {
             op_id: 12,
             rpc_id: 0,

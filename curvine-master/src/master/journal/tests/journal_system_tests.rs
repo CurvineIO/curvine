@@ -213,7 +213,7 @@ mod recovery_metrics_tests {
                     format_master,
                     journal: JournalConf {
                         recover_from_peers: recover_from_peers.then_some(1),
-                        journal_dir: root.to_str().unwrap().into(),
+                        journal_dir: root.join("journal").to_str().unwrap().into(),
                         enable,
                         ..Default::default()
                     },
@@ -221,6 +221,7 @@ mod recovery_metrics_tests {
                 };
                 let marker = conf.journal.recovery_marker();
                 if !recover_from_peers {
+                    fs::create_dir_all(conf.journal.backend_dir())?;
                     fs::write(&marker, b"")?;
                 }
                 let Err(error) = JournalSystem::from_conf(&conf) else {
@@ -257,7 +258,7 @@ mod recovery_metrics_tests {
         };
         let js = JournalSystem::from_conf(&conf)?;
         let loader = js.journal_loader();
-        let log = js.raft_journal.log_store().clone();
+        let log = js.log_store();
         log.append(
             &(1..=13)
                 .map(|index| Entry {
@@ -341,6 +342,102 @@ mod recovery_metrics_tests {
         drop(loader);
         js.shutdown();
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}
+
+mod openraft_backend_tests {
+    use super::super::*;
+    use crate::master::Master;
+    use curvine_config::{JournalBackend, JournalConf, MasterConf};
+    use curvine_runtime::common::Utils;
+    use std::time::{Duration, Instant};
+
+    fn openraft_conf(root: &Path) -> ClusterConf {
+        let mut journal = JournalConf::with_test();
+        journal.backend = JournalBackend::OpenRaft;
+        journal.journal_dir = root.join("journal").to_str().unwrap().into();
+        journal.io_threads = 1;
+        journal.worker_threads = 2;
+        journal.openraft_election_timeout_min_ms = 300;
+        journal.openraft_election_timeout_max_ms = 600;
+        journal.openraft_heartbeat_interval_ms = 100;
+        journal.openraft_heartbeat_min_interval_ms = 0;
+
+        ClusterConf {
+            testing: true,
+            format_master: true,
+            master: MasterConf {
+                meta_dir: root.join("meta").to_str().unwrap().into(),
+                ..Default::default()
+            },
+            journal,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn openraft_backend_requires_journal_enabled() -> FsResult<()> {
+        Master::init_test_metrics();
+        let root =
+            std::env::temp_dir().join(format!("curvine-openraft-disabled-{}", Utils::rand_id()));
+        let mut conf = openraft_conf(&root);
+        conf.journal.enable = false;
+
+        let err = JournalSystem::from_conf(&conf)
+            .err()
+            .expect("openraft backend must reject journal.enable=false");
+        assert!(err.to_string().contains("journal.enable=true"));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn openraft_backend_serves_leader_writes() -> FsResult<()> {
+        Master::init_test_metrics();
+        let root = std::env::temp_dir().join(format!("curvine-openraft-js-{}", Utils::rand_id()));
+        let conf = openraft_conf(&root);
+        let metrics = Master::get_metrics()?;
+        let flushes_before = metrics.journal_flush_count.get();
+
+        let js = JournalSystem::from_conf(&conf)?;
+        let shutdown = js.shutdown_handle();
+        let fs = js.fs();
+        let rt = js.rt.clone();
+        let mut listener = rt.block_on(js.start())?;
+        rt.block_on(listener.wait_role())?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !fs.master_monitor.is_serving() {
+            if Instant::now() > deadline {
+                panic!(
+                    "openraft leader never served writes: term={}, applied_term={}",
+                    fs.master_monitor.term(),
+                    fs.master_monitor.applied_term()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        fs.mkdir("/openraft-dir", true)?;
+        while metrics.journal_flush_count.get() == flushes_before {
+            if Instant::now() > deadline {
+                panic!("openraft journal write was never flushed");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        drop(listener);
+        drop(fs);
+        drop(rt);
+        shutdown.shutdown();
+        for _ in 0..50 {
+            if fs::remove_dir_all(&root).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         Ok(())
     }
 }
