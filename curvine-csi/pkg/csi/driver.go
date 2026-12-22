@@ -120,7 +120,11 @@ func NewDriver(endpoint string, nodeID string) *Driver {
 		mountMode = mountModeStandalone
 	}
 	switch mountMode {
-	case mountModeStandalone, mountModeEmbedded, mountModeNone:
+	case mountModeStandalone:
+		if os.Getenv(EnvStandaloneServiceAccount) == "" {
+			klog.Fatalf("MOUNT_MODE=standalone requires %s to be set", EnvStandaloneServiceAccount)
+		}
+	case mountModeEmbedded, mountModeNone:
 	default:
 		klog.Fatalf("Invalid MOUNT_MODE: %s (expected: embedded, standalone, or none)", mountMode)
 	}

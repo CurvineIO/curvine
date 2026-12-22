@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,7 +92,26 @@ func TestNewDriverDefersNodeAndPVInitialization(t *testing.T) {
 		t.Fatalf("second DeleteVolume code = %v err=%v", status.Code(err), err)
 	}
 	if pvCalls != 1 {
-		t.Fatalf("PV client was not cached after success: calls=%d", pvCalls)
+		t.Fatalf("second DeleteVolume re-created the cached PV client: calls=%d", pvCalls)
+	}
+}
+
+func TestStandaloneModeRequiresServiceAccountEnv(t *testing.T) {
+	if os.Getenv("CURVINE_CSI_TEST_STANDALONE_CONFIG_HELPER") == "1" {
+		t.Setenv(EnvStandaloneServiceAccount, "")
+		t.Setenv("MOUNT_MODE", mountModeStandalone)
+		NewDriver("unix:///tmp/curvine-standalone-config.sock", "node-config")
+		os.Exit(0)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestStandaloneModeRequiresServiceAccountEnv$")
+	cmd.Env = append(os.Environ(), "CURVINE_CSI_TEST_STANDALONE_CONFIG_HELPER=1")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatal("NewDriver succeeded in standalone mode without required service account env")
+	}
+	if !strings.Contains(string(out), EnvStandaloneServiceAccount) {
+		t.Fatalf("NewDriver failure output = %q, want %s requirement", out, EnvStandaloneServiceAccount)
 	}
 }
 
