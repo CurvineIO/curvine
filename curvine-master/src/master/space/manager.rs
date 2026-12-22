@@ -154,7 +154,7 @@ impl DirSpaceManager {
     }
 
     pub fn tracks_root(&self) -> bool {
-        self.file_paths.iter().any(|path| path == "/")
+        (self.tracking_enabled() && self.file_paths.iter().any(|path| path == "/"))
             || self
                 .fs
                 .fs_dir
@@ -241,8 +241,10 @@ impl DirSpaceManager {
             Vec::new()
         };
         paths.retain(|path| path != "/");
+        paths.sort();
+        paths.dedup();
         if !self.tracks_root() {
-            let roots: Vec<String> = self
+            let mut roots: Vec<String> = self
                 .fs
                 .fs_dir
                 .read()
@@ -252,6 +254,9 @@ impl DirSpaceManager {
                 .filter(|path| !crate::master::meta::trash::is_reserved_path(path))
                 .cloned()
                 .collect();
+            // Sort roots before deduplicating so the result is independent of
+            // HashMap iteration order; explicit points are always preserved.
+            roots.sort();
             let mut covered: HashSet<String> = paths.iter().cloned().collect();
             for path in roots {
                 let covered_by_ancestor = path
@@ -601,7 +606,11 @@ impl DirSpaceManager {
             return Err(snapshot_miss());
         };
         let config_epoch = self.config_epoch();
-        let usable = |s: &DirSpaceSnapshot| s.term == term && s.config_epoch == config_epoch;
+        let usable = |s: &DirSpaceSnapshot| {
+            s.term == term
+                && s.config_epoch == config_epoch
+                && s.started.elapsed() < s.quota_lifetime(self)
+        };
 
         let normalized = normalize_dir_path(path)?;
 

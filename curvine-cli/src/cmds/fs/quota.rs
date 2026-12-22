@@ -101,7 +101,7 @@ impl QuotaCommand {
                         Ok(s) => s,
                         Err(curvine_error::FsError::SnapshotNotReady(_)) => {
                             println!(
-                                "{raw} quota_bytes={label} cache_bytes=unknown snapshot=pending"
+                                "{raw} quota_bytes={label} cache_bytes=unknown snapshot=pending quota_available=false"
                             );
                             continue;
                         }
@@ -115,14 +115,16 @@ impl QuotaCommand {
                         .zip(limit)
                         .map(|(used, limit)| used.saturating_sub(limit));
                     let generation = summary.snapshot.as_ref().map(|s| s.generation);
+                    let quota_available = summary.snapshot.is_some() && !summary.is_degraded();
                     println!(
-                        "{raw} quota_bytes={label} cache_bytes={} reserved_bytes={} releasing_bytes={} excess_bytes={} generation={} degraded={}",
+                        "{raw} quota_bytes={label} cache_bytes={} reserved_bytes={} releasing_bytes={} excess_bytes={} generation={} degraded={} quota_available={}",
                         display(summary.cache_bytes),
                         display(summary.cache_reserved_bytes),
                         display(summary.cache_releasing_bytes),
                         display(excess),
                         display(generation),
-                        summary.is_degraded()
+                        summary.is_degraded(),
+                        quota_available
                     );
                 }
                 Ok(())

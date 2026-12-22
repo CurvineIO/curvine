@@ -101,7 +101,9 @@ impl QuotaManager {
                 .filter(|_| dir.admission.active)
         };
         let Some(manager) = manager else { return };
-        let term = self.fs.master_monitor.term();
+        let Some(term) = self.fs.master_monitor.serving_term() else {
+            return;
+        };
         let version = (term, manager.config_epoch(), manager.store().generation());
         if *previous != version {
             let snapshots = manager.store().quota_snapshots();

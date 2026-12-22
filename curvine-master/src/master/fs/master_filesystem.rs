@@ -1373,9 +1373,11 @@ impl MasterFilesystem {
 
         // A transfer carries the source length on its existing CreateFile RPC.
         // Metadata-only sync and ordinary writes do not consume cache budget.
-        let reservation = fs_dir
-            .admission
-            .check(&inp, &opts, self.master_monitor.term())?;
+        let term = self
+            .master_monitor
+            .serving_term()
+            .ok_or_else(|| FsError::not_leader("cache admission lost serving readiness"))?;
+        let reservation = fs_dir.admission.check(&inp, &opts, term)?;
         let newly_created = self.conf.read_cache_reservation_enabled
             && last_inode.is_none()
             && !opts.sync_ufs_meta
@@ -1506,9 +1508,11 @@ impl MasterFilesystem {
 
         if flags.truncate() {
             Self::check_create_attrs(&opts.x_attr)?;
-            let reservation = fs_dir
-                .admission
-                .check(&inp, &opts, self.master_monitor.term())?;
+            let term = self
+                .master_monitor
+                .serving_term()
+                .ok_or_else(|| FsError::not_leader("cache admission lost serving readiness"))?;
+            let reservation = fs_dir.admission.check(&inp, &opts, term)?;
             self.truncate(&mut fs_dir, &inp, opts)?;
             if let Some(fill) = reservation {
                 fs_dir.admission.reserve(inode.id(), fill);

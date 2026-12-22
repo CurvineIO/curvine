@@ -20,11 +20,11 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 impl DirSpaceSnapshot {
-    pub(super) fn matches_quota(&self, term: u64, epoch: u64) -> bool {
+    pub(crate) fn matches_quota(&self, term: u64, epoch: u64) -> bool {
         !self.meta.degraded && self.term == term && self.config_epoch == epoch
     }
 
-    pub(super) fn quota_lifetime(&self, manager: &DirSpaceManager) -> Duration {
+    pub(crate) fn quota_lifetime(&self, manager: &DirSpaceManager) -> Duration {
         let ms = match self.source {
             SnapshotSource::Global => manager.interval_ms(),
             _ => manager.point_interval_ms(),
