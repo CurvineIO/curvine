@@ -44,6 +44,7 @@ jobs:
         CurvineJavaUtilsTest,
         CurvineMountClientTest,
         CurvineNativeLibraryResolverTest,
+        BenchReadTest,
         FreeResultTest,
         MountRequestTest,
         SetAttrOptsTest,
