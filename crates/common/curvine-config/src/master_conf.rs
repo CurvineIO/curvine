@@ -256,10 +256,7 @@ pub struct MasterConf {
     pub rocksdb: DBConf,
 
     /// Directory-usage snapshots. File keys live under `[master.dir_space]`.
-    #[serde(
-        default = "DirSpaceConf::default",
-        deserialize_with = "DirSpaceConf::deserialize_with_defaults"
-    )]
+    #[serde(default = "DirSpaceConf::default")]
     pub dir_space: DirSpaceConf,
 
     /// Opt-in for dedicated read-cache clusters only. Ambiguous proof falls back

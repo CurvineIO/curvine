@@ -14,7 +14,7 @@
 
 use curvine_core_error::{err_box, CommonResult};
 use curvine_runtime::common::{ByteUnit, DurationUnit};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 /// Directory-usage snapshot settings. Nested under `[master.dir_space]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,7 +50,7 @@ pub struct DirSpaceConf {
     pub max_inode_record_bytes: String,
     #[serde(skip)]
     pub max_inode_record_bytes_unit: ByteUnit,
-    /// Parsed for compatibility. Mounts are not added to the tracked-path list.
+    /// Inert; parsed only for config compatibility.
     pub auto_track_mounts: bool,
     pub tracked_paths: Vec<String>,
     /// How long a Raft snapshot restore waits for dir-space scan leases to drop.
@@ -268,23 +268,5 @@ impl Default for DirSpaceConf {
         };
         conf.init().expect("dir-space defaults must be valid");
         conf
-    }
-}
-
-impl DirSpaceConf {
-    /// A partial `[master.dir_space]` table inherits these defaults.
-    /// Explicit false, zero and list values in the table are kept.
-    pub fn deserialize_with_defaults<'de, D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let overrides = toml::Table::deserialize(deserializer)?;
-        let mut defaults =
-            toml::Value::try_from(Self::default()).map_err(serde::de::Error::custom)?;
-        defaults
-            .as_table_mut()
-            .expect("DirSpaceConf must serialize to a table")
-            .extend(overrides);
-        defaults.try_into().map_err(serde::de::Error::custom)
     }
 }

@@ -8,7 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 pub(super) fn current_process_acl(client: &UnifiedFileSystem) -> (String, String, u32) {
@@ -28,8 +28,9 @@ fn merge_live_summary(into: &mut ContentSummary, other: &ContentSummary) {
     into.directory_count = into.directory_count.saturating_add(other.directory_count);
 }
 
-/// Max concurrent subtree walks of the live scan. Permits are handed to child
-/// tasks (never held across awaiting them), so any depth is safe.
+/// Max concurrent directory RPCs of the live scan. A task drops its permit
+/// after its own status/list calls and before spawning or awaiting children,
+/// so deep trees and wide fan-out cannot deadlock.
 const LIVE_WALK_CONCURRENCY: usize = 16;
 
 fn live_file_summary(len: i64, replicas: i32) -> ContentSummary {
@@ -53,7 +54,7 @@ pub async fn calculate_content_summary_live(
     let client = Arc::new(client.clone());
     let path = path.clone();
     let semaphore = Arc::new(Semaphore::new(LIVE_WALK_CONCURRENCY));
-    walk_live(client, path, semaphore).await
+    walk_live(client, path, semaphore, None).await
 }
 
 /// Maps a child path reported by `list_status(parent)` back to its CV path.
@@ -77,8 +78,16 @@ fn walk_live(
     client: Arc<UnifiedFileSystem>,
     path: Path,
     semaphore: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
 ) -> Pin<Box<dyn Future<Output = FsResult<ContentSummary>> + Send>> {
     Box::pin(async move {
+        let permit = match permit {
+            Some(permit) => permit,
+            None => Arc::clone(&semaphore)
+                .acquire_owned()
+                .await
+                .map_err(|_| FsError::common("live walk semaphore closed"))?,
+        };
         let status = client.get_status(&path).await?;
 
         if !status.is_dir {
@@ -87,14 +96,13 @@ fn walk_live(
         }
 
         let children = client.list_status(&path).await?;
+        drop(permit);
         let mut summary = ContentSummary::live_recursive(0, 0, 0, 1);
         let mut dir_tasks = JoinSet::new();
 
         for child in children {
             let child_path = child_cv_path(&client, &path, Path::from_str(&child.path)?).await?;
             if child.is_dir {
-                // The permit moves into the child task: this parent never holds
-                // one while awaiting its children, so deep trees cannot starve.
                 let permit = Arc::clone(&semaphore)
                     .acquire_owned()
                     .await
@@ -102,8 +110,7 @@ fn walk_live(
                 let child_client = Arc::clone(&client);
                 let child_semaphore = Arc::clone(&semaphore);
                 dir_tasks.spawn(async move {
-                    let _permit = permit;
-                    walk_live(child_client, child_path, child_semaphore).await
+                    walk_live(child_client, child_path, child_semaphore, Some(permit)).await
                 });
             } else {
                 // Each file contributes its own replica factor: multiplying the
