@@ -1119,6 +1119,11 @@ mod tests {
         };
         let err = run_point(&store, 2001, &ctx).unwrap_err();
         assert!(err.to_string().contains("MaxInodes"));
+        assert_eq!(
+            err.downcast_ref::<crate::master::space::types::ScanError>()
+                .map(|e| e.reason),
+            Some(crate::master::space::types::ScanAbortReason::Limit)
+        );
         Ok(())
     }
 
@@ -1169,6 +1174,16 @@ mod tests {
         let ctx = context(&active);
         let err = GlobalScanner::scan(&lease, &ctx).unwrap_err();
         assert!(err.to_string().contains("cancel"));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_guard_is_exclusive_and_releases_on_drop() -> CommonResult<()> {
+        let store = new_store("restore-guard")?;
+        let guard = store.begin_restore(Duration::from_secs(1))?;
+        assert!(store.begin_restore(Duration::from_millis(1)).is_err());
+        drop(guard);
+        drop(store.begin_snapshot_scan()?);
         Ok(())
     }
 
