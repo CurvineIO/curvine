@@ -280,7 +280,7 @@ pub enum FsSubCommand {
     Quota {
         #[clap(required = true)]
         paths: Vec<String>,
-        /// Set a positive cache limit in bytes or
+        /// Enable automatic cache reclamation with a positive limit in bytes or
         /// 1024-based units (e.g. 100GB, 100TB, 1.5PB). Fractional bytes round down.
         #[clap(long, value_name = "SIZE", value_parser = parse_quota, conflicts_with = "clear")]
         set: Option<NonZeroU64>,

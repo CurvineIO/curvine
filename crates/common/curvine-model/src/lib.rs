@@ -39,6 +39,9 @@ pub use self::storage_info::*;
 mod worker_address;
 pub use self::worker_address::WorkerAddress;
 
+/// Maximum block read hints per Worker heartbeat.
+pub const MAX_READ_SAMPLES: usize = 128;
+
 mod heartbeat_status;
 pub use self::heartbeat_status::HeartbeatStatus;
 

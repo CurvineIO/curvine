@@ -108,6 +108,9 @@ message WorkerHeartbeatRequest {
     optional bool transfer_task_types_explicit = 20;
     // Supports optional results on transfer task reports and queries.
     optional bool transfer_task_result = 39 [default = false];
+    // Lossy access hints, never a replica report or a capacity proof.
+    repeated fixed64 recent_reads = 21 [packed = true];
+    optional uint64 read_sample_term = 22;
 
     // Structured version/protocol metadata reported by the worker on the
     // reserved 1000+ cross-cutting range. Legacy workers omit this field and
@@ -121,6 +124,8 @@ message WorkerHeartbeatResponse {
     repeated WorkerCommandProto cmds = 1;
     // Optional optimization only; never requests registration or inventory work.
     optional string cache_reservation_fence = 2;
+    // Only a leader with active directory limits requests samples.
+    optional uint64 read_sample_term = 3;
 }
 
 enum BlockReportStatusProto {

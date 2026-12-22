@@ -123,13 +123,8 @@ impl JournalSystem {
             master_monitor.clone(),
         );
         let mount_manager = Arc::new(MountManager::new(fs.clone()));
-        let quota_manager = QuotaManager::new(
-            eviction_conf,
-            fs.clone(),
-            evictor.clone(),
-            rt.clone(),
-            conf.testing,
-        );
+        let quota_manager =
+            QuotaManager::new(eviction_conf, fs.clone(), evictor.clone(), rt.clone(), conf);
 
         Ok(FsInitParts {
             worker_manager,
