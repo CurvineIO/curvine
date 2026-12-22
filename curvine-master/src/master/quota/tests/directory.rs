@@ -94,6 +94,33 @@ fn trash_suspends_nested_quota_until_restore() {
 }
 
 #[test]
+fn quota_scans_wait_for_replay_and_ignore_disabled_global_tracking() {
+    let (fs, quota, _, _root) = fixture(10);
+    let mut conf = ClusterConf::format().master;
+    conf.dir_space.tracked_paths = vec!["/".into()];
+    conf.init().unwrap();
+    let space = Arc::new(DirSpaceManager::new(
+        fs.clone(),
+        Arc::new(MountManager::new(fs.clone())),
+        Arc::new(conf),
+    ));
+    quota.set_dir_space_manager(&space);
+    fs.mkdir("/a/b", true).unwrap();
+    set_limit(&fs, "/a/b", 8);
+    set_limit(&fs, "/a", 16);
+    assert_eq!(space.effective_tracked_paths(), ["/a"]);
+    publish(&space);
+    let term = fs.master_monitor.term() + 1;
+    fs.master_monitor.set_term_for_test(term);
+    assert_eq!(space.try_scan_tracked_points(0).0, ScanOutcome::RoleLost);
+    assert_eq!(space.try_scan_global(), ScanOutcome::RoleLost);
+    fs.master_monitor.set_applied_term_for_test(term);
+    assert!(space.query("/a").is_err());
+    publish(&space);
+    assert_eq!(space.query("/a").unwrap().snapshot.term, term);
+}
+
+#[test]
 fn root_quota_switches_to_global_scan_without_losing_nested_limit() {
     use crate::master::space::scheduler::DirSpaceCoordinatorTask;
     use curvine_runtime::runtime::LoopTask;
@@ -529,6 +556,50 @@ fn full_directory_reclaims_once_for_a_fill_that_can_fit() {
     publish(&space);
     assert!(fill(4).is_err());
     assert_eq!(tick(), 0);
+}
+
+#[test]
+fn larger_fill_in_same_generation_only_reclaims_the_difference() {
+    let (fs, quota, space, root) = fixture(10);
+    for name in ["a", "b", "c"] {
+        seed(&fs, &quota, &root, name);
+    }
+    set_limit(&fs, "/mnt", 24);
+    publish(&space);
+    let mut scan = DirectoryScan::default();
+    let rt = AsyncRuntime::single();
+    for (bytes, expected) in [(4, 8), (12, 8), (12, 0)] {
+        assert!(fs
+            .create_with_opts("/mnt/d", fill_opts(bytes, 1), OpenFlags::new_create())
+            .is_err());
+        assert_eq!(
+            rt.block_on(scan.run(&quota, fs.master_monitor.term())),
+            expected
+        );
+    }
+}
+
+#[test]
+fn child_release_counts_toward_a_later_parent_shortfall() {
+    let (fs, quota, space, root) = fixture(10);
+    for name in ["child/a", "child/b", "c"] {
+        seed(&fs, &quota, &root, name);
+    }
+    set_limit(&fs, "/mnt", 32);
+    set_limit(&fs, "/mnt/child", 16);
+    publish(&space);
+    let mut scan = DirectoryScan::default();
+    let rt = AsyncRuntime::single();
+    let mut tick = || rt.block_on(scan.run(&quota, fs.master_monitor.term()));
+    let child_fill =
+        fs.create_with_opts("/mnt/child/new", fill_opts(4, 1), OpenFlags::new_create());
+    assert!(child_fill.is_err());
+    assert_eq!(tick(), 8); // Child reclaims one file; parent has no cursor yet.
+    assert!(fs
+        .create_with_opts("/mnt/new", fill_opts(12, 1), OpenFlags::new_create())
+        .is_err());
+    assert_eq!(tick(), 0); // The child release already covers the parent shortfall.
+    assert_eq!(state(&fs, "c"), StorageState::Both);
 }
 
 #[test]
