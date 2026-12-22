@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use super::*;
+#[path = "directory.rs"]
+mod directory;
 use crate::master::fs::DeleteMode;
 use crate::master::journal::JournalSystem;
 use curvine_runtime::runtime::AsyncRuntime;
