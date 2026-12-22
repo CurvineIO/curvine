@@ -243,6 +243,78 @@ func BenchmarkEmbeddedMountStateLookup(b *testing.B) {
 	}
 }
 
+// TestEmbeddedBaselineFuseLifecycleConcurrency records how many independent
+// mount starts can overlap under the current FuseManager lock. It asserts only
+// that every call succeeds with one process entry per mount, so the test stays
+// valid when per-mount serialization is introduced and the overlap increases.
+func TestEmbeddedBaselineFuseLifecycleConcurrency(t *testing.T) {
+	const (
+		workers   = 8
+		spawnWait = 20 * time.Millisecond
+	)
+
+	fm := newSeamFuseManager(nil)
+	var (
+		active    int32
+		maxActive int32
+		spawns    int32
+	)
+	fm.spawnFuseFn = func(ctx context.Context, req fuseSpawnRequest) (*FuseProcess, error) {
+		seq := atomic.AddInt32(&spawns, 1)
+		current := atomic.AddInt32(&active, 1)
+		for {
+			previous := atomic.LoadInt32(&maxActive)
+			if current <= previous || atomic.CompareAndSwapInt32(&maxActive, previous, current) {
+				break
+			}
+		}
+		time.Sleep(spawnWait)
+		atomic.AddInt32(&active, -1)
+		return &FuseProcess{PID: int(seq)}, nil
+	}
+
+	base := filepath.Join(t.TempDir(), "csi")
+	mountPoints := make([]string, workers)
+	for i := range mountPoints {
+		mountPoints[i] = filepath.Join(base, fmt.Sprintf("mount-%d", i), "fuse-mount")
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	startedAt := time.Now()
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			if err := fm.StartFuseProcess(context.Background(), mountPoints[i], "cluster-baseline", "m1:8995", fmt.Sprintf("/data/t%d", i), nil); err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	elapsed := time.Since(startedAt)
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("StartFuseProcess failed: %v", err)
+	}
+
+	if got := atomic.LoadInt32(&spawns); got != workers {
+		t.Fatalf("spawn calls = %d, want %d", got, workers)
+	}
+	if got := len(fm.processes); got != workers {
+		t.Fatalf("process entries = %d, want %d", got, workers)
+	}
+	observedMax := atomic.LoadInt32(&maxActive)
+	if observedMax < 1 || observedMax > workers {
+		t.Fatalf("max concurrent spawns = %d, want 1..%d", observedMax, workers)
+	}
+	t.Logf("fuse_start_workers=%d max_concurrent_spawns=%d elapsed=%s serial_floor=%s spawn_delay=%s",
+		workers, observedMax, elapsed, time.Duration(workers)*spawnWait, spawnWait)
+}
+
 // TestEmbeddedBaselineStateLockDuringSecretWrite observes whether a concurrent
 // state read must wait while saveToSecret is blocked inside the Kubernetes API
 // call. It records the outcome instead of requiring the read to block, so the
@@ -330,80 +402,3 @@ func TestEmbeddedBaselineStateLockDuringSecretWrite(t *testing.T) {
 	t.Logf("read_blocked_while_secret_write_in_progress=%v read_wait=%s read_result_pid=%d final_pid=%d",
 		readBlocked, readDuration, final.mount.FusePID, stored.FusePID)
 }
-
-// TestEmbeddedBaselineFuseLifecycleConcurrency records how many independent
-// mount starts can overlap under the current FuseManager lock. It asserts only
-// that every call succeeds with one process entry per mount, so the test stays
-// valid when per-mount serialization is introduced and the overlap increases.
-func TestEmbeddedBaselineFuseLifecycleConcurrency(t *testing.T) {
-	const (
-		workers   = 8
-		spawnWait = 20 * time.Millisecond
-	)
-
-	fm := newSeamFuseManager(nil)
-	var (
-		active    int32
-		maxActive int32
-		spawns    int32
-	)
-	fm.spawnFuseFn = func(ctx context.Context, req fuseSpawnRequest) (*FuseProcess, error) {
-		seq := atomic.AddInt32(&spawns, 1)
-		current := atomic.AddInt32(&active, 1)
-		for {
-			previous := atomic.LoadInt32(&maxActive)
-			if current <= previous || atomic.CompareAndSwapInt32(&maxActive, previous, current) {
-				break
-			}
-		}
-		time.Sleep(spawnWait)
-		atomic.AddInt32(&active, -1)
-		return &FuseProcess{PID: int(seq)}, nil
-	}
-
-	base := filepath.Join(t.TempDir(), "csi")
-	mountPoints := make([]string, workers)
-	for i := range mountPoints {
-		mountPoints[i] = filepath.Join(base, fmt.Sprintf("mount-%d", i), "fuse-mount")
-	}
-
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	errCh := make(chan error, workers)
-	startedAt := time.Now()
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			<-start
-			if err := fm.StartFuseProcess(context.Background(), mountPoints[i], "cluster-baseline", "m1:8995", fmt.Sprintf("/data/t%d", i), nil); err != nil {
-				errCh <- err
-			}
-		}(i)
-	}
-	close(start)
-	wg.Wait()
-	elapsed := time.Since(startedAt)
-	close(errCh)
-	for err := range errCh {
-		t.Fatalf("StartFuseProcess failed: %v", err)
-	}
-
-	if got := atomic.LoadInt32(&spawns); got != workers {
-		t.Fatalf("spawn calls = %d, want %d", got, workers)
-	}
-	if got := len(fm.processes); got != workers {
-		t.Fatalf("process entries = %d, want %d", got, workers)
-	}
-	observedMax := atomic.LoadInt32(&maxActive)
-	if observedMax < 1 || observedMax > workers {
-		t.Fatalf("max concurrent spawns = %d, want 1..%d", observedMax, workers)
-	}
-	t.Logf("fuse_start_workers=%d max_concurrent_spawns=%d elapsed=%s serial_floor=%s spawn_delay=%s",
-		workers, observedMax, elapsed, time.Duration(workers)*spawnWait, spawnWait)
-}
-
-// TestEmbeddedBaselineStateLockDuringSecretWrite observes whether a concurrent
-// state read must wait while saveToSecret is blocked inside the Kubernetes API
-// call. It records the outcome instead of requiring the read to block, so the
-// test passes both before and after narrowing the lock scope.
