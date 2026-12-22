@@ -895,4 +895,26 @@ mod read_cache_tests {
                 .read_cache_reservation_enabled
         );
     }
+
+    #[test]
+    fn partial_dir_space_table_keeps_other_defaults() {
+        let conf: ClusterConf = toml::from_str(
+            r#"
+            [master.dir_space]
+            enabled = true
+            "#,
+        )
+        .unwrap();
+        assert!(conf.master.dir_space.enabled);
+        assert_eq!(conf.master.dir_space.global_scan_interval, "10m");
+        assert_eq!(conf.master.dir_space.max_inodes, 5_000_000);
+        assert!(conf.master.dir_space.tracked_paths.is_empty());
+    }
+
+    #[test]
+    fn omitted_dir_space_table_uses_defaults() {
+        let conf: ClusterConf = toml::from_str("[master]").unwrap();
+        assert!(!conf.master.dir_space.enabled);
+        assert_eq!(conf.master.dir_space.restore_wait_timeout, "30s");
+    }
 }

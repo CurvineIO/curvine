@@ -155,3 +155,120 @@ impl ContentSummary {
         self.snapshot.as_ref().map(|s| s.degraded).unwrap_or(false)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::ContentSummaryProto;
+    use crate::ProtoUtils;
+
+    #[test]
+    fn content_summary_live_file_has_no_snapshot() {
+        let summary = ContentSummary::live_file(1024, 3);
+
+        assert_eq!(summary.source, Some(ContentSummarySource::LiveFile));
+        assert!(summary.snapshot.is_none());
+        assert_eq!(summary.logical_bytes, 1024);
+        assert_eq!(summary.replicated_bytes, 3072);
+        assert_eq!(summary.file_count, 1);
+        assert_eq!(summary.directory_count, 0);
+        assert!(!summary.is_degraded());
+    }
+
+    #[test]
+    fn content_summary_live_file_without_replicas_is_logical_only() {
+        // A file whose replica factor is unset consumes its logical size.
+        let summary = ContentSummary::live_file(512, 0);
+
+        assert_eq!(summary.logical_bytes, 512);
+        assert_eq!(summary.replicated_bytes, 0);
+    }
+
+    #[test]
+    fn content_summary_live_recursive_has_no_snapshot() {
+        // The CLI live fallback is constructed locally and never crosses the
+        // wire, so it does not require a proto round-trip.
+        let summary = ContentSummary::live_recursive(4096, 8192, 4, 2);
+
+        assert_eq!(summary.source, Some(ContentSummarySource::LiveRecursive));
+        assert!(summary.snapshot.is_none());
+        assert_eq!(summary.logical_bytes, 4096);
+        assert_eq!(summary.replicated_bytes, 8192);
+        assert_eq!(summary.file_count, 4);
+        assert_eq!(summary.directory_count, 2);
+    }
+
+    #[test]
+    fn content_summary_snapshot_round_trip() {
+        let snapshot = ContentSummarySnapshot {
+            generation: 42,
+            started_ms: 1_000,
+            finished_ms: 1_500,
+            anomaly_count: 3,
+            degraded: true,
+        };
+        let summary = ContentSummary::from_snapshot(
+            8192,
+            24576,
+            8,
+            4,
+            ContentSummarySource::TrackedPoint,
+            snapshot,
+        );
+
+        let pb = ProtoUtils::content_summary_to_pb(summary.clone());
+        // Snapshot-carrying results must set generation/timestamp fields.
+        assert_eq!(pb.generation, Some(42));
+        assert_eq!(pb.started_ms, Some(1_000));
+        assert_eq!(pb.finished_ms, Some(1_500));
+        assert_eq!(pb.degraded, Some(true));
+
+        let round_trip = ProtoUtils::content_summary_from_pb(pb);
+        assert_eq!(round_trip, summary);
+        assert_eq!(round_trip.source, Some(ContentSummarySource::TrackedPoint));
+        assert_eq!(round_trip.snapshot.as_ref().unwrap().generation, 42);
+        assert!(round_trip.is_degraded());
+    }
+
+    #[test]
+    fn content_summary_global_round_trip_keeps_empty_unknown_source() {
+        let snapshot = ContentSummarySnapshot {
+            generation: 7,
+            started_ms: 10,
+            finished_ms: 20,
+            anomaly_count: 0,
+            degraded: false,
+        };
+        let summary =
+            ContentSummary::from_snapshot(1, 1, 1, 1, ContentSummarySource::Global, snapshot);
+
+        let pb = ProtoUtils::content_summary_to_pb(summary.clone());
+        assert_eq!(pb.source.as_deref(), Some("GLOBAL"));
+        assert_eq!(ProtoUtils::content_summary_from_pb(pb), summary);
+    }
+
+    #[test]
+    fn content_summary_unknown_source_does_not_panic() {
+        let pb = ContentSummaryProto {
+            logical_bytes: Some(1),
+            source: Some("SOMETHING_NEWER".to_string()),
+            ..Default::default()
+        };
+
+        let summary = ProtoUtils::content_summary_from_pb(pb);
+        assert_eq!(
+            summary.source,
+            Some(ContentSummarySource::Unknown("SOMETHING_NEWER".to_string()))
+        );
+    }
+
+    #[test]
+    fn content_summary_missing_fields_default() {
+        let summary = ProtoUtils::content_summary_from_pb(ContentSummaryProto::default());
+
+        assert_eq!(summary.logical_bytes, 0);
+        assert_eq!(summary.file_count, 0);
+        assert_eq!(summary.directory_count, 0);
+        assert!(summary.snapshot.is_none());
+    }
+}

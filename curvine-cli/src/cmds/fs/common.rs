@@ -304,15 +304,21 @@ pub fn format_epoch_ms_local(timestamp_ms: i64, fmt: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{copy_n_to, copy_to, format_epoch_ms_local, format_permission, format_size};
+    use super::{
+        copy_n_to, copy_to, format_content_summary_source, format_epoch_ms_local,
+        format_permission, format_size, resolve_content_summary,
+    };
     use bytes::Bytes;
+    use curvine_error::FsError;
     use curvine_error::FsResult;
     use curvine_fs_api::local::LocalReader;
     use curvine_fs_api::state::FileStatus;
     use curvine_fs_api::{Path, Reader};
     use curvine_io::DataSlice;
+    use curvine_model::{ContentSummary, ContentSummarySnapshot, ContentSummarySource};
     use std::io;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll};
     use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -615,5 +621,92 @@ mod tests {
             "1700000000.123"
         );
         assert_eq!(format_epoch_ms_local(1, "%s.%3f"), "0.001");
+    }
+
+    #[tokio::test]
+    async fn content_summary_snapshot_mode_uses_snapshot_only() {
+        static SNAPSHOT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LIVE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        SNAPSHOT_CALLS.store(0, Ordering::SeqCst);
+        LIVE_CALLS.store(0, Ordering::SeqCst);
+
+        let summary = resolve_content_summary(
+            true,
+            || async {
+                SNAPSHOT_CALLS.fetch_add(1, Ordering::SeqCst);
+                Ok(ContentSummary::live_file(42, 1))
+            },
+            || async {
+                LIVE_CALLS.fetch_add(1, Ordering::SeqCst);
+                Ok(ContentSummary::live_recursive(1, 1, 1, 1))
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(summary.logical_bytes, 42);
+        assert_eq!(SNAPSHOT_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(LIVE_CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn content_summary_default_mode_is_live_only() {
+        static SNAPSHOT_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LIVE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        SNAPSHOT_CALLS.store(0, Ordering::SeqCst);
+        LIVE_CALLS.store(0, Ordering::SeqCst);
+
+        let summary = resolve_content_summary(
+            false,
+            || async {
+                SNAPSHOT_CALLS.fetch_add(1, Ordering::SeqCst);
+                Ok(ContentSummary::live_file(99, 1))
+            },
+            || async {
+                LIVE_CALLS.fetch_add(1, Ordering::SeqCst);
+                Ok(ContentSummary::live_recursive(7, 7, 2, 1))
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(summary.logical_bytes, 7);
+        assert_eq!(SNAPSHOT_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(LIVE_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn content_summary_snapshot_mode_surfaces_not_ready() {
+        // No silent fallback: --snapshot must report SnapshotNotReady so the
+        // user knows the value is still being scanned.
+        let err = resolve_content_summary(
+            true,
+            || async { Err(FsError::snapshot_not_ready("/a")) },
+            || async { Ok(ContentSummary::live_recursive(10, 10, 1, 1)) },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, FsError::SnapshotNotReady(_)));
+    }
+
+    #[test]
+    fn content_summary_verbose_source_and_generation() {
+        let summary = ContentSummary::from_snapshot(
+            100,
+            300,
+            2,
+            1,
+            ContentSummarySource::Global,
+            ContentSummarySnapshot {
+                generation: 9,
+                started_ms: 1_000,
+                finished_ms: 2_000,
+                anomaly_count: 0,
+                degraded: false,
+            },
+        );
+        assert_eq!(format_content_summary_source(&summary), "GLOBAL");
+        assert_eq!(summary.snapshot.as_ref().unwrap().generation, 9);
     }
 }
