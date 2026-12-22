@@ -1635,7 +1635,6 @@ impl<'a> InodeStoreSnapshot<'a> {
     }
 
     /// Pinned records in request order, including missing keys.
-    #[allow(dead_code)]
     pub(crate) fn inode_records(
         &self,
         keys: &[[u8; 8]],

@@ -33,6 +33,7 @@ use crate::master::fs::{FsRetryCache, MasterActor, MasterFilesystem};
 use crate::master::journal::JournalSystem;
 use crate::master::replication::master_replication_manager::MasterReplicationManager;
 use crate::master::router_handler::MasterRouterHandler;
+use crate::master::space::DirSpaceManager;
 use crate::master::{MasterHandler, MountManager};
 use crate::master::{MasterMetrics, MasterMonitor, SyncWorkerManager};
 
@@ -53,6 +54,8 @@ pub struct MasterService {
     fault_http: FaultHttpControl,
     journal_store: RocksLogStorage,
     embedded_transfer: Option<Arc<EmbeddedTransfer>>,
+    /// Shared dir-space query facade; `None` when the feature is disabled.
+    pub dir_space_manager: Option<Arc<DirSpaceManager>>,
 }
 
 impl MasterService {
@@ -68,6 +71,7 @@ impl MasterService {
         fault_http: FaultHttpControl,
         journal_store: RocksLogStorage,
         embedded_transfer: Option<Arc<EmbeddedTransfer>>,
+        dir_space_manager: Option<Arc<DirSpaceManager>>,
     ) -> Self {
         let actor_rt = Arc::new(AsyncRuntime::new(
             "master-actor",
@@ -90,6 +94,7 @@ impl MasterService {
             fault_http,
             journal_store,
             embedded_transfer,
+            dir_space_manager,
         }
     }
 
@@ -134,6 +139,7 @@ impl HandlerService for MasterService {
             self.metrics,
         )
         .with_embedded_transfer(self.embedded_transfer.clone())
+        .with_dir_space_manager(self.dir_space_manager.clone())
     }
 
     fn is_stream(&self) -> bool {
@@ -208,12 +214,25 @@ impl Master {
         // after the master RPC server is listening and leadership is known.
         let embedded_transfer = Self::build_embedded_transfer(&conf, &journal_system)?;
 
+        // The scanner always starts; `dir_space.enabled` decides whether a
+        // tick walks RocksDB.
+        let dir_space_manager = if conf.master.dir_space.enabled {
+            Some(Arc::new(DirSpaceManager::new(
+                fs.clone(),
+                mount_manager.clone(),
+                Arc::new(conf.master.clone()),
+            )))
+        } else {
+            None
+        };
+
         let actor = MasterActor::new(
             fs.clone(),
             journal_system.master_monitor(),
             conf.master.new_executor(),
             &replication_manager,
             quota_manager,
+            dir_space_manager.clone(),
         );
 
         // step3: Create rpc server.
@@ -229,6 +248,7 @@ impl Master {
             fault_http,
             journal_system.log_store(),
             embedded_transfer.clone(),
+            dir_space_manager.clone(),
         );
 
         let rpc_conf = conf.master_server_conf();
@@ -308,6 +328,10 @@ impl Master {
 
         // reload mount info
         self.mount_manager.restore_best_effort();
+
+        if let Err(e) = self.actor.start_dir_space_scheduler() {
+            error!("Failed to start dir-space coordinator: {}", e);
+        }
 
         // step5: Start the embedded transfer service. The metadata refresh loop
         // runs immediately; the scheduler is started by the supervisor only

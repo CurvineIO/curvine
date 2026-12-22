@@ -76,7 +76,6 @@ impl SubtreeAggregator {
         self.direct_mut(parent_id).add_file(len, replicas)
     }
 
-    #[allow(dead_code)]
     pub(super) fn account_file(&mut self, parent: i64, len: i64, replicas: u8) -> CommonResult<()> {
         if len < 0 {
             self.stats.record_anomaly(1);
