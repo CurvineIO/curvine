@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod admission;
+pub(crate) use admission::Admission;
 mod quota_manager;
 pub use quota_manager::QuotaManager;
 

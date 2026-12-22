@@ -214,17 +214,14 @@ impl Master {
         // after the master RPC server is listening and leadership is known.
         let embedded_transfer = Self::build_embedded_transfer(&conf, &journal_system)?;
 
-        // The scanner always starts; `dir_space.enabled` decides whether a
-        // tick walks RocksDB.
-        let dir_space_manager = if conf.master.dir_space.enabled {
-            Some(Arc::new(DirSpaceManager::new(
-                fs.clone(),
-                mount_manager.clone(),
-                Arc::new(conf.master.clone()),
-            )))
-        } else {
-            None
-        };
+        // Always constructed: `dir_space.enabled` gates automatic tracking,
+        // while directory quotas turn scanning on per quota root.
+        let dir_space_manager = Arc::new(DirSpaceManager::new(
+            fs.clone(),
+            mount_manager.clone(),
+            Arc::new(conf.master.clone()),
+        ));
+        quota_manager.set_dir_space_manager(&dir_space_manager);
 
         let actor = MasterActor::new(
             fs.clone(),
@@ -232,7 +229,7 @@ impl Master {
             conf.master.new_executor(),
             &replication_manager,
             quota_manager,
-            dir_space_manager.clone(),
+            Some(dir_space_manager.clone()),
         );
 
         // step3: Create rpc server.
@@ -248,7 +245,7 @@ impl Master {
             fault_http,
             journal_system.log_store(),
             embedded_transfer.clone(),
-            dir_space_manager.clone(),
+            Some(dir_space_manager.clone()),
         );
 
         let rpc_conf = conf.master_server_conf();

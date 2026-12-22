@@ -146,6 +146,36 @@ impl DirSpaceSnapshotStore {
         self.inner.read().points.clone()
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.inner.read().next_generation
+    }
+
+    // Admission runs under the namespace write lock. Probe only ancestor points.
+    pub(crate) fn quota_snapshot(&self, id: i64, path: &str) -> Option<Arc<DirSpaceSnapshot>> {
+        let inner = self.inner.read();
+        std::path::Path::new(path)
+            .ancestors()
+            .filter_map(|p| inner.points.get(p.to_str()?))
+            .chain(inner.global.iter())
+            .filter(|s| s.quotas.contains_key(&id))
+            .max_by_key(|s| s.meta.generation)
+            .cloned()
+    }
+
+    pub(crate) fn quota_snapshots(&self) -> HashMap<i64, Arc<DirSpaceSnapshot>> {
+        let inner = self.inner.read();
+        let mut latest = HashMap::new();
+        for snapshot in inner.global.iter().chain(inner.points.values()) {
+            for &id in snapshot.quotas.keys() {
+                let current = latest.entry(id).or_insert_with(|| snapshot.clone());
+                if current.meta.generation < snapshot.meta.generation {
+                    *current = snapshot.clone();
+                }
+            }
+        }
+        latest
+    }
+
     /// Resolves a query against the published snapshots.
     ///
     /// `validated_point_path` must be the normalized tracked-point path that

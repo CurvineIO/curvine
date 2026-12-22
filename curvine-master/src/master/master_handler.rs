@@ -324,7 +324,7 @@ impl MasterHandler {
             other => return err_box!("unexpected dir-space snapshot source: {:?}", other),
         };
         let meta = &result.snapshot.meta;
-        Ok(ContentSummary::from_snapshot(
+        let mut summary = ContentSummary::from_snapshot(
             agg.logical_bytes,
             agg.replicated_bytes,
             agg.file_count,
@@ -337,7 +337,9 @@ impl MasterHandler {
                 anomaly_count: meta.anomaly_count,
                 degraded: meta.degraded,
             },
-        ))
+        );
+        summary.cache_bytes = Some(agg.cache_bytes);
+        Ok(summary)
     }
 
     pub fn get_content_summary(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
@@ -369,7 +371,15 @@ impl MasterHandler {
             }
         })?;
 
-        let summary = Self::content_summary_from_dir_query(status.id, query)?;
+        let mut summary = Self::content_summary_from_dir_query(status.id, query)?;
+        if status
+            .x_attr
+            .contains_key(curvine_model::USER_QUOTA_BYTES_XATTR)
+        {
+            let (reserved, releasing) = self.fs.fs_dir.read().admission.counters(status.id);
+            summary.cache_reserved_bytes = Some(reserved);
+            summary.cache_releasing_bytes = Some(releasing);
+        }
         ctx.response(GetContentSummaryResponse {
             summary: Some(ProtoUtils::content_summary_to_pb(summary)),
         })

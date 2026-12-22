@@ -1225,15 +1225,11 @@ impl JournalLoader {
     pub fn set_attr(&self, entry: SetAttrEntry) -> CommonResult<()> {
         let mut fs_dir = self.fs_dir.write();
         let inp = InodePath::resolve(fs_dir.root_ptr(), &entry.path, &fs_dir.store)?;
-        let last_inode = match inp.get_last_inode() {
-            Some(v) => v,
-            None => {
-                warn!("SetAttr: path not found: {:?}", entry);
-                return Ok(());
-            }
-        };
-
-        fs_dir.unprotected_set_attr(last_inode, entry.opts)?;
+        if inp.get_last_inode().is_none() {
+            warn!("SetAttr: path not found: {:?}", entry);
+            return Ok(());
+        }
+        fs_dir.unprotected_set_attr(&inp, entry.opts)?;
         Ok(())
     }
 

@@ -143,7 +143,7 @@ impl DirSpaceCoordinatorTask {
         self.manager.refresh_global_age();
         let count = self.point_count.load(Ordering::Relaxed);
         self.manager.refresh_point_metrics(count);
-        if !self.manager.tracking_enabled() {
+        if !self.manager.scan_enabled() {
             return;
         }
 

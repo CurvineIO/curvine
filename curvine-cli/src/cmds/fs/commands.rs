@@ -1,13 +1,29 @@
 use clap::{Parser, Subcommand};
 use curvine_core_error::CommonResult;
 use curvine_unified_fs::UnifiedFileSystem;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use crate::cmds::fs::{
-    blocks::BlocksCommand, cat::CatCommand, chmod::ChmodCommand, chown::ChownCommand,
-    count::CountCommand, df::DfCommand, du::DuCommand, free::FreeCommand, get::GetCommand,
-    ls::LsCommand, mkdir::MkdirCommand, mv::MvCommand, put::PutCommand, rm::RmCommand,
-    stat::StatCommand, tail::TailCommand, touch::TouchCommand, trash::TrashCommand,
+    blocks::BlocksCommand,
+    cat::CatCommand,
+    chmod::ChmodCommand,
+    chown::ChownCommand,
+    count::CountCommand,
+    df::DfCommand,
+    du::DuCommand,
+    free::FreeCommand,
+    get::GetCommand,
+    ls::LsCommand,
+    mkdir::MkdirCommand,
+    mv::MvCommand,
+    put::PutCommand,
+    quota::{parse_quota, QuotaCommand},
+    rm::RmCommand,
+    stat::StatCommand,
+    tail::TailCommand,
+    touch::TouchCommand,
+    trash::TrashCommand,
 };
 use crate::cmds::transfer::OutputFormat;
 
@@ -260,6 +276,18 @@ pub enum FsSubCommand {
         dst_path: String,
     },
 
+    /// List cache limits and snapshot usage for directories, or change one limit.
+    Quota {
+        #[clap(required = true)]
+        paths: Vec<String>,
+        /// Set a positive cache limit in bytes or
+        /// 1024-based units (e.g. 100GB, 100TB, 1.5PB). Fractional bytes round down.
+        #[clap(long, value_name = "SIZE", value_parser = parse_quota, conflicts_with = "clear")]
+        set: Option<NonZeroU64>,
+        #[clap(long)]
+        clear: bool,
+    },
+
     /// chmod file or directory
     Chmod {
         #[clap(
@@ -465,6 +493,15 @@ impl FsCommand {
                     destination: dst_path.clone(),
                 };
                 mv_cmd.execute(client).await
+            }
+
+            FsSubCommand::Quota { paths, set, clear } => {
+                let quota_cmd = QuotaCommand::Quota {
+                    paths: paths.clone(),
+                    set: *set,
+                    clear: *clear,
+                };
+                quota_cmd.execute(client).await
             }
 
             FsSubCommand::Chmod {

@@ -78,6 +78,10 @@ pub enum ErrorKind {
     Decode = 39,
     CrossDevice = 40,
     NameTooLong = 41,
+    /// A worker cannot take new writes (unhealthy storage / fenced node).
+    /// Distinct from `DiskOutOfSpace`: the fix is to move, not to add capacity.
+    StorageUnavailable = 42,
+    PermissionDenied = 43,
 
     #[num_enum(default)]
     Common = 10000,
@@ -252,6 +256,12 @@ pub enum FsError {
     #[error("{0}")]
     Decode(ErrorImpl<StringError>),
 
+    #[error("{0}")]
+    StorageUnavailable(ErrorImpl<StringError>),
+
+    #[error("{0}")]
+    PermissionDenied(ErrorImpl<StringError>),
+
     // Other errors that are not defined.
     #[error("{0}")]
     Common(ErrorImpl<StringError>),
@@ -310,6 +320,10 @@ impl FsError {
     pub fn unsupported_ufs_read(path: impl AsRef<str>) -> Self {
         let msg = format!("File {} unsupported ufs read", path.as_ref());
         Self::UnsupportedUfsRead(ErrorImpl::with_source(msg.into()))
+    }
+
+    pub fn storage_unavailable(msg: impl Into<String>) -> Self {
+        Self::StorageUnavailable(ErrorImpl::with_source(msg.into().into()))
     }
 
     pub fn read_only(path: impl AsRef<str>) -> Self {
@@ -420,6 +434,13 @@ impl FsError {
         Self::NameTooLong(ErrorImpl::with_source(msg.into().into()))
     }
 
+    pub fn permission_denied(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        Self::PermissionDenied(ErrorImpl::with_source(
+            format!("permission denied: {msg}").into(),
+        ))
+    }
+
     /// Invalid operation argument (maps to POSIX EINVAL).
     pub fn invalid_argument(msg: impl Into<String>) -> Self {
         Self::InvalidArgument(ErrorImpl::with_source(msg.into().into()))
@@ -526,6 +547,8 @@ impl FsError {
             FsError::SnapshotNotReady(_) => ErrorKind::SnapshotNotReady,
             FsError::Encode(_) => ErrorKind::Encode,
             FsError::Decode(_) => ErrorKind::Decode,
+            FsError::StorageUnavailable(_) => ErrorKind::StorageUnavailable,
+            FsError::PermissionDenied(_) => ErrorKind::PermissionDenied,
             FsError::Common(_) => ErrorKind::Common,
         }
     }
@@ -679,6 +702,8 @@ impl ErrorExt for FsError {
             FsError::SnapshotNotReady(e) => FsError::SnapshotNotReady(e.ctx(ctx)),
             FsError::Encode(e) => FsError::Encode(e.ctx(ctx)),
             FsError::Decode(e) => FsError::Decode(e.ctx(ctx)),
+            FsError::StorageUnavailable(e) => FsError::StorageUnavailable(e.ctx(ctx)),
+            FsError::PermissionDenied(e) => FsError::PermissionDenied(e.ctx(ctx)),
             FsError::Common(e) => FsError::Common(e.ctx(ctx)),
         }
     }
@@ -726,6 +751,8 @@ impl ErrorExt for FsError {
             FsError::SnapshotNotReady(e) => e.encode(ErrorKind::SnapshotNotReady),
             FsError::Encode(e) => e.encode(ErrorKind::Encode),
             FsError::Decode(e) => e.encode(ErrorKind::Decode),
+            FsError::StorageUnavailable(e) => e.encode(ErrorKind::StorageUnavailable),
+            FsError::PermissionDenied(e) => e.encode(ErrorKind::PermissionDenied),
             FsError::Common(e) => e.encode(ErrorKind::Common),
         }
     }
@@ -778,6 +805,8 @@ impl ErrorExt for FsError {
             ErrorKind::SnapshotNotReady => FsError::SnapshotNotReady(de.into_string()),
             ErrorKind::Encode => FsError::Encode(de.into_string()),
             ErrorKind::Decode => FsError::Decode(de.into_string()),
+            ErrorKind::StorageUnavailable => FsError::StorageUnavailable(de.into_string()),
+            ErrorKind::PermissionDenied => FsError::PermissionDenied(de.into_string()),
             ErrorKind::Common => FsError::Common(de.into_string()),
         }
     }
