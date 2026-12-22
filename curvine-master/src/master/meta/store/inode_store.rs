@@ -17,11 +17,14 @@ use crate::master::meta::inode::ttl::TtlBucketList;
 use crate::master::meta::inode::{Inode, InodeFile, InodePath, InodePtr, InodeView, ROOT_INODE_ID};
 use crate::master::meta::store::{InodeWriteBatch, RocksInodeStore};
 use crate::master::meta::{FileSystemStats, FsDir, LockMeta};
+use crate::master::space::scan_lease::{
+    MetadataRestoreGuard, MetadataScanControl, MetadataScanLease,
+};
 use crate::master::Master;
 use crate::master::MetadataCodec;
 use curvine_core_error::{err_box, try_err, try_option, CommonResult};
 use curvine_model::{BlockLocation, CommitBlock, FileLock, FileStatus, MountInfo};
-use curvine_rocksdb::{DBConf, RocksUtils};
+use curvine_rocksdb::{DBConf, DbReadSnapshot, RocksIterator, RocksUtils};
 use curvine_runtime::common::{FileUtils, TimeSpent, Utils};
 use log::{info, warn};
 use std::collections::{HashMap, HashSet, LinkedList, VecDeque};
@@ -186,6 +189,7 @@ pub struct InodeStore {
     pub(crate) store: Arc<RocksInodeStore>,
     pub(crate) fs_stats: Arc<FileSystemStats>,
     ttl_bucket_list: Arc<TtlBucketList>,
+    scan_control: Arc<MetadataScanControl>,
 }
 
 impl InodeStore {
@@ -196,7 +200,38 @@ impl InodeStore {
             store: Arc::new(store),
             fs_stats: Arc::new(FileSystemStats::new()?),
             ttl_bucket_list,
+            scan_control: Arc::new(MetadataScanControl::new()),
         })
+    }
+
+    /// Acquire a metadata snapshot scan lease.
+    ///
+    /// The lease temporarily holds an `Arc<RocksInodeStore>` clone; scanners
+    /// must drop the lease before the store can be restored. Returns an error
+    /// while a restore is pending or in progress.
+    pub fn begin_snapshot_scan(&self) -> CommonResult<MetadataScanLease> {
+        let ticket = self.scan_control.try_acquire_lease()?;
+        Ok(MetadataScanLease::new(
+            self.scan_control.clone(),
+            self.store.clone(),
+            ticket,
+        ))
+    }
+
+    /// Begin a Raft snapshot restore.
+    ///
+    /// Cancels all active scan leases and waits (bounded by `wait_timeout`)
+    /// until they are dropped. On success the returned guard keeps new leases
+    /// out until the restore completes; on timeout the store is untouched.
+    pub fn begin_restore(
+        &self,
+        wait_timeout: std::time::Duration,
+    ) -> CommonResult<MetadataRestoreGuard> {
+        self.scan_control.begin_restore(wait_timeout)
+    }
+
+    pub fn scan_control(&self) -> &Arc<MetadataScanControl> {
+        &self.scan_control
     }
 
     pub fn get_ttl_bucket_list(&self) -> Arc<TtlBucketList> {
@@ -1408,6 +1443,18 @@ impl InodeStore {
         self.clear_rebuild_marker()
     }
 
+    /// Restore under a previously acquired restore guard (see `begin_restore`).
+    ///
+    /// The guard proves scan leases have been drained and new ones are locked
+    /// out for the whole replace window.
+    pub fn restore_with_guard<T: AsRef<str>>(
+        &mut self,
+        _guard: &MetadataRestoreGuard,
+        path: T,
+    ) -> CommonResult<()> {
+        self.restore(path)
+    }
+
     /// Discard the RocksDB contents. The caller must replay the journal
     /// afterwards; this method only resets the derived store.
     pub fn reset(&mut self) -> CommonResult<()> {
@@ -1543,6 +1590,69 @@ impl InodeStore {
 
     pub fn store(&self) -> &RocksInodeStore {
         &self.store
+    }
+}
+
+/// Typed, read-only view of one RocksDB snapshot over the inode/edge column
+/// families.
+///
+/// Created through a [`MetadataScanLease`] so the underlying store Arc stays
+/// alive for the whole scan. Exposes only the reads the dir-space scanner
+/// needs; it never exposes the writable DB. All returned iterators borrow from
+/// this wrapper and must be dropped before it.
+pub struct InodeStoreSnapshot<'a> {
+    snapshot: DbReadSnapshot<'a>,
+}
+
+impl<'a> InodeStoreSnapshot<'a> {
+    pub(crate) fn new(snapshot: DbReadSnapshot<'a>) -> Self {
+        Self { snapshot }
+    }
+
+    /// Full scan of the `inodes` column family.
+    pub fn scan_inodes(&self) -> CommonResult<RocksIterator<'_>> {
+        self.snapshot.bulk_scan(RocksInodeStore::CF_INODES)
+    }
+
+    /// Full scan of the `edges` column family.
+    pub fn scan_edges(&self) -> CommonResult<RocksIterator<'_>> {
+        self.snapshot.bulk_scan(RocksInodeStore::CF_EDGES)
+    }
+
+    /// Point read of a single inode within the snapshot.
+    pub fn get_inode(&self, id: i64) -> CommonResult<Option<InodeView>> {
+        let bytes = self
+            .snapshot
+            .get_cf(RocksInodeStore::CF_INODES, RocksUtils::i64_to_bytes(id))?;
+        match bytes {
+            None => Ok(None),
+            Some(v) => {
+                let inode: InodeView = MetadataCodec::decode(&v)?;
+                Ok(Some(inode))
+            }
+        }
+    }
+
+    /// Pinned records in request order, including missing keys.
+    #[allow(dead_code)]
+    pub(crate) fn inode_records(
+        &self,
+        keys: &[[u8; 8]],
+    ) -> CommonResult<
+        impl Iterator<Item = CommonResult<Option<curvine_rocksdb::DBPinnableSlice<'_>>>> + '_,
+    > {
+        let records = self
+            .snapshot
+            .batched_multi_get_cf(RocksInodeStore::CF_INODES, keys)?;
+        Ok(records.into_iter().map(|r| r.map_err(Into::into)))
+    }
+
+    /// Scan the child edges of one parent directory within the snapshot.
+    pub fn scan_children(&self, parent_id: i64) -> CommonResult<RocksIterator<'_>> {
+        self.snapshot.prefix_scan(
+            RocksInodeStore::CF_EDGES,
+            RocksUtils::i64_to_bytes(parent_id),
+        )
     }
 }
 
