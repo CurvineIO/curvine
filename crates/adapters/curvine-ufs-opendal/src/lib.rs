@@ -486,6 +486,7 @@ impl OpendalReader {
         let contiguous = self.last_read_end >= 0 && self.pos == self.last_read_end;
         if self.byte_stream.is_none() && !contiguous {
             let data = self.range_read().await?;
+            self.read_source.record(data.len());
             self.last_read_end = self.pos + data.len() as i64;
             return Ok(DataSlice::Bytes(data));
         }
