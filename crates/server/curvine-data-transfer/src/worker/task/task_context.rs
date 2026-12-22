@@ -132,18 +132,41 @@ impl TaskContext {
         result: TransferTaskResult,
     ) -> FsResult<()> {
         let mut lock = self.progress_lock();
+        self.ensure_progress_publishable(&lock, progress)?;
+        self.state.set_state(progress.state);
+        lock.progress = progress.clone();
+        lock.result = Some(result);
+        Ok(())
+    }
+
+    /// Record a progress snapshot that carries no result, so a terminal report
+    /// without a result still moves the retained attempt forward (#2929): a
+    /// failed final report is recovered from this context, which would
+    /// otherwise keep the stale pre-attempt state. The same freshness checks
+    /// as `publish_result` apply.
+    pub(crate) fn publish_progress(&self, progress: &WorkerTaskProgress) -> FsResult<()> {
+        let mut lock = self.progress_lock();
+        self.ensure_progress_publishable(&lock, progress)?;
+        self.state.set_state(progress.state);
+        lock.progress = progress.clone();
+        Ok(())
+    }
+
+    /// Reject a snapshot that is no longer current for this attempt: canceled
+    /// unless it reports the cancellation itself, finished with a different
+    /// terminal state, or older than what the context already holds.
+    fn ensure_progress_publishable(
+        &self,
+        lock: &MutexGuard<'_, TaskProgress>,
+        progress: &WorkerTaskProgress,
+    ) -> FsResult<()> {
         let current = self.get_state();
         if (self.is_cancel() && progress.state != WorkerTaskState::Canceled)
             || (current.is_finish() && current != progress.state)
             || progress.update_time < lock.progress.update_time
         {
-            return Err(FsError::common(
-                "cannot publish a result for stale task progress",
-            ));
+            return Err(FsError::common("cannot publish stale task progress"));
         }
-        self.state.set_state(progress.state);
-        lock.progress = progress.clone();
-        lock.result = Some(result);
         Ok(())
     }
 

@@ -119,6 +119,14 @@ meta_dir = "testing/meta"
 # affected. Enable only where the mount RPC is restricted to trusted operators.
 # s3_allow_env_credentials = false
 
+# COSN UFS mounts. `cosn.credentials.type = auto` carries no COS configuration on the mount:
+# every `fs.cosn.*` property is read from the worker's classpath core-site.xml instead. The mount
+# RPC is not authenticated, so any client that can reach the master could mount a bucket with the
+# node's own COS identity; the capability is therefore off by default. Static mounts that carry
+# their own key pair are not affected. Enable only where the mount RPC is restricted to trusted
+# operators.
+# cosn_allow_env_credentials = false
+
 # Web write APIs. The master's Web port has no authentication, so the mutating
 # web routes (POST /api/mounts, DELETE /api/mounts/:mount_id, POST /api/fs/free)
 # are off by default and answer 403 while this flag is false. Enabling this
@@ -193,7 +201,9 @@ log = { level = "info", log_dir = "logs", file_name = "master.log" }
 # max_subcompactions = 2
 # compression_type = "lz4"
 # max_bytes_for_level_base = "2GB"
-# enable_statistics = true
+# Enabling RocksDB statistics adds significant read/write overhead, so keep it
+# off unless you are diagnosing RocksDB performance.
+# enable_statistics = false
 
 # Optional standalone stateless metadata service. Disabled by default; start it
 # with `curvine-server --service mds` after enabling this flag.

@@ -19,7 +19,7 @@ use crate::worker::task::{
 use curvine_client_core::file::{CurvineFileSystem, FsReader};
 use curvine_core_error::err_box;
 use curvine_error::{FsError, FsResult};
-use curvine_fs_api::{FileSystem, FsKind, Path, Reader, Writer};
+use curvine_fs_api::{FileSystem, FsKind, Path, Reader, UfsReadSource, Writer};
 use curvine_model::transfer_failure_message;
 use curvine_model::{
     CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileStatus, SetAttrOpts,
@@ -73,6 +73,7 @@ struct CopyStream {
     commit_mode: CommitMode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommitTarget {
     RenameTemp,
     AlreadyCommitted,
@@ -482,7 +483,10 @@ impl TransferTaskRunner {
         let write_path = temp_path.clone().unwrap_or_else(|| target_path.clone());
 
         // Create reader (automatically selects filesystem based on scheme)
-        let reader = self.open_unified(&source_path).await?;
+        let mut reader = self.open_unified(&source_path).await?;
+        if !source_path.is_cv() && target_path.is_cv() {
+            reader = reader.with_ufs_source(UfsReadSource::Backfill);
+        }
 
         // Create writer (automatically selects filesystem based on scheme)
         let writer = self.create_unified(&write_path).await?;
@@ -649,18 +653,12 @@ impl TransferTaskRunner {
         overwrite: bool,
     ) -> FsResult<CommitTarget> {
         match self.fs.get_status(path).await {
-            Ok(status) if status.is_dir => err_box!(
-                "Transfer target {} is a directory; refusing to overwrite directory with file",
-                path.full_path()
+            Ok(status) => cv_commit_target(
+                path,
+                &status,
+                self.is_committed_transfer_output(&status, source_status),
+                overwrite,
             ),
-            Ok(status) if !overwrite => {
-                if self.is_committed_transfer_output(&status, source_status) {
-                    Ok(CommitTarget::AlreadyCommitted)
-                } else {
-                    Err(FsError::file_exists(path.full_path()))
-                }
-            }
-            Ok(_) => Ok(CommitTarget::RenameTemp),
             Err(FsError::FileNotFound(_)) => Ok(CommitTarget::RenameTemp),
             Err(err) => Err(err),
         }
@@ -686,10 +684,9 @@ impl TransferTaskRunner {
         overwrite: bool,
     ) -> FsResult<CommitTarget> {
         match ufs.get_status(path).await {
-            Ok(status) if status.is_dir => err_box!(
-                "Transfer target {} is a directory; refusing to overwrite directory with file",
-                path.full_path()
-            ),
+            // A typed error keeps the reported failure in the permanent
+            // target-state vocabulary, so the scheduler does not retry it.
+            Ok(status) if status.is_dir => Err(FsError::is_a_directory(path.full_path())),
             Ok(status) if !overwrite => {
                 let source_path = Path::from_str(&self.task.info.source_path)?;
                 let source_status = self.fs.get_status(&source_path).await?;
@@ -1411,7 +1408,11 @@ impl FanoutSink for CvFanoutSink {
         Box::pin(async move {
             let off = ctx.off;
             let len = ctx.len;
-            let mut reader = ctx.ufs.open(&ctx.source_path).await?;
+            let mut reader = ctx
+                .ufs
+                .open(&ctx.source_path)
+                .await?
+                .with_ufs_source(UfsReadSource::Backfill);
             reader.seek(off).await?;
             let mut writer = fs.open_for_write(&ctx.write_path, false).await?;
             writer.seek(off).await?;
@@ -1497,6 +1498,50 @@ impl FanoutSink for CvFanoutSink {
     }
 }
 
+/// The commit action for an existing Curvine target.
+///
+/// `overwrite=false` protects Curvine data: an entry that holds blocks belongs
+/// to whoever wrote them, and replacing it silently would destroy them. An
+/// entry that holds *no* Curvine blocks (`Ufs`) caches a UFS object instead;
+/// refilling it only restores the cache, so it is not an overwrite. This is
+/// what lets an incremental load repair a cache an earlier failure or eviction
+/// left empty, which otherwise fails every target with "already exists".
+///
+/// That rests on one invariant: `Ufs` means the inode holds *no* Curvine
+/// blocks. Every path that puts an inode in `Ufs` clears `blocks` in the same
+/// mutation: `InodeFile::free` and `InodeFile::invalidate_cache`
+/// (`curvine-master/src/master/meta/inode/inode_file.rs:440` and `:454`, after
+/// `StoragePolicy::{free, invalidate_cache}` at
+/// `crates/common/curvine-model/src/storage_policy.rs:124` and `:115`, each of
+/// which requires `Both`), and `InodeFile::overwrite` with `sync_ufs_meta`
+/// (same file, `:335` then `:352`). Writes start in `Cv`: `InodeFile::reopen`
+/// calls `detach_ufs` (`:276`; `storage_policy.rs:105`). An eviction path that
+/// marked a file `Ufs` while keeping its blocks would turn the `ufs_only()`
+/// branch below into a cache-clobber, so keep the two changes together.
+///
+/// `committed` says this exact task already published the entry
+/// ([`TransferTaskRunner::is_committed_transfer_output`]); it is only needed
+/// for entries that do carry blocks, since a cache-only entry is refilled
+/// either way. The legacy no-commit path creates the target directly and does
+/// not go through this decision.
+fn cv_commit_target(
+    path: &Path,
+    status: &FileStatus,
+    committed: bool,
+    overwrite: bool,
+) -> FsResult<CommitTarget> {
+    if status.is_dir {
+        return Err(FsError::is_a_directory(path.full_path()));
+    }
+    if overwrite || status.storage_policy.ufs_only() {
+        return Ok(CommitTarget::RenameTemp);
+    }
+    if committed {
+        return Ok(CommitTarget::AlreadyCommitted);
+    }
+    Err(FsError::file_exists(path.full_path()))
+}
+
 /// Commit protocol for `target_path`; see [`CommitMode`].
 fn commit_mode_for(has_transfer_report: bool, target_path: &Path) -> CommitMode {
     if !has_transfer_report {
@@ -1570,17 +1615,19 @@ fn xattr_equals(status: &FileStatus, key: &str, expected: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        commit_mode_for, rename_ufs_output, BoxFut, CommitMode, FanoutOutcome, FanoutSink,
-        SegmentContext, TransferTaskRunner, TEMP_OUTPUT_TTL_MS, TRANSFER_TEMP_XATTR,
+        commit_mode_for, cv_commit_target, rename_ufs_output, BoxFut, CommitMode, CommitTarget,
+        FanoutOutcome, FanoutSink, SegmentContext, TransferTaskRunner, TEMP_OUTPUT_TTL_MS,
+        TRANSFER_TEMP_XATTR,
     };
     use crate::common::UfsFactory;
     use crate::worker::task::{ProgressReporter, TaskContext, TaskOutcome};
     use curvine_client_core::file::CurvineFileSystem;
     use curvine_config::ClusterConf;
+    use curvine_error::{ErrorKind, FsResult};
     use curvine_fs_api::{FileSystem, Path, Reader, Writer};
     use curvine_model::{
-        MountInfo, StorageType, TransferJobInfo, TransferTaskInfo, TransferTaskReportInfo,
-        TtlAction, WorkerAddress,
+        FileStatus, MountInfo, StoragePolicy, StorageState, StorageType, TransferJobInfo,
+        TransferTaskInfo, TransferTaskReportInfo, TtlAction, WorkerAddress,
     };
     use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
     use curvine_unified_fs::UfsFileSystem;
@@ -1967,6 +2014,76 @@ mod tests {
                 }
             })
         }
+    }
+
+    fn cv_target_status(state: StorageState) -> FileStatus {
+        FileStatus {
+            storage_policy: StoragePolicy {
+                state,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn cv_target(state: StorageState, committed: bool, overwrite: bool) -> FsResult<CommitTarget> {
+        cv_commit_target(
+            &Path::from_str("/data/target").unwrap(),
+            &cv_target_status(state),
+            committed,
+            overwrite,
+        )
+    }
+
+    /// `overwrite=false` protects Curvine data, not the cache: an entry with no
+    /// Curvine blocks only caches a UFS object, so a load may refill it. An
+    /// entry written by another job still refuses, and a retried task is still
+    /// recognised as its own output.
+    #[test]
+    fn overwrite_false_refills_only_entries_without_curvine_blocks() {
+        assert_eq!(
+            cv_target(StorageState::Ufs, false, false).unwrap(),
+            CommitTarget::RenameTemp
+        );
+        for state in [StorageState::Cv, StorageState::Both] {
+            let err = cv_target(state, false, false).unwrap_err();
+            assert!(
+                matches!(err.kind(), ErrorKind::FileAlreadyExists),
+                "{state:?}: {err}"
+            );
+        }
+
+        // A replayed task recognises its own output and does not re-download.
+        for state in [StorageState::Cv, StorageState::Both] {
+            assert_eq!(
+                cv_target(state, true, false).unwrap(),
+                CommitTarget::AlreadyCommitted,
+                "{state:?}"
+            );
+        }
+        // A committed task whose blocks were lost must restore them instead of
+        // reporting the entry as done.
+        assert_eq!(
+            cv_target(StorageState::Ufs, true, false).unwrap(),
+            CommitTarget::RenameTemp
+        );
+
+        // overwrite=true replaces data, but never turns a directory into a file,
+        // and the refusal carries the typed error the retry classifier needs.
+        assert_eq!(
+            cv_target(StorageState::Both, false, true).unwrap(),
+            CommitTarget::RenameTemp
+        );
+        let dir = FileStatus {
+            is_dir: true,
+            ..cv_target_status(StorageState::Ufs)
+        };
+        let err = cv_commit_target(&Path::from_str("/data/target").unwrap(), &dir, false, true)
+            .unwrap_err();
+        assert!(
+            matches!(err.kind(), ErrorKind::IsADirectory),
+            "directory refusal must stay a typed error: {err}"
+        );
     }
 
     #[test]

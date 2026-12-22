@@ -12,6 +12,7 @@ curvine-error = { workspace = true }
 curvine-model = { workspace = true }
 curvine-proto = { workspace = true }
 curvine-io = { workspace = true }
+curvine-metrics = { workspace = true }
 curvine-core-error = { workspace = true }
 curvine-runtime = { workspace = true }
 bytes = { workspace = true }

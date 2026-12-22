@@ -176,6 +176,7 @@ impl OssHdfsReader {
 
 /// OSS-HDFS Reader implementation using JindoSDK C++ library via FFI
 pub struct OssHdfsReader {
+    pub read_source: curvine_fs_api::UfsReadSource,
     pub(crate) _owner: Arc<OssHdfsFileSystemInner>,
     pub(crate) reader_handle: Option<JindoReaderHandle>,
     pub(crate) path: Path,
@@ -306,6 +307,7 @@ impl Reader for OssHdfsReader {
         // once by the caller), causing `pos` to advance too far. This leads to incorrect read
         // positions and breaks `seek()` behavior.
 
+        self.read_source.record(buffer.len());
         Ok(DataSlice::Buffer(buffer))
     }
 

@@ -21,8 +21,8 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use curvine_error::FsError;
 use curvine_model::{
-    TransferCommand, TransferJobRecord, TransferKind, TransferState, TransferTaskCounts,
-    INTERNAL_SUBMITTERS,
+    TransferCommand, TransferJobRecord, TransferKind, TransferState, TransferTaskState,
+    WorkerAddress, INTERNAL_SUBMITTERS,
 };
 use curvine_proto::{
     ListTransferTenantsRequest, ListTransfersRequest, SubmitTransferRequest,
@@ -35,7 +35,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
-use super::service::{decode_transfer_command, job_to_proto, reject_relative_segments};
+use super::service::{
+    decode_transfer_command, job_to_proto, reject_relative_segments, TransferStatusWithWorkersPage,
+    TransferTaskFilter,
+};
 use super::{task_summary_to_proto, TransferService, TransferStore, TransferStoreBackend};
 
 const DEFAULT_JOB_PAGE_SIZE: u32 = 20;
@@ -111,6 +114,20 @@ struct ListJobsQuery {
 struct PageQuery {
     limit: Option<u32>,
     page_token: Option<String>,
+}
+
+/// Task page query: job detail and the task-list endpoint share the filters.
+#[derive(Debug, Default, Deserialize)]
+struct TaskQuery {
+    limit: Option<u32>,
+    page_token: Option<String>,
+    /// Case-insensitive substring of the source or target path.
+    path: Option<String>,
+    /// pending, running, completed, failed, canceled or stale.
+    state: Option<String>,
+    /// Worker id, session id, hostname or `ip:port`. A numeric value addresses
+    /// one worker id exactly.
+    worker: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -233,6 +250,25 @@ struct JobDto {
 }
 
 #[derive(Debug, Serialize)]
+struct WorkerAddressDto {
+    worker_id: u32,
+    hostname: String,
+    ip_addr: String,
+    rpc_port: u32,
+}
+
+impl From<&WorkerAddress> for WorkerAddressDto {
+    fn from(address: &WorkerAddress) -> Self {
+        Self {
+            worker_id: address.worker_id,
+            hostname: address.hostname.clone(),
+            ip_addr: address.ip_addr.clone(),
+            rpc_port: address.rpc_port,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 struct TaskDto {
     task_id: String,
     attempt_id: u64,
@@ -240,6 +276,10 @@ struct TaskDto {
     target_path: String,
     worker_id: u32,
     worker_session_id: String,
+    /// Resolved from the cluster snapshot; `None` once the worker is no longer
+    /// live. A session mismatch falls back to the worker id, which survives
+    /// worker restarts.
+    worker_address: Option<WorkerAddressDto>,
     state: String,
     progress: ProgressDto,
     retry_count: u32,
@@ -289,6 +329,8 @@ struct JobDetailResponse {
     job: JobDto,
     task_summary: TaskSummaryDto,
     tasks: Vec<TaskDto>,
+    /// Distinct workers on this job's tasks, for the worker filter options.
+    task_workers: Vec<WorkerAddressDto>,
     next_page_token: Option<String>,
 }
 
@@ -657,7 +699,7 @@ async fn list_jobs(
 async fn get_job(
     State(state): State<RestState>,
     Path(job_id): Path<String>,
-    Query(query): Query<PageQuery>,
+    Query(query): Query<TaskQuery>,
 ) -> ApiResult<Json<JobDetailResponse>> {
     let service = state.service.clone();
     on_blocking_pool(move || collect_job(&service, &job_id, &query).map(Json)).await
@@ -666,7 +708,7 @@ async fn get_job(
 async fn list_tasks(
     State(state): State<RestState>,
     Path(job_id): Path<String>,
-    Query(query): Query<PageQuery>,
+    Query(query): Query<TaskQuery>,
 ) -> ApiResult<Json<TasksResponse>> {
     let service = state.service.clone();
     on_blocking_pool(move || collect_tasks(&service, &job_id, &query).map(Json)).await
@@ -821,13 +863,14 @@ fn collect_jobs<S: TransferStore>(
 fn collect_job<S: TransferStore>(
     service: &TransferService<S>,
     job_id: &str,
-    query: &PageQuery,
+    query: &TaskQuery,
 ) -> ApiResult<JobDetailResponse> {
-    let (job, counts, tasks, next_page_token) = transfer_status(service, job_id, query)?;
+    let (job, counts, tasks, next_page_token, workers) = transfer_status(service, job_id, query)?;
     Ok(JobDetailResponse {
         job: job_dto(&job_to_proto(job)),
         task_summary: summary_dto(&task_summary_to_proto(counts)),
-        tasks: tasks.iter().map(task_dto).collect(),
+        tasks: tasks.iter().map(|task| task_dto(task, service)).collect(),
+        task_workers: workers.iter().map(WorkerAddressDto::from).collect(),
         next_page_token,
     })
 }
@@ -835,11 +878,11 @@ fn collect_job<S: TransferStore>(
 fn collect_tasks<S: TransferStore>(
     service: &TransferService<S>,
     job_id: &str,
-    query: &PageQuery,
+    query: &TaskQuery,
 ) -> ApiResult<TasksResponse> {
-    let (_, _, tasks, next_page_token) = transfer_status(service, job_id, query)?;
+    let (_, _, tasks, next_page_token, _) = transfer_status(service, job_id, query)?;
     Ok(TasksResponse {
-        tasks: tasks.iter().map(task_dto).collect(),
+        tasks: tasks.iter().map(|task| task_dto(task, service)).collect(),
         next_page_token,
     })
 }
@@ -910,21 +953,48 @@ fn collect_retry<S: TransferStore>(
 fn transfer_status<S: TransferStore>(
     service: &TransferService<S>,
     job_id: &str,
-    query: &PageQuery,
-) -> ApiResult<(
-    TransferJobRecord,
-    TransferTaskCounts,
-    Vec<TransferTaskStatusProto>,
-    Option<String>,
-)> {
+    query: &TaskQuery,
+) -> ApiResult<TransferStatusWithWorkersPage> {
     validate_page_token(query.page_token.as_deref())?;
     let page_size = query
         .limit
         .unwrap_or(DEFAULT_TASK_PAGE_SIZE)
         .clamp(1, MAX_TASK_PAGE_SIZE);
+    let filter = TransferTaskFilter {
+        path: non_empty(query.path.as_deref()),
+        state: query.state.as_deref().map(parse_task_state).transpose()?,
+        worker: non_empty(query.worker.as_deref()),
+    };
     service
-        .get_transfer_status(job_id, Some(page_size), query.page_token.clone())
+        .get_transfer_status_with_workers(
+            job_id,
+            Some(page_size),
+            query.page_token.clone(),
+            &filter,
+        )
         .map_err(ApiError::from_fs)
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn parse_task_state(value: &str) -> ApiResult<TransferTaskState> {
+    match value.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "pending" => Ok(TransferTaskState::Pending),
+        "running" => Ok(TransferTaskState::Running),
+        "completed" => Ok(TransferTaskState::Completed),
+        "failed" => Ok(TransferTaskState::Failed),
+        "canceled" => Ok(TransferTaskState::Canceled),
+        "stale" => Ok(TransferTaskState::Stale),
+        other => Err(ApiError::bad_request(format!(
+            "invalid task state '{other}': expected one of pending, running, completed, \
+             failed, canceled, stale"
+        ))),
+    }
 }
 
 fn parse_kind(value: &str) -> ApiResult<i32> {
@@ -1003,7 +1073,13 @@ fn job_dto(job: &TransferJobStatusProto) -> JobDto {
     }
 }
 
-fn task_dto(task: &TransferTaskStatusProto) -> TaskDto {
+fn task_dto<S: TransferStore>(
+    task: &TransferTaskStatusProto,
+    service: &TransferService<S>,
+) -> TaskDto {
+    let worker_address = service
+        .worker_address(task.worker_id, &task.worker_session_id)
+        .map(|address| WorkerAddressDto::from(&address));
     TaskDto {
         task_id: task.task_id.clone(),
         attempt_id: task.attempt_id,
@@ -1011,6 +1087,7 @@ fn task_dto(task: &TransferTaskStatusProto) -> TaskDto {
         target_path: task.target_path.clone(),
         worker_id: task.worker_id,
         worker_session_id: task.worker_session_id.clone(),
+        worker_address,
         state: task_state_name(task.state),
         progress: progress_dto(&task.progress),
         retry_count: task.retry_count,
@@ -1360,7 +1437,7 @@ mod tests {
     #[test]
     fn job_detail_unknown_job_returns_not_found() {
         let (_store, service) = test_service();
-        let err = collect_job(&service, "missing-job", &PageQuery::default()).unwrap_err();
+        let err = collect_job(&service, "missing-job", &TaskQuery::default()).unwrap_err();
         assert_eq!(err.status, StatusCode::NOT_FOUND);
     }
 
@@ -1369,14 +1446,15 @@ mod tests {
         let (_store, service) = test_service();
         let job = submit_load(&service, "detail");
 
-        let detail = collect_job(&service, &job, &PageQuery::default()).unwrap();
+        let detail = collect_job(&service, &job, &TaskQuery::default()).unwrap();
         assert_eq!(detail.job.job_id, job);
         assert_eq!(detail.job.state, "pending");
         assert!(detail.tasks.is_empty());
+        assert!(detail.task_workers.is_empty());
         assert!(detail.next_page_token.is_none());
         assert_eq!(detail.task_summary.pending, 0);
 
-        let tasks = collect_tasks(&service, &job, &PageQuery::default()).unwrap();
+        let tasks = collect_tasks(&service, &job, &TaskQuery::default()).unwrap();
         assert!(tasks.tasks.is_empty());
     }
 

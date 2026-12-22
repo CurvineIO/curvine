@@ -417,6 +417,17 @@ fn read_on_stalled_get_times_out() {
         assert_bounded_timeout(start, err);
     });
     assert_stalled_at(&stalled, "GET");
+    let output = curvine_metrics::Metrics::text_output().unwrap();
+    for sample in [
+        r#"ufs_requests_total{operation="get",status="cancelled"} "#,
+        r#"ufs_request_duration_seconds_count{operation="get"} "#,
+    ] {
+        let count = output
+            .lines()
+            .find_map(|line| line.strip_prefix(sample))
+            .unwrap();
+        assert!(count.parse::<u64>().unwrap() > 0, "{sample}");
+    }
 }
 
 /// `write_chunk` itself is bounded. The first 8 MiB chunk only fills opendal's

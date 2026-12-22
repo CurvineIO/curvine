@@ -20,6 +20,13 @@ export type TransferState =
 export interface TransferProgress {
   loaded_size: number
   total_size: number
+  /** Files planned for transfer, excluding skipped ones. */
+  total_files: number
+  /** Planned files that have completed. */
+  loaded_files: number
+  /** Files the plan skipped: already cached (load) or left alone (resync). */
+  skipped_files: number
+  skipped_size: number
   update_time: number
   message: string
 }
@@ -42,6 +49,13 @@ export interface TransferJob {
   cv_metadata_epoch: number | null
 }
 
+export interface TransferWorkerAddress {
+  worker_id: number
+  hostname: string
+  ip_addr: string
+  rpc_port: number
+}
+
 export interface TransferTask {
   task_id: string
   attempt_id: number
@@ -49,6 +63,8 @@ export interface TransferTask {
   target_path: string
   worker_id: number
   worker_session_id: string
+  /** Resolved from the cluster snapshot; null once the worker is not live. */
+  worker_address: TransferWorkerAddress | null
   state: string
   progress: TransferProgress
   retry_count: number
@@ -74,6 +90,8 @@ export interface TransferJobDetailResponse {
   job: TransferJob
   task_summary: TransferTaskSummary
   tasks: TransferTask[]
+  /** Distinct workers on this job's tasks, for the worker filter options. */
+  task_workers: TransferWorkerAddress[]
   next_page_token: string | null
 }
 

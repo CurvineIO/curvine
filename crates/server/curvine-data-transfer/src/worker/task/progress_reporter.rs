@@ -112,6 +112,14 @@ impl ProgressReporter {
                 }
             }
             self.task.publish_result(&progress, result.clone())?;
+        } else if progress.state.is_finish() {
+            // A terminal report without a result must still move the retained
+            // attempt forward: a failed final report is recovered from the
+            // retained context, which would otherwise stay at the stale
+            // pre-attempt state (#2929). Intermediate progress reports keep
+            // the context untouched; the runner's own update_progress already
+            // records them.
+            self.task.publish_progress(&progress)?;
         }
         let client = self.client.as_ref().ok_or_else(|| {
             FsError::common(format!(
