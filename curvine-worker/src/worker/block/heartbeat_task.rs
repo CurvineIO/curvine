@@ -325,13 +325,18 @@ impl LoopTask for HeartbeatTask {
                 return Ok(());
             }
         };
-        let res =
-            self.client
-                .heartbeat_snapshot(HeartbeatStatus::Running, info, Some(sequence), token);
+        let res = self.client.heartbeat_snapshot(
+            HeartbeatStatus::Running,
+            info,
+            Some(sequence),
+            token,
+            self.store.samples.drain(),
+        );
         proof.observe(&res);
         drop(proof);
         match res {
             Ok(v) => {
+                self.store.samples.subscribe(v.read_sample_term);
                 let cmds = ProtoUtils::worker_cmd_from_pb(v.cmds);
                 Self::delete_block_task(
                     self.executor.clone(),

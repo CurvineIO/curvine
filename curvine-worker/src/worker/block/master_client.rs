@@ -156,7 +156,7 @@ impl MasterClient {
         status: HeartbeatStatus,
         storages: Vec<StorageInfo>,
     ) -> CommonResult<WorkerHeartbeatResponse> {
-        self.heartbeat_snapshot(status, storages, None, None)
+        self.heartbeat_snapshot(status, storages, None, None, (None, Vec::new()))
     }
 
     pub(crate) fn heartbeat_snapshot(
@@ -165,12 +165,15 @@ impl MasterClient {
         storages: Vec<StorageInfo>,
         capacity_snapshot_seq: Option<u64>,
         cache_reservation_fence_ack: Option<String>,
+        (read_sample_term, recent_reads): (Option<u64>, Vec<u64>),
     ) -> CommonResult<WorkerHeartbeatResponse> {
         let transfer_capabilities = &self.transfer_capabilities;
         let mut req = WorkerHeartbeatRequest {
             status: status.into(),
             capacity_snapshot_seq,
             cache_reservation_fence_ack,
+            read_sample_term,
+            recent_reads,
             cluster_id: self.cluster_id.clone(),
             worker_id: self.worker_id,
             address: ProtoUtils::worker_address_to_pb(&self.worker_addr),

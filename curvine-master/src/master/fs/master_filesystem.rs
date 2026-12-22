@@ -76,6 +76,17 @@ pub enum DeleteMode {
     Mounted,
 }
 
+pub(crate) struct QuotaFileSnapshot {
+    pub path: String,
+    id: i64,
+    pub len: i64,
+    mtime: i64,
+    last_block_id: i64,
+    pub state: StorageState,
+    pub ufs_mtime: i64,
+    pub quiescent: bool,
+}
+
 pub struct CvMetadataSnapshotEntry {
     pub status: FileStatus,
     pub blocks: Option<FileBlocks>,
@@ -1062,6 +1073,145 @@ impl MasterFilesystem {
         });
 
         Ok(free_res)
+    }
+
+    pub(crate) fn quota_file_snapshot(&self, inode_id: i64) -> FsResult<Option<QuotaFileSnapshot>> {
+        let fs_dir = self.fs_dir.read();
+        let path = match fs_dir.get_inode_path(inode_id) {
+            Ok(path) => path,
+            Err(FsError::FileNotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let inp = self.resolve_path(&fs_dir, &path)?;
+        let Some(inode) = inp.get_last_inode() else {
+            return Ok(None);
+        };
+        let InodeView::File(file) = inode.as_ref() else {
+            return Ok(None);
+        };
+        if file.id != inode_id {
+            return Ok(None);
+        }
+        Ok(Some(QuotaFileSnapshot {
+            path,
+            id: file.id,
+            len: file.len,
+            mtime: file.mtime,
+            last_block_id: file.blocks.last().map(|b| b.id).unwrap_or(0),
+            state: file.storage_policy.state,
+            ufs_mtime: file.storage_policy.ufs_mtime,
+            quiescent: file.is_complete() && !file.is_writing(),
+        }))
+    }
+
+    /// Re-resolve the verified version and its quota owner in the same write
+    /// critical section as the invalidation. No UFS call under this lock.
+    pub(crate) fn release_quota_cache(
+        &self,
+        expected: &QuotaFileSnapshot,
+        mount: &MountInfo,
+        term: u64,
+        in_scope: impl FnOnce(&InodePath) -> bool,
+    ) -> FsResult<i64> {
+        let mut dir = self.fs_dir.write();
+        if self.master_monitor.serving_term() != Some(term)
+            || trash::is_trash_path(&expected.path)
+            || self
+                .mount_table
+                .covering_mount(&curvine_fs_api::Path::from_str(&expected.path)?)?
+                .as_ref()
+                != Some(mount)
+        {
+            return Ok(0);
+        }
+        let path = self.resolve_path(&dir, &expected.path)?;
+        if !path.is_full() || path.canonical_path() != expected.path || !in_scope(&path) {
+            return Ok(0);
+        }
+        let Some(inode) = path.get_last_inode() else {
+            return Ok(0);
+        };
+        let InodeView::File(file) = inode.as_ref() else {
+            return Ok(0);
+        };
+        if !file.is_last_link()
+            || file.is_writing()
+            || !file.is_complete()
+            || !file.storage_policy.both_exists()
+            || inode.is_link()
+            || file.id != expected.id
+            || file.len != expected.len
+            || file.mtime != expected.mtime
+            || file.blocks.last().map(|b| b.id).unwrap_or(0) != expected.last_block_id
+            || file.storage_policy.state != expected.state
+            || file.storage_policy.ufs_mtime != expected.ufs_mtime
+        {
+            return Ok(0);
+        }
+        let blocks = file.get_release_locs(&dir.store)?;
+        let bytes = file.get_locs_bytes(&blocks);
+        let mut updated = file.clone();
+        if bytes <= 0 || !updated.invalidate_cache() {
+            return Ok(0);
+        }
+        dir.commit_cache_invalidations(vec![InodeView::File(updated)])?;
+        self.invalidate_cache_completion(file);
+        let mut wm = self.worker_manager.write();
+        let deleted = DeleteResult {
+            blocks,
+            ..Default::default()
+        };
+        wm.remove_blocks(&deleted);
+        let charge = dir.admission.release_charge(&path);
+        for block in &file.blocks {
+            for loc in &deleted.blocks[&block.id] {
+                wm.block_map
+                    .charge_quota_delete(loc.worker_id, block.id, charge(block.len));
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Legacy cluster delete mode may stage only this expired, unshared file.
+    /// Return None for a live candidate and zero for a stale or trashed id.
+    pub(crate) fn stage_expired_quota_file(&self, id: i64, term: u64) -> FsResult<Option<i64>> {
+        let mut dir = self.fs_dir.write();
+        if self.master_monitor.serving_term() != Some(term) {
+            return Ok(None);
+        }
+        let path = match dir.get_inode_path(id) {
+            Ok(p) if !trash::is_trash_path(&p) => p,
+            Ok(_) | Err(FsError::FileNotFound(_)) => return Ok(Some(0)),
+            Err(err) => return Err(err),
+        };
+        let Some(inode) = self.resolve_path(&dir, &path)?.task_last() else {
+            return Ok(Some(0));
+        };
+        let InodeView::File(file) = inode.as_ref() else {
+            return Ok(None);
+        };
+        if file.id != id
+            || !file.is_last_link()
+            || file.is_writing()
+            || file.storage_policy.ttl_action != TtlAction::Delete
+            || !inode.is_expired()?
+        {
+            return Ok(None);
+        }
+        let has_temp_marker = inode
+            .x_attr()
+            .is_ok_and(|attrs| attrs.contains_key(TRANSFER_TEMP_XATTR));
+        if crate::master::meta::inode::ttl::should_keep_published_temp(
+            TtlAction::Delete,
+            &path,
+            has_temp_marker,
+        ) {
+            log::debug!("skip quota delete for published transfer output {}", path);
+            return Ok(None);
+        }
+        let planned = file.len.max(0);
+        let (result, _) = self.delete_locked(&mut dir, &path, false, DeleteMode::AsyncPurge)?;
+        Ok(result.purge_pending.then_some(planned))
     }
 
     pub fn rename<T: AsRef<str>>(&self, src: T, dst: T, flags: RenameFlags) -> FsResult<bool> {

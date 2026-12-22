@@ -1002,7 +1002,7 @@ impl JournalLoader {
 
     fn cache_invalidation(&self, entry: CacheInvalidationEntry) -> CommonResult<()> {
         let fs_dir = self.fs_dir.write();
-        fs_dir.store.apply_cache_invalidations(entry.inodes)
+        fs_dir.store.apply_cache_invalidations(&entry.inodes)
     }
 
     fn mkdir(&self, entry: MkdirEntry) -> CommonResult<()> {

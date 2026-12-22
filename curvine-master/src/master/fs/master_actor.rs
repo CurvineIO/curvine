@@ -15,9 +15,9 @@
 use crate::master::fs::heartbeat_checker::HeartbeatChecker;
 use crate::master::fs::master_filesystem::MasterFilesystem;
 use crate::master::fs::{FsDirWatchdog, PendingTrashPurger, SessionReaper, TrashExpunger};
+use crate::master::meta::inode::ttl::InodeTtlManager;
 use crate::master::meta::inode::ttl::TtlHeartbeatChecker;
 use crate::master::meta::inode::ttl::TtlHeartbeatConfig;
-use crate::master::meta::inode::ttl::{InodeTtlExecutor, InodeTtlManager};
 use crate::master::quota::QuotaManager;
 use crate::master::replication::master_replication_manager::MasterReplicationManager;
 use crate::master::space::{DirSpaceCoordinatorTask, DirSpaceManager, COORDINATOR_TICK_MS};
@@ -163,10 +163,6 @@ impl MasterActor {
         let ttl_manager_arc = Arc::new(ttl_manager);
 
         self.start_ttl_heartbeat_checker(ttl_manager_arc)?;
-
-        let ttl_executor = InodeTtlExecutor::with_managers(self.fs.clone());
-        self.quota_manager.set_ttl_executor(ttl_executor);
-        info!("QuotaManager TTL executor initialized.");
 
         info!("Inode ttl scheduler started successfully.");
         Ok(())

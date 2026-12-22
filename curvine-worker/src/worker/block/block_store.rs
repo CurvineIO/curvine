@@ -25,6 +25,7 @@ use curvine_model::{ExtendedBlock, StorageInfo, StorageType};
 use dashmap::{DashMap, DashSet};
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -113,8 +114,57 @@ fn requires_sidecar(verify: ChecksumVerify, meta: &BlockMeta) -> bool {
     verify == ChecksumVerify::RequireSidecar && meta.storage_type() != StorageType::SpdkDisk
 }
 
+/// One slot per hash prefix. Concurrent reads may overwrite a hint, never block.
+pub(crate) struct ReadSamples {
+    term: AtomicU64,
+    slots: [AtomicU64; curvine_model::MAX_READ_SAMPLES],
+}
+
+impl ReadSamples {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            term: AtomicU64::new(0),
+            slots: [const { AtomicU64::new(0) }; curvine_model::MAX_READ_SAMPLES],
+        })
+    }
+
+    pub fn subscribe(&self, term: Option<u64>) {
+        // A transient master read-lock miss returns None; keep the last term
+        // instead of discarding in-flight samples or pausing collection.
+        let Some(next) = term else { return };
+        if self.term.swap(next, Ordering::Relaxed) != next {
+            for slot in &self.slots {
+                slot.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn record(&self, block: i64) {
+        if self.term.load(Ordering::Relaxed) != 0 {
+            let hash = (block as u64).wrapping_mul(0x9e3779b97f4a7c15);
+            let i = hash >> (64 - curvine_model::MAX_READ_SAMPLES.ilog2());
+            self.slots[i as usize].store(block as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn drain(&self) -> (Option<u64>, Vec<u64>) {
+        let term = self.term.load(Ordering::Relaxed);
+        if term == 0 {
+            return (None, Vec::new());
+        }
+        let blocks = self
+            .slots
+            .iter()
+            .map(|s| s.swap(0, Ordering::Relaxed))
+            .filter(|&id| id != 0)
+            .collect();
+        (Some(term), blocks)
+    }
+}
+
 #[derive(Clone)]
 pub struct BlockStore {
+    pub(crate) samples: Arc<ReadSamples>,
     state: Arc<RwLock<BlockDataset>>,
     block_locks: Arc<Vec<Mutex<()>>>,
     uses: Arc<Vec<Mutex<HashMap<i64, BlockUse>>>>,
@@ -145,6 +195,7 @@ impl BlockStore {
     pub fn new(cluster_id: &str, conf: &ClusterConf) -> CommonResult<Self> {
         let dataset = BlockDataset::from_conf(cluster_id, conf)?;
         let block_store = BlockStore {
+            samples: ReadSamples::new(),
             state: Arc::new(RwLock::new(dataset)),
             uses: Arc::new(
                 (0..BLOCK_LOCK_STRIPES)
@@ -171,6 +222,7 @@ impl BlockStore {
     #[cfg(test)]
     pub fn from_dataset_for_test(dataset: BlockDataset) -> Self {
         BlockStore {
+            samples: ReadSamples::new(),
             state: Arc::new(RwLock::new(dataset)),
             uses: Arc::new(
                 (0..BLOCK_LOCK_STRIPES)

@@ -13,8 +13,18 @@
 // limitations under the License.
 
 mod admission;
-pub(crate) use admission::Admission;
+pub(crate) use admission::{Admission, ReleaseCharge};
+mod clock;
+pub(crate) use clock::Clock;
 mod quota_manager;
 pub use quota_manager::QuotaManager;
 
 pub mod eviction;
+
+impl Clock {
+    pub(crate) fn observe_blocks(&self, blocks: &[u64]) {
+        for &block in blocks.iter().take(curvine_model::MAX_READ_SAMPLES) {
+            self.touch(crate::master::meta::InodeId::get_id(block as i64));
+        }
+    }
+}

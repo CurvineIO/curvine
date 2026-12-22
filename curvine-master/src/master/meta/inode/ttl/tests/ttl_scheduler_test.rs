@@ -688,7 +688,7 @@ fn cache_invalidation_detaches_ufs_free_file_from_ttl_index() {
         assert!(del_file.invalidate_cache());
         fs_dir
             .store
-            .apply_cache_invalidations(vec![free_inode, del_inode])
+            .apply_cache_invalidations(&[free_inode, del_inode])
             .unwrap();
     }
 
