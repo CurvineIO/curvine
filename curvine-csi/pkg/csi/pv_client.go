@@ -52,6 +52,8 @@ func NewPVClient() (*PVClient, error) {
 		}
 	}
 
+	applyK8sRequestTimeout(config)
+
 	clientset, err := kubernetes.NewForConfig(config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create k8s clientset: %v", err)

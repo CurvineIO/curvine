@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 )
@@ -38,6 +39,34 @@ func TestApplyK8sRequestTimeout(t *testing.T) {
 	applyK8sRequestTimeout(explicit)
 	if explicit.Timeout != 5*time.Second {
 		t.Fatalf("explicit Timeout = %v, want 5s preserved", explicit.Timeout)
+	}
+}
+
+func TestSplitK8sConfigsKeepsWatchUnbounded(t *testing.T) {
+	request, watch := splitK8sConfigs(&rest.Config{})
+	if request.Timeout != defaultK8sRequestTimeout {
+		t.Fatalf("request Timeout = %v, want %v", request.Timeout, defaultK8sRequestTimeout)
+	}
+	if watch.Timeout != 0 {
+		t.Fatalf("watch Timeout = %v, want 0", watch.Timeout)
+	}
+
+	explicitRequest, explicitWatch := splitK8sConfigs(&rest.Config{Timeout: 5 * time.Second})
+	if explicitRequest.Timeout != 5*time.Second || explicitWatch.Timeout != 5*time.Second {
+		t.Fatalf("explicit Timeouts = (%v, %v), want 5s preserved", explicitRequest.Timeout, explicitWatch.Timeout)
+	}
+}
+
+func TestK8sClientWatchClientFallsBackToClientset(t *testing.T) {
+	request := fake.NewSimpleClientset()
+	watch := fake.NewSimpleClientset()
+	client := &K8sClient{clientset: request}
+	if client.watchClient() != request {
+		t.Fatal("watchClient did not fall back to clientset")
+	}
+	client.watchClientset = watch
+	if client.watchClient() != watch {
+		t.Fatal("watchClient did not use watchClientset")
 	}
 }
 

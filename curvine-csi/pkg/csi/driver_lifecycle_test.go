@@ -224,6 +224,16 @@ func TestNodeInitializationUsesBoundedContext(t *testing.T) {
 	}
 }
 
+type stoppableNodeServer struct {
+	NodeServer
+	stopCh   chan struct{}
+	stopOnce sync.Once
+}
+
+func (s *stoppableNodeServer) Stop() {
+	s.stopOnce.Do(func() { close(s.stopCh) })
+}
+
 func TestNodeInitializationTimeoutIsRetryable(t *testing.T) {
 	t.Setenv("MOUNT_MODE", mountModeEmbedded)
 	d := NewDriver("unix:///tmp/curvine-lifecycle-init-timeout.sock", "node-init-timeout")
@@ -231,11 +241,16 @@ func TestNodeInitializationTimeoutIsRetryable(t *testing.T) {
 
 	var attempts atomic.Int32
 	release := make(chan struct{})
+	lateStop := make(chan struct{})
+	lateServer := &stoppableNodeServer{
+		NodeServer: &nodeService{nodeID: "node-init-timeout"},
+		stopCh:     lateStop,
+	}
 	d.nodeFactory = func(ctx context.Context, nodeID string) (NodeServer, error) {
 		if attempts.Add(1) == 1 {
 			// Ignore ctx to simulate an API call that is slow to honour cancellation.
 			<-release
-			return &nodeService{nodeID: nodeID}, nil
+			return lateServer, nil
 		}
 		return &nodeService{nodeID: nodeID}, nil
 	}
@@ -249,6 +264,11 @@ func TestNodeInitializationTimeoutIsRetryable(t *testing.T) {
 		t.Fatalf("timed-out initialization took %v, want promptly after 50ms timeout", elapsed)
 	}
 	close(release)
+	select {
+	case <-lateStop:
+	case <-time.After(time.Second):
+		t.Fatal("late node server was not stopped after initialization timeout")
+	}
 
 	info, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{})
 	if err != nil || info == nil || info.NodeId != "node-init-timeout" {

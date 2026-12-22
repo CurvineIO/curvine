@@ -254,6 +254,13 @@ func (d *Driver) runNodeInit(baseCtx context.Context, call *nodeInitCall, factor
 		}
 	case <-initCtx.Done():
 		err = status.Errorf(codes.Unavailable, "failed to initialize node service: %v", initCtx.Err())
+		go func() {
+			res := <-resultCh
+			if stopper, ok := res.server.(interface{ Stop() }); ok {
+				klog.Warningf("Stopping node service that finished after initialization timed out")
+				stopper.Stop()
+			}
+		}()
 	}
 
 	d.nodeMu.Lock()

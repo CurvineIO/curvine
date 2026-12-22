@@ -467,7 +467,7 @@ func (n *nodeServiceStandalone) startPVWatcher(ctx context.Context) error {
 	// Create informer factory with field selector to only watch PVs on this node
 	// Note: We can't filter by node in PV list, so we filter in the event handler
 	informerFactory := informers.NewSharedInformerFactoryWithOptions(
-		n.k8sClient.clientset,
+		n.k8sClient.watchClient(),
 		30*time.Second, // Resync period
 	)
 
