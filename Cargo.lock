@@ -2176,6 +2176,7 @@ dependencies = [
  "curvine-proto",
  "curvine-raft",
  "curvine-rocksdb",
+ "curvine-rpc",
  "curvine-runtime",
  "curvine-sys",
  "curvine-transfer-client",

@@ -716,4 +716,126 @@ mod tests {
         assert_eq!(format_content_summary_source(&summary), "GLOBAL");
         assert_eq!(summary.snapshot.as_ref().unwrap().generation, 9);
     }
+
+    #[test]
+    fn live_walk_finishes_on_deep_and_wide_directory_trees() {
+        use bytes::BytesMut;
+        use curvine_config::ClusterConf;
+        use curvine_fs_api::RpcCode;
+        use curvine_model::{FileStatus, ProtoUtils};
+        use curvine_net::net::{ConnState, NetUtils};
+        use curvine_proto::{
+            FileStatusProto, GetFileStatusRequest, GetFileStatusResponse,
+            GetFilesystemInfoResponse, ListStatusRequest, ListStatusResponse,
+        };
+        use curvine_rpc::handler::{HandlerService, MessageHandler};
+        use curvine_rpc::message::Message;
+        use curvine_rpc::server::{RpcServer, ServerConf};
+        use curvine_runtime::runtime::AsyncRuntime;
+        use curvine_unified_fs::UnifiedFileSystem;
+        use prost::Message as ProstMessage;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct WalkService;
+        struct WalkHandler;
+
+        impl HandlerService for WalkService {
+            type Item = WalkHandler;
+            fn get_message_handler(&self, _: Option<ConnState>) -> WalkHandler {
+                WalkHandler
+            }
+        }
+
+        fn status(path: &str) -> FileStatusProto {
+            let name = path
+                .rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty())
+                .unwrap_or("/");
+            let id = path.bytes().fold(1i64, |acc, b| acc * 31 + i64::from(b));
+            ProtoUtils::file_status_to_pb(FileStatus {
+                path: path.to_string(),
+                ..FileStatus::with_name(id, name.to_string(), true)
+            })
+        }
+
+        fn children(path: &str) -> Vec<String> {
+            if path == "/" {
+                let mut out = vec!["/deep".to_string()];
+                out.extend((0..20).map(|i| format!("/s{i}")));
+                out
+            } else if path == "/deep" {
+                vec!["/deep/1".to_string()]
+            } else if let Some(depth) = path
+                .strip_prefix("/deep/")
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                if depth < 20 {
+                    vec![format!("/deep/{}", depth + 1)]
+                } else {
+                    vec![]
+                }
+            } else if let Some(i) = path.strip_prefix("/s").and_then(|s| s.parse::<u32>().ok()) {
+                vec![format!("/s{i}/d")]
+            } else {
+                vec![]
+            }
+        }
+
+        impl MessageHandler for WalkHandler {
+            type Error = FsError;
+            fn handle(&self, msg: &Message) -> FsResult<Message> {
+                let header = match RpcCode::from(msg.code()) {
+                    RpcCode::FileStatus => {
+                        let req: GetFileStatusRequest = msg.parse_header()?;
+                        GetFileStatusResponse {
+                            status: status(&req.path),
+                        }
+                        .encode_to_vec()
+                    }
+                    RpcCode::ListStatus => {
+                        let req: ListStatusRequest = msg.parse_header()?;
+                        ListStatusResponse {
+                            statuses: children(&req.path).iter().map(|p| status(p)).collect(),
+                        }
+                        .encode_to_vec()
+                    }
+                    RpcCode::GetFilesystemInfo => {
+                        GetFilesystemInfoResponse::default().encode_to_vec()
+                    }
+                    _ => return Ok(msg.error_ext(&FsError::unsupported("mock"))),
+                };
+                Ok(msg.success_with_header(BytesMut::from(header.as_slice())))
+            }
+        }
+
+        let port = NetUtils::hold_available_port();
+        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+        server_conf.io_threads = 1;
+        server_conf.worker_threads = 1;
+        let mut server = RpcServer::new(server_conf, WalkService).start();
+        let mut conf = ClusterConf::default();
+        conf.client.enable_unified_fs = false;
+        conf.master.hostname = "127.0.0.1".to_string();
+        conf.master.rpc_port = port;
+        let art = Arc::new(AsyncRuntime::single());
+        let client = UnifiedFileSystem::with_rt(conf, art).unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            server.wait_startup().await.unwrap();
+            let summary = tokio::time::timeout(
+                Duration::from_secs(10),
+                super::calculate_content_summary_live(&client, &Path::from_str("/").unwrap()),
+            )
+            .await
+            .expect("live walk deadlocked")
+            .unwrap();
+            assert_eq!(summary.directory_count, 62);
+        });
+    }
 }
