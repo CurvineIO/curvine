@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Run standalone with rustc --test -O to isolate RSS from RocksDB and the runtime.
-#[path = "../clock.rs"]
-mod clock;
+// Scale checks; run explicitly with `cargo test -p curvine-master --lib -- --ignored`.
+use crate::master::quota::Clock;
 
 #[test]
+#[ignore = "1B sparse IDs; run explicitly"]
 fn billion_ids() {
-    let clock = clock::Clock::new();
+    let clock = Clock::new();
     for id in 0..1_000_000_000 {
         clock.touch(id);
     }
@@ -30,7 +30,7 @@ fn billion_ids() {
 
 #[test]
 fn sparse_ids() {
-    let clock = clock::Clock::new();
+    let clock = Clock::new();
     for id in 0..1_000_000i64 {
         let sparse = id.wrapping_mul(0x517cc1b727220a95) & i64::MAX;
         clock.touch(sparse);

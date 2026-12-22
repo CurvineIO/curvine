@@ -15,8 +15,8 @@
 use super::*;
 use crate::master::{space::ScanOutcome, MountManager};
 use curvine_model::{
-    BlockLocation, ClientAddress, CommitBlock, LocatedBlock, MountOptions, SetAttrOptsBuilder,
-    WorkerInfo, WriteType, USER_QUOTA_BYTES_XATTR,
+    BlockLocation, ClientAddress, CommitBlock, LocatedBlock, MountOptions, RenameFlags,
+    SetAttrOptsBuilder, WorkerInfo, WriteType, TRANSFER_TEMP_XATTR, USER_QUOTA_BYTES_XATTR,
 };
 
 #[test]
@@ -157,6 +157,18 @@ fn quarantined_delete_settles_quota_once() {
 }
 
 #[test]
+fn released_quarantine_still_settles_charge_on_deleted_ack() {
+    let mut map = crate::master::fs::state::BlockMap::new();
+    map.remove_block(7, 11);
+    map.charge_quota_delete(7, 11, crate::master::quota::ReleaseCharge::test(4));
+    assert!(map.quarantine_block(7, 11));
+    map.release_quarantine(7, 11);
+    assert_eq!(map.pending_quota_bytes, 4);
+    assert!(map.deleted_block(7, 11));
+    assert_eq!(map.pending_quota_bytes, 0);
+}
+
+#[test]
 fn lost_worker_releases_only_after_report_reconciliation() {
     let mut map = crate::master::fs::state::BlockMap::new();
     map.remove_block(200, 7);
@@ -286,7 +298,7 @@ fn fixture_with_trash(max_scan: usize, trash: bool) -> Fixture {
         mounts,
         Arc::new(config.master),
     ));
-    let mut conf = eviction_conf(2, max_scan);
+    let mut conf = eviction_conf(max_scan);
     conf.enable_quota_eviction = false;
     conf.dry_run = true;
     let quota = manager(&fs, conf, &[]);
@@ -447,7 +459,7 @@ fn directory_release_also_satisfies_cluster_pressure() {
     let b = seed(&fs, &quota, &root, "b");
     set_limit(&fs, "/mnt", 12);
     publish(&space);
-    let mut conf = eviction_conf(2, 10);
+    let mut conf = eviction_conf(10);
     conf.eviction_mode = EvictionMode::FreeFile;
     let manager = manager(&fs, conf, &[b]);
     manager.set_dir_space_manager(&space);
@@ -600,6 +612,67 @@ fn child_release_counts_toward_a_later_parent_shortfall() {
         .is_err());
     assert_eq!(tick(), 0); // The child release already covers the parent shortfall.
     assert_eq!(state(&fs, "c"), StorageState::Both);
+}
+
+#[test]
+fn transfer_completion_commits_pending_usage_before_both_exists() {
+    let (fs, _quota, space, _root) = fixture(10);
+    set_limit(&fs, "/mnt", 8);
+    publish(&space);
+    let dir = fs.file_status("/mnt").unwrap().id;
+    let id = fs
+        .create_with_opts("/mnt/tmp", fill_opts(4, 2), OpenFlags::new_create())
+        .unwrap()
+        .id;
+    let block = fs
+        .add_block(
+            "/mnt/tmp",
+            Some(id),
+            ClientAddress::default(),
+            vec![],
+            vec![],
+            0,
+            None,
+        )
+        .unwrap();
+    let mut commit = CommitBlock::from(&LocatedBlock::default());
+    commit.block_id = block.block.id;
+    commit.block_len = 4;
+    commit.locations = vec![BlockLocation::with_id(100), BlockLocation::with_id(200)];
+    fs.complete_file("/mnt/tmp", Some(id), 4, vec![commit], "", false, None)
+        .unwrap();
+    assert_eq!(state(&fs, "tmp"), StorageState::Cv);
+    assert_eq!(fs.fs_dir.read().admission.counters(dir), (8, 0));
+    fs.rename("/mnt/tmp", "/mnt/final", RenameFlags::empty())
+        .unwrap();
+    fs.set_attr("/mnt/final", SetAttrOptsBuilder::new().ufs_mtime(1).build())
+        .unwrap();
+    assert_eq!(state(&fs, "final"), StorageState::Both);
+    assert_eq!(fs.fs_dir.read().admission.counters(dir), (8, 0));
+}
+
+#[test]
+fn published_transfer_temp_is_not_reaped_by_quota_staging() {
+    let (fs, _quota, _space, _root) = fixture(10);
+    let opts = CreateFileOptsBuilder::new()
+        .create_parent(true)
+        .ttl_ms(1)
+        .ttl_action(TtlAction::Delete)
+        .x_attr(TRANSFER_TEMP_XATTR.into(), b"1".to_vec())
+        .build();
+    let id = fs
+        .create_with_opts("/mnt/final", opts, OpenFlags::new_create())
+        .unwrap()
+        .id;
+    fs.complete_file("/mnt/final", Some(id), 0, vec![], "", false, None)
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    assert_eq!(
+        fs.stage_expired_quota_file(id, fs.master_monitor.term())
+            .unwrap(),
+        None
+    );
+    assert!(fs.exists("/mnt/final").unwrap());
 }
 
 #[test]
@@ -760,7 +833,7 @@ fn quota_only_accepts_positive_bytes_on_existing_directories() {
 fn free_mode_never_deletes_an_expired_local_file() {
     let fs = test_fs("free-expired", false);
     let id = create_expired_file(&fs, "/local");
-    let mut conf = eviction_conf(1, 1);
+    let mut conf = eviction_conf(1);
     conf.eviction_mode = EvictionMode::FreeFile;
     let quota = manager(&fs, conf, &[id]);
     std::thread::sleep(Duration::from_millis(10));

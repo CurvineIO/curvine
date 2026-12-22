@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use super::*;
+#[path = "clock_scale.rs"]
+mod clock_scale;
 #[path = "directory.rs"]
 mod directory;
 use crate::master::fs::DeleteMode;
