@@ -17,7 +17,7 @@ pub enum CountCommand {
 
         #[clap(
             long,
-            help = "Report the dir-space snapshot value (Curvine namespace only). Requires `--cache-only`"
+            help = "Report the periodic dir-space snapshot value (Curvine namespace only). Requires `--cache-only`; this is a historical sizing snapshot, not quota availability (`cv fs quota`)"
         )]
         snapshot: bool,
     },
