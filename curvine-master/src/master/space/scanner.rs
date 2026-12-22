@@ -597,3 +597,581 @@ fn inode_fact(view: &InodeView, reader: &InodeStoreSnapshot<'_>) -> CommonResult
     }
     Ok((fact, bytes))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::master::meta::inode::ttl::TtlBucketList;
+    use crate::master::meta::inode::{InodeDir, InodeFile};
+    use crate::master::meta::store::{InodeStore, RocksInodeStore};
+    use crate::master::meta::FsDir;
+    use crate::master::Master;
+    use curvine_rocksdb::DBConf;
+    use curvine_runtime::common::Utils;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn limits() -> ScanLimits {
+        ScanLimits {
+            max_inodes: 1_000_000,
+            max_edges: 1_000_000,
+            max_dirs: 1_000_000,
+            max_depth: 1024,
+            memory_budget_bytes: 1 << 30,
+            max_inode_record_bytes: 16 * 1024 * 1024,
+        }
+    }
+
+    fn context(is_active: &Arc<AtomicBool>) -> ScanContext {
+        let flag = Arc::clone(is_active);
+        ScanContext {
+            deadline: Instant::now() + Duration::from_secs(120),
+            is_active: Box::new(move || flag.load(Ordering::SeqCst)),
+            limits: limits(),
+        }
+    }
+
+    fn new_store(name: &str) -> CommonResult<InodeStore> {
+        Master::init_test_metrics();
+        let conf = DBConf::new(Utils::test_sub_dir(format!(
+            "dir-space-scanner/{}-{}",
+            name,
+            Utils::rand_str(6)
+        )));
+        let rocks = RocksInodeStore::new(conf, true)?;
+        InodeStore::new(rocks, Arc::new(TtlBucketList::new(60_000)?))
+    }
+
+    fn write_batch(
+        store: &InodeStore,
+        inodes: &[InodeView],
+        edges: &[(i64, String, i64)],
+    ) -> CommonResult<()> {
+        let mut batch = store.new_batch();
+        for inode in inodes {
+            batch.write_inode(inode)?;
+        }
+        for (parent, name, child) in edges {
+            batch.add_child(*parent, name, *child)?;
+        }
+        batch.commit()
+    }
+
+    fn dir(name: &str, id: i64, parent: i64) -> InodeView {
+        InodeView::new_dir(name.to_string(), InodeDir::new(id, parent))
+    }
+
+    fn file(name: &str, id: i64, parent: i64, len: i64) -> InodeView {
+        let mut f = InodeFile::new(id, parent);
+        f.len = len;
+        InodeView::new_file(name.to_string(), f)
+    }
+
+    /// root ── a(dir 2001) ── a.txt(file 3001, len 100)
+    ///     └── b(dir 2002) ── b.txt(file 3002, len 40), hard link "hard"
+    fn seed_basic(store: &InodeStore) -> CommonResult<()> {
+        let root = FsDir::create_root();
+        let dir_a = dir("a", 2001, ROOT_INODE_ID);
+        let dir_b = dir("b", 2002, ROOT_INODE_ID);
+        let file_a = file("a.txt", 3001, 2001, 100);
+        let file_b = file("b.txt", 3002, 2002, 40);
+
+        write_batch(
+            store,
+            &[root, dir_a, dir_b, file_a, file_b],
+            &[
+                (ROOT_INODE_ID, "a".to_string(), 2001),
+                (ROOT_INODE_ID, "b".to_string(), 2002),
+                (2001, "a.txt".to_string(), 3001),
+                (2002, "b.txt".to_string(), 3002),
+                // Hard link: second edge to the same file inode 3002.
+                (2002, "hard".to_string(), 3002),
+            ],
+        )
+    }
+
+    fn run_global(store: &InodeStore, ctx: &ScanContext) -> CommonResult<UnpublishedSnapshot> {
+        let lease = store.begin_snapshot_scan()?;
+        GlobalScanner::scan(&lease, ctx)
+    }
+
+    fn agg_of(snap: &UnpublishedSnapshot, id: i64) -> DirAgg {
+        if id == ROOT_INODE_ID || id == snap.root_id {
+            snap.root
+        } else {
+            *snap
+                .entries
+                .get(&id)
+                .unwrap_or_else(|| panic!("entry {} missing", id))
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Step 1: real temp-RocksDB global scan
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn global_scan_basic_tree_counts_and_aggregates() -> CommonResult<()> {
+        let store = new_store("basic-tree")?;
+        seed_basic(&store)?;
+        let active = Arc::new(AtomicBool::new(true));
+        let snap = run_global(&store, &context(&active))?;
+
+        // Root: 3 file edges (a.txt, b.txt, hard link), 100 + 40 + 40 bytes,
+        // 3 directories (root itself, a, b).
+        let root = agg_of(&snap, ROOT_INODE_ID);
+        assert_eq!(root.file_count, 3);
+        assert_eq!(root.logical_bytes, 180);
+        assert_eq!(root.directory_count, 3);
+
+        let dir_a = agg_of(&snap, 2001);
+        assert_eq!(dir_a.file_count, 1);
+        assert_eq!(dir_a.logical_bytes, 100);
+        assert_eq!(dir_a.directory_count, 1);
+
+        let dir_b = agg_of(&snap, 2002);
+        assert_eq!(dir_b.file_count, 2); // b.txt + hard link edge
+        assert_eq!(dir_b.logical_bytes, 80);
+        assert_eq!(dir_b.directory_count, 1);
+
+        assert_eq!(snap.inode_count, 5);
+        assert_eq!(snap.edge_count, 5);
+        assert_eq!(snap.source, SnapshotSource::Global);
+        assert!(!snap.stats.degraded);
+        assert_eq!(snap.stats.anomaly_count, 0);
+        assert!(snap.finished_ms >= snap.started_ms);
+
+        Ok(())
+    }
+
+    #[test]
+    fn global_scan_symlink_counts_as_file_entry() -> CommonResult<()> {
+        let store = new_store("symlink")?;
+        let root = FsDir::create_root();
+        let link = InodeView::new_file(
+            "lnk".to_string(),
+            InodeFile::with_link(4001, 0, "/a", 0o777, None, None),
+        );
+        write_batch(
+            &store,
+            &[root, link],
+            &[(ROOT_INODE_ID, "lnk".to_string(), 4001)],
+        )?;
+
+        let active = Arc::new(AtomicBool::new(true));
+        let snap = run_global(&store, &context(&active))?;
+        let root_agg = agg_of(&snap, ROOT_INODE_ID);
+        assert_eq!(root_agg.file_count, 1);
+        assert_eq!(root_agg.logical_bytes, 0);
+        assert_eq!(root_agg.directory_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn deep_chain_within_depth_limit_aggregates_to_root() -> CommonResult<()> {
+        let store = new_store("deep-chain")?;
+        let depth = 100;
+        let mut inodes = vec![FsDir::create_root()];
+        let mut edges = Vec::new();
+        let mut parent = ROOT_INODE_ID;
+        for i in 0..depth {
+            let id = 7000 + i;
+            inodes.push(dir(&format!("d{}", i), id, parent));
+            edges.push((parent, format!("d{}", i), id));
+            parent = id;
+        }
+        inodes.push(file("leaf", 8000, parent, 5));
+        edges.push((parent, "leaf".to_string(), 8000));
+        write_batch(&store, &inodes, &edges)?;
+
+        let active = Arc::new(AtomicBool::new(true));
+        let snap = run_global(&store, &context(&active))?;
+        assert_eq!(snap.root.file_count, 1);
+        assert_eq!(snap.root.logical_bytes, 5);
+        assert_eq!(snap.root.directory_count, (depth + 1) as u64);
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------
+    // Step 2: error paths
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn missing_child_inode_is_degraded_anomaly() -> CommonResult<()> {
+        let store = new_store("missing-child")?;
+        let root = FsDir::create_root();
+        // Edge to an inode that does not exist.
+        write_batch(
+            &store,
+            &[root],
+            &[(ROOT_INODE_ID, "ghost".to_string(), 9999)],
+        )?;
+
+        let active = Arc::new(AtomicBool::new(true));
+        let snap = run_global(&store, &context(&active))?;
+        assert!(snap.stats.degraded);
+        assert_eq!(snap.stats.anomaly_count, 1);
+        assert_eq!(snap.root.file_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn negative_length_counts_as_zero_and_degrades() -> CommonResult<()> {
+        let store = new_store("negative-length")?;
+        let root = FsDir::create_root();
+        let bad = file("neg", 5001, ROOT_INODE_ID, -7);
+        write_batch(
+            &store,
+            &[root, bad],
+            &[(ROOT_INODE_ID, "neg".to_string(), 5001)],
+        )?;
+
+        let active = Arc::new(AtomicBool::new(true));
+        let snap = run_global(&store, &context(&active))?;
+        assert!(snap.stats.degraded);
+        assert_eq!(snap.stats.anomaly_count, 1);
+        assert_eq!(snap.root.file_count, 1);
+        assert_eq!(snap.root.logical_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_inode_bytes_fail_the_round() -> CommonResult<()> {
+        let store = new_store("corrupt-inode")?;
+        let root = FsDir::create_root();
+        write_batch(&store, &[root], &[])?;
+
+        // Inject garbage bytes under a valid inode key.
+        let mut batch = store.new_batch();
+        batch.put_cf_raw(
+            RocksInodeStore::CF_INODES,
+            RocksUtils::i64_to_bytes(6001),
+            vec![0xffu8, 0x00, 0x13, 0x37],
+        )?;
+        batch.commit()?;
+
+        // The injected record must actually be visible to a full CF scan.
+        let visible = store.store().inodes_iter()?.count();
+        assert!(
+            visible >= 2,
+            "injected record not visible, count={}",
+            visible
+        );
+
+        let active = Arc::new(AtomicBool::new(true));
+        let err = run_global(&store, &context(&active)).unwrap_err();
+        let msg = err.to_string();
+        // Codec decoding of the garbage record fails the whole round. The
+        // injected bytes carry a bad header, so the codec reports "bad magic".
+        assert!(msg.contains("bad magic"), "unexpected error: {}", msg);
+        Ok(())
+    }
+
+    #[test]
+    fn unparseable_inode_key_fails_the_round() -> CommonResult<()> {
+        let store = new_store("bad-inode-key")?;
+        let root = FsDir::create_root();
+        write_batch(&store, &[root], &[])?;
+
+        let good: InodeView = file("x", 6002, ROOT_INODE_ID, 1);
+        let bytes = MetadataCodec::encode(&good)?;
+        // Key is 5 bytes: not a valid inode id key.
+        let mut batch = store.new_batch();
+        batch.put_cf_raw(RocksInodeStore::CF_INODES, b"short", bytes)?;
+        batch.commit()?;
+
+        let active = Arc::new(AtomicBool::new(true));
+        let err = run_global(&store, &context(&active)).unwrap_err();
+        assert!(err.to_string().contains("inode key"));
+        Ok(())
+    }
+
+    #[test]
+    fn inode_key_value_id_mismatch_fails_the_round() -> CommonResult<()> {
+        let store = new_store("id-mismatch")?;
+        let root = FsDir::create_root();
+        write_batch(&store, &[root], &[])?;
+
+        let inode: InodeView = file("x", 6002, ROOT_INODE_ID, 1);
+        let bytes = MetadataCodec::encode(&inode)?;
+        // Stored under a different id than the inode itself carries.
+        let mut batch = store.new_batch();
+        batch.put_cf_raw(
+            RocksInodeStore::CF_INODES,
+            RocksUtils::i64_to_bytes(6003),
+            bytes,
+        )?;
+        batch.commit()?;
+
+        let active = Arc::new(AtomicBool::new(true));
+        let err = run_global(&store, &context(&active)).unwrap_err();
+        assert!(err.to_string().contains("mismatch"));
+        Ok(())
+    }
+
+    #[test]
+    fn unparseable_edge_key_fails_the_round() -> CommonResult<()> {
+        let store = new_store("bad-edge-key")?;
+        let root = FsDir::create_root();
+        write_batch(&store, &[root], &[])?;
+
+        let value = RocksUtils::i64_to_bytes(6002);
+        let mut batch = store.new_batch();
+        batch.put_cf_raw(RocksInodeStore::CF_EDGES, b"ed", value)?;
+        batch.commit()?;
+
+        let active = Arc::new(AtomicBool::new(true));
+        let err = run_global(&store, &context(&active)).unwrap_err();
+        assert!(err.to_string().contains("edge key"));
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_aborts_without_result() -> CommonResult<()> {
+        let store = new_store("deadline")?;
+        seed_basic(&store)?;
+
+        let ctx = ScanContext {
+            deadline: Instant::now() - Duration::from_millis(1),
+            is_active: Box::new(|| true),
+            limits: limits(),
+        };
+        let err = run_global(&store, &ctx).unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        Ok(())
+    }
+
+    #[test]
+    fn max_inodes_limit_aborts() -> CommonResult<()> {
+        let store = new_store("max-inodes")?;
+        seed_basic(&store)?;
+
+        let ctx = ScanContext {
+            deadline: Instant::now() + Duration::from_secs(60),
+            is_active: Box::new(|| true),
+            limits: ScanLimits {
+                max_inodes: 2,
+                ..limits()
+            },
+        };
+        let err = run_global(&store, &ctx).unwrap_err();
+        assert!(err.to_string().contains("MaxInodes"));
+        Ok(())
+    }
+
+    #[test]
+    fn max_edges_limit_aborts() -> CommonResult<()> {
+        let store = new_store("max-edges")?;
+        seed_basic(&store)?;
+
+        let ctx = ScanContext {
+            deadline: Instant::now() + Duration::from_secs(60),
+            is_active: Box::new(|| true),
+            limits: ScanLimits {
+                max_edges: 2,
+                ..limits()
+            },
+        };
+        let err = run_global(&store, &ctx).unwrap_err();
+        assert!(err.to_string().contains("MaxEdges"));
+        Ok(())
+    }
+
+    #[test]
+    fn max_dirs_limit_aborts() -> CommonResult<()> {
+        let store = new_store("max-dirs")?;
+        seed_basic(&store)?;
+
+        let ctx = ScanContext {
+            deadline: Instant::now() + Duration::from_secs(60),
+            is_active: Box::new(|| true),
+            limits: ScanLimits {
+                max_dirs: 1,
+                ..limits()
+            },
+        };
+        let err = run_global(&store, &ctx).unwrap_err();
+        assert!(err.to_string().contains("MaxDirs"));
+        Ok(())
+    }
+
+    #[test]
+    fn max_depth_limit_aborts() -> CommonResult<()> {
+        let store = new_store("max-depth")?;
+        seed_basic(&store)?;
+
+        let ctx = ScanContext {
+            deadline: Instant::now() + Duration::from_secs(60),
+            is_active: Box::new(|| true),
+            limits: ScanLimits {
+                max_depth: 1,
+                ..limits()
+            },
+        };
+        let err = run_global(&store, &ctx).unwrap_err();
+        assert!(err.to_string().contains("MaxDepth"));
+        Ok(())
+    }
+
+    #[test]
+    fn memory_budget_limit_aborts() -> CommonResult<()> {
+        let store = new_store("memory-budget")?;
+        seed_basic(&store)?;
+
+        let ctx = ScanContext {
+            deadline: Instant::now() + Duration::from_secs(60),
+            is_active: Box::new(|| true),
+            limits: ScanLimits {
+                memory_budget_bytes: 1,
+                ..limits()
+            },
+        };
+        let err = run_global(&store, &ctx).unwrap_err();
+        assert!(err.to_string().contains("memory budget"));
+        Ok(())
+    }
+
+    #[test]
+    fn role_lost_aborts_without_result() -> CommonResult<()> {
+        let store = new_store("role-lost")?;
+        seed_basic(&store)?;
+        let active = Arc::new(AtomicBool::new(false));
+        let err = run_global(&store, &context(&active)).unwrap_err();
+        assert!(err.to_string().contains("role"));
+        Ok(())
+    }
+
+    fn run_point(
+        store: &InodeStore,
+        root_id: i64,
+        ctx: &ScanContext,
+    ) -> CommonResult<UnpublishedSnapshot> {
+        let lease = store.begin_snapshot_scan()?;
+        PointScanner::scan(&lease, root_id, ctx)
+    }
+
+    #[test]
+    fn tracked_point_scan_excludes_sibling_subtree() -> CommonResult<()> {
+        let store = new_store("point-sibling")?;
+        seed_basic(&store)?;
+
+        let active = Arc::new(AtomicBool::new(true));
+        let snap = run_point(&store, 2001, &context(&active))?;
+
+        assert_eq!(snap.root_id, 2001);
+        assert_eq!(snap.source, SnapshotSource::TrackedPoint);
+        let root = agg_of(&snap, 2001);
+        assert_eq!(root.file_count, 1);
+        assert_eq!(root.logical_bytes, 100);
+        assert!(!snap.entries.contains_key(&2002));
+        assert!(!snap.entries.contains_key(&ROOT_INODE_ID));
+        Ok(())
+    }
+
+    #[test]
+    fn tracked_point_child_batch_boundary() -> CommonResult<()> {
+        let store = new_store("point-batch")?;
+        let root = FsDir::create_root();
+        let dir_a = dir("a", 2001, ROOT_INODE_ID);
+        let mut inodes = vec![root, dir_a];
+        let mut edges = vec![(ROOT_INODE_ID, "a".to_string(), 2001)];
+
+        for i in 0..1025 {
+            let id = 10_000 + i;
+            inodes.push(file(&format!("f{i}"), id, 2001, 1));
+            edges.push((2001, format!("f{i}"), id));
+        }
+        write_batch(&store, &inodes, &edges)?;
+
+        let active = Arc::new(AtomicBool::new(true));
+        let snap = run_point(&store, 2001, &context(&active))?;
+        assert_eq!(snap.root.file_count, 1025);
+        Ok(())
+    }
+
+    #[test]
+    fn tracked_point_max_inodes_limit_aborts() -> CommonResult<()> {
+        let store = new_store("point-max-inodes")?;
+        let root = FsDir::create_root();
+        let dir_a = dir("a", 2001, ROOT_INODE_ID);
+        write_batch(
+            &store,
+            &[
+                root,
+                dir_a,
+                file("f1", 3001, 2001, 1),
+                file("f2", 3002, 2001, 1),
+            ],
+            &[
+                (ROOT_INODE_ID, "a".to_string(), 2001),
+                (2001, "f1".to_string(), 3001),
+                (2001, "f2".to_string(), 3002),
+            ],
+        )?;
+        let ctx = ScanContext {
+            deadline: Instant::now() + Duration::from_secs(60),
+            is_active: Box::new(|| true),
+            limits: ScanLimits {
+                max_inodes: 1,
+                ..limits()
+            },
+        };
+        let err = run_point(&store, 2001, &ctx).unwrap_err();
+        assert!(err.to_string().contains("MaxInodes"));
+        Ok(())
+    }
+
+    #[test]
+    fn tracked_point_max_depth_limit_aborts() -> CommonResult<()> {
+        let store = new_store("point-max-depth")?;
+        let depth = 5;
+        let mut inodes = vec![FsDir::create_root()];
+        let mut edges = Vec::new();
+        let mut parent = ROOT_INODE_ID;
+        for i in 0..depth {
+            let id = 7000 + i;
+            inodes.push(dir(&format!("d{i}"), id, parent));
+            edges.push((parent, format!("d{i}"), id));
+            parent = id;
+        }
+        write_batch(&store, &inodes, &edges)?;
+
+        let ctx = ScanContext {
+            deadline: Instant::now() + Duration::from_secs(60),
+            is_active: Box::new(|| true),
+            limits: ScanLimits {
+                max_depth: 2,
+                ..limits()
+            },
+        };
+        let err = run_point(&store, ROOT_INODE_ID, &ctx).unwrap_err();
+        assert!(err.to_string().contains("MaxDepth"));
+        Ok(())
+    }
+
+    #[test]
+    fn lease_cancelled_aborts_without_result() -> CommonResult<()> {
+        let store = new_store("lease-cancel")?;
+        seed_basic(&store)?;
+
+        // Acquire the lease, then start a restore on the same control: the
+        // epoch bump cancels the lease (restore itself times out on the
+        // still-held lease and rolls back without touching the DB).
+        let lease = store.begin_snapshot_scan()?;
+        store
+            .scan_control()
+            .begin_restore(Duration::from_millis(1))
+            .ok();
+        assert!(lease.is_cancelled());
+
+        let active = Arc::new(AtomicBool::new(true));
+        let ctx = context(&active);
+        let err = GlobalScanner::scan(&lease, &ctx).unwrap_err();
+        assert!(err.to_string().contains("cancel"));
+        Ok(())
+    }
+
+    mod batch;
+    mod scale;
+}
