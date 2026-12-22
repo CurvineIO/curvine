@@ -39,7 +39,11 @@ pub struct InodeTtlExecutor {
     filesystem: MasterFilesystem,
 }
 
-fn should_keep_published_temp(action: TtlAction, path: &str, has_temp_marker: bool) -> bool {
+pub(crate) fn should_keep_published_temp(
+    action: TtlAction,
+    path: &str,
+    has_temp_marker: bool,
+) -> bool {
     action == TtlAction::Delete && has_temp_marker && !is_transfer_temp_path(path)
 }
 

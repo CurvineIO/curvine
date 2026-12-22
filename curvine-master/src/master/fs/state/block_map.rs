@@ -113,16 +113,23 @@ impl BlockMap {
     pub(crate) fn take_delete(&mut self, worker_id: u32, block_id: i64) -> Option<u32> {
         let active = Self::remove_marker(&mut self.remove_blocks, worker_id, block_id);
         let parked = Self::remove_marker(&mut self.quarantined, block_id, worker_id);
-        if !active && !parked {
-            return None;
-        }
-        let Some(charges) = self.quota_releases.get_mut(&worker_id) else {
-            return Some(0);
+        let (charge, empty) = match self.quota_releases.get_mut(&worker_id) {
+            Some(charges) => {
+                let charge = charges.remove(&block_id);
+                (charge, charges.is_empty())
+            }
+            None => (None, false),
         };
-        let bytes = charges.remove(&block_id).map_or(0, |charge| charge.bytes);
-        self.pending_quota_bytes -= i64::from(bytes);
-        if charges.is_empty() {
+        if empty {
             self.quota_releases.remove(&worker_id);
+        }
+        let found = charge.is_some();
+        let bytes = charge.map_or(0, |charge| {
+            self.pending_quota_bytes -= i64::from(charge.bytes);
+            charge.bytes
+        });
+        if !active && !parked && !found {
+            return None;
         }
         Some(bytes)
     }

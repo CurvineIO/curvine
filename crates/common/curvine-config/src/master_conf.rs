@@ -191,6 +191,7 @@ pub struct MasterConf {
     /// unlimited (a full scan of the candidate set). Bounds the work done when
     /// a large part of the cache is not reclaimable (live files, trash).
     pub quota_eviction_max_scan: i32,
+    /// Legacy cluster-eviction dry run; directory admission reclamation is separate.
     pub quota_eviction_dry_run: bool,
     pub quota_eviction_capacity: usize,
 

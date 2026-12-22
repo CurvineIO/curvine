@@ -24,10 +24,17 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct DirectoryScan {
     cursors: HashMap<i64, Cursor>,
-    /// Bytes released from the current snapshot generation per quota root.
-    released: HashMap<i64, (u64, u64)>,
+    /// Bytes released per quota root/generation, including roots without cursors.
+    released: HashMap<i64, Released>,
     version: (u64, u64, u64),
     last_root: Option<i64>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Released {
+    generation: u64,
+    bytes: u64,
+    changed: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -36,7 +43,6 @@ struct Cursor {
     stack: Vec<(i64, Option<String>)>,
     limit: u64,
     remaining: u64,
-    changed: Option<Instant>,
     expires: Option<Instant>,
     depth: usize,
     pending: Vec<i64>,
@@ -106,16 +112,11 @@ impl DirectoryScan {
         }
         self.version = version;
         let snapshots = manager.store().quota_snapshots();
-        let generations: HashMap<i64, u64> = snapshots
-            .iter()
-            .filter(|(_, snapshot)| snapshot.matches_quota(term, version.1))
-            .map(|(&root, snapshot)| (root, snapshot.meta.generation))
-            .collect();
-        self.released
-            .retain(|root, (generation, _)| generations.get(root) == Some(generation));
-        for (&root, &generation) in &generations {
-            self.released.entry(root).or_insert((generation, 0));
-        }
+        self.released.retain(|root, _| {
+            snapshots
+                .get(root)
+                .is_some_and(|s| s.matches_quota(term, version.1))
+        });
         let demand = {
             let mut dir = quota.fs.fs_dir.write();
             let admission = &mut dir.admission;
@@ -150,11 +151,16 @@ impl DirectoryScan {
                 .filter(|(g, _)| *g == generation)
                 .map_or(0, |(_, bytes)| *bytes);
             let target = deficit.max(used.saturating_sub(limit - limit.div_ceil(20)));
-            let released = self
-                .released
-                .get(&root)
-                .filter(|(g, _)| *g == generation)
-                .map_or(0, |(_, bytes)| *bytes);
+            let released = {
+                let entry = self.released.entry(root).or_default();
+                if entry.generation != generation {
+                    if entry.changed.is_none_or(|t| t < snapshot.started) {
+                        entry.bytes = 0;
+                    }
+                    entry.generation = generation;
+                }
+                entry.bytes
+            };
             if let Some(cursor) = self
                 .cursors
                 .get_mut(&root)
@@ -163,6 +169,9 @@ impl DirectoryScan {
                 // Same snapshot: only add demand net of bytes already released.
                 let wanted = target.saturating_sub(released);
                 cursor.remaining = cursor.remaining.max(wanted);
+                cursor.expires = snapshot
+                    .started
+                    .checked_add(snapshot.quota_lifetime(manager));
                 if cursor.remaining > 0 && cursor.stack.is_empty() && cursor.pending.is_empty() {
                     cursor.stack.push((root, None));
                     cursor.deferred = false;
@@ -176,11 +185,6 @@ impl DirectoryScan {
                 continue;
             }
             let cursor = self.cursors.entry(root).or_default();
-            // A later publication can still include a removal made during its scan.
-            if cursor.changed.is_some_and(|t| t >= snapshot.started) {
-                cursor.remaining = 0;
-                continue;
-            }
             cursor.expires = snapshot
                 .started
                 .checked_add(snapshot.quota_lifetime(manager));
@@ -287,12 +291,13 @@ impl DirectoryScan {
                     match released {
                         Ok(Some(bytes)) if bytes > 0 => {
                             total = total.saturating_add(bytes);
+                            let now = Instant::now();
                             for owner in &owners {
-                                if let Some((_, released)) = self.released.get_mut(owner) {
-                                    *released = released.saturating_add(bytes as u64);
+                                if let Some(released) = self.released.get_mut(owner) {
+                                    released.bytes = released.bytes.saturating_add(bytes as u64);
+                                    released.changed = Some(now);
                                 }
                                 if let Some(cursor) = self.cursors.get_mut(owner) {
-                                    cursor.changed = Some(Instant::now());
                                     cursor.remaining =
                                         cursor.remaining.saturating_sub(bytes as u64);
                                 }

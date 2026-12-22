@@ -129,7 +129,9 @@ impl ReadSamples {
     }
 
     pub fn subscribe(&self, term: Option<u64>) {
-        let next = term.unwrap_or_default();
+        // A transient master read-lock miss returns None; keep the last term
+        // instead of discarding in-flight samples or pausing collection.
+        let Some(next) = term else { return };
         if self.term.swap(next, Ordering::Relaxed) != next {
             for slot in &self.slots {
                 slot.store(0, Ordering::Relaxed);

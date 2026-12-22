@@ -1198,6 +1198,17 @@ impl MasterFilesystem {
         {
             return Ok(None);
         }
+        let has_temp_marker = inode
+            .x_attr()
+            .is_ok_and(|attrs| attrs.contains_key(TRANSFER_TEMP_XATTR));
+        if crate::master::meta::inode::ttl::should_keep_published_temp(
+            TtlAction::Delete,
+            &path,
+            has_temp_marker,
+        ) {
+            log::debug!("skip quota delete for published transfer output {}", path);
+            return Ok(None);
+        }
         let planned = file.len.max(0);
         let (result, _) = self.delete_locked(&mut dir, &path, false, DeleteMode::AsyncPurge)?;
         Ok(result.purge_pending.then_some(planned))
