@@ -28,6 +28,7 @@ mod sender_task;
 pub use self::sender_task::SenderTask;
 
 mod ufs_loader;
+pub(crate) use self::ufs_loader::master_transfer_client;
 pub use self::ufs_loader::UfsLoader;
 
 #[cfg(test)]

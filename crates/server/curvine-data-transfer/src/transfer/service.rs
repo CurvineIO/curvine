@@ -23,7 +23,7 @@ use curvine_fs_api::Path;
 use curvine_model::{
     summarize_transfer_tasks, FileStatus, MountInfo, TransferCommand, TransferJobRecord,
     TransferKind, TransferListFilter, TransferProgress, TransferState, TransferTaskCounts,
-    TransferTaskRecord, TransferTaskReport, TransferTaskState,
+    TransferTaskRecord, TransferTaskReport, TransferTaskState, WorkerAddress,
 };
 use curvine_proto::{
     ListTransferTenantsRequest, ListTransferTenantsResponse, ListTransfersRequest,
@@ -58,6 +58,15 @@ type TransferStatusPage = (
     Vec<TransferTaskStatusProto>,
     Option<String>,
 );
+/// A task page plus the distinct workers on the job, for the job detail
+/// response.
+pub(crate) type TransferStatusWithWorkersPage = (
+    TransferJobRecord,
+    TransferTaskCounts,
+    Vec<TransferTaskStatusProto>,
+    Option<String>,
+    Vec<WorkerAddress>,
+);
 type TransferWatchPage = (
     TransferJobRecord,
     TransferTaskCounts,
@@ -66,8 +75,94 @@ type TransferWatchPage = (
     bool,
 );
 
+/// Filters for a job's task page. The summary counts still describe the whole
+/// job; only the returned task rows are narrowed.
+#[derive(Clone, Debug, Default)]
+pub struct TransferTaskFilter {
+    /// Case-insensitive substring of the source or target path.
+    pub path: Option<String>,
+    pub state: Option<TransferTaskState>,
+    /// Worker id, session id, hostname or address (`ip:port`), case-insensitive.
+    /// A numeric value addresses one worker id exactly.
+    pub worker: Option<String>,
+}
+
+impl TransferTaskFilter {
+    pub fn is_empty(&self) -> bool {
+        self.path.is_none() && self.state.is_none() && self.worker.is_none()
+    }
+
+    /// Normalize the text needles once, so a filtered page does not redo
+    /// `trim`/lowercase for every task.
+    fn prepare(&self) -> PreparedTaskFilter {
+        let needle = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_ascii_lowercase)
+        };
+        PreparedTaskFilter {
+            path: needle(&self.path),
+            state: self.state,
+            worker: needle(&self.worker),
+        }
+    }
+}
+
+/// A [`TransferTaskFilter`] with its needles trimmed and lowercased once.
+struct PreparedTaskFilter {
+    path: Option<String>,
+    state: Option<TransferTaskState>,
+    worker: Option<String>,
+}
+
+impl PreparedTaskFilter {
+    fn matches(&self, task: &TransferTaskRecord, address: Option<&WorkerAddress>) -> bool {
+        if let Some(path) = self.path.as_deref() {
+            if !task.source_path.to_ascii_lowercase().contains(path)
+                && !task.target_path.to_ascii_lowercase().contains(path)
+            {
+                return false;
+            }
+        }
+        if let Some(state) = self.state {
+            if task.state != state {
+                return false;
+            }
+        }
+        if let Some(worker) = self.worker.as_deref() {
+            if !task_matches_worker(task, worker, address) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// A numeric worker filter addresses one worker id exactly; any other value is
+/// a case-insensitive fragment of the session, hostname or `ip:port`. Matching
+/// a numeric value as a substring would make `7` hit `192.0.2.7` and a single
+/// digit hit arbitrary UUID sessions.
+pub(super) fn task_matches_worker(
+    task: &TransferTaskRecord,
+    needle: &str,
+    address: Option<&WorkerAddress>,
+) -> bool {
+    if let Ok(worker_id) = needle.parse::<u32>() {
+        return task.worker_id == worker_id;
+    }
+    task.worker_session_id.to_ascii_lowercase().contains(needle)
+        || address.is_some_and(|address| {
+            address.ip_addr.to_ascii_lowercase().contains(needle)
+                || address.hostname.to_ascii_lowercase().contains(needle)
+                || format!("{}:{}", address.ip_addr, address.rpc_port).eq_ignore_ascii_case(needle)
+        })
+}
+
 pub struct TransferService<S> {
     store: Arc<S>,
+    batch_load: Option<(usize, usize)>,
     enabled_kinds: Arc<[TransferKind]>,
     cache: Option<ClusterMetadataCache>,
     planners: Arc<PlannerRegistry>,
@@ -82,6 +177,7 @@ impl<S> Clone for TransferService<S> {
     fn clone(&self) -> Self {
         Self {
             store: self.store.clone(),
+            batch_load: self.batch_load,
             enabled_kinds: self.enabled_kinds.clone(),
             cache: self.cache.clone(),
             planners: self.planners.clone(),
@@ -103,6 +199,7 @@ where
     pub fn with_task_stale_timeout(store: Arc<S>, task_stale_timeout: Duration) -> Self {
         Self {
             store,
+            batch_load: None,
             enabled_kinds: DEFAULT_ENABLED_TRANSFER_KINDS.into(),
             cache: None,
             planners: PlannerRegistry::with_builtin(),
@@ -158,6 +255,12 @@ where
         })
     }
 
+    #[cfg(feature = "transfer-server")]
+    pub(super) fn with_batch_load(mut self, enabled: bool, size: usize, max_files: usize) -> Self {
+        self.batch_load = enabled.then_some((size, max_files));
+        self
+    }
+
     pub(super) fn with_enabled_kinds(mut self, kinds: Vec<TransferKind>) -> Self {
         self.enabled_kinds = kinds.into();
         self
@@ -168,16 +271,141 @@ where
         self
     }
 
+    /// Resolve the address of the worker that ran a task attempt. `None` when
+    /// the transfer service has no cluster snapshot (tests) or the worker is
+    /// no longer live.
+    pub fn worker_address(&self, worker_id: u32, worker_session_id: &str) -> Option<WorkerAddress> {
+        self.cache
+            .as_ref()?
+            .worker_address(worker_id, worker_session_id)
+    }
+
     pub fn submit_transfer(&self, req: SubmitTransferRequest) -> FsResult<TransferJobRecord> {
-        let job = self.submit_transfer_inner(req, true)?;
+        let job = self.submit_transfer_inner(req, true, None)?;
         self.record_submit_accepted(&job);
         Ok(job)
+    }
+
+    pub(super) fn submit_load_hints(
+        &self,
+        req: curvine_proto::SubmitLoadHintsRequest,
+    ) -> FsResult<curvine_proto::SubmitLoadHintsResponse> {
+        use curvine_proto::{LoadHintResult, SubmitLoadHintsResponse};
+        let Some((_, limit)) = self.batch_load else {
+            return Err(FsError::unsupported("batch Load hints"));
+        };
+        if req.sources.is_empty()
+            || req.sources.len() > limit
+            || req.request_id.is_empty()
+            || req.wire_size() > curvine_proto::LOAD_HINT_BYTES
+        {
+            return Err(FsError::invalid_argument(
+                "invalid batch Load hint count or request ID",
+            ));
+        }
+        let cache = self
+            .cache
+            .as_ref()
+            .ok_or_else(|| FsError::common("no mount snapshot"))?;
+        let (src, dst) = parse_transfer_paths(&req.source_root, &req.target_root)?;
+        let mount = cache.find_mount(TransferKind::Load, &src, &dst, |m| {
+            m.mount_id == req.mount_id
+                && m.ufs_path == req.source_root
+                && m.cv_path == req.target_root
+        })?;
+        if !mount.auto_cache
+            || mount
+                .load_hint_fingerprint()
+                .map_err(|_| FsError::common("invalid mount configuration"))?
+                != req.mount_fingerprint
+        {
+            return Err(FsError::invalid_argument(
+                "auto-cache mount changed or was disabled",
+            ));
+        }
+        let snapshot = cache.snapshot();
+        let mut files = Vec::new();
+        let mut results = Vec::new();
+        for raw in req.sources {
+            let checked = (|| -> FsResult<()> {
+                let path = Path::from_str(&raw)?;
+                reject_relative_segments(&path)?;
+                let target = super::planner::append_relative_path(&src, &dst, &path)?;
+                let resolved = snapshot
+                    .mounts
+                    .iter()
+                    .filter(|candidate| Path::has_prefix(target.path(), &candidate.cv_path))
+                    .max_by_key(|candidate| candidate.cv_path.len());
+                if resolved != Some(&mount) {
+                    return Err(FsError::invalid_argument("hint resolves to another mount"));
+                }
+                Ok(())
+            })();
+            let error = checked.err().map(|e| e.to_string());
+            if error.is_none() {
+                files.push(raw);
+            }
+            results.push(LoadHintResult {
+                accepted: false,
+                error,
+                retryable: None,
+            });
+        }
+        if !files.is_empty() {
+            // Retain the narrowest containing directory for target conflict
+            // checks, also when a legacy submitter shares this mount.
+            let first = Path::from_str(&files[0])?;
+            let mut root = first
+                .parent()?
+                .filter(|p| Path::has_prefix(p.full_path(), src.full_path()))
+                .unwrap_or_else(|| src.clone());
+            while root.full_path() != src.full_path()
+                && !files
+                    .iter()
+                    .all(|file| Path::has_prefix(file, root.full_path()))
+            {
+                root = root.parent()?.unwrap_or_else(|| src.clone());
+            }
+            let target = super::planner::append_relative_path(&src, &dst, &root)?;
+            let command = TransferCommand {
+                kind: TransferKind::Load,
+                source_path: root.clone_uri(),
+                target_path: target.clone_uri(),
+                client_request_id: req.request_id,
+                submitter: "curvine-client".into(),
+                files,
+                ..Default::default()
+            };
+            let admitted = self.submit_transfer_inner(
+                SubmitTransferRequest {
+                    kind: command.kind as i32,
+                    source_path: command.source_path.clone(),
+                    target_path: command.target_path.clone(),
+                    client_request_id: command.client_request_id.clone(),
+                    submitter: command.submitter.clone(),
+                    tenant: command.tenant.clone(),
+                    command: encode_transfer_command(&command)?,
+                    protocol_version: Some(TRANSFER_FILES_PROTOCOL_VERSION),
+                },
+                false,
+                Some(&mount),
+            );
+            // A lost response can replay the same request. Only report success
+            // once the store has acknowledged the page transaction.
+            let job = admitted?;
+            self.record_submit_accepted(&job);
+            for item in &mut results {
+                item.accepted = item.error.is_none();
+            }
+        }
+        Ok(SubmitLoadHintsResponse { results })
     }
 
     fn submit_transfer_inner(
         &self,
         req: SubmitTransferRequest,
         allow_auto_repair: bool,
+        expected_mount: Option<&MountInfo>,
     ) -> FsResult<TransferJobRecord> {
         validate_protocol_version(req.protocol_version)?;
         let kind = transfer_kind(req.kind)?;
@@ -237,7 +465,14 @@ where
         let snapshot = match &self.cache {
             Some(cache) => planner
                 .submit_mount_snapshot(&command, cache)?
-                .map(|mount| TransferSubmitSnapshot::from_mount(mount, &command))
+                .map(|mount| {
+                    if expected_mount.is_some_and(|expected| expected != &mount.mount) {
+                        return Err(FsError::invalid_argument(
+                            "auto-cache mount changed during submission",
+                        ));
+                    }
+                    TransferSubmitSnapshot::from_mount(mount, &command)
+                })
                 .transpose()?
                 .unwrap_or_default(),
             None => TransferSubmitSnapshot::default(),
@@ -245,6 +480,15 @@ where
         let now_ms = now_ms();
         let command_json = String::from_utf8(encode_transfer_command(&command)?)
             .map_err(|_| FsError::common("Unable to prepare the transfer command"))?;
+        let batch_files = if let Some((_, limit)) = self.batch_load {
+            if kind == TransferKind::Load && !command.files.is_empty() {
+                Some(super::batch_load::manifest_files(&command, limit)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let job = TransferJobRecord {
             job_key: command.job_key(),
             job_id: Uuid::new_v4().to_string(),
@@ -271,6 +515,13 @@ where
             created_at: now_ms,
             updated_at: now_ms,
         };
+        if let (Some(files), Some((size, _))) = (batch_files, self.batch_load) {
+            return self
+                .store
+                .load_batches()
+                .ok_or_else(|| FsError::common("batch Load store unavailable"))?
+                .admit(job, files, size, expected_mount.is_some());
+        }
         let job = self.store.create_or_get_by_request_id_checked(job)?;
         if allow_auto_repair && planner.auto_repair_eligible(job.kind, job.state) {
             self.maybe_auto_repair_terminal_load(job)
@@ -453,6 +704,19 @@ where
             .ok_or_else(|| FsError::job_not_found(job_id))
     }
 
+    fn batch_store_for_job(&self, job_id: &str) -> Option<&dyn super::LoadBatchStore> {
+        self.store
+            .load_batches()
+            .filter(|_| job_id.starts_with(super::BATCH_RUN_PREFIX))
+    }
+
+    pub(super) fn get_transfer_metadata(&self, job_id: &str) -> FsResult<TransferJobRecord> {
+        match self.batch_store_for_job(job_id) {
+            Some(batches) => batches.batch_metadata(job_id),
+            None => self.get_transfer(job_id),
+        }
+    }
+
     pub fn retry_transfer(&self, job_id: &str) -> FsResult<TransferJobRecord> {
         let job = self.retry_transfer_inner(job_id)?;
         self.record_submit_accepted(&job);
@@ -490,6 +754,7 @@ where
                 protocol_version: Some(TRANSFER_PROTOCOL_VERSION),
             },
             false,
+            None,
         )
     }
 
@@ -499,20 +764,100 @@ where
         page_size: Option<u32>,
         page_token: Option<String>,
     ) -> FsResult<TransferStatusPage> {
-        let job = self.get_transfer(job_id)?;
-        let progress = self.store.list_task_progress(&job.job_id, job.run_id)?;
-        let counts = summarize_transfer_tasks(&progress, now_ms()).counts;
-        let total = progress.len();
-        drop(progress);
+        let (job, counts) = if let Some(batches) = self.batch_store_for_job(job_id) {
+            batches.batch_status(job_id)?
+        } else {
+            let job = self.get_transfer(job_id)?;
+            let progress = self.store.list_task_progress(&job.job_id, job.run_id)?;
+            (job, summarize_transfer_tasks(&progress, now_ms()).counts)
+        };
+        let total = usize::try_from(
+            counts.pending
+                + counts.running
+                + counts.completed
+                + counts.failed
+                + counts.canceled
+                + counts.stale,
+        )
+        .map_err(|_| FsError::common("task count exceeds addressable page range"))?;
         let (tasks, next_page_token) =
             self.page_tasks(&job, &counts, total, page_size, page_token)?;
         Ok((job, counts, tasks, next_page_token))
+    }
+
+    /// Job detail with a filtered task page and the distinct workers that
+    /// appear on the job's tasks, for UI filter options.
+    ///
+    /// Batch runs keep the upstream summary-only path: their per-file rows live
+    /// in the batch store, not the regular task table, so they expose no
+    /// filtered page and no worker facets.
+    pub fn get_transfer_status_with_workers(
+        &self,
+        job_id: &str,
+        page_size: Option<u32>,
+        page_token: Option<String>,
+        filter: &TransferTaskFilter,
+    ) -> FsResult<TransferStatusWithWorkersPage> {
+        if self.batch_store_for_job(job_id).is_some() {
+            let (job, counts, tasks, next_page_token) =
+                self.get_transfer_status(job_id, page_size, page_token)?;
+            return Ok((job, counts, tasks, next_page_token, Vec::new()));
+        }
+        let job = self.get_transfer(job_id)?;
+        let tasks = self.store.list_task_progress(&job.job_id, job.run_id)?;
+        let counts = summarize_transfer_tasks(&tasks, now_ms()).counts;
+        let workers = self.task_workers(&tasks);
+        let total = tasks.len();
+        if filter.is_empty() {
+            drop(tasks);
+            let (page, next_page_token) =
+                self.page_tasks(&job, &counts, total, page_size, page_token)?;
+            return Ok((job, counts, page, next_page_token, workers));
+        }
+        let prepared = filter.prepare();
+        let needs_address = prepared.worker.is_some();
+        let filtered: Vec<_> = tasks
+            .into_iter()
+            .filter(|task| {
+                // Resolving an address reads the cluster snapshot and clones
+                // its strings; only a worker filter consumes it.
+                let address = needs_address
+                    .then(|| self.worker_address(task.worker_id, &task.worker_session_id))
+                    .flatten();
+                prepared.matches(task, address.as_ref())
+            })
+            .collect();
+        let (page, next_page_token) =
+            page_task_records(&job, &counts, filtered, page_size, page_token)?;
+        Ok((job, counts, page, next_page_token, workers))
+    }
+
+    /// Distinct workers that appear on the job's tasks. A worker that is no
+    /// longer live still yields its numeric id so the UI can filter by it.
+    fn task_workers(&self, tasks: &[TransferTaskRecord]) -> Vec<WorkerAddress> {
+        let mut seen = std::collections::HashSet::new();
+        let mut workers = Vec::new();
+        for task in tasks {
+            if task.worker_id == 0 || !seen.insert(task.worker_id) {
+                continue;
+            }
+            workers.push(
+                self.worker_address(task.worker_id, &task.worker_session_id)
+                    .unwrap_or(WorkerAddress {
+                        worker_id: task.worker_id,
+                        ..Default::default()
+                    }),
+            );
+        }
+        workers.sort_unstable_by_key(|worker| worker.worker_id);
+        workers
     }
 
     /// One page of transfer jobs, before the proto conversion.
     fn list_transfer_records(
         &self,
         req: ListTransfersRequest,
+        excluded_submitters: Vec<String>,
     ) -> FsResult<(Vec<TransferJobRecord>, Option<String>)> {
         let page_size = bounded_page_size(req.page_size);
         let offset = parse_page_token(req.page_token)?;
@@ -520,6 +865,7 @@ where
             kind: req.kind.map(transfer_kind).transpose()?,
             state: req.state.map(transfer_state).transpose()?,
             submitter: non_empty_filter(req.submitter),
+            excluded_submitters,
             tenant: non_empty_filter(req.tenant),
             path: non_empty_filter(req.path),
             limit: page_size + 1,
@@ -536,8 +882,22 @@ where
     }
 
     pub fn list_transfers(&self, req: ListTransfersRequest) -> FsResult<ListTransfersResponse> {
-        let (jobs, next_page_token) = self.list_transfer_records(req)?;
+        self.list_transfers_excluding(req, Vec::new())
+    }
+
+    /// `list_transfers` with submitters to leave out, for callers that want
+    /// Curvine's own background work (see `INTERNAL_SUBMITTERS`) hidden.
+    pub fn list_transfers_excluding(
+        &self,
+        req: ListTransfersRequest,
+        excluded_submitters: Vec<String>,
+    ) -> FsResult<ListTransfersResponse> {
+        let (jobs, next_page_token) = self.list_transfer_records(req, excluded_submitters)?;
         Ok(ListTransfersResponse {
+            max_load_hints: self.batch_load.map(|(_, limit)| limit as u64),
+            supports_batch_load: Some(
+                self.batch_load.is_some() && self.enabled_kinds.contains(&TransferKind::Load),
+            ),
             jobs: jobs.into_iter().map(job_to_proto).collect(),
             next_page_token,
         })
@@ -690,11 +1050,63 @@ where
     }
 }
 
+/// Pages already-filtered task records under the same RPC byte budget as
+/// [`TransferService::page_tasks`].
+fn page_task_records(
+    job: &TransferJobRecord,
+    counts: &TransferTaskCounts,
+    tasks: Vec<TransferTaskRecord>,
+    page_size: Option<u32>,
+    page_token: Option<String>,
+) -> FsResult<(Vec<TransferTaskStatusProto>, Option<String>)> {
+    let offset = parse_page_token(page_token)?;
+    let page_size = (page_size.unwrap_or(0) as usize).min(MAX_LIST_PAGE_SIZE);
+    let total = tasks.len();
+    if page_size == 0 || offset >= total {
+        return Ok((Vec::new(), None));
+    }
+    const MAX_STATUS_BYTES: usize = curvine_rpc::message::MAX_FRAME_SIZE as usize - 4096;
+    let mut bytes =
+        job_to_proto(job.clone()).encoded_len() + task_summary_to_proto(*counts).encoded_len();
+    let mut page = Vec::new();
+    for task in tasks.into_iter().skip(offset) {
+        if page.len() >= page_size {
+            break;
+        }
+        let task = task_to_proto(task)?;
+        let size = task.encoded_len().saturating_add(16);
+        if bytes.saturating_add(size) > MAX_STATUS_BYTES {
+            if page.is_empty() {
+                return Err(FsError::common(
+                    "Single transfer task status exceeds RPC response budget",
+                ));
+            }
+            break;
+        }
+        bytes += size;
+        page.push(task);
+    }
+    let next = offset + page.len();
+    let token = (!page.is_empty() && next < total).then(|| next.to_string());
+    Ok((page, token))
+}
+
 struct TransferReportEnvelope {
     queued_at: std::time::Instant,
     req: TransferTaskReportRequest,
     state: TransferTaskState,
     reply: Option<mpsc::Sender<FsResult<bool>>>,
+}
+
+fn batch_success_id(envelope: &TransferReportEnvelope) -> Option<String> {
+    let req = &envelope.req;
+    if envelope.state != TransferTaskState::Completed
+        || req.result_inline.is_some()
+        || req.result_ref.is_some()
+    {
+        return None;
+    }
+    super::batch_load::report_file_id(&req.job_id, req.run_id, &req.task_id)
 }
 
 #[derive(Hash, Eq, PartialEq)]
@@ -798,14 +1210,63 @@ where
                     };
                     while let Ok(first) = receiver.recv() {
                         let envelopes = drain_report_batch(&receiver, first, batch_size, coalesce);
-                        apply_reports_by_job(envelopes, task_stale_timeout_ms, |reports| {
-                            store.update_task_reports(reports)
-                        });
+                        Self::apply_report_window(&store, task_stale_timeout_ms, envelopes);
                     }
                 })
                 .map_err(|_| FsError::common("Unable to start the transfer report processor"))?;
         }
         Ok(())
+    }
+
+    fn apply_report_window(
+        store: &S,
+        task_stale_timeout_ms: i64,
+        envelopes: Vec<TransferReportEnvelope>,
+    ) {
+        let apply_jobs = |group| {
+            apply_reports_by_job(group, task_stale_timeout_ms, |reports| {
+                store.update_task_reports(reports)
+            })
+        };
+        let Some(batches) = store.load_batches() else {
+            return apply_jobs(envelopes);
+        };
+
+        // Preserve arrival order between file and job report paths. Only consecutive
+        // file completions can share the cross-file completion transaction.
+        let mut pending = envelopes
+            .into_iter()
+            .map(|e| (batch_success_id(&e), e))
+            .peekable();
+        while let Some((id, first)) = pending.next() {
+            if let Some(id) = id {
+                let mut successes = vec![(id, first)];
+                while let Some((Some(id), e)) = pending.next_if(|(id, _)| id.is_some()) {
+                    successes.push((id, e));
+                }
+                let result = batches.complete_files(
+                    successes
+                        .iter()
+                        .map(|(id, e)| (id.clone(), e.req.progress.loaded_size))
+                        .collect(),
+                );
+                for (id, envelope) in successes {
+                    if let Some(reply) = envelope.reply {
+                        let ack = result
+                            .as_ref()
+                            .map(|ids| ids.contains(&id))
+                            .map_err(|e| FsError::transfer_store_unavailable(e.to_string()));
+                        let _ = reply.send(ack);
+                    }
+                }
+            } else {
+                let mut jobs = vec![first];
+                while let Some((_, e)) = pending.next_if(|(id, _)| id.is_none()) {
+                    jobs.push(e);
+                }
+                apply_jobs(jobs);
+            }
+        }
     }
 
     fn report_task(
@@ -1359,6 +1820,123 @@ mod report_batch_tests {
             reply: Some(reply),
         };
         (envelope, answer)
+    }
+
+    #[test]
+    fn only_plain_batch_file_completions_can_share_a_transaction() {
+        let id = format!("{}{}", crate::transfer::BATCH_FILE_PREFIX, Uuid::nil());
+        let (mut file, _) = envelope(&id, &format!("{id}_task_0"), 10);
+        assert_eq!(batch_success_id(&file).as_ref(), Some(&id));
+        assert_eq!(batch_success_id(&envelope("job", "job_task_0", 10).0), None);
+
+        file.state = TransferTaskState::Failed;
+        assert_eq!(batch_success_id(&file), None);
+        file.state = TransferTaskState::Completed;
+        file.req.result_inline = Some(vec![1]);
+        assert_eq!(batch_success_id(&file), None);
+        file.req.result_inline = None;
+        file.req.result_ref = Some("s3://bucket/result".into());
+        assert_eq!(batch_success_id(&file), None);
+        file.req.result_ref = None;
+        file.req.run_id = 2;
+        assert_eq!(batch_success_id(&file), None);
+        file.req.run_id = 1;
+        file.req.task_id = format!("{id}_task_1");
+        assert_eq!(batch_success_id(&file), None);
+    }
+
+    #[cfg(feature = "transfer-store-postgres")]
+    #[test]
+    fn postgres_mixed_terminal_window_isolates_completion_errors_and_replies() {
+        use crate::transfer::{
+            service_test::pg_schema, store_test, LoadBatchStore, PostgresTransferStore,
+        };
+
+        let Some((url, _schema)) = pg_schema::test_store_url() else {
+            eprintln!("CURVINE_TRANSFER_POSTGRES_URL is not set; skipping mixed report test");
+            return;
+        };
+        let store = PostgresTransferStore::open(&url).unwrap();
+        store.configure(true).unwrap();
+        let mut job = store_test::job(TransferKind::Load);
+        job.state = TransferState::Running;
+        store
+            .create_or_get_by_request_id_checked(job.clone())
+            .unwrap();
+        let mut task = store_test::task(&job);
+        task.state = TransferTaskState::Running;
+        task.attempt_id = 1;
+        task.worker_session_id = "session".into();
+        let (ordinary, ordinary_ack) = envelope(&job.job_id, &task.task_id, 100);
+        store.insert_tasks(vec![task]).unwrap();
+
+        let manifest = store_test::job_with_paths(
+            TransferKind::Load,
+            "manifest",
+            "mixed-files",
+            "file:///source",
+            "/cache",
+        );
+        let paths = (0..5)
+            .map(|i| (format!("file:///source/{i}"), format!("/cache/{i}")))
+            .collect();
+        store.admit(manifest, paths, 5, false).unwrap();
+        assert!(store.advance(2).unwrap());
+        let files = store.claim(60_000, 3, 5).unwrap();
+        assert_eq!(files.len(), 5);
+        let file = |i: usize, bytes| {
+            let id = &files[i].job.job_id;
+            let (mut report, ack) = envelope(id, &format!("{id}_task_0"), bytes);
+            report.req.attempt_id = files[i].attempt;
+            (report, ack)
+        };
+        let (a, a_ack) = file(0, 10);
+        let (b, b_ack) = file(1, 20);
+        let (c, c_ack) = file(2, 30);
+        let (d, d_ack) = file(3, 40);
+        let (mut failed, failed_ack) = file(4, 50);
+        failed.state = TransferTaskState::Failed;
+        let (replay, replay_ack) = file(0, 11);
+        let missing_id = format!("{}{}", crate::transfer::BATCH_FILE_PREFIX, Uuid::nil());
+        let (missing, missing_ack) = envelope(&missing_id, &format!("{missing_id}_task_0"), 60);
+
+        // D rejects the entire C+D transaction, but not A+B across the ordinary
+        // job boundary. Supply one drain window without relying on thread timing.
+        let mut db = pg_schema::admin_client(&url).unwrap();
+        db.batch_execute(
+            "alter table transfer_load_files add constraint reject_d check (bytes <> 40)",
+        )
+        .unwrap();
+        TransferReportDispatcher::apply_report_window(
+            &store,
+            60_000,
+            vec![a, b, ordinary, c, d, failed, replay, missing],
+        );
+        for ack in [a_ack, b_ack, ordinary_ack, failed_ack, replay_ack] {
+            assert!(ack.try_recv().unwrap().unwrap());
+            assert!(ack.try_recv().is_err());
+        }
+        assert!(!missing_ack.try_recv().unwrap().unwrap());
+        assert!(missing_ack.try_recv().is_err());
+        for ack in [c_ack, d_ack] {
+            let error = ack.try_recv().unwrap().unwrap_err();
+            assert!(error.to_string().contains("reject_d"), "{error}");
+            assert!(ack.try_recv().is_err());
+        }
+        let tasks = store.list_transfer_tasks(&job.job_id, job.run_id).unwrap();
+        assert_eq!(tasks[0].state, TransferTaskState::Completed);
+        assert_eq!(tasks[0].progress.loaded_size, 100);
+        // A keeps the first completion's bytes, C+D remain leased, and the
+        // failed file is queued for retry even though its report was accepted.
+        for (file, expected) in files.iter().zip([(3, 10), (3, 20), (2, 0), (2, 0), (1, 0)]) {
+            let row = db
+                .query_one(
+                    "select state, bytes from transfer_load_files where id=$1",
+                    &[&file.id],
+                )
+                .unwrap();
+            assert_eq!((row.get::<_, i32>(0), row.get::<_, i64>(1)), expected);
+        }
     }
 
     /// A queue of `tasks` reports. Its sender stays open, so a writer that

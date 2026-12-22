@@ -17,8 +17,12 @@ scripts/check-deps.sh --mode final
 
 `report` mode prints known violations as warnings. `ci` mode enforces client-side
 gates: `curvine-client-core`, minimal `curvine-cli`, minimal Java/Python SDKs,
-the SPDK/RDMA feature-isolation check, and production reverse dependencies on
-`curvine-tests`. `final` mode additionally requires that the `orpc` and
+the SPDK/RDMA feature-isolation check, production reverse dependencies on
+`curvine-tests`, and direct dependencies on `curvine-build-info` outside the
+allowed boundary (`curvine-client`, `curvine-cli`, `curvine-server`). It also
+keeps `curvine-build-info` out of shared client, server, metadata and storage
+dependency trees so Git changes only invalidate application and SDK builds.
+`final` mode additionally requires that the `orpc` and
 `curvine-common` facade packages are gone from the workspace and that the
 `curvine-fuse` default tree stays free of those facades and heavy UFS paths.
 

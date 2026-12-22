@@ -13,11 +13,11 @@
 // limitations under the License.
 
 use crate::{UfsFileSystem, UfsReader};
-use curvine_client_core::file::FsReader;
+use curvine_client_core::file::{FsContext, FsReader};
 use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
-use curvine_fs_api::{FileSystem, Path, Reader};
+use curvine_fs_api::{FileSystem, Path, Reader, UfsReadSource};
 use curvine_io::DataSlice;
 use curvine_model::{FileBlocks, FileStatus};
 use log::warn;
@@ -47,6 +47,7 @@ pub struct FallbackFsReader {
     /// Uses UfsReader (not UnifiedReader) to avoid a recursive type/async-fn cycle:
     /// UnifiedReader::Fallback(FallbackFsReader) -> UfsReader (no Fallback variant).
     ufs_reader: Option<UfsReader>,
+    read_source: UfsReadSource,
     ufs_path: Path,
     ufs_fs: UfsFileSystem,
     /// True when the mount is FsMode. Controls whether the snapshot consistency check
@@ -64,9 +65,17 @@ impl FallbackFsReader {
         Self {
             cv_reader,
             ufs_reader: None,
+            read_source: UfsReadSource::Foreground,
             ufs_path,
             ufs_fs,
             is_fs_mode,
+        }
+    }
+
+    pub(super) fn set_ufs_source(&mut self, source: UfsReadSource) {
+        self.read_source = source;
+        if let Some(reader) = &mut self.ufs_reader {
+            reader.set_ufs_source(source);
         }
     }
 
@@ -96,29 +105,37 @@ impl FallbackFsReader {
     }
 }
 
-/// Returns true for errors caused by a worker being unavailable (IO, pipeline, timeout).
-/// These trigger a UFS fallback. Other error kinds (e.g. NotLeaderMaster) are not
-/// worker errors — the RPC layer handles master failover via retry.
-pub(crate) fn is_worker_err(e: &FsError) -> bool {
-    if matches!(
-        e,
-        FsError::IO(_) | FsError::Pipeline(_) | FsError::Timeout(_) | FsError::NoAvailableWorker(_)
-    ) {
-        return true;
+/// Preserve the worker-error allowlist. Master failover is handled by RPC.
+fn worker_fallback_reason(err: &FsError) -> Option<&'static str> {
+    use std::io::ErrorKind::*;
+    match err {
+        FsError::IO(io) => match io.kind() {
+            AddrNotAvailable | ConnectionRefused | ConnectionAborted | ConnectionReset
+            | NotConnected | BrokenPipe | NetworkUnreachable | HostUnreachable => {
+                Some("connect_error")
+            }
+            _ => Some("read_error"),
+        },
+        // NoAvailableWorker also covers an empty replica list and failed block
+        // opens. The original socket error, if any, is no longer available.
+        FsError::Pipeline(_) | FsError::Timeout(_) | FsError::NoAvailableWorker(_) => {
+            Some("read_error")
+        }
+        FsError::Common(_) => {
+            let msg = err.to_string().to_lowercase();
+            if msg.contains("connection refused")
+                || msg.contains("connection reset")
+                || msg.contains("broken pipe")
+            {
+                Some("connect_error")
+            } else if msg.contains("early eof") || msg.contains("sender dropped") {
+                Some("read_error")
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-
-    // In some read paths, connection-level worker failures are wrapped as Common.
-    // Treat well-known transport failure signatures as worker failures too.
-    if matches!(e, FsError::Common(_)) {
-        let msg = e.to_string().to_lowercase();
-        return msg.contains("connection refused")
-            || msg.contains("connection reset")
-            || msg.contains("early eof")
-            || msg.contains("broken pipe")
-            || msg.contains("sender dropped");
-    }
-
-    false
 }
 
 impl Reader for FallbackFsReader {
@@ -181,7 +198,10 @@ impl Reader for FallbackFsReader {
         match self.cv_reader.read_chunk0().await {
             Ok(data) => Ok(data),
 
-            Err(e) if is_worker_err(&e) => {
+            Err(e) => {
+                let Some(reason) = worker_fallback_reason(&e) else {
+                    return Err(e);
+                };
                 let pos = self.cv_reader.pos();
                 warn!(
                     "Curvine worker error at pos {} for {} (fs_mode={}), falling back to UFS: {}",
@@ -206,14 +226,17 @@ impl Reader for FallbackFsReader {
                     self.validate_ufs_consistency().await?;
                 }
 
+                FsContext::get_metrics()
+                    .ufs_fallback
+                    .with_label_values(&[reason])
+                    .inc();
                 let mut ufs: UfsReader = self.ufs_fs.open_ufs(&self.ufs_path).await?;
+                ufs.set_ufs_source(self.read_source);
                 ufs.seek(pos).await?;
                 let data = ufs.read_chunk0().await?;
                 self.ufs_reader = Some(ufs);
                 Ok(data)
             }
-
-            Err(e) => Err(e),
         }
     }
 
@@ -271,7 +294,7 @@ mod tests {
     use std::io;
     use std::time::Duration;
 
-    // --- TC-1 to TC-5: is_worker_err classification ---
+    // --- TC-1 to TC-5: worker fallback classification ---
 
     #[test]
     fn test_is_worker_err_io() {
@@ -279,14 +302,18 @@ mod tests {
             io::ErrorKind::ConnectionReset,
             "connection reset",
         )));
-        assert!(is_worker_err(&e));
+        assert_eq!(worker_fallback_reason(&e), Some("connect_error"));
+        let unavailable = FsError::IO(ErrorImpl::with_source(io::Error::from(
+            io::ErrorKind::AddrNotAvailable,
+        )));
+        assert_eq!(worker_fallback_reason(&unavailable), Some("connect_error"));
     }
 
     #[test]
     fn test_is_worker_err_pipeline() {
         // Uses the public constructor to avoid touching ErrorImpl internals.
         let e = FsError::pipeline_error(42, "worker unreachable");
-        assert!(is_worker_err(&e));
+        assert_eq!(worker_fallback_reason(&e), Some("read_error"));
     }
 
     #[tokio::test]
@@ -296,26 +323,26 @@ mod tests {
             .await
             .unwrap_err();
         let e = FsError::Timeout(ErrorImpl::with_source(elapsed));
-        assert!(is_worker_err(&e));
+        assert!(worker_fallback_reason(&e).is_some());
     }
 
     #[test]
     fn test_is_worker_err_not_leader_master() {
         // Master failover is handled by RPC retry, not UFS fallback.
         let e = FsError::not_leader("not leader");
-        assert!(!is_worker_err(&e));
+        assert!(worker_fallback_reason(&e).is_none());
     }
 
     #[test]
     fn test_is_worker_err_file_not_found() {
         let e = FsError::file_not_found("/test/path");
-        assert!(!is_worker_err(&e));
+        assert!(worker_fallback_reason(&e).is_none());
     }
 
     #[test]
     fn test_is_worker_err_common_connection_refused() {
         let e = FsError::common("Connection refused (os error 111)");
-        assert!(is_worker_err(&e));
+        assert_eq!(worker_fallback_reason(&e), Some("connect_error"));
     }
 
     // TC: a "no available worker" failure (all block replicas exhausted mid-read)
@@ -328,7 +355,7 @@ mod tests {
         let e = FsError::no_available_worker(
             "There is no available worker, locs: [], failed workers: []",
         );
-        assert!(is_worker_err(&e));
+        assert_eq!(worker_fallback_reason(&e), Some("read_error"));
     }
 
     // Regression guard: this is exactly the bug we fixed. Before typing the
@@ -340,6 +367,6 @@ mod tests {
     #[test]
     fn test_is_worker_err_common_no_available_worker_not_matched() {
         let e = FsError::common("There is no available worker, locs: [], failed workers: []");
-        assert!(!is_worker_err(&e));
+        assert!(worker_fallback_reason(&e).is_none());
     }
 }

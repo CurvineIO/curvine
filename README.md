@@ -26,10 +26,12 @@
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.86%2B-orange" alt="Rust"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/CurvineIO/curvine"><img src="https://api.scorecard.dev/projects/github.com/CurvineIO/curvine/badge" alt="OpenSSF Scorecard"></a>
   <a href="https://www.bestpractices.dev/projects/18082"><img src="https://www.bestpractices.dev/projects/18082/badge" alt="OpenSSF Best Practices"></a>
+  <a href="https://app.fossa.com/projects/git%2Bgithub.com%2FCurvineIO%2Fcurvine?ref=badge_shield"><img src="https://app.fossa.com/api/projects/git%2Bgithub.com%2FCurvineIO%2Fcurvine.svg?type=shield" alt="FOSSA Status"></a>
 </p>
 
 <p align="center">
-  <a href="https://join.slack.com/t/curvineio/shared_invite/zt-4673r43cn-prajma_q5ZI3BUxuaY5kiQ"><img src="https://img.shields.io/badge/Slack-Join%20our%20community-4A154B?style=for-the-badge&logo=slack&logoColor=white" alt="Join our Slack"></a>
+  <a href="https://inviter.co/cncf"><img src="https://img.shields.io/badge/Slack-Join%20our%20community-4A154B?style=for-the-badge&logo=slack&logoColor=white" alt="Join our Slack"></a><br>
+  Join CNCF Slack, then join the <code>#curvine</code> channel.
 </p>
 
 <p align="center">
@@ -150,7 +152,7 @@ The [Quick Start guide](https://curvineio.github.io/docs/Deploy/quick-start/) co
 
 ## 🏗️ Architecture
 
-![curvine-architecture](images/curvine-architecture.png)
+![Curvine architecture: access layer, protocol layer, cluster core, and storage layer](images/curvine-architecture.png)
 
 Curvine has four layers, color-coded in the diagram above:
 
@@ -220,7 +222,7 @@ More results, including FIO and small-file reads, are in the [benchmark docs](ht
 
 ## 💬 Community
 
-- **Chat:** [Slack](https://join.slack.com/t/curvineio/shared_invite/zt-4673r43cn-prajma_q5ZI3BUxuaY5kiQ) or [Discord](https://discord.gg/xfxMQKv3)
+- **Chat:** Join [CNCF Slack](https://inviter.co/cncf), then search for and join the `#curvine` channel, or chat on [Discord](https://discord.gg/xfxMQKv3)
 - **Questions and ideas:** [GitHub Discussions](https://github.com/CurvineIO/curvine/discussions)
 - **Bugs and feature requests:** [GitHub Issues](https://github.com/CurvineIO/curvine/issues)
 - **Using Curvine?** Add your company to [ADOPTERS.md](ADOPTERS.md).
@@ -251,3 +253,5 @@ Curvine is a [Cloud Native Computing Foundation](https://www.cncf.io/) sandbox p
 ## 📜 License
 
 Curvine is licensed under the [Apache License 2.0](LICENSE).
+
+[![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2FCurvineIO%2Fcurvine.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2FCurvineIO%2Fcurvine?ref=badge_large)

@@ -37,6 +37,12 @@ use std::pin::Pin;
 use std::time::Duration;
 use tokio::time::error::Elapsed;
 
+#[cfg(any(feature = "opendal-oss", feature = "opendal-s3"))]
+mod http_metrics;
+mod read_metrics;
+#[cfg(all(test, any(feature = "opendal-oss", feature = "opendal-s3")))]
+mod read_metrics_tests;
+
 fn storage_error(
     operation: impl AsRef<str>,
     path: impl AsRef<str>,
@@ -407,6 +413,7 @@ impl ReadPolicy {
 
 /// OpenDAL Reader implementation
 pub struct OpendalReader {
+    pub read_source: curvine_fs_api::UfsReadSource,
     operator: Operator,
     path: Path,
     object_path: String,
@@ -467,6 +474,7 @@ impl OpendalReader {
             self.byte_stream = None;
             let data = self.range_read().await?;
 
+            self.read_source.record(data.len());
             self.read_policy = ReadPolicy::Sequential;
             self.last_read_end = self.pos + data.len() as i64;
             return Ok(DataSlice::Bytes(data));
@@ -483,8 +491,7 @@ impl OpendalReader {
         }
 
         if self.byte_stream.is_none() {
-            let reader = self
-                .operator
+            let reader = read_metrics::for_stream(&self.operator, self.read_source)
                 .reader_with(&self.object_path)
                 .chunk(self.chunk_size)
                 .concurrent(self.concurrent)
@@ -936,7 +943,7 @@ impl OpendalFileSystem {
                     .map_err(|e| FsError::common(format!("Failed to create OSS operator: {}", e)))?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(http_metrics::instrument(base_op), &conf)?
             }
 
             #[cfg(any(feature = "opendal-hdfs", feature = "opendal-hdfs-native"))]
@@ -992,7 +999,7 @@ impl OpendalFileSystem {
                     .map_err(|e| FsError::common(format!("Failed to create S3 operator: {}", e)))?
                     .finish();
 
-                Self::add_stability_layers(base_op, &conf)?
+                Self::add_stability_layers(http_metrics::instrument(base_op), &conf)?
             }
 
             #[cfg(feature = "opendal-gcs")]
@@ -1480,6 +1487,7 @@ impl FileSystem<OpendalWriter, OpendalReader> for OpendalFileSystem {
         let status = Self::read_status(path, &metadata);
 
         Ok(OpendalReader {
+            read_source: Default::default(),
             operator: self.operator.clone(),
             path: path.clone(),
             object_path,
