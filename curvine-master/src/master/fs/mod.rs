@@ -39,7 +39,7 @@ mod full_block_report;
 mod follower_block_report;
 
 mod master_filesystem;
-pub(crate) use self::master_filesystem::BlockInodeState;
+pub(crate) use self::master_filesystem::{BlockInodeState, BlockInodeStatus};
 pub use self::master_filesystem::{
     BlockReportResult, CompleteFileOptions, DeleteMode, MasterFilesystem, ReapClaim, ReapStep,
     SessionSummary,
