@@ -18,7 +18,7 @@ use crate::master::meta::LockMeta;
 use crate::master::MetadataCodec;
 use curvine_core_error::{err_box, CommonResult};
 use curvine_model::{BlockLocation, FileLock, MountInfo};
-use curvine_rocksdb::{DBConf, DBEngine, ReadOptions, RocksIterator, RocksUtils};
+use curvine_rocksdb::{DBConf, DBEngine, DbReadSnapshot, ReadOptions, RocksIterator, RocksUtils};
 use curvine_rocksdb::{
     DBIteratorWithThreadMode, DBPinnableSlice, Error, WriteBatchWithTransaction, DB,
 };
@@ -182,6 +182,11 @@ impl RocksInodeStore {
 
     pub fn inodes_iter(&self) -> CommonResult<RocksIterator<'_>> {
         self.db.scan(Self::CF_INODES)
+    }
+
+    /// Consistent point-in-time read view over every column family.
+    pub fn read_snapshot(&self) -> DbReadSnapshot<'_> {
+        self.db.read_snapshot()
     }
 
     pub fn edges_iter(&self, id: i64) -> CommonResult<RocksIterator<'_>> {
