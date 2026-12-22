@@ -246,3 +246,242 @@ impl Default for DirSpaceSnapshotStore {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::master::meta::inode::ROOT_INODE_ID;
+    use crate::master::space::types::{DirAgg, SnapshotMeta};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn snapshot(root_id: i64, entries: Vec<(i64, DirAgg)>) -> DirSpaceSnapshot {
+        DirSpaceSnapshot {
+            meta: SnapshotMeta {
+                generation: 0, // assigned by the store on publish
+                started_ms: 1_000,
+                finished_ms: 2_000,
+                inode_count: entries.len() as u64 + 1,
+                edge_count: entries.len() as u64,
+                anomaly_count: 0,
+                degraded: false,
+            },
+            root_id,
+            term: 0,
+            config_epoch: 0,
+            started: std::time::Instant::now(),
+            source: SnapshotSource::Global,
+            entries: entries.into_iter().collect::<HashMap<_, _>>(),
+            quotas: HashMap::new(),
+        }
+    }
+
+    fn point_snapshot(root_id: i64, entries: Vec<(i64, DirAgg)>) -> DirSpaceSnapshot {
+        let mut s = snapshot(root_id, entries);
+        s.source = SnapshotSource::TrackedPoint;
+        s
+    }
+
+    fn dir_agg(bytes: u64, files: u64, dirs: u64) -> DirAgg {
+        DirAgg {
+            logical_bytes: bytes,
+            cache_bytes: bytes,
+            replicated_bytes: bytes,
+            file_count: files,
+            directory_count: dirs,
+        }
+    }
+
+    #[test]
+    fn query_without_any_snapshot_misses() {
+        let store = DirSpaceSnapshotStore::new();
+        assert!(matches!(
+            store.query(ROOT_INODE_ID, None),
+            Err(SnapshotMiss::NoSnapshot)
+        ));
+        assert!(store.global().is_none());
+    }
+
+    #[test]
+    fn global_only_query() {
+        let store = DirSpaceSnapshotStore::new();
+        store.publish_global(snapshot(
+            ROOT_INODE_ID,
+            vec![(ROOT_INODE_ID, dir_agg(1, 1, 1))],
+        ));
+
+        let res = store.query(ROOT_INODE_ID, None).expect("must hit");
+        assert_eq!(res.source, SnapshotSource::Global);
+        assert_eq!(res.snapshot.meta.generation, 1);
+        assert_eq!(res.snapshot.entries[&ROOT_INODE_ID].logical_bytes, 1);
+
+        // Unknown inode in an existing global generation is a miss, not zero.
+        assert!(matches!(
+            store.query(999_999, None),
+            Err(SnapshotMiss::NotInSnapshot)
+        ));
+    }
+
+    #[test]
+    fn newer_point_beats_global() {
+        let store = DirSpaceSnapshotStore::new();
+        store.publish_global(snapshot(
+            ROOT_INODE_ID,
+            vec![(ROOT_INODE_ID, dir_agg(1, 1, 1)), (42, dir_agg(1, 1, 1))],
+        ));
+
+        let point = point_snapshot(10, vec![(42, dir_agg(7, 3, 2)), (10, dir_agg(0, 0, 1))]);
+        store.publish_point("/mnt/a", point);
+
+        let res = store.query(42, Some("/mnt/a")).expect("point must hit");
+        assert_eq!(res.source, SnapshotSource::TrackedPoint);
+        assert_eq!(res.snapshot.meta.generation, 2);
+        assert_eq!(res.snapshot.entries[&42].logical_bytes, 7);
+
+        // Point that does not contain the inode falls back to global.
+        let res = store
+            .query(ROOT_INODE_ID, Some("/mnt/a"))
+            .expect("global fallback");
+        assert_eq!(res.source, SnapshotSource::Global);
+        assert_eq!(res.snapshot.meta.generation, 1);
+    }
+
+    #[test]
+    fn older_point_never_beats_global() {
+        let store = DirSpaceSnapshotStore::new();
+        let point = point_snapshot(10, vec![(42, dir_agg(7, 3, 2))]);
+        store.publish_point("/mnt/a", point);
+        store.publish_global(snapshot(ROOT_INODE_ID, vec![(42, dir_agg(1, 1, 1))]));
+
+        // The point (generation 1) is older than global (generation 2): even
+        // though it contains the inode, global wins.
+        let res = store.query(42, Some("/mnt/a")).expect("global wins");
+        assert_eq!(res.source, SnapshotSource::Global);
+        assert_eq!(res.snapshot.meta.generation, 2);
+    }
+
+    #[test]
+    fn point_replacement_and_removal() {
+        let store = DirSpaceSnapshotStore::new();
+        store.publish_point("/mnt/a", point_snapshot(10, vec![(42, dir_agg(1, 1, 1))]));
+        store.publish_point("/mnt/a", point_snapshot(10, vec![(42, dir_agg(5, 2, 1))]));
+        let res = store.query(42, Some("/mnt/a")).expect("must hit");
+        assert_eq!(res.snapshot.entries[&42].logical_bytes, 5);
+
+        assert!(store.remove_point("/mnt/a"));
+        assert!(!store.remove_point("/mnt/a"));
+        assert!(matches!(
+            store.query(42, Some("/mnt/a")),
+            Err(SnapshotMiss::NoSnapshot)
+        ));
+    }
+
+    #[test]
+    fn failed_round_keeps_previous_generation() {
+        let store = DirSpaceSnapshotStore::new();
+        let first = store.publish_global(snapshot(ROOT_INODE_ID, vec![(42, dir_agg(1, 1, 1))]));
+
+        // A failed scan round simply never publishes; the previous generation
+        // stays queryable and unchanged.
+        assert!(store.global().is_some());
+        let res = store.query(42, None).expect("old generation retained");
+        assert_eq!(res.snapshot.meta.generation, first.meta.generation);
+        assert!(Arc::ptr_eq(&res.snapshot, &first));
+    }
+
+    #[test]
+    fn generations_are_monotonic_across_scopes() {
+        let store = DirSpaceSnapshotStore::new();
+        let mut expected = 1u64;
+        for _ in 0..100u64 {
+            let g = store.publish_global(snapshot(ROOT_INODE_ID, vec![(42, dir_agg(1, 1, 1))]));
+            assert_eq!(g.meta.generation, expected);
+            expected += 1;
+            let p = store.publish_point("/mnt/a", point_snapshot(10, vec![(42, dir_agg(1, 1, 1))]));
+            assert_eq!(p.meta.generation, expected);
+            expected += 1;
+        }
+    }
+
+    #[test]
+    fn concurrent_publishers_and_readers_never_observe_torn_generations() {
+        let store = Arc::new(DirSpaceSnapshotStore::new());
+        let stop = Arc::new(AtomicU64::new(0));
+
+        let mut writers = Vec::new();
+        for w in 0..2 {
+            let store = Arc::clone(&store);
+            let stop = Arc::clone(&stop);
+            writers.push(std::thread::spawn(move || {
+                let mut published = 0u64;
+                while stop.load(Ordering::Relaxed) == 0 && published < 100 {
+                    let entries = vec![(42, dir_agg(published, published, 1))];
+                    let snap = if w == 0 {
+                        store.publish_global(snapshot(ROOT_INODE_ID, entries))
+                    } else {
+                        store.publish_point("/mnt/a", point_snapshot(10, entries))
+                    };
+                    published += 1;
+                    assert!(snap.meta.generation >= published);
+                }
+                published
+            }));
+        }
+
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let store = Arc::clone(&store);
+            let stop = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                let mut queries = 0u64;
+                while stop.load(Ordering::Relaxed) == 0 {
+                    // A published generation is immutable: whichever snapshot
+                    // the reader observes must be internally consistent, i.e.
+                    // the bytes value must match one of the written values and
+                    // meta/entries always come from the same generation.
+                    if let Ok(res) = store.query(42, Some("/mnt/a")) {
+                        let bytes = res.snapshot.entries[&42].logical_bytes;
+                        let files = res.snapshot.entries[&42].file_count;
+                        assert_eq!(bytes, files, "torn generation observed");
+                        assert!(res.snapshot.meta.generation >= 1);
+                    }
+                    queries += 1;
+                }
+                queries
+            }));
+        }
+
+        let published: u64 = writers.into_iter().map(|h| h.join().unwrap()).sum();
+        stop.store(1, Ordering::Relaxed);
+        let _queries: u64 = readers.into_iter().map(|h| h.join().unwrap()).sum();
+
+        assert!(published >= 200);
+        // After the final publish the newest generation must be visible.
+        let res = store
+            .query(42, Some("/mnt/a"))
+            .expect("final state must hit");
+        assert_eq!(
+            res.snapshot.meta.generation,
+            store.inner.read().next_generation - 1
+        );
+    }
+
+    #[test]
+    fn point_without_global_can_serve_query() {
+        let store = DirSpaceSnapshotStore::new();
+        store.publish_point("/mnt/a", point_snapshot(10, vec![(42, dir_agg(3, 1, 1))]));
+
+        let res = store.query(42, Some("/mnt/a")).expect("point serves query");
+        assert_eq!(res.source, SnapshotSource::TrackedPoint);
+
+        // Inode not covered by the point and no global published yet.
+        assert!(matches!(
+            store.query(43, Some("/mnt/a")),
+            Err(SnapshotMiss::NoSnapshot)
+        ));
+        assert!(matches!(
+            store.query(43, None),
+            Err(SnapshotMiss::NoSnapshot)
+        ));
+    }
+}
