@@ -23,6 +23,17 @@ use std::collections::HashMap;
 // collide with a user-visible extended attribute.
 pub const INTERNAL_CTIME_XATTR: &str = "\0curvine.ctime";
 
+/// Recursive Curvine cache quota in bytes for a directory.
+pub const USER_QUOTA_BYTES_XATTR: &str = "user.curvine.quota.bytes";
+
+pub fn parse_cache_quota(value: &[u8]) -> Result<u64, &'static str> {
+    std::str::from_utf8(value)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&bytes| bytes > 0)
+        .ok_or("cache quota must be a positive integer in bytes")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FileStatus {
     pub id: i64,

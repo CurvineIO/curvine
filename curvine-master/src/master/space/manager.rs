@@ -136,9 +136,17 @@ impl DirSpaceManager {
         self.enabled
     }
 
-    /// Generation of the tracked point catalog. Starts at 0.
+    /// Generation of the tracked point catalog and admission roots.
     pub fn config_epoch(&self) -> u64 {
         self.config_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn bump_config_epoch(&self) {
+        self.config_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn scan_enabled(&self) -> bool {
+        self.tracking_enabled() || self.fs.fs_dir.read().admission.active
     }
 
     /// Effective explicit list, including `/` when the global scan is selected.
@@ -148,6 +156,13 @@ impl DirSpaceManager {
 
     pub fn tracks_root(&self) -> bool {
         self.file_paths.iter().any(|path| path == "/")
+            || self
+                .fs
+                .fs_dir
+                .read()
+                .admission
+                .roots
+                .contains_key(&crate::master::meta::inode::ROOT_INODE_ID)
     }
 
     pub fn store(&self) -> &DirSpaceSnapshotStore {
@@ -218,13 +233,39 @@ impl DirSpaceManager {
         }
     }
 
-    /// Point-scan paths from the explicit list. `/` is omitted; it selects
-    /// the global scan via [`Self::tracks_root`].
+    /// Point-scan paths from the explicit list and uncovered quota roots.
+    /// `/` is omitted; it selects the global scan via [`Self::tracks_root`].
     pub fn effective_tracked_paths(&self) -> Vec<String> {
-        self.explicit_paths()
-            .into_iter()
-            .filter(|path| path != "/")
-            .collect()
+        let mut paths = if self.tracking_enabled() {
+            self.explicit_paths()
+        } else {
+            Vec::new()
+        };
+        paths.retain(|path| path != "/");
+        if !self.tracks_root() {
+            let roots: Vec<String> = self
+                .fs
+                .fs_dir
+                .read()
+                .admission
+                .roots
+                .values()
+                .filter(|path| !crate::master::meta::trash::is_reserved_path(path))
+                .cloned()
+                .collect();
+            let mut covered: HashSet<String> = paths.iter().cloned().collect();
+            for path in roots {
+                let covered_by_ancestor = path
+                    .match_indices('/')
+                    .skip(1)
+                    .any(|(i, _)| covered.contains(&path[..i]));
+                if covered.insert(path.clone()) && !covered_by_ancestor {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort();
+        paths
     }
 
     /// Drop published snapshots that the current explicit list no longer covers.
@@ -249,7 +290,7 @@ impl DirSpaceManager {
     /// effective path list. Returns the next round-robin cursor and whether the
     /// full list was completed within the round deadline.
     pub fn try_scan_tracked_points(&self, start_index: usize) -> (ScanOutcome, usize, bool) {
-        if !self.tracking_enabled() {
+        if !self.scan_enabled() {
             return (ScanOutcome::Disabled, start_index, false);
         }
         if !self.fs.master_monitor.is_active() {
@@ -417,7 +458,7 @@ impl DirSpaceManager {
     /// on every return path. Failures never publish, so the previous good
     /// generation survives.
     pub fn try_scan_global(&self) -> ScanOutcome {
-        if !self.tracking_enabled() {
+        if !self.scan_enabled() {
             return ScanOutcome::Disabled;
         }
         if !self.fs.master_monitor.is_active() {
@@ -459,7 +500,9 @@ impl DirSpaceManager {
     ) -> CommonResult<DirSpaceSnapshot> {
         // One short store clone; the lease (and its store Arc) is dropped
         // before returning so a pending restore can proceed.
+        let term = self.fs.master_monitor.term();
         let config_epoch = self.config_epoch();
+        let started = Instant::now();
         let lease = {
             let fs_dir = self.fs.fs_dir.read();
             fs_dir.begin_snapshot_scan()?
@@ -473,6 +516,7 @@ impl DirSpaceManager {
         let mut entries = unpublished.entries;
         let root_id = unpublished.root_id;
         let root = unpublished.root;
+        let quotas = unpublished.quotas;
         // The scanner returns the root aggregate separately. Store it as-is:
         // it already counts this directory, so merging into `empty_dir()`
         // would add one extra directory.
@@ -491,8 +535,11 @@ impl DirSpaceManager {
             },
             root_id,
             source: unpublished.source,
+            term,
             config_epoch,
+            started,
             entries,
+            quotas,
         })
     }
 
@@ -540,7 +587,7 @@ impl DirSpaceManager {
         &self,
         path: &str,
     ) -> Result<crate::master::space::store::DirSpaceQueryResult, DirSpaceQueryError> {
-        if !self.tracking_enabled() {
+        if !self.scan_enabled() {
             return Err(DirSpaceQueryError::Disabled);
         }
 
@@ -551,6 +598,9 @@ impl DirSpaceManager {
         let fs_dir = self.fs.fs_dir.read();
         let dir_id = resolve_dir_id(&fs_dir, &normalized)
             .map_err(|_| DirSpaceQueryError::Path(path.to_string()))?;
+        if !self.tracking_enabled() && !fs_dir.admission.roots.contains_key(&dir_id) {
+            return Err(DirSpaceQueryError::Disabled);
+        }
         let point = Self::select_point_locked(&fs_dir, &normalized, |p| self.store.point(p));
         self.store
             .query(dir_id, point.map(|(path, _)| path))

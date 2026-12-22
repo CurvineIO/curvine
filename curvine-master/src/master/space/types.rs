@@ -18,6 +18,8 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DirAgg {
     pub logical_bytes: u64,
+    /// Resident block replica bytes of unshared, UFS-backed files.
+    pub cache_bytes: u64,
     /// Bytes consumed by every replica of the files below this directory.
     pub replicated_bytes: u64,
     pub file_count: u64,
@@ -43,12 +45,17 @@ impl DirAgg {
         add(&mut self.file_count, 1, "file_count")
     }
 
+    pub fn add_cache_bytes(&mut self, bytes: u64) -> CommonResult<()> {
+        add(&mut self.cache_bytes, bytes, "cache_bytes")
+    }
+
     pub fn merge(&mut self, other: &DirAgg) -> CommonResult<()> {
         add(
             &mut self.logical_bytes,
             other.logical_bytes,
             "logical_bytes",
         )?;
+        self.add_cache_bytes(other.cache_bytes)?;
         add(
             &mut self.replicated_bytes,
             other.replicated_bytes,
@@ -139,9 +146,13 @@ pub struct SnapshotMeta {
 #[derive(Debug, Clone)]
 pub struct DirSpaceSnapshot {
     pub meta: SnapshotMeta,
-    /// Configuration epoch when the scan started.
+    /// Only the leader and tracking configuration that took the snapshot may evict.
+    pub(crate) term: u64,
     pub(crate) config_epoch: u64,
+    pub(crate) started: std::time::Instant,
     pub root_id: i64,
     pub source: SnapshotSource,
     pub entries: HashMap<i64, DirAgg>,
+    /// Sparse directory quota table. Missing entries have no quota.
+    pub quotas: HashMap<i64, u64>,
 }

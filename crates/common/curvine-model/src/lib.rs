@@ -66,7 +66,9 @@ mod block_info;
 pub use self::block_info::*;
 
 mod file_status;
-pub use self::file_status::{FileStatus, INTERNAL_CTIME_XATTR};
+pub use self::file_status::{
+    parse_cache_quota, FileStatus, INTERNAL_CTIME_XATTR, USER_QUOTA_BYTES_XATTR,
+};
 
 mod filesystem_info;
 pub use self::filesystem_info::FilesystemInfo;

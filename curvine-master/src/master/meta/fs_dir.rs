@@ -46,6 +46,7 @@ pub struct FsDir {
     pub(crate) store: InodeStore,
     pub(crate) journal_writer: Arc<JournalWriter>,
     pub(crate) evictor: Arc<dyn Evictor>,
+    pub(crate) admission: crate::master::quota::Admission,
     pub(crate) op_id: AtomicCounter,
     /// Bumped whenever a snapshot restore replaces the in-memory tree. A
     /// journal batch carries the value it saw while its handler mutated the
@@ -149,6 +150,7 @@ impl FsDir {
             store: state,
             journal_writer,
             evictor,
+            admission: Default::default(),
             op_id: AtomicCounter::new(0),
             preapply_epoch: AtomicCounter::new(0),
             trash_checkpoint_ms: conf
@@ -388,6 +390,7 @@ impl FsDir {
             _ => parent.update_mtime(mtime),
         }
 
+        let cancel = |id| self.admission.finish(id, false);
         let del_res = match child {
             File(f) => {
                 if f.nlink() > 1 {
@@ -400,7 +403,7 @@ impl FsDir {
                 } else {
                     // This is the last link, delete the inode
                     self.store
-                        .apply_delete(parent.as_ref(), child, child_name, mtime)?
+                        .apply_delete(parent.as_ref(), child, child_name, mtime, cancel)?
                 }
             }
             FileEntry(e) => {
@@ -418,9 +421,22 @@ impl FsDir {
                 parent.dec_nlink(mtime);
                 // Directories are always deleted
                 self.store
-                    .apply_delete(parent.as_ref(), child, child_name, mtime)?
+                    .apply_delete(parent.as_ref(), child, child_name, mtime, cancel)?
             }
         };
+
+        if del_res.inodes != 0 && matches!(child, FileEntry(_)) {
+            self.admission.finish(child.id(), false);
+        }
+        if child.is_dir() && !self.admission.roots.is_empty() {
+            let count = self.admission.roots.len();
+            self.admission
+                .roots
+                .retain(|_, path| !std::path::Path::new(path).starts_with(inp.canonical_path()));
+            if count != self.admission.roots.len() {
+                self.admission.changed();
+            }
+        }
 
         // After deletion occurs, the target address cannot be used.
         let _ = parent.delete_child(child.id(), child_name)?;
@@ -529,7 +545,9 @@ impl FsDir {
 
         // The store batch is the only durable change; the in-memory tree and
         // file counts are published only after it commits.
-        let total = self.store.apply_purge(items, mtime)?;
+        let total = self
+            .store
+            .apply_purge(items, mtime, |id| self.admission.finish(id, false))?;
 
         for claim in claims {
             let parent = claim.parent.as_mut();
@@ -547,6 +565,9 @@ impl FsDir {
                 parent.update_mtime(mtime);
             }
             if claim.is_dir {
+                if self.admission.roots.remove(&claim.child_id).is_some() {
+                    self.admission.changed();
+                }
                 parent.dec_nlink(mtime);
             }
             // The store batch already committed, so the child is gone from the
@@ -796,7 +817,11 @@ impl FsDir {
         let detached = src_parent.delete_child(src_inode.id(), src_inode.name())?;
         // Persist first, then transfer the subtree under the same namespace lock.
         new_inode.adopt_directory_children(detached);
-        let _ = dst_parent.add_child(new_inode)?;
+        let moved = dst_parent.add_child(new_inode)?;
+        if moved.is_dir() {
+            self.admission
+                .relocate(src_inp.canonical_path(), dst_inp.canonical_path(), false);
+        }
 
         Ok(del_res)
     }
@@ -895,6 +920,10 @@ impl FsDir {
         let detached_dst = dst_parent.delete_child(dst_id, &dst_name)?;
         at_src.adopt_directory_children(detached_dst);
         at_dst.adopt_directory_children(detached_src);
+        if at_src.is_dir() || at_dst.is_dir() {
+            self.admission
+                .relocate(src_inp.canonical_path(), dst_inp.canonical_path(), true);
+        }
         let _ = src_parent.add_child(at_src)?;
         let _ = dst_parent.add_child(at_dst)?;
 
@@ -1274,6 +1303,7 @@ impl FsDir {
 
                 self.store
                     .apply_overwrite_file(inode.as_ref(), &writers_before)?;
+                self.admission.finish(inode.id(), false);
             }
             None => {
                 return err_ext!(FsError::file_not_found(inp.path()));
@@ -1317,10 +1347,14 @@ impl FsDir {
         self.store.create_tree().map(|x| x.1)
     }
 
-    // Restore in-memory tree from RocksDB without checkpoint (for testing only).
-    // In production, use restore() with checkpoint path via Raft snapshot.
     pub fn restore_from_rocksdb(&mut self) -> CommonResult<()> {
-        let (last_inode_id, root_dir) = self.store.create_tree()?;
+        let (last_inode_id, root_dir, ids) = self.store.restore_tree()?;
+        let roots = ids
+            .into_iter()
+            .map(|id| Ok((id, self.get_inode_path(id)?)))
+            .collect::<CommonResult<_>>()?;
+        self.admission.reset(roots);
+        self.admission.changed();
         self.root_dir = root_dir;
         self.update_last_inode_id(last_inode_id)?;
         Ok(())
@@ -1336,6 +1370,8 @@ impl FsDir {
     pub fn reset_storage(&mut self) -> CommonResult<()> {
         self.root_dir = Self::create_root();
         self.store.reset()?;
+        self.admission.roots.clear();
+        self.admission.changed();
         self.inode_id = InodeId::new();
         self.op_id.set(0);
         Ok(())
@@ -1369,9 +1405,8 @@ impl FsDir {
         spend.reset();
 
         // Update the directory tree
-        let (last_inode_id, root_dir) = self.store.create_tree()?;
-        self.root_dir = root_dir;
-        self.update_last_inode_id(last_inode_id)?;
+        self.restore_from_rocksdb()?;
+        let last_inode_id = self.last_inode_id();
         let time2 = spend.used_ms();
 
         info!(
@@ -1578,7 +1613,7 @@ impl FsDir {
         // Internal metadata is master-owned. Persist the operation timestamp in the
         // journal so replay restores it without changing the bincode inode layout.
         Self::normalize_internal_x_attrs(&mut opts);
-        self.unprotected_set_attr(inode.clone(), opts.clone())?;
+        self.unprotected_set_attr(&inp, opts.clone())?;
         self.journal_writer.log_set_attr(self, &inp, opts)?;
         Ok(inode.to_file_status(inp.path())?)
     }
@@ -1615,7 +1650,9 @@ impl FsDir {
         );
     }
 
-    pub fn unprotected_set_attr(&mut self, inode: InodePtr, opts: SetAttrOpts) -> FsResult<()> {
+    pub fn unprotected_set_attr(&mut self, inp: &InodePath, opts: SetAttrOpts) -> FsResult<()> {
+        let inode = try_option!(inp.get_last_inode(), "missing inode {}", inp.path());
+        let previous = inode.cache_quota();
         if inode.is_file_entry() {
             return err_box!("set_attr is not supported on unresolved FileEntry inodes; resolve/load the full inode before calling set_attr");
         }
@@ -1658,6 +1695,17 @@ impl FsDir {
         }
 
         self.store.apply_set_attr(change_inodes)?;
+        let limit = inode.cache_quota();
+        if previous != limit {
+            if limit.is_some() {
+                self.admission
+                    .roots
+                    .insert(inode.id(), inp.canonical_path().to_owned());
+            } else {
+                self.admission.roots.remove(&inode.id());
+            }
+            self.admission.changed();
+        }
         Ok(())
     }
 
@@ -1990,6 +2038,9 @@ impl FsDir {
         }
 
         self.store.apply_reopen_file(&inode, &writers_before)?;
+        if !inode.as_file_ref()?.is_writing() {
+            self.admission.finish(ino, false);
+        }
         Ok(true)
     }
 

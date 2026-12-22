@@ -20,6 +20,7 @@ use crate::master::meta::inode::InodeView;
 use crate::master::quota::eviction::evictor::Evictor;
 use crate::master::quota::eviction::types::EvictPlan;
 use crate::master::quota::eviction::EvictionConf;
+use crate::master::space::DirSpaceManager;
 use crate::master::Master;
 use curvine_error::FsError;
 use curvine_model::FilesystemInfo;
@@ -62,7 +63,9 @@ impl QuotaManager {
 
         if !testing {
             rt.spawn(async move {
+                let mut version = (0, 0, 0);
                 while let Some(cluster_info) = rx.recv().await {
+                    mgr.reconcile(&mut version);
                     mgr.handle_trigger(cluster_info);
                 }
             });
@@ -77,12 +80,37 @@ impl QuotaManager {
         *guard = Some(executor);
     }
 
+    pub fn set_dir_space_manager(&self, manager: &Arc<DirSpaceManager>) {
+        self.fs.fs_dir.write().admission.manager = Arc::downgrade(manager);
+    }
+
     fn is_eviction_enabled(&self) -> bool {
         self.eviction_conf.enable_quota_eviction
     }
 
     pub fn detector(&self, info: Option<FilesystemInfo>) {
         let _ = self.tx.try_send(info);
+    }
+
+    fn reconcile(&self, previous: &mut (u64, u64, u64)) {
+        let manager = {
+            let dir = self.fs.fs_dir.read();
+            dir.admission
+                .manager
+                .upgrade()
+                .filter(|_| dir.admission.active)
+        };
+        let Some(manager) = manager else { return };
+        let term = self.fs.master_monitor.term();
+        let version = (term, manager.config_epoch(), manager.store().generation());
+        if *previous != version {
+            let snapshots = manager.store().quota_snapshots();
+            let mut dir = self.fs.fs_dir.write();
+            if manager.config_epoch() == version.1 {
+                dir.admission.reconcile(&snapshots, term, version.1);
+                *previous = version;
+            }
+        }
     }
 
     fn handle_trigger(&self, cluster_info: Option<FilesystemInfo>) {
