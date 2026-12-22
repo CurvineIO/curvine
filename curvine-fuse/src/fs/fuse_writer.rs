@@ -484,6 +484,9 @@ mod tests {
         status: FileStatus,
         pos: i64,
         chunk: BytesMut,
+        write_count: Arc<AtomicUsize>,
+        flush_count: Arc<AtomicUsize>,
+        resize_count: Arc<AtomicUsize>,
         cancel_count: Arc<AtomicUsize>,
         complete_count: Arc<AtomicUsize>,
         completed_mtime: Arc<Mutex<Option<i64>>>,
@@ -499,6 +502,9 @@ mod tests {
                 status: FileStatus::default(),
                 pos: 0,
                 chunk: BytesMut::new(),
+                write_count: Arc::new(AtomicUsize::new(0)),
+                flush_count: Arc::new(AtomicUsize::new(0)),
+                resize_count: Arc::new(AtomicUsize::new(0)),
                 cancel_count,
                 complete_count,
                 completed_mtime: Arc::new(Mutex::new(None)),
@@ -506,6 +512,50 @@ mod tests {
                 fail_write: false,
                 fail_cancel: false,
             }
+        }
+    }
+
+    fn fuse_writer_with_tracking(
+        conf: &super::FuseConf,
+        rt: Arc<super::Runtime>,
+        writer: TrackingWriter,
+    ) -> FuseWriter {
+        use curvine_runtime::runtime::RpcRuntime;
+
+        let is_ufs = !writer.path().is_cv();
+        let path = writer.path().clone();
+        let err_monitor = Arc::new(super::ErrorMonitor::new());
+        let (sender, receiver) = AsyncChannel::new(conf.stream_channel_size).split();
+
+        let status = writer.status().clone();
+        let monitor = err_monitor.clone();
+        let len = Arc::new(AtomicLong::new(status.len));
+        let mtime = Arc::new(AtomicLong::new(status.mtime));
+        let write_ver = super::AtomicCounter::new(0);
+        let metrics_enabled = conf.metrics_enabled;
+
+        let len1 = len.clone();
+        let mtime1 = mtime.clone();
+        rt.spawn(async move {
+            let res =
+                FuseWriter::writer_future(writer, receiver, len1, mtime1, "local", metrics_enabled)
+                    .await;
+            if let Err(e) = res {
+                monitor.set_error(e);
+            }
+        });
+
+        FuseWriter {
+            path,
+            sender,
+            err_monitor,
+            status,
+            is_ufs,
+            len,
+            mtime,
+            write_ver,
+            enqueue_gate: tokio::sync::Mutex::new(()),
+            metrics_enabled,
         }
     }
 
@@ -535,6 +585,7 @@ mod tests {
         }
 
         async fn write_chunk(&mut self, chunk: DataSlice) -> FsResult<i64> {
+            self.write_count.fetch_add(1, Ordering::SeqCst);
             if self.fail_write {
                 Err(FsError::common("injected backend write failure"))
             } else {
@@ -543,6 +594,7 @@ mod tests {
         }
 
         async fn flush(&mut self) -> FsResult<()> {
+            self.flush_count.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
 
@@ -578,6 +630,7 @@ mod tests {
         }
 
         async fn resize(&mut self, opts: FileAllocOpts) -> FsResult<()> {
+            self.resize_count.fetch_add(1, Ordering::SeqCst);
             self.status.len = opts.len;
             self.status.mtime = 2_345;
             self.status.x_attr.insert(
@@ -1546,6 +1599,80 @@ mod tests {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn ufs_fuse_writer_resize_returns_enosys_without_flushing_or_bumping_write_ver() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let conf = FuseConf {
+                metrics_enabled: false,
+                ..Default::default()
+            };
+
+            // Verify with a counting backend writer that failed UFS resize never
+            // invokes flush/resize/complete on the worker. Using on-disk length of
+            // `LocalWriter` here would race the worker thread because
+            // `Writer::fuse_write` writes directly to `LocalFile` via `write_chunk`
+            // without waiting for `flush()`.
+            let cancel_count = Arc::new(AtomicUsize::new(0));
+            let complete_count = Arc::new(AtomicUsize::new(0));
+            let mut tracking =
+                super::TrackingWriter::new(cancel_count.clone(), complete_count.clone());
+            tracking.path = Path::from_str("file:///tmp/fw_ufs_resize_tracking").unwrap();
+            let write_count = tracking.write_count.clone();
+            let flush_count = tracking.flush_count.clone();
+            let resize_count = tracking.resize_count.clone();
+
+            let rt_tracking = Arc::new(AsyncRuntime::single());
+            let tracking_writer =
+                super::fuse_writer_with_tracking(&conf, rt_tracking.clone(), tracking);
+            assert!(tracking_writer.is_ufs());
+            std::mem::forget(rt_tracking);
+
+            tracking_writer
+                .write(0, Bytes::from_static(b"buffered"), None)
+                .await
+                .unwrap();
+            for _ in 0..100 {
+                if write_count.load(Ordering::SeqCst) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert_eq!(write_count.load(Ordering::SeqCst), 1);
+
+            let ver_before = tracking_writer.write_ver.get();
+            let err = tracking_writer
+                .resize(FileAllocOpts::with_truncate(100))
+                .await
+                .expect_err("UFS FuseWriter resize must fail immediately");
+            assert!(matches!(err, FsError::Unsupported(_)), "got: {:?}", err);
+            assert_eq!(crate::fuse_error::errno_of(&err), libc::ENOSYS);
+            assert_eq!(tracking_writer.write_ver.get(), ver_before);
+            assert_eq!(
+                tracking_writer
+                    .publish_dirty_read_snapshot(ver_before)
+                    .await
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                flush_count.load(Ordering::SeqCst),
+                0,
+                "failed UFS resize must not trigger flush"
+            );
+            assert_eq!(
+                resize_count.load(Ordering::SeqCst),
+                0,
+                "failed UFS resize must not enqueue backend resize"
+            );
+            assert_eq!(complete_count.load(Ordering::SeqCst), 0);
+            assert_eq!(cancel_count.load(Ordering::SeqCst), 0);
+
+            tracking_writer.complete(None).await.unwrap();
+            assert_eq!(complete_count.load(Ordering::SeqCst), 1);
+            assert_eq!(flush_count.load(Ordering::SeqCst), 0);
+            assert_eq!(resize_count.load(Ordering::SeqCst), 0);
+
+            // Also verify `FuseWriter::new` with a real `UnifiedWriter::Local` still
+            // flags `is_ufs`, rejects resize with ENOSYS, and completes prior writes.
             let path_buf = std::env::temp_dir().join(format!(
                 "fw_ufs_resize_{}_{:?}",
                 std::process::id(),
@@ -1554,10 +1681,6 @@ mod tests {
             let _ = std::fs::remove_file(&path_buf);
             let path = Path::from_str(format!("file://{}", path_buf.display())).unwrap();
 
-            let conf = FuseConf {
-                metrics_enabled: false,
-                ..Default::default()
-            };
             let writer = UnifiedWriter::Local(LocalWriter::new(&path, 4096).unwrap());
             let rt2 = Arc::new(AsyncRuntime::single());
             let fuse_writer = FuseWriter::new(&conf, rt2.clone(), writer);
@@ -1569,7 +1692,6 @@ mod tests {
                 .await
                 .unwrap();
             let ver_before = fuse_writer.write_ver.get();
-            assert_eq!(std::fs::metadata(&path_buf).unwrap().len(), 0);
 
             let err = fuse_writer
                 .resize(FileAllocOpts::with_truncate(100))
@@ -1584,11 +1706,6 @@ mod tests {
                     .await
                     .unwrap(),
                 None
-            );
-            assert_eq!(
-                std::fs::metadata(&path_buf).unwrap().len(),
-                0,
-                "failed UFS resize must not trigger flush or publish buffered writes"
             );
 
             fuse_writer.complete(None).await.unwrap();
