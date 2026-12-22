@@ -12,15 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Active-only dir-space coordinator task.
+//! Serving-dir-space coordinator task.
 //!
 //! One `dir-space-coordinator` loop ticks every second (well below the
 //! configured scan intervals) and drives the [`DirSpaceManager`]:
 //!
-//! - Scans only fire while the master is active; standby ticks do nothing.
-//! - A standby → active transition pulls the global next-due forward to now,
-//!   so a newly promoted master scans immediately instead of waiting a full
-//!   interval (design doc §9).
+//! - Scans only fire while serving the current term; transitions scan immediately.
 //! - A round whose previous attempt is still in flight (long scan) reports
 //!   `Busy` on the manager permit and leaves the next-due untouched.
 //! - Metrics ages (global snapshot age) are refreshed on each tick.
@@ -45,11 +42,13 @@ fn _task_is_send() {
 /// Coordinator tick interval: 1 second, per design doc §9.
 pub const COORDINATOR_TICK_MS: u64 = 1000;
 
+const NO_SERVING_TERM: u64 = u64::MAX;
+
 pub struct DirSpaceCoordinatorTask {
     manager: std::sync::Arc<DirSpaceManager>,
     monitor: MasterMonitor,
-    /// Last-tick active state, used to detect standby → active transitions.
-    was_active: std::sync::atomic::AtomicBool,
+    /// Last-tick serving term; `NO_SERVING_TERM` while not serving.
+    serving_term: AtomicU64,
     /// Monotonic instant of the next allowed global round.
     global_next_due: std::sync::Mutex<Instant>,
     /// Monotonic instant of the next allowed tracked-point round.
@@ -66,17 +65,13 @@ impl DirSpaceCoordinatorTask {
         Self {
             manager,
             monitor,
-            was_active: std::sync::atomic::AtomicBool::new(false),
+            serving_term: AtomicU64::new(NO_SERVING_TERM),
             global_next_due: std::sync::Mutex::new(Instant::now()),
             point_next_due: std::sync::Mutex::new(Instant::now()),
             point_cursor: AtomicUsize::new(0),
             seen_epoch: AtomicU64::new(u64::MAX),
             point_count: AtomicUsize::new(0),
         }
-    }
-
-    fn active(&self) -> bool {
-        self.monitor.is_active()
     }
 
     fn schedule_global_after(&self, next_due: &mut Instant, outcome: ScanOutcome) {
@@ -122,15 +117,13 @@ impl DirSpaceCoordinatorTask {
     /// One scheduler tick: promote next-due on standby→active, then run a
     /// global or tracked-point round when due (never both in one tick).
     fn tick(&self) {
-        let active = self.active();
-        let was_active = self
-            .was_active
-            .swap(active, std::sync::atomic::Ordering::SeqCst);
+        let serving = self.monitor.serving_term();
+        let current = serving.unwrap_or(NO_SERVING_TERM);
+        let previous = self.serving_term.swap(current, Ordering::SeqCst);
 
         let mut global_next_due = self.global_next_due.lock().unwrap();
         let mut point_next_due = self.point_next_due.lock().unwrap();
-        if active && !was_active {
-            // Newly promoted (or first active tick): scan immediately.
+        if serving.is_some() && previous != current {
             *global_next_due = Instant::now();
             *point_next_due = Instant::now();
         }
@@ -142,7 +135,7 @@ impl DirSpaceCoordinatorTask {
             *global_next_due = Instant::now();
             *point_next_due = Instant::now();
         }
-        if !active {
+        if serving.is_none() {
             return;
         }
 
