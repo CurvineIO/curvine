@@ -23,7 +23,7 @@ use curvine_fs_api::Path;
 use curvine_model::{
     summarize_transfer_tasks, FileStatus, MountInfo, TransferCommand, TransferJobRecord,
     TransferKind, TransferListFilter, TransferProgress, TransferState, TransferTaskCounts,
-    TransferTaskRecord, TransferTaskReport, TransferTaskState,
+    TransferTaskRecord, TransferTaskReport, TransferTaskState, WorkerAddress,
 };
 use curvine_proto::{
     ListTransferTenantsRequest, ListTransferTenantsResponse, ListTransfersRequest,
@@ -58,6 +58,15 @@ type TransferStatusPage = (
     Vec<TransferTaskStatusProto>,
     Option<String>,
 );
+/// A task page plus the distinct workers on the job, for the job detail
+/// response.
+pub(crate) type TransferStatusWithWorkersPage = (
+    TransferJobRecord,
+    TransferTaskCounts,
+    Vec<TransferTaskStatusProto>,
+    Option<String>,
+    Vec<WorkerAddress>,
+);
 type TransferWatchPage = (
     TransferJobRecord,
     TransferTaskCounts,
@@ -65,6 +74,91 @@ type TransferWatchPage = (
     Option<String>,
     bool,
 );
+
+/// Filters for a job's task page. The summary counts still describe the whole
+/// job; only the returned task rows are narrowed.
+#[derive(Clone, Debug, Default)]
+pub struct TransferTaskFilter {
+    /// Case-insensitive substring of the source or target path.
+    pub path: Option<String>,
+    pub state: Option<TransferTaskState>,
+    /// Worker id, session id, hostname or address (`ip:port`), case-insensitive.
+    /// A numeric value addresses one worker id exactly.
+    pub worker: Option<String>,
+}
+
+impl TransferTaskFilter {
+    pub fn is_empty(&self) -> bool {
+        self.path.is_none() && self.state.is_none() && self.worker.is_none()
+    }
+
+    /// Normalize the text needles once, so a filtered page does not redo
+    /// `trim`/lowercase for every task.
+    fn prepare(&self) -> PreparedTaskFilter {
+        let needle = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_ascii_lowercase)
+        };
+        PreparedTaskFilter {
+            path: needle(&self.path),
+            state: self.state,
+            worker: needle(&self.worker),
+        }
+    }
+}
+
+/// A [`TransferTaskFilter`] with its needles trimmed and lowercased once.
+struct PreparedTaskFilter {
+    path: Option<String>,
+    state: Option<TransferTaskState>,
+    worker: Option<String>,
+}
+
+impl PreparedTaskFilter {
+    fn matches(&self, task: &TransferTaskRecord, address: Option<&WorkerAddress>) -> bool {
+        if let Some(path) = self.path.as_deref() {
+            if !task.source_path.to_ascii_lowercase().contains(path)
+                && !task.target_path.to_ascii_lowercase().contains(path)
+            {
+                return false;
+            }
+        }
+        if let Some(state) = self.state {
+            if task.state != state {
+                return false;
+            }
+        }
+        if let Some(worker) = self.worker.as_deref() {
+            if !task_matches_worker(task, worker, address) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// A numeric worker filter addresses one worker id exactly; any other value is
+/// a case-insensitive fragment of the session, hostname or `ip:port`. Matching
+/// a numeric value as a substring would make `7` hit `192.0.2.7` and a single
+/// digit hit arbitrary UUID sessions.
+pub(super) fn task_matches_worker(
+    task: &TransferTaskRecord,
+    needle: &str,
+    address: Option<&WorkerAddress>,
+) -> bool {
+    if let Ok(worker_id) = needle.parse::<u32>() {
+        return task.worker_id == worker_id;
+    }
+    task.worker_session_id.to_ascii_lowercase().contains(needle)
+        || address.is_some_and(|address| {
+            address.ip_addr.to_ascii_lowercase().contains(needle)
+                || address.hostname.to_ascii_lowercase().contains(needle)
+                || format!("{}:{}", address.ip_addr, address.rpc_port).eq_ignore_ascii_case(needle)
+        })
+}
 
 pub struct TransferService<S> {
     store: Arc<S>,
@@ -175,6 +269,15 @@ where
     pub fn with_planner_registry(mut self, planners: Arc<PlannerRegistry>) -> Self {
         self.planners = planners;
         self
+    }
+
+    /// Resolve the address of the worker that ran a task attempt. `None` when
+    /// the transfer service has no cluster snapshot (tests) or the worker is
+    /// no longer live.
+    pub fn worker_address(&self, worker_id: u32, worker_session_id: &str) -> Option<WorkerAddress> {
+        self.cache
+            .as_ref()?
+            .worker_address(worker_id, worker_session_id)
     }
 
     pub fn submit_transfer(&self, req: SubmitTransferRequest) -> FsResult<TransferJobRecord> {
@@ -682,6 +785,74 @@ where
         Ok((job, counts, tasks, next_page_token))
     }
 
+    /// Job detail with a filtered task page and the distinct workers that
+    /// appear on the job's tasks, for UI filter options.
+    ///
+    /// Batch runs keep the upstream summary-only path: their per-file rows live
+    /// in the batch store, not the regular task table, so they expose no
+    /// filtered page and no worker facets.
+    pub fn get_transfer_status_with_workers(
+        &self,
+        job_id: &str,
+        page_size: Option<u32>,
+        page_token: Option<String>,
+        filter: &TransferTaskFilter,
+    ) -> FsResult<TransferStatusWithWorkersPage> {
+        if self.batch_store_for_job(job_id).is_some() {
+            let (job, counts, tasks, next_page_token) =
+                self.get_transfer_status(job_id, page_size, page_token)?;
+            return Ok((job, counts, tasks, next_page_token, Vec::new()));
+        }
+        let job = self.get_transfer(job_id)?;
+        let tasks = self.store.list_task_progress(&job.job_id, job.run_id)?;
+        let counts = summarize_transfer_tasks(&tasks, now_ms()).counts;
+        let workers = self.task_workers(&tasks);
+        let total = tasks.len();
+        if filter.is_empty() {
+            drop(tasks);
+            let (page, next_page_token) =
+                self.page_tasks(&job, &counts, total, page_size, page_token)?;
+            return Ok((job, counts, page, next_page_token, workers));
+        }
+        let prepared = filter.prepare();
+        let needs_address = prepared.worker.is_some();
+        let filtered: Vec<_> = tasks
+            .into_iter()
+            .filter(|task| {
+                // Resolving an address reads the cluster snapshot and clones
+                // its strings; only a worker filter consumes it.
+                let address = needs_address
+                    .then(|| self.worker_address(task.worker_id, &task.worker_session_id))
+                    .flatten();
+                prepared.matches(task, address.as_ref())
+            })
+            .collect();
+        let (page, next_page_token) =
+            page_task_records(&job, &counts, filtered, page_size, page_token)?;
+        Ok((job, counts, page, next_page_token, workers))
+    }
+
+    /// Distinct workers that appear on the job's tasks. A worker that is no
+    /// longer live still yields its numeric id so the UI can filter by it.
+    fn task_workers(&self, tasks: &[TransferTaskRecord]) -> Vec<WorkerAddress> {
+        let mut seen = std::collections::HashSet::new();
+        let mut workers = Vec::new();
+        for task in tasks {
+            if task.worker_id == 0 || !seen.insert(task.worker_id) {
+                continue;
+            }
+            workers.push(
+                self.worker_address(task.worker_id, &task.worker_session_id)
+                    .unwrap_or(WorkerAddress {
+                        worker_id: task.worker_id,
+                        ..Default::default()
+                    }),
+            );
+        }
+        workers.sort_unstable_by_key(|worker| worker.worker_id);
+        workers
+    }
+
     /// One page of transfer jobs, before the proto conversion.
     fn list_transfer_records(
         &self,
@@ -877,6 +1048,47 @@ where
         let token = (!page.is_empty() && next < total).then(|| next.to_string());
         Ok((page, token))
     }
+}
+
+/// Pages already-filtered task records under the same RPC byte budget as
+/// [`TransferService::page_tasks`].
+fn page_task_records(
+    job: &TransferJobRecord,
+    counts: &TransferTaskCounts,
+    tasks: Vec<TransferTaskRecord>,
+    page_size: Option<u32>,
+    page_token: Option<String>,
+) -> FsResult<(Vec<TransferTaskStatusProto>, Option<String>)> {
+    let offset = parse_page_token(page_token)?;
+    let page_size = (page_size.unwrap_or(0) as usize).min(MAX_LIST_PAGE_SIZE);
+    let total = tasks.len();
+    if page_size == 0 || offset >= total {
+        return Ok((Vec::new(), None));
+    }
+    const MAX_STATUS_BYTES: usize = curvine_rpc::message::MAX_FRAME_SIZE as usize - 4096;
+    let mut bytes =
+        job_to_proto(job.clone()).encoded_len() + task_summary_to_proto(*counts).encoded_len();
+    let mut page = Vec::new();
+    for task in tasks.into_iter().skip(offset) {
+        if page.len() >= page_size {
+            break;
+        }
+        let task = task_to_proto(task)?;
+        let size = task.encoded_len().saturating_add(16);
+        if bytes.saturating_add(size) > MAX_STATUS_BYTES {
+            if page.is_empty() {
+                return Err(FsError::common(
+                    "Single transfer task status exceeds RPC response budget",
+                ));
+            }
+            break;
+        }
+        bytes += size;
+        page.push(task);
+    }
+    let next = offset + page.len();
+    let token = (!page.is_empty() && next < total).then(|| next.to_string());
+    Ok((page, token))
 }
 
 struct TransferReportEnvelope {
