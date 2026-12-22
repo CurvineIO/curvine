@@ -100,6 +100,45 @@ bash "$BUMP" 0.8.0 --cargo "$TMP_DIR/Cargo.toml" --pom "$TMP_DIR/pom.xml" --skip
 grep -q '^version = "0.8.0"$' "$TMP_DIR/Cargo.toml" || fail "Cargo version was not bumped with --skip-pom"
 grep -q '<version>0.2.2</version>' "$TMP_DIR/pom.xml" || fail "--skip-pom modified pom.xml"
 
+# --- downgrades are refused before any file changes ------------------------
+cargo_sum="$(checksum "$TMP_DIR/Cargo.toml")"
+pom_sum="$(checksum "$TMP_DIR/pom.xml")"
+for lower in "0.7.9" "0.7.9-rc.1" "0.0.1" "0.8"; do
+  if bash "$BUMP" "$lower" --cargo "$TMP_DIR/Cargo.toml" --pom "$TMP_DIR/pom.xml" --skip-lock >/dev/null 2>&1; then
+    fail "expected the downgrade to $lower to be refused"
+  fi
+  [ "$cargo_sum" = "$(checksum "$TMP_DIR/Cargo.toml")" ] || fail "refused downgrade to $lower modified Cargo.toml"
+  [ "$pom_sum" = "$(checksum "$TMP_DIR/pom.xml")" ] || fail "refused downgrade to $lower modified pom.xml"
+done
+
+# The error must name both versions and the escape hatch, so a dispatcher can
+# tell a guard hit from a validation failure.
+if err="$(bash "$BUMP" 0.7.9 --cargo "$TMP_DIR/Cargo.toml" --pom "$TMP_DIR/pom.xml" --skip-lock 2>&1 >/dev/null)"; then
+  fail "expected the downgrade guard to fail"
+fi
+printf '%s' "$err" | grep -q '0.8.0 -> 0.7.9' || fail "downgrade refusal did not report both versions"
+printf '%s' "$err" | grep -q -- '--allow-downgrade' || fail "downgrade refusal did not mention --allow-downgrade"
+
+# A dry run reports the same refusal instead of planning a backwards move.
+if bash "$BUMP" 0.7.9 --cargo "$TMP_DIR/Cargo.toml" --pom "$TMP_DIR/pom.xml" --skip-lock --dry-run >/dev/null 2>&1; then
+  fail "dry-run planned a downgrade"
+fi
+[ "$cargo_sum" = "$(checksum "$TMP_DIR/Cargo.toml")" ] || fail "refused dry-run downgrade modified Cargo.toml"
+
+# Only the numeric triple is compared, so a prerelease of the current version
+# is not a downgrade.
+bash "$BUMP" 0.8.0-alpha --cargo "$TMP_DIR/Cargo.toml" --pom "$TMP_DIR/pom.xml" --skip-lock >/dev/null
+grep -q '^version = "0.8.0-alpha"$' "$TMP_DIR/Cargo.toml" || fail "same-triple prerelease was not applied"
+
+# The comparison is numeric, not lexical: 0.10.0 is an upgrade over 0.8.0.
+bash "$BUMP" 0.10.0 --cargo "$TMP_DIR/Cargo.toml" --pom "$TMP_DIR/pom.xml" --skip-lock >/dev/null
+grep -q '^version = "0.10.0"$' "$TMP_DIR/Cargo.toml" || fail "0.10.0 was not treated as an upgrade"
+
+# --allow-downgrade is the only way to move the release version backwards.
+bash "$BUMP" 0.7.9 --allow-downgrade --cargo "$TMP_DIR/Cargo.toml" --pom "$TMP_DIR/pom.xml" --skip-lock >/dev/null
+grep -q '^version = "0.7.9"$' "$TMP_DIR/Cargo.toml" || fail "--allow-downgrade did not apply the rollback"
+grep -q '<version>0.7.9</version>' "$TMP_DIR/pom.xml" || fail "--allow-downgrade did not apply the rollback to pom.xml"
+
 # --- Cargo.lock: only inheriting workspace members are bumped --------------
 WS="$TMP_DIR/ws"
 mkdir -p "$WS/a" "$WS/b" "$WS/tests"

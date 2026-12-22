@@ -15,7 +15,7 @@
 use crate::master::fs::MasterFilesystem;
 use crate::master::quota::QuotaManager;
 use crate::master::replication::master_replication_manager::MasterReplicationManager;
-use crate::master::MasterMonitor;
+use crate::master::{Master, MasterMonitor};
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_runtime::common::{LocalTime, TimeSpent};
@@ -212,6 +212,15 @@ impl LoopTask for HeartbeatChecker {
                     }
                     Ok(res) => res,
                 };
+                let removed_block_num = cleanup.removed_block_ids.len();
+                let invalidated_files = cleanup.invalidated_files;
+                if invalidated_files > 0 {
+                    if let Ok(metrics) = Master::get_metrics() {
+                        metrics
+                            .lost_worker_invalidated_cache_files
+                            .inc_by(invalidated_files as i64);
+                    }
+                }
                 let replication_block_num = cleanup.replication_block_ids.len();
                 if let Err(e) = rm.report_under_replicated_blocks(id, cleanup.replication_block_ids)
                 {
@@ -220,11 +229,24 @@ impl LoopTask for HeartbeatChecker {
                         replication_block_num, e
                     );
                 }
-                info!(
-                    "Delete worker {} all locations used {} ms",
-                    id,
-                    spend.used_ms()
-                );
+                if invalidated_files > 0 {
+                    warn!(
+                        "Delete worker {} all locations: removed {} blocks, invalidated {} cache files to UFS-only, {} blocks need replication, used {} ms",
+                        id,
+                        removed_block_num,
+                        invalidated_files,
+                        replication_block_num,
+                        spend.used_ms()
+                    );
+                } else {
+                    info!(
+                        "Delete worker {} all locations: removed {} blocks, {} blocks need replication, used {} ms",
+                        id,
+                        removed_block_num,
+                        replication_block_num,
+                        spend.used_ms()
+                    );
+                }
             });
             if let Err(e) = &res {
                 warn!("{}", e);
