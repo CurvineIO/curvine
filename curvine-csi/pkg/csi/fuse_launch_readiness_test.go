@@ -242,6 +242,9 @@ func TestLaunchFuseProcessFailsFastWhenProcessExits(t *testing.T) {
 	if !strings.Contains(err.Error(), "FUSE process exited before mount point became ready") {
 		t.Fatalf("error = %v, want process exited before mount ready", err)
 	}
+	if !errors.Is(err, errFuseLaunchProcessExited) {
+		t.Fatalf("error = %v, want errors.Is(err, errFuseLaunchProcessExited)", err)
+	}
 	if got := verifyCalls.Load(); got != 1 {
 		t.Fatalf("verify calls = %d, want 1", got)
 	}

@@ -522,7 +522,7 @@ func (fm *FuseManager) launchFuseProcess(ctx context.Context, req fuseSpawnReque
 			if cleanupErr := fm.cleanupMountPoint(req.MntPath); cleanupErr != nil {
 				klog.Warningf("Failed to clean up mount point %s after verification failure: %v", req.MntPath, cleanupErr)
 			}
-			return nil, fmt.Errorf("failed to verify mount point: %v", verifyErr)
+			return nil, fmt.Errorf("failed to verify mount point: %w", verifyErr)
 		}
 		// Timeout without a probe error - assume mount is OK if process is running
 		klog.Warningf("Mount point verification timeout for %s, but FUSE process is running (PID: %d)", req.MntPath, cmd.Process.Pid)
