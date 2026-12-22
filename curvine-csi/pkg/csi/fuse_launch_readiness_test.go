@@ -57,6 +57,7 @@ func TestLaunchFuseProcessReturnsWhenMountIsAlreadyReady(t *testing.T) {
 
 	var verifyCalls atomic.Int32
 	fm := &FuseManager{
+		processAliveFn: func(int) bool { return true },
 		verifyMountPointFn: func(string) error {
 			verifyCalls.Add(1)
 			return nil
@@ -86,6 +87,7 @@ func TestLaunchFuseProcessPollsUntilMountIsReady(t *testing.T) {
 	fm := &FuseManager{
 		launchVerifyTimeout:      time.Second,
 		launchVerifyPollInterval: 20 * time.Millisecond,
+		processAliveFn:           func(int) bool { return true },
 		verifyMountPointFn: func(string) error {
 			if verifyCalls.Add(1) < 3 {
 				return errors.New("mount point not ready")
@@ -130,6 +132,7 @@ func TestLaunchFuseProcessVerificationFailureKillsProcessAndCleansUp(t *testing.
 	fm := &FuseManager{
 		mountedInTable:           func(string) (bool, error) { return false, nil },
 		lazyUnmount:              func(string) error { return nil },
+		processAliveFn:           func(int) bool { return true },
 		launchVerifyTimeout:      40 * time.Millisecond,
 		launchVerifyPollInterval: 5 * time.Millisecond,
 		verifyMountPointFn: func(string) error {
@@ -189,6 +192,7 @@ func TestLaunchFuseProcessVerificationTimeoutKeepsRunningProcess(t *testing.T) {
 	fm := &FuseManager{
 		launchVerifyTimeout:      50 * time.Millisecond,
 		launchVerifyPollInterval: 5 * time.Millisecond,
+		processAliveFn:           func(int) bool { return true },
 		verifyMountPointFn: func(string) error {
 			<-release
 			return nil
@@ -202,5 +206,46 @@ func TestLaunchFuseProcessVerificationTimeoutKeepsRunningProcess(t *testing.T) {
 	defer cleanupReadinessProcess(proc, logPath)
 	if proc == nil || proc.Cmd == nil || proc.Cmd.Process == nil {
 		t.Fatal("timeout path did not return running process")
+	}
+}
+
+func TestLaunchFuseProcessFailsFastWhenProcessExits(t *testing.T) {
+	useFakeFuseBinary(t)
+	req, logPath := launchReadinessRequest(t, fmt.Sprintf("ready-exit-%d", time.Now().UnixNano()))
+	defer os.Remove(logPath)
+
+	var aliveChecks atomic.Int32
+	var verifyCalls atomic.Int32
+	fm := &FuseManager{
+		mountedInTable:           func(string) (bool, error) { return false, nil },
+		lazyUnmount:              func(string) error { return nil },
+		launchVerifyTimeout:      2 * time.Second,
+		launchVerifyPollInterval: 20 * time.Millisecond,
+		processAliveFn: func(int) bool {
+			return aliveChecks.Add(1) == 1
+		},
+		verifyMountPointFn: func(string) error {
+			verifyCalls.Add(1)
+			return errors.New("mount point not ready")
+		},
+	}
+
+	startedAt := time.Now()
+	proc, err := fm.launchFuseProcess(context.Background(), req)
+	elapsed := time.Since(startedAt)
+	if err == nil {
+		t.Fatal("launchFuseProcess succeeded after FUSE process exited")
+	}
+	if proc != nil {
+		t.Fatalf("launchFuseProcess returned process %+v alongside error", proc)
+	}
+	if !strings.Contains(err.Error(), "FUSE process exited before mount point became ready") {
+		t.Fatalf("error = %v, want process exited before mount ready", err)
+	}
+	if got := verifyCalls.Load(); got != 1 {
+		t.Fatalf("verify calls = %d, want 1", got)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("early exit elapsed = %s, want fast failure before 2s timeout", elapsed)
 	}
 }

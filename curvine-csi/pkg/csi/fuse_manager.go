@@ -43,7 +43,10 @@ const (
 	defaultReapInterval          = 20 * time.Millisecond
 )
 
-var errFuseProbeTimeout = errors.New("FUSE mount root probe timed out")
+var (
+	errFuseProbeTimeout        = errors.New("FUSE mount root probe timed out")
+	errFuseLaunchProcessExited = errors.New("FUSE process exited before mount point became ready")
+)
 
 // FuseManager manages FUSE process lifecycle
 type FuseManager struct {
@@ -372,11 +375,10 @@ func (fm *FuseManager) StartFuseProcess(ctx context.Context, mntPath, clusterID,
 		if spawn == nil {
 			spawn = fm.launchFuseProcess
 		}
-		// Spawning waits for the daemon to mount (fixed settle delay plus a
-		// bounded verify). Release fm.mutex so one slow mount cannot serialize
-		// staging of unrelated mounts; the cross-process lifecycle lock keeps
-		// starts and teardown for this mount serialized, and the map is
-		// re-checked after re-locking.
+		// Spawning waits for the daemon to mount using bounded readiness polling.
+		// Release fm.mutex so one slow mount cannot serialize staging of unrelated
+		// mounts; the cross-process lifecycle lock keeps starts and teardown for this
+		// mount serialized, and the map is re-checked after re-locking.
 		fm.mutex.Unlock()
 		spawned, err := spawn(ctx, fuseSpawnRequest{
 			MntPath:     mntPath,
@@ -488,11 +490,15 @@ func (fm *FuseManager) launchFuseProcess(ctx context.Context, req fuseSpawnReque
 	if cmd.Process == nil {
 		return nil, fmt.Errorf("FUSE process failed to start")
 	}
+	startTime, _ := procStartTime(cmd.Process.Pid)
+	processAlive := func() bool {
+		return fm.processAlive(&FuseProcess{PID: cmd.Process.Pid, StartTime: startTime})
+	}
 
 	// FUSE mount points may take a moment to become accessible. Poll for
 	// readiness with a bounded total timeout instead of sleeping a fixed time.
 	klog.Infof("Verifying mount point %s for FUSE process (PID: %d)", req.MntPath, cmd.Process.Pid)
-	ready, verifyErr := fm.waitForLaunchMountReady(req.MntPath)
+	ready, verifyErr := fm.waitForLaunchMountReady(req.MntPath, processAlive)
 	if !ready {
 		if verifyErr != nil {
 			// Kill the process if mount failed. A kill failure (e.g. ESRCH for a
@@ -524,7 +530,6 @@ func (fm *FuseManager) launchFuseProcess(ctx context.Context, req fuseSpawnReque
 		klog.Infof("Mount point %s verified successfully", req.MntPath)
 	}
 
-	startTime, _ := procStartTime(cmd.Process.Pid)
 	return &FuseProcess{
 		MntPath:     req.MntPath,
 		ClusterID:   req.ClusterID,
@@ -537,7 +542,7 @@ func (fm *FuseManager) launchFuseProcess(ctx context.Context, req fuseSpawnReque
 	}, nil
 }
 
-func (fm *FuseManager) waitForLaunchMountReady(mntPath string) (bool, error) {
+func (fm *FuseManager) waitForLaunchMountReady(mntPath string, processAlive func() bool) (bool, error) {
 	verify := fm.verifyMountPointFn
 	if verify == nil {
 		verify = fm.verifyMountPoint
@@ -550,15 +555,25 @@ func (fm *FuseManager) waitForLaunchMountReady(mntPath string) (bool, error) {
 	if interval <= 0 {
 		interval = fuseLaunchVerifyPollInterval
 	}
-	return waitForMountReady(mntPath, verify, timeout, interval)
+	return waitForMountReady(mntPath, verify, timeout, interval, processAlive)
 }
 
-func waitForMountReady(mntPath string, verify func(string) error, timeout, interval time.Duration) (bool, error) {
+func fuseProcessExitedError(lastErr error) error {
+	if lastErr == nil {
+		return errFuseLaunchProcessExited
+	}
+	return fmt.Errorf("%w: %v", errFuseLaunchProcessExited, lastErr)
+}
+
+func waitForMountReady(mntPath string, verify func(string) error, timeout, interval time.Duration, processAlive func() bool) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	var lastErr error
 	for {
+		if processAlive != nil && !processAlive() {
+			return false, fuseProcessExitedError(lastErr)
+		}
 		result := make(chan error, 1)
 		go func() {
 			result <- verify(mntPath)
@@ -570,7 +585,13 @@ func waitForMountReady(mntPath string, verify func(string) error, timeout, inter
 			}
 			lastErr = err
 		case <-ctx.Done():
+			if processAlive != nil && !processAlive() {
+				return false, fuseProcessExitedError(lastErr)
+			}
 			return false, lastErr
+		}
+		if processAlive != nil && !processAlive() {
+			return false, fuseProcessExitedError(lastErr)
 		}
 
 		timer := time.NewTimer(interval)
@@ -581,6 +602,9 @@ func waitForMountReady(mntPath string, verify func(string) error, timeout, inter
 				case <-timer.C:
 				default:
 				}
+			}
+			if processAlive != nil && !processAlive() {
+				return false, fuseProcessExitedError(lastErr)
 			}
 			return false, lastErr
 		case <-timer.C:
