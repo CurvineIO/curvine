@@ -248,3 +248,7 @@ impl QuotaManager {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "tests/quota_manager.rs"]
+mod tests;

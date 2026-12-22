@@ -590,6 +590,16 @@ pub struct InodeWriteBatch<'a> {
 }
 
 impl<'a> InodeWriteBatch<'a> {
+    /// Raw CF put, for tests that inject corrupted records.
+    #[cfg(test)]
+    pub fn put_cf_raw<K, V>(&mut self, cf: &str, key: K, value: V) -> CommonResult<()>
+    where
+        K: AsRef<[u8]>,
+        V: AsRef<[u8]>,
+    {
+        self.put_cf(cf, key, value)
+    }
+
     pub fn new(db: &'a DBEngine) -> Self {
         Self {
             db,
