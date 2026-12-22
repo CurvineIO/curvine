@@ -561,6 +561,11 @@ message ContentSummaryProto {
     optional uint64 anomaly_count = 9;
     // Bytes consumed by every replica of the files under the path.
     optional uint64 replicated_bytes = 10;
+    // Resident cache replicas of unshared, UFS-backed files in the snapshot.
+    optional uint64 cache_bytes = 11;
+    // Live counters may overlap the snapshot. Absent for files and older servers.
+    optional uint64 cache_reserved_bytes = 12;
+    optional uint64 cache_releasing_bytes = 13;
 }
 
 message GetContentSummaryResponse {

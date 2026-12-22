@@ -76,11 +76,21 @@ impl SubtreeAggregator {
         self.direct_mut(parent_id).add_file(len, replicas)
     }
 
-    pub(super) fn account_file(&mut self, parent: i64, len: i64, replicas: u8) -> CommonResult<()> {
+    pub(super) fn account_file(
+        &mut self,
+        parent: i64,
+        len: i64,
+        replicas: u8,
+        cached: u64,
+    ) -> CommonResult<()> {
         if len < 0 {
             self.stats.record_anomaly(1);
         }
-        self.add_file(parent, len, replicas)
+        let entry = self.direct_mut(parent);
+        if cached != 0 {
+            entry.add_cache_bytes(cached)?;
+        }
+        entry.add_file(len, replicas)
     }
 
     pub fn build(mut self) -> CommonResult<AggregationOutput> {

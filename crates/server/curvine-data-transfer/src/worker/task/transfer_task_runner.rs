@@ -488,7 +488,16 @@ impl TransferTaskRunner {
         }
 
         // Create writer (automatically selects filesystem based on scheme)
-        let writer = self.create_unified(&write_path).await?;
+        let writer = self
+            .create_unified(
+                &write_path,
+                if source_path.is_cv() {
+                    0
+                } else {
+                    reader.status().len
+                },
+            )
+            .await?;
 
         Ok(CopyStream {
             reader,
@@ -782,7 +791,7 @@ impl TransferTaskRunner {
     }
 
     /// Create options for a Curvine output (cache target or transfer temp).
-    fn cv_create_opts(&self, temp_output: bool) -> CreateFileOpts {
+    fn cv_create_opts(&self, temp_output: bool, ufs_len: i64) -> CreateFileOpts {
         let (ttl_ms, ttl_action) = if temp_output {
             (TEMP_OUTPUT_TTL_MS, TtlAction::Delete)
         } else {
@@ -798,7 +807,9 @@ impl TransferTaskRunner {
         if temp_output {
             builder = builder.x_attr(TRANSFER_TEMP_XATTR.to_string(), vec![1]);
         }
-        builder.build()
+        let mut opts = builder.build();
+        opts.ufs_len = ufs_len;
+        opts
     }
 
     /// Attributes applied to the committed Curvine output: the source UFS mtime
@@ -870,9 +881,12 @@ impl TransferTaskRunner {
         }
     }
 
-    async fn create_unified(&self, path: &Path) -> FsResult<UnifiedWriter> {
+    async fn create_unified(&self, path: &Path, ufs_len: i64) -> FsResult<UnifiedWriter> {
         if path.is_cv() {
-            let opts = self.cv_create_opts(path.full_path().contains(TRANSFER_TEMP_PATH_MARKER));
+            let opts = self.cv_create_opts(
+                path.full_path().contains(TRANSFER_TEMP_PATH_MARKER),
+                ufs_len,
+            );
 
             let overwrite = self.task.info.job.overwrite.unwrap_or(false);
             let writer = self.fs.create_with_opts(path, opts, overwrite).await?;
@@ -1056,7 +1070,14 @@ impl TransferTaskRunner {
         };
         let sink = CvFanoutSink::new(
             self.fs.clone(),
-            self.cv_create_opts(write_path.full_path().contains(TRANSFER_TEMP_PATH_MARKER)),
+            self.cv_create_opts(
+                write_path.full_path().contains(TRANSFER_TEMP_PATH_MARKER),
+                if source_path.is_cv() {
+                    0
+                } else {
+                    initial_source.len
+                },
+            ),
             self.task.info.job.overwrite.unwrap_or(false),
         );
 
@@ -2360,7 +2381,7 @@ mod tests {
         info.job.ttl_action = TtlAction::Delete;
         let (runner, _rt) = test_runner(info);
 
-        let temp = runner.cv_create_opts(true);
+        let temp = runner.cv_create_opts(true, 0);
         assert!(temp.x_attr.contains_key(TRANSFER_TEMP_XATTR));
         assert_eq!(temp.storage_policy.ttl_ms, TEMP_OUTPUT_TTL_MS);
 

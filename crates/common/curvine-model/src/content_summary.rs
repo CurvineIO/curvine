@@ -76,6 +76,10 @@ pub struct ContentSummary {
     /// contributes `len * replicas` instead of the directory's own replica
     /// factor, which is what `curvine fs du` reports as `ALL_REPLICAS`.
     pub replicated_bytes: u64,
+    /// Unknown for legacy servers and live results.
+    pub cache_bytes: Option<u64>,
+    pub cache_reserved_bytes: Option<u64>,
+    pub cache_releasing_bytes: Option<u64>,
     pub file_count: u64,
     pub directory_count: u64,
     pub source: Option<ContentSummarySource>,
@@ -94,6 +98,9 @@ impl ContentSummary {
         ContentSummary {
             logical_bytes,
             replicated_bytes: Self::replicated_size(logical_bytes, replicas),
+            cache_bytes: None,
+            cache_reserved_bytes: None,
+            cache_releasing_bytes: None,
             file_count: 1,
             directory_count: 0,
             source: Some(ContentSummarySource::LiveFile),
@@ -113,6 +120,9 @@ impl ContentSummary {
             replicated_bytes,
             file_count,
             directory_count,
+            cache_bytes: None,
+            cache_reserved_bytes: None,
+            cache_releasing_bytes: None,
             source: Some(ContentSummarySource::LiveRecursive),
             snapshot: None,
         }
@@ -134,6 +144,9 @@ impl ContentSummary {
             file_count,
             directory_count,
             source: Some(source),
+            cache_bytes: None,
+            cache_reserved_bytes: None,
+            cache_releasing_bytes: None,
             snapshot: Some(snapshot),
         }
     }

@@ -1002,6 +1002,9 @@ impl ProtoUtils {
         let mut pb = ContentSummaryProto {
             logical_bytes: Some(src.logical_bytes),
             replicated_bytes: Some(src.replicated_bytes),
+            cache_bytes: src.cache_bytes,
+            cache_reserved_bytes: src.cache_reserved_bytes,
+            cache_releasing_bytes: src.cache_releasing_bytes,
             file_count: Some(src.file_count),
             directory_count: Some(src.directory_count),
             source: src.source.as_ref().map(|s| s.as_str().to_string()),
@@ -1040,6 +1043,9 @@ impl ProtoUtils {
         ContentSummary {
             logical_bytes: src.logical_bytes.unwrap_or_default(),
             replicated_bytes: src.replicated_bytes.unwrap_or_default(),
+            cache_bytes: src.cache_bytes,
+            cache_reserved_bytes: src.cache_reserved_bytes,
+            cache_releasing_bytes: src.cache_releasing_bytes,
             file_count: src.file_count.unwrap_or_default(),
             directory_count: src.directory_count.unwrap_or_default(),
             source,

@@ -253,9 +253,8 @@ impl LoopTask for HeartbeatChecker {
             }
         }
 
-        if let Ok(info) = self.fs.filesystem_info() {
-            self.quota_manager.detector(Some(info));
-        };
+        // Directory quotas are independent of cluster capacity telemetry.
+        self.quota_manager.detector(self.fs.filesystem_info().ok());
 
         Ok(())
     }

@@ -525,6 +525,7 @@ impl MasterFilesystem {
     }
 
     pub fn mkdir_with_opts<T: AsRef<str>>(&self, path: T, opts: MkdirOpts) -> FsResult<FileStatus> {
+        Self::check_create_attrs(&opts.x_attr)?;
         self.check_mount_write(path.as_ref())?;
         let mut fs_dir = self.fs_dir.write();
         // Re-check under the namespace lock: an update can install a read-only view between the early gate and here.
@@ -1318,6 +1319,7 @@ impl MasterFilesystem {
         if !flags.create() {
             return err_box!("create_with_opts requires O_CREAT flag");
         }
+        Self::check_create_attrs(&opts.x_attr)?;
         let path = path.as_ref();
 
         self.check_mount_write(path)?;
@@ -1360,7 +1362,7 @@ impl MasterFilesystem {
                 return err_box!("{}  already exists as a dir", inp.path());
             }
 
-            if flags.exclusive() {
+            if flags.exclusive() || !flags.overwrite() {
                 return err_ext!(FsError::file_exists(inp.path()));
             }
         }
@@ -1369,61 +1371,62 @@ impl MasterFilesystem {
             Self::check_parent(&inp)?;
         }
 
+        // A transfer carries the source length on its existing CreateFile RPC.
+        // Metadata-only sync and ordinary writes do not consume cache budget.
+        let reservation = fs_dir
+            .admission
+            .check(&inp, &opts, self.master_monitor.term())?;
         let newly_created = self.conf.read_cache_reservation_enabled
             && last_inode.is_none()
             && !opts.sync_ufs_meta
             && opts.storage_policy.ttl_action == TtlAction::Delete;
         let inp = if let Some(inode) = last_inode.as_ref() {
-            if flags.overwrite() {
-                if opts.sync_ufs_meta {
-                    // A resync plan comes from a directory listing that can be
-                    // minutes old. Re-check under the lock: an inode that
-                    // started writing, has a local version the journal has not
-                    // exported yet, is shared by another name, or no longer
-                    // carries the snapshot the plan was built from, must keep
-                    // its blocks.
-                    let file = inode.as_file_ref()?;
-                    if file.nlink() > 1 {
-                        return err_box!(
-                            "refusing a resync overwrite of {}: the inode has {} links",
-                            inp.path(),
-                            file.nlink()
-                        );
-                    }
-                    if !file.is_complete() || file.storage_policy.ufs_mtime == 0 {
-                        return err_box!(
-                            "refusing a resync overwrite of {}: the Curvine inode is \
+            if opts.sync_ufs_meta {
+                // A resync plan comes from a directory listing that can be
+                // minutes old. Re-check under the lock: an inode that
+                // started writing, has a local version the journal has not
+                // exported yet, is shared by another name, or no longer
+                // carries the snapshot the plan was built from, must keep
+                // its blocks.
+                let file = inode.as_file_ref()?;
+                if file.nlink() > 1 {
+                    return err_box!(
+                        "refusing a resync overwrite of {}: the inode has {} links",
+                        inp.path(),
+                        file.nlink()
+                    );
+                }
+                if !file.is_complete() || file.storage_policy.ufs_mtime == 0 {
+                    return err_box!(
+                        "refusing a resync overwrite of {}: the Curvine inode is \
                              still being written or has an unexported version",
-                            inp.path()
-                        );
-                    }
-                    if let Some(expected) = opts.expected_ufs_mtime {
-                        if file.storage_policy.ufs_mtime != expected {
-                            return err_box!(
-                                "refusing a resync overwrite of {}: the UFS snapshot \
+                        inp.path()
+                    );
+                }
+                if let Some(expected) = opts.expected_ufs_mtime {
+                    if file.storage_policy.ufs_mtime != expected {
+                        return err_box!(
+                            "refusing a resync overwrite of {}: the UFS snapshot \
                                  changed (have {}, planned {})",
-                                inp.path(),
-                                file.storage_policy.ufs_mtime,
-                                expected
-                            );
-                        }
-                    }
-                    if let Some(expected) = opts.expected_len {
-                        if file.len != expected {
-                            return err_box!(
-                                "refusing a resync overwrite of {}: the length changed \
-                                 (have {}, planned {})",
-                                inp.path(),
-                                file.len,
-                                expected
-                            );
-                        }
+                            inp.path(),
+                            file.storage_policy.ufs_mtime,
+                            expected
+                        );
                     }
                 }
-                self.truncate(&mut fs_dir, &inp, opts)?;
-            } else {
-                return err_ext!(FsError::file_exists(inp.path()));
+                if let Some(expected) = opts.expected_len {
+                    if file.len != expected {
+                        return err_box!(
+                            "refusing a resync overwrite of {}: the length changed \
+                                 (have {}, planned {})",
+                            inp.path(),
+                            file.len,
+                            expected
+                        );
+                    }
+                }
             }
+            self.truncate(&mut fs_dir, &inp, opts)?;
             inp
         } else {
             // A rewrite planned to replace an existing inode. If it vanished
@@ -1440,6 +1443,9 @@ impl MasterFilesystem {
         };
 
         let status = fs_dir.file_status(&inp)?;
+        if let Some(reservation) = reservation {
+            fs_dir.admission.reserve(status.id, reservation);
+        }
         if newly_created {
             let events = self.cache_creation_tracker().insert(status.id);
             if let Ok(metrics) = Master::get_metrics() {
@@ -1499,7 +1505,14 @@ impl MasterFilesystem {
         };
 
         if flags.truncate() {
+            Self::check_create_attrs(&opts.x_attr)?;
+            let reservation = fs_dir
+                .admission
+                .check(&inp, &opts, self.master_monitor.term())?;
             self.truncate(&mut fs_dir, &inp, opts)?;
+            if let Some(fill) = reservation {
+                fs_dir.admission.reserve(inode.id(), fill);
+            }
             let status = fs_dir.file_status(&inp)?;
             return Ok(FileBlocks::new(status, vec![]));
         }
@@ -1881,6 +1894,15 @@ impl MasterFilesystem {
             });
         }
         statuses
+    }
+
+    fn check_create_attrs(attrs: &HashMap<String, Vec<u8>>) -> FsResult<()> {
+        if attrs.contains_key(curvine_model::USER_QUOTA_BYTES_XATTR) {
+            return Err(FsError::invalid_argument(
+                "set cache quota on an existing directory via SetAttr",
+            ));
+        }
+        Ok(())
     }
 
     fn check_not_reserved_path(path: &str) -> FsResult<()> {
@@ -2316,6 +2338,12 @@ impl MasterFilesystem {
             options.set_attr_opts,
             release_block_id,
         )?;
+        if !options.only_flush {
+            fs_dir.admission.finish(
+                inode.id(),
+                inode.as_file_ref()?.storage_policy.both_exists(),
+            );
+        }
         let cache_completion = if self.conf.read_cache_reservation_enabled
             && !options.only_flush
             && inode.as_file_ref()?.is_complete()
@@ -4424,6 +4452,26 @@ impl MasterFilesystem {
         let inp = self.resolve_path(&fs_dir, path.as_ref())?;
         Self::check_not_reserved_path(inp.path())?;
         Self::check_not_internal_x_attr(&opts)?;
+        let limit = opts.add_x_attr.get(curvine_model::USER_QUOTA_BYTES_XATTR);
+        let clear = opts
+            .remove_x_attr
+            .iter()
+            .any(|key| key == curvine_model::USER_QUOTA_BYTES_XATTR);
+        if clear || limit.is_some() {
+            if trash::is_trash_path(inp.path())
+                || !inp.is_full()
+                || !inp.get_last_inode().is_some_and(|inode| inode.is_dir())
+                || opts.recursive
+                || (clear && limit.is_some())
+            {
+                return Err(FsError::invalid_argument(
+                    "set or clear a cache quota on one existing directory",
+                ));
+            }
+            if let Some(value) = limit {
+                curvine_model::parse_cache_quota(value).map_err(FsError::invalid_argument)?;
+            }
+        }
         let status = fs_dir.set_attr(inp, opts)?;
         let completion = if self.conf.read_cache_reservation_enabled {
             let eligible = self

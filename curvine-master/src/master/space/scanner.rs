@@ -64,6 +64,10 @@ pub(crate) struct InodeFact {
     /// Replica factor of a file inode; directories and other inode kinds
     /// contribute no replicated bytes.
     pub replicas: u8,
+    // Use the existing padding. Only large, partially resident files need
+    // another lookup in the same snapshot when their namespace edge arrives.
+    cache_bytes: u32,
+    full_copies: u16,
 }
 
 const _: () = assert!(std::mem::size_of::<InodeFact>() <= 16);
@@ -116,6 +120,7 @@ pub struct UnpublishedSnapshot {
     pub root_id: i64,
     pub root: DirAgg,
     pub entries: HashMap<i64, DirAgg>,
+    pub quotas: HashMap<i64, u64>,
     pub started_ms: i64,
     pub finished_ms: i64,
     pub inode_count: u64,
@@ -159,6 +164,7 @@ struct ScanState<'a> {
     // Only the global two-pass scan inserts facts. Point scans aggregate each edge directly.
     facts: HashMap<i64, InodeFact>,
     aggregator: SubtreeAggregator,
+    quotas: HashMap<i64, u64>,
     inode_count: u64,
     edge_count: u64,
     dir_count: u64,
@@ -183,6 +189,7 @@ impl<'a> ScanState<'a> {
             context,
             source,
             facts: HashMap::new(),
+            quotas: HashMap::new(),
             aggregator: SubtreeAggregator::new(root_id, limits.max_dirs, limits.max_depth),
             // Global scans count the root in the inode pass; BFS counts its root here.
             inode_count: u64::from(point.is_some()),
@@ -201,12 +208,15 @@ impl<'a> ScanState<'a> {
             entries,
             stats,
         } = scan.aggregator.build()?;
+        scan.quotas
+            .retain(|id, _| *id == root_id || entries.contains_key(id));
         drop(reader);
         Ok(UnpublishedSnapshot {
             source,
             root_id,
             root,
             entries,
+            quotas: scan.quotas,
             stats,
             started_ms,
             finished_ms: now_ms(),
@@ -328,7 +338,7 @@ impl<'a> ScanState<'a> {
                     };
                     let view = self.decode_inode(child_id, &record)?;
                     self.add_inode()?;
-                    let fact = inode_fact(&view);
+                    let (fact, bytes) = inode_fact(&view, reader)?;
                     if fact.is_dir {
                         if !self.aggregator.insert_dir(child_id, parent_id) {
                             continue;
@@ -353,8 +363,12 @@ impl<'a> ScanState<'a> {
                         };
                         queue.push_back((child_id, depth.saturating_add(1)));
                     } else {
-                        self.aggregator
-                            .account_file(parent_id, fact.logical_len, fact.replicas)?;
+                        self.aggregator.account_file(
+                            parent_id,
+                            fact.logical_len,
+                            fact.replicas,
+                            bytes,
+                        )?;
                     }
                 }
             }
@@ -362,7 +376,7 @@ impl<'a> ScanState<'a> {
         Ok(())
     }
 
-    fn decode_inode(&self, id: i64, bytes: &[u8]) -> CommonResult<InodeView> {
+    fn decode_inode(&mut self, id: i64, bytes: &[u8]) -> CommonResult<InodeView> {
         let limit = self.context.limits.max_inode_record_bytes;
         if bytes.len() as u64 > limit {
             return Err(scan_error(
@@ -382,6 +396,9 @@ impl<'a> ScanState<'a> {
                 view.id()
             );
         }
+        if let Some(limit) = view.cache_quota() {
+            self.quotas.insert(id, limit);
+        }
         Ok(view)
     }
 
@@ -396,7 +413,14 @@ impl<'a> ScanState<'a> {
             let (key, value) = try_err!(item);
             let id = inode_id_from_key(&key)?;
             let view = self.decode_inode(id, &value)?;
-            let fact = inode_fact(&view);
+            let (mut fact, bytes) = inode_fact(&view, reader)?;
+            fact.cache_bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
+            if fact.cache_bytes == u32::MAX
+                && fact.logical_len > 0
+                && bytes.is_multiple_of(fact.logical_len as u64)
+            {
+                fact.full_copies = u16::try_from(bytes / fact.logical_len as u64).unwrap_or(0);
+            }
 
             if fact.is_dir {
                 self.dir_count = match self.dir_count.checked_add(1) {
@@ -459,7 +483,7 @@ impl<'a> ScanState<'a> {
             let parent_id = edge_parent_from_key(&key)?;
             let child_id = self.child_id(&value)?;
 
-            self.apply_edge(parent_id, child_id)?;
+            self.apply_edge(parent_id, child_id, reader)?;
 
             if self.edge_count.is_multiple_of(CHECK_INTERVAL) {
                 self.check_budget()?;
@@ -470,7 +494,12 @@ impl<'a> ScanState<'a> {
         self.check_budget()
     }
 
-    fn apply_edge(&mut self, parent_id: i64, child_id: i64) -> CommonResult<()> {
+    fn apply_edge(
+        &mut self,
+        parent_id: i64,
+        child_id: i64,
+        reader: &InodeStoreSnapshot<'_>,
+    ) -> CommonResult<()> {
         // Negative inode ids are historical corruption; skip degraded.
         if parent_id < 0 || child_id < 0 {
             self.aggregator.stats.record_anomaly(1);
@@ -486,8 +515,25 @@ impl<'a> ScanState<'a> {
         if child_fact.is_dir {
             self.aggregator.add_dir(child_id, parent_id)?;
         } else {
-            self.aggregator
-                .account_file(parent_id, child_fact.logical_len, child_fact.replicas)?;
+            // Hard links count once per namespace edge, with no exclusive cache charge.
+            let bytes = match child_fact.cache_bytes {
+                u32::MAX if child_fact.full_copies > 0 => {
+                    child_fact.logical_len as u64 * child_fact.full_copies as u64
+                }
+                u32::MAX => {
+                    let Some(view) = reader.get_inode(child_id)? else {
+                        return err_box!("missing cache inode {} in snapshot", child_id);
+                    };
+                    inode_fact(&view, reader)?.1
+                }
+                n => u64::from(n),
+            };
+            self.aggregator.account_file(
+                parent_id,
+                child_fact.logical_len,
+                child_fact.replicas,
+                bytes,
+            )?;
         }
         Ok(())
     }
@@ -519,15 +565,35 @@ fn edge_parent_from_key(key: &[u8]) -> CommonResult<i64> {
     RocksUtils::i64_from_bytes(&key[..8])
 }
 
-fn inode_fact(view: &InodeView) -> InodeFact {
+fn inode_fact(view: &InodeView, reader: &InodeStoreSnapshot<'_>) -> CommonResult<(InodeFact, u64)> {
+    let mut bytes = 0u64;
     let mut fact = InodeFact {
         is_dir: view.is_dir(),
         logical_len: 0,
         replicas: 0,
+        cache_bytes: 0,
+        full_copies: 0,
     };
     if let InodeView::File(file) = view {
         fact.logical_len = file.len;
         fact.replicas = file.replicas;
+        // Shared inodes have no exclusive eviction owner. Do not charge the
+        // same cache to each hard link or evict it from another tenant.
+        if file.is_last_link() && file.storage_policy.both_exists() {
+            for block in &file.blocks {
+                let copies = match &block.locs {
+                    Some(locs) => locs.len() as u64,
+                    None => reader.replica_count(block.id)?,
+                };
+                bytes = match copies
+                    .checked_mul(u64::from(block.len))
+                    .and_then(|n| bytes.checked_add(n))
+                {
+                    Some(n) => n,
+                    None => return err_box!("cache size overflow for inode {}", file.id),
+                };
+            }
+        }
     }
-    fact
+    Ok((fact, bytes))
 }
