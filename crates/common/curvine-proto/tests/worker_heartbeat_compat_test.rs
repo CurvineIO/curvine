@@ -219,6 +219,7 @@ fn read_cache_heartbeat_fields_are_optional_in_both_directions() {
     let response = curvine_proto::WorkerHeartbeatResponse {
         cmds: vec![],
         cache_reservation_fence: Some("proof".into()),
+        read_sample_term: None,
     };
     let legacy = LegacyCapacityResponse::decode(response.encode_to_vec().as_slice()).unwrap();
     let roundtrip =

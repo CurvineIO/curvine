@@ -16,6 +16,7 @@ use crate::master::meta::inode::InodePath;
 use crate::master::space::{DirSpaceManager, DirSpaceSnapshot, SnapshotSource};
 use curvine_error::{FsError, FsResult};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -40,8 +41,11 @@ pub(crate) struct Admission {
     // Derived from directory xattrs. Only quota roots need a cached scan path.
     pub roots: HashMap<i64, String>,
     pub active: bool,
+    pub clock: Option<super::Clock>,
     pending: HashMap<i64, Reservation>,
     usage: HashMap<i64, Usage>,
+    // Coalesce denied fills per snapshot, never queue individual requests.
+    pub demand: HashMap<i64, (u64, u64)>,
 }
 
 pub(crate) struct Reservation {
@@ -51,6 +55,7 @@ pub(crate) struct Reservation {
 
 #[derive(Default)]
 struct Usage {
+    releasing: Arc<AtomicU64>,
     active: u64,
     committed: u64,
     checkpoint: Option<(Instant, u64)>,
@@ -70,6 +75,20 @@ impl Usage {
             self.checkpoint = Some((Instant::now(), self.committed));
         }
         self.active.saturating_add(self.committed)
+    }
+}
+
+/// The block map owns this charge until a matching ACK or full report.
+/// Only in-flight deletes reference counters. No inode or path is retained.
+pub(crate) struct ReleaseCharge {
+    pub bytes: u32,
+    roots: Arc<[Arc<AtomicU64>]>,
+}
+impl Drop for ReleaseCharge {
+    fn drop(&mut self) {
+        for root in &*self.roots {
+            root.fetch_sub(self.bytes as u64, Ordering::Relaxed);
+        }
     }
 }
 
@@ -117,6 +136,24 @@ impl Admission {
         }
     }
 
+    pub fn release_charge(&mut self, path: &InodePath) -> impl Fn(u32) -> ReleaseCharge + use<> {
+        let roots: Arc<[_]> = path
+            .get_inodes()
+            .iter()
+            .filter(|i| self.roots.contains_key(&i.id()))
+            .map(|i| self.usage.entry(i.id()).or_default().releasing.clone())
+            .collect();
+        move |bytes: u32| {
+            for root in &*roots {
+                root.fetch_add(bytes as u64, Ordering::Relaxed);
+            }
+            ReleaseCharge {
+                bytes,
+                roots: roots.clone(),
+            }
+        }
+    }
+
     /// Once per publication. Drop idle counters even if a quota was removed.
     pub(super) fn reconcile(
         &mut self,
@@ -129,14 +166,19 @@ impl Admission {
             if let Some(s) = snapshot.filter(|s| s.matches_quota(term, epoch)) {
                 u.outstanding(s.started);
             }
-            u.active != 0 || (u.committed != 0 && snapshot.is_some())
+            u.active != 0
+                || u.releasing.load(Ordering::Relaxed) != 0
+                || (u.committed != 0 && snapshot.is_some())
         });
     }
 
     pub fn counters(&self, id: i64) -> (u64, u64) {
-        self.usage
-            .get(&id)
-            .map_or((0, 0), |u| (u.active.saturating_add(u.committed), 0))
+        self.usage.get(&id).map_or((0, 0), |u| {
+            (
+                u.active.saturating_add(u.committed),
+                u.releasing.load(Ordering::Relaxed),
+            )
+        })
     }
 
     pub fn check(
@@ -152,6 +194,7 @@ impl Admission {
             .checked_mul(u64::from(opts.replicas))
             .ok_or_else(|| FsError::invalid_argument("cache reservation overflow"))?;
         let mut roots = Vec::new();
+        let mut denied = Vec::new();
         let manager = std::cell::LazyCell::new(|| self.manager.upgrade());
         for inode in path.get_inodes() {
             let Some(limit) = inode.cache_quota() else {
@@ -177,10 +220,39 @@ impl Admission {
                 .cache_bytes;
             let usage = self.usage.entry(id).or_default();
             let outstanding = usage.outstanding(snapshot.started);
-            if bytes > limit.saturating_sub(used).saturating_sub(outstanding) {
-                return Err(FsError::permission_denied("directory cache quota exceeded"));
+            // A snapshot overlapping an invalidation can still include those bytes.
+            // Prefer a temporary double charge to reuse before the worker confirms.
+            let releasing = usage.releasing.load(Ordering::Relaxed);
+            if bytes
+                > limit
+                    .saturating_sub(used)
+                    .saturating_sub(outstanding)
+                    .saturating_sub(releasing)
+            {
+                if bytes > limit {
+                    return Err(FsError::permission_denied(
+                        "cache fill exceeds directory limit",
+                    ));
+                }
+                // Reclaim only a resident deficit. Outstanding writes and pending
+                // deletes are temporary and must never evict other files.
+                denied.push((
+                    id,
+                    snapshot.meta.generation,
+                    used.saturating_sub(limit - bytes),
+                ));
             }
             roots.push(id);
+        }
+        // Publish only after every ancestor can fit the request on its own.
+        if !denied.is_empty() {
+            for (id, generation, deficit) in denied {
+                if deficit > 0 {
+                    let demand = self.demand.entry(id).or_default();
+                    *demand = (*demand).max((generation, deficit));
+                }
+            }
+            return Err(FsError::permission_denied("directory cache quota exceeded"));
         }
         Ok((!roots.is_empty()).then_some(Reservation { roots, bytes }))
     }

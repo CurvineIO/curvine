@@ -1448,10 +1448,26 @@ impl MasterHandler {
         } else {
             None
         };
-        Ok(WorkerHeartbeatResponse {
+        drop(wm);
+        let mut response = WorkerHeartbeatResponse {
             cmds: ProtoUtils::worker_cmd_to_pb(cmds),
             cache_reservation_fence,
-        })
+            read_sample_term: None,
+        };
+        // Never wait on metadata for a hint or nest this lock under worker locks.
+        if status == HeartbeatStatus::Running && fs.master_monitor.is_serving() {
+            if let Ok(dir) = fs.fs_dir.try_read() {
+                if let Some(clock) = &dir.admission.clock {
+                    // Standalone masters can run in term zero.
+                    let token = epoch.0.saturating_add(1);
+                    response.read_sample_term = Some(token);
+                    if header.read_sample_term == Some(token) {
+                        clock.observe_blocks(&header.recent_reads);
+                    }
+                }
+            }
+        }
+        Ok(response)
     }
 
     pub fn block_report(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {

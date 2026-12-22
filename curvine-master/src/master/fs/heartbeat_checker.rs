@@ -318,7 +318,8 @@ mod tests {
         let rt = Arc::new(AsyncRuntime::single());
         let eviction_conf = EvictionConf::from_conf(&conf);
         let evictor: Arc<dyn Evictor> = Arc::new(LRUEvictor::new(eviction_conf.clone()));
-        let quota_manager = QuotaManager::new(eviction_conf, fs.clone(), evictor, rt.clone(), true);
+        let quota_manager =
+            QuotaManager::new(eviction_conf, fs.clone(), evictor, rt.clone(), &conf);
         let replication_manager =
             MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
 
