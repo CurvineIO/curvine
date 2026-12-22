@@ -21,12 +21,105 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
+	"golang.org/x/sys/unix"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 )
+
+type publishTestEnv struct {
+	ms          *MountState
+	n           *nodeService
+	mnt         string
+	clusterID   string
+	existingDir string
+}
+
+func newPublishTestEnv(t *testing.T, volume, fsPath, master string) *publishTestEnv {
+	t.Helper()
+	ms := newTestMountState(t)
+	clusterID := GenerateClusterID(master)
+	mnt := ComputeFuseMntPath(GenerateMountKeyWithFuseParams(master, fsPath, nil))
+	if err := ms.AddMount(&MountInfo{
+		MntPath: mnt, ClusterID: clusterID, FSPath: fsPath, MasterAddrs: master, FusePID: 11,
+		StageVolumes: []string{volume},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fm := newSeamFuseManager(ms)
+	key := getProcessKey(mnt, clusterID)
+	fm.processes[key] = &FuseProcess{MntPath: mnt, ClusterID: clusterID, PID: 11, StartTime: "11"}
+	fm.processAliveFn = func(pid int) bool { return pid == 11 }
+	fm.mountedInTable = func(string) (bool, error) { return true, nil }
+	fm.probeMountRootFn = func(string) error { return nil }
+
+	existingDir := t.TempDir()
+	n := &nodeService{
+		mountState:  ms,
+		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
+		statPathFn:  func(string) (os.FileInfo, error) { return os.Stat(existingDir) },
+	}
+	return &publishTestEnv{ms: ms, n: n, mnt: mnt, clusterID: clusterID, existingDir: existingDir}
+}
+
+func newHealthySharedPublishNode(t *testing.T, ownerVolume, master, fsPath string, statFn func(string) (os.FileInfo, error), bindCalls *atomic.Int32) (*MountState, *FuseManager, *nodeService, string) {
+	t.Helper()
+	ms := newTestMountState(t)
+	clusterID := GenerateClusterID(master)
+	mnt := ComputeFuseMntPath(GenerateMountKeyWithFuseParams(master, fsPath, nil))
+	if err := ms.AddMount(&MountInfo{
+		MntPath:     mnt,
+		ClusterID:   clusterID,
+		FSPath:      fsPath,
+		MasterAddrs: master,
+		FusePID:     11,
+		RefCount:    1,
+		Volumes:     []string{ownerVolume},
+	}); err != nil {
+		t.Fatalf("AddMount: %v", err)
+	}
+	fm := newSeamFuseManager(ms)
+	key := getProcessKey(mnt, clusterID)
+	fm.processes[key] = &FuseProcess{MntPath: mnt, ClusterID: clusterID, PID: 11, StartTime: "11"}
+	fm.processAliveFn = func(pid int) bool { return pid == 11 }
+	fm.mountedInTable = func(string) (bool, error) { return true, nil }
+	fm.probeMountRootFn = func(string) error { return nil }
+
+	n := &nodeService{
+		mountState:  ms,
+		fuseManager: fm,
+		publishOps:  newTestPublishOps(t),
+		statPathFn:  statFn,
+		targetBindMatchesFn: func(string, string, string, bool) (bool, error) {
+			return false, nil
+		},
+		mountedInTable: func(string) (bool, error) { return false, nil },
+		lazyUnmount:    func(string) error { return nil },
+		mkdirAllFn:     func(path string, perm os.FileMode) error { return os.MkdirAll(path, perm) },
+		bindMountFn: func(context.Context, string, string, bool) error {
+			if bindCalls != nil {
+				bindCalls.Add(1)
+			}
+			return nil
+		},
+	}
+	return ms, fm, n, mnt
+}
+
+func stageRequest(volumeID, stagingPath, master, fsPath string) *csipb.NodeStageVolumeRequest {
+	return &csipb.NodeStageVolumeRequest{
+		VolumeId:          volumeID,
+		StagingTargetPath: stagingPath,
+		VolumeContext: map[string]string{
+			"master-addrs": master,
+			"fs-path":      fsPath,
+		},
+	}
+}
 
 func newTestK8sClient() *K8sClient {
 	return &K8sClient{
@@ -110,6 +203,19 @@ func newSeamFuseManager(ms *MountState) *FuseManager {
 	}
 }
 
+func publishRequest(volumeID, target string, contextData map[string]string) *csipb.NodePublishVolumeRequest {
+	return &csipb.NodePublishVolumeRequest{
+		VolumeId:   volumeID,
+		TargetPath: target,
+		VolumeCapability: &csipb.VolumeCapability{
+			AccessMode: &csipb.VolumeCapability_AccessMode{
+				Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER,
+			},
+		},
+		VolumeContext: contextData,
+	}
+}
+
 func staticStageTestNode(t *testing.T, volumeID, masterAddrs, fsPath, curvinePath string) (*nodeService, *MountState, *FuseManager, string, string) {
 	t.Helper()
 	t.Setenv(EnvFuseStagingBaseDir, filepath.Join(t.TempDir(), "csi"))
@@ -146,4 +252,32 @@ func staticStageTestNode(t *testing.T, volumeID, masterAddrs, fsPath, curvinePat
 	}
 	mnt := ComputeFuseMntPath(GenerateMountKeyWithFuseParams(masterAddrs, fsPath, nil))
 	return n, ms, fm, mnt, GenerateClusterID(masterAddrs)
+}
+
+func stubOpenat2Unsupported(t *testing.T, err error) {
+	t.Helper()
+	previous := openat2Path
+	openat2Path = func(int, string, *unix.OpenHow) (int, error) {
+		return -1, err
+	}
+	t.Cleanup(func() {
+		openat2Path = previous
+	})
+}
+
+func waitSubPathOpsEmpty(t *testing.T, n *nodeService) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		n.subPathOpsMu.Lock()
+		active := len(n.subPathOps)
+		n.subPathOpsMu.Unlock()
+		if active == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d shared sub-path operation(s) stayed registered", active)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }

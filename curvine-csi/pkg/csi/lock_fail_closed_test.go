@@ -24,9 +24,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	csipb "github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
-func TestCSILockDirRejectsRelativeEnvAndUnavailablePaths(t *testing.T) {
+func TestCSILockDirRejectsInvalidConfiguredRoot(t *testing.T) {
 	t.Run("relative env", func(t *testing.T) {
 		t.Setenv(EnvCSILockDir, "relative/locks")
 		unlock, err := acquireCrossProcessLock(context.Background(), "lifecycle", "key")
@@ -52,23 +56,6 @@ func TestCSILockDirRejectsRelativeEnvAndUnavailablePaths(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "create CSI lock directory") {
 			t.Fatalf("error = %v, want lock directory creation failure", err)
-		}
-	})
-
-	t.Run("blocked staging base", func(t *testing.T) {
-		blocked := filepath.Join(t.TempDir(), "not-a-directory")
-		if err := os.WriteFile(blocked, []byte("x"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv(EnvCSILockDir, "")
-		t.Setenv(EnvFuseStagingBaseDir, blocked)
-		unlock, err := acquireCrossProcessLock(context.Background(), "lifecycle", "key")
-		if err == nil {
-			unlock()
-			t.Fatal("blocked staging base was accepted as lock root")
-		}
-		if !strings.Contains(err.Error(), "create shared CSI lock directory") {
-			t.Fatalf("error = %v, want shared lock directory failure", err)
 		}
 	})
 }
@@ -116,23 +103,87 @@ func TestCSILockFileLivesUnderConfiguredRootAndSerializes(t *testing.T) {
 }
 
 func TestCSILockDefaultsUnderStagingBase(t *testing.T) {
-	base := filepath.Join(t.TempDir(), "staging")
-	t.Setenv(EnvCSILockDir, "")
-	t.Setenv(EnvFuseStagingBaseDir, base)
-	dir, err := csiLockDir()
-	if err != nil {
-		t.Fatalf("csiLockDir: %v", err)
+	t.Run("default directory", func(t *testing.T) {
+		base := filepath.Join(t.TempDir(), "staging")
+		t.Setenv(EnvCSILockDir, "")
+		t.Setenv(EnvFuseStagingBaseDir, base)
+		dir, err := csiLockDir()
+		if err != nil {
+			t.Fatalf("csiLockDir: %v", err)
+		}
+		if want := filepath.Join(base, ".locks"); dir != want {
+			t.Fatalf("default lock directory = %q, want %q", dir, want)
+		}
+		unlock, err := acquireCrossProcessLock(context.Background(), "target", "/target/path")
+		if err != nil {
+			t.Fatalf("acquire default lock: %v", err)
+		}
+		defer unlock()
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("default lock directory missing: %v", err)
+		}
+	})
+
+	t.Run("blocked staging base", func(t *testing.T) {
+		blocked := filepath.Join(t.TempDir(), "not-a-directory")
+		if err := os.WriteFile(blocked, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(EnvCSILockDir, "")
+		t.Setenv(EnvFuseStagingBaseDir, blocked)
+		unlock, err := acquireCrossProcessLock(context.Background(), "lifecycle", "key")
+		if err == nil {
+			unlock()
+			t.Fatal("blocked staging base was accepted as lock root")
+		}
+		if !strings.Contains(err.Error(), "create shared CSI lock directory") {
+			t.Fatalf("error = %v, want shared lock directory failure", err)
+		}
+	})
+}
+
+func TestNodeStageAndUnstageFailClosedWhenLifecycleLockUnavailable(t *testing.T) {
+	const (
+		master = "m1:8995"
+		fsPath = "/data"
+		mnt    = "/mnt/lock-fail-closed"
+	)
+	t.Setenv(EnvCSILockDir, "relative-lock-dir")
+	ms := newTestMountState(t)
+	fm := newSeamFuseManager(ms)
+	fm.spawnFuseFn = func(context.Context, fuseSpawnRequest) (*FuseProcess, error) {
+		t.Fatal("FUSE spawn must not run without the lifecycle lock")
+		return nil, errors.New("unreachable")
 	}
-	if want := filepath.Join(base, ".locks"); dir != want {
-		t.Fatalf("default lock directory = %q, want %q", dir, want)
+	n := &nodeService{mountState: ms, fuseManager: fm}
+
+	volumeID := GenerateVolumeHandle(master, fsPath, "pvc-lock-fail-closed")
+	_, err := n.NodeStageVolume(context.Background(), &csipb.NodeStageVolumeRequest{
+		VolumeId:          volumeID,
+		StagingTargetPath: filepath.Join(t.TempDir(), "stage"),
+		VolumeContext: map[string]string{
+			"master-addrs": master,
+			"fs-path":      fsPath,
+		},
+	})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("NodeStageVolume code = %v, want Unavailable (err=%v)", status.Code(err), err)
 	}
-	unlock, err := acquireCrossProcessLock(context.Background(), "target", "/target/path")
-	if err != nil {
-		t.Fatalf("acquire default lock: %v", err)
+	if len(ms.GetAllMounts()) != 0 {
+		t.Fatalf("NodeStageVolume persisted state without lifecycle lock: %+v", ms.GetAllMounts())
 	}
-	defer unlock()
-	if _, err := os.Stat(dir); err != nil {
-		t.Fatalf("default lock directory missing: %v", err)
+
+	if err := ms.AddMount(&MountInfo{
+		MntPath: mnt, ClusterID: "cluster-lock", FSPath: fsPath, MasterAddrs: master, StageVolumes: []string{volumeID},
+	}); err != nil {
+		t.Fatalf("AddMount: %v", err)
+	}
+	_, err = n.NodeUnstageVolume(context.Background(), &csipb.NodeUnstageVolumeRequest{VolumeId: volumeID})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("NodeUnstageVolume code = %v, want Unavailable (err=%v)", status.Code(err), err)
+	}
+	if _, ok := ms.GetMount(mnt, "cluster-lock"); !ok {
+		t.Fatal("NodeUnstageVolume removed mount state without lifecycle lock")
 	}
 }
 
