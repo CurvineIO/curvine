@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(super) struct DirectoryScan {
     cursors: HashMap<i64, Cursor>,
+    /// Bytes released from the current snapshot generation per quota root.
+    released: HashMap<i64, (u64, u64)>,
     version: (u64, u64, u64),
     last_root: Option<i64>,
 }
@@ -104,6 +106,16 @@ impl DirectoryScan {
         }
         self.version = version;
         let snapshots = manager.store().quota_snapshots();
+        let generations: HashMap<i64, u64> = snapshots
+            .iter()
+            .filter(|(_, snapshot)| snapshot.matches_quota(term, version.1))
+            .map(|(&root, snapshot)| (root, snapshot.meta.generation))
+            .collect();
+        self.released
+            .retain(|root, (generation, _)| generations.get(root) == Some(generation));
+        for (&root, &generation) in &generations {
+            self.released.entry(root).or_insert((generation, 0));
+        }
         let demand = {
             let mut dir = quota.fs.fs_dir.write();
             let admission = &mut dir.admission;
@@ -125,13 +137,7 @@ impl DirectoryScan {
         });
         for (root, snapshot) in snapshots {
             let generation = snapshot.meta.generation;
-            // A repeated miss cannot restart a plan from the same snapshot.
-            if !snapshot.matches_quota(term, version.1)
-                || self
-                    .cursors
-                    .get(&root)
-                    .is_some_and(|c| c.generation == generation)
-            {
+            if !snapshot.matches_quota(term, version.1) {
                 continue;
             }
             let limit = snapshot.quotas[&root];
@@ -143,6 +149,28 @@ impl DirectoryScan {
                 .get(&root)
                 .filter(|(g, _)| *g == generation)
                 .map_or(0, |(_, bytes)| *bytes);
+            let target = deficit.max(used.saturating_sub(limit - limit.div_ceil(20)));
+            let released = self
+                .released
+                .get(&root)
+                .filter(|(g, _)| *g == generation)
+                .map_or(0, |(_, bytes)| *bytes);
+            if let Some(cursor) = self
+                .cursors
+                .get_mut(&root)
+                .filter(|cursor| cursor.generation == generation)
+            {
+                // Same snapshot: only add demand net of bytes already released.
+                let wanted = target.saturating_sub(released);
+                cursor.remaining = cursor.remaining.max(wanted);
+                if cursor.remaining > 0 && cursor.stack.is_empty() && cursor.pending.is_empty() {
+                    cursor.stack.push((root, None));
+                    cursor.deferred = false;
+                    cursor.second_pass = false;
+                }
+                continue;
+            }
+            // A repeated miss cannot restart a plan from the same snapshot.
             if used <= limit && deficit == 0 {
                 self.cursors.remove(&root);
                 continue;
@@ -169,7 +197,7 @@ impl DirectoryScan {
             cursor.depth = path.bytes().filter(|b| *b == b'/').count() + usize::from(path != "/");
             cursor.generation = generation;
             cursor.limit = limit;
-            cursor.remaining = deficit.max(used.saturating_sub(limit - limit.div_ceil(20)));
+            cursor.remaining = target.saturating_sub(released);
             if cursor.stack.is_empty() && cursor.pending.is_empty() {
                 cursor.stack.push((root, None));
                 cursor.deferred = false;
@@ -208,9 +236,8 @@ impl DirectoryScan {
             manager.config_epoch() == self.version.1
                 && manager.store().generation() == self.version.2
         };
-        let running = || {
-            Instant::now() < deadline && monitor.is_serving() && monitor.term() == term && current()
-        };
+        let running =
+            || Instant::now() < deadline && monitor.serving_term() == Some(term) && current();
         let mut owners = Vec::new();
         let mut total = 0i64;
         for (_, root) in roots {
@@ -250,7 +277,7 @@ impl DirectoryScan {
                                 if node.id() == root {
                                     valid = node.cache_quota() == Some(limit);
                                 }
-                                if self.cursors.contains_key(&node.id()) {
+                                if node.cache_quota().is_some() {
                                     owners.push(node.id());
                                 }
                             }
@@ -261,9 +288,14 @@ impl DirectoryScan {
                         Ok(Some(bytes)) if bytes > 0 => {
                             total = total.saturating_add(bytes);
                             for owner in &owners {
-                                let cursor = self.cursors.get_mut(owner).unwrap();
-                                cursor.changed = Some(Instant::now());
-                                cursor.remaining = cursor.remaining.saturating_sub(bytes as u64);
+                                if let Some((_, released)) = self.released.get_mut(owner) {
+                                    *released = released.saturating_add(bytes as u64);
+                                }
+                                if let Some(cursor) = self.cursors.get_mut(owner) {
+                                    cursor.changed = Some(Instant::now());
+                                    cursor.remaining =
+                                        cursor.remaining.saturating_sub(bytes as u64);
+                                }
                             }
                         }
                         Err(_) => log::warn!(
