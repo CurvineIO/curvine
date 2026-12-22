@@ -52,6 +52,8 @@ pub use curvine_data_transfer::RpcContext;
 pub mod mount;
 
 pub mod quota;
+
+pub mod space;
 pub use self::quota::*;
 
 pub type MetaRaftJournal = RaftJournal<RocksLogStorage, JournalLoader>;
