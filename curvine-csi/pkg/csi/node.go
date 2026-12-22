@@ -822,7 +822,9 @@ func (n *nodeService) NodeUnstageVolume(ctx context.Context, request *csi.NodeUn
 func (n *nodeService) releasePendingStageOwnership(requestID, volumeID, mntPath, clusterID string, token uint64) {
 	volumeUnlock := n.lockVolume(volumeID)
 	defer volumeUnlock()
-	unlock, err := n.lockMountLifecycle(context.Background(), mntPath, clusterID)
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), volumeCleanupTimeout)
+	defer cancel()
+	unlock, err := n.lockMountLifecycle(cleanupCtx, mntPath, clusterID)
 	if err != nil {
 		klog.Errorf("RequestID: %s, Failed to lock mount lifecycle for %s: %v", requestID, mntPath, err)
 		return
@@ -839,7 +841,7 @@ func (n *nodeService) releasePendingStageOwnership(requestID, volumeID, mntPath,
 	if cleanup {
 		klog.Infof("RequestID: %s, No more volumes using mount point %s@%s after pending rollback, stopping FUSE process",
 			requestID, mntPath, clusterID)
-		if err := n.fuseManager.StopFuseProcessFenced(mntPath, clusterID, teardownClaim); err != nil {
+		if err := n.fuseManager.StopFuseProcessFenced(cleanupCtx, mntPath, clusterID, teardownClaim); err != nil {
 			klog.Errorf("RequestID: %s, Failed to stop FUSE process after pending rollback for volume %s: %v", requestID, volumeID, err)
 		}
 	}
@@ -927,7 +929,7 @@ func (n *nodeService) ensurePublishMountLocked(ctx context.Context, requestID, v
 		// Otherwise an Unstage for this volume can find no reference during the
 		// unlocked sub-path work, return success, and let this publish record the
 		// volume afterward.
-		added, token, resumed, err := n.ensureStageVolumeWithResume(&MountInfo{
+		added, token, resumed, err := n.ensureStageVolumeWithResume(ctx, &MountInfo{
 			MntPath:     mntPath,
 			FSPath:      fsPath,
 			MasterAddrs: masterAddrs,
