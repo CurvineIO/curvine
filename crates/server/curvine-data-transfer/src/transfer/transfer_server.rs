@@ -127,7 +127,7 @@ impl TransferServer {
         Logger::init(conf.transfer.log.clone());
         let _ = TransferMetrics::get()?;
         info!("allocator: {}", curvine_alloc::allocator_type_name());
-        info!("git version: {}", curvine_sys::version::GIT_VERSION);
+        info!("git version: {}", curvine_sys::version::git_info().commit);
 
         let store = Arc::new(match conf.transfer.effective_store_type() {
             TransferStoreType::Auto => unreachable!("resolved transfer store type cannot be auto"),

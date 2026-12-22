@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub use curvine_build_info::version;
+
 pub mod common;
 pub mod test;
 pub mod transfer;

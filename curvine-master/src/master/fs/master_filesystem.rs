@@ -218,6 +218,9 @@ pub struct BlockReportResult {
 pub struct LostWorkerLocationCleanup {
     pub removed_block_ids: Vec<i64>,
     pub replication_block_ids: Vec<i64>,
+    /// UFS-backed cache files invalidated to UFS-only because their last
+    /// readable cache block location went away with the worker.
+    pub invalidated_files: usize,
 }
 
 pub(crate) enum BlockInodeState {
@@ -551,6 +554,8 @@ impl MasterFilesystem {
             }
             return err_ext!(FsError::file_exists(inp.path()));
         }
+
+        self.check_path_length(inp.canonical_path())?;
 
         // Check whether the directory can be created recursively.
         if !opts.create_parent {
@@ -886,6 +891,7 @@ impl MasterFilesystem {
         // subdirectory view's source root would replace the inode the view
         // shares while its UFS path still names the old objects.
         let effective_dst = fs_dir.restore_dst(path.as_ref(), dst)?;
+        self.check_path_length(&effective_dst)?;
         let (canonical_dst, _) = self.canonical_for(&effective_dst)?;
         self.reject_bind_source_mutation(&canonical_dst)?;
         let restored = fs_dir.restore_trash(path.as_ref(), dst, overwrite)?;
@@ -1127,6 +1133,11 @@ impl MasterFilesystem {
             }
         }
 
+        // Exchange reuses both existing names; a normal rename writes the
+        // destination path.
+        if !flags.exchange_mode() {
+            self.check_path_length(dst_canonical)?;
+        }
         if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
             let mut worker_manager = self.worker_manager.write();
             worker_manager.remove_blocks(&del_res);
@@ -1314,8 +1325,6 @@ impl MasterFilesystem {
         }
         let path = path.as_ref();
 
-        // Check the path length
-        self.check_path_length(path)?;
         self.check_mount_write(path)?;
 
         if opts.replicas < self.conf.min_replication || opts.replicas >= self.conf.max_replication {
@@ -1348,6 +1357,9 @@ impl MasterFilesystem {
         Self::check_not_reserved_path(inp.path())?;
 
         let last_inode = inp.get_last_inode();
+        if last_inode.is_none() {
+            self.check_path_length(inp.canonical_path())?;
+        }
         if let Some(inode) = &last_inode {
             if inode.is_dir() {
                 return err_box!("{}  already exists as a dir", inp.path());
@@ -1527,7 +1539,14 @@ impl MasterFilesystem {
             let inp = self.resolve_path(&fs_dir, path)?;
             return match inp.get_last_inode() {
                 Some(inode) => Ok(inode.to_file_status(path)?),
-                None => err_ext!(FsError::file_not_found(path)),
+                None => {
+                    // A missing path over the namespace limit can never be
+                    // created, so report ENAMETOOLONG instead of ENOENT. Paths
+                    // that already exist (written before the limit) are served
+                    // above, so stat/rename/delete cleanup is not blocked.
+                    self.check_path_length(inp.canonical_path())?;
+                    err_ext!(FsError::file_not_found(path))
+                }
             };
         }
         let inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
@@ -1584,8 +1603,11 @@ impl MasterFilesystem {
         {
             return (statuses, has_more);
         }
-        let display_dir = inp.path().trim_end_matches(PATH_SEPARATOR);
         let canonical_dir = inp.canonical_path().trim_end_matches(PATH_SEPARATOR);
+        if !self.mount_table.has_mount_children(canonical_dir) {
+            return (statuses, has_more);
+        }
+        let display_dir = inp.path().trim_end_matches(PATH_SEPARATOR);
         let present: HashSet<&str> = statuses.iter().map(|status| status.name.as_str()).collect();
         let mut roots: Vec<FileStatus> = self
             .mount_table
@@ -1753,6 +1775,9 @@ impl MasterFilesystem {
     }
 
     fn resolve_path_raw(&self, fs_dir: &FsDir, path: &str) -> FsResult<InodePath> {
+        if !self.mount_table.path_is_under_bind_view(path) {
+            return Ok(InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store)?);
+        }
         let (canonical, alias) = self.canonical_for(path)?;
         let mut inp = InodePath::resolve(fs_dir.root_ptr(), &canonical, &fs_dir.store)?;
         if let Some(alias) = alias {
@@ -1765,6 +1790,9 @@ impl MasterFilesystem {
     /// lock-free snapshot, so this is safe while `fs_dir` is held (never take
     /// the table lock here: mount writers hold it while waiting on `fs_dir`).
     fn canonical_for(&self, path: &str) -> FsResult<(String, Option<ViewAlias>)> {
+        if !self.mount_table.path_is_under_bind_view(path) {
+            return Ok((path.to_string(), None));
+        }
         let parsed = curvine_fs_api::Path::from_str(path)?;
         if !parsed.is_cv() {
             return Ok((path.to_string(), None));
@@ -1786,6 +1814,9 @@ impl MasterFilesystem {
     /// shared source tree (and, in fs_mode, its UFS root). Require unmounting
     /// the view instead.
     fn reject_bind_root_mutation(&self, path: &str) -> FsResult<()> {
+        if !self.mount_table.path_is_under_bind_view(path) {
+            return Ok(());
+        }
         let parsed = curvine_fs_api::Path::from_str(path)?;
         if !parsed.is_cv() {
             return Ok(());
@@ -1821,6 +1852,9 @@ impl MasterFilesystem {
     }
 
     fn check_mount_write(&self, path: &str) -> FsResult<()> {
+        if !self.mount_table.path_is_under_bind_view(path) {
+            return Ok(());
+        }
         let parsed = curvine_fs_api::Path::from_str(path)?;
         if !parsed.is_cv() {
             return Ok(());
@@ -1875,20 +1909,24 @@ impl MasterFilesystem {
         InodePath::resolve_for_glob_pattern(fs_dir.root_ptr(), path, &fs_dir.store)
     }
 
-    pub fn check_path_length(&self, path: &str) -> CommonResult<()> {
+    pub fn check_path_length(&self, path: &str) -> FsResult<()> {
         if path.len() > self.conf.max_path_len {
-            return err_box!(
-                "create: Path too long, limit {} characters",
+            return Err(FsError::name_too_long(format!(
+                "path is {} bytes, limit {}",
+                path.len(),
                 self.conf.max_path_len
-            );
+            )));
         }
 
-        let depth = path.split(PATH_SEPARATOR).count();
+        let depth = path
+            .split(PATH_SEPARATOR)
+            .filter(|part| !part.is_empty())
+            .count();
         if depth > self.conf.max_path_depth {
-            return err_box!(
-                "create: Path too long, limit {} levels",
+            return Err(FsError::name_too_long(format!(
+                "path has {depth} components, limit {}",
                 self.conf.max_path_depth
-            );
+            )));
         }
 
         Ok(())
@@ -3456,7 +3494,14 @@ impl MasterFilesystem {
             reason,
             block_ids
         );
-        let replication_block_ids = self.recover_removed_locations(worker_id, block_ids);
+        let (replication_block_ids, invalidated_files) =
+            self.recover_removed_locations(worker_id, block_ids);
+        if invalidated_files > 0 {
+            warn!(
+                "worker {} {} invalidated {} cache files to UFS-only",
+                worker_id, reason, invalidated_files
+            );
+        }
         if replication_block_ids.is_empty() {
             return;
         }
@@ -4357,18 +4402,25 @@ impl MasterFilesystem {
             }
             removed
         };
-        let replication_block_ids = self.recover_removed_locations(worker_id, &removed_block_ids);
+        let (replication_block_ids, invalidated_files) =
+            self.recover_removed_locations(worker_id, &removed_block_ids);
 
         Ok(LostWorkerLocationCleanup {
             removed_block_ids,
             replication_block_ids,
+            invalidated_files,
         })
     }
 
     /// After `worker_id` lost the given block locations, invalidate cache
     /// files that no replica can serve any more and schedule their surviving
-    /// replicas for deletion. Returns the blocks that still need repair.
-    fn recover_removed_locations(&self, worker_id: u32, removed_block_ids: &[i64]) -> Vec<i64> {
+    /// replicas for deletion. Returns the blocks that still need repair and
+    /// how many cache files were invalidated to UFS-only.
+    fn recover_removed_locations(
+        &self,
+        worker_id: u32,
+        removed_block_ids: &[i64],
+    ) -> (Vec<i64>, usize) {
         let mut invalidated = CacheInvalidationResult::default();
 
         for chunk in removed_block_ids.chunks(Self::LOST_WORKER_INVALIDATION_CHUNK) {
@@ -4400,7 +4452,7 @@ impl MasterFilesystem {
                 .remove_blocks(&invalidated.delete_result);
         }
 
-        replication_block_ids
+        (replication_block_ids, invalidated.invalidated_files)
     }
 
     pub fn set_attr<T: AsRef<str>>(&self, path: T, opts: SetAttrOpts) -> FsResult<FileStatus> {
@@ -4471,6 +4523,7 @@ impl MasterFilesystem {
         let target = target.as_ref().to_string();
         let link = self.resolve_path(&fs_dir, link.as_ref())?;
         Self::check_not_reserved_path(link.path())?;
+        self.check_path_length(link.canonical_path())?;
         fs_dir.symlink(target, link, force, mode, owner, group)
     }
 
@@ -4498,6 +4551,7 @@ impl MasterFilesystem {
                 dst_path.path()
             )));
         }
+        self.check_path_length(dst_path.canonical_path())?;
         fs_dir.link(src_path, dst_path)
     }
 
@@ -4921,6 +4975,97 @@ mod tests {
         ));
         adjust(&mut conf);
         JournalSystem::fs_only_for_test(&conf).unwrap()
+    }
+
+    fn assert_name_too_long(err: FsError) {
+        assert!(matches!(err, FsError::NameTooLong(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn namespace_writes_enforce_path_byte_and_depth_limits() {
+        let fs = test_fs_with_conf("path-limits", |conf| {
+            conf.master.max_path_len = 12;
+            conf.master.max_path_depth = 2;
+        });
+        fs.mkdir("/a/b", true).unwrap();
+        fs.create("/12345678901", false).unwrap();
+        assert_name_too_long(fs.mkdir("/a/b/c", true).unwrap_err());
+        assert_name_too_long(fs.create("/x/y/z", true).unwrap_err());
+        assert_name_too_long(fs.create("/éééééé", false).unwrap_err());
+        assert_name_too_long(fs.mkdir("/123456789012", false).unwrap_err());
+        assert!(!fs.exists("/x").unwrap());
+    }
+
+    #[test]
+    fn file_status_of_a_missing_overlong_path_is_name_too_long() {
+        let fs = test_fs_with_conf("status-path-limits", |conf| {
+            conf.master.max_path_len = 12;
+            conf.master.max_path_depth = 2;
+        });
+        fs.create("/12345678901", false).unwrap();
+        fs.mkdir("/a/b", true).unwrap();
+
+        // Existing paths at or under the limit keep resolving.
+        fs.file_status("/12345678901").unwrap();
+        fs.file_status("/a/b").unwrap();
+
+        // A missing path over the byte limit or the depth limit is ENAMETOOLONG.
+        assert_name_too_long(fs.file_status("/123456789012").unwrap_err());
+        assert_name_too_long(fs.file_status("/a/b/c").unwrap_err());
+
+        // A missing path within the limits is still a plain not-found.
+        let err = fs.file_status("/short").unwrap_err();
+        assert!(matches!(err, FsError::FileNotFound(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn namespace_rename_link_symlink_and_restore_enforce_path_limits() {
+        let fs = test_fs_with_conf("path-limits-entrypoints", |conf| {
+            conf.master.max_path_len = 12;
+            conf.master.max_path_depth = 2;
+            conf.master.trash_enabled = true;
+        });
+        fs.create("/src", false).unwrap();
+        fs.create("/a.log", false).unwrap();
+
+        for dst in ["/123456789012", "/a/b/c"] {
+            assert_name_too_long(fs.rename("/src", dst, RenameFlags::empty()).unwrap_err());
+            assert_name_too_long(fs.link("/src", dst).unwrap_err());
+            assert_name_too_long(fs.symlink("/src", dst, false, 0o777).unwrap_err());
+            assert!(!fs.exists(dst).unwrap());
+        }
+        fs.file_status("/src").unwrap();
+
+        fs.delete_with_mode("/a.log", false, DeleteMode::Default)
+            .unwrap();
+        let entry = fs.list_trash().unwrap().remove(0);
+        for dst in ["/123456789012", "/a/b/c"] {
+            assert_name_too_long(fs.restore_trash(&entry.path, Some(dst), false).unwrap_err());
+            assert!(!fs.exists(dst).unwrap());
+        }
+        assert_eq!(fs.list_trash().unwrap().len(), 1);
+        fs.restore_trash(&entry.path, None, false).unwrap();
+        fs.file_status("/a.log").unwrap();
+    }
+
+    #[test]
+    fn namespace_allows_components_over_fuse_name_max() {
+        let fs = test_fs("component-limits");
+        let long_name = "é".repeat(128);
+        let file = format!("/file{long_name}");
+        let renamed = format!("/renamed{long_name}");
+        let dir = format!("/dir{long_name}");
+        let symlink = format!("/symlink{long_name}");
+
+        fs.create(&file, false).unwrap();
+        fs.mkdir(&dir, false).unwrap();
+        fs.link(&file, &format!("{dir}/leaf")).unwrap();
+        fs.rename(&file, &renamed, RenameFlags::empty()).unwrap();
+        fs.symlink(&renamed, &symlink, false, 0o777).unwrap();
+
+        fs.file_status(&renamed).unwrap();
+        fs.file_status(format!("{dir}/leaf")).unwrap();
+        fs.file_status(&symlink).unwrap();
     }
 
     /// `max_block_size` defaults to 100 GiB, wider than the `u32` an inode holds
@@ -6273,10 +6418,46 @@ mod tests {
             .unwrap();
 
         assert!(result.invalidated_block_ids.contains(&block_id));
+        assert_eq!(result.invalidated_files, 1);
         assert_eq!(
             result.delete_result.blocks.get(&block_id).map(Vec::len),
             Some(0)
         );
+    }
+
+    #[test]
+    fn lost_worker_cleanup_reports_invalidated_cache_files() {
+        let fs = test_fs("lost-worker-invalidated-cache");
+        let path = "/lost-worker-invalidated-cache.log";
+        let block_id = replication_file(&fs, path);
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 4096;
+        commit.locations = vec![BlockLocation::with_id(100)];
+        fs.complete_file(path, None, 4096, vec![commit], "", false, None)
+            .unwrap();
+        fs.set_attr(
+            path,
+            SetAttrOptsBuilder::new()
+                .ttl_action(TtlAction::Delete)
+                .ufs_mtime(123)
+                .build(),
+        )
+        .unwrap();
+        assert!(fs.file_status(path).unwrap().storage_policy.both_exists());
+
+        let cleanup = fs.delete_locations(100).unwrap();
+
+        assert_eq!(cleanup.removed_block_ids, vec![block_id]);
+        assert_eq!(cleanup.invalidated_files, 1);
+        assert!(cleanup.replication_block_ids.is_empty());
+        assert!(fs.file_status(path).unwrap().storage_policy.ufs_only());
+        assert!(fs
+            .fs_dir
+            .read()
+            .get_block_locations(block_id)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -10792,6 +10973,102 @@ mod tests {
         assert!(String::from_utf8_lossy(&body).contains("ufs_path is required"));
     }
 
+    #[test]
+    fn path_bind_view_checks_track_view_lifecycle() {
+        let fs = test_fs("bind-view-fast-path");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-fast-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(None, "/data", &format!("file://{}", root.display()), &opts)
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        assert!(!fs.mount_table.path_is_under_bind_view("/view/f"));
+        assert!(fs.mount_table.path_is_under_bind_view("/data/"));
+        assert!(fs.mount_table.path_is_under_bind_view("/data//f"));
+        assert!(fs
+            .mount_table
+            .path_is_under_bind_view("cv://cluster/data/f"));
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        let too_long = "x".repeat(9000);
+        let err = mount_manager
+            .bind_mount("/too-long", source_id, &too_long, &view_opts)
+            .unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err}");
+
+        mount_manager
+            .bind_mount("/view", source_id, "", &view_opts)
+            .unwrap();
+        assert!(fs.mount_table.path_is_under_bind_view("/view/f"));
+        assert!(fs.mount_table.path_is_under_bind_view("/view"));
+        assert!(fs.mount_table.path_is_under_bind_view("/view/a/b/c"));
+        assert!(!fs.mount_table.path_is_under_bind_view("/data/f"));
+        assert!(!fs.mount_table.path_is_under_bind_view("/viewer/f"));
+        let parsed = curvine_fs_api::Path::from_str("/view/f").unwrap();
+        let (canonical, view) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/f");
+        assert!(view.is_some());
+
+        let update_opts = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .add_property("rotate", "1")
+            .build();
+        mount_manager
+            .mount(None, "/data", "", &update_opts)
+            .unwrap();
+        assert!(fs.mount_table.path_is_under_bind_view("/view/f"));
+        let (canonical, view) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/f");
+        assert!(view.is_some());
+
+        mount_manager.umount("/view").unwrap();
+        assert!(!fs.mount_table.path_is_under_bind_view("/view/f"));
+        let (canonical, view) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/view/f");
+        assert!(view.is_none());
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn non_plain_paths_keep_resolving_without_bind_views() {
+        let fs = test_fs("non-plain-no-bind");
+        fs.mkdir("/data", true).unwrap();
+        fs.create("/data/f", false).unwrap();
+        assert!(fs.mount_table.path_is_under_bind_view("/data/"));
+        let fs_dir = fs.fs_dir.read();
+        assert_eq!(
+            fs.resolve_path(&fs_dir, "/data/").unwrap().canonical_path(),
+            "/data"
+        );
+        assert_eq!(
+            fs.resolve_path(&fs_dir, "/data//f")
+                .unwrap()
+                .canonical_path(),
+            "/data/f"
+        );
+        assert_eq!(
+            fs.resolve_path(&fs_dir, "cv://cluster/data/f")
+                .unwrap()
+                .canonical_path(),
+            "/data/f"
+        );
+    }
+
     #[tokio::test]
     async fn mount_api_creates_read_only_bind_view() {
         let fs = test_fs("mount-api-bind");
@@ -11273,6 +11550,16 @@ mod tests {
             .bind_mount("/view", source_id, "ds", &view_opts)
             .unwrap();
 
+        // The root path is an ancestor of every source root.
+        assert_eq!(
+            fs.mount_table.bind_view_source_ancestor("/").unwrap(),
+            Some("/view".to_string())
+        );
+
+        // A lookalike sibling is neither the source root nor below it.
+        fs.mkdir("/data/dsx", true).unwrap();
+        fs.delete("/data/dsx", true).unwrap();
+
         // A same-path rename is a no-op even for a view source root (S1).
         assert!(!fs
             .rename("/data/ds", "/data/ds", RenameFlags::empty())
@@ -11321,6 +11608,63 @@ mod tests {
         assert!(fs.file_status("/data/ds").is_err());
 
         mount_manager.umount("/root-view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn bind_source_guard_sees_descendant_behind_sibling_root() {
+        let fs = test_fs("bind-source-sibling");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-sib-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        fs.mkdir("/data/ds", true).unwrap();
+        fs.mkdir("/data/ds/child", true).unwrap();
+        fs.mkdir("/data/ds-old", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        // `/data/ds-old` sorts before `/data/ds/child`, so the first root at or
+        // after `/data/ds` is the sibling and hides the descendant root.
+        mount_manager
+            .bind_mount("/view-old", source_id, "ds-old", &view_opts)
+            .unwrap();
+        mount_manager
+            .bind_mount("/view-child", source_id, "ds/child", &view_opts)
+            .unwrap();
+
+        let err = fs.delete("/data/ds", true).unwrap_err();
+        assert!(err.to_string().contains("bind view /view-child"), "{err}");
+        assert!(fs.exists("/data/ds").unwrap());
+        let err = fs
+            .rename("/data/ds", "/data/ds2", RenameFlags::empty())
+            .unwrap_err();
+        assert!(err.to_string().contains("bind view /view-child"), "{err}");
+        let err = fs.delete("/data/ds-old", true).unwrap_err();
+        assert!(err.to_string().contains("bind view /view-old"), "{err}");
+
+        mount_manager.umount("/view-old").unwrap();
+        mount_manager.umount("/view-child").unwrap();
         mount_manager.umount("/data").unwrap();
     }
 
