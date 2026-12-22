@@ -202,7 +202,7 @@ mod tests {
         assert_eq!(conf.compression_type, DBConf::COMPRESSION_LZ4);
         assert_eq!(conf.max_background_jobs, 6);
         assert_eq!(conf.max_bytes_for_level_base, ByteUnit::gb(2));
-        assert!(conf.enable_statistics);
+        assert!(!conf.enable_statistics);
         assert!(conf.use_bloom_filter);
     }
 

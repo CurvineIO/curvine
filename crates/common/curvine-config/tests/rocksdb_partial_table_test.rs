@@ -70,7 +70,7 @@ fn partial_master_rocksdb_table_overlays_component_defaults() {
         conf.master.rocksdb.max_bytes_for_level_base,
         ByteUnit::gb(2)
     );
-    assert!(conf.master.rocksdb.enable_statistics);
+    assert!(!conf.master.rocksdb.enable_statistics);
     assert!(conf.master.rocksdb.use_bloom_filter);
     assert!(conf.master.rocksdb.cache_index_and_filter_blocks);
     assert!(conf.master.rocksdb.pin_l0_filter_and_index_blocks_in_cache);

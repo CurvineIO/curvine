@@ -14,9 +14,10 @@
 
 use curvine_error::FsResult;
 use curvine_model::{
-    StaleTaskAttempt, TaskAttemptStart, TransferJobRecord, TransferLease, TransferListFilter,
-    TransferPlanningProgress, TransferStateUpdate, TransferTaskRecord, TransferTaskReport,
-    TransferTaskState, TransferTaskSummary, TransferTenantSummary,
+    transfer_failure_is_retryable, StaleTaskAttempt, TaskAttemptStart, TransferJobRecord,
+    TransferLease, TransferListFilter, TransferPlanningProgress, TransferStateUpdate,
+    TransferTaskRecord, TransferTaskReport, TransferTaskState, TransferTaskSummary,
+    TransferTenantSummary,
 };
 use curvine_runtime::common::LocalTime;
 use std::collections::HashSet;
@@ -30,10 +31,12 @@ pub(crate) const STORE_SCAN_PAGE: usize = 5_000;
 /// resumes the scan from the returned cursor on the next tick.
 pub(crate) const RETRY_REQUEUE_SCAN_PAGE: usize = 5_000;
 
-/// Whether a failed task holds partial data and still has retries left.
+/// Whether a failed task holds partial data, failed for a reason another
+/// attempt can clear, and still has retries left.
 pub(crate) fn failed_task_can_retry(task: &TransferTaskRecord, max_retries: usize) -> bool {
     task.state == TransferTaskState::Failed
         && task.progress.loaded_size > 0
+        && transfer_failure_is_retryable(&task.progress.message)
         && (task.retry_count as usize) < max_retries
 }
 
@@ -94,6 +97,10 @@ pub enum SchedulingPriority {
 }
 
 pub trait TransferStore: Send + Sync + 'static {
+    fn load_batches(&self) -> Option<&dyn super::LoadBatchStore> {
+        None
+    }
+
     fn check_available(&self) -> FsResult<()>;
 
     fn create_or_get_by_request_id(&self, job: TransferJobRecord) -> FsResult<TransferJobRecord>;
@@ -340,7 +347,8 @@ pub trait TransferStore: Send + Sync + 'static {
     /// The default projects the full summary. A store that can answer without
     /// walking every task row overrides it. Postgres samples a bounded number
     /// of failed records for the message, so there `failure_message` is the
-    /// first message the sample yields rather than the first by task id.
+    /// first message among the earliest failures (`updated_at`, then
+    /// `task_id`) rather than the first by task id.
     fn task_outcome(&self, job_id: &str, run_id: u64) -> FsResult<TransferTaskOutcome> {
         self.task_summary(job_id, run_id).map(Into::into)
     }

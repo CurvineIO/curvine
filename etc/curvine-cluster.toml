@@ -102,6 +102,15 @@ meta_dir = "testing/meta"
 # trash_purge_interval = "1s"
 # delete_stage_min_children = 4096
 
+# Block re-replication. On by default: when a replica is lost (its worker is
+# removed after worker_lost_interval, reports the replica unusable, or a full
+# block report no longer lists it) the master copies the block from a surviving
+# replica to another worker. This is background worker-to-worker traffic, at
+# most block_replication_concurrency_limit copies at once. With false a lost
+# replica is never replenished.
+# block_replication_enabled = true
+# block_replication_concurrency_limit = 1000
+
 # S3 UFS mounts. `s3.credentials.type = role` and `= auto` resolve the credential from the node
 # environment (instance role, IRSA, AWS_* variables), i.e. from the cluster's own cloud identity
 # rather than from a key the caller supplies. The mount RPC is not authenticated, so any client
@@ -109,6 +118,14 @@ meta_dir = "testing/meta"
 # off by default. Static AK/SK, sts, and role mounts that carry their own source key are not
 # affected. Enable only where the mount RPC is restricted to trusted operators.
 # s3_allow_env_credentials = false
+
+# COSN UFS mounts. `cosn.credentials.type = auto` carries no COS configuration on the mount:
+# every `fs.cosn.*` property is read from the worker's classpath core-site.xml instead. The mount
+# RPC is not authenticated, so any client that can reach the master could mount a bucket with the
+# node's own COS identity; the capability is therefore off by default. Static mounts that carry
+# their own key pair are not affected. Enable only where the mount RPC is restricted to trusted
+# operators.
+# cosn_allow_env_credentials = false
 
 # Web write APIs. The master's Web port has no authentication, so the mutating
 # web routes (POST /api/mounts, DELETE /api/mounts/:mount_id, POST /api/fs/free)
@@ -184,7 +201,9 @@ log = { level = "info", log_dir = "logs", file_name = "master.log" }
 # max_subcompactions = 2
 # compression_type = "lz4"
 # max_bytes_for_level_base = "2GB"
-# enable_statistics = true
+# Enabling RocksDB statistics adds significant read/write overhead, so keep it
+# off unless you are diagnosing RocksDB performance.
+# enable_statistics = false
 
 # Optional standalone stateless metadata service. Disabled by default; start it
 # with `curvine-server --service mds` after enabling this flag.
@@ -220,6 +239,10 @@ journal_dir = "testing/journal"
 # This is trusted administrator configuration and is not capped by the master.
 weight = 1
 dir_reserved = "0"
+# Load/export/replication tasks run on their own runtime with this many async
+# threads, so their synchronous block I/O cannot stall RPC handling. 0 runs
+# them on the RPC runtime instead.
+# transfer_io_threads = 32
 # Optional follower worker-state mirroring. The byte budget must accommodate
 # the full block inventory plus per-peer Start messages and queue descriptors;
 # otherwise follower location reads fall back to the leader. Limits: 1..4096
@@ -314,6 +337,19 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # max_queued_tasks = 32
 
 [transfer]
+# Standalone PostgreSQL only. Enable on Transfer servers and auto-cache clients
+# for immutable UFS inputs. Upgrade all Transfer endpoints before enabling it:
+# replay and retry of newly stored batch manifests require a batch-aware reader.
+# Canceling the last consumer retries Worker cancellation until a terminal report
+# or lease expiry. After expiry a partitioned Worker or delayed Submit may still
+# publish its old copy. Before reusing a target for different content or options,
+# confirm the old Worker has stopped or use a distinct target.
+# A failed background fill can leave a file cold. Mounts that permit direct UFS
+# reads can still serve it from UFS. See docs/transfer-batch-load.md for job outcomes.
+# Both sizes count files.
+# enable_batch_load = false
+# batch_size = 256
+# client_batch_size = 32
 # Opt in to fair Pending/maintenance scheduling and a short Running-check cooldown.
 # False preserves the original owned -> expired -> Pending order without a cooldown.
 # Apply consistently across schedulers and restart the service after changing it.
@@ -348,9 +384,16 @@ log = { level = "info", log_dir = "logs", file_name = "transfer.log" }
 # Kernel-side metadata cache timeouts (`DurationUnit`: integer milliseconds
 # or strings such as "1s" / "500ms"). The previous `*_ms` keys are still
 # accepted as aliases. Bare integers are milliseconds, not seconds.
+# A change made through another client is not pushed to this mount, so these
+# values (plus the userspace window below) bound how long it stays invisible.
+# See docs/production-tuning.md before raising them.
 attr_timeout = "1s"       # kernel attribute cache; 0 disables it
 entry_timeout = "1s"      # kernel dentry (name lookup) cache; 0 disables it
 negative_timeout = 0      # negative-lookup (ENOENT) cache; 0 = disabled
+# Kernel cap on outstanding background (readahead/writeback) requests, and the
+# mark above which the kernel treats the mount as congested.
+# max_background = 1024
+# congestion_threshold = 768
 
 # User-side metadata cache: the inode/status copies curvine-fuse keeps for
 # itself. Both keys are optional (tri-state): omitted = derive from the kernel

@@ -25,6 +25,11 @@ on:
         required: false
         default: true
         type: boolean
+      allow_downgrade:
+        description: 'Allow a version lower than the current one (intentional rollback)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -85,9 +90,14 @@ jobs:
         id: bump
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
         run: |
           set -euo pipefail
-          bash build/bump-release-version.sh "$VERSION"
+          BUMP_ARGS=("$VERSION")
+          if [ "$ALLOW_DOWNGRADE" = "true" ]; then
+            BUMP_ARGS+=("--allow-downgrade")
+          fi
+          bash build/bump-release-version.sh "${BUMP_ARGS[@]}"
           if git diff --quiet -- Cargo.toml Cargo.lock curvine-libsdk/java/pom.xml; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             {
@@ -108,9 +118,18 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
+          # A full-text `in:title` search also returns unrelated issues that
+          # merely mention the version, and taking the first hit would then
+          # reuse that issue as this release's tracker. Compare the title
+          # exactly instead: a similar title such as v0.6.10 or a bug report
+          # that quotes v0.6.1 is not this release's tracking issue. Keep the
+          # first match and let awk read every row, so closing the pipe early
+          # cannot fail the step through pipefail.
+          WANT_TITLE="[RELEASE] v${VERSION}"
           EXISTING="$(gh issue list --repo "$GITHUB_REPOSITORY" \
-            --state open --search "[RELEASE] v${VERSION} in:title" \
-            --json number --jq '.[0].number // empty')"
+            --state open --limit 200 --json number,title \
+            --jq '.[] | "\(.number)\t\(.title)"' \
+            | awk -F'\t' -v want="$WANT_TITLE" '$2 == want && !found { print $1; found = 1 }')"
           if [ -n "$EXISTING" ]; then
             echo "number=$EXISTING" >> "$GITHUB_OUTPUT"
             echo "Reusing open release issue #$EXISTING"
@@ -257,6 +276,10 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
           PR_URL: ${{ steps.pr.outputs.url }}
           ISSUE_URL: ${{ steps.issue.outputs.url }}
+          # Secrets are not allowed in `if:` expressions, so gate the warning
+          # from the step body.
+          HAS_RELEASE_BOT_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN != '' }}
+          ALLOW_DOWNGRADE: ${{ inputs.allow_downgrade }}
         run: |
           set -euo pipefail
           {
@@ -266,6 +289,20 @@ jobs:
             if [ -n "${ISSUE_URL:-}" ]; then
               echo "- Release issue: ${ISSUE_URL}"
             fi
+            if [ "${ALLOW_DOWNGRADE}" = "true" ]; then
+              echo "- Intentional rollback: \`allow_downgrade\` was set, so the release"
+              echo "  version may be lower than the previous one"
+            fi
             echo
             echo "Next: merge the bump PR, then create and push tag \`v${VERSION}\`."
+            if [ "${HAS_RELEASE_BOT_TOKEN}" != "true" ]; then
+              echo
+              echo "> [!WARNING]"
+              echo "> \`RELEASE_BOT_TOKEN\` is not configured, so this bump PR was opened with"
+              echo "> \`GITHUB_TOKEN\`. A PR opened with \`GITHUB_TOKEN\` starts no"
+              echo "> \`pull_request\` workflows, so its checks stay empty until a maintainer"
+              echo "> pushes to the branch or re-runs them. Set the secret (PAT with contents,"
+              echo "> issues and pull-requests write access) and re-run this workflow to get"
+              echo "> a bump PR that triggers PR CI."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"

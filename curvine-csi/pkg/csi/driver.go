@@ -27,6 +27,8 @@ import (
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/klog"
 )
 
@@ -38,6 +40,47 @@ const (
 // NodeServer interface for node service implementations
 type NodeServer interface {
 	csi.NodeServer
+}
+
+// controllerOnlyNodeServer serves a process that runs only controller RPCs.
+// The controller Deployment shares this binary but must not initialize node
+// mount state, which requires Secret access reserved for node plugins.
+type controllerOnlyNodeServer struct{}
+
+func errNodeServiceDisabled() error {
+	return status.Error(codes.Unimplemented, "node service is disabled in controller-only mode")
+}
+
+func (controllerOnlyNodeServer) NodeStageVolume(context.Context, *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
+	return nil, errNodeServiceDisabled()
+}
+
+func (controllerOnlyNodeServer) NodeUnstageVolume(context.Context, *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
+	return nil, errNodeServiceDisabled()
+}
+
+func (controllerOnlyNodeServer) NodePublishVolume(context.Context, *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
+	return nil, errNodeServiceDisabled()
+}
+
+func (controllerOnlyNodeServer) NodeUnpublishVolume(context.Context, *csi.NodeUnpublishVolumeRequest) (*csi.NodeUnpublishVolumeResponse, error) {
+	return nil, errNodeServiceDisabled()
+}
+
+func (controllerOnlyNodeServer) NodeGetVolumeStats(context.Context, *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error) {
+	return nil, errNodeServiceDisabled()
+}
+
+func (controllerOnlyNodeServer) NodeExpandVolume(context.Context, *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
+	return nil, errNodeServiceDisabled()
+}
+
+func (controllerOnlyNodeServer) NodeGetCapabilities(context.Context, *csi.NodeGetCapabilitiesRequest) (*csi.NodeGetCapabilitiesResponse, error) {
+	return nil, errNodeServiceDisabled()
+}
+
+func (controllerOnlyNodeServer) NodeGetInfo(context.Context, *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
+	return nil, errNodeServiceDisabled()
 }
 
 type Driver struct {
@@ -56,7 +99,8 @@ func NewDriver(endpoint string, nodeID string) *Driver {
 		requestID, DriverName, driverVersion, gitCommit, buildDate)
 
 	// Check mount mode via environment variable
-	// Options: "embedded" (FUSE in CSI container) or "standalone" (independent standalone pod)
+	// Options: "embedded" (FUSE in CSI container), "standalone" (independent
+	// standalone pod), or "none" (controller-only, node RPCs are disabled)
 	// Default: "standalone" for better lifecycle management
 	mountMode := os.Getenv("MOUNT_MODE")
 	if mountMode == "" {
@@ -87,8 +131,11 @@ func NewDriver(endpoint string, nodeID string) *Driver {
 		if err != nil {
 			klog.Fatalf("Failed to create node service: %v", err)
 		}
+	case "none":
+		klog.Infof("RequestID: %s, Using controller-only mode: node service is disabled", requestID)
+		nodeServer = controllerOnlyNodeServer{}
 	default:
-		klog.Fatalf("Invalid MOUNT_MODE: %s (expected: embedded or standalone)", mountMode)
+		klog.Fatalf("Invalid MOUNT_MODE: %s (expected: embedded, standalone, or none)", mountMode)
 	}
 
 	return &Driver{

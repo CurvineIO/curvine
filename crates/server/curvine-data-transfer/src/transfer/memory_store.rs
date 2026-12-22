@@ -140,6 +140,8 @@ impl TransferStore for MemoryTransferStore {
         &self,
         job: TransferJobRecord,
     ) -> FsResult<TransferJobRecord> {
+        #[cfg(all(test, feature = "transfer-web"))]
+        self.wait_gate();
         let mut inner = self.inner.lock();
         let request_key = (job.submitter.clone(), job.client_request_id.clone());
         if let Some(job_id) = inner.request_index.get(&request_key) {
@@ -289,6 +291,7 @@ impl TransferStore for MemoryTransferStore {
                     .as_ref()
                     .is_none_or(|submitter| job.submitter == *submitter)
             })
+            .filter(|job| !filter.excluded_submitters.contains(&job.submitter))
             .filter(|job| {
                 filter
                     .tenant
