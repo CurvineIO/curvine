@@ -173,6 +173,12 @@ pub enum FsSubCommand {
         #[clap(short, long, help = "Display the names of columns as a header line")]
         verbose: bool,
 
+        #[clap(
+            long,
+            help = "Report the dir-space snapshot value (Curvine namespace only). Requires `--cache-only`"
+        )]
+        snapshot: bool,
+
         #[clap(long, action = clap::ArgAction::Help, help = "Print help")]
         help: Option<bool>,
     },
@@ -232,6 +238,12 @@ pub enum FsSubCommand {
     Count {
         #[clap(help = "Path of the directory to count")]
         path: String,
+
+        #[clap(
+            long,
+            help = "Report the dir-space snapshot value (Curvine namespace only). Requires `--cache-only`"
+        )]
+        snapshot: bool,
     },
 
     /// Move a file or directory, or move it into an existing directory
@@ -391,12 +403,14 @@ impl FsCommand {
                 paths,
                 human_readable,
                 verbose,
+                snapshot,
                 ..
             } => {
                 let du_cmd = DuCommand::Du {
                     paths: paths.clone(),
                     human_readable: *human_readable,
                     verbose: *verbose,
+                    snapshot: *snapshot,
                     help: None,
                 };
                 du_cmd.execute(client).await
@@ -437,8 +451,11 @@ impl FsCommand {
                 stat_cmd.execute(client).await
             }
 
-            FsSubCommand::Count { path } => {
-                let count_cmd = CountCommand::Count { path: path.clone() };
+            FsSubCommand::Count { path, snapshot } => {
+                let count_cmd = CountCommand::Count {
+                    path: path.clone(),
+                    snapshot: *snapshot,
+                };
                 count_cmd.execute(client).await
             }
 

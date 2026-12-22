@@ -29,9 +29,10 @@ use curvine_fs_api::{
     FileSystem, FsKind, ListStream, Path, Reader, RpcCode, UfsReadSource, Writer,
 };
 use curvine_model::{
-    CreateFileOpts, DeleteResult, FileAllocOpts, FileLock, FileStatus, FilesystemInfo, FreeResult,
-    ListOptions, MkdirOpts, MkdirOptsBuilder, MountInfo, MountOptions, OpenFlags, RenameFlags,
-    RestoreTrashResult, SetAttrOpts, TransferCommand, TransferKind, TransferState, TrashEntry,
+    ContentSummary, CreateFileOpts, DeleteResult, FileAllocOpts, FileLock, FileStatus,
+    FilesystemInfo, FreeResult, ListOptions, MkdirOpts, MkdirOptsBuilder, MountInfo, MountOptions,
+    OpenFlags, RenameFlags, RestoreTrashResult, SetAttrOpts, TransferCommand, TransferKind,
+    TransferState, TrashEntry,
 };
 use curvine_runtime::common::TimeSpent;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
@@ -331,6 +332,23 @@ impl UnifiedFileSystem {
     pub async fn get_filesystem_info(&self) -> FsResult<FilesystemInfo> {
         let fut = async { self.cv.get_filesystem_info().await };
         self.track("GetFilesystemInfo", "", "", fut).await
+    }
+
+    /// Returns the dir-space snapshot summary for any Curvine path, regardless
+    /// of mount type.
+    ///
+    /// Dir-space snapshots always measure the CV namespace (the scanner walks
+    /// CV inodes/edges only) and never touch UFS, so cache-mode mounts must not
+    /// be filtered out here: a tracked cache-mode mount path has a snapshot
+    /// like any other directory. Errors surface verbatim — `SnapshotNotReady`
+    /// means no snapshot has been published for the path yet.
+    pub async fn get_content_summary_cv(&self, path: &Path) -> FsResult<ContentSummary> {
+        if !path.is_cv() {
+            return err_box!("path is not curvine path");
+        }
+
+        let fut = async { self.cv.get_content_summary(path).await };
+        self.track("GetContentSummary", path.path(), "", fut).await
     }
 
     /// Client-master version handshake: report this client's `component_info`
@@ -1049,6 +1067,13 @@ impl UnifiedFileSystem {
 
     pub async fn cleanup(&self) {
         self.cv.cleanup().await
+    }
+
+    /// Whether the unified (mount-aware, UFS-delegating) client layer is on.
+    /// Off (`--cache-only`) means every operation stays inside the CV
+    /// namespace: cache-mode mounts are not delegated to UFS.
+    pub fn unified_enabled(&self) -> bool {
+        self.enable_unified
     }
 
     pub fn disable_unified(&mut self) {

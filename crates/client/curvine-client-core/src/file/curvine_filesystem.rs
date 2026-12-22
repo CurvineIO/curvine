@@ -25,9 +25,9 @@ use curvine_fs_api::{FileSystem, FsKind, ListStream, Path, Reader, Writer};
 use curvine_model::ProtoUtils;
 use curvine_model::{CommitBlock, DeleteResult, FreeResult, ListOptions, ListResult};
 use curvine_model::{
-    CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileBlocks, FileLock, FileStatus,
-    FilesystemInfo, MkdirOpts, MkdirOptsBuilder, MountInfo, MountOptions, OpenFlags, RenameFlags,
-    RestoreTrashResult, SetAttrOpts, TrashEntry,
+    ContentSummary, CreateFileOpts, CreateFileOptsBuilder, FileAllocOpts, FileBlocks, FileLock,
+    FileStatus, FilesystemInfo, MkdirOpts, MkdirOptsBuilder, MountInfo, MountOptions, OpenFlags,
+    RenameFlags, RestoreTrashResult, SetAttrOpts, TrashEntry,
 };
 use curvine_proto::GetCvMetadataSnapshotPageResponse;
 use curvine_rpc::client::ClientConf;
@@ -397,6 +397,10 @@ impl CurvineFileSystem {
 
     pub async fn get_block_locations(&self, path: &Path) -> FsResult<FileBlocks> {
         self.fs_client.get_block_locations(path).await
+    }
+
+    pub async fn get_content_summary(&self, path: &Path) -> FsResult<ContentSummary> {
+        self.fs_client.get_content_summary(path).await
     }
 
     pub async fn get_filesystem_info(&self) -> FsResult<FilesystemInfo> {

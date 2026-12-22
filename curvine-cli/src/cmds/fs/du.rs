@@ -1,13 +1,19 @@
-use super::common::format_size;
-use super::content_summary::ContentSummary;
+use super::common::{format_content_summary_source, format_size};
 use clap::Subcommand;
 use curvine_core_error::CommonResult;
+use curvine_error::FsError;
 use curvine_fs_api::CurvineURI;
+use curvine_model::ContentSummary;
 use curvine_unified_fs::UnifiedFileSystem;
 
 #[derive(Subcommand, Debug)]
 pub enum DuCommand {
     /// Calculate directory space usage
+    ///
+    /// Default: live recursive walk. Without `--cache-only` the unified client
+    /// measures CV + UFS data (cache-mode mounts are measured through their
+    /// UFS storage); with `--cache-only` only the Curvine namespace is
+    /// measured.
     Du {
         #[clap(
             required = true,
@@ -22,6 +28,12 @@ pub enum DuCommand {
         #[clap(short, long, help = "Display the names of columns as a header line")]
         verbose: bool,
 
+        #[clap(
+            long,
+            help = "Report the dir-space snapshot value (Curvine namespace only). Requires `--cache-only`"
+        )]
+        snapshot: bool,
+
         #[clap(long, action = clap::ArgAction::Help, help = "Print help")]
         help: Option<bool>,
     },
@@ -34,8 +46,16 @@ impl DuCommand {
                 paths,
                 human_readable,
                 verbose,
+                snapshot,
                 ..
             } => {
+                if *snapshot && client.unified_enabled() {
+                    return Err(
+                        "--snapshot measures the Curvine namespace only; add --cache-only (e.g. `cv fs --cache-only du --snapshot <path>`)"
+                            .into(),
+                    );
+                }
+
                 // The header describes the columns, not the path, so it is
                 // printed once however many paths follow.
                 if *verbose {
@@ -57,12 +77,43 @@ impl DuCommand {
                             continue;
                         }
                     };
-                    match crate::cmds::fs::common::calculate_content_summary(&client, &path).await {
+                    match crate::cmds::fs::common::resolve_content_summary_for_path(
+                        &client, &path, *snapshot,
+                    )
+                    .await
+                    {
                         Ok(summary) => {
+                            if *verbose {
+                                let source = format_content_summary_source(&summary);
+                                let (generation, finished) = summary
+                                    .snapshot
+                                    .as_ref()
+                                    .map(|snap| {
+                                        (
+                                            snap.generation.to_string(),
+                                            crate::cmds::fs::common::format_epoch_ms_local(
+                                                snap.finished_ms,
+                                                "%Y-%m-%d %H:%M:%S",
+                                            ),
+                                        )
+                                    })
+                                    .unwrap_or_else(|| ("-".to_string(), "-".to_string()));
+                                eprintln!(
+                                    "du: source={source} generation={generation} finished={finished}"
+                                );
+                            }
+
                             println!(
                                 "{}",
                                 format_du_row(&summary, path.full_path(), *human_readable)
                             );
+                        }
+                        Err(FsError::SnapshotNotReady(_)) => {
+                            eprintln!(
+                                "du: {}: dir-space snapshot is not ready yet (the directory is being scanned); retry after the next scan round, or drop --snapshot for a live scan",
+                                path.full_path()
+                            );
+                            failed += 1;
                         }
                         Err(e) => {
                             eprintln!("{}", failure_line(path.full_path(), &e));
@@ -102,15 +153,15 @@ fn format_du_row(summary: &ContentSummary, path: &str, human_readable: bool) -> 
     if human_readable {
         format!(
             "{:>15}  {:>15}  {:>15}  {}",
-            format_size(summary.length as u64),
-            format_size(summary.length as u64),
-            format_size(summary.space_consumed as u64),
+            format_size(summary.logical_bytes),
+            format_size(summary.logical_bytes),
+            format_size(summary.replicated_bytes),
             path
         )
     } else {
         format!(
             "{:>15}  {:>15}  {:>15}  {}",
-            summary.length, summary.length, summary.space_consumed, path
+            summary.logical_bytes, summary.logical_bytes, summary.replicated_bytes, path
         )
     }
 }
@@ -120,7 +171,6 @@ mod tests {
     use super::{batch_error, failure_line, format_du_row, ContentSummary};
     use crate::cmds::fs::commands::FsSubCommand;
     use clap::Parser;
-    use curvine_model::FileStatus;
 
     /// Parses the command the CLI actually exposes: `cv fs du` dispatches on
     /// `FsSubCommand`, which is where `-h`/`--help` are negotiated.
@@ -167,19 +217,8 @@ mod tests {
         assert!(Cli::try_parse_from(["cv", "du"]).is_err());
     }
 
-    fn file(len: i64, replicas: i32) -> FileStatus {
-        FileStatus {
-            len,
-            replicas,
-            ..Default::default()
-        }
-    }
-
     fn mixed_replica_dir() -> ContentSummary {
-        let mut summary = ContentSummary::for_empty_dir();
-        summary.merge(&ContentSummary::for_file(&file(1024, 1)));
-        summary.merge(&ContentSummary::for_file(&file(512, 3)));
-        summary
+        ContentSummary::live_recursive(1536, 1024 + 512 * 3, 2, 1)
     }
 
     #[test]

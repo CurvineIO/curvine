@@ -31,6 +31,9 @@ pub use self::journal_conf::JournalConf;
 mod master_conf;
 pub use self::master_conf::MasterConf;
 
+mod dir_space_conf;
+pub use self::dir_space_conf::DirSpaceConf;
+
 mod mds_conf;
 pub use self::mds_conf::{KvBackendType, MdsConf};
 

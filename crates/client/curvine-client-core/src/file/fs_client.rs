@@ -18,7 +18,7 @@ use curvine_config::{ClientConf, ClusterConf, UfsConf, UfsConfBuilder};
 use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
-use curvine_fs_api::{Path, RpcCode};
+use curvine_fs_api::{Path, RpcCode, MASTER_CAPABILITY_GET_CONTENT_SUMMARY_SNAPSHOT};
 use curvine_model::ProtoUtils;
 use curvine_model::*;
 use curvine_net::net::InetAddr;
@@ -897,6 +897,35 @@ impl FsClient {
         let res = ProtoUtils::file_blocks_from_pb(rep.blocks);
 
         Ok(res)
+    }
+
+    pub async fn get_content_summary(&self, path: &Path) -> FsResult<ContentSummary> {
+        if !self
+            .master_supports_capability(MASTER_CAPABILITY_GET_CONTENT_SUMMARY_SNAPSHOT)
+            .await
+        {
+            return Err(FsError::unsupported(
+                MASTER_CAPABILITY_GET_CONTENT_SUMMARY_SNAPSHOT,
+            ));
+        }
+
+        let header = GetContentSummaryRequest {
+            path: path.encode(),
+        };
+        let rep: GetContentSummaryResponse = self.rpc(RpcCode::GetContentSummary, header).await?;
+        let summary = rep
+            .summary
+            .ok_or_else(|| FsError::common("GetContentSummary response missing summary"))?;
+        Ok(ProtoUtils::content_summary_from_pb(summary))
+    }
+
+    async fn master_supports_capability(&self, capability: &str) -> bool {
+        self.ensure_handshake().await;
+        self.context
+            .master_handshake()
+            .capabilities()
+            .iter()
+            .any(|advertised| advertised == capability)
     }
 
     pub async fn get_file_block_details(&self, path: &Path) -> FsResult<FileBlockDetails> {
