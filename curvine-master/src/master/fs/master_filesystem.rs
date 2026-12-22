@@ -1114,8 +1114,7 @@ impl MasterFilesystem {
         in_scope: impl FnOnce(&InodePath) -> bool,
     ) -> FsResult<i64> {
         let mut dir = self.fs_dir.write();
-        if !self.master_monitor.is_serving()
-            || self.master_monitor.term() != term
+        if self.master_monitor.serving_term() != Some(term)
             || trash::is_trash_path(&expected.path)
             || self
                 .mount_table
@@ -1177,7 +1176,7 @@ impl MasterFilesystem {
     /// Return None for a live candidate and zero for a stale or trashed id.
     pub(crate) fn stage_expired_quota_file(&self, id: i64, term: u64) -> FsResult<Option<i64>> {
         let mut dir = self.fs_dir.write();
-        if !self.master_monitor.is_serving() || self.master_monitor.term() != term {
+        if self.master_monitor.serving_term() != Some(term) {
             return Ok(None);
         }
         let path = match dir.get_inode_path(id) {
