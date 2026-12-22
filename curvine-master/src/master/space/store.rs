@@ -377,19 +377,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_round_keeps_previous_generation() {
-        let store = DirSpaceSnapshotStore::new();
-        let first = store.publish_global(snapshot(ROOT_INODE_ID, vec![(42, dir_agg(1, 1, 1))]));
-
-        // A failed scan round simply never publishes; the previous generation
-        // stays queryable and unchanged.
-        assert!(store.global().is_some());
-        let res = store.query(42, None).expect("old generation retained");
-        assert_eq!(res.snapshot.meta.generation, first.meta.generation);
-        assert!(Arc::ptr_eq(&res.snapshot, &first));
-    }
-
-    #[test]
     fn generations_are_monotonic_across_scopes() {
         let store = DirSpaceSnapshotStore::new();
         let mut expected = 1u64;
@@ -416,10 +403,16 @@ mod tests {
                 let mut published = 0u64;
                 while stop.load(Ordering::Relaxed) == 0 && published < 100 {
                     let entries = vec![(42, dir_agg(published, published, 1))];
-                    let snap = if w == 0 {
-                        store.publish_global(snapshot(ROOT_INODE_ID, entries))
+                    let mut base = if w == 0 {
+                        snapshot(ROOT_INODE_ID, entries)
                     } else {
-                        store.publish_point("/mnt/a", point_snapshot(10, entries))
+                        point_snapshot(10, entries)
+                    };
+                    base.meta.finished_ms = published as i64;
+                    let snap = if w == 0 {
+                        store.publish_global(base)
+                    } else {
+                        store.publish_point("/mnt/a", base)
                     };
                     published += 1;
                     assert!(snap.meta.generation >= published);
@@ -443,6 +436,7 @@ mod tests {
                         let bytes = res.snapshot.entries[&42].logical_bytes;
                         let files = res.snapshot.entries[&42].file_count;
                         assert_eq!(bytes, files, "torn generation observed");
+                        assert_eq!(res.snapshot.meta.finished_ms, bytes as i64);
                         assert!(res.snapshot.meta.generation >= 1);
                     }
                     queries += 1;

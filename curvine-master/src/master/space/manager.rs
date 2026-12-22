@@ -766,15 +766,18 @@ mod tests {
         configure: impl FnOnce(&mut MasterConf),
     ) -> (MasterFilesystem, Arc<MasterConf>) {
         Master::init_test_metrics();
+        let suffix = Utils::rand_str(6);
         let mut conf = ClusterConf {
             testing: true,
             master: MasterConf {
-                meta_dir: Utils::test_sub_dir(format!("dir-space-manager/meta-{}", name)),
+                meta_dir: Utils::test_sub_dir(format!("dir-space-manager/meta-{name}-{suffix}")),
                 ..Default::default()
             },
             journal: JournalConf {
                 enable: false,
-                journal_dir: Utils::test_sub_dir(format!("dir-space-manager/journal-{}", name)),
+                journal_dir: Utils::test_sub_dir(format!(
+                    "dir-space-manager/journal-{name}-{suffix}"
+                )),
                 ..Default::default()
             },
             ..Default::default()
@@ -871,36 +874,27 @@ mod tests {
         let (fs, conf) = test_fs("promote", true);
         let monitor = monitor_for(&fs);
         seed_tree(&fs);
-        // Standby view first: fs_only_for_test stages a serving leader (#2297),
-        // so the standby role is set explicitly after the leader-side setup.
-        set_role(&monitor, false);
         let manager = manager_for(&fs, &conf);
-
-        // Coordinator: standby ticks do nothing, the standby→active transition
-        // pulls the due time to now, and the tick following promotion scans.
         let task = crate::master::space::scheduler::DirSpaceCoordinatorTask::new(
             manager.clone(),
             monitor.clone(),
         );
-        task.run().unwrap();
-        assert!(manager.store().global().is_none(), "standby must not scan");
-
         set_role(&monitor, true);
-        task.run().unwrap(); // transition tick: due = now
-        task.run().unwrap(); // scan tick (still inside the transition window)
+        task.run().unwrap();
+        let first = manager.store().global().expect("first global published");
 
-        let global = manager.store().global().expect("global published");
-        assert_eq!(global.source, SnapshotSource::Global);
-        assert_eq!(global.root_id, crate::master::meta::inode::ROOT_INODE_ID);
-        assert!(
-            global.entries.contains_key(&global.root_id),
-            "root aggregate must be queryable"
-        );
-
-        // A published generation must serve queries for the seeded dirs.
+        set_role(&monitor, false);
+        task.run().unwrap();
+        assert!(Arc::ptr_eq(&first, &manager.store().global().unwrap()));
+        set_role(&monitor, true);
+        task.run().unwrap();
+        task.run().unwrap();
+        let second = manager.store().global().expect("promotion republished");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second.meta.generation > first.meta.generation);
+        assert_eq!(second.source, SnapshotSource::Global);
         let res = manager.query("/a").expect("query must hit");
         assert_eq!(res.source, SnapshotSource::Global);
-        // `/`, `/a`, `/ab`, `/a/sub`.
         assert_eq!(
             res.snapshot.entries[&res.snapshot.root_id].directory_count,
             4
@@ -933,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn role_lost_mid_round_does_not_publish() {
+    fn role_lost_between_rounds_keeps_previous_generation() {
         let (fs, conf) = test_fs("role-lost", true);
         let monitor = monitor_for(&fs);
         set_role(&monitor, true);
@@ -1084,6 +1078,7 @@ mod tests {
 
     #[test]
     fn dir_space_metrics_are_registered_and_labelled() {
+        let _serial = Master::metric_test_serial();
         let (fs, conf) = test_fs("metrics", true);
         let monitor = monitor_for(&fs);
         set_role(&monitor, true);
@@ -1194,6 +1189,7 @@ mod tests {
 
     #[test]
     fn removing_root_drops_the_global_snapshot() {
+        let _serial = Master::metric_test_serial();
         let (fs, conf) = test_fs_with_options("drop-root", true, |master| {
             master.dir_space.tracked_paths = vec!["/a".to_string()];
         });
