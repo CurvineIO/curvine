@@ -1,0 +1,58 @@
+// Copyright 2026 Curvine Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package csi
+
+import (
+	"context"
+	"os"
+	"strconv"
+)
+
+func mountIDForPath(target string) (string, error) {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return "", err
+	}
+	return mountIDForPathData(data, target)
+}
+
+func mountIDForPathData(data []byte, target string) (string, error) {
+	entries, err := parseMountInfoEntries(data)
+	if err != nil {
+		return "", err
+	}
+	mounts := make(map[string]bool, len(entries))
+	for path := range entries {
+		mounts[path] = true
+	}
+	cleanup := newMountCleanup()
+	resolved, err := cleanup.resolveMountPath(context.Background(), target, mounts)
+	if err != nil {
+		return "", err
+	}
+	bestID := 0
+	best := ""
+	for _, entry := range entries[resolved] {
+		id, convErr := strconv.Atoi(entry.id)
+		if convErr != nil {
+			continue
+		}
+		if best == "" || id > bestID {
+			bestID = id
+			best = entry.id
+		}
+	}
+	return best, nil
+}

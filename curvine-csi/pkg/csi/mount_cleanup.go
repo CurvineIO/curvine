@@ -120,10 +120,31 @@ func mountInfoContains(data []byte, target string) (bool, error) {
 	return mounts[target], err
 }
 
+type mountInfoEntry struct {
+	id       string
+	dev      string
+	root     string
+	readOnly bool
+}
+
 func parseMountInfo(data []byte) (map[string]bool, error) {
+	entries, err := parseMountInfoEntries(data)
+	if err != nil {
+		return nil, err
+	}
+	mounts := make(map[string]bool, len(entries))
+	for path, list := range entries {
+		if len(list) > 0 {
+			mounts[path] = true
+		}
+	}
+	return mounts, nil
+}
+
+func parseMountInfoEntries(data []byte) (map[string][]mountInfoEntry, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 4096), 1024*1024)
-	mounts := make(map[string]bool)
+	entries := make(map[string][]mountInfoEntry)
 	for scanner.Scan() {
 		// Linux escapes ASCII whitespace in paths, but leaves Unicode whitespace
 		// untouched. strings.Fields would split valid roots and mountpoints.
@@ -145,6 +166,10 @@ func parseMountInfo(data []byte) (map[string]bool, error) {
 		if separator < 6 || len(fields) < separator+4 {
 			return nil, fmt.Errorf("malformed mountinfo record")
 		}
+		root, err := unescapeMountPath(fields[3])
+		if err != nil {
+			return nil, err
+		}
 		path, err := unescapeMountPath(fields[4])
 		if err != nil {
 			return nil, err
@@ -152,7 +177,19 @@ func parseMountInfo(data []byte) (map[string]bool, error) {
 		if !filepath.IsAbs(path) {
 			return nil, fmt.Errorf("non-absolute mountinfo path")
 		}
-		mounts[filepath.Clean(path)] = true
+		readOnly := false
+		for _, option := range strings.Split(fields[5], ",") {
+			if option == "ro" {
+				readOnly = true
+			}
+		}
+		cleanPath := filepath.Clean(path)
+		entries[cleanPath] = append(entries[cleanPath], mountInfoEntry{
+			id:       fields[0],
+			dev:      fields[2],
+			root:     filepath.Clean(root),
+			readOnly: readOnly,
+		})
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan mountinfo: %w", err)
@@ -162,7 +199,7 @@ func parseMountInfo(data []byte) (map[string]bool, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("empty mountinfo")
 	}
-	return mounts, nil
+	return entries, nil
 }
 
 func unescapeMountPath(path string) (string, error) {
