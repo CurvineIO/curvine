@@ -174,6 +174,7 @@ impl ReadHandler {
         };
 
         let _ = mem::replace(&mut self.file, file);
+        self.store.samples.record(context.block_id);
         let _ = self.context.replace(context);
 
         self.metrics.read_blocks.with_label_values(&[label]).inc();

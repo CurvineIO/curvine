@@ -30,11 +30,10 @@ use std::collections::HashSet;
 
 pub trait Evictor: Send + Sync {
     fn on_access(&self, inode_id: i64);
-    fn select_victims(&self, limit: usize) -> Vec<i64>;
-    /// Coldest candidates first, skipping ids already examined in this
-    /// eviction round. `select_victims` alone cannot make progress: it always
-    /// returns the same prefix until those entries are removed, so a trigger
-    /// that finds nothing expirable would stop after one page.
+    fn select_victims(&self, limit: usize) -> Vec<i64> {
+        self.select_victims_excluding(limit, &HashSet::new())
+    }
+    /// Coldest candidates first, skipping ids already examined in this round.
     fn select_victims_excluding(&self, limit: usize, skip: &HashSet<i64>) -> Vec<i64>;
     fn remove_victims(&self, inode_ids: &[i64]);
     fn cache_size(&self) -> usize;
@@ -47,19 +46,21 @@ pub struct LRUEvictor {
 
 impl LRUEvictor {
     pub fn new(conf: EvictionConf) -> Self {
-        let capacity = eviction_cache_capacity(conf.capacity);
-
+        // LruCache::new eagerly reserves the entire hash table.
+        let capacity = if conf.enable_quota_eviction {
+            eviction_cache_capacity(conf.capacity)
+        } else {
+            NonZeroUsize::MIN
+        };
         Self {
             caches: Mutex::new(lru::LruCache::new(capacity)),
             conf,
         }
     }
+}
 
-    fn peek_victims(&self, limit: usize) -> Vec<i64> {
-        self.peek_victims_excluding(limit, &HashSet::new())
-    }
-
-    fn peek_victims_excluding(&self, limit: usize, skip: &HashSet<i64>) -> Vec<i64> {
+impl Evictor for LRUEvictor {
+    fn select_victims_excluding(&self, limit: usize, skip: &HashSet<i64>) -> Vec<i64> {
         if let Ok(caches) = self.caches.lock() {
             caches
                 .iter()
@@ -73,16 +74,6 @@ impl LRUEvictor {
         }
     }
 
-    fn remove_victims(&self, inode_ids: &[i64]) {
-        if let Ok(mut caches) = self.caches.lock() {
-            for &inode_id in inode_ids {
-                caches.pop(&inode_id);
-            }
-        }
-    }
-}
-
-impl Evictor for LRUEvictor {
     fn on_access(&self, inode_id: i64) {
         if !self.conf.enable_quota_eviction {
             return;
@@ -93,16 +84,12 @@ impl Evictor for LRUEvictor {
         }
     }
 
-    fn select_victims(&self, limit: usize) -> Vec<i64> {
-        self.peek_victims(limit)
-    }
-
-    fn select_victims_excluding(&self, limit: usize, skip: &HashSet<i64>) -> Vec<i64> {
-        self.peek_victims_excluding(limit, skip)
-    }
-
     fn remove_victims(&self, inode_ids: &[i64]) {
-        self.remove_victims(inode_ids)
+        if let Ok(mut caches) = self.caches.lock() {
+            for &inode_id in inode_ids {
+                caches.pop(&inode_id);
+            }
+        }
     }
 
     fn cache_size(&self) -> usize {
@@ -128,12 +115,10 @@ impl LFUEvictor {
             conf,
         }
     }
+}
 
-    fn peek_victims(&self, limit: usize) -> Vec<i64> {
-        self.peek_victims_excluding(limit, &HashSet::new())
-    }
-
-    fn peek_victims_excluding(&self, limit: usize, skip: &HashSet<i64>) -> Vec<i64> {
+impl Evictor for LFUEvictor {
+    fn select_victims_excluding(&self, limit: usize, skip: &HashSet<i64>) -> Vec<i64> {
         if let Ok(caches) = self.caches.lock() {
             caches
                 .iter()
@@ -146,16 +131,6 @@ impl LFUEvictor {
         }
     }
 
-    fn remove_victims(&self, inode_ids: &[i64]) {
-        if let Ok(mut caches) = self.caches.lock() {
-            for &inode_id in inode_ids {
-                caches.remove(inode_id);
-            }
-        }
-    }
-}
-
-impl Evictor for LFUEvictor {
     fn on_access(&self, inode_id: i64) {
         if !self.conf.enable_quota_eviction {
             return;
@@ -166,16 +141,12 @@ impl Evictor for LFUEvictor {
         }
     }
 
-    fn select_victims(&self, limit: usize) -> Vec<i64> {
-        self.peek_victims(limit)
-    }
-
-    fn select_victims_excluding(&self, limit: usize, skip: &HashSet<i64>) -> Vec<i64> {
-        self.peek_victims_excluding(limit, skip)
-    }
-
     fn remove_victims(&self, inode_ids: &[i64]) {
-        self.remove_victims(inode_ids)
+        if let Ok(mut caches) = self.caches.lock() {
+            for &inode_id in inode_ids {
+                caches.remove(inode_id);
+            }
+        }
     }
 
     fn cache_size(&self) -> usize {

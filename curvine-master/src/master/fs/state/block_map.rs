@@ -13,29 +13,39 @@
 // limitations under the License.
 
 use crate::master::fs::DeleteResult;
+use crate::master::quota::ReleaseCharge;
 use curvine_model::{DeleteBlockCmd, WorkerCommand};
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 
-// Manage all blocks in the cluster
+#[derive(Default)]
 pub struct BlockMap {
     // Mark the block that needs to be deleted.
     remove_blocks: HashMap<u32, HashSet<i64>>,
+    // Sparse side table keeps the ordinary delete path at its original footprint.
+    quota_releases: HashMap<u32, HashMap<i64, ReleaseCharge>>,
+    pub(crate) pending_quota_bytes: i64,
     /// Workers holding a quarantined replica. In memory only; rebuilt from full reports.
     quarantined: HashMap<i64, HashSet<u32>>,
 }
 
-impl Default for BlockMap {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl BlockMap {
     pub fn new() -> Self {
-        Self {
-            remove_blocks: Default::default(),
-            quarantined: Default::default(),
+        Self::default()
+    }
+
+    fn remove_marker<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash>(
+        map: &mut HashMap<K, HashSet<V>>,
+        key: K,
+        value: V,
+    ) -> bool {
+        let Some(set) = map.get_mut(&key) else {
+            return false;
+        };
+        let removed = set.remove(&value);
+        if set.is_empty() {
+            map.remove(&key);
         }
+        removed
     }
 
     pub fn remove_block(&mut self, worker_id: u32, block_id: i64) {
@@ -53,9 +63,7 @@ impl BlockMap {
     pub fn remove_blocks(&mut self, del_res: &DeleteResult) {
         for (block_id, locs) in &del_res.blocks {
             for loc in locs {
-                let entry = self.remove_blocks.entry(loc.worker_id).or_default();
-
-                entry.insert(*block_id);
+                self.remove_block(loc.worker_id, *block_id);
             }
             if let Some(workers) = self.quarantined.remove(block_id) {
                 for worker_id in workers {
@@ -85,45 +93,75 @@ impl BlockMap {
     /// Acknowledges only a deletion requested for this replica. Unsolicited
     /// and repeated reports must not settle a different reservation.
     pub fn deleted_block(&mut self, worker_id: u32, block_id: i64) -> bool {
-        let Some(blocks) = self.remove_blocks.get_mut(&worker_id) else {
-            return false;
-        };
-        let removed = blocks.remove(&block_id);
-        // Once drained, omit the worker so heartbeats stop sending empty
-        // DeleteBlock commands. Keep the match result for reservation settlement.
-        if blocks.is_empty() {
-            self.remove_blocks.remove(&worker_id);
-        }
-        removed
+        self.take_delete(worker_id, block_id).is_some()
     }
 
-    /// Mark the replica quarantined and drop its pending delete (the worker
-    /// parks it anyway). `remove_blocks` re-issues it when the block goes; that
-    /// delete stays pending until the worker releases the extent.
-    /// Returns true if the marker is new.
-    pub fn quarantine_block(&mut self, worker_id: u32, block_id: i64) -> bool {
-        let inserted = self
-            .quarantined
-            .entry(block_id)
-            .or_default()
-            .insert(worker_id);
-        // BlockMap-level drop on purpose: the extent still uses space, so the
-        // scheduled-bytes reservation is not settled here.
-        self.deleted_block(worker_id, block_id);
-        inserted
-    }
-
-    /// The worker no longer holds a quarantined replica (deleted or finalized).
-    pub fn release_quarantine(&mut self, worker_id: u32, block_id: i64) {
-        if self.quarantined.is_empty() {
+    pub(crate) fn charge_quota_delete(&mut self, worker: u32, block: i64, charge: ReleaseCharge) {
+        if !self
+            .remove_blocks
+            .get(&worker)
+            .is_some_and(|blocks| blocks.contains(&block))
+        {
             return;
         }
-        if let Some(workers) = self.quarantined.get_mut(&block_id) {
-            workers.remove(&worker_id);
-            if workers.is_empty() {
-                self.quarantined.remove(&block_id);
-            }
+        if let Entry::Vacant(entry) = self.quota_releases.entry(worker).or_default().entry(block) {
+            self.pending_quota_bytes += i64::from(charge.bytes);
+            entry.insert(charge);
         }
+    }
+
+    pub(crate) fn take_delete(&mut self, worker_id: u32, block_id: i64) -> Option<u32> {
+        let active = Self::remove_marker(&mut self.remove_blocks, worker_id, block_id);
+        let parked = Self::remove_marker(&mut self.quarantined, block_id, worker_id);
+        if !active && !parked {
+            return None;
+        }
+        let Some(charges) = self.quota_releases.get_mut(&worker_id) else {
+            return Some(0);
+        };
+        let bytes = charges.remove(&block_id).map_or(0, |charge| charge.bytes);
+        self.pending_quota_bytes -= i64::from(bytes);
+        if charges.is_empty() {
+            self.quota_releases.remove(&worker_id);
+        }
+        Some(bytes)
+    }
+
+    /// A full report also settles charges whose quarantine marker was lost.
+    pub(crate) fn reconcile_quota(&mut self, worker: u32, reported: &HashSet<i64>) -> i64 {
+        let Some(charges) = self.quota_releases.get_mut(&worker) else {
+            return 0;
+        };
+        let mut freed = 0;
+        charges.retain(|block, charge| {
+            if reported.contains(block) {
+                return true;
+            }
+            Self::remove_marker(&mut self.remove_blocks, worker, *block);
+            Self::remove_marker(&mut self.quarantined, *block, worker);
+            freed += i64::from(charge.bytes);
+            false
+        });
+        if charges.is_empty() {
+            self.quota_releases.remove(&worker);
+        }
+        self.pending_quota_bytes -= freed;
+        freed
+    }
+
+    /// Mark the replica quarantined and park its delete marker. The quota
+    /// charge stays until the worker releases the extent.
+    /// Returns true if the marker is new.
+    pub fn quarantine_block(&mut self, worker_id: u32, block_id: i64) -> bool {
+        Self::remove_marker(&mut self.remove_blocks, worker_id, block_id);
+        self.quarantined
+            .entry(block_id)
+            .or_default()
+            .insert(worker_id)
+    }
+
+    pub fn release_quarantine(&mut self, worker_id: u32, block_id: i64) {
+        Self::remove_marker(&mut self.quarantined, block_id, worker_id);
     }
 
     pub fn quarantined_workers(&self, block_id: i64) -> Vec<u32> {

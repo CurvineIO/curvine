@@ -545,15 +545,15 @@ impl InodeStore {
         Ok(())
     }
 
-    pub fn apply_cache_invalidations(&self, inodes: Vec<InodeView>) -> CommonResult<()> {
+    pub fn apply_cache_invalidations(&self, inodes: &[InodeView]) -> CommonResult<()> {
         let mut batch = self.store.new_batch();
-        for inode in &inodes {
+        for inode in inodes {
             batch.write_inode(inode)?;
         }
         batch.commit()?;
         // A failed or re-opened invalidation changes what the TTL scan may
         // retry, so the index must not keep the pre-write entry.
-        self.refresh_ttl_inodes(&inodes);
+        self.refresh_ttl_inodes(inodes);
         Ok(())
     }
 

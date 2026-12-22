@@ -1171,6 +1171,11 @@ impl FsDir {
     ) -> FsResult<HashMap<i64, Vec<BlockLocation>>> {
         let locs = self.store.get_file_locations(file)?;
         self.evictor.on_access(file.id());
+        if let Some(clock) = &self.admission.clock {
+            if file.storage_policy.both_exists() {
+                clock.touch(file.id());
+            }
+        }
         Ok(locs)
     }
 
@@ -1502,11 +1507,13 @@ impl FsDir {
             }
         }
 
-        let journal_inodes = changed_inodes.clone();
-        self.store.apply_cache_invalidations(changed_inodes)?;
-        self.journal_writer
-            .log_cache_invalidations(self, journal_inodes)?;
+        self.commit_cache_invalidations(changed_inodes)?;
         Ok(result)
+    }
+
+    pub(crate) fn commit_cache_invalidations(&self, inodes: Vec<InodeView>) -> FsResult<()> {
+        self.store.apply_cache_invalidations(&inodes)?;
+        self.journal_writer.log_cache_invalidations(self, inodes)
     }
 
     pub fn get_worker_block_ids(&self, worker_id: u32) -> FsResult<Vec<i64>> {

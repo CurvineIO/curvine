@@ -574,7 +574,8 @@ impl WorkerManager {
         // Scheduling deletion is not proof that the worker has stopped using
         // space. Settle only after its Deleted report matches a pending request,
         // including the case where writer cancellation already removed the block.
-        if self.block_map.deleted_block(worker_id, block_id) {
+        if let Some(bytes) = self.block_map.take_delete(worker_id, block_id) {
+            Self::record_quota_freed(i64::from(bytes));
             if let Some(worker) = self.worker_map.workers.get_mut(&worker_id) {
                 worker.settle_scheduled_block(block_id, 0);
             }
@@ -599,11 +600,22 @@ impl WorkerManager {
     }
 
     pub fn clear_worker_quarantine(&mut self, worker_id: u32) {
+        // A lost worker has not confirmed that its extents are gone. Keep
+        // quota reservations until a later full report settles them.
         self.block_map.clear_worker_quarantine(worker_id)
     }
 
     pub fn retain_worker_quarantine(&mut self, worker_id: u32, reported: &HashSet<i64>) {
+        Self::record_quota_freed(self.block_map.reconcile_quota(worker_id, reported));
         self.block_map.retain_worker_quarantine(worker_id, reported)
+    }
+
+    fn record_quota_freed(bytes: i64) {
+        if bytes > 0 {
+            if let Ok(metrics) = crate::master::Master::get_metrics() {
+                metrics.eviction_bytes_freed.inc_by(bytes);
+            }
+        }
     }
 
     pub fn get_worker(&self, id: u32) -> Option<&WorkerInfo> {
