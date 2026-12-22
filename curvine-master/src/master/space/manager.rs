@@ -32,18 +32,24 @@
 //!   root inside one short `fs_dir` read lock; the store then compares by
 //!   generation, never by wall clock.
 
+#[cfg(test)]
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use curvine_config::MasterConf;
 use curvine_core_error::{err_box, CommonResult};
+#[cfg(test)]
+use curvine_fs_api::Path;
 use curvine_runtime::common::LocalTime;
 use log::{info, warn};
 
 use crate::master::fs::MasterFilesystem;
 use crate::master::space::scanner::{GlobalScanner, PointScanner, ScanContext, ScanLimits};
 use crate::master::space::store::DirSpaceSnapshotStore;
+#[cfg(test)]
+use crate::master::space::types::SnapshotSource;
 use crate::master::space::types::{DirSpaceSnapshot, SnapshotMeta};
 use crate::master::MountManager;
 use std::collections::HashSet;
@@ -591,6 +597,18 @@ impl DirSpaceManager {
     /// the same inode id it was published with; a stale point (renamed or
     /// deleted root) is skipped. Locking contract: caller must NOT hold the
     /// `fs_dir` lock (this variant takes it itself).
+    #[cfg(test)]
+    pub fn select_point(
+        &self,
+        path: &str,
+        points: &HashMap<String, Arc<DirSpaceSnapshot>>,
+    ) -> Result<Option<(String, i64)>, DirSpaceQueryError> {
+        Ok(
+            Self::select_point_locked(&self.fs.fs_dir.read(), path, |p| points.get(p).cloned())
+                .map(|(p, id)| (p.to_owned(), id)),
+        )
+    }
+
     /// Serve a content-summary query for `path` from published generations.
     ///
     /// Files are not served here (Task 8 resolves them live); the caller is
@@ -717,4 +735,502 @@ fn resolve_dir_id(fs_dir: &crate::master::meta::FsDir, path: &str) -> CommonResu
         return err_box!("path {} is not a directory", path);
     }
     Ok(view.id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::master::journal::JournalSystem;
+    use crate::master::space::store::SnapshotMiss;
+    use crate::master::{Master, MasterMonitor, MountManager};
+    use curvine_config::{ClusterConf, JournalConf, MasterConf};
+    use curvine_model::RenameFlags;
+    use curvine_raft::raft::RoleState;
+    use curvine_runtime::common::Utils;
+    use curvine_runtime::runtime::LoopTask;
+    use std::sync::Arc;
+
+    /// Real in-memory master filesystem backed by a temp RocksDB, with the
+    /// dir-space feature enabled and a mutable role control for lifecycle
+    /// tests. The monitor starts in Standby (state 0 = follower-equivalent
+    /// for `is_active`).
+    fn test_fs(name: &str, dir_space_enabled: bool) -> (MasterFilesystem, Arc<MasterConf>) {
+        test_fs_with_options(name, dir_space_enabled, |_| {})
+    }
+
+    fn test_fs_with_options(
+        name: &str,
+        dir_space_enabled: bool,
+        configure: impl FnOnce(&mut MasterConf),
+    ) -> (MasterFilesystem, Arc<MasterConf>) {
+        Master::init_test_metrics();
+        let mut conf = ClusterConf {
+            testing: true,
+            master: MasterConf {
+                meta_dir: Utils::test_sub_dir(format!("dir-space-manager/meta-{}", name)),
+                ..Default::default()
+            },
+            journal: JournalConf {
+                enable: false,
+                journal_dir: Utils::test_sub_dir(format!("dir-space-manager/journal-{}", name)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        conf.master.dir_space.enabled = dir_space_enabled;
+        configure(&mut conf.master);
+        if dir_space_enabled && conf.master.dir_space.tracked_paths.is_empty() {
+            conf.master.dir_space.tracked_paths = vec!["/".to_string()];
+        }
+        conf.master.init().unwrap();
+        let fs = JournalSystem::fs_only_for_test(&conf).unwrap();
+        (fs, Arc::new(conf.master))
+    }
+
+    fn mount_manager(fs: &MasterFilesystem) -> Arc<MountManager> {
+        Arc::new(MountManager::new(fs.clone()))
+    }
+
+    fn monitor_for(fs: &MasterFilesystem) -> MasterMonitor {
+        fs.master_monitor.clone()
+    }
+
+    fn set_role(monitor: &MasterMonitor, leader: bool) {
+        monitor.journal_ctl.set_state(if leader {
+            RoleState::Leader
+        } else {
+            RoleState::Follower
+        });
+    }
+
+    fn manager_for(fs: &MasterFilesystem, conf: &Arc<MasterConf>) -> Arc<DirSpaceManager> {
+        Arc::new(DirSpaceManager::new(
+            fs.clone(),
+            mount_manager(fs),
+            conf.clone(),
+        ))
+    }
+
+    fn seed_tree(fs: &MasterFilesystem) {
+        fs.mkdir("/a", true).unwrap();
+        fs.mkdir("/ab", true).unwrap();
+        fs.mkdir("/a/sub", true).unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // Lifecycle: disabled / standby / role transitions
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn configured_cadence_and_limits_come_from_conf() {
+        let (fs, conf) = test_fs_with_options("conf-tuning", true, |master| {
+            master.dir_space.global_scan_interval = "120s".to_string();
+            master.dir_space.global_scan_timeout = "60s".to_string();
+            master.dir_space.tracked_scan_interval = "30s".to_string();
+            master.dir_space.tracked_scan_timeout = "15s".to_string();
+            master.dir_space.track_max_inodes = 42;
+        });
+        let manager = manager_for(&fs, &conf);
+        assert_eq!(manager.interval_ms(), 120_000);
+        assert_eq!(manager.point_interval_ms(), 30_000);
+        assert_eq!(manager.point_limits().max_inodes, 42);
+    }
+
+    #[test]
+    fn disabled_feature_never_scans_and_queries_are_unsupported() {
+        let (fs, conf) = test_fs("disabled", false);
+        set_role(&monitor_for(&fs), true);
+        seed_tree(&fs);
+        let manager = manager_for(&fs, &conf);
+
+        assert_eq!(manager.try_scan_global(), ScanOutcome::Disabled);
+        assert!(manager.store().global().is_none());
+        assert!(matches!(
+            manager.query("/a"),
+            Err(DirSpaceQueryError::Disabled)
+        ));
+    }
+
+    #[test]
+    fn standby_master_never_scans() {
+        let (fs, conf) = test_fs("standby", true);
+        // Standby view: fs_only_for_test stages a serving leader (#2297), so the
+        // standby role is set explicitly after the leader-side setup.
+        seed_tree(&fs);
+        set_role(&fs.master_monitor, false);
+        let manager = manager_for(&fs, &conf);
+
+        assert_eq!(manager.try_scan_global(), ScanOutcome::RoleLost);
+        assert!(manager.store().global().is_none());
+    }
+
+    #[test]
+    fn standby_to_active_scans_immediately_and_publishes() {
+        let (fs, conf) = test_fs("promote", true);
+        let monitor = monitor_for(&fs);
+        seed_tree(&fs);
+        // Standby view first: fs_only_for_test stages a serving leader (#2297),
+        // so the standby role is set explicitly after the leader-side setup.
+        set_role(&monitor, false);
+        let manager = manager_for(&fs, &conf);
+
+        // Coordinator: standby ticks do nothing, the standby→active transition
+        // pulls the due time to now, and the tick following promotion scans.
+        let task = crate::master::space::scheduler::DirSpaceCoordinatorTask::new(
+            manager.clone(),
+            monitor.clone(),
+        );
+        task.run().unwrap();
+        assert!(manager.store().global().is_none(), "standby must not scan");
+
+        set_role(&monitor, true);
+        task.run().unwrap(); // transition tick: due = now
+        task.run().unwrap(); // scan tick (still inside the transition window)
+
+        let global = manager.store().global().expect("global published");
+        assert_eq!(global.source, SnapshotSource::Global);
+        assert_eq!(global.root_id, crate::master::meta::inode::ROOT_INODE_ID);
+        assert!(
+            global.entries.contains_key(&global.root_id),
+            "root aggregate must be queryable"
+        );
+
+        // A published generation must serve queries for the seeded dirs.
+        let res = manager.query("/a").expect("query must hit");
+        assert_eq!(res.source, SnapshotSource::Global);
+        // `/`, `/a`, `/ab`, `/a/sub`.
+        assert_eq!(
+            res.snapshot.entries[&res.snapshot.root_id].directory_count,
+            4
+        );
+    }
+
+    #[test]
+    fn repeated_tick_while_scan_in_flight_is_busy_not_duplicate() {
+        let (fs, conf) = test_fs("busy", true);
+        let monitor = monitor_for(&fs);
+        set_role(&monitor, true);
+        seed_tree(&fs);
+        let manager = manager_for(&fs, &conf);
+
+        // Hold the permit manually to simulate an in-flight scan.
+        manager
+            .scan_permit
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .unwrap();
+        assert_eq!(manager.try_scan_global(), ScanOutcome::Busy);
+
+        // Release: the next attempt goes through.
+        manager.scan_permit.store(false, Ordering::SeqCst);
+        assert_eq!(manager.try_scan_global(), ScanOutcome::Success);
+        assert_eq!(
+            manager.try_scan_global(),
+            ScanOutcome::Success,
+            "permit must be released after each round"
+        );
+    }
+
+    #[test]
+    fn role_lost_mid_round_does_not_publish() {
+        let (fs, conf) = test_fs("role-lost", true);
+        let monitor = monitor_for(&fs);
+        set_role(&monitor, true);
+        seed_tree(&fs);
+        let manager = manager_for(&fs, &conf);
+
+        // Publish one good generation first.
+        assert_eq!(manager.try_scan_global(), ScanOutcome::Success);
+        let good = manager.store().global().unwrap();
+
+        // Lose the role: the next round must abort without replacing it.
+        set_role(&monitor, false);
+        assert_eq!(manager.try_scan_global(), ScanOutcome::RoleLost);
+        let still = manager.store().global().unwrap();
+        assert!(Arc::ptr_eq(&good, &still), "failed round must not publish");
+    }
+
+    #[test]
+    fn failed_round_keeps_previous_generation_queryable() {
+        let (fs, conf) = test_fs("failed-round", true);
+        let monitor = monitor_for(&fs);
+        set_role(&monitor, true);
+        seed_tree(&fs);
+        let manager = manager_for(&fs, &conf);
+        assert_eq!(manager.try_scan_global(), ScanOutcome::Success);
+        let first = manager.store().global().unwrap();
+
+        // Make the scan impossible: a pending restore rejects new leases, so
+        // the round fails and the old generation stays.
+        let guard = {
+            let fs_dir = fs.fs_dir.read();
+            fs_dir
+                .store_ref()
+                .begin_restore(std::time::Duration::from_secs(60))
+                .unwrap()
+        };
+        assert_eq!(manager.try_scan_global(), ScanOutcome::Failed);
+        drop(guard);
+
+        let retained = manager.store().global().unwrap();
+        assert!(Arc::ptr_eq(&first, &retained));
+        assert!(manager.query("/a").is_ok());
+    }
+
+    // ------------------------------------------------------------------
+    // Query selection: longest component-level point prefix
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn point_selection_component_boundaries_and_staleness() {
+        let (fs, conf) = test_fs("points", true);
+        set_role(&monitor_for(&fs), true);
+        seed_tree(&fs);
+        let manager = manager_for(&fs, &conf);
+
+        let id_a = {
+            let fs_dir = fs.fs_dir.read();
+            super::resolve_dir_id(&fs_dir, "/a").unwrap()
+        };
+        let id_ab = {
+            let fs_dir = fs.fs_dir.read();
+            super::resolve_dir_id(&fs_dir, "/ab").unwrap()
+        };
+        assert_ne!(id_a, id_ab);
+
+        let mk_point = |root_id: i64| DirSpaceSnapshot {
+            term: 0,
+            config_epoch: 0,
+            started: std::time::Instant::now(),
+            meta: SnapshotMeta {
+                generation: 0,
+                started_ms: 1,
+                finished_ms: 2,
+                inode_count: 1,
+                edge_count: 0,
+                anomaly_count: 0,
+                degraded: false,
+            },
+            root_id,
+            source: SnapshotSource::TrackedPoint,
+            entries: HashMap::new(),
+            quotas: HashMap::new(),
+        };
+
+        let mut points = HashMap::new();
+        points.insert("/a".to_string(), Arc::new(mk_point(id_a)));
+        // Component-level matching: "/a" is a prefix of "/a/sub", never "/ab".
+        assert!(Path::has_prefix("/a/sub", "/a"));
+        assert!(!Path::has_prefix("/ab", "/a"));
+
+        // Valid point resolves.
+        let selected = manager.select_point("/a/sub", &points).unwrap();
+        assert_eq!(selected.as_ref().map(|(p, _)| p.as_str()), Some("/a"));
+
+        // Stale point (root id changed): skipped.
+        let mut stale = HashMap::new();
+        stale.insert("/a".to_string(), Arc::new(mk_point(id_ab)));
+        assert!(manager.select_point("/a/sub", &stale).unwrap().is_none());
+
+        // Removed root: skipped.
+        let mut gone = HashMap::new();
+        gone.insert("/a".to_string(), Arc::new(mk_point(999_999)));
+        assert!(manager.select_point("/a/sub", &gone).unwrap().is_none());
+
+        // Longest prefix wins when nested points exist.
+        let id_sub = {
+            let fs_dir = fs.fs_dir.read();
+            super::resolve_dir_id(&fs_dir, "/a/sub").unwrap()
+        };
+        let mut nested = points.clone();
+        nested.insert("/a/sub".to_string(), Arc::new(mk_point(id_sub)));
+        let selected = manager.select_point("/a/sub/x", &nested).unwrap();
+        assert_eq!(selected.as_ref().map(|(p, _)| p.as_str()), Some("/a/sub"));
+    }
+
+    #[test]
+    fn query_path_normalization_and_errors() {
+        let (fs, conf) = test_fs("query-errors", true);
+        set_role(&monitor_for(&fs), true);
+        seed_tree(&fs);
+        let manager = manager_for(&fs, &conf);
+
+        // Relative path is rejected as a path error.
+        assert!(matches!(
+            manager.query("relative/path"),
+            Err(DirSpaceQueryError::Path(_))
+        ));
+        // Nonexistent path cannot resolve.
+        assert!(matches!(
+            manager.query("/does-not-exist"),
+            Err(DirSpaceQueryError::Path(_))
+        ));
+        // Before any scan, existing dirs miss with NoSnapshot.
+        assert!(matches!(
+            manager.query("/a"),
+            Err(DirSpaceQueryError::SnapshotMiss(SnapshotMiss::NoSnapshot))
+        ));
+
+        manager.try_scan_global();
+        // Trailing slash normalizes to the same directory.
+        let res = manager.query("/a/").expect("trailing slash must normalize");
+        assert_eq!(res.source, SnapshotSource::Global);
+    }
+
+    // ------------------------------------------------------------------
+    // Metrics (design doc §12)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn dir_space_metrics_are_registered_and_labelled() {
+        let (fs, conf) = test_fs("metrics", true);
+        let monitor = monitor_for(&fs);
+        set_role(&monitor, true);
+        seed_tree(&fs);
+        let manager = manager_for(&fs, &conf);
+
+        // Registration happens with MasterMetrics::new (init_test_metrics);
+        // all names below must be present exactly once in the registry.
+        for name in [
+            "dir_space_global_ready",
+            "dir_space_global_generation",
+            "dir_space_global_age_seconds",
+            "dir_space_global_entries",
+            "dir_space_points_configured",
+            "dir_space_points_ready",
+            "dir_space_points_oldest_age_seconds",
+            "dir_space_points_entries",
+            "dir_space_scan_duration_ms",
+            "dir_space_scan_total",
+            "dir_space_scan_inodes",
+            "dir_space_scan_edges",
+            "dir_space_scan_anomalies",
+        ] {
+            assert!(
+                curvine_metrics::Metrics::get(name).is_some(),
+                "metric {} missing from registry",
+                name
+            );
+        }
+
+        assert_eq!(manager.try_scan_global(), ScanOutcome::Success);
+        manager.refresh_global_age();
+
+        // The registry is process-global and parallel tests race text_output,
+        // so assert through the same metric handles the manager wrote to.
+        let metrics = Master::get_metrics().unwrap();
+        let total = metrics
+            .dir_space_scan_total
+            .get_metric_with_label_values(&["global", "success"])
+            .unwrap()
+            .get() as u64;
+        assert!(total >= 1, "success outcome must be counted, got {}", total);
+        assert_eq!(metrics.dir_space_global_ready.get(), 1);
+        assert!(metrics.dir_space_global_generation.get() >= 1);
+        assert!(metrics.dir_space_global_entries.get() >= 1);
+
+        // Busy outcome is labelled busy, not success.
+        manager.scan_permit.store(true, Ordering::SeqCst);
+        assert_eq!(manager.try_scan_global(), ScanOutcome::Busy);
+        manager.scan_permit.store(false, Ordering::SeqCst);
+
+        // Role lost maps to the role_lost label.
+        set_role(&monitor, false);
+        manager.try_scan_global();
+        let role_lost = metrics
+            .dir_space_scan_total
+            .get_metric_with_label_values(&["global", "role_lost"])
+            .unwrap()
+            .get() as u64;
+        assert!(
+            role_lost >= 1,
+            "role_lost outcome must be counted, got {}",
+            role_lost
+        );
+    }
+
+    #[test]
+    fn tracked_point_effective_paths_and_publish() {
+        let (fs, conf) = test_fs_with_options("tracked-publish", true, |master| {
+            master.dir_space.tracked_paths = vec!["/a".to_string()];
+        });
+        set_role(&monitor_for(&fs), true);
+        seed_tree(&fs);
+        let manager = manager_for(&fs, &conf);
+
+        assert_eq!(manager.effective_tracked_paths(), vec!["/a".to_string()]);
+        let (outcome, _, complete) = manager.try_scan_tracked_points(0);
+        assert_eq!(outcome, ScanOutcome::Success);
+        assert!(complete);
+        let point = manager.store().point("/a").expect("point published");
+        assert_eq!(point.source, SnapshotSource::TrackedPoint);
+        assert!(point.entries.contains_key(&point.root_id));
+        // `/a` and `/a/sub`; the point root must not be counted twice.
+        assert_eq!(point.entries[&point.root_id].directory_count, 2);
+        assert_eq!(point.entries[&point.root_id].file_count, 0);
+
+        let res = manager.query("/a/sub").expect("point query");
+        assert_eq!(res.source, SnapshotSource::TrackedPoint);
+    }
+
+    #[test]
+    fn tracked_point_stale_root_not_selected_after_rename() {
+        let (fs, conf) = test_fs_with_options("tracked-stale", true, |master| {
+            master.dir_space.tracked_paths = vec!["/a".to_string()];
+        });
+        set_role(&monitor_for(&fs), true);
+        seed_tree(&fs);
+        let manager = manager_for(&fs, &conf);
+        manager.try_scan_tracked_points(0);
+
+        fs.rename("/a", "/a-renamed", RenameFlags::empty()).unwrap();
+        assert!(manager.query("/a-renamed/sub").is_err());
+        assert!(manager
+            .select_point("/a-renamed/sub", &manager.store().points())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn removing_root_drops_the_global_snapshot() {
+        let (fs, conf) = test_fs_with_options("drop-root", true, |master| {
+            master.dir_space.tracked_paths = vec!["/a".to_string()];
+        });
+        set_role(&monitor_for(&fs), true);
+        seed_tree(&fs);
+        let manager = manager_for(&fs, &conf);
+
+        assert!(!manager.tracks_root());
+        assert_eq!(manager.try_scan_global(), ScanOutcome::Success);
+        assert!(manager.store().global().is_none());
+
+        let (outcome, _, complete) = manager.try_scan_tracked_points(0);
+        assert_eq!(outcome, ScanOutcome::Success);
+        assert!(complete);
+        let published = manager.store().point("/a").expect("point snapshot");
+        manager
+            .store()
+            .publish_point("/stale", (*published).clone());
+        manager.store().publish_global((*published).clone());
+
+        assert_eq!(manager.sync_tracked_point_catalog(), 1);
+        assert!(manager.store().global().is_none());
+        assert!(manager.store().point("/stale").is_none());
+        manager.query("/a").expect("covered point survives sync");
+        assert!(matches!(
+            manager.query("/"),
+            Err(DirSpaceQueryError::SnapshotMiss(_))
+        ));
+    }
+
+    #[test]
+    fn coordinator_terminate_follows_monitor_stop() {
+        let (fs, conf) = test_fs("terminate", true);
+        let monitor = monitor_for(&fs);
+        let manager = manager_for(&fs, &conf);
+        let task =
+            crate::master::space::scheduler::DirSpaceCoordinatorTask::new(manager, monitor.clone());
+        assert!(!task.terminate());
+        monitor.journal_ctl.set_state(RoleState::Exit);
+        assert!(task.terminate());
+    }
 }
