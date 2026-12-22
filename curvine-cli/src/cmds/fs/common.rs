@@ -1,9 +1,15 @@
-use super::content_summary::ContentSummary;
 use bytes::BytesMut;
 use curvine_core_error::CommonResult;
-use curvine_fs_api::{CurvineURI, FileSystem, Reader};
+use curvine_error::{FsError, FsResult};
+use curvine_fs_api::{FileSystem, Path, Reader, RpcCode};
+use curvine_model::{ContentSummary, ContentSummarySource};
 use curvine_unified_fs::UnifiedFileSystem;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 pub(super) fn current_process_acl(client: &UnifiedFileSystem) -> (String, String, u32) {
     let uid = curvine_sys::get_uid();
@@ -15,46 +21,155 @@ pub(super) fn current_process_acl(client: &UnifiedFileSystem) -> (String, String
     )
 }
 
-/// Calculates content summary (directory size, file count, directory count) on the client side
-pub async fn calculate_content_summary(
-    client: &UnifiedFileSystem,
-    path: &CurvineURI,
-) -> CommonResult<ContentSummary> {
-    calculate_content_summary_impl(client, path).await
+fn merge_live_summary(into: &mut ContentSummary, other: &ContentSummary) {
+    into.logical_bytes = into.logical_bytes.saturating_add(other.logical_bytes);
+    into.replicated_bytes = into.replicated_bytes.saturating_add(other.replicated_bytes);
+    into.file_count = into.file_count.saturating_add(other.file_count);
+    into.directory_count = into.directory_count.saturating_add(other.directory_count);
 }
 
-/// Implementation of calculate_content_summary that handles recursion properly
-async fn calculate_content_summary_impl(
+/// Max concurrent subtree walks of the live scan. Permits are handed to child
+/// tasks (never held across awaiting them), so any depth is safe.
+const LIVE_WALK_CONCURRENCY: usize = 16;
+
+fn live_file_summary(len: i64, replicas: i32) -> ContentSummary {
+    ContentSummary::live_file(len.max(0) as u64, replicas)
+}
+
+/// Live recursive traversal over the namespace the client is configured for.
+///
+/// The walk follows the client's own mode: with the unified layer enabled (no
+/// `--cache-only`) cache-mode mounts are measured through their UFS storage, so
+/// the summary covers CV + UFS data; with `--cache-only` the client
+/// short-circuits to the CV namespace and the summary is CV-only.
+///
+/// Children listed through UFS carry UFS paths (e.g. `oss://bucket/...`); each
+/// child is mapped back to its CV path through the parent's mount before
+/// recursing, so the unified client keeps applying its delegation rules.
+pub async fn calculate_content_summary_live(
     client: &UnifiedFileSystem,
-    path: &CurvineURI,
-) -> CommonResult<ContentSummary> {
-    // First check if the path exists and get its status
-    let status = client.get_status(path).await?;
+    path: &Path,
+) -> FsResult<ContentSummary> {
+    let client = Arc::new(client.clone());
+    let path = path.clone();
+    let semaphore = Arc::new(Semaphore::new(LIVE_WALK_CONCURRENCY));
+    walk_live(client, path, semaphore).await
+}
 
-    if !status.is_dir {
-        // For a file, return a simple summary of just this file
-        return Ok(ContentSummary::for_file(&status));
+/// Maps a child path reported by `list_status(parent)` back to its CV path.
+/// UFS-backed listings report UFS paths; without this mapping the recursion
+/// would feed `oss://...` paths back into the unified client and fail with
+/// "path is not curvine path".
+async fn child_cv_path(client: &UnifiedFileSystem, parent: &Path, raw: Path) -> FsResult<Path> {
+    if raw.is_cv() {
+        return Ok(raw);
     }
+    match client.get_mount(parent, RpcCode::ListStatus).await? {
+        Some((_, mount)) => Ok(mount.get_cv_path(&raw)?),
+        None => Ok(raw),
+    }
+}
 
-    // For a directory, we need to recursively calculate the summary
-    let mut summary = ContentSummary::for_empty_dir();
-    let children = client.list_status(path).await?;
+/// Boxed recursion: the explicit `+ Send` bound lets the compiler verify the
+/// body concretely instead of inferring Sendness through the self-recursive
+/// future type.
+fn walk_live(
+    client: Arc<UnifiedFileSystem>,
+    path: Path,
+    semaphore: Arc<Semaphore>,
+) -> Pin<Box<dyn Future<Output = FsResult<ContentSummary>> + Send>> {
+    Box::pin(async move {
+        let status = client.get_status(&path).await?;
 
-    for child in children {
-        if child.is_dir {
-            // Recursively get summary for subdirectories
-            let child_path = CurvineURI::new(&child.path)?;
-            // Use Box::pin to handle recursive async call
-            let child_summary =
-                Box::pin(calculate_content_summary_impl(client, &child_path)).await?;
-            summary.merge(&child_summary);
-        } else {
-            // For files, add their length, replicated size and count
-            summary.merge(&ContentSummary::for_file(&child));
+        if !status.is_dir {
+            // For a file, report this file's own length and its replica factor.
+            return Ok(live_file_summary(status.len, status.replicas));
         }
-    }
 
-    Ok(summary)
+        let children = client.list_status(&path).await?;
+        let mut summary = ContentSummary::live_recursive(0, 0, 0, 1);
+        let mut dir_tasks = JoinSet::new();
+
+        for child in children {
+            let child_path = child_cv_path(&client, &path, Path::from_str(&child.path)?).await?;
+            if child.is_dir {
+                // The permit moves into the child task: this parent never holds
+                // one while awaiting its children, so deep trees cannot starve.
+                let permit = Arc::clone(&semaphore)
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| FsError::common("live walk semaphore closed"))?;
+                let child_client = Arc::clone(&client);
+                let child_semaphore = Arc::clone(&semaphore);
+                dir_tasks.spawn(async move {
+                    let _permit = permit;
+                    walk_live(child_client, child_path, child_semaphore).await
+                });
+            } else {
+                // Each file contributes its own replica factor: multiplying the
+                // directory total by one replica count is wrong as soon as the
+                // files below it have different factors.
+                merge_live_summary(&mut summary, &live_file_summary(child.len, child.replicas));
+            }
+        }
+
+        while let Some(joined) = dir_tasks.join_next().await {
+            let child_summary = joined
+                .map_err(|err| FsError::common(format!("live walk task failed: {}", err)))??;
+            merge_live_summary(&mut summary, &child_summary);
+        }
+        Ok(summary)
+    })
+}
+
+/// Resolves a content summary per the du/count semantics:
+///
+/// - `snapshot = true`: the dir-space snapshot value (CV namespace only,
+///   identical to what the web console shows). Errors surface verbatim —
+///   `SnapshotNotReady` means the snapshot has not been published yet and
+///   must NOT silently fall back to a live scan.
+/// - `snapshot = false`: live recursive walk over the client's configured
+///   namespace (unified mode covers CV + UFS data, `--cache-only` is CV-only).
+pub async fn resolve_content_summary_for_path(
+    client: &UnifiedFileSystem,
+    path: &Path,
+    snapshot: bool,
+) -> FsResult<ContentSummary> {
+    resolve_content_summary(
+        snapshot,
+        || async { client.get_content_summary_cv(path).await },
+        || async { calculate_content_summary_live(client, path).await },
+    )
+    .await
+}
+
+/// Routing seam kept generic so tests can assert the mode contract without a
+/// live cluster.
+async fn resolve_content_summary<S, L>(
+    snapshot: bool,
+    snapshot_fn: impl FnOnce() -> S,
+    live_fn: impl FnOnce() -> L,
+) -> FsResult<ContentSummary>
+where
+    S: Future<Output = FsResult<ContentSummary>>,
+    L: Future<Output = FsResult<ContentSummary>>,
+{
+    if snapshot {
+        snapshot_fn().await
+    } else {
+        live_fn().await
+    }
+}
+
+pub fn format_content_summary_source(summary: &ContentSummary) -> String {
+    summary
+        .source
+        .as_ref()
+        .map(|source| match source {
+            ContentSummarySource::Unknown(value) => value.clone(),
+            other => other.as_str().to_string(),
+        })
+        .unwrap_or_else(|| "UNKNOWN".to_string())
 }
 
 /// Copy the remaining bytes of `reader` to `out` unchanged and return the

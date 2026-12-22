@@ -304,6 +304,15 @@ impl DBEngine {
         &self.db
     }
 
+    /// A consistent point-in-time read view of every column family.
+    pub fn read_snapshot(&self) -> DbReadSnapshot<'_> {
+        DbReadSnapshot {
+            snapshot: self.db.snapshot(),
+            db: &self.db,
+            conf: &self.conf,
+        }
+    }
+
     pub fn get_db_path(&self) -> &str {
         &self.conf.data_dir
     }
@@ -630,6 +639,102 @@ impl DBEngine {
 
     pub fn conf(&self) -> &DBConf {
         &self.conf
+    }
+}
+
+/// Point-in-time read view over every column family of a `DBEngine`.
+pub struct DbReadSnapshot<'a> {
+    snapshot: SnapshotWithThreadMode<'a, DB>,
+    db: &'a DB,
+    conf: &'a DBConf,
+}
+
+impl<'a> DbReadSnapshot<'a> {
+    /// Full-CF scan within this snapshot using bulk-scan ReadOptions
+    /// (`total_order_seek(true)` + `fill_cache(false)` + 64 MiB readahead).
+    pub fn bulk_scan(&self, cf: &str) -> CommonResult<RocksIterator<'_>> {
+        let cf = self.cf(cf)?;
+        let mut opt = self.conf.create_bulk_scan_opt();
+        opt.set_snapshot(&self.snapshot);
+        let iter = self.snapshot.iterator_cf_opt(cf, opt, IteratorMode::Start);
+        Ok(RocksIterator { inner: iter })
+    }
+
+    /// Return live SST end keys and entry counts as partitioning hints. Files
+    /// can overlap or change while a snapshot is held, so callers must use
+    /// unbounded outer ranges and never depend on these hints for correctness.
+    pub fn live_file_end_keys(&self, cf: &str) -> CommonResult<Vec<(Vec<u8>, u64)>> {
+        self.cf(cf)?;
+        let files = try_err!(self.db.live_files());
+        Ok(files
+            .into_iter()
+            .filter(|file| file.column_family_name == cf && file.num_entries > 0)
+            .filter_map(|file| file.end_key.map(|key| (key, file.num_entries)))
+            .collect())
+    }
+
+    /// Bulk scan restricted to a half-open key range within this snapshot.
+    /// Ranges from a single snapshot can be scanned concurrently; concatenating
+    /// them in range order reproduces the full scan order.
+    pub fn bulk_scan_range(
+        &self,
+        cf: &str,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> CommonResult<RocksIterator<'_>> {
+        let cf = self.cf(cf)?;
+        let mut opt = self.conf.create_bulk_scan_opt();
+        opt.set_snapshot(&self.snapshot);
+        opt.set_iterate_lower_bound(start.to_vec());
+        if let Some(end) = end {
+            opt.set_iterate_upper_bound(end.to_vec());
+        }
+        let iter = self.snapshot.iterator_cf_opt(cf, opt, IteratorMode::Start);
+        Ok(RocksIterator { inner: iter })
+    }
+
+    /// Point read within this snapshot.
+    pub fn get_cf<K: AsRef<[u8]>>(&self, cf: &str, key: K) -> CommonResult<Option<Vec<u8>>> {
+        let cf = self.cf(cf)?;
+        let bytes = try_err!(self.snapshot.get_cf(cf, key));
+        Ok(bytes)
+    }
+
+    /// Read unsorted keys in input order, pinned to this scan's sequence number.
+    pub fn batched_multi_get_cf<K: AsRef<[u8]>>(
+        &self,
+        cf: &str,
+        keys: &[K],
+    ) -> CommonResult<Vec<Result<Option<DBPinnableSlice<'_>>, Error>>> {
+        let mut opt = self.conf.create_read_opt();
+        opt.set_snapshot(&self.snapshot);
+        Ok(self
+            .db
+            .batched_multi_get_cf_opt(self.cf(cf)?, keys, false, &opt))
+    }
+
+    /// Prefix scan within this snapshot.
+    pub fn prefix_scan<K: AsRef<[u8]>>(&self, cf: &str, key: K) -> CommonResult<RocksIterator<'_>> {
+        let mut opt = self.conf.create_read_opt();
+        opt.set_prefix_same_as_start(true);
+
+        let start = key.as_ref();
+        let end = RocksUtils::calculate_end_bytes(start);
+        opt.set_iterate_lower_bound(start);
+        opt.set_iterate_upper_bound(end);
+        opt.set_snapshot(&self.snapshot);
+
+        let cf = self.cf(cf)?;
+        let mode = IteratorMode::From(start, Direction::Forward);
+        let iter = self.snapshot.iterator_cf_opt(cf, opt, mode);
+        Ok(RocksIterator { inner: iter })
+    }
+
+    fn cf(&self, name: &str) -> CommonResult<&ColumnFamily> {
+        match self.db.cf_handle(name) {
+            Some(v) => Ok(v),
+            None => err_box!("cf {} not exists", name),
+        }
     }
 }
 
