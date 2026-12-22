@@ -18,9 +18,8 @@
 //! configured scan intervals) and drives the [`DirSpaceManager`]:
 //!
 //! - Scans only fire while serving the current term; transitions scan immediately.
-//! - A round whose previous attempt is still in flight (long scan) reports
-//!   `Busy` on the manager permit and leaves the next-due untouched.
-//! - Metrics ages (global snapshot age) are refreshed on each tick.
+//! - Rounds run synchronously on this task and may block a tick for the
+//!   configured timeout; `Busy` stays defensive for concurrent callers.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;

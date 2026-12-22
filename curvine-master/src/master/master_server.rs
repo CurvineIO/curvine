@@ -214,8 +214,7 @@ impl Master {
         // after the master RPC server is listening and leadership is known.
         let embedded_transfer = Self::build_embedded_transfer(&conf, &journal_system)?;
 
-        // The scanner always starts; `dir_space.enabled` decides whether a
-        // tick walks RocksDB.
+        // Construct the dir-space manager and coordinator only when enabled.
         let dir_space_manager = if conf.master.dir_space.enabled {
             Some(Arc::new(DirSpaceManager::new(
                 fs.clone(),

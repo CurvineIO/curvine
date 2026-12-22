@@ -44,7 +44,7 @@ use log::{info, warn};
 use crate::master::fs::MasterFilesystem;
 use crate::master::space::scanner::{GlobalScanner, PointScanner, ScanContext, ScanLimits};
 use crate::master::space::store::DirSpaceSnapshotStore;
-use crate::master::space::types::{DirSpaceSnapshot, SnapshotMeta};
+use crate::master::space::types::{DirSpaceSnapshot, ScanAbortReason, ScanError, SnapshotMeta};
 use crate::master::MountManager;
 use std::collections::HashSet;
 
@@ -597,22 +597,15 @@ fn now_unix_ms() -> u64 {
     LocalTime::mills()
 }
 
-fn classify_scan_error(err: &impl std::fmt::Display) -> ScanOutcome {
-    let message = err.to_string();
-    if message.contains("timed out") {
-        ScanOutcome::Timeout
-    } else if message.contains("role lost") {
-        ScanOutcome::RoleLost
-    } else if message.contains("limit")
-        || message.contains("budget")
-        || message.contains("MaxInodes")
-        || message.contains("MaxEdges")
-        || message.contains("MaxDirs")
-        || message.contains("MaxDepth")
-    {
-        ScanOutcome::Limit
-    } else {
-        ScanOutcome::Failed
+fn classify_scan_error(err: &curvine_core_error::CommonError) -> ScanOutcome {
+    let Some(err) = err.downcast_ref::<ScanError>() else {
+        return ScanOutcome::Failed;
+    };
+    match err.reason {
+        ScanAbortReason::Cancelled | ScanAbortReason::RoleLost => ScanOutcome::RoleLost,
+        ScanAbortReason::Timeout => ScanOutcome::Timeout,
+        ScanAbortReason::Limit => ScanOutcome::Limit,
+        ScanAbortReason::Failed => ScanOutcome::Failed,
     }
 }
 

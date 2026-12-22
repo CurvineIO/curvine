@@ -46,6 +46,7 @@ pub enum SnapshotMiss {
 /// Query outcome: the selected immutable generation plus its source.
 #[derive(Debug, Clone)]
 pub struct DirSpaceQueryResult {
+    pub dir_id: i64,
     pub snapshot: Arc<DirSpaceSnapshot>,
     pub source: SnapshotSource,
 }
@@ -176,6 +177,7 @@ impl DirSpaceSnapshotStore {
             };
             if newer_than_global && point.entries.contains_key(&dir_id) {
                 return Ok(DirSpaceQueryResult {
+                    dir_id,
                     source: point.source,
                     snapshot: point.clone(),
                 });
@@ -185,6 +187,7 @@ impl DirSpaceSnapshotStore {
         if let Some(global) = global {
             if global.entries.contains_key(&dir_id) {
                 return Ok(DirSpaceQueryResult {
+                    dir_id,
                     source: global.source,
                     snapshot: global,
                 });
@@ -199,6 +202,7 @@ impl DirSpaceSnapshotStore {
         // the query on its own.
         match point {
             Some(point) if point.entries.contains_key(&dir_id) => Ok(DirSpaceQueryResult {
+                dir_id,
                 source: point.source,
                 snapshot: point,
             }),

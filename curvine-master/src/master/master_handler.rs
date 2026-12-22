@@ -311,17 +311,14 @@ impl MasterHandler {
         self
     }
 
-    fn content_summary_from_dir_query(
-        dir_id: i64,
-        result: DirSpaceQueryResult,
-    ) -> FsResult<ContentSummary> {
+    fn content_summary_from_dir_query(result: DirSpaceQueryResult) -> FsResult<ContentSummary> {
+        let dir_id = result.dir_id;
         let agg = result.snapshot.entries.get(&dir_id).ok_or_else(|| {
             FsError::snapshot_not_ready(format!("directory inode {dir_id} not in snapshot"))
         })?;
         let source = match result.source {
             SnapshotSource::Global => ContentSummarySource::Global,
             SnapshotSource::TrackedPoint => ContentSummarySource::TrackedPoint,
-            other => return err_box!("unexpected dir-space snapshot source: {:?}", other),
         };
         let meta = &result.snapshot.meta;
         Ok(ContentSummary::from_snapshot(
@@ -365,11 +362,14 @@ impl MasterHandler {
             DirSpaceQueryError::Path(p) => FsError::file_not_found(p),
             DirSpaceQueryError::SnapshotMiss(SnapshotMiss::NoSnapshot)
             | DirSpaceQueryError::SnapshotMiss(SnapshotMiss::NotInSnapshot) => {
-                FsError::snapshot_not_ready(path_str)
+                FsError::snapshot_not_ready(path_str.as_str())
             }
         })?;
 
-        let summary = Self::content_summary_from_dir_query(status.id, query)?;
+        if query.dir_id != status.id {
+            return Err(FsError::snapshot_not_ready(path_str.as_str()));
+        }
+        let summary = Self::content_summary_from_dir_query(query)?;
         ctx.response(GetContentSummaryResponse {
             summary: Some(ProtoUtils::content_summary_to_pb(summary)),
         })
