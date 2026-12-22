@@ -116,7 +116,6 @@ impl DirSpaceSnapshotStore {
         self.inner.write().global.take().is_some()
     }
 
-    #[allow(dead_code)]
     pub(super) fn retain_points(&self, paths: &std::collections::HashSet<String>) {
         self.inner
             .write()
