@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use curvine_core_error::{err_box, CommonResult};
+use curvine_core_error::{err_box, CommonError, CommonResult};
 use std::collections::HashMap;
+use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DirAgg {
@@ -83,6 +84,38 @@ impl AggregationStats {
         self.anomaly_count = self.anomaly_count.saturating_add(count);
         self.degraded = true;
     }
+}
+
+/// Structured abort reason carried by [`ScanError`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanAbortReason {
+    Cancelled,
+    RoleLost,
+    Timeout,
+    Limit,
+    Failed,
+}
+
+/// Scanner error with a machine-classifiable abort reason.
+#[derive(Debug)]
+pub struct ScanError {
+    pub reason: ScanAbortReason,
+    pub message: String,
+}
+
+impl fmt::Display for ScanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ScanError {}
+
+pub(crate) fn scan_error(reason: ScanAbortReason, message: impl Into<String>) -> CommonError {
+    Box::new(ScanError {
+        reason,
+        message: message.into(),
+    })
 }
 
 /// Where a served content-summary result came from.

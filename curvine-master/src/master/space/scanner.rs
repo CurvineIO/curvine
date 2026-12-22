@@ -43,7 +43,7 @@ use curvine_rocksdb::RocksUtils;
 use curvine_runtime::common::LocalTime;
 
 use super::agg::{AggregationOutput, SubtreeAggregator};
-use super::types::{AggregationStats, DirAgg, SnapshotSource};
+use super::types::{scan_error, AggregationStats, DirAgg, ScanAbortReason, SnapshotSource};
 use crate::master::meta::inode::{InodeView, ROOT_INODE_ID};
 use crate::master::meta::store::InodeStoreSnapshot;
 use crate::master::space::scan_lease::MetadataScanLease;
@@ -82,9 +82,9 @@ pub struct ScanLimits {
 }
 
 impl ScanLimits {
-    /// Conservative estimate of the scan's own footprint: facts plus
-    /// aggregator bookkeeping. Used to bound allocation growth between
-    /// checks so the budget is never overshot by a wide margin.
+    /// Soft proxy for scan bookkeeping: coarse inode/dir/edge weights checked
+    /// every [`CHECK_INTERVAL`] records. Allocator and RocksDB overhead are not
+    /// modeled exactly, so size the budget with margin.
     pub fn estimated_bytes(&self, inode_count: u64, dir_count: u64, edge_count: u64) -> u64 {
         inode_count
             .saturating_mul(std::mem::size_of::<InodeFact>() as u64)
@@ -184,9 +184,9 @@ impl<'a> ScanState<'a> {
             source,
             facts: HashMap::new(),
             aggregator: SubtreeAggregator::new(root_id, limits.max_dirs, limits.max_depth),
-            inode_count: 0,
+            // Global scans count the root in the inode pass; BFS counts its root here.
+            inode_count: u64::from(point.is_some()),
             edge_count: 0,
-            // Global scans count the root in the inode pass. BFS visits children only.
             dir_count: u64::from(point.is_some()),
         };
         if let Some(id) = point {
@@ -217,10 +217,16 @@ impl<'a> ScanState<'a> {
 
     fn check_cooperative(&self, lease: &MetadataScanLease) -> CommonResult<()> {
         if lease.is_cancelled() {
-            return err_box!("dir-space scan aborted: scan lease cancelled by restore");
+            return Err(scan_error(
+                ScanAbortReason::Cancelled,
+                "dir-space scan aborted: scan lease cancelled by restore",
+            ));
         }
         if !(self.context.is_active)() {
-            return err_box!("dir-space scan aborted: master role lost");
+            return Err(scan_error(
+                ScanAbortReason::RoleLost,
+                "dir-space scan aborted: master role lost",
+            ));
         }
         if Instant::now() >= self.context.deadline {
             let scope = if self.source == SnapshotSource::Global {
@@ -228,7 +234,10 @@ impl<'a> ScanState<'a> {
             } else {
                 "point"
             };
-            return err_box!("dir-space {} scan timed out", scope);
+            return Err(scan_error(
+                ScanAbortReason::Timeout,
+                format!("dir-space {} scan timed out", scope),
+            ));
         }
         Ok(())
     }
@@ -236,19 +245,40 @@ impl<'a> ScanState<'a> {
     fn check_budget(&self) -> CommonResult<()> {
         let limits = self.context.limits;
         if self.inode_count > limits.max_inodes {
-            return err_box!("dir-space MaxInodes limit {} exceeded", limits.max_inodes);
+            return Err(scan_error(
+                ScanAbortReason::Limit,
+                format!("dir-space MaxInodes limit {} exceeded", limits.max_inodes),
+            ));
         }
         if self.edge_count > limits.max_edges {
-            return err_box!("dir-space MaxEdges limit {} exceeded", limits.max_edges);
+            return Err(scan_error(
+                ScanAbortReason::Limit,
+                format!("dir-space MaxEdges limit {} exceeded", limits.max_edges),
+            ));
         }
         let estimated = limits.estimated_bytes(self.inode_count, self.dir_count, self.edge_count);
         if estimated > limits.memory_budget_bytes {
-            return err_box!(
-                "dir-space memory budget {} bytes exceeded (estimated {} bytes)",
-                limits.memory_budget_bytes,
-                estimated
-            );
+            return Err(scan_error(
+                ScanAbortReason::Limit,
+                format!(
+                    "dir-space memory budget {} bytes exceeded (estimated {} bytes)",
+                    limits.memory_budget_bytes, estimated
+                ),
+            ));
         }
+        Ok(())
+    }
+
+    fn add_inode(&mut self) -> CommonResult<()> {
+        self.inode_count = match self.inode_count.checked_add(1) {
+            Some(v) => v,
+            None => {
+                return Err(scan_error(
+                    ScanAbortReason::Limit,
+                    "dir-space inode count overflow",
+                ))
+            }
+        };
         Ok(())
     }
 
@@ -286,7 +316,6 @@ impl<'a> ScanState<'a> {
                     let (_, value) = try_err!(item);
                     keys.push(self.child_id(&value)?.to_be_bytes());
                 }
-                self.inode_count = self.edge_count;
                 self.check_budget()?;
                 if keys.is_empty() {
                     break;
@@ -298,20 +327,29 @@ impl<'a> ScanState<'a> {
                         continue;
                     };
                     let view = self.decode_inode(child_id, &record)?;
+                    self.add_inode()?;
                     let fact = inode_fact(&view);
                     if fact.is_dir {
                         if !self.aggregator.insert_dir(child_id, parent_id) {
                             continue;
                         }
                         if depth.saturating_add(1) >= self.context.limits.max_depth {
-                            return err_box!(
-                                "dir-space MaxDepth limit {} exceeded",
-                                self.context.limits.max_depth
-                            );
+                            return Err(scan_error(
+                                ScanAbortReason::Limit,
+                                format!(
+                                    "dir-space MaxDepth limit {} exceeded",
+                                    self.context.limits.max_depth
+                                ),
+                            ));
                         }
                         self.dir_count = match self.dir_count.checked_add(1) {
                             Some(v) => v,
-                            None => return err_box!("dir-space dir count overflow"),
+                            None => {
+                                return Err(scan_error(
+                                    ScanAbortReason::Limit,
+                                    "dir-space dir count overflow",
+                                ))
+                            }
                         };
                         queue.push_back((child_id, depth.saturating_add(1)));
                     } else {
@@ -327,11 +365,14 @@ impl<'a> ScanState<'a> {
     fn decode_inode(&self, id: i64, bytes: &[u8]) -> CommonResult<InodeView> {
         let limit = self.context.limits.max_inode_record_bytes;
         if bytes.len() as u64 > limit {
-            return err_box!(
-                "dir-space inode record of {} bytes exceeds limit {}",
-                bytes.len(),
-                limit
-            );
+            return Err(scan_error(
+                ScanAbortReason::Limit,
+                format!(
+                    "dir-space inode record of {} bytes exceeds limit {}",
+                    bytes.len(),
+                    limit
+                ),
+            ));
         }
         let view: InodeView = MetadataCodec::decode(bytes)?;
         if view.id() != id {
@@ -360,15 +401,17 @@ impl<'a> ScanState<'a> {
             if fact.is_dir {
                 self.dir_count = match self.dir_count.checked_add(1) {
                     Some(v) => v,
-                    None => return err_box!("dir-space dir count overflow"),
+                    None => {
+                        return Err(scan_error(
+                            ScanAbortReason::Limit,
+                            "dir-space dir count overflow",
+                        ))
+                    }
                 };
             }
 
             self.facts.insert(id, fact);
-            self.inode_count = match self.inode_count.checked_add(1) {
-                Some(v) => v,
-                None => return err_box!("dir-space inode count overflow"),
-            };
+            self.add_inode()?;
 
             if self.inode_count.is_multiple_of(CHECK_INTERVAL) {
                 self.check_budget()?;
@@ -381,15 +424,23 @@ impl<'a> ScanState<'a> {
 
     fn child_id(&mut self, value: &[u8]) -> CommonResult<i64> {
         if value.len() > MAX_EDGE_VALUE_BYTES {
-            return err_box!(
-                "dir-space edge value of {} bytes exceeds sanity limit",
-                value.len()
-            );
+            return Err(scan_error(
+                ScanAbortReason::Limit,
+                format!(
+                    "dir-space edge value of {} bytes exceeds sanity limit",
+                    value.len()
+                ),
+            ));
         }
 
         self.edge_count = match self.edge_count.checked_add(1) {
             Some(v) => v,
-            None => return err_box!("dir-space edge count overflow"),
+            None => {
+                return Err(scan_error(
+                    ScanAbortReason::Limit,
+                    "dir-space edge count overflow",
+                ))
+            }
         };
         RocksUtils::i64_from_bytes(value)
     }

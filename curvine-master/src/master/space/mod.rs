@@ -22,4 +22,7 @@ pub use agg::{AggregationOutput, SubtreeAggregator};
 pub use scan_lease::{LeaseTicket, MetadataRestoreGuard, MetadataScanControl, MetadataScanLease};
 pub use scanner::{GlobalScanner, PointScanner, ScanContext, ScanLimits, UnpublishedSnapshot};
 pub use store::{DirSpaceQueryResult, DirSpaceSnapshotStore, SnapshotMiss};
-pub use types::{AggregationStats, DirAgg, DirSpaceSnapshot, SnapshotMeta, SnapshotSource};
+pub use types::{
+    AggregationStats, DirAgg, DirSpaceSnapshot, ScanAbortReason, ScanError, SnapshotMeta,
+    SnapshotSource,
+};

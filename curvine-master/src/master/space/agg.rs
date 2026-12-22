@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::types::{AggregationStats, DirAgg};
-use curvine_core_error::{err_box, CommonResult};
+use super::types::{scan_error, AggregationStats, DirAgg, ScanAbortReason};
+use curvine_core_error::CommonResult;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -92,7 +92,10 @@ impl SubtreeAggregator {
         let mut depth = 0;
         while start < order.len() {
             if depth >= self.max_depth {
-                return err_box!("dir-space MaxDepth limit {} exceeded", self.max_depth);
+                return Err(scan_error(
+                    ScanAbortReason::Limit,
+                    format!("dir-space MaxDepth limit {} exceeded", self.max_depth),
+                ));
             }
             let end = order.len();
             for i in start..end {
@@ -104,11 +107,14 @@ impl SubtreeAggregator {
             depth += 1;
         }
         if order.len() as u64 > self.max_dirs {
-            return err_box!(
-                "dir-space MaxDirs limit {} exceeded (observed {})",
-                self.max_dirs,
-                order.len()
-            );
+            return Err(scan_error(
+                ScanAbortReason::Limit,
+                format!(
+                    "dir-space MaxDirs limit {} exceeded (observed {})",
+                    self.max_dirs,
+                    order.len()
+                ),
+            ));
         }
         if order.len() < self.direct.len() {
             self.stats
