@@ -86,6 +86,16 @@ pub(crate) struct ReleaseCharge {
     pub bytes: u32,
     roots: Arc<[Arc<AtomicU64>]>,
 }
+#[cfg(test)]
+impl ReleaseCharge {
+    pub(crate) fn test(bytes: u32) -> Self {
+        Self {
+            bytes,
+            roots: Arc::from(Vec::new()),
+        }
+    }
+}
+
 impl Drop for ReleaseCharge {
     fn drop(&mut self) {
         for root in &*self.roots {
