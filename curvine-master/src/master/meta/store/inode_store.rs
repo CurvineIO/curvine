@@ -86,6 +86,7 @@ impl FileTtl {
 
 /// Lightweight phase-timing / counter collector for create_tree restore.
 struct RestoreTimer {
+    quota_ids: Vec<i64>,
     phases: Vec<(&'static str, u64)>,
     edge_count: usize,
     inode_count: usize,
@@ -99,6 +100,7 @@ struct RestoreTimer {
 impl RestoreTimer {
     fn new() -> Self {
         Self {
+            quota_ids: Vec::new(),
             phases: Vec::new(),
             edge_count: 0,
             inode_count: 0,
@@ -107,6 +109,12 @@ impl RestoreTimer {
             file_count: 0,
             dir_count: 0,
             last_mark: std::time::Instant::now(),
+        }
+    }
+
+    fn visit_dir(&mut self, dir: &InodeView) {
+        if dir.cache_quota().is_some() {
+            self.quota_ids.push(dir.id());
         }
     }
 
@@ -366,7 +374,12 @@ impl InodeStore {
     /// and file counts) and the returned block lists are published only after
     /// the batch commits, so a failed commit applies nothing instead of leaving
     /// paths durable without their reclamation results.
-    pub fn apply_purge(&self, items: Vec<PurgeItem>, ctime: i64) -> CommonResult<DeleteResult> {
+    pub fn apply_purge(
+        &self,
+        items: Vec<PurgeItem>,
+        ctime: i64,
+        mut removed: impl FnMut(i64),
+    ) -> CommonResult<DeleteResult> {
         let mut batch = self.store.new_batch();
         // Multiple names (hard links) of one inode may appear in a batch; the
         // cache makes each decrement see the staged value instead of re-reading
@@ -415,6 +428,7 @@ impl InodeStore {
         batch.commit()?;
 
         for inode in &ttl_removals {
+            removed(inode.id());
             self.ttl_bucket_list.remove(inode);
         }
         if deleted_files > 0 {
@@ -433,9 +447,11 @@ impl InodeStore {
         del: &InodeView,
         del_name: &str,
         ctime: i64,
+        mut removed: impl FnMut(i64),
     ) -> CommonResult<DeleteResult> {
         let mut batch = self.store.new_batch();
         batch.write_inode(parent)?;
+        let mut removed_ids = Vec::new();
 
         let mut stack = LinkedList::new();
         // The caller keeps the namespace stable until this batch commits.
@@ -466,6 +482,9 @@ impl InodeStore {
                 _ => {
                     deleted_files += 1;
                     let res = self.decrement_inode_nlink(inode.id(), ctime, &mut batch)?;
+                    if res.inodes != 0 {
+                        removed_ids.push(inode.id());
+                    }
                     del_res.inodes += res.inodes;
                     del_res.bytes += res.bytes;
                     del_res.blocks.extend(res.blocks);
@@ -474,6 +493,9 @@ impl InodeStore {
         }
 
         batch.commit()?;
+        for id in removed_ids {
+            removed(id);
+        }
 
         if deleted_files > 0 {
             self.fs_stats.add_file_count(-deleted_files);
@@ -922,6 +944,10 @@ impl InodeStore {
     //            which arrive sorted by name, with the same repair logic as the
     //            previous per-inode-lookup implementation.
     pub fn create_tree(&self) -> CommonResult<(i64, InodeView)> {
+        self.restore_tree().map(|(id, root, _)| (id, root))
+    }
+
+    pub(crate) fn restore_tree(&self) -> CommonResult<(i64, InodeView, Vec<i64>)> {
         let mut timer = RestoreTimer::new();
 
         let data = self.load_snapshot_data(&mut timer)?;
@@ -944,7 +970,7 @@ impl InodeStore {
         self.fs_stats.set_counts(timer.file_count, timer.dir_count);
         timer.log_summary();
 
-        Ok((last_inode_id, root))
+        Ok((last_inode_id, root, timer.quota_ids))
     }
 
     /// Phase 1: Bulk-load all edges and inodes from RocksDB into memory.
@@ -1096,6 +1122,7 @@ impl InodeStore {
         let mut has_repairs = false;
 
         while let Some((mut parent, parent_id)) = queue.pop_front() {
+            timer.visit_dir(parent.as_ref());
             // Take the edges over: their names move into the tree uncopied.
             let Some(parent_edges) = edges.remove(&parent_id) else {
                 continue;
@@ -1644,6 +1671,16 @@ impl<'a> InodeStoreSnapshot<'a> {
             .snapshot
             .batched_multi_get_cf(RocksInodeStore::CF_INODES, keys)?;
         Ok(records.into_iter().map(|r| r.map_err(Into::into)))
+    }
+
+    /// CF_BLOCK keys are unique per (block, worker). Use the same snapshot as the inode.
+    pub(crate) fn replica_count(&self, block: i64) -> CommonResult<u64> {
+        self.snapshot
+            .prefix_scan(RocksInodeStore::CF_BLOCK, RocksUtils::i64_to_bytes(block))?
+            .try_fold(0, |n, item| {
+                item?;
+                Ok(n + 1)
+            })
     }
 
     /// Scan the child edges of one parent directory within the snapshot.

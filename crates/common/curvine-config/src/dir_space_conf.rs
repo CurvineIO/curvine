@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DirSpaceConf {
+    /// Enables periodic directory-usage snapshots. Directory quotas also require
+    /// usable (non-degraded, current-term) snapshots for admission and
+    /// reclamation; live `du`/`count` results do not measure quota availability.
     pub enabled: bool,
     pub global_scan_interval: String,
     #[serde(skip)]
@@ -33,6 +36,11 @@ pub struct DirSpaceConf {
     pub tracked_scan_timeout: String,
     #[serde(skip)]
     pub tracked_scan_timeout_unit: DurationUnit,
+    /// Hard limits for one global scan round. Exceeding any limit aborts the
+    /// round without publishing partial data. Large trees that always exceed
+    /// these limits keep quota consumers unavailable (`quota_available=false`
+    /// or `SnapshotNotReady`); raise limits only after checking logs/metrics and
+    /// master memory headroom.
     pub max_inodes: u64,
     pub max_edges: u64,
     pub max_dirs: u64,
@@ -40,6 +48,11 @@ pub struct DirSpaceConf {
     #[serde(skip)]
     pub memory_budget_unit: ByteUnit,
     pub max_depth: u32,
+    /// Hard limits for tracked-point scans (including explicit quota roots).
+    /// Exceeding a limit aborts that point round without publishing a partial
+    /// snapshot; constrained fills are then rejected conservatively until a
+    /// valid snapshot is published. Tune together with `max_inodes`/
+    /// `max_edges` and verify scan RSS and duration.
     pub track_max_inodes: u64,
     pub track_max_edges: u64,
     pub track_memory_budget: String,

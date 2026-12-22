@@ -165,8 +165,19 @@ meta_dir = "testing/meta"
 log = { level = "info", log_dir = "logs", file_name = "master.log" }
 
 # Periodic directory-usage snapshots for `curvine fs --cache-only du --snapshot` /
-# `count --snapshot`. Disabled by default; enable only after validating scan
-# RSS, duration and metadata RPC P99 on your target hardware.
+# `count --snapshot`, and the usage source for directory cache quotas. Disabled
+# by default; enable only after validating scan RSS, duration and metadata RPC
+# P99 on your target hardware.
+#
+# Quota availability depends on published, non-degraded snapshots: quota
+# admission/reclamation never uses partial results. If a quota root cannot fit
+# within `track_max_inodes`/`track_max_edges` (or a global scan exceeds the
+# limits below), the round is aborted without publishing, `cv fs quota` reports
+# `snapshot=pending`/`quota_available=false`, and constrained fills are rejected
+# conservatively. Live `du`/`count` without `--snapshot` still measure the
+# namespace for historical/general sizing but do not prove that quota usage is
+# available. Diagnose aborted rounds via master logs/metrics, then tune the
+# limits together with master memory headroom; never publish partial snapshots.
 [master.dir_space]
 enabled = false
 # Global full-namespace scan cadence and cooperative deadline (timeout must be
@@ -179,14 +190,19 @@ global_scan_timeout = "5m"
 # Tracked mount/config path scans (same timeout <= interval rule).
 tracked_scan_interval = "2m"
 tracked_scan_timeout = "90s"
+# Quota roots are scanned first each round; size max_tracked_points so every
+# quota root is revisited within its snapshot freshness lifetime.
 # Hard caps for one global scan round (inodes/edges/dirs/depth/memory/record size).
+# Exceeding a cap aborts the round without publishing any partial snapshot.
 max_inodes = 5000000
 max_edges = 10000000
 max_dirs = 1000000
 max_depth = 1024
 memory_budget = "768MB"
 max_inode_record_bytes = "16MB"
-# Separate, tighter limits for tracked-point scans.
+# Separate, tighter limits for tracked-point scans, including quota roots.
+# A point over these limits never publishes; check logs/metrics and raise both
+# the relevant point/global caps only after measuring scan RSS and duration.
 track_max_inodes = 1000000
 track_max_edges = 2000000
 track_max_depth = 1024

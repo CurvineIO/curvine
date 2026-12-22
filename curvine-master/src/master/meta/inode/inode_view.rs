@@ -504,6 +504,15 @@ impl InodeView {
         })
     }
 
+    pub(crate) fn cache_quota(&self) -> Option<u64> {
+        let Dir(dir) = self else { return None };
+        let bytes = dir
+            .features
+            .x_attr
+            .get(curvine_model::USER_QUOTA_BYTES_XATTR)?;
+        curvine_model::parse_cache_quota(bytes).ok()
+    }
+
     pub fn x_attr(&self) -> CommonResult<&HashMap<String, Vec<u8>>> {
         match self {
             File(f) => Ok(&f.features.x_attr),
