@@ -95,6 +95,35 @@ GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/csi .
 
 The result is a Linux executable. Cross-compiling tests is not enough to run them: `GOOS=linux` does not make the test binary executable on macOS. Run `go test`, `go vet`, and `make format-csi` in a Linux container/VM or on a Linux host.
 
+The normal test suite is hermetic. A gated integration test exercises
+`NodeStageVolume` -> `NodePublishVolume` (read-write and read-only) ->
+`NodeUnpublishVolume` -> `NodeUnstageVolume` against a live `libfuse3` test
+filesystem and the real kernel mount namespace, checking `/proc/self/mountinfo`.
+It also pins a tmpfs root to exercise `openat2` and the `openat` fallback,
+`mkdirat`, mount-ID verification, and symlink-escape rejection.
+It needs Linux, root, `/dev/fuse`, a C compiler, `pkg-config`, the `libfuse3`
+development package, and the `mountpoint`, `mount` and `fusermount3` commands:
+
+```bash
+sudo env CURVINE_CSI_KERNEL_INTEGRATION=1 "$(command -v go)" test ./pkg/csi \
+  -count=1 -run TestKernelStagePublishUnstageWithLiveFUSE -v
+```
+
+On a Linux host with unprivileged user namespaces enabled, the same test can run
+without host root by mapping the current user to root inside a throwaway user and
+mount namespace:
+
+```bash
+unshare -Urm bash -c 'CURVINE_CSI_KERNEL_INTEGRATION=1 go test ./pkg/csi \
+  -count=1 -run TestKernelStagePublishUnstageWithLiveFUSE -v'
+```
+
+The test logs the kernel, util-linux and libfuse3 versions it ran against.
+Pinned volume binds call `mount(2)` directly with `/proc/self/fd/<N>` sources,
+so they do not depend on util-linux's `mount -c` / `--no-canonicalize` extension;
+the node plugin still uses `mountpoint(1)` for mount verification and the
+standard mount table for recovery.
+
 The container image needs the rest of the repository, because it also builds `curvine-fuse` and `curvine-cli`. Build it from the repository root:
 
 ```bash
@@ -147,6 +176,20 @@ What to edit before you apply, if your cluster differs:
   If the node plugin mounts the host kubelet root at `/var/lib/kubelet` inside the container (as the stock manifests do), keep `FUSE_STAGING_BASE_DIR` at its default; only the host-side value needs changing.
 
   Both values are read when the node plugin starts and must be absolute; the plugin refuses to start otherwise. Changing them on a running node does not migrate existing mounts: mount state is keyed by the full staging path (`<base>/<mount-key>/fuse-mount`), so the old entries and the FUSE mounts under the previous base stay behind — drain the node before changing them.
+
+  Cross-process mount lifecycle and target locks live under
+  `<CURVINE_CSI_LOCK_DIR>/.locks` when `CURVINE_CSI_LOCK_DIR` is set. That
+  variable must be an absolute path; the plugin rejects a relative value and
+  has no `/tmp` fallback. When it is unset, locks live under
+  `<FUSE_STAGING_BASE_DIR>/.locks`. Every CSI instance that can act on the same
+  mount or target must resolve to the same lock directory: with the stock
+  DaemonSet, `/var/lib/kubelet` is mounted with `mountPropagation: Bidirectional`,
+  so the default under the kubelet plugin directory is shared with the host and
+  a restarted container. Set `CURVINE_CSI_LOCK_DIR` when the staging base is
+  read-only or when multiple node plugin instances share mounts, on a filesystem
+  with working `flock(2)` support across those instances. Mount, publish and
+  unpublish operations fail closed when the lock directory cannot be created or
+  locked.
 - **Images.** `deployment.yaml` and `daemonset.yaml` use `ghcr.io/curvineio/curvine-csi:latest`. `STANDALONE_IMAGE` sets the mount pod image; when it is empty, the node plugin uses its own image. Mount pods run on the node that needs the mount and use `imagePullPolicy: Never`, so their image must already be on every node. The node plugin's own image is, because the DaemonSet pulled it; load any other image onto every node first.
 - **Mount mode.** Set `MOUNT_MODE` in `daemonset.yaml`. `STANDALONE_SERVICE_ACCOUNT` must stay equal to the node plugin's ServiceAccount, `curvine-csi-node-sa`.
 
