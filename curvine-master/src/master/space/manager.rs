@@ -243,6 +243,7 @@ impl DirSpaceManager {
         paths.retain(|path| path != "/");
         paths.sort();
         paths.dedup();
+        let mut quota_roots = HashSet::new();
         if !self.tracks_root() {
             let mut roots: Vec<String> = self
                 .fs
@@ -257,6 +258,7 @@ impl DirSpaceManager {
             // Sort roots before deduplicating so the result is independent of
             // HashMap iteration order; explicit points are always preserved.
             roots.sort();
+            quota_roots.extend(roots.iter().cloned());
             let mut covered: HashSet<String> = paths.iter().cloned().collect();
             for path in roots {
                 let covered_by_ancestor = path
@@ -268,7 +270,13 @@ impl DirSpaceManager {
                 }
             }
         }
-        paths.sort();
+        // Quota roots go first in each round so their snapshots stay within
+        // quota_lifetime; ties remain deterministic.
+        paths.sort_by(|a, b| {
+            (!quota_roots.contains(a))
+                .cmp(&(!quota_roots.contains(b)))
+                .then_with(|| a.cmp(b))
+        });
         paths
     }
 

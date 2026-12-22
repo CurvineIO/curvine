@@ -20,6 +20,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 impl DirSpaceSnapshot {
+    /// Fail closed on degraded or stale-leadership snapshots; admission resumes
+    /// only after a clean current-term scan publishes.
     pub(crate) fn matches_quota(&self, term: u64, epoch: u64) -> bool {
         !self.meta.degraded && self.term == term && self.config_epoch == epoch
     }

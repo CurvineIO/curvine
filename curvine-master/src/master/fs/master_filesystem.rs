@@ -2343,10 +2343,9 @@ impl MasterFilesystem {
             release_block_id,
         )?;
         if !options.only_flush {
-            fs_dir.admission.finish(
-                inode.id(),
-                inode.as_file_ref()?.storage_policy.both_exists(),
-            );
+            // Completion retires pending bytes even for Cv-only transfer output;
+            // the later post-rename UFS commit does not re-run complete.
+            fs_dir.admission.finish(inode.id(), true);
         }
         let cache_completion = if self.conf.read_cache_reservation_enabled
             && !options.only_flush

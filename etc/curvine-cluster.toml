@@ -190,6 +190,8 @@ global_scan_timeout = "5m"
 # Tracked mount/config path scans (same timeout <= interval rule).
 tracked_scan_interval = "2m"
 tracked_scan_timeout = "90s"
+# Quota roots are scanned first each round; size max_tracked_points so every
+# quota root is revisited within its snapshot freshness lifetime.
 # Hard caps for one global scan round (inodes/edges/dirs/depth/memory/record size).
 # Exceeding a cap aborts the round without publishing any partial snapshot.
 max_inodes = 5000000
