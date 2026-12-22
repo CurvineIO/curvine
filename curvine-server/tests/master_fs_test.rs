@@ -255,6 +255,19 @@ fn new_handler_with_role(
     configure: impl FnOnce(&mut ClusterConf),
     active: bool,
 ) -> MasterHandler {
+    new_handler_with_setup(test_name, configure, active, false).0
+}
+
+fn new_handler_with_setup(
+    test_name: &str,
+    configure: impl FnOnce(&mut ClusterConf),
+    active: bool,
+    dir_space_enabled: bool,
+) -> (
+    MasterHandler,
+    MasterFilesystem,
+    Option<Arc<DirSpaceManager>>,
+) {
     Master::init_test_metrics();
 
     let test_id = Utils::rand_str(8);
@@ -279,64 +292,13 @@ fn new_handler_with_role(
         .expect("test master retry cache configuration should be valid");
 
     let mount_manager = journal_system.mount_manager();
-    let rt = Arc::new(AsyncRuntime::single());
-    let replication_manager =
-        MasterReplicationManager::new(&fs, &conf, &rt, &journal_system.worker_manager())
-            .expect("test master replication manager should initialize");
-    let control_rpc_executor = Arc::new(GroupExecutor::new("master-handler-test", 1, 16));
-    let handler = MasterHandler::new(
-        &conf,
-        fs,
-        retry_cache,
-        None,
-        mount_manager,
-        control_rpc_executor,
-        replication_manager,
-        rt,
-        Master::get_metrics().expect("test master metrics should initialize"),
-    );
-    handler
-}
-
-fn new_handler_for_test_with_dir_space(
-    test_name: &str,
-    dir_space_enabled: bool,
-) -> (
-    MasterHandler,
-    MasterFilesystem,
-    Option<Arc<DirSpaceManager>>,
-) {
-    Master::init_test_metrics();
-
-    let test_id = Utils::rand_str(8);
-    let mut conf = ClusterConf::format();
-    conf.journal.enable = false;
-    conf.master.dir_space.enabled = dir_space_enabled;
-    if dir_space_enabled {
-        conf.master.init().unwrap();
-    }
-    conf.master.meta_dir =
-        Utils::test_sub_dir(format!("master-fs-test/meta-{test_name}-{test_id}"));
-    conf.journal.journal_dir =
-        Utils::test_sub_dir(format!("master-fs-test/journal-{test_name}-{test_id}"));
-
-    let journal_system = JournalSystem::from_conf(&conf).unwrap();
-    let fs = MasterFilesystem::with_js(&conf, &journal_system);
-    fs.master_monitor.set_role_for_test(RoleState::Leader);
-    fs.add_test_worker(WorkerInfo::default());
-    let retry_cache = FsRetryCache::with_conf(&conf.master)
-        .expect("test master retry cache configuration should be valid");
-
-    let mount_manager = journal_system.mount_manager();
-    let dir_space_manager = if dir_space_enabled {
-        Some(Arc::new(DirSpaceManager::new(
+    let dir_space_manager = dir_space_enabled.then(|| {
+        Arc::new(DirSpaceManager::new(
             fs.clone(),
             mount_manager.clone(),
             Arc::new(conf.master.clone()),
-        )))
-    } else {
-        None
-    };
+        ))
+    });
     let rt = Arc::new(AsyncRuntime::single());
     let replication_manager =
         MasterReplicationManager::new(&fs, &conf, &rt, &journal_system.worker_manager())
@@ -355,6 +317,27 @@ fn new_handler_for_test_with_dir_space(
     )
     .with_dir_space_manager(dir_space_manager.clone());
     (handler, fs, dir_space_manager)
+}
+
+fn new_handler_for_test_with_dir_space(
+    test_name: &str,
+    dir_space_enabled: bool,
+) -> (
+    MasterHandler,
+    MasterFilesystem,
+    Option<Arc<DirSpaceManager>>,
+) {
+    new_handler_with_setup(
+        test_name,
+        |conf| {
+            conf.master.dir_space.enabled = dir_space_enabled;
+            if dir_space_enabled {
+                conf.master.init().unwrap();
+            }
+        },
+        true,
+        dir_space_enabled,
+    )
 }
 
 #[cfg(feature = "fault-injection")]
@@ -5673,11 +5656,33 @@ fn content_summary_capability_advertised_when_dir_space_enabled() {
 }
 
 #[test]
+fn content_summary_capability_absent_when_dir_space_disabled() {
+    let _guard = master_fs_test_serial();
+    let (handler, _fs, _) = new_handler_for_test_with_dir_space("content-summary-cap-off", false);
+    let msg = Builder::new_rpc(RpcCode::GetFilesystemInfo)
+        .proto_header(GetFilesystemInfoRequest::default())
+        .build();
+    let mut ctx = RpcContext::new(&msg);
+    let rep = handler.get_filesystem_info(&mut ctx).unwrap();
+    let header: curvine_proto::GetFilesystemInfoResponse = rep.parse_header().unwrap();
+    let capabilities = header.compatibility.unwrap().server.capabilities;
+    assert!(!capabilities
+        .iter()
+        .any(|cap| cap == "get-content-summary-snapshot-v1"));
+}
+
+#[test]
 fn content_summary_file_returns_live_summary_without_snapshot_metadata() {
     let _guard = master_fs_test_serial();
     let (handler, fs, _) = new_handler_for_test_with_dir_space("content-summary-file", true);
-    fs.mkdir("/fdir", true).unwrap();
-    fs.create("/fdir/file.txt", true).unwrap();
+    let opts = CreateFileOptsBuilder::new()
+        .create_parent(true)
+        .replicas(2)
+        .build();
+    fs.create_with_opts("/fdir/file.txt", opts, OpenFlags::new_create())
+        .unwrap();
+    fs.complete_file("/fdir/file.txt", None, 12, vec![], "", false, None)
+        .unwrap();
 
     let msg = Builder::new_rpc(RpcCode::GetContentSummary)
         .proto_header(GetContentSummaryRequest {
@@ -5689,6 +5694,8 @@ fn content_summary_file_returns_live_summary_without_snapshot_metadata() {
     let header: GetContentSummaryResponse = rep.parse_header().unwrap();
     let summary = ProtoUtils::content_summary_from_pb(header.summary.expect("summary"));
     assert_eq!(summary.source, Some(ContentSummarySource::LiveFile));
+    assert_eq!(summary.logical_bytes, 12);
+    assert_eq!(summary.replicated_bytes, 24);
     assert!(summary.snapshot.is_none());
 }
 

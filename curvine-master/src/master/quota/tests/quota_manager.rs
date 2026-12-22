@@ -47,14 +47,14 @@ fn test_fs(name: &str, trash_enabled: bool) -> MasterFilesystem {
     fs
 }
 
-fn eviction_conf(page: usize, max_scan: usize) -> EvictionConf {
+fn eviction_conf(max_scan: usize) -> EvictionConf {
     EvictionConf {
         enable_quota_eviction: true,
         eviction_mode: EvictionMode::DeleteFile,
         policy: EvictionPolicy::Lru,
         high_watermark: 0.8,
         low_watermark: 0.6,
-        candidate_scan_page: page,
+        candidate_scan_page: 0,
         max_scan,
         dry_run: false,
         capacity: 1_000,
@@ -107,9 +107,8 @@ fn create_expired_sized_file(fs: &MasterFilesystem, path: &str, len: i64) -> i64
     status.id
 }
 
-// A trigger must not stop at the first page: the default two-entry page
-// used to end the scan while the coldest inodes were live files, so an
-// expired file deeper in the LRU was never reclaimed.
+// A trigger must keep scanning past live files until it finds the coldest
+// expired candidate deeper in the LRU.
 #[test]
 fn eviction_scan_continues_past_live_candidates() {
     let fs = test_fs("past-live", false);
@@ -118,7 +117,7 @@ fn eviction_scan_continues_past_live_candidates() {
     let expired = create_expired_file(&fs, "/scan/expired.log");
     std::thread::sleep(Duration::from_millis(10));
 
-    let quota = manager(&fs, eviction_conf(2, 0), &[live_a, live_b, expired]);
+    let quota = manager(&fs, eviction_conf(0), &[live_a, live_b, expired]);
 
     assert_eq!(run(&quota, 1), (3, 0, 1));
 
@@ -147,7 +146,7 @@ fn eviction_consumes_trash_candidates_without_counting_them() {
     assert_eq!(entries.len(), 1, "the delete must have been recycled");
     let entry_path = entries.remove(0).path;
 
-    let quota = manager(&fs, eviction_conf(1, 0), &[victim]);
+    let quota = manager(&fs, eviction_conf(0), &[victim]);
 
     assert_eq!(run(&quota, 1), (1, 0, 1));
     assert_eq!(quota.evictor.cache_size(), 0);
@@ -164,7 +163,7 @@ fn eviction_skips_live_candidates_without_dropping_them() {
     let fs = test_fs("live-skipped", false);
     let live = fs.create("/scan/live.log", true).unwrap().id;
 
-    let quota = manager(&fs, eviction_conf(1, 0), &[live]);
+    let quota = manager(&fs, eviction_conf(0), &[live]);
 
     assert_eq!(run(&quota, 1), (1, 0, 1));
     assert_eq!(
@@ -179,7 +178,7 @@ fn bounded_rounds_reach_a_victim_after_live_files() {
     let fs = test_fs("bounded-progress", false);
     let live = fs.create("/scan/live", true).unwrap().id;
     let expired = create_expired_file(&fs, "/scan/expired");
-    let quota = manager(&fs, eviction_conf(2, 1), &[live, expired]);
+    let quota = manager(&fs, eviction_conf(1), &[live, expired]);
     std::thread::sleep(Duration::from_millis(10));
     for _ in 0..2 {
         assert_eq!(run(&quota, 1), (1, 0, 1));
@@ -191,7 +190,7 @@ fn bounded_rounds_reach_a_victim_after_live_files() {
 #[test]
 fn eviction_scan_is_bounded_by_max_scan() {
     let fs = test_fs("scan-cap", false);
-    let quota = manager(&fs, eviction_conf(1, 2), &[]);
+    let quota = manager(&fs, eviction_conf(2), &[]);
     for i in 0..5 {
         let status = fs.create(format!("/cap/f{}.log", i), true).unwrap();
         quota.evictor.on_access(status.id);
@@ -215,7 +214,7 @@ fn eviction_stages_victims_for_the_async_purger() {
     let victim = create_expired_sized_file(&fs, "/evict/victim.log", 17);
     std::thread::sleep(Duration::from_millis(10));
 
-    let quota = manager(&fs, eviction_conf(1, 0), &[victim]);
+    let quota = manager(&fs, eviction_conf(0), &[victim]);
 
     assert_eq!(run(&quota, 18), (1, 0, 1));
     assert_eq!(quota.evictor.cache_size(), 0);
@@ -259,14 +258,18 @@ fn eviction_target_converges_on_staged_bytes() {
     }
     std::thread::sleep(Duration::from_millis(10));
 
-    // Two candidates per page, 100 bytes each: a 150-byte target is met by
-    // the first page, so the scan must stop there.
-    let quota = manager(&fs, eviction_conf(2, 0), &victims);
+    // 100 bytes each: a 150-byte target is met by the first two victims, so
+    // the scan must stop there.
+    let quota = manager(&fs, eviction_conf(0), &victims);
     assert_eq!(run(&quota, 150), (2, 0, 0));
     assert_eq!(
         quota.evictor.cache_size(),
         2,
         "the untouched candidates stay for a later trigger"
     );
-    assert_eq!(pending_entries(&fs).len(), 2, "only one page is staged");
+    assert_eq!(
+        pending_entries(&fs).len(),
+        2,
+        "only the first two are staged"
+    );
 }
