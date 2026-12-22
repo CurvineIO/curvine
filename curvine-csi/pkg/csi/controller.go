@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -38,22 +39,32 @@ var (
 )
 
 type controllerService struct {
-	pvClient *PVClient
+	pvMu         sync.Mutex
+	pvClient     *PVClient
+	pvClientInit func() (*PVClient, error)
 }
 
 var _ csi.ControllerServer = &controllerService{}
 
-func newControllerService() *controllerService {
-	// Initialize PV client for querying PV volumeAttributes in DeleteVolume
-	pvClient, err := NewPVClient()
+// ensurePVClient initializes the Kubernetes PV client on first use. Failures
+// are not cached so a later DeleteVolume can retry once the API is reachable.
+func (d *controllerService) ensurePVClient() *PVClient {
+	d.pvMu.Lock()
+	defer d.pvMu.Unlock()
+	if d.pvClient != nil {
+		return d.pvClient
+	}
+	init := d.pvClientInit
+	if init == nil {
+		init = NewPVClient
+	}
+	pvClient, err := init()
 	if err != nil {
 		klog.Warningf("Failed to create PV client: %v. DeleteVolume will rely on structured volumeHandle.", err)
-		pvClient = nil
+		return nil
 	}
-
-	return &controllerService{
-		pvClient: pvClient,
-	}
+	d.pvClient = pvClient
+	return d.pvClient
 }
 
 // - check if the driver has ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME capability
@@ -204,11 +215,12 @@ func (d *controllerService) DeleteVolume(ctx context.Context, request *csi.Delet
 	var masterAddrs string
 	var curvinePath string
 
-	if d.pvClient != nil {
+	pvClient := d.ensurePVClient()
+	if pvClient != nil {
 		queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 
-		pv, pvErr := d.pvClient.GetPVByVolumeHandle(queryCtx, request.VolumeId)
+		pv, pvErr := pvClient.GetPVByVolumeHandle(queryCtx, request.VolumeId)
 		if pvErr == nil && pv.Spec.CSI != nil && pv.Spec.CSI.VolumeAttributes != nil {
 			// Get master-addrs from volumeAttributes
 			masterAddrs = pv.Spec.CSI.VolumeAttributes["master-addrs"]

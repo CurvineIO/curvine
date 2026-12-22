@@ -22,7 +22,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
@@ -35,6 +37,10 @@ import (
 const (
 	// DriverName to be registered
 	DriverName = "curvine"
+
+	mountModeStandalone = "standalone"
+	mountModeEmbedded   = "embedded"
+	mountModeNone       = "none"
 )
 
 // NodeServer interface for node service implementations
@@ -87,167 +93,277 @@ type Driver struct {
 	*controllerService
 	nodeServer NodeServer
 
-	srv      *grpc.Server
-	endpoint string
+	srv       *grpc.Server
+	endpoint  string
+	nodeID    string
+	mountMode string
+
+	nodeMu      sync.Mutex
+	nodeFactory func(string) (NodeServer, error)
+
+	controllerMu    sync.Mutex
+	pvClientFactory func() (*PVClient, error)
 }
 
-// NewDriver creates a new driver
+// NewDriver creates a new driver. Node and controller services are initialized
+// lazily on first RPC so controller paths never touch node state or host mounts,
+// and transient initialization failures can be retried by kubelet requests.
 func NewDriver(endpoint string, nodeID string) *Driver {
-	// Generate request ID for log tracking
 	requestID := generateRequestID()
 	klog.Infof("RequestID: %s, Initializing driver: %v version %v commit %v date %v",
 		requestID, DriverName, driverVersion, gitCommit, buildDate)
 
-	// Check mount mode via environment variable
 	// Options: "embedded" (FUSE in CSI container), "standalone" (independent
 	// standalone pod), or "none" (controller-only, node RPCs are disabled)
-	// Default: "standalone" for better lifecycle management
 	mountMode := os.Getenv("MOUNT_MODE")
 	if mountMode == "" {
-		mountMode = "standalone" // default to standalone mode
+		mountMode = mountModeStandalone
 	}
-
-	var nodeServer NodeServer
-	var err error
-
 	switch mountMode {
-	case "standalone":
-		klog.Infof("RequestID: %s, Using standalone mode for FUSE management", requestID)
-		klog.Infof(
-			"RequestID: %s, Resolved STANDALONE_HOST_MOUNT_BASE_DIR=%s; it must exist on the host at the same path inside this container, with the kubelet-root hostPath and Bidirectional propagation",
-			requestID, ResolveStandaloneHostMountBaseDir(),
-		)
-		nodeServer, err = newNodeServiceStandalone(nodeID)
-		if err != nil {
-			klog.Fatalf("Failed to create standalone node service: %v", err)
-		}
-	case "embedded":
-		klog.Infof("RequestID: %s, Using embedded mode (FUSE in CSI container)", requestID)
-		klog.Infof(
-			"RequestID: %s, Resolved FUSE_STAGING_BASE_DIR=%s; it must be visible inside this container with the kubelet-root hostPath and Bidirectional propagation",
-			requestID, ResolveFuseStagingBaseDir(),
-		)
-		nodeServer, err = newNodeService(nodeID)
-		if err != nil {
-			klog.Fatalf("Failed to create node service: %v", err)
-		}
-	case "none":
-		klog.Infof("RequestID: %s, Using controller-only mode: node service is disabled", requestID)
-		nodeServer = controllerOnlyNodeServer{}
+	case mountModeStandalone, mountModeEmbedded, mountModeNone:
 	default:
 		klog.Fatalf("Invalid MOUNT_MODE: %s (expected: embedded, standalone, or none)", mountMode)
 	}
 
-	return &Driver{
-		endpoint:          endpoint,
-		controllerService: newControllerService(),
-		nodeServer:        nodeServer,
+	d := &Driver{
+		endpoint:  endpoint,
+		nodeID:    nodeID,
+		mountMode: mountMode,
 	}
+	if mountMode == mountModeNone {
+		klog.Infof("RequestID: %s, Using controller-only mode: node service is disabled", requestID)
+		d.nodeServer = controllerOnlyNodeServer{}
+		return d
+	}
+
+	klog.Infof("RequestID: %s, Deferring node service initialization (MOUNT_MODE=%s)", requestID, mountMode)
+	return d
+}
+
+// getNodeServer returns the node service, creating it once on first use.
+// Configuration errors are non-retryable; initialization failures are retryable.
+func (d *Driver) getNodeServer() (NodeServer, error) {
+	d.nodeMu.Lock()
+	defer d.nodeMu.Unlock()
+	if d.nodeServer != nil {
+		return d.nodeServer, nil
+	}
+
+	mode := d.mountMode
+	if mode == "" {
+		mode = mountModeStandalone
+	}
+	factory := d.nodeFactory
+	switch mode {
+	case mountModeStandalone:
+		if factory == nil {
+			factory = func(nodeID string) (NodeServer, error) {
+				klog.Infof(
+					"Resolved STANDALONE_HOST_MOUNT_BASE_DIR=%s; it must exist on the host at the same path inside this container, with the kubelet-root hostPath and Bidirectional propagation",
+					ResolveStandaloneHostMountBaseDir(),
+				)
+				return newNodeServiceStandalone(nodeID)
+			}
+		}
+	case mountModeEmbedded:
+		if factory == nil {
+			factory = func(nodeID string) (NodeServer, error) {
+				klog.Infof(
+					"Resolved FUSE_STAGING_BASE_DIR=%s; it must be visible inside this container with the kubelet-root hostPath and Bidirectional propagation",
+					ResolveFuseStagingBaseDir(),
+				)
+				return newNodeService(nodeID)
+			}
+		}
+	case mountModeNone:
+		d.nodeServer = controllerOnlyNodeServer{}
+		return d.nodeServer, nil
+	default:
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"invalid MOUNT_MODE: %s (expected: embedded, standalone, or none)", mode)
+	}
+
+	nodeServer, err := factory(d.nodeID)
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "failed to initialize node service: %v", err)
+	}
+	if nodeServer == nil {
+		return nil, status.Error(codes.Unavailable, "failed to initialize node service: nil server")
+	}
+	d.nodeServer = nodeServer
+	return nodeServer, nil
+}
+
+func (d *Driver) getControllerService() *controllerService {
+	d.controllerMu.Lock()
+	defer d.controllerMu.Unlock()
+	if d.controllerService == nil {
+		d.controllerService = &controllerService{pvClientInit: d.pvClientFactory}
+	}
+	return d.controllerService
 }
 
 // NodeStageVolume is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
-	return d.nodeServer.NodeStageVolume(ctx, req)
+	node, err := d.getNodeServer()
+	if err != nil {
+		return nil, err
+	}
+	return node.NodeStageVolume(ctx, req)
 }
 
 // NodeUnstageVolume is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
-	return d.nodeServer.NodeUnstageVolume(ctx, req)
+	node, err := d.getNodeServer()
+	if err != nil {
+		return nil, err
+	}
+	return node.NodeUnstageVolume(ctx, req)
 }
 
 // NodePublishVolume is a proxy method that delegates to the nodeServer
 func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
-	return d.nodeServer.NodePublishVolume(ctx, req)
+	node, err := d.getNodeServer()
+	if err != nil {
+		return nil, err
+	}
+	return node.NodePublishVolume(ctx, req)
 }
 
 // NodeUnpublishVolume is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublishVolumeRequest) (*csi.NodeUnpublishVolumeResponse, error) {
-	return d.nodeServer.NodeUnpublishVolume(ctx, req)
+	node, err := d.getNodeServer()
+	if err != nil {
+		return nil, err
+	}
+	return node.NodeUnpublishVolume(ctx, req)
 }
 
 // NodeGetVolumeStats is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error) {
-	return d.nodeServer.NodeGetVolumeStats(ctx, req)
+	node, err := d.getNodeServer()
+	if err != nil {
+		return nil, err
+	}
+	return node.NodeGetVolumeStats(ctx, req)
 }
 
 // NodeExpandVolume is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
-	return d.nodeServer.NodeExpandVolume(ctx, req)
+	node, err := d.getNodeServer()
+	if err != nil {
+		return nil, err
+	}
+	return node.NodeExpandVolume(ctx, req)
 }
 
 // NodeGetCapabilities is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeGetCapabilities(ctx context.Context, req *csi.NodeGetCapabilitiesRequest) (*csi.NodeGetCapabilitiesResponse, error) {
-	return d.nodeServer.NodeGetCapabilities(ctx, req)
+	node, err := d.getNodeServer()
+	if err != nil {
+		return nil, err
+	}
+	return node.NodeGetCapabilities(ctx, req)
 }
 
 // NodeGetInfo is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
-	return d.nodeServer.NodeGetInfo(ctx, req)
+	node, err := d.getNodeServer()
+	if err != nil {
+		return nil, err
+	}
+	return node.NodeGetInfo(ctx, req)
 }
 
 // CreateVolume is a proxy method that delegates to the embedded controllerService
 func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
-	return d.controllerService.CreateVolume(ctx, req)
+	return d.getControllerService().CreateVolume(ctx, req)
 }
 
 // DeleteVolume is a proxy method that delegates to the embedded controllerService
 func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
-	return d.controllerService.DeleteVolume(ctx, req)
+	return d.getControllerService().DeleteVolume(ctx, req)
 }
 
 // ControllerPublishVolume is a proxy method that delegates to the embedded controllerService
 func (d *Driver) ControllerPublishVolume(ctx context.Context, req *csi.ControllerPublishVolumeRequest) (*csi.ControllerPublishVolumeResponse, error) {
-	return d.controllerService.ControllerPublishVolume(ctx, req)
+	return d.getControllerService().ControllerPublishVolume(ctx, req)
 }
 
 // ControllerUnpublishVolume is a proxy method that delegates to the embedded controllerService
 func (d *Driver) ControllerUnpublishVolume(ctx context.Context, req *csi.ControllerUnpublishVolumeRequest) (*csi.ControllerUnpublishVolumeResponse, error) {
-	return d.controllerService.ControllerUnpublishVolume(ctx, req)
+	return d.getControllerService().ControllerUnpublishVolume(ctx, req)
 }
 
 // ValidateVolumeCapabilities is a proxy method that delegates to the embedded controllerService
 func (d *Driver) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
-	return d.controllerService.ValidateVolumeCapabilities(ctx, req)
+	return d.getControllerService().ValidateVolumeCapabilities(ctx, req)
 }
 
 // ListVolumes is a proxy method that delegates to the embedded controllerService
 func (d *Driver) ListVolumes(ctx context.Context, req *csi.ListVolumesRequest) (*csi.ListVolumesResponse, error) {
-	return d.controllerService.ListVolumes(ctx, req)
+	return d.getControllerService().ListVolumes(ctx, req)
 }
 
 // GetCapacity is a proxy method that delegates to the embedded controllerService
 func (d *Driver) GetCapacity(ctx context.Context, req *csi.GetCapacityRequest) (*csi.GetCapacityResponse, error) {
-	return d.controllerService.GetCapacity(ctx, req)
+	return d.getControllerService().GetCapacity(ctx, req)
 }
 
 // ControllerGetCapabilities is a proxy method that delegates to the embedded controllerService
 func (d *Driver) ControllerGetCapabilities(ctx context.Context, req *csi.ControllerGetCapabilitiesRequest) (*csi.ControllerGetCapabilitiesResponse, error) {
-	return d.controllerService.ControllerGetCapabilities(ctx, req)
+	return d.getControllerService().ControllerGetCapabilities(ctx, req)
 }
 
 // CreateSnapshot is a proxy method that delegates to the embedded controllerService
 func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
-	return d.controllerService.CreateSnapshot(ctx, req)
+	return d.getControllerService().CreateSnapshot(ctx, req)
 }
 
 // DeleteSnapshot is a proxy method that delegates to the embedded controllerService
 func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
-	return d.controllerService.DeleteSnapshot(ctx, req)
+	return d.getControllerService().DeleteSnapshot(ctx, req)
 }
 
 // ListSnapshots is a proxy method that delegates to the embedded controllerService
 func (d *Driver) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsRequest) (*csi.ListSnapshotsResponse, error) {
-	return d.controllerService.ListSnapshots(ctx, req)
+	return d.getControllerService().ListSnapshots(ctx, req)
 }
 
 // ControllerExpandVolume is a proxy method that delegates to the embedded controllerService
 func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
-	return d.controllerService.ControllerExpandVolume(ctx, req)
+	return d.getControllerService().ControllerExpandVolume(ctx, req)
 }
 
 // ControllerGetVolume is a proxy method that delegates to the embedded controllerService
 func (d *Driver) ControllerGetVolume(ctx context.Context, req *csi.ControllerGetVolumeRequest) (*csi.ControllerGetVolumeResponse, error) {
-	return d.controllerService.ControllerGetVolume(ctx, req)
+	return d.getControllerService().ControllerGetVolume(ctx, req)
+}
+
+func logUnaryInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp interface{}, err error) {
+	reqID := generateRequestID()
+	klog.Infof("RequestID: %s, GRPC call: %s, Request: %+v", reqID, info.FullMethod, req)
+
+	start := time.Now()
+	defer func() {
+		elapsed := time.Since(start)
+		if r := recover(); r != nil {
+			klog.Errorf("RequestID: %s, GRPC panic: Method: %s, Panic: %v, Elapsed: %v, Stack: %s",
+				reqID, info.FullMethod, r, elapsed, debug.Stack())
+			resp = nil
+			err = status.Error(codes.Internal, "internal server error")
+			return
+		}
+		if err != nil {
+			klog.Errorf("RequestID: %s, GRPC error: Method: %s, Error: %v, Elapsed: %v",
+				reqID, info.FullMethod, err, elapsed)
+		} else {
+			klog.Infof("RequestID: %s, GRPC success: %s, Elapsed: %v",
+				reqID, info.FullMethod, elapsed)
+		}
+	}()
+
+	return handler(ctx, req)
 }
 
 func (d *Driver) Run() error {
@@ -267,31 +383,8 @@ func (d *Driver) Run() error {
 		return err
 	}
 
-	logErr := func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
-		// Generate unique request ID for each gRPC request
-		reqID := generateRequestID()
-
-		// Add request start log
-		klog.Infof("RequestID: %s, GRPC call: %s, Request: %+v", reqID, info.FullMethod, req)
-
-		// Record request processing time
-		start := time.Now()
-		resp, err := handler(ctx, req)
-		elapsed := time.Since(start)
-
-		if err != nil {
-			klog.Errorf("RequestID: %s, GRPC error: Method: %s, Error: %v, Elapsed: %v",
-				reqID, info.FullMethod, err, elapsed)
-		} else {
-			klog.Infof("RequestID: %s, GRPC success: %s, Elapsed: %v",
-				reqID, info.FullMethod, elapsed)
-		}
-
-		return resp, err
-	}
-
 	opts := []grpc.ServerOption{
-		grpc.UnaryInterceptor(logErr),
+		grpc.UnaryInterceptor(logUnaryInterceptor),
 	}
 	d.srv = grpc.NewServer(opts...)
 

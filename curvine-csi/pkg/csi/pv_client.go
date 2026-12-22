@@ -30,7 +30,7 @@ import (
 
 // PVClient wraps Kubernetes client for PersistentVolume operations
 type PVClient struct {
-	clientset *kubernetes.Clientset
+	clientset kubernetes.Interface
 }
 
 // NewPVClient creates a new PV client

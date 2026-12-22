@@ -1,0 +1,285 @@
+// Copyright 2026 Curvine Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package csi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	csipb "github.com/container-storage-interface/spec/lib/go/csi"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
+)
+
+func TestNewDriverDefersNodeAndPVInitialization(t *testing.T) {
+	t.Setenv("MOUNT_MODE", mountModeEmbedded)
+	d := NewDriver("unix:///tmp/curvine-lifecycle-lazy.sock", "node-lazy")
+	if d.nodeServer != nil {
+		t.Fatal("NewDriver initialized node server eagerly")
+	}
+	if d.controllerService != nil {
+		t.Fatal("NewDriver initialized controller service eagerly")
+	}
+
+	var nodeCalls, pvCalls int
+	d.nodeFactory = func(nodeID string) (NodeServer, error) {
+		nodeCalls++
+		return &nodeService{nodeID: nodeID}, nil
+	}
+	d.pvClientFactory = func() (*PVClient, error) {
+		pvCalls++
+		return &PVClient{clientset: fake.NewSimpleClientset()}, nil
+	}
+
+	ctx := context.Background()
+	caps, err := d.ControllerGetCapabilities(ctx, &csipb.ControllerGetCapabilitiesRequest{})
+	if err != nil || caps == nil {
+		t.Fatalf("ControllerGetCapabilities = (%v, %v)", caps, err)
+	}
+	if nodeCalls != 0 || pvCalls != 0 {
+		t.Fatalf("controller RPC touched factories: node=%d pv=%d", nodeCalls, pvCalls)
+	}
+	if d.nodeServer != nil {
+		t.Fatal("controller RPC initialized node server")
+	}
+
+	info, err := d.NodeGetInfo(ctx, &csipb.NodeGetInfoRequest{})
+	if err != nil || info == nil || info.NodeId != "node-lazy" {
+		t.Fatalf("NodeGetInfo = (%+v, %v)", info, err)
+	}
+	if nodeCalls != 1 || pvCalls != 0 {
+		t.Fatalf("after NodeGetInfo factories: node=%d pv=%d", nodeCalls, pvCalls)
+	}
+	if _, err := d.NodeGetInfo(ctx, &csipb.NodeGetInfoRequest{}); err != nil {
+		t.Fatalf("second NodeGetInfo: %v", err)
+	}
+	if nodeCalls != 1 {
+		t.Fatalf("node factory calls = %d, want 1", nodeCalls)
+	}
+
+	_, err = d.DeleteVolume(ctx, &csipb.DeleteVolumeRequest{VolumeId: "opaque-volume"})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("DeleteVolume code = %v err=%v, want Unavailable", status.Code(err), err)
+	}
+	if pvCalls != 1 {
+		t.Fatalf("PV factory calls = %d, want 1", pvCalls)
+	}
+	if _, err := d.DeleteVolume(ctx, &csipb.DeleteVolumeRequest{VolumeId: "opaque-volume"}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("second DeleteVolume code = %v err=%v", status.Code(err), err)
+	}
+	if pvCalls != 1 {
+		t.Fatalf("PV client was not cached after success: calls=%d", pvCalls)
+	}
+}
+
+func TestNodeInitializationFailureIsRetryable(t *testing.T) {
+	t.Setenv("MOUNT_MODE", mountModeEmbedded)
+	d := NewDriver("unix:///tmp/curvine-lifecycle-retry.sock", "node-retry")
+	attempts := 0
+	fail := true
+	d.nodeFactory = func(nodeID string) (NodeServer, error) {
+		attempts++
+		if fail {
+			return nil, errors.New("kube api unavailable")
+		}
+		return &nodeService{nodeID: nodeID}, nil
+	}
+
+	_, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("NodeGetInfo code = %v err=%v, want Unavailable", status.Code(err), err)
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts)
+	}
+
+	fail = false
+	info, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{})
+	if err != nil || info == nil || info.NodeId != "node-retry" {
+		t.Fatalf("retry NodeGetInfo = (%+v, %v)", info, err)
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts after retry = %d, want 2", attempts)
+	}
+	if _, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{}); err != nil {
+		t.Fatalf("cached NodeGetInfo: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("successful init was not cached: attempts=%d", attempts)
+	}
+}
+
+func TestConcurrentNodeInitializationRunsOnce(t *testing.T) {
+	t.Setenv("MOUNT_MODE", mountModeEmbedded)
+	d := NewDriver("unix:///tmp/curvine-lifecycle-concurrent.sock", "node-concurrent")
+
+	var calls int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	d.nodeFactory = func(nodeID string) (NodeServer, error) {
+		atomic.AddInt32(&calls, 1)
+		startOnce.Do(func() { close(started) })
+		<-release
+		return &nodeService{nodeID: nodeID}, nil
+	}
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			info, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if info == nil || info.NodeId != "node-concurrent" {
+				errs <- fmt.Errorf("unexpected NodeGetInfo response: %+v", info)
+			}
+		}()
+	}
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("node factory was not invoked")
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent NodeGetInfo: %v", err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("node factory calls = %d, want 1", got)
+	}
+}
+
+func TestControllerPVClientIsLazyAndRetriesFailures(t *testing.T) {
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-lazy"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeSource: corev1.PersistentVolumeSource{
+				CSI: &corev1.CSIPersistentVolumeSource{
+					Driver:       DriverName,
+					VolumeHandle: "opaque-lazy",
+				},
+			},
+		},
+	}
+	attempts := 0
+	fail := true
+	ctrl := &controllerService{
+		pvClientInit: func() (*PVClient, error) {
+			attempts++
+			if fail {
+				return nil, errors.New("no kube config")
+			}
+			return &PVClient{clientset: fake.NewSimpleClientset(pv)}, nil
+		},
+	}
+	ctx := context.Background()
+
+	if _, err := ctrl.ControllerGetCapabilities(ctx, &csipb.ControllerGetCapabilitiesRequest{}); err != nil {
+		t.Fatalf("ControllerGetCapabilities: %v", err)
+	}
+	if attempts != 0 {
+		t.Fatalf("capabilities initialized PV client: attempts=%d", attempts)
+	}
+
+	_, err := ctrl.DeleteVolume(ctx, &csipb.DeleteVolumeRequest{VolumeId: "opaque-lazy"})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("DeleteVolume (PV init failure) code=%v err=%v", status.Code(err), err)
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts)
+	}
+	if ctrl.pvClient != nil {
+		t.Fatal("failed PV client initialization was cached")
+	}
+
+	fail = false
+	_, err = ctrl.DeleteVolume(ctx, &csipb.DeleteVolumeRequest{VolumeId: "opaque-lazy"})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("DeleteVolume (no master-addrs) code=%v err=%v", status.Code(err), err)
+	}
+	if attempts != 2 {
+		t.Fatalf("retry attempts = %d, want 2", attempts)
+	}
+	if ctrl.pvClient == nil {
+		t.Fatal("successful PV client initialization was not cached")
+	}
+	gotPV, err := ctrl.pvClient.GetPVByVolumeHandle(ctx, "opaque-lazy")
+	if err != nil || gotPV.Name != "pv-lazy" {
+		t.Fatalf("GetPVByVolumeHandle = (%+v, %v)", gotPV, err)
+	}
+	if _, err := ctrl.DeleteVolume(ctx, &csipb.DeleteVolumeRequest{VolumeId: "opaque-lazy"}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("third DeleteVolume code=%v err=%v", status.Code(err), err)
+	}
+	if attempts != 2 {
+		t.Fatalf("cached PV client reinitialized: attempts=%d", attempts)
+	}
+}
+
+func TestUnaryInterceptorRecoversPanic(t *testing.T) {
+	ctx := context.Background()
+	info := &grpc.UnaryServerInfo{FullMethod: "/curvine.test.Service/Boom"}
+
+	resp, err := logUnaryInterceptor(ctx, nil, info, func(context.Context, interface{}) (interface{}, error) {
+		panic("secret panic detail")
+	})
+	if resp != nil {
+		t.Fatalf("panic response = %+v, want nil", resp)
+	}
+	if status.Code(err) != codes.Internal {
+		t.Fatalf("panic code = %v err=%v, want Internal", status.Code(err), err)
+	}
+	if strings.Contains(err.Error(), "secret panic detail") {
+		t.Fatalf("interceptor leaked panic detail: %v", err)
+	}
+	if got := status.Convert(err).Message(); got != "internal server error" {
+		t.Fatalf("panic message = %q, want generic internal server error", got)
+	}
+
+	want := &csipb.NodeGetCapabilitiesResponse{}
+	resp, err = logUnaryInterceptor(ctx, nil, info, func(context.Context, interface{}) (interface{}, error) {
+		return want, nil
+	})
+	if err != nil || resp != want {
+		t.Fatalf("success passthrough = (%v, %v), want (%v, nil)", resp, err, want)
+	}
+
+	sentinel := status.Error(codes.InvalidArgument, "bad request")
+	resp, err = logUnaryInterceptor(ctx, nil, info, func(context.Context, interface{}) (interface{}, error) {
+		return nil, sentinel
+	})
+	if resp != nil || err != sentinel {
+		t.Fatalf("error passthrough = (%v, %v), want (nil, %v)", resp, err, sentinel)
+	}
+}
