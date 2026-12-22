@@ -46,7 +46,7 @@ func TestNewDriverDefersNodeAndPVInitialization(t *testing.T) {
 	}
 
 	var nodeCalls, pvCalls int
-	d.nodeFactory = func(nodeID string) (NodeServer, error) {
+	d.nodeFactory = func(_ context.Context, nodeID string) (NodeServer, error) {
 		nodeCalls++
 		return &nodeService{nodeID: nodeID}, nil
 	}
@@ -120,7 +120,7 @@ func TestNodeInitializationFailureIsRetryable(t *testing.T) {
 	d := NewDriver("unix:///tmp/curvine-lifecycle-retry.sock", "node-retry")
 	attempts := 0
 	fail := true
-	d.nodeFactory = func(nodeID string) (NodeServer, error) {
+	d.nodeFactory = func(_ context.Context, nodeID string) (NodeServer, error) {
 		attempts++
 		if fail {
 			return nil, errors.New("kube api unavailable")
@@ -160,7 +160,7 @@ func TestConcurrentNodeInitializationRunsOnce(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var startOnce sync.Once
-	d.nodeFactory = func(nodeID string) (NodeServer, error) {
+	d.nodeFactory = func(_ context.Context, nodeID string) (NodeServer, error) {
 		atomic.AddInt32(&calls, 1)
 		startOnce.Do(func() { close(started) })
 		<-release
@@ -198,6 +198,123 @@ func TestConcurrentNodeInitializationRunsOnce(t *testing.T) {
 		t.Fatalf("concurrent NodeGetInfo: %v", err)
 	}
 	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("node factory calls = %d, want 1", got)
+	}
+}
+
+func TestNodeInitializationUsesBoundedContext(t *testing.T) {
+	t.Setenv("MOUNT_MODE", mountModeEmbedded)
+	d := NewDriver("unix:///tmp/curvine-lifecycle-bounded-ctx.sock", "node-bounded-ctx")
+
+	var deadline time.Time
+	var hasDeadline bool
+	d.nodeFactory = func(ctx context.Context, nodeID string) (NodeServer, error) {
+		deadline, hasDeadline = ctx.Deadline()
+		return &nodeService{nodeID: nodeID}, nil
+	}
+
+	if _, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{}); err != nil {
+		t.Fatalf("NodeGetInfo: %v", err)
+	}
+	if !hasDeadline {
+		t.Fatal("node factory context has no deadline")
+	}
+	if remaining := time.Until(deadline); remaining <= 0 || remaining > defaultNodeInitTimeout {
+		t.Fatalf("node factory deadline remaining = %v, want within (0, %v]", remaining, defaultNodeInitTimeout)
+	}
+}
+
+func TestNodeInitializationTimeoutIsRetryable(t *testing.T) {
+	t.Setenv("MOUNT_MODE", mountModeEmbedded)
+	d := NewDriver("unix:///tmp/curvine-lifecycle-init-timeout.sock", "node-init-timeout")
+	d.nodeInitTimeout = 50 * time.Millisecond
+
+	var attempts atomic.Int32
+	release := make(chan struct{})
+	d.nodeFactory = func(ctx context.Context, nodeID string) (NodeServer, error) {
+		if attempts.Add(1) == 1 {
+			// Ignore ctx to simulate an API call that is slow to honour cancellation.
+			<-release
+			return &nodeService{nodeID: nodeID}, nil
+		}
+		return &nodeService{nodeID: nodeID}, nil
+	}
+
+	start := time.Now()
+	_, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("NodeGetInfo code = %v err=%v, want Unavailable", status.Code(err), err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("timed-out initialization took %v, want promptly after 50ms timeout", elapsed)
+	}
+	close(release)
+
+	info, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{})
+	if err != nil || info == nil || info.NodeId != "node-init-timeout" {
+		t.Fatalf("retry NodeGetInfo = (%+v, %v)", info, err)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("node factory calls = %d, want 2", got)
+	}
+}
+
+func TestNodeInitializationWaiterHonorsCallerContext(t *testing.T) {
+	t.Setenv("MOUNT_MODE", mountModeEmbedded)
+	d := NewDriver("unix:///tmp/curvine-lifecycle-waiter-cancel.sock", "node-waiter")
+	d.nodeInitTimeout = 5 * time.Second
+
+	var attempts atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	d.nodeFactory = func(ctx context.Context, nodeID string) (NodeServer, error) {
+		attempts.Add(1)
+		startOnce.Do(func() { close(started) })
+		<-release
+		return &nodeService{nodeID: nodeID}, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := d.NodeGetInfo(ctx, &csipb.NodeGetInfoRequest{})
+		firstDone <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("node factory was not invoked")
+	}
+	cancel()
+	select {
+	case err := <-firstDone:
+		if status.Code(err) != codes.Canceled {
+			t.Fatalf("cancelled NodeGetInfo code = %v err=%v, want Canceled", status.Code(err), err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled node RPC blocked behind initialization")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		info, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{})
+		if err == nil && (info == nil || info.NodeId != "node-waiter") {
+			err = fmt.Errorf("unexpected NodeGetInfo response: %+v", info)
+		}
+		secondDone <- err
+	}()
+	close(release)
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second NodeGetInfo: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second node RPC did not finish after initialization completed")
+	}
+	if got := attempts.Load(); got != 1 {
 		t.Fatalf("node factory calls = %d, want 1", got)
 	}
 }

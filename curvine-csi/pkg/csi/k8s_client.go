@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -57,6 +58,8 @@ func NewK8sClient(namespace, nodeName string) (*K8sClient, error) {
 		}
 	}
 
+	applyK8sRequestTimeout(config)
+
 	clientset, err := kubernetes.NewForConfig(config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create k8s clientset: %v", err)
@@ -73,6 +76,12 @@ func NewK8sClient(namespace, nodeName string) (*K8sClient, error) {
 
 	klog.Infof("Initialized K8s client: namespace=%s, nodeName=%s, secretName=%s", namespace, nodeName, secretName)
 	return client, nil
+}
+
+func applyK8sRequestTimeout(config *rest.Config) {
+	if config.Timeout == 0 {
+		config.Timeout = defaultK8sRequestTimeout
+	}
 }
 
 // GetSecret retrieves the mount state Secret
@@ -141,7 +150,10 @@ func (c *K8sClient) GetSecretData(ctx context.Context, key string) (string, erro
 	return "", fmt.Errorf("key %s not found in secret", key)
 }
 
-const maxSecretUpdateAttempts = 5
+const (
+	defaultK8sRequestTimeout = 30 * time.Second
+	maxSecretUpdateAttempts  = 5
+)
 
 // SecretDataMutator computes the next value of one Secret key from the latest
 // value observed on each read-modify-write attempt. exists reports whether the

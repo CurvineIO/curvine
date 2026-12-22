@@ -39,7 +39,7 @@ type nodeServiceStandalone struct {
 var _ csi.NodeServer = &nodeServiceStandalone{}
 
 // newNodeServiceStandalone creates a new nodeServiceStandalone
-func newNodeServiceStandalone(nodeID string) (*nodeServiceStandalone, error) {
+func newNodeServiceStandalone(ctx context.Context, nodeID string) (*nodeServiceStandalone, error) {
 	// Initialize Kubernetes client
 	kubernetesNamespace := os.Getenv("KUBERNETES_NAMESPACE")
 	if kubernetesNamespace == "" {
@@ -66,10 +66,12 @@ func newNodeServiceStandalone(nodeID string) (*nodeServiceStandalone, error) {
 	// and fallback to StandaloneImage default if detection fails
 	standaloneManager := NewStandaloneManager(k8sClient.clientset, kubernetesNamespace, nodeID, standaloneImage, standaloneServiceAccount)
 
-	// Recover state from ConfigMap
-	ctx := context.Background()
+	// Recover state from ConfigMap using the bounded startup context.
 	if err := standaloneManager.RecoverState(ctx); err != nil {
 		return nil, fmt.Errorf("failed to recover Standalone state: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	// Create node service
@@ -81,7 +83,11 @@ func newNodeServiceStandalone(nodeID string) (*nodeServiceStandalone, error) {
 	}
 
 	// Start PV watcher for automatic cleanup
-	if err := nodeService.startPVWatcher(); err != nil {
+	if err := nodeService.startPVWatcher(ctx); err != nil {
+		if ctx.Err() != nil {
+			nodeService.Stop()
+			return nil, fmt.Errorf("failed to start PV watcher: %w", err)
+		}
 		klog.Warningf("Failed to start PV watcher: %v (cleanup may be delayed)", err)
 	}
 
@@ -455,7 +461,7 @@ func (n *nodeServiceStandalone) NodeGetInfo(ctx context.Context, request *csi.No
 }
 
 // startPVWatcher starts watching PV deletion events for automatic cleanup
-func (n *nodeServiceStandalone) startPVWatcher() error {
+func (n *nodeServiceStandalone) startPVWatcher(ctx context.Context) error {
 	klog.Info("Starting PV watcher for Standalone pod cleanup")
 
 	// Create informer factory with field selector to only watch PVs on this node
@@ -496,8 +502,20 @@ func (n *nodeServiceStandalone) startPVWatcher() error {
 	// Start informer
 	go n.pvInformer.Run(n.stopCh)
 
-	// Wait for cache sync
-	if !cache.WaitForCacheSync(n.stopCh, n.pvInformer.HasSynced) {
+	// Wait for cache sync, but stop waiting when startup is cancelled or the
+	// service is stopped so an unreachable API server cannot hang init.
+	syncStop := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-n.stopCh:
+		}
+		close(syncStop)
+	}()
+	if !cache.WaitForCacheSync(syncStop, n.pvInformer.HasSynced) {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("failed to sync PV informer cache: %w", err)
+		}
 		return fmt.Errorf("failed to sync PV informer cache")
 	}
 

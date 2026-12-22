@@ -557,7 +557,7 @@ func (n *nodeService) stageVolumeLocked(ctx context.Context, requestID, volumeID
 	return token, nil
 }
 
-func newNodeService(nodeID string) (*nodeService, error) {
+func newNodeService(ctx context.Context, nodeID string) (*nodeService, error) {
 	// Initialize Kubernetes client
 	kubernetesNamespace := os.Getenv("KUBERNETES_NAMESPACE")
 	if kubernetesNamespace == "" {
@@ -569,7 +569,7 @@ func newNodeService(nodeID string) (*nodeService, error) {
 	}
 
 	// Initialize mount state
-	mountState, err := NewMountState(k8sClient)
+	mountState, err := newMountStateWithContext(ctx, k8sClient)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create mount state: %v", err)
 	}

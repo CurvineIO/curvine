@@ -41,6 +41,8 @@ const (
 	mountModeStandalone = "standalone"
 	mountModeEmbedded   = "embedded"
 	mountModeNone       = "none"
+
+	defaultNodeInitTimeout = 30 * time.Second
 )
 
 // NodeServer interface for node service implementations
@@ -89,6 +91,12 @@ func (controllerOnlyNodeServer) NodeGetInfo(context.Context, *csi.NodeGetInfoReq
 	return nil, errNodeServiceDisabled()
 }
 
+type nodeInitCall struct {
+	done   chan struct{}
+	server NodeServer
+	err    error
+}
+
 type Driver struct {
 	*controllerService
 	nodeServer NodeServer
@@ -98,8 +106,10 @@ type Driver struct {
 	nodeID    string
 	mountMode string
 
-	nodeMu      sync.Mutex
-	nodeFactory func(string) (NodeServer, error)
+	nodeMu          sync.Mutex
+	nodeInit        *nodeInitCall
+	nodeInitTimeout time.Duration
+	nodeFactory     func(context.Context, string) (NodeServer, error)
 
 	controllerMu    sync.Mutex
 	pvClientFactory func() (*PVClient, error)
@@ -146,11 +156,16 @@ func NewDriver(endpoint string, nodeID string) *Driver {
 
 // getNodeServer returns the node service, creating it once on first use.
 // Configuration errors are non-retryable; initialization failures are retryable.
-func (d *Driver) getNodeServer() (NodeServer, error) {
+func (d *Driver) getNodeServer(ctx context.Context) (NodeServer, error) {
 	d.nodeMu.Lock()
-	defer d.nodeMu.Unlock()
 	if d.nodeServer != nil {
-		return d.nodeServer, nil
+		server := d.nodeServer
+		d.nodeMu.Unlock()
+		return server, nil
+	}
+	if call := d.nodeInit; call != nil {
+		d.nodeMu.Unlock()
+		return waitNodeInit(ctx, call)
 	}
 
 	mode := d.mountMode
@@ -161,41 +176,109 @@ func (d *Driver) getNodeServer() (NodeServer, error) {
 	switch mode {
 	case mountModeStandalone:
 		if factory == nil {
-			factory = func(nodeID string) (NodeServer, error) {
+			factory = func(ctx context.Context, nodeID string) (NodeServer, error) {
 				klog.Infof(
 					"Resolved STANDALONE_HOST_MOUNT_BASE_DIR=%s; it must exist on the host at the same path inside this container, with the kubelet-root hostPath and Bidirectional propagation",
 					ResolveStandaloneHostMountBaseDir(),
 				)
-				return newNodeServiceStandalone(nodeID)
+				return newNodeServiceStandalone(ctx, nodeID)
 			}
 		}
 	case mountModeEmbedded:
 		if factory == nil {
-			factory = func(nodeID string) (NodeServer, error) {
+			factory = func(ctx context.Context, nodeID string) (NodeServer, error) {
 				klog.Infof(
 					"Resolved FUSE_STAGING_BASE_DIR=%s; it must be visible inside this container with the kubelet-root hostPath and Bidirectional propagation",
 					ResolveFuseStagingBaseDir(),
 				)
-				return newNodeService(nodeID)
+				return newNodeService(ctx, nodeID)
 			}
 		}
 	case mountModeNone:
 		d.nodeServer = controllerOnlyNodeServer{}
-		return d.nodeServer, nil
+		server := d.nodeServer
+		d.nodeMu.Unlock()
+		return server, nil
 	default:
+		d.nodeMu.Unlock()
 		return nil, status.Errorf(codes.FailedPrecondition,
 			"invalid MOUNT_MODE: %s (expected: embedded, standalone, or none)", mode)
 	}
 
-	nodeServer, err := factory(d.nodeID)
-	if err != nil {
-		return nil, status.Errorf(codes.Unavailable, "failed to initialize node service: %v", err)
+	call := &nodeInitCall{done: make(chan struct{})}
+	d.nodeInit = call
+	d.nodeMu.Unlock()
+	go d.runNodeInit(ctx, call, factory)
+	return waitNodeInit(ctx, call)
+}
+
+func (d *Driver) runNodeInit(baseCtx context.Context, call *nodeInitCall, factory func(context.Context, string) (NodeServer, error)) {
+	timeout := d.nodeInitTimeout
+	if timeout <= 0 {
+		timeout = defaultNodeInitTimeout
 	}
-	if nodeServer == nil {
-		return nil, status.Error(codes.Unavailable, "failed to initialize node service: nil server")
+	initCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), timeout)
+	defer cancel()
+
+	type initResult struct {
+		server   NodeServer
+		err      error
+		panicErr error
 	}
-	d.nodeServer = nodeServer
-	return nodeServer, nil
+	resultCh := make(chan initResult, 1)
+	go func() {
+		var res initResult
+		defer func() {
+			if r := recover(); r != nil {
+				klog.Errorf("Panic initializing node service: %v, Stack: %s", r, debug.Stack())
+				res = initResult{panicErr: status.Error(codes.Internal, "panic initializing node service")}
+			}
+			resultCh <- res
+		}()
+		res.server, res.err = factory(initCtx, d.nodeID)
+	}()
+
+	var server NodeServer
+	var err error
+	select {
+	case res := <-resultCh:
+		switch {
+		case res.panicErr != nil:
+			err = res.panicErr
+		case res.err != nil:
+			err = status.Errorf(codes.Unavailable, "failed to initialize node service: %v", res.err)
+		case res.server == nil:
+			err = status.Error(codes.Unavailable, "failed to initialize node service: nil server")
+		default:
+			server = res.server
+		}
+	case <-initCtx.Done():
+		err = status.Errorf(codes.Unavailable, "failed to initialize node service: %v", initCtx.Err())
+	}
+
+	d.nodeMu.Lock()
+	if err == nil {
+		d.nodeServer = server
+	}
+	if d.nodeInit == call {
+		d.nodeInit = nil
+	}
+	d.nodeMu.Unlock()
+	call.server = server
+	call.err = err
+	close(call.done)
+}
+
+func waitNodeInit(ctx context.Context, call *nodeInitCall) (NodeServer, error) {
+	select {
+	case <-call.done:
+		if call.err != nil {
+			return nil, call.err
+		}
+		return call.server, nil
+	case <-ctx.Done():
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
 }
 
 func (d *Driver) getControllerService() *controllerService {
@@ -209,7 +292,7 @@ func (d *Driver) getControllerService() *controllerService {
 
 // NodeStageVolume is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRequest) (*csi.NodeStageVolumeResponse, error) {
-	node, err := d.getNodeServer()
+	node, err := d.getNodeServer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +301,7 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 
 // NodeUnstageVolume is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolumeRequest) (*csi.NodeUnstageVolumeResponse, error) {
-	node, err := d.getNodeServer()
+	node, err := d.getNodeServer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +310,7 @@ func (d *Driver) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstageVolu
 
 // NodePublishVolume is a proxy method that delegates to the nodeServer
 func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
-	node, err := d.getNodeServer()
+	node, err := d.getNodeServer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +319,7 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 
 // NodeUnpublishVolume is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublishVolumeRequest) (*csi.NodeUnpublishVolumeResponse, error) {
-	node, err := d.getNodeServer()
+	node, err := d.getNodeServer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +328,7 @@ func (d *Driver) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpublish
 
 // NodeGetVolumeStats is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error) {
-	node, err := d.getNodeServer()
+	node, err := d.getNodeServer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +337,7 @@ func (d *Driver) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVolumeS
 
 // NodeExpandVolume is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVolumeRequest) (*csi.NodeExpandVolumeResponse, error) {
-	node, err := d.getNodeServer()
+	node, err := d.getNodeServer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +346,7 @@ func (d *Driver) NodeExpandVolume(ctx context.Context, req *csi.NodeExpandVolume
 
 // NodeGetCapabilities is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeGetCapabilities(ctx context.Context, req *csi.NodeGetCapabilitiesRequest) (*csi.NodeGetCapabilitiesResponse, error) {
-	node, err := d.getNodeServer()
+	node, err := d.getNodeServer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +355,7 @@ func (d *Driver) NodeGetCapabilities(ctx context.Context, req *csi.NodeGetCapabi
 
 // NodeGetInfo is a proxy method that delegates to the nodeServer
 func (d *Driver) NodeGetInfo(ctx context.Context, req *csi.NodeGetInfoRequest) (*csi.NodeGetInfoResponse, error) {
-	node, err := d.getNodeServer()
+	node, err := d.getNodeServer(ctx)
 	if err != nil {
 		return nil, err
 	}
