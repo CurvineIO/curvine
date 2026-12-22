@@ -21,9 +21,9 @@ use curvine_fs_api::Path;
 use curvine_model::{cv_sub_path, join_mount_sub_path, MountInfo, MountOptions};
 use log::{info, warn};
 use rand::Rng;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Into;
-use std::ops::{Deref, DerefMut};
+use std::ops::{Bound, Deref, DerefMut};
 use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
 #[derive(Clone)]
@@ -31,6 +31,115 @@ pub struct MountTableInner {
     ufs2mountid: HashMap<String, u32>,
     mountid2entry: HashMap<u32, MountInfo>,
     mountpath2id: HashMap<String, u32>,
+    bind_view_paths: HashSet<String>,
+    bind_view_source_roots: BTreeSet<String>,
+    bind_view_missing_source: Option<(String, u32)>,
+    mount_child_parents: HashSet<String>,
+}
+
+impl MountTableInner {
+    fn is_plain_cv_path(path: &str) -> bool {
+        path.starts_with('/')
+            && !path.contains("//")
+            && (path == Path::SEPARATOR || !path.ends_with(Path::SEPARATOR))
+    }
+
+    /// True when `path` or one of its CV ancestors is in `roots`.
+    /// `path` must be a plain CV path.
+    fn has_ancestor_in(path: &str, roots: &HashSet<String>) -> bool {
+        let mut current = path;
+        loop {
+            if roots.contains(current) {
+                return true;
+            }
+            if current == Path::SEPARATOR {
+                return false;
+            }
+            current = match current.rfind(Path::SEPARATOR) {
+                Some(0) => Path::SEPARATOR,
+                Some(idx) => &current[..idx],
+                None => return false,
+            };
+        }
+    }
+
+    /// True when `path` is a CV path under (or equal to) a bind view root.
+    /// Non-plain paths are treated conservatively; callers that parsed the path
+    /// already can rely on the component-aware logic below.
+    fn path_hits_bind_view(&self, path: &str) -> bool {
+        if !Self::is_plain_cv_path(path) {
+            return true;
+        }
+        if self.bind_view_paths.is_empty() {
+            return false;
+        }
+        Self::has_ancestor_in(path, &self.bind_view_paths)
+    }
+
+    /// True when `path` is an ancestor of (or equal to) a bind view source
+    /// root. An exact hit covers the source root itself; `/` is an ancestor of
+    /// every absolute root. Otherwise every root below `path` starts with
+    /// `path` plus a separator, and those roots form one contiguous range, so
+    /// seeking from that prefix and checking the first candidate ignores
+    /// siblings such as `/data/ds-old` or `/data/ds-00000` in O(log views).
+    fn path_may_touch_bind_source(&self, path: &str) -> bool {
+        if !Self::is_plain_cv_path(path) {
+            return true;
+        }
+        if self.bind_view_source_roots.is_empty() {
+            return false;
+        }
+        if self.bind_view_source_roots.contains(path) {
+            return true;
+        }
+        if path == Path::SEPARATOR {
+            return true;
+        }
+        let descendant_prefix = format!("{path}{}", Path::SEPARATOR);
+        self.bind_view_source_roots
+            .range::<str, _>((
+                Bound::Included(descendant_prefix.as_str()),
+                Bound::Unbounded,
+            ))
+            .next()
+            .is_some_and(|root| root.starts_with(&descendant_prefix))
+    }
+
+    fn refresh_path_indexes(&mut self) {
+        self.bind_view_paths.clear();
+        self.bind_view_source_roots.clear();
+        self.bind_view_missing_source = None;
+        self.mount_child_parents.clear();
+        for entry in self.mountid2entry.values() {
+            if let Some((parent, name)) = entry.cv_path.rsplit_once(Path::SEPARATOR) {
+                if !name.is_empty() {
+                    self.mount_child_parents.insert(parent.to_string());
+                }
+            }
+            let Some(source_id) = entry.bind_of else {
+                continue;
+            };
+            self.bind_view_paths.insert(entry.cv_path.clone());
+            let Some(sub_path) = entry
+                .bind_sub_path
+                .as_deref()
+                .filter(|sub_path| !sub_path.is_empty())
+            else {
+                continue;
+            };
+            match self.mountid2entry.get(&source_id) {
+                Some(source) => {
+                    self.bind_view_source_roots
+                        .insert(join_mount_sub_path(&source.cv_path, sub_path));
+                }
+                None => {
+                    if self.bind_view_missing_source.is_none() {
+                        self.bind_view_missing_source = Some((entry.cv_path.clone(), source_id));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A CV path that resolves through a bind view.
@@ -62,6 +171,15 @@ pub struct MountTable {
 struct MountTableWriteGuard<'a> {
     inner: RwLockWriteGuard<'a, MountTableInner>,
     snapshot: &'a ArcSwap<MountTableInner>,
+    refresh_indexes: bool,
+}
+
+impl MountTableWriteGuard<'_> {
+    /// Keep the derived path indexes: the write does not change any mount path
+    /// or binding, so they still match `mountid2entry`.
+    fn keep_path_indexes(&mut self) {
+        self.refresh_indexes = false;
+    }
 }
 
 impl Deref for MountTableWriteGuard<'_> {
@@ -82,6 +200,9 @@ impl Drop for MountTableWriteGuard<'_> {
     fn drop(&mut self) {
         // Publish only after the write guard is released logically: the guard
         // is still held here, so no writer can interleave before the store.
+        if self.refresh_indexes {
+            self.inner.refresh_path_indexes();
+        }
         self.snapshot.store(Arc::new(self.inner.clone()));
     }
 }
@@ -92,6 +213,10 @@ impl MountTable {
             ufs2mountid: HashMap::new(),
             mountid2entry: HashMap::new(),
             mountpath2id: HashMap::new(),
+            bind_view_paths: HashSet::new(),
+            bind_view_source_roots: BTreeSet::new(),
+            bind_view_missing_source: None,
+            mount_child_parents: HashSet::new(),
         };
         MountTable {
             snapshot: ArcSwap::from_pointee(initial.clone()),
@@ -105,6 +230,7 @@ impl MountTable {
             Ok(inner) => Ok(MountTableWriteGuard {
                 inner,
                 snapshot: &self.snapshot,
+                refresh_indexes: true,
             }),
             Err(e) => err_box!("mount table write lock poisoned: {}", e),
         }
@@ -139,6 +265,10 @@ impl MountTable {
             ufs2mountid: HashMap::new(),
             mountid2entry: HashMap::new(),
             mountpath2id: HashMap::new(),
+            bind_view_paths: HashSet::new(),
+            bind_view_source_roots: BTreeSet::new(),
+            bind_view_missing_source: None,
+            mount_child_parents: HashSet::new(),
         };
 
         // Regular mounts first: a view may reference a source that appears
@@ -226,6 +356,18 @@ impl MountTable {
     pub fn exists(&self, ufs_path: &str) -> FsResult<bool> {
         let inner = self.snapshot.load();
         Ok(Self::exists_locked(&inner, ufs_path))
+    }
+
+    /// True when `path` is under (or equal to) a bind view root. Unrelated
+    /// paths keep the bind-free path even while views exist elsewhere.
+    pub fn path_is_under_bind_view(&self, path: &str) -> bool {
+        self.snapshot.load().path_hits_bind_view(path)
+    }
+
+    /// True when a mount root appears directly under `parent` in the mount
+    /// table, so listing that directory may need to merge mount-root entries.
+    pub fn has_mount_children(&self, parent: &str) -> bool {
+        self.snapshot.load().mount_child_parents.contains(parent)
     }
 
     /// Put `old` back into every index an update replaced it in.
@@ -475,6 +617,9 @@ impl MountTable {
         if old.bind_of != info.bind_of || old.bind_sub_path != info.bind_sub_path {
             return err_box!("cannot change bind source");
         }
+        // Only non-indexed fields (options, properties, access mode) can change
+        // from here, so skip the full index rebuild on drop.
+        inner.keep_path_indexes();
 
         // A view never owns the UFS index entry (its ufs_path is the resolved
         // source subdirectory); only a regular mount owns one.
@@ -684,6 +829,16 @@ impl MountTable {
     /// match a view source of `/data/ds`.
     pub fn bind_view_source_ancestor(&self, path: &str) -> FsResult<Option<String>> {
         let inner = self.snapshot.load();
+        if let Some((view_path, source_id)) = &inner.bind_view_missing_source {
+            return err_box!(
+                "bind view {} references missing source mount {}",
+                view_path,
+                source_id
+            );
+        }
+        if !inner.path_may_touch_bind_source(path) {
+            return Ok(None);
+        }
         for entry in inner.mountid2entry.values() {
             let Some(source_id) = entry.bind_of else {
                 continue;
@@ -717,6 +872,9 @@ impl MountTable {
             return Ok(None);
         }
         let inner = self.snapshot.load();
+        if !inner.path_hits_bind_view(path.path()) {
+            return Ok(None);
+        }
         for mnt in path.get_possible_mounts().into_iter().rev() {
             let Some(&id) = inner.mountpath2id.get(&mnt) else {
                 continue;

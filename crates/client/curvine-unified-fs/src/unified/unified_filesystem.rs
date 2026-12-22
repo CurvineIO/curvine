@@ -353,6 +353,20 @@ impl UnifiedFileSystem {
         self.cv.master_handshake()
     }
 
+    /// Record the local mount path this client session serves.
+    ///
+    /// Only the FUSE mount point has one; every client heartbeat then reports it
+    /// so the master can attribute the session to a mount (#2930). SDK and CLI
+    /// sessions never call it and keep reporting no mount point.
+    pub fn set_session_mount_point(&self, mount_point: impl Into<String>) {
+        self.cv.set_session_mount_point(mount_point);
+    }
+
+    /// Local mount path reported on the client heartbeat, if any.
+    pub fn session_mount_point(&self) -> Option<String> {
+        self.cv.session_mount_point()
+    }
+
     pub async fn get_filesystem_info_bytes(&self) -> FsResult<BytesMut> {
         let fut = async { self.cv.get_filesystem_info_bytes().await };
         self.track("GetFilesystemInfo", "", "", fut).await

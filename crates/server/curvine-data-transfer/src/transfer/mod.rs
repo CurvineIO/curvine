@@ -76,7 +76,9 @@ mod planner_test;
 mod planner_walk_test;
 
 mod service;
-pub use self::service::{progress_to_proto, task_summary_to_proto, TransferService};
+pub use self::service::{
+    progress_to_proto, task_summary_to_proto, TransferService, TransferTaskFilter,
+};
 
 #[cfg(test)]
 #[path = "tests/service_test.rs"]

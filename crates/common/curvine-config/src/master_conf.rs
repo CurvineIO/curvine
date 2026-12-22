@@ -47,7 +47,7 @@ pub struct MasterConf {
     pub min_replication: u16,
     pub max_replication: u16,
 
-    /// Maximum path length in bytes for namespace writes.
+    /// Maximum accepted path length in bytes (inclusive) for namespace writes.
     pub max_path_len: usize,
     /// Maximum number of nonempty path components for namespace writes.
     pub max_path_depth: usize,
@@ -163,6 +163,14 @@ pub struct MasterConf {
     // with that identity. Turn it on deliberately in deployments that treat the master RPC as
     // admin-only.
     pub s3_allow_env_credentials: bool,
+
+    // Whether a COSN UFS mount may use `cosn.credentials.type = auto`, i.e.
+    // read all COS configuration from the worker's classpath `core-site.xml`
+    // instead of carrying it on the mount. Off by default: like S3 env
+    // credentials, this lets a mount borrow the node's own cloud identity, and
+    // the mount RPC is not authenticated. Turn it on only where the master RPC
+    // is restricted to trusted operators.
+    pub cosn_allow_env_credentials: bool,
 
     // Whether the master's Web port may serve the mutating web routes
     // (POST /api/mounts, DELETE /api/mounts/:mount_id, POST /api/fs/free).
@@ -495,7 +503,7 @@ impl Default for MasterConf {
             max_block_size: 100 * 1024 * 1024 * 1024,
             min_replication: 1,
             max_replication: 100,
-            max_path_len: 8000,
+            max_path_len: 4095,
             max_path_depth: 1000,
 
             retry_cache_enable: true,
@@ -525,6 +533,8 @@ impl Default for MasterConf {
             audit_log: Default::default(),
 
             s3_allow_env_credentials: false,
+
+            cosn_allow_env_credentials: false,
 
             web_write_enabled: false,
 
