@@ -264,6 +264,19 @@ impl NodeState {
         self.do_lookup(parent, name, status)
     }
 
+    /// Materialize a dcache entry from a status whose `status.id` has already
+    /// been re-stamped with a local FUSE ino, recording `master_id` atomically
+    /// under the same dcache write lock (#2737).
+    pub fn lookup_status_with_master_id(
+        &self,
+        parent: u64,
+        name: &str,
+        status: &FileStatus,
+        master_id: Option<i64>,
+    ) -> FuseResult<fuse_attr> {
+        self.do_lookup_inner(parent, name, status, false, false, master_id)
+    }
+
     pub fn do_lookup(&self, parent: u64, name: &str, status: &FileStatus) -> FuseResult<fuse_attr> {
         self.do_lookup_recorded(parent, name, status, false, false)
     }
@@ -276,6 +289,18 @@ impl NodeState {
         is_real_lookup: bool,
         metrics_enabled: bool,
     ) -> FuseResult<fuse_attr> {
+        self.do_lookup_inner(parent, name, status, is_real_lookup, metrics_enabled, None)
+    }
+
+    fn do_lookup_inner(
+        &self,
+        parent: u64,
+        name: &str,
+        status: &FileStatus,
+        is_real_lookup: bool,
+        metrics_enabled: bool,
+        master_id: Option<i64>,
+    ) -> FuseResult<fuse_attr> {
         let record = is_real_lookup && metrics_enabled;
 
         let caller_status = status.clone();
@@ -283,7 +308,7 @@ impl NodeState {
         let cache_hit = record && dir.get_inode(parent, Some(name)).is_some();
         let before = dir.inode_lens();
         let status = dir
-            .lookup(parent, name, caller_status, true)?
+            .lookup_with_master_id(parent, name, caller_status, true, master_id)?
             .status
             .clone();
         let after = dir.inode_lens();
@@ -1457,22 +1482,15 @@ impl NodeState {
             writer.complete(None).await?;
 
             let child_ino = self.next_ino(&status)?;
+            let backend_id = writer.status().id;
             status.id = child_ino as i64;
-            let _ = self.lookup_status(ino, name, &status)?;
-            // The lookup status was re-stamped with the FUSE ino, so an inode
-            // first materialized there would record the ino as its master id;
-            // the writer still carries the true backend id (#2692).
-            self.set_master_id(child_ino, writer.status().id);
+            let _ = self.lookup_status_with_master_id(ino, name, &status, Some(backend_id))?;
             return self.new_handle(Some(child_ino), &path, flags, opts).await;
         } else {
             self.new_handle(None, &path, flags, opts).await?
         };
-        self.lookup_status(ino, name, &handle.status())?;
-        // Same recording as the read_only branch: `handle.status()` is
-        // re-stamped with the FUSE ino, the handle's writer is not (#2692).
-        if let Some(backend_status) = handle.writer_status() {
-            self.set_master_id(handle.ino(), backend_status.id);
-        }
+        let backend_id = handle.writer_status().map(|s| s.id);
+        self.lookup_status_with_master_id(ino, name, &handle.status(), backend_id)?;
         Ok(handle)
     }
 
@@ -2910,8 +2928,28 @@ mod test {
             };
             assert_eq!(child_ino, synthetic);
 
-            // The re-stamped snapshot records the ino, so the restore verify
-            // would mismatch the reopened backend and drop the mount.
+            // Feeding a synthetic-ino-restamped status into plain `lookup` must
+            // NOT record the synthetic FUSE ino as `master_id` (#2737).
+            assert_eq!(
+                state.master_id(child_ino),
+                None,
+                "synthetic FUSE ino must never be recorded as master_id"
+            );
+            state.set_master_id(child_ino, synthetic as i64);
+            assert_eq!(
+                state.master_id(child_ino),
+                None,
+                "set_master_id must reject synthetic FUSE inos"
+            );
+
+            // `lookup_status_with_master_id` records the authoritative backend id
+            // atomically alongside the re-stamped snapshot.
+            let restamped = FileStatus::with_name(synthetic as i64, "l2".to_string(), false);
+            state
+                .lookup_status_with_master_id(FUSE_ROOT_ID, "l2", &restamped, Some(42))
+                .unwrap();
+            assert_eq!(state.master_id(child_ino), Some(42));
+
             let mut snapshot = FileStatus::with_name(42, "l2".to_string(), false);
             snapshot.path = "/l2".to_string();
             let resolved = Path::from_str("/l2").unwrap();
@@ -2920,19 +2958,17 @@ mod test {
             assert!(
                 state
                     .verify_restore_file_identity(child_ino, &resolved, &snapshot, &reopened)
-                    .is_err(),
-                "a synthetic ino recorded as master id must fail the verify"
-            );
-
-            // fs_create records the true backend id from the status it just
-            // opened (DirTree::set_master_id), which the verify accepts.
-            state.set_master_id(child_ino, 42);
-            assert_eq!(state.master_id(child_ino), Some(42));
-            assert!(
-                state
-                    .verify_restore_file_identity(child_ino, &resolved, &snapshot, &reopened)
                     .is_ok(),
                 "the true master id recorded by create must verify"
+            );
+
+            let mut wrong_file = FileStatus::with_name(99, "l2".to_string(), false);
+            wrong_file.path = "/l2".to_string();
+            assert!(
+                state
+                    .verify_restore_file_identity(child_ino, &resolved, &snapshot, &wrong_file)
+                    .is_err(),
+                "a mismatched backend id must fail the restore identity check"
             );
 
             // Recording is a no-op for an unknown ino and ignores id-less

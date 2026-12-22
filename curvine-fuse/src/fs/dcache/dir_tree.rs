@@ -40,6 +40,13 @@ pub struct UnlinkRollback {
     pub repointed: bool,
 }
 
+/// First FUSE ino allocated by `DirTree::id_creator` for entries that cannot
+/// reuse their backend id (id-less UFS entries or hardlink/create collisions).
+///
+/// Well above the 40-bit master `InodeId` space (`(1 << 40) - 1`), so any id
+/// at or above this boundary is a local FUSE ino and never a master file id.
+pub(crate) const SYNTHETIC_INO_START: u64 = (i64::MAX / 2) as u64;
+
 pub struct DirTree {
     inodes: FastHashMap<u64, Inode>,
     id_creator: AtomicCounter,
@@ -52,7 +59,7 @@ impl DirTree {
         let cache_ttl = conf.node_cache_ttl.as_millis() as u64;
         let mut tree = Self {
             inodes: FastHashMap::default(),
-            id_creator: AtomicCounter::new((i64::MAX / 2) as u64),
+            id_creator: AtomicCounter::new(SYNTHETIC_INO_START),
             conf,
             cache_ttl,
         };
@@ -208,6 +215,21 @@ impl DirTree {
         status: FileStatus,
         bump_kref: bool,
     ) -> FuseResult<&mut Inode> {
+        self.lookup_with_master_id(parent, name, status, bump_kref, None)
+    }
+
+    /// Like [`lookup`], but also records an explicit authoritative `master_id`
+    /// under the same dcache mutation when the caller's `status.id` has already
+    /// been re-stamped with a local FUSE ino (e.g. `NodeState::fs_create`,
+    /// #2737).
+    pub fn lookup_with_master_id(
+        &mut self,
+        parent: u64,
+        name: &str,
+        status: FileStatus,
+        bump_kref: bool,
+        master_id: Option<i64>,
+    ) -> FuseResult<&mut Inode> {
         Self::validate_backend_id(status.id)?;
         // Resolve the parent directory before any mutation. `lookup` bumps `n_lookup` for the
         // child, and callers that batch lookups (READDIRPLUS) bail out on the first error: a
@@ -281,7 +303,11 @@ impl DirTree {
         let dir = self.get_dir_mut_check(parent)?;
         dir.add_child(name.to_owned(), ino);
 
-        self.get_inode_mut_check(ino, None)
+        let inode = self.get_inode_mut_check(ino, None)?;
+        if let Some(id) = master_id.and_then(Inode::valid_master_id) {
+            inode.master_id = Some(id);
+        }
+        Ok(inode)
     }
 
     /// Point `ino`'s canonical `(parent, name)` at another surviving dentry.
@@ -767,9 +793,9 @@ impl DirTree {
     /// the backend status it just opened, which is authoritative for that
     /// path.
     pub fn set_master_id(&mut self, ino: u64, master_id: i64) {
-        if master_id <= 0 {
+        let Some(master_id) = Inode::valid_master_id(master_id) else {
             return;
-        }
+        };
         if let Some(inode) = self.inodes.get_mut(&ino) {
             inode.master_id = Some(master_id);
         }

@@ -12,6 +12,7 @@
 //  See the License for the specific language governing permissions and
 //  limitations under the License.
 
+use crate::fs::dcache::dir_tree::SYNTHETIC_INO_START;
 use crate::fs::dcache::{DirEntry, Lifecycle};
 use crate::raw::fuse_abi::fuse_attr;
 use crate::{err_fuse, FuseResult, FuseUtils, FUSE_PATH_SEPARATOR, FUSE_ROOT_ID};
@@ -169,7 +170,7 @@ impl Inode {
         };
 
         // Capture the master-side id before overwriting with the FUSE ino.
-        let master_id = status.id;
+        let master_id = Self::valid_master_id(status.id);
         status.id = ino as i64;
         Inode {
             ino,
@@ -182,17 +183,29 @@ impl Inode {
             ref_ctr: 1,
             last_access: LocalTime::mills(),
             dir,
-            master_id: (master_id > 0).then_some(master_id),
+            master_id,
             ..Default::default()
         }
+    }
+
+    /// Returns `Some(id)` when `id` is a real master-assigned file id.
+    ///
+    /// Synthetic FUSE inos start at `SYNTHETIC_INO_START`, well above the
+    /// 40-bit master `InodeId` range. Rejecting them here prevents callers
+    /// that pass a FUSE-ino-restamped `FileStatus` (such as `keep_cache` or
+    /// `fs_create`) from recording a synthetic FUSE ino as `master_id` (#2737).
+    pub(crate) fn valid_master_id(id: i64) -> Option<i64> {
+        (id > 0 && (id as u64) < SYNTHETIC_INO_START).then_some(id)
     }
 
     /// Capture the master-side id before `status.id` is overwritten with the
     /// FUSE ino. Called from `update_status` when a backend status is applied
     /// (#1395).
     fn record_master_id(&mut self, backend_id: i64) {
-        if self.master_id.is_none() && backend_id > 0 {
-            self.master_id = Some(backend_id);
+        if self.master_id.is_none() {
+            if let Some(id) = Self::valid_master_id(backend_id) {
+                self.master_id = Some(id);
+            }
         }
     }
 
@@ -614,5 +627,32 @@ mod tests {
         inode.bump_status_ctime(before + 1_000);
 
         assert_eq!(inode.clone_status().ctime(), before + 1_000);
+    }
+
+    #[test]
+    fn synthetic_fuse_ino_is_never_recorded_as_master_id() {
+        let synthetic = super::SYNTHETIC_INO_START as i64;
+        let mut restamped = FileStatus::with_name(synthetic, "f".to_string(), false);
+        let mut inode =
+            Inode::with_status(super::SYNTHETIC_INO_START, 1, "f", restamped.clone(), 1);
+        assert_eq!(
+            inode.master_id, None,
+            "with_status must ignore synthetic FUSE inos"
+        );
+
+        restamped.id = (super::SYNTHETIC_INO_START + 7) as i64;
+        inode.update_status(restamped);
+        assert_eq!(
+            inode.master_id, None,
+            "update_status must ignore synthetic FUSE inos"
+        );
+
+        let backend = FileStatus::with_name(42, "f".to_string(), false);
+        inode.update_status(backend);
+        assert_eq!(
+            inode.master_id,
+            Some(42),
+            "a genuine backend id must still be recorded once available"
+        );
     }
 }
