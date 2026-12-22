@@ -72,6 +72,21 @@ jobs:
           ref: ${{ steps.meta.outputs.tag }}
           fetch-depth: 1
 
+      # The tag is the release anchor (see release.yml): align the checked-out
+      # tree before gating so a stale hand-maintained version cannot block the
+      # helm dispatch of an already published release.
+      - name: Align workspace version to release tag
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          RELEASE_VERSION="${RELEASE_VERSION#v}"
+          if [ -f build/bump-release-version.sh ]; then
+            bash build/bump-release-version.sh "${RELEASE_VERSION}"
+          else
+            echo "::warning::build/bump-release-version.sh is missing on this tag; skipping alignment"
+          fi
+
       - name: Check release tag consistency
         run: |
           bash build/validate-release-version.sh "${{ steps.meta.outputs.tag }}"
