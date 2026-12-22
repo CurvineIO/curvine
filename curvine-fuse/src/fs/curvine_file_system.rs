@@ -534,27 +534,52 @@ impl CurvineFileSystem {
         {
             let mut dir = self.state.dir_write();
 
+            // Resolve cached mount ids once per child entry so preflight and
+            // commit agree on mount/bind-view isolation (#2904).
+            let mount_ids: Vec<Option<u32>> = pending
+                .iter()
+                .map(|entry| {
+                    if entry.is_child {
+                        dir.try_get_path(header.nodeid, Some(&entry.status.name))
+                            .ok()
+                            .and_then(|path| self.state.cached_mount_id(&path))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
             // Phase 1: preflight the whole batch without mutating the dcache.
             // A later entry may be stale (concurrent unlink); committing earlier
             // entries first would bump their lookup refs for dirents the kernel
             // never receives, i.e. refs it can never repay with FORGET.
-            for entry in pending.iter_mut().filter(|e| e.is_child) {
-                let display_status = dir.preview_lookup_status(
+            for (entry, &mount_id) in pending
+                .iter_mut()
+                .zip(mount_ids.iter())
+                .filter(|(e, _)| e.is_child)
+            {
+                let display_status = dir.preview_lookup_status_in_mount(
                     header.nodeid,
                     &entry.status.name,
                     entry.status.as_ref(),
+                    mount_id,
                 )?;
                 entry.attr = FuseUtils::status_to_attr(&self.conf, &display_status)?;
             }
 
             // Phase 2: commit. Any failure here is still propagated, but the
             // expected failure modes were already rejected by the preflight.
-            for entry in pending.iter_mut().filter(|e| e.is_child) {
-                let inode = dir.lookup(
+            for (entry, &mount_id) in pending
+                .iter_mut()
+                .zip(mount_ids.iter())
+                .filter(|(e, _)| e.is_child)
+            {
+                let inode = dir.lookup_in_mount(
                     header.nodeid,
                     &entry.status.name,
                     entry.status.as_ref().clone(),
                     plus,
+                    mount_id,
                 )?;
                 entry.attr.ino = inode.ino;
             }

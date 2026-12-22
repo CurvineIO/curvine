@@ -255,6 +255,10 @@ impl NodeState {
         self.path_locks[idx].lock().await
     }
 
+    pub fn cached_mount_id(&self, path: &Path) -> Option<u32> {
+        self.fs.cached_mount_id(path)
+    }
+
     pub fn lookup_status(
         &self,
         parent: u64,
@@ -281,9 +285,13 @@ impl NodeState {
         let caller_status = status.clone();
         let mut dir = self.dir_write();
         let cache_hit = record && dir.get_inode(parent, Some(name)).is_some();
+        let mount_id = dir
+            .try_get_path(parent, Some(name))
+            .ok()
+            .and_then(|path| self.fs.cached_mount_id(&path));
         let before = dir.inode_lens();
         let status = dir
-            .lookup(parent, name, caller_status, true)?
+            .lookup_in_mount(parent, name, caller_status, true, mount_id)?
             .status
             .clone();
         let after = dir.inode_lens();
