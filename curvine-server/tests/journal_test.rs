@@ -23,14 +23,14 @@ use curvine_net::net::NetUtils;
 use curvine_raft::proto::raft::{AppliedIndex, FsmState, SnapshotData, SnapshotFileList};
 use curvine_raft::raft::storage::{AppStorage, ApplyMsg};
 use curvine_raft::raft::{NodeId, RaftPeer};
-use curvine_runtime::common::{FileUtils, Logger, TimeSpent, Utils};
+use curvine_runtime::common::{FileUtils, Logger, Utils};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_server::master::fs::MasterFilesystem;
 use curvine_server::master::journal::{
     CompleteFileEntry, JournalBatch, JournalEntry, JournalLoader, JournalSystem,
     ReleaseWriterEntry, UfsLoader,
 };
-use curvine_server::master::{Master, MountManager};
+use curvine_server::master::{Master, MasterMonitor, MountManager};
 use log::info;
 use prost::Message;
 use raft::eraftpb::{ConfChange, Entry, EntryType};
@@ -358,6 +358,16 @@ fn test_journal_replay_consistency_between_leader_and_follower() -> CommonResult
     Ok(())
 }
 
+/// Waits until one of the two masters serves writes. Winning the election is
+/// not enough: a new leader rejects mutations until it has applied an entry of
+/// its own term.
+fn wait_for_serving_master(first: &MasterMonitor, second: &MasterMonitor) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !first.is_serving() && !second.is_serving() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 // Start 2 masters at the same time to check the correctness of log playback.
 #[test]
 fn test_raft_consensus_and_state_synchronization_between_two_masters() -> CommonResult<()> {
@@ -401,20 +411,12 @@ fn test_raft_consensus_and_state_synchronization_between_two_masters() -> Common
     js2.start_blocking()?;
 
     // Wait for the success of the choice of the owner.
-    let mut wait = 30 * 1000;
-    while wait > 0 {
-        let start = TimeSpent::new();
-        if fs_monitor1.is_active() || fs_monitor2.is_active() {
-            break;
-        }
-        wait -= start.used_ms();
-        thread::sleep(Duration::from_millis(100));
-    }
+    wait_for_serving_master(&fs_monitor1, &fs_monitor2);
 
     let (active, standby, mnt_mgr) = {
-        if fs_monitor1.is_active() {
+        if fs_monitor1.is_serving() {
             (fs1, fs2, mnt_mgr1.clone())
-        } else if fs_monitor2.is_active() {
+        } else if fs_monitor2.is_serving() {
             (fs2, fs1, mnt_mgr2.clone())
         } else {
             return err_box!("Not found active master");
@@ -510,19 +512,11 @@ fn test_coalesced_add_block_replays_identically_on_follower() -> CommonResult<()
     js1.start_blocking()?;
     js2.start_blocking()?;
 
-    let mut wait = 30 * 1000;
-    while wait > 0 {
-        let start = TimeSpent::new();
-        if fs_monitor1.is_active() || fs_monitor2.is_active() {
-            break;
-        }
-        wait -= start.used_ms();
-        thread::sleep(Duration::from_millis(100));
-    }
+    wait_for_serving_master(&fs_monitor1, &fs_monitor2);
 
-    let (active, standby, active_log) = if fs_monitor1.is_active() {
+    let (active, standby, active_log) = if fs_monitor1.is_serving() {
         (fs1, fs2, log_store1)
-    } else if fs_monitor2.is_active() {
+    } else if fs_monitor2.is_serving() {
         (fs2, fs1, log_store2)
     } else {
         return err_box!("Not found active master");
