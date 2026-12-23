@@ -22,7 +22,7 @@ use crate::raft::recovery::{PeerSessions, Recovery, SessionEvent};
 use crate::raft::storage::{AppStorage, ApplyMsg, LogStorage, PeerStorage};
 use crate::raft::*;
 use crate::utils::SerdeUtils;
-use curvine_core_error::{err_ext, ErrorExt};
+use curvine_core_error::{err_box, err_ext, ErrorExt};
 use curvine_io::DataSlice;
 use curvine_net::net::InetAddr;
 use curvine_rpc::client::dispatch::{Callback, Envelope};
@@ -32,9 +32,9 @@ use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::channel::{CallChannel, CallReceiver};
 use log::{debug, error, info, warn};
 use prost::Message as PMessage;
-use raft::eraftpb::{ConfChange, Entry, EntryType, MessageType, Snapshot};
+use raft::eraftpb::{ConfChange, Entry, EntryType, HardState, MessageType, Snapshot};
 use raft::prelude::ConfChangeType;
-use raft::{Progress, ProgressState, RawNode, Ready, SoftState, StateRole};
+use raft::{Progress, ProgressState, RaftState, RawNode, Ready, SoftState, StateRole};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,6 +57,67 @@ fn is_leader_contact_message(message_type: MessageType) -> bool {
         message_type,
         MessageType::MsgAppend | MessageType::MsgHeartbeat | MessageType::MsgSnapshot
     )
+}
+
+const RESEED_HINT: &str = "Restore a consistent master meta+journal pair from a healthy voter; \
+     do not restart this voter from an empty, partial, or corrupted local directory.";
+
+/// Check the invariants `RawNode::new` asserts with a panic, so an
+/// inconsistent local store fails startup with an error instead (#1368).
+///
+/// raft-rs starts with `committed = applied = first_index - 1`, then
+/// `load_state` requires `committed <= hs.commit <= last_index`, and
+/// `commit_apply(applied)` requires `first_index - 1 <= applied <=
+/// min(commit, last_index)`. This depends only on the values every
+/// `raft::Storage` backend reports, so it covers each log store.
+pub(crate) fn validate_raw_node_state(
+    id: u64,
+    hard_state: &HardState,
+    first_index: u64,
+    last_index: u64,
+    applied: u64,
+    snapshot_index: Option<u64>,
+) -> RaftResult<()> {
+    let lower = first_index.saturating_sub(1);
+    let commit = if *hard_state == HardState::default() {
+        // raft-rs skips `load_state` for a default hard state.
+        lower
+    } else {
+        hard_state.commit
+    };
+    let snapshot = snapshot_index.map_or_else(|| "none".to_string(), |index| index.to_string());
+
+    if commit < lower || commit > last_index {
+        return err_box!(
+            "invalid local raft storage on raft_id={}: hard_state.commit={} is outside the local log range [{}, {}] (first_index={}, last_index={}, snapshot_index={}). {}",
+            id,
+            commit,
+            lower,
+            last_index,
+            first_index,
+            last_index,
+            snapshot,
+            RESEED_HINT
+        );
+    }
+
+    let applied_upper = commit.min(last_index);
+    if applied > 0 && (applied < lower || applied > applied_upper) {
+        return err_box!(
+            "invalid local raft storage on raft_id={}: applied={} is outside [{}, {}] (hard_state.commit={}, first_index={}, last_index={}, snapshot_index={}). {}",
+            id,
+            applied,
+            lower,
+            applied_upper,
+            commit,
+            first_index,
+            last_index,
+            snapshot,
+            RESEED_HINT
+        );
+    }
+
+    Ok(())
 }
 
 fn snapshot_carries_metadata(snapshot: &Snapshot) -> bool {
@@ -176,6 +237,9 @@ where
         let config = conf.new_raft_conf(id, last_applied);
         config.validate()?;
 
+        // Replay may have moved `applied`; check it against the persisted
+        // state right before raft-rs asserts the same bounds with a panic.
+        Self::preflight_raft_state(&storage, last_applied)?;
         let raw = RawNode::new(&config, storage.clone(), logger)?;
         let (session_sender, session_receiver) = mpsc::unbounded_channel();
         // raw.raft.become_candidate();
@@ -210,9 +274,49 @@ where
         Ok(node)
     }
 
+    /// Read the persisted raft state and check it against the bounds
+    /// `RawNode::new` enforces. `applied = 0` checks the hard state only.
+    /// Runs before startup recovery touches the local stores, so a voter
+    /// with an inconsistent journal fails with an error naming its raft id
+    /// and range instead of a raft-rs panic (#1368).
+    pub(crate) fn preflight_raft_state(
+        ps: &PeerStorage<A, B>,
+        applied: u64,
+    ) -> RaftResult<RaftState> {
+        let state = ps
+            .log_store
+            .initial_state()
+            .map_err(|e| RaftError::other(format!("raft_id={}: {}", ps.id, e).into()))?;
+        let first_index = ps.log_store.first_index().map_err(RaftError::raft)?;
+        let last_index = ps.log_store.last_index().map_err(RaftError::raft)?;
+        let check = |snapshot_index| {
+            validate_raw_node_state(
+                ps.id,
+                &state.hard_state,
+                first_index,
+                last_index,
+                applied,
+                snapshot_index,
+            )
+        };
+        if check(None).is_err() {
+            // Read the snapshot index only on the error path, for the message.
+            let snapshot_index = ps
+                .log_store
+                .latest_snapshot()
+                .ok()
+                .flatten()
+                .map(|snapshot| snapshot.get_metadata().index);
+            check(snapshot_index)?;
+        }
+        Ok(state)
+    }
+
     // Check whether recovery from snapshot is required.
     pub async fn install_snapshot(ps: &PeerStorage<A, B>, voters: Vec<u64>) -> RaftResult<u64> {
-        info!("init raft state: {:?}", ps.log_store.initial_state()?);
+        // Fail closed before the snapshot install or replay mutates anything.
+        let state = Self::preflight_raft_state(ps, 0)?;
+        info!("init raft state: {:?}", state);
 
         let spend = TimeSpent::new();
 

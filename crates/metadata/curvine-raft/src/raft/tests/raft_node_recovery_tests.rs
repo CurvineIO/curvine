@@ -3882,3 +3882,350 @@ fn uncommitted_propose_in_a_dead_term_still_gets_a_retryable_error() {
         "an uncommitted proposal must stay in-flight, never committed"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #1368: startup preflight before `RawNode::new`.
+// ---------------------------------------------------------------------------
+
+/// A persisted raft store as raft-rs sees it on restart.
+struct PersistedRaft {
+    snapshot_index: u64,
+    last_index: u64,
+    commit: u64,
+    applied: u64,
+}
+
+impl PersistedRaft {
+    fn mem_storage(&self) -> raft::storage::MemStorage {
+        let store = raft::storage::MemStorage::new_with_conf_state((vec![1], vec![]));
+        {
+            let mut core = store.wl();
+            if self.snapshot_index > 0 {
+                let mut snapshot = Snapshot::default();
+                snapshot.mut_metadata().index = self.snapshot_index;
+                snapshot.mut_metadata().term = 1;
+                snapshot.mut_metadata().mut_conf_state().voters = vec![1];
+                core.apply_snapshot(snapshot).unwrap();
+            }
+            let entries: Vec<_> = (self.snapshot_index + 1..=self.last_index)
+                .map(|index| Entry {
+                    index,
+                    term: 1,
+                    ..Default::default()
+                })
+                .collect();
+            core.append(&entries).unwrap();
+            core.set_hardstate(HardState {
+                term: 1,
+                vote: 0,
+                commit: self.commit,
+            });
+        }
+        store
+    }
+
+    fn validate(&self) -> RaftResult<()> {
+        let store = self.mem_storage();
+        validate_raw_node_state(
+            1,
+            &store.initial_state().unwrap().hard_state,
+            store.first_index().unwrap(),
+            store.last_index().unwrap(),
+            self.applied,
+            Some(self.snapshot_index),
+        )
+    }
+
+    // Run raft-rs itself on the same state. No runtime or worker threads are
+    // involved, so catching the panic leaves nothing running.
+    fn raw_node_panics(&self) -> bool {
+        let store = self.mem_storage();
+        let config = raft::Config {
+            id: 1,
+            applied: self.applied,
+            election_tick: 10,
+            heartbeat_tick: 1,
+            ..Default::default()
+        };
+        let logger = slog::Logger::root(slog::Discard, slog::o!());
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            RawNode::new(&config, store, &logger).unwrap();
+        }))
+        .is_err()
+    }
+}
+
+#[test]
+fn preflight_matches_the_raw_node_startup_panics() {
+    let rejected = [
+        // The #1368 signature: commit past the local log tail.
+        (
+            "commit past tail",
+            PersistedRaft {
+                snapshot_index: 3,
+                last_index: 3,
+                commit: 10,
+                applied: 0,
+            },
+        ),
+        (
+            "commit past tail without snapshot",
+            PersistedRaft {
+                snapshot_index: 0,
+                last_index: 0,
+                commit: 42,
+                applied: 0,
+            },
+        ),
+        // The second panic path: replay applied more than commit allows.
+        (
+            "applied past commit",
+            PersistedRaft {
+                snapshot_index: 0,
+                last_index: 5,
+                commit: 3,
+                applied: 4,
+            },
+        ),
+        (
+            "applied below compacted prefix",
+            PersistedRaft {
+                snapshot_index: 5,
+                last_index: 8,
+                commit: 8,
+                applied: 2,
+            },
+        ),
+    ];
+    for (name, state) in &rejected {
+        let error = state.validate().unwrap_err().to_string();
+        assert!(error.contains("raft_id=1"), "{name}: {error}");
+        assert!(
+            error.contains(&format!("hard_state.commit={}", state.commit)),
+            "{name}: {error}"
+        );
+        assert!(
+            error.contains(&format!("snapshot_index={}", state.snapshot_index)),
+            "{name}: {error}"
+        );
+        assert!(
+            error.contains("Restore a consistent master meta+journal pair from a healthy voter"),
+            "{name}: {error}"
+        );
+        assert!(state.raw_node_panics(), "{name}: raft-rs accepted it");
+    }
+
+    let accepted = [
+        (
+            "fresh store",
+            PersistedRaft {
+                snapshot_index: 0,
+                last_index: 0,
+                commit: 0,
+                applied: 0,
+            },
+        ),
+        (
+            "snapshot only",
+            PersistedRaft {
+                snapshot_index: 5,
+                last_index: 5,
+                commit: 5,
+                applied: 5,
+            },
+        ),
+        (
+            "snapshot adjacent to retained log, partly applied",
+            PersistedRaft {
+                snapshot_index: 3,
+                last_index: 6,
+                commit: 5,
+                applied: 4,
+            },
+        ),
+        (
+            "uncommitted tail",
+            PersistedRaft {
+                snapshot_index: 0,
+                last_index: 6,
+                commit: 4,
+                applied: 4,
+            },
+        ),
+    ];
+    for (name, state) in &accepted {
+        state
+            .validate()
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(!state.raw_node_panics(), "{name}: raft-rs rejected it");
+    }
+}
+
+#[test]
+fn preflight_reports_the_range_of_a_commit_below_the_compacted_prefix() {
+    let error = validate_raw_node_state(
+        3,
+        &HardState {
+            term: 7,
+            vote: 1,
+            commit: 99,
+        },
+        101,
+        110,
+        0,
+        Some(100),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("raft_id=3"), "{error}");
+    assert!(error.contains("hard_state.commit=99"), "{error}");
+    assert!(error.contains("[100, 110]"), "{error}");
+    assert!(error.contains("first_index=101"), "{error}");
+    assert!(error.contains("last_index=110"), "{error}");
+}
+
+fn startup_conf(name: &str) -> JournalConf {
+    let mut conf = JournalConf::with_test();
+    conf.rpc_retry_max_duration_ms = 0;
+    conf.conn_retry_max_duration_ms = 0;
+    conf.journal_dir = std::env::temp_dir()
+        .join(format!("curvine-raft-{}-{}", name, Utils::rand_id()))
+        .to_str()
+        .unwrap()
+        .to_string();
+    conf.journal_addrs = vec![1, 2, 3]
+        .into_iter()
+        .map(|peer_id| {
+            let port = if peer_id == 1 {
+                conf.rpc_port
+            } else {
+                NetUtils::get_available_port()
+            };
+            RaftPeer::new(peer_id, &conf.hostname, port)
+        })
+        .collect();
+    conf
+}
+
+fn start_candidate<A: LogStorage>(
+    rt: &Arc<Runtime>,
+    conf: &JournalConf,
+    log_store: A,
+    app_store: HashAppStorage<String, String>,
+) -> RaftResult<RaftNode<A, HashAppStorage<String, String>>> {
+    let (sender, receiver) = mpsc::channel(conf.message_size);
+    rt.block_on(RaftNode::new_candidate(
+        rt.clone(),
+        conf,
+        log_store,
+        app_store,
+        RoleMonitor::new(),
+        receiver,
+        sender,
+        Arc::new(
+            CacheBuilder::new(1024)
+                .time_to_live(Duration::from_secs(600))
+                .build(),
+        ),
+        &slog::Logger::root(slog::Discard, slog::o!()),
+    ))
+}
+
+fn assert_startup_rejected(error: RaftError, needles: &[&str]) {
+    let message = error.to_string();
+    for needle in needles {
+        assert!(message.contains(needle), "missing {needle:?} in: {message}");
+    }
+    assert!(
+        message.contains("Restore a consistent master meta+journal pair from a healthy voter"),
+        "missing operator hint in: {message}"
+    );
+}
+
+// Reproduces #1368 on a restart: the registered snapshot and the log end at
+// index 3, while the persisted HardState says commit 10.
+#[test]
+fn a_restarting_voter_with_commit_past_its_log_fails_startup_without_a_panic() {
+    let conf = startup_conf("commit-past-tail");
+    let group = RaftGroup::from_conf(&conf);
+    {
+        let log_store = RocksLogStorage::from_conf(&conf, true);
+        log_store
+            .append(
+                &(1..=3)
+                    .map(|index| Entry {
+                        index,
+                        term: 1,
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let mut snapshot = Snapshot::default();
+        snapshot.mut_metadata().index = 3;
+        snapshot.mut_metadata().term = 1;
+        snapshot.mut_metadata().mut_conf_state().voters = group.voters();
+        snapshot.data = applied_state(1, 100).encode_to_vec();
+        log_store.apply_snapshot(snapshot).unwrap();
+        log_store
+            .set_hard_state(&HardState {
+                term: 1,
+                vote: 1,
+                commit: 10,
+            })
+            .unwrap();
+    }
+
+    let rt = Arc::new(Runtime::new("test-commit-past-tail", 2, 2));
+    let app_store: HashAppStorage<String, String> = HashAppStorage::new();
+    rt.block_on(app_store.apply_snapshot(applied_state(1, 100)))
+        .unwrap();
+    let before = app_store.get_fsm_state();
+
+    let log_store = RocksLogStorage::from_conf(&conf, false);
+    let error = start_candidate(&rt, &conf, log_store, app_store.clone())
+        .err()
+        .expect("startup must fail");
+    assert_startup_rejected(error, &["raft_id=1", "hard_state.commit=10", "[3, 3]"]);
+    assert_eq!(
+        app_store.get_fsm_state(),
+        before,
+        "startup must fail before it installs the snapshot or replays the journal"
+    );
+
+    let _ = std::fs::remove_dir_all(&conf.journal_dir);
+}
+
+// The same state on a log store without its own startup validation is caught
+// by the generic preflight instead of the raft-rs panic.
+#[test]
+fn the_preflight_rejects_commit_past_tail_for_any_log_store() {
+    let conf = startup_conf("mem-commit-past-tail");
+    let group = RaftGroup::from_conf(&conf);
+    let log_store = MemLogStorage::new();
+    log_store
+        .set_conf_state(&raft::eraftpb::ConfState {
+            voters: group.voters(),
+            ..Default::default()
+        })
+        .unwrap();
+    log_store
+        .set_hard_state(&HardState {
+            term: 1,
+            vote: 1,
+            commit: 10,
+        })
+        .unwrap();
+
+    let rt = Arc::new(Runtime::new("test-mem-commit-past-tail", 2, 2));
+    let error = start_candidate(&rt, &conf, log_store, HashAppStorage::new())
+        .err()
+        .expect("startup must fail");
+    assert_startup_rejected(
+        error,
+        &[
+            "raft_id=1",
+            "hard_state.commit=10 is outside the local log range [0, 0]",
+        ],
+    );
+}
