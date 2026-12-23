@@ -2951,8 +2951,9 @@ mod test {
         let task_rt = rt.clone();
 
         rt.block_on(async move {
-            crate::FuseMetrics::ensure_init().unwrap();
-            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt.clone()).unwrap();
+            let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
+            let fs = UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap();
             let state = NodeState::new(fs).unwrap();
 
             // /dev/full makes persist's complete() return the queued write failure.
@@ -3121,8 +3122,9 @@ mod test {
         let task_rt = rt.clone();
 
         rt.block_on(async move {
-            crate::FuseMetrics::ensure_init().unwrap();
-            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt.clone()).unwrap();
+            let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
+            let fs = UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap();
             let state = NodeState::new(fs).unwrap();
 
             let full_path = Path::from_str("/dev/full").unwrap();
@@ -3254,8 +3256,9 @@ mod test {
         let task_rt = rt.clone();
 
         rt.block_on(async move {
-            crate::FuseMetrics::ensure_init().unwrap();
-            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt.clone()).unwrap();
+            let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
+            let fs = UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap();
             let state = NodeState::new(fs).unwrap();
 
             let full_path = Path::from_str("/dev/full").unwrap();
@@ -3355,8 +3358,9 @@ mod test {
         let task_rt = rt.clone();
 
         rt.block_on(async move {
-            crate::FuseMetrics::ensure_init().unwrap();
-            let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), task_rt.clone()).unwrap();
+            let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
+            let fs = UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap();
             let state = NodeState::new(fs).unwrap();
             let (ino, status) = cached_then_forgotten_file(&state, "stalew", 301);
 
@@ -3401,9 +3405,9 @@ mod test {
         let task_rt = rt.clone();
 
         rt.block_on(async move {
-            crate::FuseMetrics::ensure_init().unwrap();
             // No master is running: keep the reader's RPC retries short.
             let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
             conf.client.conn_retry_max_duration_ms = 100;
             conf.client.rpc_retry_max_duration_ms = 100;
             conf.client.conn_timeout_ms = 100;

@@ -1423,17 +1423,15 @@ mod tests {
                     .await
                     .unwrap();
 
-                for _ in 0..50 {
-                    if mx
-                        .io_duration_us
-                        .with_label_values(&[IO_TYPE_WRITE, "local", "success"])
-                        .get_sample_count()
-                        > dur_before
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
+                // Complete is ordered after Write in the actual worker. Await its
+                // acknowledgement instead of polling process-global metrics.
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    fuse_writer.complete(None),
+                )
+                .await
+                .expect("writer completed")
+                .unwrap();
 
                 assert_eq!(
                     mx.io_duration_us
