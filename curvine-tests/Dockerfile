@@ -6,6 +6,7 @@ FROM ghcr.io/curvineio/curvine-compile:rocky9
 
 # Python + Flask + Werkzeug (build-server) and regression helpers; no runtime pip installs in CI.
 # bison/flex are required to build LTP from the release tarball.
+# The iproute package provides `ip`, which LTP network tests use to bring up loopback.
 RUN dnf install -y dnf-plugins-core epel-release && \
     dnf config-manager --set-enabled crb && \
     dnf install -y \
@@ -24,6 +25,7 @@ RUN dnf install -y dnf-plugins-core epel-release && \
         bzip2 \
         fuse \
         fuse-libs \
+        iproute \
     && dnf clean all
 
 # Preinstall pinned LTP into /opt/ltp (runltp era; do not bump to >=20260529
