@@ -14,13 +14,13 @@
 
 use clap::Parser;
 use curvine_alloc as _;
+use curvine_build_info::version;
 use curvine_config::{ClusterConf, ConfigLoader};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_data_transfer::transfer::TransferServer;
 use curvine_master::master::Master;
 use curvine_mds::Mds;
 use curvine_runtime::common::{LocalTime, Utils};
-use curvine_sys::version;
 use curvine_worker::Worker;
 
 fn main() -> CommonResult<()> {
@@ -37,7 +37,7 @@ fn main() -> CommonResult<()> {
     println!(
         "datetime: {}, git version: {}, args: {:#?}",
         LocalTime::now_datetime(),
-        version::GIT_VERSION,
+        version::git_info().commit,
         args
     );
 
@@ -73,7 +73,7 @@ fn main() -> CommonResult<()> {
 }
 
 #[derive(Debug, Parser, Clone)]
-#[command(version = version::VERSION)]
+#[command(version = version::full_version())]
 pub struct ServerArgs {
     #[arg(long, help = "Print the component version in JSON format and exit")]
     version_json: bool,

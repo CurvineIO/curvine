@@ -40,9 +40,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            # Controller should not use standalone mode
+            # Controller runs only controller RPCs. Do not initialize node mount
+            # state here: the controller ServiceAccount has no Secret access.
             - name: MOUNT_MODE
-              value: "embedded"
+              value: "none"
           livenessProbe:
             failureThreshold: 5
             httpGet:
@@ -70,7 +71,7 @@ spec:
           env:
             - name: ADDRESS
               value: /csi/csi.sock
-          image: quay.io/k8scsi/csi-provisioner:v1.6.0
+          image: registry.k8s.io/sig-storage/csi-provisioner:v5.0.1
           name: csi-provisioner
           volumeMounts:
             - mountPath: /csi
@@ -85,17 +86,6 @@ spec:
               value: "9909"
           image: registry.k8s.io/sig-storage/livenessprobe:v2.11.0
           name: liveness-probe
-          volumeMounts:
-            - mountPath: /csi
-              name: socket-dir
-        - name: csi-attacher
-          image: registry.k8s.io/sig-storage/csi-attacher:v4.5.0
-          args:
-            - --csi-address=$(ADDRESS)
-            - --v=5
-          env:
-            - name: ADDRESS
-              value: /csi/csi.sock
           volumeMounts:
             - mountPath: /csi
               name: socket-dir

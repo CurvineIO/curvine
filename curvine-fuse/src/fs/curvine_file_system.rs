@@ -131,6 +131,14 @@ impl CurvineFileSystem {
 
         let fuse_conf = conf.fuse.clone();
         let fs = UnifiedFileSystem::with_rt_and_client_name(conf, rt, client_name)?;
+        // Attribute this client session to the mount it serves: the client
+        // heartbeat carries the path, so the master reports it in
+        // `/api/sessions` and an operator can tell which mount a zombie session
+        // belongs to (#2930). Recorded here, before the session starts, rather
+        // than in the mount entry point, so a hot-reload successor rebuilt from
+        // restored state reports the mount path too. With several mount points
+        // (`mnt_number > 1`) this is the base path they live under.
+        fs.set_session_mount_point(&fuse_conf.mnt_path);
         let state = Arc::new(NodeState::new(fs.clone())?);
 
         CleanerTask::start(fuse_conf.node_cache_ttl.as_millis() as u64, state.clone())?;
@@ -2716,6 +2724,47 @@ mod tests {
         let fs = CurvineFileSystem::new(conf, rt).unwrap();
 
         assert!(!fs.fs().fs_context().clone_client_name().is_empty());
+    }
+
+    #[test]
+    fn fuse_session_reports_the_mount_path_it_serves() {
+        // The mount path is what lets /api/sessions name the mount behind a
+        // zombie session, so it must be recorded on the client context the
+        // heartbeat reads (#2930).
+        use super::CurvineFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let mut conf = ClusterConf::default();
+        conf.fuse.mnt_path = "/mnt/curvine-test".to_string();
+        // Keep the heartbeat task out of this test: it would retry against a
+        // master that is not running here.
+        conf.client.heartbeat_interval_ms = 0;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = CurvineFileSystem::new(conf, rt).unwrap();
+
+        assert_eq!(
+            fs.fs().session_mount_point().as_deref(),
+            Some("/mnt/curvine-test")
+        );
+    }
+
+    #[test]
+    fn sdk_session_reports_no_mount_point() {
+        // Only FUSE knows a local mount path; an SDK session must keep the
+        // pre-#2930 heartbeat payload instead of inventing one.
+        use curvine_client::unified::UnifiedFileSystem;
+        use curvine_config::ClusterConf;
+        use curvine_runtime::runtime::AsyncRuntime;
+        use std::sync::Arc;
+
+        let mut conf = ClusterConf::default();
+        conf.client.heartbeat_interval_ms = 0;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = UnifiedFileSystem::with_rt(conf, rt).unwrap();
+
+        assert_eq!(fs.session_mount_point(), None);
     }
 
     #[test]

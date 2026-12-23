@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { ArrowLeftRight, Plus, RefreshCw, Users } from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Dialog } from '@/components/ui/dialog'
@@ -16,6 +16,7 @@ import {
   jobDurationMs,
   progressPercent,
   shortId,
+  skippedProgressLabel,
   TRANSFER_STATES,
 } from '@/lib/transfer'
 import type { TransferJob, TransferKind, TransferMount, TransferState, TransferSubmitResponse } from '@/lib/transfer-types'
@@ -42,12 +43,54 @@ const INITIAL_FILTERS: Filters = {
 const inputClassName =
   'h-9 w-full rounded-md border bg-secondary/40 px-3 text-sm outline-none placeholder:text-muted-foreground/70 focus:border-sky-500/60 focus:ring-2 focus:ring-sky-500/20'
 
+const PAGE_SIZES = [20, 50, 100] as const
+
+/** Filters survive a detail visit through the URL, so `Back` restores them. */
+function filtersFromParams(params: URLSearchParams): Filters {
+  const kind = params.get('kind')
+  const state = params.get('state')
+  const limit = Number(params.get('limit'))
+  return {
+    kind: kind === 'load' || kind === 'export' || kind === 'resync' ? kind : '',
+    state: (TRANSFER_STATES as string[]).includes(state ?? '') ? (state as TransferState) : '',
+    submitter: params.get('submitter') ?? '',
+    tenant: params.get('tenant') ?? '',
+    path: params.get('path') ?? '',
+    limit: (PAGE_SIZES as readonly number[]).includes(limit) ? limit : INITIAL_FILTERS.limit,
+  }
+}
+
+function filtersToParams(filters: Filters): URLSearchParams {
+  const params = new URLSearchParams()
+  if (filters.kind) {
+    params.set('kind', filters.kind)
+  }
+  if (filters.state) {
+    params.set('state', filters.state)
+  }
+  if (filters.submitter.trim()) {
+    params.set('submitter', filters.submitter.trim())
+  }
+  if (filters.tenant.trim()) {
+    params.set('tenant', filters.tenant.trim())
+  }
+  if (filters.path.trim()) {
+    params.set('path', filters.path.trim())
+  }
+  if (filters.limit !== INITIAL_FILTERS.limit) {
+    params.set('limit', String(filters.limit))
+  }
+  return params
+}
+
 export function TransfersPage() {
+  const location = useLocation()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [jobs, setJobs] = useState<TransferJob[]>([])
   const [loaded, setLoaded] = useState(false)
   const [notice, setNotice] = useState('')
-  const [filters, setFilters] = useState<Filters>(INITIAL_FILTERS)
-  const [applied, setApplied] = useState<Filters>(INITIAL_FILTERS)
+  const [filters, setFilters] = useState<Filters>(() => filtersFromParams(searchParams))
+  const [applied, setApplied] = useState<Filters>(() => filtersFromParams(searchParams))
   const [pageIndex, setPageIndex] = useState(0)
   const [pageTokens, setPageTokens] = useState<(string | null)[]>([null])
   const [nextPageToken, setNextPageToken] = useState<string | null>(null)
@@ -100,7 +143,15 @@ export function TransfersPage() {
     event.preventDefault()
     setNotice('')
     resetPaging()
-    setApplied({ ...filters })
+    const next = {
+      ...filters,
+      submitter: filters.submitter.trim(),
+      tenant: filters.tenant.trim(),
+      path: filters.path.trim(),
+    }
+    setFilters(next)
+    setApplied(next)
+    setSearchParams(filtersToParams(next), { replace: true })
     setRefreshKey(key => key + 1)
   }
 
@@ -321,12 +372,14 @@ export function TransfersPage() {
                   </tr>
                 ) : (
                   jobs.map(job => {
-                    const percent = progressPercent(job.progress)
+                    const percent = progressPercent(job.progress, job.state)
+                    const skipped = job.progress.total_files === 0 ? skippedProgressLabel(job) : null
                     return (
                       <tr key={job.job_id} className="border-b last:border-b-0 hover:bg-accent/40">
                         <td className="px-4 py-3">
                           <Link
                             to={`/transfers/${encodeURIComponent(job.job_id)}`}
+                            state={{ transfersSearch: location.search }}
                             title={job.job_id}
                             className="font-mono text-sky-400 hover:underline"
                           >
@@ -353,10 +406,14 @@ export function TransfersPage() {
                               style={{ width: `${percent}%` }}
                             />
                           </div>
-                          <div className="mt-1 font-mono text-xs text-muted-foreground">
-                            {formatBytes(job.progress.loaded_size)} / {formatBytes(job.progress.total_size)} (
-                            {percent}%)
-                          </div>
+                          {skipped ? (
+                            <div className="mt-1 text-xs text-emerald-400/80">{skipped}</div>
+                          ) : (
+                            <div className="mt-1 font-mono text-xs text-muted-foreground">
+                              {formatBytes(job.progress.loaded_size)} /{' '}
+                              {formatBytes(job.progress.total_size)} ({percent}%)
+                            </div>
+                          )}
                         </td>
                         <td className="px-4 py-3">
                           <div>{job.submitter || '-'}</div>

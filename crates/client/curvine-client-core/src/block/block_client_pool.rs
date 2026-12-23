@@ -113,14 +113,15 @@ impl BlockClientPool {
             self.cur_idle_size.decr();
 
             if idle_duration < self.idle_time_ms && client.is_active() {
+                FsContext::get_metrics().block_connections.reused.inc();
                 debug!("acquiring connection for worker {} from pool", addr);
+                client.set_pool(self.clone());
                 return Ok(client);
             } else {
                 debug!(
                     "connection for worker {} is inactive or expired (idle={}ms), removing from pool",
                     addr, idle_duration
                 );
-                client.clear_pool();
             }
         }
         drop(pool);
@@ -138,6 +139,9 @@ impl BlockClientPool {
 
         match client.pool() {
             Some(pool) if pool.id == self.id => {
+                // Only checked-out clients hold the pool. An idle client would
+                // otherwise keep its own queue alive through a strong reference cycle.
+                client.clear_pool();
                 let addr = client.worker_addr().clone();
 
                 if !client.is_active() {
@@ -145,18 +149,17 @@ impl BlockClientPool {
                         "connection for worker {} is closed or inactive; not returning to pool",
                         client.worker_addr()
                     );
-                    client.clear_pool();
                 } else if self.cur_idle_size.get() >= self.max_idle_size {
                     debug!(
                         "pool full(max={}), closing connection for worker {}",
                         self.max_idle_size,
                         client.worker_addr()
                     );
-                    client.clear_pool();
                 } else {
                     client.set_uptime();
                     let mut queue = self.pool.entry(addr.clone()).or_default();
                     queue.push_back(client);
+                    FsContext::get_metrics().block_connections.returned.inc();
 
                     self.cur_idle_size.incr();
                 }
@@ -167,8 +170,6 @@ impl BlockClientPool {
                     "connection for worker {} does not belong to this pool, closing",
                     client.worker_addr()
                 );
-                // Clear pool reference to avoid infinite recursion in Drop
-                client.clear_pool();
             }
         }
     }
@@ -191,12 +192,10 @@ impl BlockClientPool {
             let before_len = queue.len();
 
             let mut valid_clients = VecDeque::with_capacity(queue.len());
-            while let Some(mut client) = queue.pop_front() {
+            while let Some(client) = queue.pop_front() {
                 let idle_duration = current_time.saturating_sub(client.uptime());
                 if idle_duration < self.idle_time_ms {
                     valid_clients.push_back(client);
-                } else {
-                    client.clear_pool();
                 }
             }
 
