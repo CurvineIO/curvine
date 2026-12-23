@@ -110,6 +110,7 @@ type Driver struct {
 	nodeInit        *nodeInitCall
 	nodeInitTimeout time.Duration
 	nodeFactory     func(context.Context, string) (NodeServer, error)
+	stopped         bool
 
 	controllerMu    sync.Mutex
 	pvClientFactory func() (*PVClient, error)
@@ -158,6 +159,10 @@ func NewDriver(endpoint string, nodeID string) *Driver {
 // Configuration errors are non-retryable; initialization failures are retryable.
 func (d *Driver) getNodeServer(ctx context.Context) (NodeServer, error) {
 	d.nodeMu.Lock()
+	if d.stopped {
+		d.nodeMu.Unlock()
+		return nil, status.Error(codes.Unavailable, "node service is stopped")
+	}
 	if d.nodeServer != nil {
 		server := d.nodeServer
 		d.nodeMu.Unlock()
@@ -264,13 +269,23 @@ func (d *Driver) runNodeInit(baseCtx context.Context, call *nodeInitCall, factor
 	}
 
 	d.nodeMu.Lock()
-	if err == nil {
+	stopped := d.stopped
+	if err == nil && !stopped {
 		d.nodeServer = server
+	}
+	if stopped && server != nil {
+		err = status.Error(codes.Unavailable, "node service is stopped")
 	}
 	if d.nodeInit == call {
 		d.nodeInit = nil
 	}
 	d.nodeMu.Unlock()
+	if stopped && server != nil {
+		if stopper, ok := server.(interface{ Stop() }); ok {
+			klog.Warningf("Stopping node service that finished after driver stop")
+			stopper.Stop()
+		}
+	}
 	call.server = server
 	call.err = err
 	close(call.done)
@@ -493,8 +508,15 @@ func (d *Driver) Run() error {
 // Stop stops the driver gracefully
 func (d *Driver) Stop() {
 	klog.Infof("Stopping driver...")
+	d.nodeMu.Lock()
+	d.stopped = true
+	node := d.nodeServer
+	d.nodeMu.Unlock()
 	if d.srv != nil {
 		d.srv.GracefulStop()
+	}
+	if stopper, ok := node.(interface{ Stop() }); ok {
+		stopper.Stop()
 	}
 	klog.Infof("Driver stopped")
 }
