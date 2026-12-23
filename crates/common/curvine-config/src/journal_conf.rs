@@ -182,9 +182,12 @@ pub struct JournalConf {
     ///
     /// A replayed create whose inode id already belongs to another path fails
     /// with "duplicate inode id in committed journal" and names both paths.
-    /// The log assigned one inode to two objects (#957, #1716); with this flag
-    /// only that create is skipped, so the object it names is missing on this
-    /// master and later entries for its path are logged as not found.
+    /// The log assigned one inode to two objects (#957, #1716). With this flag
+    /// every failing replay entry is skipped, including this create, so the
+    /// object it names and any objects named by other skipped entries are
+    /// missing on this master, and later entries for their paths are logged as
+    /// not found. Afterwards, search the replay log for other "skip failed
+    /// journal" entries and check the namespace against its peers.
     pub ignore_reply_error: bool,
     pub max_retry_num: u64,
     pub skip_failed_ufs_replay_after_retry: bool,
