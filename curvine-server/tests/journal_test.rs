@@ -22,7 +22,7 @@ use curvine_model::{
 use curvine_net::net::NetUtils;
 use curvine_raft::proto::raft::{AppliedIndex, FsmState, SnapshotData, SnapshotFileList};
 use curvine_raft::raft::storage::{AppStorage, ApplyMsg};
-use curvine_raft::raft::{NodeId, RaftPeer};
+use curvine_raft::raft::{NodeId, RaftPeer, RoleState};
 use curvine_runtime::common::{FileUtils, Logger, TimeSpent, Utils};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
 use curvine_server::master::fs::MasterFilesystem;
@@ -310,6 +310,87 @@ fn follower_replay_allows_inode_id_below_allocator_watermark() -> CommonResult<(
     assert!(target_fs.file_status("/source").is_ok());
     assert_eq!(target_fs.last_inode_id(), watermark);
     assert_eq!(loader.get_fsm_state().applied.index, 1);
+    Ok(())
+}
+
+// An `AddBlock` entry carries the block list but not the file's block
+// allocator. A follower promoted while the file is still being written must
+// not hand out a block id the file already holds (#1716).
+#[test]
+fn promoted_follower_does_not_reissue_a_replayed_block_id() -> CommonResult<()> {
+    let _serial = serialize_metrics_sensitive_test();
+    Master::init_test_metrics();
+
+    let worker = WorkerInfo::default();
+    let address = ClientAddress::default();
+    let path = "/seq/open.log";
+    let commit = |block: &ExtendedBlock, len: i64| CommitBlock {
+        block_id: block.id,
+        block_len: len,
+        locations: vec![BlockLocation::with_id(worker.worker_id())],
+    };
+
+    let mut leader_conf = ClusterConf {
+        testing: true,
+        ..Default::default()
+    };
+    leader_conf.change_test_meta_dir(format!("block-seq-leader-{}", Utils::rand_str(6)));
+    let leader_js = JournalSystem::from_conf(&leader_conf)?;
+    let leader = MasterFilesystem::with_js(&leader_conf, &leader_js);
+    // Stand in for the raft election, as `master_fs_test` does (#2297).
+    leader.master_monitor.set_role_for_test(RoleState::Leader);
+    leader.add_test_worker(worker.clone());
+
+    leader.create(path, true)?;
+    let first = leader
+        .add_block(path, None, address.clone(), vec![], vec![], 0, None)?
+        .block;
+    let second = leader
+        .add_block(
+            path,
+            None,
+            address.clone(),
+            vec![commit(&first, 10)],
+            vec![],
+            10,
+            Some(first.clone()),
+        )?
+        .block;
+    let entries = leader_js.fs().fs_dir.read().take_entries();
+
+    let mut follower_conf = leader_conf.clone();
+    follower_conf.change_test_meta_dir(format!("block-seq-follower-{}", Utils::rand_str(6)));
+    let follower_js = JournalSystem::from_conf(&follower_conf)?;
+    let follower = MasterFilesystem::with_js(&follower_conf, &follower_js);
+    follower.add_test_worker(worker.clone());
+    replay_entries(&follower_js.journal_loader(), entries)?;
+
+    // Promote the follower: it leads term 1, the term of what it replayed, so
+    // the serving gate is open and it serves the write. The next block must
+    // be new.
+    follower.master_monitor.set_role_for_test(RoleState::Leader);
+    follower.master_monitor.set_term_for_test(1);
+    assert!(follower.master_monitor.is_serving());
+    let next = |fs: &MasterFilesystem| {
+        fs.add_block(
+            path,
+            None,
+            address.clone(),
+            vec![commit(&second, 10)],
+            vec![],
+            20,
+            Some(second.clone()),
+        )
+        .map(|located| located.block.id)
+    };
+    let follower_next = next(&follower)?;
+    assert_ne!(follower_next, first.id);
+    assert_ne!(follower_next, second.id);
+    assert_eq!(
+        follower_next,
+        next(&leader)?,
+        "the follower allocates the block the leader would have"
+    );
     Ok(())
 }
 

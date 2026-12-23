@@ -1191,6 +1191,9 @@ impl JournalLoader {
         };
         let file = inode.as_file_mut()?;
         let _ = mem::replace(&mut file.blocks, entry.blocks);
+        // The entry does not carry the block allocator. Without this a
+        // promoted follower reissues a block id the file already holds.
+        file.advance_next_seq_from_blocks();
         fs_dir
             .store
             .apply_new_block(inode.as_ref(), &entry.commit_block)?;
