@@ -240,8 +240,10 @@ intermediate PRs, and reserve `Closes #<n>` for the PR that finishes the issue.
 
 The `(#<issueNumber>)` suffix is required when the PR addresses an issue. When there is no
 issue and the change is small and self-explanatory, omit the suffix
-(e.g. `fix(fuse): handle empty path in URI resolver`); CI's title check only validates the
-commitlint `<type>: <description>` prefix.
+(e.g. `fix(fuse): handle empty path in URI resolver`). CI (`pr-title-check.yml`) pipes the
+**full title** through commitlint: the type must be one of the supported types, the subject
+must be non-empty and must not end with a period, and the header must stay within 120
+characters. Only the issue suffix itself is not enforced by CI.
 
 **Supported types:** `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`, `revert`
 
@@ -249,8 +251,11 @@ Show title preview and get user approval.
 
 ## Commit Before PR (DCO mandatory)
 
-DCO is **mandatory**: every commit in the PR must carry a `Signed-off-by` trailer matching its
-author, or the `dco` check fails and the PR cannot merge. Always commit with `git commit -s` —
+DCO is **mandatory**: every **human-authored, non-merge** commit in the PR must carry a
+`Signed-off-by` trailer matching its author, or the `dco` check fails and the PR cannot merge.
+The `dco` workflow skips merge commits and bot-authored commits — never add a sign-off on
+behalf of another author or a bot (see [DCO checks and recovery](references/dco.md)).
+Always commit with `git commit -s` —
 never commit without sign-off and rely on fixing it later.
 
 Before pushing, check every commit
@@ -336,7 +341,8 @@ gh pr create --draft --base "$BASE_BRANCH" --head "$PR_HEAD" \
 The variables come from **Resolve the PR identity** above. Omit `--draft`
 only if the user asks for a ready PR.
 
-`(#<issueNumber>)` may be omitted for a small PR with no issue.
+Drop `(#<issueNumber>)` from the title when the PR has no issue (small,
+self-contained change); commit messages then reference the PR number instead.
 
 ## Update Existing PR
 
@@ -344,6 +350,9 @@ After the checks pass, push the approved commits to the PR's head branch.
 For a DCO-only history rewrite (the identity gate only allows it with
 `ALLOW_HEAD_REWRITE=1`), use the explicit lease in the recovery guide.
 To update the PR title or body:
+
+Keep the title format: include `(#<issueNumber>)` when the PR links an issue,
+drop it otherwise.
 
 ```bash
 gh pr edit <number> \
