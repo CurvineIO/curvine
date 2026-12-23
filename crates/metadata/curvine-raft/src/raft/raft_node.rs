@@ -320,8 +320,14 @@ where
             .log_store
             .initial_state()
             .map_err(|e| with_raft_id(ps.id, e))?;
-        let first_index = ps.log_store.first_index().map_err(RaftError::raft)?;
-        let last_index = ps.log_store.last_index().map_err(RaftError::raft)?;
+        let first_index = ps
+            .log_store
+            .first_index()
+            .map_err(|e| with_raft_id(ps.id, e))?;
+        let last_index = ps
+            .log_store
+            .last_index()
+            .map_err(|e| with_raft_id(ps.id, e))?;
         let check = |snapshot_index| {
             validate_raw_node_state(
                 &state.hard_state,
