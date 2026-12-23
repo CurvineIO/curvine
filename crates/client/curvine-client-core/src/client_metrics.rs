@@ -83,6 +83,9 @@ pub struct ClientMetrics {
     /// Microseconds keep the reported sum integral: the master stores counters
     /// as `i64`, so a sum in seconds would truncate sub-second chunks to zero.
     pub write_backend_us: Histogram,
+    /// Outcome of replacing replicas that failed to open on a fresh block
+    /// (#2966): `replaced`, `degraded` or `rpc_error`.
+    pub write_replica_replacement: CounterVec,
 }
 
 impl ClientMetrics {
@@ -160,6 +163,11 @@ impl ClientMetrics {
                     2_500_000.0,
                     5_000_000.0,
                 ],
+            )?,
+            write_replica_replacement: m::new_counter_vec(
+                "client_write_replica_replacement_total",
+                "replica replacements on fresh block open, by result",
+                &["result"],
             )?,
         };
 

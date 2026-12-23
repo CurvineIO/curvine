@@ -661,6 +661,13 @@ jobs:
         run: |
           cargo test -p curvine-tests --features fault-injection --test cli_mv_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
 
+      # #2966: a worker refuses the first block open and the writer gets a
+      # replacement from the master. Same feature set as the steps above, so
+      # only one more small test binary is linked.
+      - name: Write replica replacement tests
+        run: |
+          cargo test -p curvine-tests --features fault-injection --test write_replace_worker_test --jobs ${{ env.CARGO_BUILD_JOBS }} -- --test-threads=1
+
       # #2986 enforces the master path byte and depth limits over RPC; it
       # otherwise runs only in the nightly workspace suite. Reuses the
       # replication step's feature set with no fault hooks armed.

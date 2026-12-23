@@ -1292,6 +1292,34 @@ impl FsClient {
         Ok(ProtoUtils::located_block_from_pb(rep.block))
     }
 
+    /// Asks the master to replace `failed_workers` on a freshly allocated,
+    /// still empty block (#2966). The response carries the block's full new
+    /// replica list.
+    pub async fn request_replacement_worker(
+        &self,
+        path: &Path,
+        inode_id: Option<i64>,
+        block_id: i64,
+        failed_workers: Vec<u32>,
+    ) -> FsResult<LocatedBlock> {
+        let _mutation_guard = self.mutation_guard([path]);
+        let req = RequestReplacementWorkerRequest {
+            block_id,
+            exclude_workers: self.context.exclude_workers(),
+            path: path.encode(),
+            client_address: self.context.client_addr_pb(),
+            inode_id,
+            failed_workers,
+        };
+
+        let rep: RequestReplacementWorkerResponse = FsContext::metrics_track(
+            "RequestReplacementWorker",
+            self.rpc(RpcCode::RequestReplacementWorker, req),
+        )
+        .await?;
+        Ok(ProtoUtils::located_block_from_pb(rep.block))
+    }
+
     pub async fn get_lock(&self, path: &Path, lock: FileLock) -> FsResult<Option<FileLock>> {
         let req = GetLockRequest {
             path: path.encode(),

@@ -28,7 +28,7 @@ mod batch_block_writer;
 pub use self::batch_block_writer::BatchBlockWriter;
 
 mod block_writer;
-pub use self::block_writer::BlockWriter;
+pub use self::block_writer::{BlockWriter, ReplicaReplacer};
 
 mod write_limiter;
 pub use self::write_limiter::WriteLimiter;
