@@ -10785,6 +10785,14 @@ mod tests {
         let fs = test_fs("finalized-keeps-remove-after-truncate");
         let path = "/truncated.bin";
         let block_id = replication_file(&fs, path);
+        // File length must be nonzero before truncating to 0; otherwise
+        // FileInode::resize short-circuits and never queues a delete.
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 64;
+        commit.locations = vec![BlockLocation::with_id(100), BlockLocation::with_id(200)];
+        fs.complete_file(path, None, 64, vec![commit], "", false, None)
+            .unwrap();
 
         fs.resize(path, FileAllocOpts::with_truncate(0)).unwrap();
         assert!(
