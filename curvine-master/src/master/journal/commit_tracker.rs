@@ -39,10 +39,9 @@ use std::time::Duration;
 /// A timeout is not a rollback: the record stays queued and a later flush can
 /// still commit it, so the guarantee is at-least-once, never at-most-once.
 /// Callers must read the error as "the commit was not observed", not as "the
-/// mutation did not happen". `Mkdir` reconciles on retry (with
-/// `create_parent` it returns the existing directory) and `CreateFile` goes
-/// through the retry cache, while an `AddBlock` retry can leave the
-/// unconfirmed allocation behind as an orphan block.
+/// mutation did not happen". `Mkdir`, `SetAttr`, `Symlink`, `Link` and
+/// `CreateFile` reconcile through the retry cache, while an `AddBlock` retry
+/// can leave the unconfirmed allocation behind as an orphan block.
 ///
 /// When `tracking` is off (the testing writer keeps its receiver in-process
 /// and no `SenderTask` exists to publish commits), waits return immediately:
