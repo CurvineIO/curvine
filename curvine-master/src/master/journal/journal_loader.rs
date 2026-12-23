@@ -1648,6 +1648,18 @@ mod tests {
         })
     }
 
+    fn replay_symlink(link: &str, id: i64) -> JournalEntry {
+        JournalEntry::Symlink(SymlinkEntry {
+            op_id: 43,
+            rpc_id: 0,
+            link: link.to_owned(),
+            new_inode: crate::master::meta::inode::InodeFile::with_link(
+                id, 30, "/first", 0o777, None, None,
+            ),
+            force: false,
+        })
+    }
+
     #[test]
     fn replay_create_missing_ancestors_leaves_no_namespace_mutation() -> FsResult<()> {
         let (conf, root) = ignore_reply_error_conf("missing-create-parent", false);
@@ -1862,19 +1874,23 @@ mod tests {
             false,
             &batch_entry(1, vec![replay_file("/first", 9101, EMPTY_PARENT_ID)]),
         )?;
-        for (index, reuse) in [
-            (2, replay_file("/second", 9101, EMPTY_PARENT_ID)),
-            (2, replay_mkdir("/second", 9101)),
+        for (index, path, reuse) in [
+            (2, "/second", replay_file("/second", 9101, EMPTY_PARENT_ID)),
+            (2, "/second", replay_mkdir("/second", 9101)),
+            (2, "/link", replay_symlink("/link", 9101)),
         ] {
             let err = loader
                 .apply0(false, false, &batch_entry(index, vec![reuse]))
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("duplicate inode id"), "{err}");
-            assert!(err.contains("path=/second"), "{err}");
+            assert!(err.contains(&format!("path={path} ")), "{err}");
             assert!(err.contains("path=/first"), "{err}");
             assert!(err.contains("index=2"), "{err}");
             assert!(err.contains("journal.ignore_reply_error"), "{err}");
+            assert!(err.contains("skips every failing replay entry"), "{err}");
+            assert!(err.contains("against its peers"), "{err}");
+            assert!(!err.contains("skip only this entry"), "{err}");
         }
 
         // A direct replay without a known watermark checks the store too.
@@ -1883,11 +1899,20 @@ mod tests {
             .is_err());
 
         assert!(!fs.exists("/second")?);
+        assert!(!fs.exists("/link")?);
         let dir = loader.fs_dir.read();
         assert_eq!(dir.get_inode_path(9101)?, "/first");
         assert!(dir.store.get_inode(9101, None)?.unwrap().is_file());
         drop(dir);
         assert_eq!(loader.get_fsm_state().applied.index, 1);
+
+        // A symlink already at its own path is an idempotent replay, even
+        // once its id sits at or below the watermark.
+        let link_ok = replay_symlink("/link-ok", 9102);
+        loader.apply0(false, false, &batch_entry(2, vec![link_ok.clone()]))?;
+        loader.apply0(false, false, &batch_entry(3, vec![link_ok]))?;
+        assert_eq!(loader.fs_dir.read().get_inode_path(9102)?, "/link-ok");
+        assert_eq!(loader.get_fsm_state().applied.index, 3);
 
         drop(loader);
         drop(fs);
