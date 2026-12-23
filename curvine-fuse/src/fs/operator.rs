@@ -125,13 +125,13 @@ pub struct StatFs<'a> {
 #[derive(Debug)]
 pub struct ReadDir<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_read_in,
+    pub arg: fuse_read_in,
 }
 
 #[derive(Debug)]
 pub struct Init<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_init_in,
+    pub arg: fuse_init_in,
 }
 
 #[derive(Debug)]
@@ -143,33 +143,33 @@ pub struct Lookup<'a> {
 #[derive(Debug)]
 pub struct GetAttr<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_getattr_in,
+    pub arg: fuse_getattr_in,
 }
 
 #[derive(Debug)]
 pub struct SetAttr<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_setattr_in,
+    pub arg: fuse_setattr_in,
 }
 
 #[derive(Debug)]
 pub struct OpenDir<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_open_in,
+    pub arg: fuse_open_in,
 }
 
 /// Create a directory.
 #[derive(Debug)]
 pub struct MkDir<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_mkdir_in,
+    pub arg: fuse_mkdir_in,
     pub name: &'a OsStr,
 }
 
 #[derive(Debug)]
 pub struct FAllocate<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_fallocate_in,
+    pub arg: fuse_fallocate_in,
 }
 
 #[derive(Debug)]
@@ -181,31 +181,31 @@ pub struct Destroy<'a> {
 #[derive(Debug)]
 pub struct Forget<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_forget_in,
+    pub arg: fuse_forget_in,
 }
 
 #[derive(Debug)]
 pub struct Create<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_create_in,
+    pub arg: fuse_create_in,
     pub name: &'a OsStr,
 }
 
 #[derive(Debug)]
 pub struct Open<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_open_in,
+    pub arg: fuse_open_in,
 }
 
 #[derive(Debug)]
 pub struct Read<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_read_in,
+    pub arg: fuse_read_in,
 }
 
 pub struct Write<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_write_in,
+    pub arg: fuse_write_in,
     pub data: Bytes,
 }
 
@@ -222,19 +222,19 @@ impl Debug for Write<'_> {
 #[derive(Debug)]
 pub struct ReleaseDir<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_release_in,
+    pub arg: fuse_release_in,
 }
 
 #[derive(Debug)]
 pub struct Access<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_access_in,
+    pub arg: fuse_access_in,
 }
 
 #[derive(Debug)]
 pub struct GetXAttr<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_getxattr_in,
+    pub arg: fuse_getxattr_in,
     pub name: &'a OsStr,
 }
 
@@ -243,7 +243,7 @@ pub struct GetXAttr<'a> {
 #[derive(Debug)]
 pub struct SetXAttr<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_setxattr_in,
+    pub arg: fuse_setxattr_in,
     pub name: &'a OsStr,
     pub value: &'a [u8],
 }
@@ -257,26 +257,26 @@ pub struct RemoveXAttr<'a> {
 #[derive(Debug)]
 pub struct ReadDirPlus<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_read_in,
+    pub arg: fuse_read_in,
 }
 
 #[derive(Debug)]
 pub struct Flush<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_flush_in,
+    pub arg: fuse_flush_in,
 }
 
 #[derive(Debug)]
 pub struct MkNod<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_mknod_in,
+    pub arg: fuse_mknod_in,
     pub name: &'a OsStr,
 }
 
 #[derive(Debug)]
 pub struct Release<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_release_in,
+    pub arg: fuse_release_in,
 }
 
 #[derive(Debug)]
@@ -288,7 +288,7 @@ pub struct Unlink<'a> {
 #[derive(Debug)]
 pub struct Link<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_link_in,
+    pub arg: fuse_link_in,
     pub name: &'a OsStr,
 }
 
@@ -301,14 +301,14 @@ pub struct RmDir<'a> {
 #[derive(Debug)]
 pub struct BatchForget<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_batch_forget_in,
-    pub nodes: Vec<&'a fuse_forget_one>,
+    pub arg: fuse_batch_forget_in,
+    pub nodes: Vec<fuse_forget_one>,
 }
 
 #[derive(Debug)]
 pub struct Rename<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_rename_in,
+    pub arg: fuse_rename_in,
     pub old_name: &'a OsStr,
     pub new_name: &'a OsStr,
 }
@@ -317,7 +317,7 @@ pub struct Rename<'a> {
 #[derive(Debug)]
 pub struct Rename2<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_rename2_in,
+    pub arg: fuse_rename2_in,
     pub old_name: &'a OsStr,
     pub new_name: &'a OsStr,
 }
@@ -325,26 +325,26 @@ pub struct Rename2<'a> {
 #[derive(Debug)]
 pub struct Interrupt<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_interrupt_in,
+    pub arg: fuse_interrupt_in,
 }
 
 #[derive(Debug)]
 pub struct ListXAttr<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_getxattr_in,
+    pub arg: fuse_getxattr_in,
 }
 
 #[derive(Debug)]
 pub struct FSync<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_fsync_in,
+    pub arg: fuse_fsync_in,
 }
 
 // Directory fsync: FSYNC is stream-routed, FSYNCDIR is meta-routed.
 #[derive(Debug)]
 pub struct FSyncDir<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_fsync_in,
+    pub arg: fuse_fsync_in,
 }
 
 /// Symlink request layout.
@@ -366,25 +366,25 @@ pub struct Readlink<'a> {
 #[derive(Debug)]
 pub struct GetLk<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_lk_in,
+    pub arg: fuse_lk_in,
 }
 
 #[derive(Debug)]
 pub struct SetLk<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_lk_in,
+    pub arg: fuse_lk_in,
 }
 
 #[derive(Debug)]
 pub struct SetLkW<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_lk_in,
+    pub arg: fuse_lk_in,
 }
 
 #[derive(Debug)]
 pub struct Ioctl<'a> {
     pub header: &'a fuse_in_header,
-    pub arg: &'a fuse_ioctl_in,
+    pub arg: fuse_ioctl_in,
     pub in_data: &'a [u8],
 }
 

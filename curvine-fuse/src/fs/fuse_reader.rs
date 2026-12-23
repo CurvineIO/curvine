@@ -310,7 +310,7 @@ mod tests {
             .read(
                 Read {
                     header: &header,
-                    arg: &arg,
+                    arg,
                 },
                 reply,
             )
@@ -523,7 +523,7 @@ mod tests {
                 .read(
                     Read {
                         header: &header,
-                        arg: &first_arg,
+                        arg: first_arg,
                     },
                     closed_reply(1),
                 )
@@ -538,7 +538,7 @@ mod tests {
                 .read(
                     Read {
                         header: &header,
-                        arg: &second_arg,
+                        arg: second_arg,
                     },
                     FuseResponse::new_reply(2, reply_tx, false, None),
                 )
@@ -611,7 +611,7 @@ mod tests {
             let arg = read_op_arg(0, 8192);
             let op = Read {
                 header: &header,
-                arg: &arg,
+                arg,
             };
             fuse_reader.read(op, reply).await.unwrap();
 

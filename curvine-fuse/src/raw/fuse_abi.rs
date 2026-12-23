@@ -25,7 +25,7 @@ pub struct fuse_args {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_in_header {
     pub len: u32,
     pub opcode: u32,
@@ -46,7 +46,7 @@ pub struct fuse_out_header {
 }
 
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct fuse_init_in {
     pub major: u32,
     pub minor: u32,
@@ -56,7 +56,7 @@ pub struct fuse_init_in {
 
 /// Tail of the extended 64-byte `fuse_init_in` sent by kernels using ABI 7.36+.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_init_in_ext_tail {
     pub flags2: u32,
     pub unused: [u32; 11],
@@ -140,14 +140,14 @@ pub struct fuse_kstatfs {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_mkdir_in {
     pub mode: u32,
     pub umask: u32,
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_forget_in {
     pub nlookup: u64,
 }
@@ -161,7 +161,7 @@ pub struct fuse_open_out {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_open_in {
     // NOTE: this field is defined as u32 in fuse_kernel.h in libfuse. However, it is then cast
     // to an i32 when invoking the filesystem's open method and this matches the open() syscall
@@ -170,7 +170,7 @@ pub struct fuse_open_in {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_read_in {
     pub fh: u64,
     pub offset: u64,
@@ -182,7 +182,7 @@ pub struct fuse_read_in {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_write_in {
     pub fh: u64,
     pub offset: u64,
@@ -201,7 +201,7 @@ pub struct fuse_write_out {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_getattr_in {
     pub getattr_flags: u32,
     pub dummy: u32,
@@ -209,7 +209,7 @@ pub struct fuse_getattr_in {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_create_in {
     pub flags: u32,
     pub mode: u32,
@@ -218,7 +218,7 @@ pub struct fuse_create_in {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_fallocate_in {
     pub fh: u64,
     pub offset: u64,
@@ -228,7 +228,7 @@ pub struct fuse_fallocate_in {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_release_in {
     pub fh: u64,
     pub flags: u32,
@@ -237,14 +237,14 @@ pub struct fuse_release_in {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_access_in {
     pub mask: u32,
     pub padding: u32,
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_getxattr_in {
     pub size: u32,
     pub padding: u32,
@@ -253,7 +253,7 @@ pub struct fuse_getxattr_in {
 /// The 8-byte compatibility form used unless `FUSE_SETXATTR_EXT` is negotiated.
 /// Curvine's INIT capability allowlist does not advertise that extension.
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_setxattr_in {
     pub size: u32,
     pub flags: u32,
@@ -284,7 +284,7 @@ pub struct fuse_direntplus {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_flush_in {
     pub fh: u64,
     pub unused: u32,
@@ -293,7 +293,7 @@ pub struct fuse_flush_in {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_mknod_in {
     pub mode: u32,
     pub rdev: u32,
@@ -306,7 +306,7 @@ pub struct fuse_mknod_in {
 pub struct fuse_create_out(pub fuse_entry_out, pub fuse_open_out);
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_setattr_in {
     pub valid: u32,
     pub padding: u32,
@@ -327,32 +327,32 @@ pub struct fuse_setattr_in {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_rename_in {
     pub newdir: u64,
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_link_in {
     pub oldnodeid: u64,
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_interrupt_in {
     pub unique: u64,
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_batch_forget_in {
     pub count: u32,
     pub dummy: u32,
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_forget_one {
     pub nodeid: u64,
     pub nlookup: u64,
@@ -373,7 +373,7 @@ pub const FUSE_IOCTL_UNRESTRICTED: u32 = 1 << 1;
 pub const FUSE_IOCTL_RETRY: u32 = 1 << 2;
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_ioctl_in {
     pub fh: u64,
     pub flags: u32,
@@ -400,7 +400,7 @@ pub struct fuse_ioctl_out {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_fsync_in {
     pub fh: u64,
     pub fsync_flags: u32,
@@ -408,7 +408,7 @@ pub struct fuse_fsync_in {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_rename2_in {
     pub newdir: u64,
     pub flags: u32,
@@ -432,7 +432,7 @@ pub struct fuse_notify_inval_entry_out {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_file_lock {
     pub start: u64,
     pub end: u64,
@@ -441,7 +441,7 @@ pub struct fuse_file_lock {
 }
 
 #[repr(C)]
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct fuse_lk_in {
     pub fh: u64,
     pub owner: u64,
@@ -456,7 +456,10 @@ pub struct fuse_lk_out {
     pub lk: fuse_file_lock,
 }
 
-/// Marker for FUSE ABI input structs that may be viewed directly from raw bytes.
+/// Marker for FUSE ABI input structs that may be copied out of raw request bytes.
+///
+/// The decoder reads these with `ptr::read_unaligned` into an owned value, so
+/// the source buffer needs no particular alignment.
 ///
 /// # Safety
 ///
@@ -469,7 +472,7 @@ pub struct fuse_lk_out {
 /// Only request input structures that are actually decoded from the FUSE
 /// device buffer may implement this trait. Output structures and structures
 /// containing pointers must not.
-pub(crate) unsafe trait FuseAbiPod: 'static {}
+pub(crate) unsafe trait FuseAbiPod: Copy + 'static {}
 
 macro_rules! impl_fuse_abi_pod {
     ($($t:ty),* $(,)?) => {
