@@ -70,7 +70,10 @@ type nodeService struct {
 	targetLocks [targetLockStripeCount]ctxMutex
 	volumeLocks [targetLockStripeCount]sync.Mutex
 
-	stopOnce sync.Once
+	reconciler       *mountReconciler
+	reconcilerCancel context.CancelFunc
+	reconcilerDone   chan struct{}
+	stopOnce         sync.Once
 }
 
 const targetLockStripeCount = 256
@@ -166,6 +169,41 @@ func (n *nodeService) lockMountLifecycle(ctx context.Context, mntPath, clusterID
 		unlockCrossProcess()
 		unlockLocal()
 	}, nil
+}
+
+// tryLockMountLifecycle reports whether the mount lifecycle is currently free
+// without waiting for an active operation. It is used by background
+// reconciliation so cleanup skips rather than blocking a request path.
+func (n *nodeService) tryLockMountLifecycle(ctx context.Context, mntPath, clusterID string) (func(), bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	key := mountLifecycleKey(mntPath, clusterID)
+	n.mountLocksMu.Lock()
+	if n.mountLocks == nil {
+		n.mountLocks = make(map[string]*sync.Mutex)
+	}
+	mu := n.mountLocks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		n.mountLocks[key] = mu
+	}
+	n.mountLocksMu.Unlock()
+	if !mu.TryLock() {
+		return nil, false, nil
+	}
+	unlockCrossProcess, acquired, err := tryAcquireCrossProcessLock(ctx, "lifecycle", key)
+	if err != nil || !acquired {
+		mu.Unlock()
+		return nil, false, err
+	}
+	return func() {
+		unlockCrossProcess()
+		mu.Unlock()
+	}, true, nil
 }
 
 func lockStripe(key string) int {
@@ -590,17 +628,43 @@ func newNodeService(ctx context.Context, nodeID string) (*nodeService, error) {
 	// Initialize FUSE manager
 	fuseManager := NewFuseManager(mountState)
 
-	return &nodeService{
+	service := &nodeService{
 		nodeID:      nodeID,
 		fuseManager: fuseManager,
 		mountState:  mountState,
 		k8sClient:   k8sClient,
-	}, nil
+	}
+	service.reconciler = newMountReconciler(mountState, fuseManager, service.tryLockMountLifecycle)
+	service.startReconciler()
+	return service, nil
+}
+
+func (n *nodeService) startReconciler() {
+	if n.reconciler == nil || n.reconcilerCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	n.reconcilerCancel = cancel
+	n.reconcilerDone = make(chan struct{})
+	go func(done chan struct{}) {
+		defer close(done)
+		n.reconciler.Run(ctx)
+	}(n.reconcilerDone)
+}
+
+func (n *nodeService) stopReconciler() {
+	if n.reconcilerCancel != nil {
+		n.reconcilerCancel()
+	}
+	if n.reconcilerDone != nil {
+		<-n.reconcilerDone
+	}
 }
 
 // Stop shuts down background loops owned by the node service.
 func (n *nodeService) Stop() {
 	n.stopOnce.Do(func() {
+		n.stopReconciler()
 		if n.fuseManager != nil {
 			n.fuseManager.StopBackground()
 		}

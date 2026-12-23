@@ -134,6 +134,8 @@ type mountProbe struct {
 type fuseProcInfo struct {
 	PID       int
 	StartTime string
+	MntPath   string
+	ClusterID string
 }
 
 type fuseSpawnRequest struct {
@@ -1023,6 +1025,54 @@ func (fm *FuseManager) StopFuseProcessFenced(ctx context.Context, mntPath, clust
 	return nil
 }
 
+// cleanupOrphanMount detaches a runtime mount that has no mount-state entry and
+// stops every daemon still serving that mount point without touching persisted
+// mount state. The caller must have verified that no mount-state entry owns the
+// path and must not already hold FuseManager's operation or mount lock for it.
+func (fm *FuseManager) cleanupOrphanMount(ctx context.Context, mntPath, clusterID string) error {
+	key := getProcessKey(mntPath, clusterID)
+	unlockMount := fm.lockMountOp(key)
+	defer unlockMount()
+	unlockLifecycle, err := fm.lockMountLifecycle(ctx, mntPath, clusterID)
+	if err != nil {
+		return fmt.Errorf("failed to lock mount lifecycle for %s: %w", key, err)
+	}
+	defer unlockLifecycle()
+
+	lazyUnmount := fm.lazyUnmount
+	if lazyUnmount == nil {
+		lazyUnmount = umountLazy
+	}
+	if err := lazyUnmount(mntPath); err != nil {
+		return fmt.Errorf("failed to unmount %s: %w", mntPath, err)
+	}
+
+	fm.mutex.Lock()
+	var tracked []*FuseProcess
+	var trackedKeys []string
+	for procKey, proc := range fm.processes {
+		if proc != nil && proc.MntPath == mntPath {
+			tracked = append(tracked, proc)
+			trackedKeys = append(trackedKeys, procKey)
+		}
+	}
+	for i, proc := range tracked {
+		if err := fm.retireProcessLocked(proc); err != nil {
+			fm.mutex.Unlock()
+			return fmt.Errorf("failed to stop FUSE process %d for %s: %w", proc.PID, mntPath, err)
+		}
+		if current, ok := fm.processes[trackedKeys[i]]; ok && current == proc {
+			delete(fm.processes, trackedKeys[i])
+		}
+	}
+	if err := fm.killStrayProcessesLocked(mntPath, tracked); err != nil {
+		fm.mutex.Unlock()
+		return err
+	}
+	fm.mutex.Unlock()
+	return nil
+}
+
 // GetFuseProcess retrieves FUSE process information
 func (fm *FuseManager) GetFuseProcess(mntPath, clusterID string) (*FuseProcess, bool) {
 	fm.mutex.RLock()
@@ -1788,11 +1838,14 @@ func isProcessRunning(pid int) bool {
 	return true
 }
 
-// listFuseProcesses scans /proc for curvine-fuse daemons serving mntPath.
-func listFuseProcesses(mntPath string) []fuseProcInfo {
+// listAllFuseProcesses scans /proc for every live curvine-fuse daemon and
+// reports the mount path and cluster identity parsed from its command line. A
+// failure to read /proc is returned so callers can skip cleanup rather than
+// treat it as no daemons.
+func listAllFuseProcesses() ([]fuseProcInfo, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	executableNames := fuseExecutableNames()
 	var procs []fuseProcInfo
@@ -1820,13 +1873,34 @@ func listFuseProcesses(mntPath string) []fuseProcInfo {
 			continue
 		}
 		args := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
-		if !cmdlineServesMountWithExecutable(args, mntPath, executableNames) {
+		mntPath, clusterID, ok := cmdlineFuseProcessIdentity(args, executableNames)
+		if !ok {
 			continue
 		}
-		procs = append(procs, fuseProcInfo{PID: pid, StartTime: startBefore})
+		procs = append(procs, fuseProcInfo{
+			PID:       pid,
+			StartTime: startBefore,
+			MntPath:   mntPath,
+			ClusterID: clusterID,
+		})
 	}
 	sort.Slice(procs, func(i, j int) bool { return procs[i].PID < procs[j].PID })
-	return procs
+	return procs, nil
+}
+
+// listFuseProcesses scans /proc for curvine-fuse daemons serving mntPath.
+func listFuseProcesses(mntPath string) []fuseProcInfo {
+	procs, err := listAllFuseProcesses()
+	if err != nil {
+		return nil
+	}
+	filtered := make([]fuseProcInfo, 0, len(procs))
+	for _, info := range procs {
+		if info.MntPath == mntPath {
+			filtered = append(filtered, info)
+		}
+	}
+	return filtered
 }
 
 func cmdlineServesMount(args []string, mntPath string) bool {
@@ -1879,19 +1953,53 @@ func fuseExecutableMatches(argv0 string, names map[string]struct{}) bool {
 }
 
 func cmdlineServesMountWithExecutable(args []string, mntPath string, executableNames map[string]struct{}) bool {
+	got, ok := cmdlineMountPath(args, executableNames)
+	return ok && got == mntPath
+}
+
+func cmdlineMountPath(args []string, executableNames map[string]struct{}) (string, bool) {
 	if len(args) == 0 || !fuseExecutableMatches(args[0], executableNames) {
-		return false
+		return "", false
 	}
 	for i := 1; i < len(args); i++ {
-		if args[i] == "--mnt-path" && i+1 < len(args) && args[i+1] == mntPath {
-			return true
+		if args[i] == "--mnt-path" {
+			if i+1 < len(args) && args[i+1] != "" {
+				return args[i+1], true
+			}
+			return "", false
 		}
-		if strings.HasPrefix(args[i], "--mnt-path=") &&
-			strings.TrimPrefix(args[i], "--mnt-path=") == mntPath {
-			return true
+		if strings.HasPrefix(args[i], "--mnt-path=") {
+			value := strings.TrimPrefix(args[i], "--mnt-path=")
+			if value != "" {
+				return value, true
+			}
+			return "", false
 		}
 	}
-	return false
+	return "", false
+}
+
+func cmdlineFuseProcessIdentity(args []string, executableNames map[string]struct{}) (string, string, bool) {
+	mntPath, ok := cmdlineMountPath(args, executableNames)
+	if !ok {
+		return "", "", false
+	}
+	clusterID := ""
+	for i := 1; i < len(args); i++ {
+		masterAddrs := ""
+		switch {
+		case args[i] == "--master-addrs" && i+1 < len(args):
+			masterAddrs = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "--master-addrs="):
+			masterAddrs = strings.TrimPrefix(args[i], "--master-addrs=")
+		}
+		if masterAddrs != "" {
+			clusterID = GenerateClusterID(masterAddrs)
+			break
+		}
+	}
+	return mntPath, clusterID, true
 }
 
 // procStat returns the process state and start time (clock ticks since boot) so
