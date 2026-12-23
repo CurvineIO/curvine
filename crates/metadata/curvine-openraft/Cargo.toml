@@ -8,16 +8,21 @@ homepage.workspace = true
 description = "Standalone openraft capability lab for Curvine."
 publish = false
 
+[features]
+fault-injection = ["curvine-fault/fault-injection"]
+
 [dependencies]
 openraft-core = { package = "openraft", version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
 curvine-core-error = { workspace = true }
 curvine-config = { workspace = true }
 curvine-error = { workspace = true }
+curvine-fault = { workspace = true }
 curvine-io = { workspace = true }
 curvine-rpc = { workspace = true }
 curvine-runtime = { workspace = true }
 curvine-rocksdb = { workspace = true }
 bytes = { workspace = true }
+log = { workspace = true }
 num_enum = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }
