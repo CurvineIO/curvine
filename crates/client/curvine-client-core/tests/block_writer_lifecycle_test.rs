@@ -854,12 +854,23 @@ fn three_replica_open_degrades_when_no_replacement_is_available() {
     ctx.clone_runtime().block_on(async {
         let block = ExtendedBlock::new(108, 0, StorageType::Disk, FileType::File);
         let locate = LocatedBlock::new(block, vec![w1.clone(), w2.clone(), w3.clone()]);
-        let replacer = ScriptedReplacer::new(Err(FsError::common("No available worker found")));
+        // What the master answers when it has no spare worker.
+        let replacer = ScriptedReplacer::new(Err(FsError::no_available_worker(
+            "No available worker found",
+        )));
+        let degraded = || {
+            FsContext::get_metrics()
+                .write_replica_replacement
+                .with_label_values(&["degraded"])
+                .get()
+        };
+        let before = degraded();
         let mut writer =
             BlockWriter::open_with_replacer(ctx.clone(), locate, 0, 64, Some(&replacer))
                 .await
                 .unwrap();
         assert_eq!(replacer.requests.lock().unwrap().len(), 1);
+        assert_eq!(degraded() - before, 1, "no spare worker counts as degraded");
 
         writer.write(DataSlice::from_str("degrade")).await.unwrap();
         let commit = writer.complete().await.unwrap();

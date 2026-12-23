@@ -20,7 +20,7 @@
 #![cfg(feature = "fault-injection")]
 
 use bytes::BytesMut;
-use curvine_client::file::CurvineFileSystem;
+use curvine_client::file::{CurvineFileSystem, FsContext};
 use curvine_core_error::CommonResult;
 use curvine_fault::{FaultRuleBuilder, FaultRuntime};
 use curvine_fs_api::{Path, Reader, RpcCode, Writer};
@@ -58,6 +58,16 @@ impl Drop for RefuseFirstOpen {
 struct Outcome {
     locs: Vec<u32>,
     failed: Vec<u32>,
+    /// Increase of `write_replica_replacement` per label during the write.
+    replacements: [i64; 3],
+}
+
+const REPLACEMENT_LABELS: [&str; 3] = ["replaced", "degraded", "rpc_error"];
+
+/// The process-global client counter, read per label.
+fn replacement_counts() -> [i64; 3] {
+    let metric = &FsContext::get_metrics().write_replica_replacement;
+    REPLACEMENT_LABELS.map(|label| metric.with_label_values(&[label]).get())
 }
 
 fn write_with_refused_open(workers: u16, attempts: u32) -> CommonResult<Outcome> {
@@ -82,9 +92,11 @@ fn write_with_refused_open(workers: u16, attempts: u32) -> CommonResult<Outcome>
     let path = Path::from_str("/replace-worker.log")?;
     let data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
 
+    let before = replacement_counts();
     let guard = RefuseFirstOpen::arm()?;
     let blocks = rt.block_on(write_file(&fs, &path, &data))?;
     drop(guard);
+    let after = replacement_counts();
 
     let read = rt.block_on(read_file(&fs, &path))?;
     assert_eq!(read, data, "the file must read back intact");
@@ -95,6 +107,7 @@ fn write_with_refused_open(workers: u16, attempts: u32) -> CommonResult<Outcome>
     Ok(Outcome {
         locs: blocks.into_iter().next().unwrap(),
         failed,
+        replacements: [0, 1, 2].map(|i| after[i] - before[i]),
     })
 }
 
@@ -145,6 +158,7 @@ fn refused_open_is_replaced_and_the_block_keeps_three_replicas() -> CommonResult
         outcome.failed[0],
         outcome.locs
     );
+    assert_eq!(outcome.replacements, [1, 0, 0], "{:?}", REPLACEMENT_LABELS);
     Ok(())
 }
 
@@ -153,6 +167,9 @@ fn refused_open_without_a_spare_worker_degrades_to_two_replicas() -> CommonResul
     let outcome = write_with_refused_open(3, 2)?;
     assert_eq!(outcome.locs.len(), 2, "{:?}", outcome.locs);
     assert!(!outcome.locs.contains(&outcome.failed[0]));
+    // The master's typed NoAvailableWorker crosses the wire as a degrade,
+    // not as a failed request.
+    assert_eq!(outcome.replacements, [0, 1, 0], "{:?}", REPLACEMENT_LABELS);
     Ok(())
 }
 
@@ -161,5 +178,6 @@ fn refused_open_with_replacement_disabled_degrades_to_two_replicas() -> CommonRe
     let outcome = write_with_refused_open(4, 0)?;
     assert_eq!(outcome.locs.len(), 2, "{:?}", outcome.locs);
     assert!(!outcome.locs.contains(&outcome.failed[0]));
+    assert_eq!(outcome.replacements, [0, 0, 0], "{:?}", REPLACEMENT_LABELS);
     Ok(())
 }

@@ -103,7 +103,8 @@ where
 //
 // When `allow_degrade` is true, individual open failures are reported via
 // `on_failure` and skipped as long as at least one replica opens; if all
-// replicas fail, the first open error is returned.
+// replicas fail, the first open error is returned. The caller logs the
+// degraded open.
 //
 // When `allow_degrade` is false and a replica fails to open, any adapters
 // already opened in this round are cancelled best-effort when `cancel_on_failure`
@@ -156,14 +157,6 @@ where
         return Err(first_err.unwrap_or_else(|| FsError::common("No available replica writer")));
     }
 
-    if let Some(err) = first_err {
-        warn!(
-            "degrading block write pipeline on open: replica open failed ({}), {} surviving replica(s) remain",
-            err,
-            inners.len()
-        );
-    }
-
     Ok(inners)
 }
 
@@ -193,9 +186,11 @@ impl ReplicaReplacer for NoReplacer {
 enum ReplaceOutcome {
     /// Every failed replica was replaced.
     Replaced,
-    /// The attempts ran out with replicas still missing.
+    /// The master had no spare worker (`FsError::NoAvailableWorker`), or the
+    /// attempts ran out with replicas still missing.
     Degraded,
-    /// The master could not provide a replacement.
+    /// The replacement request itself failed, e.g. an RPC error or a master
+    /// without `RequestReplacementWorker`.
     RpcError,
 }
 
@@ -218,8 +213,9 @@ impl ReplaceOutcome {
 /// fails to open is reported via `on_failure` and goes into the next
 /// request. Stops after `attempts` requests, when every replica is open, or
 /// on the first `replace` error; the writer then keeps the replicas it has,
-/// as the degraded open did before. Returns the outcome and the last block
-/// the master returned.
+/// as the degraded open did before. A `FsError::NoAvailableWorker` answer
+/// counts as `Degraded`, any other `replace` error as `RpcError`. Returns the
+/// outcome and the last block the master returned.
 async fn replace_failed_replicas<T, Rep, RepFut, Open, OpenFut, OnFail>(
     inners: &mut Vec<T>,
     failed: Vec<u32>,
@@ -253,13 +249,19 @@ where
         let located = match replace(std::mem::take(&mut pending)).await {
             Ok(v) => v,
             Err(e) => {
-                warn!(
+                // The caller logs the outcome once per open.
+                info!(
                     "replica replacement request failed ({}), {} of {} replica(s) open",
                     e,
                     inners.len(),
                     target
                 );
-                return (ReplaceOutcome::RpcError, last);
+                let outcome = if matches!(e, FsError::NoAvailableWorker(_)) {
+                    ReplaceOutcome::Degraded
+                } else {
+                    ReplaceOutcome::RpcError
+                };
+                return (outcome, last);
             }
         };
         let fresh: Vec<WorkerAddress> = located
@@ -596,6 +598,7 @@ impl BlockWriter {
         let is_fresh = rollback_on_failure(&locate.block, pos);
         let allow_degrade = is_fresh && locate.locs.len() >= 2;
         let mut failed_addrs = Vec::new();
+        let mut open_err: Option<String> = None;
         let mut inners = open_all(
             locate.locs.len(),
             is_fresh,
@@ -608,11 +611,12 @@ impl BlockWriter {
                     WriterAdapter::new(fs_context, locate, addr, pos, block_size).await
                 }
             },
-            |idx, _| {
+            |idx, e| {
                 let addr = &locate.locs[idx];
                 fs_context.add_failed_worker(addr);
                 if allow_degrade {
                     failed_addrs.push(addr.clone());
+                    open_err.get_or_insert_with(|| e.to_string());
                 }
             },
         )
@@ -662,12 +666,19 @@ impl BlockWriter {
                 );
             } else {
                 warn!(
-                    "could not replace every failed replica of block {} ({}), writing {} replica(s)",
+                    "could not replace every failed replica of block {} after replica open failed ({}): {}, writing {} replica(s)",
                     locate.block.id,
+                    open_err.as_deref().unwrap_or_default(),
                     outcome.label(),
                     inners.len()
                 );
             }
+        } else if let Some(err) = open_err {
+            warn!(
+                "degrading block write pipeline on open: replica open failed ({}), {} surviving replica(s) remain",
+                err,
+                inners.len()
+            );
         }
 
         let writer = Self {
@@ -1471,7 +1482,28 @@ mod tests {
             &mut inners,
             vec![2],
             2,
-            vec![Err(FsError::common("No available worker found"))],
+            vec![Err(FsError::no_available_worker(
+                "No available worker found",
+            ))],
+            &[],
+        )
+        .await;
+
+        // A typed no-spare-worker answer is a degrade, not an RPC failure.
+        assert_eq!(outcome, ReplaceOutcome::Degraded);
+        assert_eq!(ids(&inners), vec![1, 3]);
+        assert_eq!(requests.len(), 1, "no spare worker must stop the retries");
+    }
+
+    #[tokio::test]
+    async fn replacement_reports_rpc_error_when_the_request_fails() {
+        let mut inners = vec![replica(1), replica(3)];
+        // What a master without RequestReplacementWorker answers.
+        let (outcome, requests, _) = run_replacement(
+            &mut inners,
+            vec![2],
+            2,
+            vec![Err(FsError::common("Unsupported operation"))],
             &[],
         )
         .await;

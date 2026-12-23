@@ -84,7 +84,10 @@ pub struct ClientMetrics {
     /// as `i64`, so a sum in seconds would truncate sub-second chunks to zero.
     pub write_backend_us: Histogram,
     /// Outcome of replacing replicas that failed to open on a fresh block
-    /// (#2966): `replaced`, `degraded` or `rpc_error`.
+    /// (#2966): `replaced`, `degraded` (the master had no spare worker, or
+    /// the attempts ran out with replicas still missing) or `rpc_error` (the
+    /// replacement request failed, e.g. an RPC error or a master without
+    /// `RequestReplacementWorker`).
     pub write_replica_replacement: CounterVec,
 }
 
