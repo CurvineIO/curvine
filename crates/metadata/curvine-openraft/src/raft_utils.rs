@@ -51,10 +51,7 @@ impl RaftUtils {
     /// from EOF, so the rest of the stream is dropped. The reader stops after
     /// `max_len` bytes and checks one more byte so a hostile or oversized
     /// stream fails before it is buffered.
-    pub fn read_limited<R: std::io::Read>(
-        reader: &mut R,
-        max_len: usize,
-    ) -> LabResult<BytesMut> {
+    pub fn read_limited<R: std::io::Read>(reader: &mut R, max_len: usize) -> LabResult<BytesMut> {
         let mut out = BytesMut::with_capacity(max_len.min(64 * 1024));
         let mut tmp = [0u8; 64 * 1024];
         loop {

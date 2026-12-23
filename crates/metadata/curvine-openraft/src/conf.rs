@@ -18,6 +18,17 @@ use curvine_core_error::err_ext;
 use curvine_runtime::common::FastHashMap;
 use openraft_core::{Config as RaftConfig, SnapshotPolicy};
 
+/// Per-entry bound on the protobuf framing that `EntryProto` adds around the
+/// batch bytes: the repeated-field tag and length, the `log_id`, the payload
+/// kind and the `normal` field tag and length. The writer byte budget counts
+/// only the `normal` bytes.
+const ENTRY_ENCODING_OVERHEAD: u64 = 64;
+
+/// Bound on the framing added once per replication frame: the RPC protocol
+/// block (`HEAD_SIZE`) and the request-level fields (`vote`, `prev_log_id`,
+/// `leader_commit`).
+const FRAME_ENCODING_OVERHEAD: u64 = curvine_rpc::message::HEAD_SIZE as u64 + 256;
+
 pub trait JournalConfExt {
     fn openraft_config(&self) -> LabResult<RaftConfig>;
 
@@ -37,15 +48,19 @@ impl JournalConfExt for JournalConf {
 
         // openraft caps an append by entry count alone and truncates nothing on
         // the wire, so the batched part of one replication frame is this
-        // product. A frame over the RPC limit is refused by the sender and
-        // retried forever, so reject the combination at startup.
+        // product. The frame also carries the protobuf encoding of every entry
+        // (`log_id`, tags and length prefixes) and the request fields, none of
+        // which the batch byte budget counts. The sender refuses a frame over
+        // the RPC limit and retries forever, so reject the combination at
+        // startup with that overhead reserved.
         let frame_bytes = self
             .openraft_max_payload_entries
-            .saturating_mul(flush_bytes);
+            .saturating_mul(flush_bytes.saturating_add(ENTRY_ENCODING_OVERHEAD))
+            .saturating_add(FRAME_ENCODING_OVERHEAD);
         if frame_bytes > curvine_rpc::message::MAX_FRAME_SIZE as u64 {
             return err_ext!(LabError::invalid(format!(
                 "journal.openraft_max_payload_entries ({}) * openraft_writer_flush_batch_bytes \
-                 ({}) = {} bytes exceeds the {} byte RPC frame",
+                 ({}) plus encoding overhead = {} bytes exceeds the {} byte RPC frame",
                 self.openraft_max_payload_entries,
                 flush_bytes,
                 frame_bytes,
@@ -128,6 +143,7 @@ impl JournalConfExt for JournalConf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use curvine_config::RaftPeer;
 
     #[test]
     fn defaults_map_to_the_openraft_config() {
@@ -247,6 +263,44 @@ mod tests {
             ..Default::default()
         };
         assert!(conf.openraft_config().is_err());
+    }
+
+    #[test]
+    fn batch_bytes_near_the_frame_limit_are_rejected_with_encoding_overhead() {
+        // 8 * 8 MiB == the 64 MiB frame exactly, so the batch-byte product
+        // alone passes the guard, but the protobuf and RPC framing pushes the
+        // real frame over the limit and the sender would refuse it.
+        let conf = JournalConf {
+            openraft_writer_flush_batch_bytes: 8 * 1024 * 1024,
+            ..Default::default()
+        };
+        assert!(conf.openraft_config().is_err());
+    }
+
+    #[test]
+    fn node_id_and_group_come_from_the_journal_peers() {
+        let conf = JournalConf {
+            hostname: "master1".to_string(),
+            rpc_port: 8996,
+            journal_addrs: vec![
+                RaftPeer::new(1, "master1", 8996),
+                RaftPeer::new(2, "master2", 8996),
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(conf.node_id().unwrap(), 1);
+
+        let group = conf.get_group();
+        assert_eq!(group.nodes().len(), 2);
+        assert_eq!(group.nodes().get(&2).unwrap().hostname, "master2");
+        assert_eq!(group.nodes().get(&2).unwrap().port, 8996);
+
+        let stray = JournalConf {
+            hostname: "master3".to_string(),
+            ..conf.clone()
+        };
+        assert!(stray.node_id().is_err());
     }
 
     #[test]

@@ -237,3 +237,42 @@ impl LabCodec for ReportSnapshotResponse {
         ProtoUtils::report_snapshot_response_from_proto(proto)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use openraft_core::entry::EntryPayload;
+    use openraft_core::entry::RaftEntry;
+    use openraft_core::type_config::alias::{LeaderIdOf, MembershipOf};
+    use openraft_core::vote::RaftLeaderId;
+
+    use super::*;
+    use crate::{LabCommand, LabNode};
+
+    fn log_id(term: u64, index: u64) -> LogId {
+        let leader_id = <LeaderIdOf<Config> as RaftLeaderId>::new(term, 1);
+        LogId::new(leader_id, index)
+    }
+
+    #[test]
+    fn entry_codec_round_trips_normal_and_membership_payloads() {
+        let normal = <Entry as RaftEntry>::new(
+            log_id(2, 8),
+            EntryPayload::Normal(LabCommand::new(b"journal-batch".to_vec())),
+        );
+        assert_eq!(Entry::decode(&normal.encode().unwrap()).unwrap(), normal);
+
+        let membership = MembershipOf::<Config>::new(
+            vec![BTreeSet::from([1, 2])],
+            BTreeMap::from([(1, LabNode::new("a", 1)), (2, LabNode::new("b", 2))]),
+        )
+        .unwrap();
+        let with_membership =
+            <Entry as RaftEntry>::new(log_id(2, 9), EntryPayload::Membership(membership));
+        assert_eq!(
+            Entry::decode(&with_membership.encode().unwrap()).unwrap(),
+            with_membership
+        );
+    }
+}
