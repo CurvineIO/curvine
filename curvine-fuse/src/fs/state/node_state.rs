@@ -155,9 +155,8 @@ impl NodeState {
     pub fn master_backed_nlink(&self, ino: u64) -> Option<u32> {
         self.dir_read()
             .get_inode(ino, None)
-            // A buffered UFS open rewrites `status.id` to the FUSE ino before
-            // `keep_cache`, which records that synthetic id as `master_id`.
-            // Only an actually unlinked inode may override the UFS nlink clamp.
+            // Only an actually unlinked master-backed inode may override the
+            // UFS nlink=0 clamp; non-unlinked entries keep backend/UFS attrs.
             .filter(|inode| inode.master_id.is_some() && inode.is_unlinked())
             .map(|inode| inode.nlink)
     }
@@ -861,12 +860,6 @@ impl NodeState {
     /// The master-side file id captured when `ino` was materialized (#1395).
     pub fn master_id(&self, ino: u64) -> Option<i64> {
         self.dir_read().master_id(ino)
-    }
-
-    /// Record the authoritative master file id for `ino`; see
-    /// `DirTree::set_master_id` (#2692).
-    pub fn set_master_id(&self, ino: u64, master_id: i64) {
-        self.dir_write().set_master_id(ino, master_id)
     }
 
     /// Clear inode `mark_delete` and the `deleted_children` entry for a specific
@@ -2935,16 +2928,25 @@ mod test {
                 None,
                 "synthetic FUSE ino must never be recorded as master_id"
             );
-            state.set_master_id(child_ino, synthetic as i64);
+
+            // `lookup_status_with_master_id` must also reject synthetic ids.
+            let restamped = FileStatus::with_name(synthetic as i64, "l2".to_string(), false);
+            state
+                .lookup_status_with_master_id(
+                    FUSE_ROOT_ID,
+                    "l2",
+                    &restamped,
+                    Some(synthetic as i64),
+                )
+                .unwrap();
             assert_eq!(
                 state.master_id(child_ino),
                 None,
-                "set_master_id must reject synthetic FUSE inos"
+                "lookup_status_with_master_id must reject synthetic FUSE inos"
             );
 
             // `lookup_status_with_master_id` records the authoritative backend id
             // atomically alongside the re-stamped snapshot.
-            let restamped = FileStatus::with_name(synthetic as i64, "l2".to_string(), false);
             state
                 .lookup_status_with_master_id(FUSE_ROOT_ID, "l2", &restamped, Some(42))
                 .unwrap();
@@ -2971,12 +2973,13 @@ mod test {
                 "a mismatched backend id must fail the restore identity check"
             );
 
-            // Recording is a no-op for an unknown ino and ignores id-less
-            // backend statuses.
-            state.set_master_id(999999, 42);
-            assert_eq!(state.master_id(999999), None);
-            state.set_master_id(child_ino, 0);
+            // Recording ignores id-less backend statuses without clobbering the
+            // already-recorded authoritative master id.
+            state
+                .lookup_status_with_master_id(FUSE_ROOT_ID, "l2", &restamped, Some(0))
+                .unwrap();
             assert_eq!(state.master_id(child_ino), Some(42));
+            assert_eq!(state.master_id(999999), None);
         });
     }
 

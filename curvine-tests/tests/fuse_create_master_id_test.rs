@@ -45,6 +45,23 @@ fn fs_create_records_true_master_id_on_synthetic_ino_for_both_branches() {
     let fuse = FuseFs::new(conf, rt.clone()).unwrap();
 
     rt.block_on(async {
+        // Direct regression guard: materializing a dentry from a synthetic-ino
+        // handle snapshot must never poison `master_id` (#2737).
+        let synth_probe = FileStatus::with_name(
+            (SYNTHETIC_INO_START + 1) as i64,
+            "synth_guard_probe".to_string(),
+            false,
+        );
+        let probe_attr = fuse
+            .state()
+            .lookup_status(FUSE_ROOT_ID, "synth_guard_probe", &synth_probe)
+            .unwrap();
+        assert_eq!(
+            fuse.state().master_id(probe_attr.ino),
+            None,
+            "lookup_status with synthetic FUSE ino must leave master_id unset"
+        );
+
         let cases: [(&str, &str, u32); 2] = [
             (
                 "rd_l1",
