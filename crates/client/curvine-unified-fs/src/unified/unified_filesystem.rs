@@ -456,6 +456,11 @@ impl UnifiedFileSystem {
         self.mount_cache.cached_mount_id(path)
     }
 
+    /// Batch version of [`Self::cached_mount_id`] taking the mount table read lock once.
+    pub fn cached_mount_ids(&self, paths: &[Path]) -> Vec<Option<u32>> {
+        self.mount_cache.cached_mount_ids(paths)
+    }
+
     pub fn clone_runtime(&self) -> Arc<Runtime> {
         self.cv.clone_runtime()
     }

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::fs::dcache::{CleanerTask, Inode};
+use crate::fs::dcache::{CleanerTask, Inode, MountScope};
 use crate::fs::operator::*;
 use crate::fs::plock_wait_registry::{
     LockOwner, LockWaitInfo, PlockWaitDecision, PlockWaitGuard, PlockWaitRegistry,
@@ -534,44 +534,61 @@ impl CurvineFileSystem {
         {
             let mut dir = self.state.dir_write();
 
-            // Resolve cached mount ids once per child entry so preflight and
-            // commit agree on mount/bind-view isolation (#2904).
-            let mount_ids: Vec<Option<u32>> = pending
-                .iter()
-                .map(|entry| {
-                    if entry.is_child {
-                        dir.try_get_path(header.nodeid, Some(&entry.status.name))
-                            .ok()
-                            .and_then(|path| self.state.cached_mount_id(&path))
-                    } else {
-                        None
+            // Resolve the parent directory path once and batch mount-table
+            // lookups under a single read lock so preflight and commit agree on
+            // mount/bind-view isolation without O(N*depth) walks (#2904).
+            let mount_scopes: Vec<MountScope> = match dir.try_get_path(header.nodeid, None) {
+                Ok(parent_path) => {
+                    let parent_str = parent_path.full_path();
+                    let mut child_indices = Vec::with_capacity(pending.len());
+                    let mut child_paths = Vec::with_capacity(pending.len());
+                    for (idx, entry) in pending.iter().enumerate() {
+                        if !entry.is_child {
+                            continue;
+                        }
+                        let child_str = if parent_str.ends_with(FUSE_PATH_SEPARATOR) {
+                            format!("{parent_str}{}", entry.status.name)
+                        } else {
+                            format!("{parent_str}{FUSE_PATH_SEPARATOR}{}", entry.status.name)
+                        };
+                        if let Ok(path) = Path::from_str(child_str) {
+                            child_indices.push(idx);
+                            child_paths.push(path);
+                        }
                     }
-                })
-                .collect();
+                    let resolved_ids = self.state.cached_mount_ids(&child_paths);
+                    let mut scopes = vec![MountScope::Unresolved; pending.len()];
+                    for (idx, mid) in child_indices.into_iter().zip(resolved_ids) {
+                        scopes[idx] = MountScope::Resolved(mid);
+                    }
+                    scopes
+                }
+                Err(_) => vec![MountScope::Unresolved; pending.len()],
+            };
 
             // Phase 1: preflight the whole batch without mutating the dcache.
             // A later entry may be stale (concurrent unlink); committing earlier
             // entries first would bump their lookup refs for dirents the kernel
             // never receives, i.e. refs it can never repay with FORGET.
-            for (entry, &mount_id) in pending
+            for (entry, &scope) in pending
                 .iter_mut()
-                .zip(mount_ids.iter())
+                .zip(mount_scopes.iter())
                 .filter(|(e, _)| e.is_child)
             {
                 let display_status = dir.preview_lookup_status_in_mount(
                     header.nodeid,
                     &entry.status.name,
                     entry.status.as_ref(),
-                    mount_id,
+                    scope,
                 )?;
                 entry.attr = FuseUtils::status_to_attr(&self.conf, &display_status)?;
             }
 
             // Phase 2: commit. Any failure here is still propagated, but the
             // expected failure modes were already rejected by the preflight.
-            for (entry, &mount_id) in pending
+            for (entry, &scope) in pending
                 .iter_mut()
-                .zip(mount_ids.iter())
+                .zip(mount_scopes.iter())
                 .filter(|(e, _)| e.is_child)
             {
                 let inode = dir.lookup_in_mount(
@@ -579,7 +596,7 @@ impl CurvineFileSystem {
                     &entry.status.name,
                     entry.status.as_ref().clone(),
                     plus,
-                    mount_id,
+                    scope,
                 )?;
                 entry.attr.ino = inode.ino;
             }

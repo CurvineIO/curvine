@@ -401,9 +401,7 @@ impl MountCache {
         Ok(None)
     }
 
-    /// Return the cached mount id matching `path` without triggering a network refresh.
-    pub fn cached_mount_id(&self, path: &Path) -> Option<u32> {
-        let state = self.mounts.read().unwrap();
+    fn resolve_mount_id_locked(state: &InnerMap, path: &Path) -> Option<u32> {
         if state.is_empty() {
             return None;
         }
@@ -415,6 +413,26 @@ impl MountCache {
         }
 
         None
+    }
+
+    /// Return the cached mount id matching `path` without triggering a network refresh.
+    pub fn cached_mount_id(&self, path: &Path) -> Option<u32> {
+        let state = self.mounts.read().unwrap();
+        Self::resolve_mount_id_locked(&state, path)
+    }
+
+    /// Batch version of [`Self::cached_mount_id`] that acquires the mount table
+    /// read lock once for all paths.
+    pub fn cached_mount_ids(&self, paths: &[Path]) -> Vec<Option<u32>> {
+        let state = self.mounts.read().unwrap();
+        if state.is_empty() {
+            return vec![None; paths.len()];
+        }
+
+        paths
+            .iter()
+            .map(|path| Self::resolve_mount_id_locked(&state, path))
+            .collect()
     }
 
     /// Map a bind-view path to its canonical source path. Returns the input
@@ -653,6 +671,17 @@ mod tests {
         assert_eq!(
             cache.cached_mount_id(&Path::from_str("/rw/f").unwrap()),
             Some(3)
+        );
+        let batch_paths = [
+            Path::from_str("/").unwrap(),
+            Path::from_str("/data/ds/f").unwrap(),
+            Path::from_str("/ro").unwrap(),
+            Path::from_str("/ro/f").unwrap(),
+            Path::from_str("/rw/f").unwrap(),
+        ];
+        assert_eq!(
+            cache.cached_mount_ids(&batch_paths),
+            vec![None, Some(1), Some(2), Some(2), Some(3)]
         );
     }
 }

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::fs::dcache::DirTree;
+use crate::fs::dcache::{DirTree, MountScope};
 use crate::fs::state::file_handle::FileHandle;
 use crate::fs::state::DirHandle;
 use crate::fs::state::{DirTreeLock, DirTreeReadGuard, DirTreeWriteGuard};
@@ -259,6 +259,10 @@ impl NodeState {
         self.fs.cached_mount_id(path)
     }
 
+    pub fn cached_mount_ids(&self, paths: &[Path]) -> Vec<Option<u32>> {
+        self.fs.cached_mount_ids(paths)
+    }
+
     pub fn lookup_status(
         &self,
         parent: u64,
@@ -284,14 +288,18 @@ impl NodeState {
 
         let caller_status = status.clone();
         let mut dir = self.dir_write();
-        let cache_hit = record && dir.get_inode(parent, Some(name)).is_some();
-        let mount_id = dir
-            .try_get_path(parent, Some(name))
-            .ok()
-            .and_then(|path| self.fs.cached_mount_id(&path));
+        let existing = dir.get_inode(parent, Some(name));
+        let cache_hit = record && existing.is_some();
+        let scope = match existing.and_then(|inode| inode.mount_id) {
+            Some(mid) => MountScope::Resolved(Some(mid)),
+            None => match dir.try_get_path(parent, Some(name)) {
+                Ok(path) => MountScope::Resolved(self.fs.cached_mount_id(&path)),
+                Err(_) => MountScope::Unresolved,
+            },
+        };
         let before = dir.inode_lens();
         let status = dir
-            .lookup_in_mount(parent, name, caller_status, true, mount_id)?
+            .lookup_in_mount(parent, name, caller_status, true, scope)?
             .status
             .clone();
         let after = dir.inode_lens();
@@ -412,19 +420,19 @@ impl NodeState {
         removed_parent: u64,
         removed_name: &str,
     ) -> FuseResult<()> {
-        let (master_id, needs_repoint) = {
+        let (master_id, target_mount_id, needs_repoint) = {
             let dir = self.dir_read();
             let Some(inode) = dir.get_inode(ino, None) else {
                 return Ok(());
             };
             let needs = dir.canonical_matches(ino, removed_parent, removed_name);
-            (inode.status.id, needs)
+            (inode.status.id, inode.mount_id, needs)
         };
         if !needs_repoint || master_id <= 0 {
             return Ok(());
         }
 
-        let dir_inos = self.dir_read().cached_dir_inos();
+        let dir_inos = self.dir_read().cached_dir_inos_in_mount(target_mount_id);
         for dir_ino in dir_inos {
             let path = match self.get_path_common(dir_ino, None) {
                 Ok(path) => path,
