@@ -831,7 +831,7 @@ mod tests {
 
     #[test]
     fn add_failed_worker_still_excludes_immediately() {
-        // BlockWriter open failures (and #2966) rely on this staying single-strike.
+        // Callers without an error at hand rely on this staying single-strike.
         let ctx = breaker_context(60_000);
         let (w1, w2) = (worker(1), worker(2));
         ctx.add_failed_worker(&w1);

@@ -63,7 +63,11 @@ pub fn classify(err: &FsError) -> FailureClass {
             | io::ErrorKind::NotConnected
             | io::ErrorKind::AddrNotAvailable
             | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::NetworkUnreachable => FailureClass::Hard,
+            | io::ErrorKind::NetworkUnreachable
+            // Local disk-full and read-only IO errors, the same condition
+            // as `DiskOutOfSpace` and `ReadOnly` above.
+            | io::ErrorKind::StorageFull
+            | io::ErrorKind::ReadOnlyFilesystem => FailureClass::Hard,
             _ => FailureClass::Transient,
         },
 
@@ -149,7 +153,6 @@ pub enum SuccessTransition {
 
 #[derive(Debug)]
 struct Entry {
-    addr: WorkerAddress,
     consecutive: usize,
     last_failure: Instant,
     opened_at: Option<Instant>,
@@ -172,7 +175,10 @@ impl Entry {
             None => conf
                 .window
                 .is_some_and(|w| now.saturating_duration_since(self.last_failure) > w),
-            Some(t) => now.saturating_duration_since(t) > conf.open_ttl * 2,
+            Some(t) => {
+                now.saturating_duration_since(t)
+                    > conf.open_ttl.checked_mul(2).unwrap_or(Duration::MAX)
+            }
         }
     }
 }
@@ -212,12 +218,10 @@ impl WorkerBreaker {
         let mut entries = self.entries.write();
         entries.retain(|id, e| *id == addr.worker_id || !e.is_stale(conf, now));
         let entry = entries.entry(addr.worker_id).or_insert_with(|| Entry {
-            addr: addr.clone(),
             consecutive: 0,
             last_failure: now,
             opened_at: None,
         });
-        entry.addr = addr.clone();
 
         let transition = match entry.state(conf, now) {
             BreakerState::Open => FailureTransition::AlreadyOpen,
@@ -254,6 +258,12 @@ impl WorkerBreaker {
 
     pub fn record_success(&self, worker_id: u32, now: Instant) -> SuccessTransition {
         if self.tracked.load(Ordering::Acquire) == 0 {
+            return SuccessTransition::Untracked;
+        }
+        // Other workers being tracked must not make every healthy complete()
+        // take the write lock. Stale entries are still pruned by the next
+        // recorded failure or tracked success.
+        if !self.entries.read().contains_key(&worker_id) {
             return SuccessTransition::Untracked;
         }
 
@@ -353,6 +363,8 @@ mod tests {
             (io(io::ErrorKind::AddrNotAvailable), Hard),
             (io(io::ErrorKind::HostUnreachable), Hard),
             (io(io::ErrorKind::NetworkUnreachable), Hard),
+            (io(io::ErrorKind::StorageFull), Hard),
+            (io(io::ErrorKind::ReadOnlyFilesystem), Hard),
             (FsError::block_not_found(1), Ignore),
             (
                 FsError::BlockIsWriting(ErrorImpl::with_source("w".into())),
@@ -581,6 +593,59 @@ mod tests {
             b.record_failure(&addr(1), FailureClass::Transient, Instant::now()),
             FailureTransition::TrippedThreshold
         );
+    }
+
+    #[test]
+    fn disk_full_io_errors_trip_immediately() {
+        // Local ENOSPC / EROFS surface as raw IO errors, not as the
+        // DiskOutOfSpace / ReadOnly variants.
+        for (id, raw) in [(1, 28), (2, 30)] {
+            let err = FsError::io(io::Error::from_raw_os_error(raw)).ctx("write block");
+            assert_eq!(classify(&err), FailureClass::Hard, "{err:?}");
+            let b = breaker(3);
+            let now = Instant::now();
+            assert_eq!(
+                b.record_failure(&addr(id), classify(&err), now),
+                FailureTransition::TrippedHard
+            );
+            assert!(b.is_open(id, now));
+        }
+    }
+
+    #[test]
+    fn success_on_an_untracked_worker_leaves_others_alone() {
+        let b = breaker(3);
+        let now = Instant::now();
+        b.record_failure(&addr(1), FailureClass::Transient, now);
+        b.record_failure(&addr(2), FailureClass::Hard, now);
+        assert_eq!(b.record_success(3, now), SuccessTransition::Untracked);
+        assert_eq!(b.tracked(), 2);
+        assert!(b.is_open(2, now));
+        assert_eq!(
+            b.record_failure(&addr(1), FailureClass::Transient, now),
+            FailureTransition::Counted { consecutive: 2 }
+        );
+    }
+
+    #[test]
+    fn extreme_open_ttl_does_not_overflow() {
+        let b = WorkerBreaker::new(BreakerConf {
+            threshold: 3,
+            window: None,
+            open_ttl: Duration::MAX,
+        });
+        let t0 = Instant::now();
+        b.record_failure(&addr(1), FailureClass::Hard, t0);
+        // Both paths run the stale-entry sweep, which doubles open_ttl.
+        let later = t0 + Duration::from_secs(3600);
+        assert_eq!(
+            b.record_failure(&addr(2), FailureClass::Transient, later),
+            FailureTransition::Counted { consecutive: 1 }
+        );
+        assert_eq!(b.record_success(2, later), SuccessTransition::Reset);
+        assert!(b.is_open(1, later));
+        assert_eq!(b.open_workers(later), vec![1]);
+        assert_eq!(b.tracked(), 1);
     }
 
     #[test]

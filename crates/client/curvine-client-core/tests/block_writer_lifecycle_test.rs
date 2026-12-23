@@ -6,8 +6,8 @@
 //! writer keeps its file and lease together in detached blocking tasks.
 
 use curvine_client_core::block::{
-    BatchBlockWriterLocal, BlockReader, BlockReaderRemote, BlockWriter, BlockWriterLocal,
-    BlockWriterRemote,
+    BatchBlockWriter, BatchBlockWriterLocal, BlockReader, BlockReaderRemote, BlockWriter,
+    BlockWriterLocal, BlockWriterRemote,
 };
 use curvine_client_core::file::{FailureTransition, FsContext};
 use curvine_config::ClusterConf;
@@ -117,7 +117,7 @@ impl MessageHandler for WriteHandler {
         self.reply != Some(msg.request_status())
             || !matches!(
                 RpcCode::from(msg.code()),
-                RpcCode::WriteBlock | RpcCode::ReadBlock
+                RpcCode::WriteBlock | RpcCode::ReadBlock | RpcCode::WriteBlocksBatch
             )
     }
 
@@ -805,8 +805,8 @@ fn three_replica_open_degrades_when_one_worker_fails() {
         let block = ExtendedBlock::new(105, 0, StorageType::Disk, FileType::File);
         let locate = LocatedBlock::new(block, vec![w1.clone(), w2.clone(), w3.clone()]);
         let mut writer = BlockWriter::new(ctx.clone(), locate, 0, 64).await.unwrap();
-        // Open failures go through add_failed_worker, which trips the breaker
-        // whatever the threshold.
+        // Open failures are classified like mid-stream ones; the fixture's
+        // generic error is transient and this context's threshold is 1.
         assert!(ctx.is_failed_worker(&w2));
         assert!(!ctx.is_failed_worker(&w1));
         assert!(!ctx.is_failed_worker(&w3));
@@ -1332,5 +1332,73 @@ fn connection_refused_trips_the_breaker_immediately() {
         );
         assert!(ctx.is_failed_worker(&dead));
         assert_eq!(ctx.exclude_workers(), vec![252]);
+    });
+}
+
+#[test]
+fn request_level_open_error_does_not_exclude_the_worker() {
+    let (w1, _obs1) = spawn_mock_worker(261, None);
+    let (reject, _) = rejection(
+        Arc::new(|| {
+            curvine_error::FsError::BlockIsWriting(curvine_core_error::ErrorImpl::with_source(
+                "block 360 is already being written".into(),
+            ))
+        }),
+        None,
+    );
+    let (w2, _obs2) = spawn_mock_worker_with(262, Some(RequestStatus::Open), reject);
+    // Even a threshold of 1 must not exclude a worker for a request-level
+    // error at Open.
+    let ctx = remote_test_context_with_threshold(1);
+
+    ctx.clone_runtime().block_on(async {
+        // The open degrades past w2, but w2 stays allocatable.
+        assert_eq!(write_block(&ctx, 360, &w1, &w2).await, vec![261]);
+        assert!(!ctx.is_failed_worker(&w2));
+        assert!(ctx.exclude_workers().is_empty());
+    });
+}
+
+// Open a one-block batch on `workers`, write it and complete it.
+async fn write_batch(ctx: &Arc<FsContext>, id: i64, workers: &[&WorkerAddress]) -> FsResult<()> {
+    let block = ExtendedBlock::new(id, 0, StorageType::Disk, FileType::File);
+    let locate = LocatedBlock::new(block, workers.iter().map(|w| (*w).clone()).collect());
+    let mut batch = BatchBlockWriter::new(ctx.clone(), vec![locate]).await?;
+    let path = Path::from_str(format!("/batch-{id}")).unwrap();
+    batch.write(&[(&path, "batch")]).await?;
+    batch.complete().await?;
+    Ok(())
+}
+
+#[test]
+fn batch_write_errors_are_classified_by_the_breaker() {
+    let (w1, _obs1) = spawn_mock_worker(271, None);
+    let (reject, _) = rejection(transient(), Some(1));
+    let (transient_worker, _) = spawn_mock_worker_with(272, Some(RequestStatus::Running), reject);
+    let (reject, _) = rejection(
+        Arc::new(|| curvine_error::FsError::disk_out_of_space("no space left on any dir")),
+        None,
+    );
+    let (hard_worker, _) = spawn_mock_worker_with(273, Some(RequestStatus::Running), reject);
+    let ctx = remote_test_context_with_threshold(3);
+
+    ctx.clone_runtime().block_on(async {
+        // One transient batch write error is below the threshold.
+        assert!(write_batch(&ctx, 370, &[&w1, &transient_worker])
+            .await
+            .is_err());
+        assert!(!ctx.is_failed_worker(&transient_worker));
+        assert!(ctx.exclude_workers().is_empty());
+        // The rejection budget is spent, so the next batch completes on it.
+        write_batch(&ctx, 371, &[&w1, &transient_worker])
+            .await
+            .unwrap();
+
+        // A hard batch write error trips the breaker at once.
+        assert!(write_batch(&ctx, 372, &[&w1, &hard_worker]).await.is_err());
+        assert!(ctx.is_failed_worker(&hard_worker));
+        assert_eq!(ctx.exclude_workers(), vec![273]);
+        assert!(!ctx.is_failed_worker(&w1));
+        assert!(!ctx.is_failed_worker(&transient_worker));
     });
 }

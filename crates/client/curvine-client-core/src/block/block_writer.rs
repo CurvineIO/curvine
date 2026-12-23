@@ -462,9 +462,9 @@ impl BlockWriter {
                     WriterAdapter::new(fs_context, locate, addr, pos, block_size).await
                 }
             },
-            |idx, _| {
+            |idx, e| {
                 let addr = &locate.locs[idx];
-                fs_context.add_failed_worker(addr);
+                fs_context.record_worker_failure(addr, e);
                 if allow_degrade {
                     failed_addrs.push(addr.clone());
                 }
