@@ -18,10 +18,13 @@ curvine-config = { workspace = true }
 curvine-error = { workspace = true }
 curvine-fault = { workspace = true }
 curvine-io = { workspace = true }
+curvine-net = { workspace = true }
 curvine-rpc = { workspace = true }
 curvine-runtime = { workspace = true }
 curvine-rocksdb = { workspace = true }
 bytes = { workspace = true }
+flate2 = { workspace = true }
+futures = { workspace = true }
 log = { workspace = true }
 num_enum = { workspace = true }
 prost = { workspace = true }

@@ -1,0 +1,511 @@
+// Copyright 2026 OPPO.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use curvine_core_error::err_box;
+use curvine_io::DataSlice;
+use curvine_runtime::common::{ByteUnit, FileUtils, TimeSpent};
+use log::{info, warn};
+use tokio::sync::Semaphore;
+use tokio::task::{spawn_blocking, JoinSet};
+
+use crate::codec::SnapshotDownloadResponseProto;
+use crate::rpc::RaftClientFactory;
+use crate::snapshot::{FileWriter, SnapshotClient};
+use crate::types::{SnapshotFileInfo, SnapshotFileList};
+use crate::{LabError, LabResult, RaftUtils};
+
+struct StagingGuard {
+    dir: String,
+    keep: bool,
+}
+
+impl StagingGuard {
+    fn new(dir: impl Into<String>) -> Self {
+        Self {
+            dir: dir.into(),
+            keep: false,
+        }
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        if let Err(e) = FileUtils::delete_path(&self.dir, true) {
+            warn!(
+                "failed to clean up snapshot staging directory {}: {}",
+                self.dir, e
+            );
+        }
+    }
+}
+
+/// Downloads every file of one snapshot in parallel into `snapshot_dir`.
+///
+/// Each file is pulled over its own connection in chunks; the last chunk
+/// carries the sender's checksum, which the writer verifies against the bytes
+/// it wrote. A failed transfer is not retried: the node restarts and downloads
+/// the snapshot again.
+pub struct DownloadJob {
+    node_id: u64,
+    chunk_size: usize,
+    parallel: usize,
+    snapshot_dir: String,
+    files: SnapshotFileList,
+    factory: RaftClientFactory,
+}
+
+impl DownloadJob {
+    pub fn new(
+        node_id: u64,
+        snapshot_dir: String,
+        files: SnapshotFileList,
+        chunk_size: usize,
+        parallel: usize,
+        factory: RaftClientFactory,
+    ) -> Self {
+        Self {
+            node_id,
+            chunk_size,
+            parallel,
+            snapshot_dir,
+            files,
+            factory,
+        }
+    }
+
+    pub async fn run(&mut self) -> LabResult<String> {
+        let dir = self.snapshot_dir.clone();
+        let mut guard = StagingGuard::new(dir.as_str());
+        self.run0().await?;
+        guard.keep = true;
+        Ok(dir)
+    }
+
+    fn get_write_path(&self, file: &SnapshotFileInfo) -> LabResult<String> {
+        let path = RaftUtils::snapshot_file_path(&self.snapshot_dir, &file.path)?;
+        if let Some(parent) = Path::new(&path).parent() {
+            if !parent.exists() {
+                FileUtils::create_dir(parent, true)?;
+            }
+        }
+
+        Ok(path)
+    }
+
+    fn effective_parallel(parallel: usize, total: usize) -> usize {
+        parallel.max(1).min(total.max(1))
+    }
+
+    async fn run0(&mut self) -> LabResult<()> {
+        FileUtils::create_dir(&self.snapshot_dir, true)?;
+
+        let total = self.files.files.len();
+        let total_bytes: u64 = self.files.files.iter().map(|file| file.len).sum();
+        let parallel = Self::effective_parallel(self.parallel, total);
+        let spend = TimeSpent::new();
+        info!(
+            "Snapshot {} download start, files {}, size {}, parallel {}, owner node {}",
+            self.files.dir,
+            total,
+            ByteUnit::new(total_bytes),
+            parallel,
+            self.node_id
+        );
+
+        let semaphore = Arc::new(Semaphore::new(parallel));
+        let mut tasks: JoinSet<LabResult<()>> = JoinSet::new();
+
+        for file in self.files.files.iter().cloned() {
+            let path = self.get_write_path(&file)?;
+
+            let semaphore = semaphore.clone();
+            let factory = self.factory.clone();
+            let dir = self.files.dir.clone();
+            let node_id = self.node_id;
+            let chunk_size = self.chunk_size;
+
+            tasks.spawn(async move {
+                let _permit = semaphore
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| LabError::other(format!("Snapshot download cancelled: {}", e)))?;
+
+                let writer = FileWriter::from_file(&path, chunk_size)?;
+                Self::download_file(&factory, node_id, &dir, file, writer).await
+            });
+        }
+
+        let mut failure: Option<LabError> = None;
+        while let Some(joined) = tasks.join_next().await {
+            let err = match joined {
+                Ok(Ok(())) => continue,
+                Ok(Err(e)) => e,
+                Err(e) => LabError::from(e),
+            };
+
+            tasks.abort_all();
+            if failure.is_none() {
+                failure = Some(err);
+            }
+        }
+
+        match failure {
+            Some(e) => Err(e),
+            None => {
+                info!(
+                    "Snapshot {} download complete, files {}, size {}, cost {} ms",
+                    self.files.dir,
+                    total,
+                    ByteUnit::new(total_bytes),
+                    spend.used_ms()
+                );
+                Ok(())
+            }
+        }
+    }
+
+    async fn download_file(
+        factory: &RaftClientFactory,
+        node_id: u64,
+        dir: &str,
+        file: SnapshotFileInfo,
+        writer: FileWriter,
+    ) -> LabResult<()> {
+        let client = factory.create_client(node_id).await?;
+        let mtime = file.mtime;
+        let client = SnapshotClient::new(dir.to_string(), file, client);
+        let writer = Arc::new(Mutex::new(writer));
+        let spend = TimeSpent::new();
+        let mut seq_id = 0;
+
+        client.open_file(seq_id).await?;
+        seq_id += 1;
+        loop {
+            let msg = client.read_data(seq_id).await?;
+            seq_id += 1;
+
+            // Check whether the read is finished.
+            if msg.header_len() > 0 {
+                let header: SnapshotDownloadResponseProto = msg.parse_header()?;
+                if !header.is_last {
+                    return err_box!(
+                        "snapshot file {} ended without the last chunk",
+                        client.file_path()
+                    );
+                }
+
+                let (written_len, receiver_checksum) = {
+                    let writer = writer.lock().unwrap_or_else(|e| e.into_inner());
+                    (writer.write_len(), writer.checksum())
+                };
+                let sender_checksum = header.checksum;
+                if written_len != client.file_len() || sender_checksum != receiver_checksum {
+                    return err_box!(
+                        "Snapshot file {} verification failed, \
+                        written_len: {}, expected_len: {}, \
+                        receiver_checksum: {}, sender_checksum: {}",
+                        client.file_path(),
+                        written_len,
+                        client.file_len(),
+                        receiver_checksum,
+                        sender_checksum
+                    );
+                }
+
+                let completed = writer.clone();
+                spawn_blocking(move || {
+                    completed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .complete(mtime)
+                })
+                .await
+                .map_err(LabError::other)??;
+
+                info!(
+                    "Snapshot file {} from {} download complete, len {}, cost {} ms",
+                    client.file_path(),
+                    client.remote_addr(),
+                    ByteUnit::new(client.file_len()),
+                    spend.used_ms()
+                );
+                return Ok(());
+            }
+
+            match msg.data {
+                DataSlice::Buffer(buf) => {
+                    let writer = writer.clone();
+                    spawn_blocking(move || {
+                        writer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .write_chunk(&buf[..])
+                    })
+                    .await
+                    .map_err(LabError::other)??;
+                }
+                _ => return err_box!("Unsupported data transfer method"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use curvine_config::{JournalConf, RaftPeer};
+    use curvine_net::net::{ConnState, NetUtils};
+    use curvine_rpc::handler::{HandlerService, MessageHandler};
+    use curvine_rpc::message::{Builder, Message, RequestStatus};
+    use curvine_rpc::server::{RpcServer, ServerConf};
+    use curvine_runtime::common::{FileUtils, Utils};
+    use curvine_runtime::runtime::Runtime;
+
+    use crate::codec::SnapshotDownloadResponseProto;
+    use crate::rpc::RaftClientFactory;
+    use crate::snapshot::{SnapshotDirManager, SnapshotDownloadHandler};
+    use crate::{LabError, LabGroup, LabNode, LabResult, SnapshotFileList};
+    use curvine_runtime::common::FastHashMap;
+
+    use super::DownloadJob;
+
+    #[derive(Default)]
+    struct DownloadStats {
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+    }
+
+    impl DownloadStats {
+        fn enter(&self) {
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(current, Ordering::SeqCst);
+        }
+
+        fn leave(&self) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct DownloadTestService {
+        dirs: SnapshotDirManager,
+        chunk_size: usize,
+        stats: Arc<DownloadStats>,
+        open_delay: Duration,
+        corrupt_checksum: bool,
+    }
+
+    struct DownloadTestHandler {
+        inner: Mutex<SnapshotDownloadHandler>,
+        stats: Arc<DownloadStats>,
+        open_delay: Duration,
+        corrupt_checksum: bool,
+    }
+
+    impl HandlerService for DownloadTestService {
+        type Item = DownloadTestHandler;
+
+        fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
+            DownloadTestHandler {
+                inner: Mutex::new(SnapshotDownloadHandler::new(
+                    self.chunk_size,
+                    self.dirs.clone(),
+                )),
+                stats: self.stats.clone(),
+                open_delay: self.open_delay,
+                corrupt_checksum: self.corrupt_checksum,
+            }
+        }
+    }
+
+    impl MessageHandler for DownloadTestHandler {
+        type Error = LabError;
+
+        fn handle(&self, msg: &Message) -> LabResult<Message> {
+            if msg.request_status() == RequestStatus::Open {
+                self.stats.enter();
+                if !self.open_delay.is_zero() {
+                    std::thread::sleep(self.open_delay);
+                }
+            }
+
+            let result = {
+                let mut handler = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                handler.handle(msg)
+            };
+
+            if msg.request_status() == RequestStatus::Open {
+                self.stats.leave();
+            }
+
+            let rep = result?;
+            if !self.corrupt_checksum || rep.header_len() == 0 {
+                return Ok(rep);
+            }
+            let mut header: SnapshotDownloadResponseProto = rep.parse_header()?;
+            if !header.is_last {
+                return Ok(rep);
+            }
+            header.checksum = header.checksum.wrapping_add(1);
+            Ok(Builder::success(msg).proto_header(header).build())
+        }
+    }
+
+    fn client_factory(port: u16) -> RaftClientFactory {
+        let conf = JournalConf {
+            hostname: "127.0.0.1".to_string(),
+            rpc_port: port,
+            journal_addrs: vec![RaftPeer::new(1, "127.0.0.1", port)],
+            ..Default::default()
+        };
+
+        let mut nodes = FastHashMap::default();
+        nodes.insert(1, LabNode::new("127.0.0.1", port as u32));
+        let group = LabGroup::new(nodes);
+
+        let rt = Arc::new(Runtime::new("openraft-download-test", 2, 4));
+        RaftClientFactory::new(rt, conf.new_client_conf(), group).unwrap()
+    }
+
+    #[test]
+    fn effective_parallel_is_bounded_by_the_file_count() {
+        assert_eq!(DownloadJob::effective_parallel(8, 3), 3);
+        assert_eq!(DownloadJob::effective_parallel(8, 100), 8);
+    }
+
+    #[test]
+    fn effective_parallel_never_drops_to_zero() {
+        // A zero would create an empty semaphore and block every transfer.
+        assert_eq!(DownloadJob::effective_parallel(0, 4), 1);
+        assert_eq!(DownloadJob::effective_parallel(8, 0), 1);
+    }
+
+    #[tokio::test]
+    async fn download_job_copies_files_in_parallel_and_restores_metadata() {
+        let source = Utils::test_sub_dir(format!("openraft-dl-src-{}", Utils::rand_id()));
+        let data_a: Vec<u8> = (0..6000).map(|i| (i % 251) as u8).collect();
+        let data_b: Vec<u8> = (0..3500).map(|i| (i % 241) as u8).collect();
+        std::fs::write(Path::new(&source).join("000005.sst"), &data_a).unwrap();
+        std::fs::write(Path::new(&source).join("000006.sst"), &data_b).unwrap();
+        let files = SnapshotFileList::scan(&source).unwrap();
+        assert_eq!(files.files.len(), 2);
+
+        let target_root = Utils::test_sub_dir(format!("openraft-dl-dst-{}", Utils::rand_id()));
+        let snapshot_dir = format!("{}/ck-1", target_root);
+        let port = NetUtils::hold_available_port();
+        let stats = Arc::new(DownloadStats::default());
+        let service = DownloadTestService {
+            dirs: SnapshotDirManager::new(),
+            chunk_size: 1024,
+            stats: stats.clone(),
+            open_delay: Duration::from_millis(150),
+            corrupt_checksum: false,
+        };
+
+        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+        server_conf.io_threads = 2;
+        server_conf.worker_threads = 8;
+        let server = RpcServer::new(server_conf, service);
+        let stop = server.stop_handle();
+        let mut listener = RpcServer::run_server(server);
+        listener.wait_startup().await.unwrap();
+
+        let factory = client_factory(port);
+        let mut job = DownloadJob::new(1, snapshot_dir.clone(), files.clone(), 1024, 2, factory);
+        let result = tokio::time::timeout(Duration::from_secs(15), job.run())
+            .await
+            .expect("parallel download must not hang");
+        stop.notify_waiters();
+
+        let dir = result.unwrap();
+        assert_eq!(dir, snapshot_dir);
+        let max_active = stats.max_active.load(Ordering::SeqCst);
+        assert_eq!(
+            max_active, 2,
+            "parallel download must keep two files active at the same time"
+        );
+        for file in &files.files {
+            let source_path = Path::new(&source).join(&file.path);
+            let target_path = Path::new(&snapshot_dir).join(&file.path);
+            assert_eq!(
+                std::fs::read(&target_path).unwrap(),
+                std::fs::read(&source_path).unwrap()
+            );
+            let meta = std::fs::metadata(&target_path).unwrap();
+            assert_eq!(FileUtils::mtime(&meta).unwrap(), file.mtime);
+        }
+
+        let _ = FileUtils::delete_path(&source, true);
+        let _ = FileUtils::delete_path(&target_root, true);
+    }
+
+    #[tokio::test]
+    async fn checksum_mismatch_fails_and_removes_the_staging_directory() {
+        let source = Utils::test_sub_dir(format!("openraft-dl-bad-src-{}", Utils::rand_id()));
+        let data: Vec<u8> = (0..5000).map(|i| (i % 239) as u8).collect();
+        std::fs::write(Path::new(&source).join("000007.sst"), &data).unwrap();
+        let files = SnapshotFileList::scan(&source).unwrap();
+        assert_eq!(files.files.len(), 1);
+
+        let target_root = Utils::test_sub_dir(format!("openraft-dl-bad-dst-{}", Utils::rand_id()));
+        let snapshot_dir = format!("{}/ck-1", target_root);
+        let port = NetUtils::hold_available_port();
+        let service = DownloadTestService {
+            dirs: SnapshotDirManager::new(),
+            chunk_size: 1024,
+            stats: Arc::new(DownloadStats::default()),
+            open_delay: Duration::ZERO,
+            corrupt_checksum: true,
+        };
+
+        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+        server_conf.io_threads = 2;
+        server_conf.worker_threads = 8;
+        let server = RpcServer::new(server_conf, service);
+        let stop = server.stop_handle();
+        let mut listener = RpcServer::run_server(server);
+        listener.wait_startup().await.unwrap();
+
+        let factory = client_factory(port);
+        let mut job = DownloadJob::new(1, snapshot_dir.clone(), files.clone(), 1024, 1, factory);
+        let result = tokio::time::timeout(Duration::from_secs(15), job.run())
+            .await
+            .expect("checksum failure must return promptly");
+        stop.notify_waiters();
+
+        let err = result.expect_err("a corrupted checksum must fail the download");
+        assert!(
+            err.to_string().contains("verification failed"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(
+            !FileUtils::exists(&snapshot_dir),
+            "failed download must remove its staging directory: {}",
+            snapshot_dir
+        );
+
+        let _ = FileUtils::delete_path(&source, true);
+        let _ = FileUtils::delete_path(&target_root, true);
+    }
+}
