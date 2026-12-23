@@ -14,11 +14,6 @@
 
 use openraft_core::type_config::alias::{EntryOf, LogIdOf, VoteOf};
 
-#[cfg(not(feature = "fault-injection"))]
-pub(crate) use curvine_fault::__noop_fault_point as fault_point;
-#[cfg(feature = "fault-injection")]
-pub(crate) use curvine_fault::fault_point;
-
 /// Expose the exact openraft version this crate depends on so external state
 /// machines implement the same traits.
 pub use openraft_core;

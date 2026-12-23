@@ -17,9 +17,10 @@ use std::io;
 
 use crate::types::LabNode;
 use crate::types::LabTypeConfig;
-use bytes::{BufMut, BytesMut};
-use curvine_core_error::{CommonError, ErrorExt};
+use bytes::BytesMut;
+use curvine_core_error::{CommonError, ErrorDecoder, ErrorExt, ErrorImpl, StringError};
 use curvine_io::IOError;
+use num_enum::{FromPrimitive, IntoPrimitive};
 use openraft_core::error::{NetworkError, RPCError, StreamingError, Unreachable};
 use openraft_core::errors::ClientWriteError;
 use openraft_core::errors::Fatal;
@@ -132,6 +133,37 @@ impl LabError {
             _ => io::ErrorKind::Other,
         }
     }
+
+    /// Wire tag naming this variant so it survives the ORPC round trip.
+    fn kind(&self) -> LabErrorKind {
+        match self {
+            Self::NotLeader(_) => LabErrorKind::NotLeader,
+            Self::LeaderNotReady => LabErrorKind::LeaderNotReady,
+            Self::QuorumNotEnough { .. } => LabErrorKind::QuorumNotEnough,
+            Self::Raft(_) => LabErrorKind::Raft,
+            Self::IO(_) => LabErrorKind::IO,
+            Self::RPC(_) => LabErrorKind::Rpc,
+            Self::Other(_) => LabErrorKind::Other,
+        }
+    }
+}
+
+/// Wire tag naming the [`LabError`] variant, mirroring `curvine_error::ErrorKind`.
+/// Combined with [`ErrorImpl`]'s `data` field it keeps the routing variants from
+/// collapsing into [`LabError::Other`] across the ORPC round trip.
+#[repr(i32)]
+#[derive(Debug, Copy, Clone, IntoPrimitive, FromPrimitive)]
+enum LabErrorKind {
+    NotLeader = 1,
+    LeaderNotReady = 2,
+    QuorumNotEnough = 3,
+    Raft = 4,
+    IO = 5,
+    Rpc = 6,
+    Other = 7,
+
+    #[num_enum(default)]
+    Unknown = 10000,
 }
 
 impl ErrorExt for LabError {
@@ -146,14 +178,49 @@ impl ErrorExt for LabError {
         }
     }
 
+    /// Frames the error as a [`LabErrorKind`] tag plus the message, with the
+    /// routing fields carried in [`ErrorImpl`]'s `data`. A message alone would
+    /// lose the variant, turning a retryable `NotLeader`/`LeaderNotReady`/
+    /// `QuorumNotEnough` into a non-retryable `Other` and dropping the leader
+    /// hint after an ORPC round trip.
     fn encode(&self) -> BytesMut {
-        let mut buf = BytesMut::new();
-        buf.put_slice(self.to_string().as_bytes());
-        buf
+        let message = self.to_string();
+        match self {
+            Self::NotLeader(error) => {
+                ErrorImpl::with_data(StringError::from(message), error.clone())
+                    .encode(LabErrorKind::NotLeader)
+            }
+            Self::QuorumNotEnough { cluster, got } => ErrorImpl::with_data(
+                StringError::from(message),
+                (cluster.clone(), got.iter().copied().collect::<Vec<u64>>()),
+            )
+            .encode(LabErrorKind::QuorumNotEnough),
+            other => ErrorImpl::<StringError, ()>::with_source(StringError::from(message))
+                .encode(other.kind()),
+        }
     }
 
     fn decode(byte: BytesMut) -> Self {
-        Self::Other(String::from_utf8_lossy(&byte).into_owned())
+        let mut decoder = ErrorDecoder::new(byte);
+        match decoder.kind() {
+            LabErrorKind::NotLeader => match decoder.get_data::<ForwardToLeader<Config>>() {
+                Some(error) => Self::NotLeader(error),
+                None => Self::Other(decoder.source.to_string()),
+            },
+            LabErrorKind::LeaderNotReady => Self::LeaderNotReady,
+            LabErrorKind::QuorumNotEnough => match decoder.get_data::<(String, Vec<u64>)>() {
+                Some((cluster, got)) => Self::QuorumNotEnough {
+                    cluster,
+                    got: got.into_iter().collect(),
+                },
+                None => Self::Other(decoder.source.to_string()),
+            },
+            LabErrorKind::IO => Self::IO(io::Error::other(decoder.source.to_string())),
+            LabErrorKind::Raft
+            | LabErrorKind::Rpc
+            | LabErrorKind::Other
+            | LabErrorKind::Unknown => Self::Other(decoder.source.to_string()),
+        }
     }
 
     fn should_retry(&self) -> bool {
@@ -441,6 +508,47 @@ mod tests {
     fn should_retry_mirrors_retry_leader() {
         assert!(LabError::from(forward(2)).should_retry());
         assert!(!LabError::from(io::Error::other("disk full")).should_retry());
+    }
+
+    #[test]
+    fn routing_errors_survive_the_wire_round_trip() {
+        let not_leader = LabError::from(forward(2).with_reason(ForwardReason::LeadershipTransfer));
+        let decoded = LabError::decode(not_leader.encode());
+        assert!(matches!(&decoded, LabError::NotLeader(f) if f.leader_id == Some(2)));
+        assert_eq!(
+            decoded.forward_reason(),
+            Some(ForwardReason::LeadershipTransfer)
+        );
+        assert!(decoded.should_retry());
+        assert_eq!(decoded.to_string(), not_leader.to_string());
+
+        let not_ready = LabError::from(ForwardToLeader::<Config>::empty());
+        let decoded = LabError::decode(not_ready.encode());
+        assert!(matches!(decoded, LabError::LeaderNotReady));
+        assert!(decoded.should_retry());
+
+        let quorum = LabError::QuorumNotEnough {
+            cluster: "1,2,3".to_string(),
+            got: BTreeSet::from([1, 2]),
+        };
+        let decoded = LabError::decode(quorum.encode());
+        assert!(matches!(
+            &decoded,
+            LabError::QuorumNotEnough { cluster, got }
+                if cluster == "1,2,3" && got == &BTreeSet::from([1, 2])
+        ));
+        assert!(decoded.should_retry());
+
+        let io_error = LabError::from(io::Error::new(io::ErrorKind::InvalidData, "bad payload"));
+        let decoded = LabError::decode(io_error.encode());
+        assert!(matches!(&decoded, LabError::IO(_)));
+        assert_eq!(decoded.to_string(), "bad payload");
+        assert!(!decoded.should_retry());
+
+        let other = LabError::other("boom");
+        let decoded = LabError::decode(other.encode());
+        assert_eq!(decoded.to_string(), "boom");
+        assert!(!decoded.should_retry());
     }
 
     #[tokio::test]

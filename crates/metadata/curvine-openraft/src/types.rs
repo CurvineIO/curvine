@@ -174,17 +174,20 @@ impl SnapshotFileList {
         })
     }
 
-    /// Verifies the directory exists and every recorded file still matches its
-    /// length and mtime.
+    /// Verifies the checkpoint root is a directory and every recorded file
+    /// still matches its length and mtime.
     pub fn check_ready(&self) -> LabResult<()> {
         if self.dir.is_empty() {
             return err_ext!(LabError::invalid(
                 "snapshot checkpoint directory is not recorded"
             ));
         }
-        if !FileUtils::exists(&self.dir) {
+        let meta = FileUtils::metadata(&self.dir).map_err(|e| {
+            LabError::other(format!("snapshot checkpoint directory {}: {e}", self.dir))
+        })?;
+        if !meta.is_dir() {
             return err_ext!(LabError::invalid(format!(
-                "snapshot checkpoint directory {} does not exist",
+                "snapshot checkpoint directory {} is not a directory",
                 self.dir
             )));
         }
@@ -359,13 +362,32 @@ mod tests {
             "the error must name the file: {err}"
         );
 
+        let missing_dir = format!("{dir}-missing");
         let missing = SnapshotFileList {
-            dir: format!("{dir}-missing"),
+            dir: missing_dir.clone(),
             files: vec![],
         };
         let err = missing.check_ready().unwrap_err().to_string();
         assert!(
-            err.contains("does not exist"),
+            err.contains(&missing_dir),
+            "the error must name the path: {err}"
+        );
+    }
+
+    #[test]
+    fn check_ready_rejects_a_file_in_place_of_the_directory() {
+        let dir = curvine_runtime::common::Utils::test_sub_dir(format!(
+            "openraft-ready-file-{}",
+            curvine_runtime::common::Utils::rand_id()
+        ));
+        let list = SnapshotFileList::scan(&dir).unwrap();
+
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::write(&dir, b"not a directory").unwrap();
+
+        let err = list.check_ready().unwrap_err().to_string();
+        assert!(
+            err.contains("not a directory"),
             "the error must name the cause: {err}"
         );
     }
