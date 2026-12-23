@@ -59,6 +59,8 @@ pub struct FsDir {
 pub(crate) struct CacheInvalidationResult {
     pub delete_result: DeleteResult,
     pub invalidated_block_ids: HashSet<i64>,
+    /// Number of UFS-backed files whose cache copy was invalidated to UFS-only.
+    pub invalidated_files: usize,
 }
 
 impl CacheInvalidationResult {
@@ -73,6 +75,7 @@ impl CacheInvalidationResult {
         }
         self.invalidated_block_ids
             .extend(other.invalidated_block_ids);
+        self.invalidated_files += other.invalidated_files;
     }
 }
 
@@ -739,6 +742,11 @@ impl FsDir {
                 let x_attr = new_inode.x_attr_mut()?;
                 x_attr.remove(trash::TRASH_XATTR_ORIGIN);
                 x_attr.remove(trash::TRASH_XATTR_DELETE_MS);
+                // Leaving the trash re-enters the TTL index, and the deadline
+                // derives from `mtime + ttl_ms`: keeping the pre-trash mtime
+                // can leave it already past due, so the next cleanup would
+                // delete the just-restored file with SkipTrash.
+                new_inode.update_mtime(mtime);
             }
         }
 
@@ -1434,6 +1442,7 @@ impl FsDir {
                 .invalidated_block_ids
                 .extend(file.blocks.iter().map(|block| block.id));
             if file.invalidate_cache() {
+                result.invalidated_files += 1;
                 result.delete_result.blocks.extend(locations);
                 changed_inodes.push(inode);
             }

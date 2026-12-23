@@ -26,7 +26,7 @@ mod raft_peer;
 pub use self::raft_peer::RaftPeer;
 
 mod journal_conf;
-pub use self::journal_conf::{JournalConf, LogBackend};
+pub use self::journal_conf::{JournalBackend, JournalConf, LogBackend, WriteAcks};
 
 mod master_conf;
 pub use self::master_conf::MasterConf;

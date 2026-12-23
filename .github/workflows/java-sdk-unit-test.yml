@@ -34,6 +34,7 @@ jobs:
     # LibFsTest, CurvineFileSystemTest, BenchTest, ShellTest) must stay out.
     env:
       PURE_JAVA_TESTS: >-
+        CurvineExceptionTest,
         CurvineFileSystemLifecycleTest,
         CurvineFileSystemMkdirsTest,
         CurvineFileSystemMountCacheKeyTest,

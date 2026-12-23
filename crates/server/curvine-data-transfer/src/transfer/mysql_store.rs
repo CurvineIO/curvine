@@ -1634,28 +1634,35 @@ fn select_jobs(
 }
 
 fn list_filter_mysql_params(filter: &TransferListFilter) -> (String, Vec<MysqlValue>) {
-    let mut clauses = Vec::new();
+    let mut clauses: Vec<String> = Vec::new();
     let mut values = Vec::new();
     if let Some(kind) = filter.kind {
-        clauses.push("kind = ?");
+        clauses.push("kind = ?".to_string());
         values.push(MysqlValue::from(kind as i32));
     }
     if let Some(state) = filter.state {
-        clauses.push("state = ?");
+        clauses.push("state = ?".to_string());
         values.push(MysqlValue::from(state as i32));
     }
     if let Some(submitter) = &filter.submitter {
-        clauses.push("submitter = ?");
+        clauses.push("submitter = ?".to_string());
         values.push(MysqlValue::from(submitter.as_str()));
     }
+    if !filter.excluded_submitters.is_empty() {
+        let placeholders = vec!["?"; filter.excluded_submitters.len()].join(", ");
+        clauses.push(format!("submitter not in ({})", placeholders));
+        for submitter in &filter.excluded_submitters {
+            values.push(MysqlValue::from(submitter.as_str()));
+        }
+    }
     if let Some(tenant) = &filter.tenant {
-        clauses.push("tenant = ?");
+        clauses.push("tenant = ?".to_string());
         values.push(MysqlValue::from(tenant.as_str()));
     }
     if let Some(path) = &filter.path {
         // Escape with '!' instead of '\' so the pattern is unaffected by the
         // MySQL NO_BACKSLASH_ESCAPES SQL mode.
-        clauses.push("lower(target_path) like ? escape '!'");
+        clauses.push("lower(target_path) like ? escape '!'".to_string());
         let pattern = format!(
             "%{}%",
             path.to_lowercase()

@@ -25,10 +25,12 @@
   <a href="https://opensource.org/licenses/Apache-2.0"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.86%2B-orange" alt="Rust"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/CurvineIO/curvine"><img src="https://api.scorecard.dev/projects/github.com/CurvineIO/curvine/badge" alt="OpenSSF Scorecard"></a>
+  <a href="https://www.bestpractices.dev/projects/18082"><img src="https://www.bestpractices.dev/projects/18082/badge" alt="OpenSSF Best Practices"></a>
 </p>
 
 <p align="center">
-  <a href="https://join.slack.com/t/curvineio/shared_invite/zt-4673r43cn-prajma_q5ZI3BUxuaY5kiQ"><img src="https://img.shields.io/badge/Slack-Join%20our%20community-4A154B?style=for-the-badge&logo=slack&logoColor=white" alt="Slack'imize katılın"></a>
+  <a href="https://inviter.co/cncf"><img src="https://img.shields.io/badge/Slack-Join%20our%20community-4A154B?style=for-the-badge&logo=slack&logoColor=white" alt="Slack'imize katılın"></a><br>
+  CNCF Slack’e katıldıktan sonra <code>#curvine</code> kanalına katılın.
 </p>
 
 <p align="center">
@@ -219,7 +221,7 @@ FIO ve küçük dosya okumaları dahil daha fazla sonuç [kıyaslama belgelerind
 
 ## 💬 Topluluk
 
-- **Sohbet:** [Slack](https://join.slack.com/t/curvineio/shared_invite/zt-4673r43cn-prajma_q5ZI3BUxuaY5kiQ) veya [Discord](https://discord.gg/xfxMQKv3)
+- **Sohbet:** [CNCF Slack](https://inviter.co/cncf)’e katıldıktan sonra `#curvine` kanalını arayıp katılın veya [Discord](https://discord.gg/xfxMQKv3) üzerinden sohbet edin.
 - **Sorular ve fikirler:** [GitHub Discussions](https://github.com/CurvineIO/curvine/discussions)
 - **Hatalar ve özellik istekleri:** [GitHub Issues](https://github.com/CurvineIO/curvine/issues)
 - **Curvine kullanıyor musunuz?** Şirketinizi [ADOPTERS.md](ADOPTERS.md) dosyasına ekleyin.

@@ -88,6 +88,26 @@ impl TransferClient {
         })
     }
 
+    pub async fn load_hint_limit(&self) -> FsResult<Option<usize>> {
+        let reply = self
+            .list(None, None, None, None, None, Some(1), None)
+            .await?;
+        Ok(reply.supports_batch_load.unwrap_or(false).then(|| {
+            usize::try_from(reply.max_load_hints.unwrap_or(u64::MAX))
+                .unwrap_or(usize::MAX)
+                .max(1)
+        }))
+    }
+
+    pub async fn submit_load_hints(
+        &self,
+        request: curvine_proto::SubmitLoadHintsRequest,
+    ) -> FsResult<curvine_proto::SubmitLoadHintsResponse> {
+        self.connector
+            .proto_rpc::<_, _, FsError>(RpcCode::SubmitLoadHints, request)
+            .await
+    }
+
     pub async fn submit(&self, command: TransferCommand) -> FsResult<SubmitTransferResponse> {
         let req = SubmitTransferRequest {
             kind: transfer_kind_code(command.kind),
