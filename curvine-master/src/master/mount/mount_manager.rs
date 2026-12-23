@@ -21,8 +21,11 @@ use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::{self, CurvineURI, Path};
-use curvine_model::{MkdirOpts, MountInfo, MountOptions, WriteType};
-use curvine_ufs_api::S3Conf;
+use curvine_model::{
+    cv_sub_path, join_mount_sub_path, normalize_mount_sub_path, MkdirOpts, MountInfo, MountOptions,
+    WriteType,
+};
+use curvine_ufs_api::{CosnConf, S3Conf};
 use log::{info, warn};
 use std::sync::Arc;
 
@@ -64,7 +67,11 @@ impl MountManager {
         Ok(true)
     }
 
-    fn normalize_mount_config(mount: &mut MountInfo, allow_env_credentials: bool) -> FsResult<()> {
+    fn normalize_mount_config(
+        mount: &mut MountInfo,
+        allow_s3_env_credentials: bool,
+        allow_cosn_env_credentials: bool,
+    ) -> FsResult<()> {
         if mount.write_cache && !mount.write_cache_enabled() {
             return err_box!(
                 "write_cache requires cache_mode with read_write access_mode for mount {}",
@@ -73,7 +80,39 @@ impl MountManager {
         }
 
         let path = Path::from_str(&mount.ufs_path)?;
-        if !matches!(path.scheme(), Some("s3" | "s3a")) {
+        let scheme = path.scheme();
+        if scheme.is_some_and(|s| s.eq_ignore_ascii_case("cosn")) {
+            let cosn = CosnConf::with_map(mount.properties.clone()).map_err(|err| {
+                FsError::common(format!(
+                    "Invalid mount configuration for {}: {}",
+                    mount.ufs_path, err
+                ))
+            })?;
+            // `auto` reads every COS property from the worker's core-site.xml, so the mount
+            // borrows the node's own COS identity. The mount RPC has no authorization, so that
+            // capability is opt-in per master, mirroring `s3_allow_env_credentials`.
+            if !allow_cosn_env_credentials && cosn.uses_environment_credentials() {
+                return err_box!(
+                    "mount {} resolves its COSN configuration from the node environment through {} = {}; \
+                     set master.cosn_allow_env_credentials = true to allow it",
+                    mount.ufs_path,
+                    CosnConf::CRED_TYPE,
+                    cosn.credential_type.as_str()
+                );
+            }
+            // A credential provider in `static` mode can take precedence over the mount's
+            // explicit AK/SK and resolve the node's environment identity, so gate it too.
+            if !allow_cosn_env_credentials && cosn.uses_credential_provider() {
+                return err_box!(
+                    "mount {} sets {} in static mode; a COS credential provider can resolve the \
+                     node environment identity, set master.cosn_allow_env_credentials = true to allow it",
+                    mount.ufs_path,
+                    CosnConf::CREDENTIAL_PROVIDER
+                );
+            }
+            return Ok(());
+        }
+        if !scheme.is_some_and(|s| s.eq_ignore_ascii_case("s3") || s.eq_ignore_ascii_case("s3a")) {
             return Ok(());
         }
 
@@ -100,7 +139,7 @@ impl MountManager {
         // `role` and `auto` resolve the identity from the node environment, so the mount would use
         // the cluster's own cloud identity. The mount RPC has no authorization today (#1972), so
         // that capability is opt-in per master.
-        if !allow_env_credentials && credential.is_environment_resolved() {
+        if !allow_s3_env_credentials && credential.is_environment_resolved() {
             return err_box!(
                 "mount {} resolves its S3 credential from the node environment through {} = {}; \
                  set master.s3_allow_env_credentials = true to allow it",
@@ -124,7 +163,11 @@ impl MountManager {
     /// the `s3_allow_env_credentials` policy that the stored mount will use, so an
     /// environment-resolved credential is refused before any UFS access.
     pub(crate) fn validate_mount_config(&self, mount: &mut MountInfo) -> FsResult<()> {
-        Self::normalize_mount_config(mount, self.master_fs.conf.s3_allow_env_credentials)
+        Self::normalize_mount_config(
+            mount,
+            self.master_fs.conf.s3_allow_env_credentials,
+            self.master_fs.conf.cosn_allow_env_credentials,
+        )
     }
 
     /// same baseuri of ufs can only mount once
@@ -153,7 +196,11 @@ impl MountManager {
             None => self.mount_table.assign_mount_id()?,
         };
         let mut mount = mnt_opt.clone().to_info(assign_id, &mount_path, ufs_path);
-        Self::normalize_mount_config(&mut mount, self.master_fs.conf.s3_allow_env_credentials)?;
+        Self::normalize_mount_config(
+            &mut mount,
+            self.master_fs.conf.s3_allow_env_credentials,
+            self.master_fs.conf.cosn_allow_env_credentials,
+        )?;
         let _ = self.create_mount_point(&mount_path)?;
 
         let mut normalized_options = mnt_opt.clone();
@@ -162,12 +209,21 @@ impl MountManager {
             .add_mount(assign_id, &mount_path, ufs_path, &normalized_options)
     }
 
-    /// Create a bind view on an existing mount. The view shares the source
-    /// inode tree and UFS; only policy fields are overridden.
+    /// Create a bind view on a source mount root or a directory below it. The
+    /// view shares the source inode tree and UFS; only policy fields are
+    /// overridden.
+    ///
+    /// `source_sub_path` is relative to the source mount root (empty for the
+    /// root). A relative sub path (rather than the fully resolved source CV
+    /// path) keeps the authoritative `source_mount_id` chosen by the caller:
+    /// re-resolving a path here could bind a view to a different mount if the
+    /// table changes in between. It is normalized here so the RPC can name
+    /// `dsx/` while the stored view always carries `dsx`.
     pub fn bind_mount(
         &self,
         view_cv_path: &str,
         source_mount_id: u32,
+        source_sub_path: &str,
         mnt_opt: &MountOptions,
     ) -> FsResult<()> {
         let _guard = self
@@ -194,6 +250,36 @@ impl MountManager {
         if crate::master::meta::trash::is_reserved_path(&source.cv_path) {
             return err_box!("bind source {} is reserved", source.cv_path);
         }
+        let source_sub_path = normalize_mount_sub_path(source_sub_path)
+            .map_err(|e| FsError::invalid_argument(e.to_string()))?;
+        let source_path = join_mount_sub_path(&source.cv_path, &source_sub_path);
+        self.master_fs.check_path_length(&source_path)?;
+        // The view prefix must not contain (or sit inside) its own source
+        // prefix: that would make canonicalization feed the view's own inode
+        // tree back into itself.
+        if view_cv_path == source_path || cv_sub_path(&source_path, view_cv_path).is_some() {
+            return err_box!(
+                "bind view {} is inside its source {}",
+                view_cv_path,
+                source_path
+            );
+        }
+        if cv_sub_path(view_cv_path, &source_path).is_some() {
+            return err_box!(
+                "bind source {} is inside the view {}",
+                source_path,
+                view_cv_path
+            );
+        }
+        // A subdirectory need not be materialized yet (a regular nested mount
+        // has the same contract), but an existing entry of another type would
+        // become an unusable view root.
+        if !source_sub_path.is_empty() && self.master_fs.exists(&source_path)? {
+            let status = self.master_fs.file_status(&source_path)?;
+            if !status.is_dir {
+                return err_box!("bind source {} is not a directory", source_path);
+            }
+        }
         // The view shares the source's inode/cache, so it must also share the
         // UFS the inode is exported to. Changing the endpoint, region,
         // credentials or provider here would let a cache hit and a UFS read
@@ -201,9 +287,14 @@ impl MountManager {
         Self::check_bind_no_ufs_overrides(mnt_opt)?;
 
         let assign_id = self.mount_table.assign_mount_id()?;
-        let mut info = MountInfo::to_bind_info(&source, assign_id, view_cv_path, mnt_opt)
-            .map_err(|e| FsError::common(e.to_string()))?;
-        Self::normalize_mount_config(&mut info, self.master_fs.conf.s3_allow_env_credentials)?;
+        let mut info =
+            MountInfo::to_bind_info(&source, assign_id, view_cv_path, &source_sub_path, mnt_opt)
+                .map_err(|e| FsError::common(e.to_string()))?;
+        Self::normalize_mount_config(
+            &mut info,
+            self.master_fs.conf.s3_allow_env_credentials,
+            self.master_fs.conf.cosn_allow_env_credentials,
+        )?;
         // Master UFS write-back and read validity are selected by the canonical
         // source mount. A view must not switch write_type at all: an fs_mode
         // view over a cache_mode source would never export, and the reverse
@@ -245,7 +336,11 @@ impl MountManager {
         let existing_properties = existing.properties.clone();
         let existing_provider = existing.provider;
         let mut merged = existing.merge_with(update);
-        Self::normalize_mount_config(&mut merged, self.master_fs.conf.s3_allow_env_credentials)?;
+        Self::normalize_mount_config(
+            &mut merged,
+            self.master_fs.conf.s3_allow_env_credentials,
+            self.master_fs.conf.cosn_allow_env_credentials,
+        )?;
         // A write-type change would strand the existing inode/cache policy
         // (a cache-Delete mount turned fs_mode deletes the UFS object on
         // expiry). Until a safe mount-and-inode migration exists, refuse it.
@@ -262,10 +357,10 @@ impl MountManager {
                 merged.ttl_action = source.ttl_action;
             }
         }
-        // Creation enforces that an RW view's write type matches its source.
-        // An update can reach the same forbidden state from either side (flip
-        // the view, or flip the source under an RW view), so re-check after
-        // the merge, before the table changes.
+        // Creation enforces that every view's write type matches its source,
+        // read-only included. An update can reach the same forbidden state
+        // from either side (flip the view, or flip the source under a view),
+        // so re-check after the merge, before the table changes.
         Self::check_bind_write_type(&self.mount_table, &merged)?;
 
         self.mount_table.update_mount(merged.clone())?;
@@ -306,9 +401,11 @@ impl MountManager {
         Ok(())
     }
 
-    /// Rejects a read/write bind view whose write type differs from its
-    /// source's. `merged` is either the updated view or the updated source
-    /// (whose dependent views are then checked).
+    /// Rejects any bind view whose write type differs from its source's,
+    /// read-only included: the view shares the source inode tree, so the
+    /// source's write-back/read-validity policy is the only correct one.
+    /// `merged` is either the updated view or the updated source (whose
+    /// dependent views are then checked).
     fn check_bind_write_type(mount_table: &MountTable, merged: &MountInfo) -> FsResult<()> {
         let incompatible =
             |view: &MountInfo, source: &MountInfo| view.write_type != source.write_type;
@@ -462,14 +559,14 @@ mod tests {
     fn normalize_mount_config_accepts_write_cache_for_cache_mode_read_write() {
         let mut info = mount_info(WriteType::CacheMode, AccessMode::ReadWrite, true);
 
-        MountManager::normalize_mount_config(&mut info, false).unwrap();
+        MountManager::normalize_mount_config(&mut info, false, false).unwrap();
     }
 
     #[test]
     fn normalize_mount_config_rejects_write_cache_for_read_only_cache_mode() {
         let mut info = mount_info(WriteType::CacheMode, AccessMode::ReadOnly, true);
 
-        let err = MountManager::normalize_mount_config(&mut info, false).unwrap_err();
+        let err = MountManager::normalize_mount_config(&mut info, false, false).unwrap_err();
         assert!(err
             .to_string()
             .contains("write_cache requires cache_mode with read_write"));
@@ -479,7 +576,7 @@ mod tests {
     fn normalize_mount_config_rejects_write_cache_for_fs_mode() {
         let mut info = mount_info(WriteType::FsMode, AccessMode::ReadWrite, true);
 
-        let err = MountManager::normalize_mount_config(&mut info, false).unwrap_err();
+        let err = MountManager::normalize_mount_config(&mut info, false, false).unwrap_err();
         assert!(err
             .to_string()
             .contains("write_cache requires cache_mode with read_write"));
@@ -503,13 +600,13 @@ mod tests {
             ("s3.credentials.type", "auto"),
         ]);
 
-        let err = MountManager::normalize_mount_config(&mut mount, false).unwrap_err();
+        let err = MountManager::normalize_mount_config(&mut mount, false, false).unwrap_err();
         assert!(
             err.to_string().contains("master.s3_allow_env_credentials"),
             "unexpected error: {}",
             err
         );
-        MountManager::normalize_mount_config(&mut mount, true)
+        MountManager::normalize_mount_config(&mut mount, true, false)
             .expect("an opted-in master accepts an environment credential");
     }
 
@@ -522,7 +619,7 @@ mod tests {
             ("s3.credentials.secret", "secret-key"),
         ]);
 
-        MountManager::normalize_mount_config(&mut mount, false)
+        MountManager::normalize_mount_config(&mut mount, false, false)
             .expect("a static key pair needs no opt-in");
     }
 
@@ -546,18 +643,102 @@ mod tests {
             "s3.credentials.secret".to_string(),
             "secret-key".to_string(),
         );
-        MountManager::normalize_mount_config(&mut keyed, false)
+        MountManager::normalize_mount_config(&mut keyed, false, false)
             .expect("a role mount with a source key pair needs no opt-in");
 
         let mut bare = s3_mount_info(&props);
-        let err = MountManager::normalize_mount_config(&mut bare, false).unwrap_err();
+        let err = MountManager::normalize_mount_config(&mut bare, false, false).unwrap_err();
         assert!(err.to_string().contains("master.s3_allow_env_credentials"));
+    }
+
+    fn cosn_mount_info_at(properties: &[(&str, &str)], ufs_path: &str) -> MountInfo {
+        let mut builder = MountOptions::builder();
+        for (key, value) in properties {
+            builder = builder.add_property(*key, *value);
+        }
+        builder.build().to_info(1, "/mnt", ufs_path)
+    }
+
+    fn cosn_mount_info(properties: &[(&str, &str)]) -> MountInfo {
+        cosn_mount_info_at(properties, "cosn://bucket-1250000000/path")
+    }
+
+    #[test]
+    fn normalize_mount_config_gates_cosn_auto_regardless_of_scheme_case() {
+        let mut mount = cosn_mount_info_at(
+            &[("cosn.credentials.type", "auto")],
+            "COSN://bucket-1250000000/path",
+        );
+
+        let err = MountManager::normalize_mount_config(&mut mount, true, false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("master.cosn_allow_env_credentials"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn normalize_mount_config_gates_cosn_environment_credentials() {
+        let mut mount = cosn_mount_info(&[("cosn.credentials.type", "auto")]);
+
+        let err = MountManager::normalize_mount_config(&mut mount, false, false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("master.cosn_allow_env_credentials"),
+            "unexpected error: {}",
+            err
+        );
+        MountManager::normalize_mount_config(&mut mount, false, true)
+            .expect("an opted-in master accepts a COSN auto mount");
+    }
+
+    #[test]
+    fn normalize_mount_config_keeps_static_cosn_credentials_ungated() {
+        let mut mount = cosn_mount_info(&[
+            ("cosn.secretId", "AKIDxxx"),
+            ("cosn.secretKey", "secret"),
+            ("cosn.region", "ap-guangzhou"),
+            ("cosn.appid", "1250000000"),
+        ]);
+
+        MountManager::normalize_mount_config(&mut mount, false, false)
+            .expect("a static COSN mount needs no opt-in");
+    }
+
+    #[test]
+    fn normalize_mount_config_gates_static_cosn_credential_provider() {
+        let mut mount = cosn_mount_info(&[
+            ("cosn.secretId", "AKIDxxx"),
+            ("cosn.secretKey", "secret"),
+            ("cosn.region", "ap-guangzhou"),
+            (
+                "fs.cosn.credentials.provider",
+                "com.example.EnvironmentCredentialProvider",
+            ),
+        ]);
+
+        let err = MountManager::normalize_mount_config(&mut mount, false, false).unwrap_err();
+        assert!(
+            err.to_string().contains("fs.cosn.credentials.provider"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(
+            err.to_string()
+                .contains("master.cosn_allow_env_credentials"),
+            "unexpected error: {}",
+            err
+        );
+        MountManager::normalize_mount_config(&mut mount, false, true)
+            .expect("an opted-in master accepts a static COSN credential provider");
     }
 
     #[test]
     fn normalize_mount_config_accepts_disabled_write_cache() {
         let mut info = mount_info(WriteType::CacheMode, AccessMode::ReadOnly, false);
 
-        MountManager::normalize_mount_config(&mut info, false).unwrap();
+        MountManager::normalize_mount_config(&mut info, false, false).unwrap();
     }
 }

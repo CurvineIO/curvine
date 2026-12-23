@@ -11,6 +11,8 @@ description = "Curvine UFS adapter backed by OpenDAL."
 curvine-core-error = { workspace = true }
 curvine-runtime = { workspace = true }
 curvine-io = { workspace = true }
+curvine-metrics = { workspace = true, optional = true }
+http = { version = "1", optional = true }
 curvine-ufs-api = { workspace = true }
 curvine-error = { workspace = true }
 curvine-fs-api = { workspace = true }
@@ -27,8 +29,8 @@ optional = true
 [features]
 default = ["opendal"]
 opendal = ["opendal/services-fs"]
-opendal-s3 = ["opendal", "opendal/services-s3"]
-opendal-oss = ["opendal", "opendal/services-oss"]
+opendal-s3 = ["opendal", "opendal/services-s3", "dep:curvine-metrics", "dep:http"]
+opendal-oss = ["opendal", "opendal/services-oss", "dep:curvine-metrics", "dep:http"]
 opendal-cos = ["opendal", "opendal/services-cos"]
 opendal-azblob = ["opendal", "opendal/services-azblob"]
 opendal-gcs = ["opendal", "opendal/services-gcs"]

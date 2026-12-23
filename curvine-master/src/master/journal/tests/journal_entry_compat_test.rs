@@ -287,10 +287,11 @@ fn trash_purge_variant_is_appended_after_existing_discriminants() {
     );
 }
 
-/// A replayed `ReleaseWriter` drops exactly one client's marker and is idempotent,
-/// so a duplicated entry cannot clear a healthy writer's ownership (#1880).
+/// A `ReleaseWriter` entry survives the legacy bincode round trip with its
+/// identity fields intact (#1880). The two-writer semantics are covered by
+/// `client_owner_tests`.
 #[test]
-fn release_writer_batch_round_trips_and_keeps_other_clients() {
+fn release_writer_batch_round_trips() {
     let current = JournalBatch {
         seq_id: 46,
         batch: vec![JournalEntry::ReleaseWriter(ReleaseWriterEntry {

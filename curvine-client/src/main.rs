@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use clap::Parser;
-use curvine_sys::version;
+use curvine_build_info::version;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "curvine-client",
-    version = version::VERSION,
+    version = version::full_version(),
     arg_required_else_help = true
 )]
 struct ClientArgs {

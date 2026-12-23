@@ -24,7 +24,7 @@ use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_runtime::common::Logger;
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
-use curvine_sys::SignalWatch;
+use curvine_sys::SignalGuard;
 use log::{info, warn};
 use std::sync::Arc;
 
@@ -52,7 +52,7 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
         );
     }
     info!("allocator: {}", curvine_alloc::allocator_type_name());
-    info!("git version: {}", curvine_sys::version::GIT_VERSION);
+    info!("git version: {}", curvine_sys::version::git_info().commit);
     cluster_conf.print();
 
     let rt = Arc::new(AsyncRuntime::new(
@@ -73,27 +73,12 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
     }
 
     rt.block_on(async move {
-        // Install the termination and reload handlers before the master handshake
-        // and before FuseSession::new, which for a hot-restart successor reopens
-        // every persisted handle. Until those handlers exist the kernel applies the
-        // default action, so a signal arriving here kills the only holder of the
-        // /dev/fuse fd and leaves a dead mount behind. Signals delivered while the
-        // session is still starting are buffered by the watch and handled in
-        // FuseSession::run. Must stay inside block_on: the Tokio signal driver has
-        // to exist before a signal stream can be created.
-        //
-        // Deferring them is deliberate. Aborting the startup on a signal instead
-        // would drop the futures holding the FuseMnt values the restore reopened,
-        // and Drop for FuseMnt unmounts the path, so the mount would be yanked out
-        // from under its clients rather than handed over; only a failing umount2
-        // and fusermount fallback leave it dead. Nothing escalates a startup that
-        // hangs here for a reload the launcher did not drive: PID_FILE keeps the
-        // dead predecessor, so launch-process.sh `stop` reports "no curvine-fuse to
-        // stop" and neither its SIGTERM nor its SIGKILL escalation reaches the
-        // successor. A launcher-driven reload rewrites that file, but only after its
-        // own waitPid plus a sleep of 3 seconds, so it has the same gap until then.
-        // Stopping a successor in either window needs `kill -9 <pid>` by hand.
-        let signals = SignalWatch::install()?;
+        // Register the signal handlers before any startup work: CurvineFileSystem::new
+        // does the master handshake and FuseSession::new may restore a hot-restart
+        // successor's whole state. Until `run()` polls the pre-created receivers,
+        // lazily created streams would leave every handled signal at its default
+        // disposition and kill the process without a log line or an unmount (#2715).
+        let signals = SignalGuard::install().map_err(FsError::from_error)?;
 
         let fs = CurvineFileSystem::new_with_client_name(
             cluster_conf,
@@ -133,7 +118,7 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
 
         let mut session = FuseSession::new(fuse_rt.clone(), fs, conf).await?;
 
-        session.run(signals).await
+        session.run_with_signals(signals).await
     })?;
 
     Ok(())

@@ -108,3 +108,42 @@ func TestUnmountRejectsInconclusiveAliasResolution(t *testing.T) {
 		})
 	}
 }
+
+func TestTargetBindMatchesResolvesDotDotAfterSymlink(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(real, "child"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	resolvedTarget := filepath.Join(real, "target")
+	if err := os.MkdirAll(resolvedTarget, 0755); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(filepath.Join(real, "child"), alias); err != nil {
+		t.Fatal(err)
+	}
+	mnt := filepath.Join(real, "fuse")
+	lexicalTarget := filepath.Join(base, "target")
+	data := []byte("1 0 8:1 / / rw shared:1 - ext4 /dev/sda rw\n" +
+		"41 1 0:42 / " + mnt + " rw shared:2 - fuse.curvinefs curvine rw\n" +
+		"42 1 0:42 /vol " + lexicalTarget + " rw shared:3 - fuse.curvinefs curvine rw\n")
+	got, err := targetBindMatchesData(data, alias+"/../target", mnt, "/vol", false)
+	if err != nil {
+		t.Fatalf("targetBindMatchesData: %v", err)
+	}
+	if got {
+		t.Fatalf("alias/../target matched lexical path %s instead of resolved %s", lexicalTarget, resolvedTarget)
+	}
+	data = append(data, []byte("43 1 0:42 /vol "+resolvedTarget+" rw shared:4 - fuse.curvinefs curvine rw\n")...)
+	got, err = targetBindMatchesData(data, alias+"/../target", mnt, "/vol", false)
+	if err != nil {
+		t.Fatalf("targetBindMatchesData resolved: %v", err)
+	}
+	if !got {
+		t.Fatalf("alias/../target did not match resolved bind at %s", resolvedTarget)
+	}
+}

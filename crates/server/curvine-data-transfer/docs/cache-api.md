@@ -41,7 +41,12 @@ Curvine path. For example, a load of `s3://bucket/dir/sub/a.parquet` under a
 - `source_path`: required UFS file/directory for load.
 - `files`: load-only explicit file list. Relative entries are resolved against
   `source_path`; empty entries and `#` comment lines are ignored.
-- `overwrite`: default `true`.
+- `overwrite`: default `true`. With `false`, a target that already holds
+  Curvine blocks is protected: unless it is this task's own committed output,
+  the task fails with `target already exists` and is not retried. A target that
+  holds no Curvine blocks (state `Ufs`, for example after `cv fs free` or a lost
+  cache replica) caches a UFS object instead, so it is refilled: that restores
+  cache and overwrites no one's data.
 - `force`: rerun a terminal job with the same identity.
 
 A `text/plain` body is accepted as one file per line; `source_path`,
@@ -101,8 +106,10 @@ no data is copied, and a rewrite never writes back to the UFS.
   tasks and the counts in `progress.message`.
 - `load`: an entry the resync creates also loads its data, with the same copy
   and commit (temp output, rename, `overwrite=false`) a load job uses, so it is
-  cached when the job completes instead of read through on first access.
-  Rewrites stay metadata only. A dry run ignores it.
+  cached when the job completes instead of read through on first access. The
+  entry being created has no Curvine blocks, which is exactly the case
+  `overwrite=false` permits: the copy fills it rather than replacing cached
+  data. Rewrites stay metadata only. A dry run ignores it.
 - `files`, `overwrite` and `force` do not apply. Every submission starts a new
   run; while one is active for the same paths a second one answers `409`.
 
@@ -134,6 +141,22 @@ curl -X POST "http://transfer:9011/api/transfer/jobs" \
 `cv mount resync <cv_path> [--dry-run] [--load] [--watch]` submits the same job over the
 transfer RPC; follow or cancel it with `cv transfer status|cancel <job_id>`.
 
+## List jobs
+
+`GET /api/transfer/jobs` accepts `kind`, `state`, `submitter`, `tenant`, `path`
+(case-insensitive substring of the target), `limit` and `page_token`.
+
+`exclude_internal_submitter=true` (also accepted as
+`exclude-internal-submitter=true`) leaves out the jobs Curvine starts on its own
+rather than on behalf of a caller. Today that set is `curvine-master-journal`:
+an `fs_mode` write-back exports every completed file under that submitter, so a
+busy mount otherwise buries the caller's own work. Submitters a caller chose
+(`curvine-cli`, `curvine-sdk`, a board username, …) are never excluded.
+
+The flag defaults to `false` and is ANDed with an explicit `submitter=`; it is
+applied inside the store query, so pages come back full and `page_token` keeps
+its meaning. The RPC list used by `cv transfer list` does not carry it.
+
 ## Progress and files
 
 `GET /api/transfer/jobs/{job_id}` returns the job and a task page. The
@@ -150,13 +173,23 @@ While `state=planning`, `total_files` and `total_size` are the number of source
 entries and bytes discovered so far, not the final plan; `message` is
 `planning transfer: discovered N files, X bytes`. They are replaced by the final
 task totals when planning completes. A newly started plan may still report zero
-until the first progress interval (1024 files or one second).
+until its first progress update. A plan that walks a directory tree updates at
+most once a second while it discovers directories or files; a file-list or
+resync plan updates every 1024 files or one second.
 
 ## Errors
 
 Handler errors use `{"message": "…"}`. Invalid bodies/query values return
 `400`; an unknown job returns `404`; active-job conflicts return `409`;
 transfer-store or upstream failures return `500`/`502`.
+
+A failed task is retried (up to `task_max_retries`) only when another attempt
+can plausibly succeed. The target's own state is permanent: `target already
+exists`, `target is a directory`, `target is read-only`, and `target parent is
+not a directory` fail the task without a retry, because the same copy to the
+same target gets the same answer. Transport, UFS, and disk-space failures are
+retried. Task rows written before this classification carry an empty or unknown
+message and stay retryable.
 
 The API has no authentication of its own; do not expose the transfer port
 directly to the public internet.

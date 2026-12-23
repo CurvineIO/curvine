@@ -12,10 +12,7 @@
 //  See the License for the specific language governing permissions and
 //  limitations under the License.
 
-#![allow(unused)]
-
 use crate::SysResult;
-use log::info;
 
 /// Signal kinds that can be received by the process
 /// Values match the standard Linux signal numbers
@@ -72,133 +69,183 @@ impl std::fmt::Display for SignalKind {
     }
 }
 
-/// What a signal asks the process to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignalEvent {
-    /// A termination signal: shut the session down and unmount.
-    Quit(SignalKind),
-
-    /// SIGUSR1: persist the session state and hand over to a successor.
-    User1,
-}
-
-/// Owns the process signal streams.
+/// Signal receivers registered before the FUSE daemon does any startup work.
 ///
-/// Constructing the watch is what asks the kernel to deliver these signals to us
-/// instead of applying their default action, so a `SignalWatch` must be installed
-/// before any work that a signal may interrupt. Signals that arrive while nobody
-/// is waiting on the watch are buffered by the streams and returned by the next
-/// [`SignalWatch::next`] call, which is what makes a signal that reaches a
-/// hot-restart successor during its restore safe.
-#[cfg(target_os = "linux")]
-pub struct SignalWatch {
-    terminate: tokio::signal::unix::Signal,
-    interrupt: tokio::signal::unix::Signal,
-    quit: tokio::signal::unix::Signal,
-    hangup: tokio::signal::unix::Signal,
-    user1: tokio::signal::unix::Signal,
+/// A signal stream is only caught once it exists: a stream created lazily on
+/// first poll leaves SIGTERM/SIGINT/SIGQUIT/SIGHUP and SIGUSR1 at their default
+/// dispositions until then, which terminates the process without a log line and
+/// without unmounting (#2715). A hot-restart successor spends that window on
+/// the master handshake and the state restore, so `run_mount` installs this
+/// guard at the start of the runtime and hands it to
+/// `FuseSession::run_with_signals`: a signal that arrives during startup is
+/// queued in the pre-created receivers and handled like one that arrives
+/// afterwards.
+///
+/// Must be called inside a running tokio runtime, which is where `signal()`
+/// registers the process-wide handler (`signal()` fails with `io::Error`
+/// outside one). Installing it again is harmless: each call adds receivers that
+/// all observe the same process-wide registration.
+pub struct SignalGuard {
+    quit: QuitSignals,
+    user1: User1Signal,
 }
 
-#[cfg(target_os = "linux")]
-impl SignalWatch {
-    /// Installs the handlers for SIGTERM, SIGINT, SIGQUIT, SIGHUP and SIGUSR1.
-    ///
-    /// Must be called from within a Tokio runtime that has the signal driver
-    /// enabled; `tokio::signal::unix::signal` panics otherwise.
+/// Pre-created receivers for SIGTERM/SIGINT/SIGQUIT/SIGHUP; resolves to the
+/// first signal seen.
+pub struct QuitSignals {
+    #[cfg(target_os = "linux")]
+    receivers: Vec<(SignalKind, tokio::signal::unix::Signal)>,
+}
+
+/// Pre-created receiver for SIGUSR1, the hot-reload trigger.
+pub struct User1Signal {
+    #[cfg(target_os = "linux")]
+    receiver: tokio::signal::unix::Signal,
+}
+
+impl SignalGuard {
+    /// Register the signal handlers used by the FUSE daemon.
     pub fn install() -> SysResult<Self> {
+        Ok(Self {
+            quit: QuitSignals::install()?,
+            user1: User1Signal::install()?,
+        })
+    }
+
+    /// Split into the two arms `FuseSession::run_with_signals` selects on. The
+    /// parts own their receivers, so the `select!` arms borrow disjoint values.
+    pub fn split(self) -> (QuitSignals, User1Signal) {
+        (self.quit, self.user1)
+    }
+}
+
+impl QuitSignals {
+    #[cfg(target_os = "linux")]
+    fn install() -> SysResult<Self> {
         use tokio::signal::unix::{signal, SignalKind as TokioSignalKind};
-
-        let watch = Self {
-            terminate: signal(TokioSignalKind::terminate())?,
-            interrupt: signal(TokioSignalKind::interrupt())?,
-            quit: signal(TokioSignalKind::quit())?,
-            hangup: signal(TokioSignalKind::hangup())?,
-            user1: signal(TokioSignalKind::user_defined1())?,
-        };
-
-        info!("signal handlers installed: SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGUSR1");
-        Ok(watch)
+        let kinds = [
+            (SignalKind::Terminate, TokioSignalKind::terminate()),
+            (SignalKind::Interrupt, TokioSignalKind::interrupt()),
+            (SignalKind::Quit, TokioSignalKind::quit()),
+            (SignalKind::Hangup, TokioSignalKind::hangup()),
+        ];
+        let mut receivers = Vec::with_capacity(kinds.len());
+        for (kind, tokio_kind) in kinds {
+            receivers.push((kind, signal(tokio_kind)?));
+        }
+        Ok(Self { receivers })
     }
 
-    /// Waits for the next signal, including one buffered before this call.
-    ///
-    /// `biased` makes the priority explicit: a termination request wins over a
-    /// reload when both are already pending, because shutting down is the
-    /// conservative action. Each `recv` is cancel safe and the streams stay owned
-    /// by the watch, so dropping this future loses nothing.
-    ///
-    /// Infallible by construction: `Signal::recv` wraps `RxFuture::recv` and
-    /// always returns `Some(())`, so the select has no error case for a caller to
-    /// act on. Tokio documents the `Option` as accidentally exposed and says it
-    /// never yields `None` (`tokio-1.54.1/src/signal/unix.rs`, `Signal::recv`).
-    pub async fn next(&mut self) -> SignalEvent {
-        tokio::select! {
-            biased;
-            _ = self.terminate.recv() => SignalEvent::Quit(SignalKind::Terminate),
-            _ = self.interrupt.recv() => SignalEvent::Quit(SignalKind::Interrupt),
-            _ = self.quit.recv() => SignalEvent::Quit(SignalKind::Quit),
-            _ = self.hangup.recv() => SignalEvent::Quit(SignalKind::Hangup),
-            _ = self.user1.recv() => SignalEvent::User1,
+    #[cfg(not(target_os = "linux"))]
+    fn install() -> SysResult<Self> {
+        Ok(Self {})
+    }
+
+    /// Resolves to the first quit signal received since
+    /// [`SignalGuard::install`], including one that arrived before this call.
+    /// A stream closed by the runtime shutdown reports `BrokenPipe` rather than
+    /// a signal that never arrived.
+    pub async fn wait_quit(&mut self) -> SysResult<SignalKind> {
+        #[cfg(target_os = "linux")]
+        {
+            use futures::future::select_all;
+            use futures::FutureExt;
+
+            let futures: Vec<_> = self
+                .receivers
+                .iter_mut()
+                .map(|(kind, receiver)| {
+                    receiver
+                        .recv()
+                        .map(move |received| (*kind, received))
+                        .boxed()
+                })
+                .collect();
+            let ((kind, received), _, _) = select_all(futures).await;
+            match received {
+                Some(()) => Ok(kind),
+                None => sys_error!(std::io::ErrorKind::BrokenPipe, "signal stream closed"),
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => Ok(SignalKind::Interrupt),
+                Err(e) => sys_error!(e),
+            }
         }
     }
 }
 
-/// Non-Linux platforms have no early handler installation: Ctrl-C is the only
-/// supported signal and it is awaited directly.
-#[cfg(not(target_os = "linux"))]
-pub struct SignalWatch;
-
-#[cfg(not(target_os = "linux"))]
-impl SignalWatch {
-    pub fn install() -> SysResult<Self> {
-        Ok(Self)
+impl User1Signal {
+    #[cfg(target_os = "linux")]
+    fn install() -> SysResult<Self> {
+        use tokio::signal::unix::{signal, SignalKind as TokioSignalKind};
+        Ok(Self {
+            receiver: signal(TokioSignalKind::user_defined1())?,
+        })
     }
 
-    pub async fn next(&mut self) -> SignalEvent {
-        // A failed Ctrl-C registration has no better recovery than treating it as
-        // the signal it was meant to deliver.
-        let _ = tokio::signal::ctrl_c().await;
-        SignalEvent::Quit(SignalKind::Interrupt)
+    #[cfg(not(target_os = "linux"))]
+    fn install() -> SysResult<Self> {
+        Ok(Self {})
+    }
+
+    /// Resolves with `SIGUSR1` received since [`SignalGuard::install`],
+    /// including one that arrived before this call.
+    pub async fn wait_user1(&mut self) -> SysResult<SignalKind> {
+        #[cfg(target_os = "linux")]
+        {
+            match self.receiver.recv().await {
+                Some(()) => Ok(SignalKind::User1),
+                None => sys_error!(std::io::ErrorKind::BrokenPipe, "signal stream closed"),
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            sys_error!(
+                std::io::ErrorKind::Unsupported,
+                "signal {:?} not supported on non-Linux platforms",
+                SignalKind::User1
+            )
+        }
     }
 }
 
-// The assertions below share one test on purpose: Tokio's signal registry is
-// process-global and bound to the runtime that first installed a handler, so a
-// second test runtime in the same binary cannot reliably receive these signals.
 #[cfg(all(test, target_os = "linux"))]
-mod signal_watch_tests {
-    use super::{SignalEvent, SignalKind, SignalWatch};
-    use std::time::Duration;
+mod tests {
+    use super::*;
 
-    fn raise(signal: libc::c_int) {
-        unsafe {
-            libc::raise(signal);
-        }
+    /// A signal delivered after `install()` but before the receivers are first
+    /// awaited must be queued and observed, not keep its default disposition
+    /// (which for SIGUSR1/SIGTERM terminates the process, #2715).
+    #[tokio::test]
+    async fn signal_guard_queues_a_signal_sent_before_the_first_recv() {
+        let guard = SignalGuard::install().unwrap();
+        let (mut _quit, mut user1) = guard.split();
+
+        unsafe { libc::kill(libc::getpid(), libc::SIGUSR1) };
+
+        let kind = tokio::time::timeout(std::time::Duration::from_secs(5), user1.wait_user1())
+            .await
+            .expect("SIGUSR1 was not observed")
+            .unwrap();
+        assert_eq!(kind, SignalKind::User1);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn signals_arriving_before_the_first_wait_are_delivered_not_fatal() {
-        // Installing the watch replaces the default dispositions, which is the
-        // whole point of installing it early.
-        let mut watch = SignalWatch::install().expect("install signal handlers");
+    #[tokio::test]
+    async fn signal_guard_routes_a_terminate_signal_to_the_quit_arm() {
+        let guard = SignalGuard::install().unwrap();
+        let (mut quit, mut _user1) = guard.split();
 
-        // The window a hot-restart successor spends restoring state: handlers are
-        // installed but nothing is polling them yet. Before #2715 a signal here
-        // killed the process without a log line and left the mount dead.
-        raise(libc::SIGUSR1);
-        raise(libc::SIGTERM);
+        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
 
-        // Stands in for the restore: the process must survive doing other work.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let first = tokio::time::timeout(Duration::from_secs(5), watch.next())
+        let kind = tokio::time::timeout(std::time::Duration::from_secs(5), quit.wait_quit())
             .await
-            .expect("a buffered signal must be delivered, not dropped");
-        assert_eq!(first, SignalEvent::Quit(SignalKind::Terminate));
-
-        let second = tokio::time::timeout(Duration::from_secs(5), watch.next())
-            .await
-            .expect("the SIGUSR1 raised during startup must still be delivered");
-        assert_eq!(second, SignalEvent::User1);
+            .expect("SIGTERM was not observed")
+            .unwrap();
+        assert_eq!(kind, SignalKind::Terminate);
     }
 }

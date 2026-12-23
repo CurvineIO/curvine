@@ -170,7 +170,7 @@ def send_reload_signal(pid):
 STATE_PATH_ENV = b"CURVINE_FUSE_STATE_PATH="
 FUSE_BINARY = b"curvine-fuse"
 PROBE_NAME = ".fuse_reload_signal_probe"
-# Signals SignalWatch::install arms, used to read the startup phase back from
+# Signals SignalGuard::install arms, used to read the startup phase back from
 # /proc/<pid>/status.
 ARMED_SIGNALS = {signal.SIGTERM, signal.SIGUSR1}
 # Open handles a restoring successor has to reopen, one RPC each. Enough to keep
@@ -242,7 +242,7 @@ def wait_for_armed_successor(exclude, timeout=30.0):
     Keying on CURVINE_FUSE_STATE_PATH alone is not enough: it is set for the whole
     life of the process, so the signal could land either after the successor had
     finished restoring and started serving (a plain reload, which passes without
-    testing anything) or before it reached SignalWatch::install() (a default-action
+    testing anything) or before it reached SignalGuard::install() (a default-action
     kill, which reports the #2715 symptom against fixed code).
 
     The handler mask pins the phase. The handlers are installed as the first
@@ -506,7 +506,7 @@ def test_signal_during_restore():
         if successor is None:
             print(
                 "ERROR: no successor armed its signal handlers within 30s "
-                "(it never started, or it never reached SignalWatch::install)"
+                "(it never started, or it never reached SignalGuard::install)"
             )
             return False
         print(f"  Successor: PID {successor}, handlers armed, still restoring; signalling it now")
@@ -578,7 +578,7 @@ def test_sigterm_during_restore():
         if successor is None:
             print(
                 "ERROR: no successor armed its signal handlers within 30s "
-                "(it never started, or it never reached SignalWatch::install)"
+                "(it never started, or it never reached SignalGuard::install)"
             )
             return False
         print(f"  Successor: PID {successor}, handlers armed, still restoring; sending SIGTERM")

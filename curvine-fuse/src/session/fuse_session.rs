@@ -34,8 +34,8 @@ use curvine_runtime::common::CommonUtils;
 use curvine_runtime::common::{ByteUnit, TimeSpent, Utils};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_sys as sys;
-use curvine_sys::version::GIT_VERSION;
-use curvine_sys::{RawIO, SignalEvent, SignalKind, SignalWatch};
+use curvine_sys::version::git_info;
+use curvine_sys::{RawIO, SignalGuard, SignalKind};
 use libc::{EAGAIN, EINTR, ENODEV, ENOENT};
 use log::{debug, error, info, warn};
 use std::collections::HashMap;
@@ -503,7 +503,7 @@ impl<T: FileSystem> FuseSession<T> {
         info!(
             "Create fuse session, git version: {}, mnt number: {}, loop task number: {},\
          io threads: {}, worker threads: {}, fuse channel size: {}",
-            GIT_VERSION,
+            git_info().commit,
             conf.mnt_number,
             channels[0].senders.len(),
             rt.io_threads(),
@@ -534,7 +534,24 @@ impl<T: FileSystem> FuseSession<T> {
         )
     }
 
-    pub async fn run(&mut self, mut signals: SignalWatch) -> CommonResult<()> {
+    /// Drives the session until it ends, installing the signal handlers here.
+    ///
+    /// Kept for callers outside this crate. A stream installed at this point
+    /// cannot catch a signal that arrived during their own startup work, so
+    /// callers that do such work should install a guard first and call
+    /// [`Self::run_with_signals`] instead (#2715).
+    pub async fn run(&mut self) -> CommonResult<()> {
+        self.run_with_signals(SignalGuard::install()?).await
+    }
+
+    /// Drives the session until it ends, on the signal receivers of `signals`.
+    ///
+    /// `signals` must come from [`SignalGuard::install`] called before the
+    /// startup work that precedes this method (see `run_mount`): its receivers
+    /// already catch their signals, so one that arrives during the master
+    /// handshake or a hot-restart restore is queued here instead of killing the
+    /// process and leaving a dead mount behind (#2715).
+    pub async fn run_with_signals(&mut self, signals: SignalGuard) -> CommonResult<()> {
         info!("fuse session started running");
         let channels = std::mem::take(&mut self.channels);
         let mnts = std::mem::take(&mut self.mnts);
@@ -543,6 +560,13 @@ impl<T: FileSystem> FuseSession<T> {
         // One ShutdownOnce records the first shutdown cause; metrics stay a
         // single increment per session.
         let shutdown_once = ShutdownOnce::new(enabled);
+
+        // The receivers behind these futures were created before any startup
+        // work began (mount_run hands in an installed SignalGuard), so a
+        // signal that arrived while the master handshake or the restore was
+        // still running is already queued and handled here instead of having
+        // killed the process (#2715).
+        let (mut quit_signals, mut user1_signal) = signals.split();
 
         #[cfg(target_os = "linux")]
         let (device_lost_tx, device_lost_rx) = oneshot::channel::<DeviceLostEvent>();
@@ -571,7 +595,13 @@ impl<T: FileSystem> FuseSession<T> {
         #[cfg(not(target_os = "linux"))]
         let device_lost = std::future::pending::<Option<DeviceLostEvent>>();
 
+        // Biased on purpose: when several arms are ready, the earlier one wins.
+        // A quit signal queued during startup must outrank the reload arm, or a
+        // stop request is dropped while the successor reloads and keeps the
+        // mount alive.
         let run_result: CommonResult<()> = tokio::select! {
+            biased;
+
             res = &mut run_all_handle => {
                 match res {
                     Ok(Ok(())) => {
@@ -593,40 +623,47 @@ impl<T: FileSystem> FuseSession<T> {
                 }
             }
 
-            event = signals.next() => {
-                match event {
-                    SignalEvent::Quit(kind) => {
+            signal_result = quit_signals.wait_quit() => {
+                match signal_result {
+                    Ok(kind) => {
                         info!("received termination signal {}, initiating graceful shutdown of FUSE session...", kind);
-
-                        terminate_session(
-                            &mut run_all_handle,
-                            &force_tx,
-                            &self.shutdown_tx,
-                            &shutdown_once,
-                            TEARDOWN_GRACE,
-                            FORCE_WARN_INTERVAL,
-                        )
-                        .await
                     }
-
-                    // Signals buffered while the session was starting (a hot-restart
-                    // successor reopening its state, typically) are handled here like
-                    // any other, once the session can act on them.
-                    SignalEvent::User1 => {
-                        info!("received user signal {}, initiating graceful shutdown and persisting FUSE session state...", SignalKind::User1);
-
-                        persist_session(
-                            &mut run_all_handle,
-                            &force_tx,
-                            &self.shutdown_tx,
-                            &shutdown_once,
-                            self.persist(mnts),
-                            TEARDOWN_GRACE,
-                            FORCE_WARN_INTERVAL,
-                        )
-                        .await
+                    Err(e) => {
+                        error!("error waiting for signal: {:?}", e);
                     }
                 }
+
+                terminate_session(
+                    &mut run_all_handle,
+                    &force_tx,
+                    &self.shutdown_tx,
+                    &shutdown_once,
+                    TEARDOWN_GRACE,
+                    FORCE_WARN_INTERVAL,
+                )
+                .await
+            }
+
+            signal_result = user1_signal.wait_user1() => {
+                match signal_result {
+                    Ok(kind) => {
+                        info!("received user signal {}, initiating graceful shutdown and persisting FUSE session state...", kind);
+                    }
+                    Err(e) => {
+                        error!("error waiting for signal: {:?}", e);
+                    }
+                }
+
+                persist_session(
+                    &mut run_all_handle,
+                    &force_tx,
+                    &self.shutdown_tx,
+                    &shutdown_once,
+                    self.persist(mnts),
+                    TEARDOWN_GRACE,
+                    FORCE_WARN_INTERVAL,
+                )
+                .await
             }
 
             // The watcher fired, so the fd is gone. A normal umount closes the
@@ -797,7 +834,8 @@ impl<T: FileSystem> FuseSession<T> {
             }
 
             for sender in channel.senders {
-                workers.spawn(async move { sender.start().await });
+                let shutdown_rx = shutdown_rx.clone();
+                workers.spawn(async move { sender.start(shutdown_rx).await });
             }
         }
 

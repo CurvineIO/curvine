@@ -31,8 +31,8 @@ use std::path::Path;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, TransferPlanBatch, TransferPlannedTasks, TransferRequeueUpdate,
-    TransferStore, TransferTaskStateUpdate,
+    apply_task_report_progress, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
+    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
@@ -1106,7 +1106,7 @@ impl TransferStore for SqliteTransferStore {
         run_id: u64,
         after_ms: i64,
         limit: usize,
-    ) -> FsResult<Vec<TransferTaskRecord>> {
+    ) -> FsResult<FailedTaskScan> {
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(
@@ -1132,7 +1132,9 @@ impl TransferStore for SqliteTransferStore {
                 sqlite_task_row,
             )
             .map_err(sqlite_err)?;
-        collect_sqlite_rows(rows)
+        let tasks = collect_sqlite_rows(rows)?;
+        let through_ms = tasks.last().map(|task| task.updated_at).unwrap_or(after_ms);
+        Ok(FailedTaskScan { tasks, through_ms })
     }
 
     fn has_failed_tasks(&self, job_id: &str, run_id: u64) -> FsResult<bool> {
@@ -1832,26 +1834,33 @@ fn sqlite_job_row(row: &Row<'_>) -> rusqlite::Result<TransferJobRecord> {
 }
 
 fn list_filter_sqlite_params(filter: &TransferListFilter) -> (String, Vec<SqliteValue>) {
-    let mut clauses = Vec::new();
+    let mut clauses: Vec<String> = Vec::new();
     let mut values = Vec::new();
     if let Some(kind) = filter.kind {
-        clauses.push("kind = ?");
+        clauses.push("kind = ?".to_string());
         values.push(SqliteValue::Integer(kind as i32 as i64));
     }
     if let Some(state) = filter.state {
-        clauses.push("state = ?");
+        clauses.push("state = ?".to_string());
         values.push(SqliteValue::Integer(state as i32 as i64));
     }
     if let Some(submitter) = &filter.submitter {
-        clauses.push("submitter = ?");
+        clauses.push("submitter = ?".to_string());
         values.push(SqliteValue::Text(submitter.clone()));
     }
+    if !filter.excluded_submitters.is_empty() {
+        let placeholders = vec!["?"; filter.excluded_submitters.len()].join(", ");
+        clauses.push(format!("submitter not in ({})", placeholders));
+        for submitter in &filter.excluded_submitters {
+            values.push(SqliteValue::Text(submitter.clone()));
+        }
+    }
     if let Some(tenant) = &filter.tenant {
-        clauses.push("tenant = ?");
+        clauses.push("tenant = ?".to_string());
         values.push(SqliteValue::Text(tenant.clone()));
     }
     if let Some(path) = &filter.path {
-        clauses.push("cv_path_contains(target_path, ?)");
+        clauses.push("cv_path_contains(target_path, ?)".to_string());
         values.push(SqliteValue::Text(path.clone()));
     }
     if clauses.is_empty() {
