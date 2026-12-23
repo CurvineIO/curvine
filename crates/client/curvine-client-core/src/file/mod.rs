@@ -26,6 +26,12 @@ mod master_peer_rpc;
 mod handshake;
 pub use self::handshake::MasterHandshake;
 
+mod worker_breaker;
+pub use self::worker_breaker::{
+    classify as classify_worker_error, BreakerConf, BreakerState, FailureClass, FailureTransition,
+    SuccessTransition, WorkerBreaker,
+};
+
 mod worker_precheck;
 pub use self::worker_precheck::WorkerPrecheck;
 
