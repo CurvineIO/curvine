@@ -18,8 +18,14 @@ pub use self::journal_writer::{JournalRecord, JournalWriter};
 mod journal_loader;
 pub use self::journal_loader::JournalLoader;
 
+mod journal_applier;
+pub use self::journal_applier::JournalApplier;
+
 mod entry;
 pub use self::entry::*;
+
+mod journal_store;
+pub use self::journal_store::JournalStore;
 
 mod journal_system;
 pub use self::journal_system::JournalSystem;
@@ -30,6 +36,9 @@ pub use self::sender_task::SenderTask;
 mod ufs_loader;
 pub(crate) use self::ufs_loader::master_transfer_client;
 pub use self::ufs_loader::UfsLoader;
+
+pub(crate) mod confirm;
+pub use self::confirm::{JournalConfirm, JournalTicket};
 
 #[cfg(test)]
 #[path = "tests/journal_entry_compat_test.rs"]

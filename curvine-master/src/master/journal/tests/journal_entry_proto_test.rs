@@ -76,6 +76,7 @@ fn all_variant_batch() -> JournalBatch {
 
     JournalBatch {
         seq_id: 900,
+        session_id: 1234,
         batch: vec![
             JournalEntry::Mkdir(MkdirEntry {
                 op_id: 1,
@@ -252,6 +253,7 @@ fn protobuf_batch_round_trips_all_entry_variants() {
 
     let decoded = JournalBatch::decode(&bytes).unwrap();
     assert_eq!(decoded.seq_id, 900);
+    assert_eq!(decoded.session_id, 1234);
     assert_eq!(decoded.len(), 22);
     let op_ids: Vec<u64> = decoded.batch.iter().map(JournalEntry::op_id).collect();
     assert_eq!(op_ids, (1..=22).collect::<Vec<_>>());
@@ -483,6 +485,7 @@ fn bind_mount_carriers_reject_the_wrong_sub_path() {
         JournalBatchProto {
             seq_id: 1,
             batch: vec![JournalEntryProto { entry: Some(entry) }],
+            session_id: None,
         }
         .encode_to_vec()
     };
@@ -527,6 +530,7 @@ fn batch_next_clears_entries_and_advances_seq() {
 
     batch.next();
     assert_eq!(batch.seq_id, 901);
+    assert_eq!(batch.session_id, 0);
     assert!(batch.is_empty(), "flushed entries must not be re-proposed");
 }
 
@@ -557,6 +561,7 @@ fn entries_with_multi_entry_maps_round_trip() {
 
     let batch = JournalBatch {
         seq_id: 901,
+        session_id: 0,
         batch: vec![
             JournalEntry::Mount(MountEntry {
                 op_id: 1,
@@ -584,6 +589,17 @@ fn entries_with_multi_entry_maps_round_trip() {
         }
         other => panic!("unexpected setattr entry: {:?}", other),
     }
+}
+
+#[test]
+fn protobuf_batch_without_session_id_decodes_as_zero() {
+    let bytes = JournalBatchProto {
+        seq_id: 7,
+        batch: vec![],
+        session_id: None,
+    }
+    .encode_to_vec();
+    assert_eq!(JournalBatch::decode(&bytes).unwrap().session_id, 0);
 }
 
 #[test]
