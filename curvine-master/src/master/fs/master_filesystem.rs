@@ -4773,10 +4773,25 @@ impl MasterFilesystem {
     /// The client calls this when a replica fails to open before any byte is
     /// written, so the block keeps its replication factor instead of
     /// degrading. New workers exclude the current replicas, the failed ones
-    /// and the client's `exclude_workers`; fewer than `failed.len()` may be
-    /// chosen. A retry whose failed workers are already gone returns the
-    /// current locations unchanged. Errors (no worker, block already written)
-    /// leave the block as it was and leak no scheduled bytes.
+    /// and the client's `exclude_workers`. Duplicate `failed` ids and ids
+    /// that are not replicas of the block are ignored. At most
+    /// min(distinct stale replicas, file replicas - surviving replicas)
+    /// workers are added, so the pending locations never exceed the
+    /// replication factor; when the survivors already meet it, the stale
+    /// replicas are only removed. A retry whose failed workers are already
+    /// gone returns the current locations unchanged. When no worker can be
+    /// chosen the error is `FsError::NoAvailableWorker`. Errors (no worker,
+    /// block already written) leave the block as it was and leak no
+    /// scheduled bytes.
+    ///
+    /// The guard is block state (last block, empty, uncommitted, not
+    /// fallocated), not writer ownership. With two writers on one path
+    /// (`add_block` can hand the same pending block to a second writer), a
+    /// delayed replacement request from one writer can make the pending
+    /// `locs` and the scheduled-bytes binding diverge from the replicas
+    /// actually being written until commit. Commit stays correct because
+    /// `CommitBlock` carries the writer's own replica ids and the location
+    /// store is built from them.
     #[allow(clippy::too_many_arguments)]
     pub fn replace_block_workers<T: AsRef<str>>(
         &self,
@@ -4796,11 +4811,16 @@ impl MasterFilesystem {
         let file = inode.as_file_ref()?;
         let block_size = file.block_size as i64;
         let current = file.unwritten_block_locs(block_id)?.to_vec();
-        let stale: Vec<u32> = failed
-            .iter()
-            .copied()
-            .filter(|id| current.iter().any(|loc| loc.worker_id == *id))
-            .collect();
+        let mut stale: Vec<u32> = Vec::with_capacity(failed.len());
+        for id in &failed {
+            if current.iter().any(|loc| loc.worker_id == *id) && !stale.contains(id) {
+                stale.push(*id);
+            }
+        }
+        let survivors = current.len() - stale.len();
+        let need = stale
+            .len()
+            .min((file.replicas as usize).saturating_sub(survivors));
 
         let (block, locs, chosen) = if stale.is_empty() {
             let block = ExtendedBlock {
@@ -4815,11 +4835,18 @@ impl MasterFilesystem {
             let mut exclude: Vec<u32> = exclude_workers;
             exclude.extend(current.iter().map(|loc| loc.worker_id));
             exclude.extend(failed.iter().copied());
-            let chosen = {
+            let chosen = if need == 0 {
+                vec![]
+            } else {
                 let validate = Self::validate_add_block(file, &client_addr, None)?;
                 let mut ctx = ChooseContext::with_block(validate, exclude);
-                ctx.replicas = stale.len() as u16;
-                self.worker_manager.write().choose_worker(ctx)?
+                ctx.replicas = need as u16;
+                // Typed so the client can tell "no spare worker" from an
+                // RPC failure without matching the message.
+                self.worker_manager
+                    .write()
+                    .choose_worker(ctx)
+                    .map_err(|e| FsError::no_available_worker(e.to_string()))?
             };
             match fs_dir.replace_block_workers_inode(
                 &journal_path,
@@ -4842,9 +4869,11 @@ impl MasterFilesystem {
         // release it as an unwritten pre-allocation.
         self.forget_pre_alloc([block_id]);
         let mut wm = self.worker_manager.write();
-        if !chosen.is_empty() {
+        if !stale.is_empty() {
             let settles: Vec<SettleEntry> = stale.iter().map(|id| (block_id, 0, *id)).collect();
             wm.settle_committed_blocks(&settles);
+        }
+        if !chosen.is_empty() {
             wm.bind_scheduled_blocks(&chosen, block_id, block_size);
         }
         let mut located = wm.create_locate_block(&journal_path, block, &locs)?;
@@ -9097,6 +9126,71 @@ mod tests {
     }
 
     #[test]
+    fn replace_block_workers_ignores_duplicate_and_unknown_failed_ids() {
+        let (fs, located, block_size) = replacement_fixture("replace-dedupe", &[1, 2, 3, 4]);
+        let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+        let spare = *[1, 2, 3, 4].iter().find(|id| !ids.contains(id)).unwrap();
+
+        // Repeats and non-replica ids would ask for three workers with only
+        // one spare if they were counted.
+        let replaced = fs
+            .replace_block_workers(
+                "/replace.log",
+                None,
+                located.block.id,
+                vec![ids[1], ids[1], ids[1], 9001, 9002],
+                ClientAddress::default(),
+                vec![],
+            )
+            .unwrap();
+        let new_ids: Vec<u32> = replaced.locs.iter().map(|w| w.worker_id).collect();
+        assert_eq!(new_ids, vec![ids[0], ids[2], spare]);
+        assert_eq!(pending_loc_ids(&fs), new_ids);
+        assert_eq!(scheduled(&fs, spare), block_size);
+        assert_eq!(scheduled(&fs, ids[1]), 0);
+    }
+
+    #[test]
+    fn replace_block_workers_adds_no_worker_beyond_the_replication_factor() {
+        let (fs, located, block_size) = replacement_fixture("replace-cap", &[1, 2, 3, 4, 5]);
+        let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+        let spares: Vec<u32> = [1, 2, 3, 4, 5]
+            .into_iter()
+            .filter(|id| !ids.contains(id))
+            .collect();
+        // Lower the stored replication factor so the two survivors meet it.
+        // SetAttr does not change replicas, so write the inode directly.
+        {
+            let fs_dir = fs.fs_dir.write();
+            let mut inode =
+                MasterFilesystem::resolve_file_inode(&fs_dir, "/replace.log", None).unwrap();
+            inode.as_file_mut().unwrap().replicas = 2;
+            fs_dir.store.apply_new_block(inode.as_ref(), &[]).unwrap();
+        }
+
+        let replaced = fs
+            .replace_block_workers(
+                "/replace.log",
+                None,
+                located.block.id,
+                vec![ids[1]],
+                ClientAddress::default(),
+                vec![],
+            )
+            .unwrap();
+        let new_ids: Vec<u32> = replaced.locs.iter().map(|w| w.worker_id).collect();
+        assert_eq!(new_ids, vec![ids[0], ids[2]]);
+        assert_eq!(pending_loc_ids(&fs), new_ids);
+        // The stale replica leaves and its credit is settled, but no spare
+        // worker is chosen or reserved.
+        assert_eq!(scheduled(&fs, ids[1]), 0);
+        assert_eq!(scheduled(&fs, ids[0]), block_size);
+        for id in spares {
+            assert_eq!(scheduled(&fs, id), 0);
+        }
+    }
+
+    #[test]
     fn replace_block_workers_without_a_free_worker_leaves_the_block_unchanged() {
         let (fs, located, block_size) = replacement_fixture("replace-no-free", &[1, 2, 3]);
         let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
@@ -9112,6 +9206,7 @@ mod tests {
             )
             .unwrap_err();
         // The message depends on the worker policy; the block must not change.
+        assert!(matches!(err, FsError::NoAvailableWorker(_)), "{err:?}");
         assert!(
             err.to_string().contains("No available worker")
                 || err.to_string().contains("No eligible workers"),
@@ -9141,6 +9236,7 @@ mod tests {
             )
             .unwrap_err();
         // The message depends on the worker policy; the block must not change.
+        assert!(matches!(err, FsError::NoAvailableWorker(_)), "{err:?}");
         assert!(
             err.to_string().contains("No available worker")
                 || err.to_string().contains("No eligible workers"),
