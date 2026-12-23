@@ -179,6 +179,12 @@ pub struct JournalConf {
     /// comparing Raft indexes and terms (journal op IDs are not Raft indexes).
     /// Enabling `journal.ignore_reply_error` does not repair missing namespace
     /// history and must not substitute for validating the recovery input.
+    ///
+    /// A replayed create whose inode id already belongs to another path fails
+    /// with "duplicate inode id in committed journal" and names both paths.
+    /// The log assigned one inode to two objects (#957, #1716); with this flag
+    /// only that create is skipped, so the object it names is missing on this
+    /// master and later entries for its path are logged as not found.
     pub ignore_reply_error: bool,
     pub max_retry_num: u64,
     pub skip_failed_ufs_replay_after_retry: bool,
