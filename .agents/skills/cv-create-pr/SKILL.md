@@ -212,6 +212,24 @@ body. Exit `3` (S2) requires a decision too, but never a silent pass.
 Write the body to `/tmp/pr_body.md` first and pass it with `--body-file`; ad-hoc
 `--body` heredocs are not gate-able. Record the verdict in the PR body (section 6 below).
 
+## Issue Linking Policy
+
+An issue is **not mandatory**. Look for an existing issue before deciding:
+
+```bash
+gh issue list --search "<keywords>" --state open --limit 10
+```
+
+| Situation | Action |
+| --------- | ------ |
+| An issue already exists | Link it (`Closes #<n>` or `Related to #<n>`) |
+| No issue, and the PR is small enough to explain the problem on its own (focused fix, test, docs, chore) | **Do not create an issue** — describe the problem directly in the PR body |
+| One issue needs **multiple PRs** to cover (staged feature, split refactor, follow-ups) | Create a single tracking issue first (see [cv-create-issue](../cv-create-issue/SKILL.md)) and link every PR to it |
+| Large feature or design that needs discussion before code | Create an issue first |
+
+For a multi-PR tracking issue: keep scope and progress in the issue, use `Related to #<n>` in
+intermediate PRs, and reserve `Closes #<n>` for the PR that finishes the issue.
+
 ## PR Title Format
 
 ```
@@ -220,13 +238,22 @@ Write the body to `/tmp/pr_body.md` first and pass it with `--body-file`; ad-hoc
 
 **Example:** `feat(fuse): add new compression algorithm (#123)`
 
+The `(#<issueNumber>)` suffix is required when the PR addresses an issue. When there is no
+issue and the change is small and self-explanatory, omit the suffix
+(e.g. `fix(fuse): handle empty path in URI resolver`); CI's title check only validates the
+commitlint `<type>: <description>` prefix.
+
 **Supported types:** `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`, `revert`
 
 Show title preview and get user approval.
 
-## Commit Before PR
+## Commit Before PR (DCO mandatory)
 
-Sign off new commits with `git commit -s`. Before pushing, check every commit
+DCO is **mandatory**: every commit in the PR must carry a `Signed-off-by` trailer matching its
+author, or the `dco` check fails and the PR cannot merge. Always commit with `git commit -s` —
+never commit without sign-off and rely on fixing it later.
+
+Before pushing, check every commit
 introduced by the **actual PR base** (which may be another feature branch):
 
 ```bash
@@ -254,7 +281,7 @@ All PR bodies in **English**. Use this structure:
 
 # Issue Describe / Design
 
-Closes #<issueNumber> (or "Related to #<n>")
+Closes #<issueNumber> / Related to #<n> / No linked issue (small self-contained change)
 
 For **bug fixes**, include:
 - Root cause
@@ -309,6 +336,8 @@ gh pr create --draft --base "$BASE_BRANCH" --head "$PR_HEAD" \
 The variables come from **Resolve the PR identity** above. Omit `--draft`
 only if the user asks for a ready PR.
 
+`(#<issueNumber>)` may be omitted for a small PR with no issue.
+
 ## Update Existing PR
 
 After the checks pass, push the approved commits to the PR's head branch.
@@ -335,7 +364,8 @@ gh pr edit <number> --title "..." --body "..."
 - [ ] DCO verified per commit against the actual PR base; after a repair, confirm the GitHub `dco` check on the new head
 - [ ] Sensitive data gate run on the diff **and** on `/tmp/pr_body.md` (PASS recorded)
 - [ ] Tests run and recorded in **Test verified**
-- [ ] Title matches format with issue number
+- [ ] Title matches format; issue number included whenever an issue exists
+- [ ] Issue decision made per the issue linking policy (linked / no issue needed / multi-PR tracking issue)
 - [ ] Changes table covers key modules
 - [ ] User approved commit and PR content
 
