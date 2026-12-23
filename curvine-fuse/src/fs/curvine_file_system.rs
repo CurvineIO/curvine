@@ -533,6 +533,7 @@ impl CurvineFileSystem {
 
         {
             let mut dir = self.state.dir_write();
+            let before = dir.inode_lens();
 
             // Phase 1: preflight the whole batch without mutating the dcache.
             // A later entry may be stale (concurrent unlink); committing earlier
@@ -550,22 +551,19 @@ impl CurvineFileSystem {
             // Phase 2: commit. Any failure here is still propagated, but the
             // expected failure modes were already rejected by the preflight.
             for entry in pending.iter_mut().filter(|e| e.is_child) {
-                // READDIRPLUS takes a kernel lookup ref (kernel caches the
-                // dentry and will send a FORGET); plain READDIR must not
-                // (kernel returns names only, no lookup count, no FORGET).
-                // `lookup` fails before it bumps that ref (see `DirTree::lookup`),
-                // so bailing out below cannot leave a ref the kernel never repays.
-                // The open-handle check is what keeps a dentry that is still open
-                // locally from being detached while another client replaces it.
-                let inode = dir.lookup_with_open_check(
+                let prev = dir.get_ino(header.nodeid, Some(&entry.status.name));
+                let inode = dir.lookup(
                     header.nodeid,
                     &entry.status.name,
                     entry.status.as_ref().clone(),
                     plus,
-                    |ino| self.state.has_open_handles(ino),
                 )?;
                 entry.attr.ino = inode.ino;
+                self.state.reclaim_replaced(&mut dir, prev, entry.attr.ino);
             }
+            let after = dir.inode_lens();
+            drop(dir);
+            NodeState::sync_inode_gauges(before, after);
         }
 
         for entry in pending {
