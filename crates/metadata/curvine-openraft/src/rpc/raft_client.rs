@@ -18,8 +18,9 @@ use crate::snapshot::SnapshotClient;
 use crate::{
     Config, LabError, LabGroup, LabNode, LabResult, SnapshotData, SnapshotFileInfo, StoredSnapshot,
 };
+use curvine_config::JournalConf;
 use curvine_net::net::NodeAddr;
-use curvine_rpc::client::{ClientConf, ClusterConnector, RpcClient};
+use curvine_rpc::client::{ClusterConnector, RpcClient};
 use curvine_rpc::message::Builder;
 use curvine_runtime::runtime::Runtime;
 use futures::future::Either;
@@ -40,6 +41,7 @@ pub struct RaftClient {
     pub connector: Arc<ClusterConnector>,
     source: u64,
     target: u64,
+    report_timeout: Duration,
 }
 
 impl RaftClient {
@@ -106,7 +108,7 @@ impl RaftClient {
             .call(
                 RaftCode::ReportSnapshot,
                 &req,
-                RPCOption::new(Duration::ZERO),
+                RPCOption::new(self.report_timeout),
             )
             .await?;
         Ok(resp.accepted)
@@ -180,11 +182,15 @@ impl RaftNetworkV2<Config> for RaftClient {
 pub struct RaftClientFactory {
     connector: Arc<ClusterConnector>,
     source: u64,
+    report_timeout: Duration,
 }
 
 impl RaftClientFactory {
-    pub fn new(rt: Arc<Runtime>, conf: ClientConf, group: LabGroup) -> LabResult<Self> {
-        let connector = Arc::new(ClusterConnector::with_rt(conf, rt.clone()));
+    pub fn new(rt: Arc<Runtime>, conf: &JournalConf, group: LabGroup) -> LabResult<Self> {
+        let connector = Arc::new(ClusterConnector::with_rt(
+            conf.new_client_conf(),
+            rt.clone(),
+        ));
         for (id, addr) in group.nodes().iter() {
             let port = u16::try_from(addr.port).map_err(|_| {
                 LabError::input(format!("node {} has out-of-range port {}", id, addr.port))
@@ -196,6 +202,7 @@ impl RaftClientFactory {
         Ok(RaftClientFactory {
             connector,
             source: 0,
+            report_timeout: Duration::from_millis(conf.openraft_install_snapshot_timeout_ms),
         })
     }
 
@@ -231,6 +238,7 @@ impl RaftClientFactory {
             connector: self.connector.clone(),
             source: self.source,
             target,
+            report_timeout: self.report_timeout,
         }
     }
 }
@@ -258,6 +266,7 @@ impl RaftNetworkFactory<Config> for RaftClientFactory {
             connector: self.connector.clone(),
             source: self.source,
             target,
+            report_timeout: self.report_timeout,
         }
     }
 }
@@ -282,7 +291,7 @@ mod tests {
         let mut nodes = FastHashMap::default();
         nodes.insert(1, LabNode::new("127.0.0.1", port));
         let rt = Arc::new(Runtime::new("openraft-client-test", 2, 4));
-        RaftClientFactory::new(rt, conf.new_client_conf(), LabGroup::new(nodes))
+        RaftClientFactory::new(rt, &conf, LabGroup::new(nodes))
     }
 
     #[test]
