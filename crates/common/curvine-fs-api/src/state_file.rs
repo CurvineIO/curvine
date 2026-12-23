@@ -17,9 +17,11 @@ use curvine_core_error::try_err;
 use curvine_io::{IOError, IOResult};
 use curvine_runtime::common::SerdeUtils;
 use serde::{Deserialize, Serialize};
+use std::fs::File;
 #[cfg(unix)]
 use std::fs::Metadata;
-use std::fs::{File, OpenOptions};
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -37,20 +39,34 @@ impl StateWriter {
 
     /// Creates a state file that only the current user can read or write.
     ///
-    /// The file must not exist yet. `create_new` makes the open fail on any
-    /// existing entry, including a symlink, so a name planted in a shared
-    /// directory cannot redirect the write or truncate another file.
+    /// Unix only. The file must not exist yet: `create_new` makes the open fail
+    /// on any existing entry, including a symlink, so a name planted in a shared
+    /// directory cannot redirect the write or truncate another file. `mode(0o600)`
+    /// then restricts access to the owner.
     pub fn create_private<T: AsRef<str>>(path: T) -> IOResult<Self> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        // Only unix exposes the permission bits; elsewhere the file inherits
-        // the directory's default ACLs.
         #[cfg(unix)]
-        options.mode(0o600);
-        let file = options
-            .open(path.as_ref())
-            .map_err(|e| IOError::with_ctx(e, format!("create state file {}", path.as_ref())))?;
-        Ok(Self::from_file(path, file))
+        {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path.as_ref())
+                .map_err(|e| {
+                    IOError::with_ctx(e, format!("create state file {}", path.as_ref()))
+                })?;
+            Ok(Self::from_file(path, file))
+        }
+
+        // The owner/mode guarantee cannot be enforced without unix permissions,
+        // so refuse instead of writing a world-readable file.
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(IOError::new(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "private state files require unix permissions",
+            )))
+        }
     }
 
     fn from_file<T: AsRef<str>>(path: T, file: File) -> Self {
@@ -112,14 +128,14 @@ impl StateReader {
     /// Opens a state file only if it is a regular file, owned by the current
     /// user and not writable by others.
     ///
-    /// The open does not follow a symlink, and `O_NONBLOCK` keeps a FIFO
-    /// placed at the path from blocking it; the checks then run on the
+    /// Unix only. The open does not follow a symlink, and `O_NONBLOCK` keeps a
+    /// FIFO placed at the path from blocking it; the checks then run on the
     /// opened file itself, so the path cannot be swapped after the check.
     pub fn open_private<T: AsRef<str>>(path: T) -> IOResult<Self> {
         let ctx = |e: io::Error| IOError::with_ctx(e, format!("open state file {}", path.as_ref()));
 
         #[cfg(unix)]
-        let file = {
+        {
             let file = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -129,18 +145,20 @@ impl StateReader {
             // SAFETY: geteuid has no preconditions and cannot fail.
             let euid = unsafe { libc::geteuid() };
             check_private_state_file(&meta, euid).map_err(ctx)?;
-            file
-        };
+            Ok(Self::from_file(path, file))
+        }
 
-        // Without unix metadata there is no owner/mode check to apply; open the
-        // file read-only and leave the security guarantees to the unix path.
+        // The owner/mode guarantee cannot be enforced without unix metadata, so
+        // refuse instead of opening a file that may be writable by others.
         #[cfg(not(unix))]
-        let file = OpenOptions::new()
-            .read(true)
-            .open(path.as_ref())
-            .map_err(ctx)?;
-
-        Ok(Self::from_file(path, file))
+        {
+            let _ = ctx;
+            let _ = path;
+            Err(IOError::new(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "private state files require unix permissions",
+            )))
+        }
     }
 
     fn from_file<T: AsRef<str>>(path: T, file: File) -> Self {
@@ -378,5 +396,25 @@ mod tests {
         assert_eq!(read_set.len(), 2);
         assert!(read_set.contains(&1));
         assert!(read_set.contains(&2));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn private_state_files_require_unix_permissions() {
+        let path = Utils::test_file();
+        let _ = fs::remove_file(&path);
+
+        let writer_err = match StateWriter::create_private(&path) {
+            Ok(_) => panic!("create_private must refuse without unix permissions"),
+            Err(e) => e,
+        };
+        assert_eq!(writer_err.kind(), std::io::ErrorKind::Unsupported);
+
+        let reader_err = match StateReader::open_private(&path) {
+            Ok(_) => panic!("open_private must refuse without unix permissions"),
+            Err(e) => e,
+        };
+        assert_eq!(reader_err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(!std::path::Path::new(&path).exists());
     }
 }

@@ -36,6 +36,7 @@ public class CurvineExceptionTest {
         Assert.assertEquals(39, CurvineException.DECODE);
         Assert.assertEquals(40, CurvineException.CROSS_DEVICE);
         Assert.assertEquals(41, CurvineException.NAME_TOO_LONG);
+        Assert.assertEquals(42, CurvineException.OPEN_RAFT);
         Assert.assertEquals(10000, CurvineException.COMMON);
     }
 

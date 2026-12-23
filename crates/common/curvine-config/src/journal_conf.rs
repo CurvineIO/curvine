@@ -50,13 +50,11 @@ pub struct JournalConf {
 
     // Consensus stack owning the journal. Both stacks replicate the same
     // journal entries, but their wire and log formats differ, so every member
-    // of a group must use the same backend. raft-rs stores its data under
-    // `journal_dir`; openraft (the default) uses the sibling
-    // `<journal_dir>_openraft`. On startup, a legacy raft-rs journal found
-    // under `journal_dir` is converted into `<journal_dir>_openraft` and the
-    // legacy directory is kept as `<journal_dir>-raftrs`. The conversion is
-    // one-way: entries written afterwards exist only in the openraft journal,
-    // so switching back to raft-rs means restoring that backup and losing them.
+    // of a group must use the same backend. raft-rs (the default) stores its
+    // data under `journal_dir`; openraft uses the sibling
+    // `<journal_dir>_openraft`. There is no automatic migration between the two
+    // formats; openraft stays rejected at journal startup until its backend is
+    // wired.
     pub backend: JournalBackend,
 
     pub group_name: String,
@@ -85,7 +83,7 @@ pub struct JournalConf {
     // encode to 200+ MB and blow past the 64 MiB frame limit on the receiving
     // end. When the accumulated encoded size reaches this ceiling the sender
     // flushes early. 0 disables the byte budget on raft-rs; the openraft
-    // sender requires a non-zero ceiling and rejects 0 at startup.
+    // sender will require a non-zero ceiling once its backend is wired.
     pub writer_flush_batch_bytes: u64,
 
     // Fold consecutive same-inode `AddBlock` ops into one journal record in
@@ -201,14 +199,13 @@ pub struct JournalConf {
     // the raft-rs stack never reads the `openraft_*` fields, so each deployment
     // tunes one stack only.
     //
-    // Timing defaults are the raft-rs values converted to milliseconds
-    // (10/30 election ticks and 3 heartbeat ticks at a 1s tick); the remaining
+    // Defaults use 10-30s election timeouts and a 3s heartbeat; the remaining
     // defaults follow openraft's guidance where raft-rs has no counterpart.
     // openraft's `snapshot_max_chunk_size` is not exposed: transfers use
     // `full_snapshot` and chunking is driven by `snapshot_read_chunk_size`.
 
-    // Randomized election timeout range. The minimum must stay strictly above
-    // the heartbeat interval.
+    // Randomized election timeout range. The openraft stack will require the
+    // minimum to stay strictly above the heartbeat interval.
     //
     // The maximum is also the leader lease: a leader serves linearizable reads
     // while a quorum is within this window, and a local follower lease read
@@ -219,8 +216,8 @@ pub struct JournalConf {
 
     // Leader heartbeat interval, about one third of the minimum election
     // timeout. It is also the hard deadline of one replication RPC (openraft
-    // enforces 3/4 of it), so one append payload must transfer and fsync well
-    // within 3/4 of this interval.
+    // will enforce 3/4 of it), so one append payload must transfer and fsync
+    // well within 3/4 of this interval.
     pub openraft_heartbeat_interval_ms: u64,
 
     // Run a Pre-Vote round before a real election. Matches the raft-rs
@@ -245,7 +242,8 @@ pub struct JournalConf {
     // `openraft_max_payload_entries`. 128 KiB holds roughly 1000 metadata ops:
     // small enough that a frame stays far below the 64 MiB RPC limit and
     // inside the replication RPC deadline, large enough that the leader still
-    // amortizes one WAL fsync over many ops. 0 is rejected at startup.
+    // amortizes one WAL fsync over many ops. The openraft stack will require a
+    // non-zero value once its backend is wired.
     pub openraft_writer_flush_batch_bytes: u64,
 
     // Maximum log entries that merging may put into one storage write. It is
@@ -274,17 +272,16 @@ pub struct JournalConf {
 
     // Suppress a leader's periodic heartbeat to a follower that already
     // acknowledged replication within this interval. 0 disables suppression.
-    // When non-zero,
-    // `openraft_heartbeat_interval_ms + openraft_heartbeat_min_interval_ms`
-    // must stay strictly below `openraft_election_timeout_min_ms`, or
-    // suppression could delay a heartbeat past the follower's election
-    // deadline.
+    // When non-zero, the openraft stack will require
+    // `openraft_heartbeat_interval_ms + openraft_heartbeat_min_interval_ms` to
+    // stay strictly below `openraft_election_timeout_min_ms`, or suppression
+    // could delay a heartbeat past the follower's election deadline.
     pub openraft_heartbeat_min_interval_ms: u64,
 
     // Quorum-loss quiet period, alternating with an equal send phase. While
     // quiet the leader holds back heartbeats, log replication and snapshots,
     // so a partitioned leader stops retrying to an unreachable minority. 0
-    // disables it. When non-zero it must be at least
+    // disables it. When non-zero the openraft stack will require at least
     // `2 * openraft_election_timeout_max_ms`: the leader lease plus one more
     // maximum election timeout.
     pub openraft_quorum_loss_probe_interval_ms: u64,
@@ -513,7 +510,6 @@ impl JournalConf {
     pub fn with_test() -> Self {
         let mut conf = Self::default();
         let port = NetUtils::get_available_port();
-        conf.backend = JournalBackend::RaftRs;
         conf.rpc_port = port;
         conf.journal_addrs = vec![RaftPeer::from_addr(&conf.hostname, port)];
         conf
@@ -545,10 +541,17 @@ impl JournalConf {
     /// Directory owned by the configured backend: `journal_dir` for raft-rs,
     /// the sibling `<journal_dir>_openraft` for openraft.
     pub fn backend_dir(&self) -> String {
-        let base = self.journal_dir.trim_end_matches(['/', '\\']);
         match self.backend {
-            JournalBackend::RaftRs => base.to_string(),
-            JournalBackend::OpenRaft => format!("{}_openraft", base),
+            JournalBackend::RaftRs => self.journal_dir.clone(),
+            JournalBackend::OpenRaft => {
+                let base = self.journal_dir.trim_end_matches(['/', '\\']);
+                let prefix = if base.is_empty() {
+                    self.journal_dir.as_str()
+                } else {
+                    base
+                };
+                format!("{}_openraft", prefix)
+            }
         }
     }
 
@@ -697,7 +700,7 @@ impl Default for JournalConf {
             openraft_allow_log_reversion: false,
             write_acks: WriteAcks::Quorum,
 
-            retain_checkpoint_num: 1,
+            retain_checkpoint_num: 3,
 
             ignore_reply_error: false,
             max_retry_num: 1000,
@@ -767,6 +770,35 @@ mod tests {
 
         let conf: JournalConf = toml::from_str("write_acks = \"leader\"").unwrap();
         assert_eq!(conf.write_acks, WriteAcks::Leader);
+    }
+
+    #[test]
+    fn backend_dir_preserves_raft_rs_path_and_siblings_openraft() {
+        let cases = [
+            ("/", "/", "/_openraft"),
+            ("/data/journal", "/data/journal", "/data/journal_openraft"),
+            ("/data/journal/", "/data/journal/", "/data/journal_openraft"),
+            (
+                "C:\\data\\journal\\",
+                "C:\\data\\journal\\",
+                "C:\\data\\journal_openraft",
+            ),
+        ];
+        for (dir, raft_rs, openraft) in cases {
+            let conf = JournalConf {
+                backend: JournalBackend::RaftRs,
+                journal_dir: dir.to_string(),
+                ..Default::default()
+            };
+            assert_eq!(conf.backend_dir(), raft_rs, "raft-rs dir {}", dir);
+
+            let conf = JournalConf {
+                backend: JournalBackend::OpenRaft,
+                journal_dir: dir.to_string(),
+                ..Default::default()
+            };
+            assert_eq!(conf.backend_dir(), openraft, "openraft dir {}", dir);
+        }
     }
 
     #[test]

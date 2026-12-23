@@ -55,7 +55,7 @@ impl<T> StdMutex<T> {
         StdMutex(StdSyncMutex::new(t))
     }
 
-    pub fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+    pub fn lock_or_panic(&self) -> std::sync::MutexGuard<'_, T> {
         self.0.lock().unwrap()
     }
 }
