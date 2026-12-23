@@ -15,6 +15,12 @@
 use std::collections::BTreeSet;
 use std::io;
 
+use crate::types::LabNode;
+use crate::types::LabTypeConfig;
+use bytes::{BufMut, BytesMut};
+use curvine_core_error::{CommonError, ErrorExt};
+use curvine_io::IOError;
+use openraft_core::error::{NetworkError, RPCError, StreamingError, Unreachable};
 use openraft_core::errors::ClientWriteError;
 use openraft_core::errors::Fatal;
 use openraft_core::errors::ForwardReason;
@@ -23,26 +29,20 @@ use openraft_core::errors::Infallible;
 use openraft_core::errors::InitializeError;
 use openraft_core::errors::LinearizableReadError;
 use openraft_core::errors::RaftError;
+use openraft_core::metrics::WaitError;
 use openraft_core::type_config::alias::NodeIdOf;
 use openraft_core::StorageError;
 
-use crate::types::LabNode;
-use crate::types::LabTypeConfig;
-
 type Config = LabTypeConfig;
 
-/// Lab counterpart of `curvine_raft::RaftError`.
+/// Lab counterpart of `curvine_raft::RaftError`: classifies the per-operation
+/// openraft API errors into retry-against-hinted-leader, retry-later, or
+/// give-up.
 ///
-/// openraft returns a different API error for each operation, so this type
-/// classifies them into the kinds a client routes on: retry against the hinted
-/// leader, retry later, or give up.
-///
-/// Classification treats every `ForwardReason` as "retry against the hinted
-/// leader", including `LeadershipTransfer`, whose target may not have
-/// established leadership yet. A client following the hint can bounce once
-/// more in that case. When the hint names a leader, the reason stays
-/// observable through [`LabError::forward_reason`]; an empty hint collapses to
-/// [`LabError::LeaderNotReady`] and drops it.
+/// Every [`ForwardReason`] routes to the hinted leader, including
+/// `LeadershipTransfer` whose target may not be leader yet. An empty hint
+/// collapses to [`LabError::LeaderNotReady`] and drops the reason; otherwise it
+/// stays observable through [`LabError::forward_reason`].
 #[derive(Debug, thiserror::Error)]
 pub enum LabError {
     /// The raft core stopped: storage failure, panic or shutdown.
@@ -50,9 +50,7 @@ pub enum LabError {
     Raft(#[from] Fatal<Config>),
 
     /// This node cannot serve the request; retry against the hinted leader.
-    ///
-    /// The full [`ForwardToLeader`] is kept, so `leader_id`, `leader_node` and
-    /// `reason` remain available.
+    /// The full [`ForwardToLeader`] is kept.
     #[error("not leader: {0}")]
     NotLeader(#[source] ForwardToLeader<Config>),
 
@@ -67,13 +65,14 @@ pub enum LabError {
         got: BTreeSet<NodeIdOf<Config>>,
     },
 
-    /// Local IO failure.
     #[error(transparent)]
     IO(#[from] io::Error),
 
-    /// Any other failure.
     #[error("{0}")]
     Other(String),
+
+    #[error(transparent)]
+    RPC(#[from] RPCError<Config>),
 }
 
 impl LabError {
@@ -89,7 +88,22 @@ impl LabError {
         Self::Other(error.to_string())
     }
 
-    /// Routing reason of a forwarded request, if this error carries one.
+    pub fn into_rpc_error(self, target: u64) -> RPCError<Config> {
+        match self {
+            Self::RPC(error) => error,
+            Self::IO(error) => RPCError::Network(NetworkError::from_string(format!(
+                "raft node {target}: {error}"
+            ))),
+            other => RPCError::Unreachable(Unreachable::from_string(format!(
+                "raft node {target}: {other}"
+            ))),
+        }
+    }
+
+    pub fn into_streaming_error(self, target: u64) -> StreamingError<Config> {
+        self.into_rpc_error(target).into()
+    }
+
     pub fn forward_reason(&self) -> Option<ForwardReason> {
         match self {
             Self::NotLeader(error) => Some(error.reason),
@@ -103,6 +117,48 @@ impl LabError {
             Self::NotLeader(_) | Self::LeaderNotReady | Self::QuorumNotEnough { .. }
         )
     }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::IO(io::Error::new(io::ErrorKind::InvalidData, message.into()))
+    }
+
+    pub fn input(message: impl Into<String>) -> Self {
+        Self::IO(io::Error::new(io::ErrorKind::InvalidInput, message.into()))
+    }
+
+    pub fn io_kind(&self) -> io::ErrorKind {
+        match self {
+            Self::IO(e) => e.kind(),
+            _ => io::ErrorKind::Other,
+        }
+    }
+}
+
+impl ErrorExt for LabError {
+    /// Attaches the caller's `(file:line)` to the message; routing variants
+    /// keep their structured data untouched.
+    fn ctx(self, ctx: impl Into<String>) -> Self {
+        let ctx = ctx.into();
+        match self {
+            Self::IO(error) => Self::IO(io::Error::new(error.kind(), format!("{error}: {ctx}"))),
+            Self::Other(message) => Self::Other(format!("{message}: {ctx}")),
+            other => other,
+        }
+    }
+
+    fn encode(&self) -> BytesMut {
+        let mut buf = BytesMut::new();
+        buf.put_slice(self.to_string().as_bytes());
+        buf
+    }
+
+    fn decode(byte: BytesMut) -> Self {
+        Self::Other(String::from_utf8_lossy(&byte).into_owned())
+    }
+
+    fn should_retry(&self) -> bool {
+        self.retry_leader()
+    }
 }
 
 impl From<ForwardToLeader<Config>> for LabError {
@@ -112,6 +168,12 @@ impl From<ForwardToLeader<Config>> for LabError {
         } else {
             Self::LeaderNotReady
         }
+    }
+}
+
+impl From<IOError> for LabError {
+    fn from(value: IOError) -> Self {
+        Self::IO(value.into_raw())
     }
 }
 
@@ -150,6 +212,21 @@ impl From<InitializeError<Config>> for LabError {
     }
 }
 
+impl From<WaitError> for LabError {
+    fn from(value: WaitError) -> Self {
+        match value {
+            WaitError::Timeout(..) => Self::other(value),
+            WaitError::ShuttingDown => Self::Raft(Fatal::Stopped),
+        }
+    }
+}
+
+impl From<openraft_core::ConfigError> for LabError {
+    fn from(value: openraft_core::ConfigError) -> Self {
+        Self::other(value)
+    }
+}
+
 impl From<Infallible> for LabError {
     fn from(value: Infallible) -> Self {
         match value {}
@@ -159,6 +236,57 @@ impl From<Infallible> for LabError {
 impl From<StorageError<Config>> for LabError {
     fn from(value: StorageError<Config>) -> Self {
         Self::Raft(Fatal::StorageError(value))
+    }
+}
+
+/// Storage backends such as `curvine-rocksdb` report `CommonError`, which is
+/// already `Send + Sync` and boxed.
+impl From<CommonError> for LabError {
+    fn from(value: CommonError) -> Self {
+        Self::IO(io::Error::other(value))
+    }
+}
+
+/// The raw RocksDB iterator reports `rocksdb::Error`, distinct from the boxed
+/// `CommonError` the engine methods return.
+impl From<curvine_rocksdb::Error> for LabError {
+    fn from(value: curvine_rocksdb::Error) -> Self {
+        Self::IO(io::Error::other(value))
+    }
+}
+
+/// [`openraft_core::Raft::shutdown`] joins the core task, which fails if that
+/// task panicked or was cancelled.
+impl From<tokio::task::JoinError> for LabError {
+    fn from(value: tokio::task::JoinError) -> Self {
+        Self::IO(io::Error::other(value))
+    }
+}
+
+impl From<prost::DecodeError> for LabError {
+    fn from(value: prost::DecodeError) -> Self {
+        Self::IO(io::Error::new(io::ErrorKind::InvalidData, value))
+    }
+}
+
+impl From<prost::EncodeError> for LabError {
+    fn from(value: prost::EncodeError) -> Self {
+        Self::IO(io::Error::new(io::ErrorKind::InvalidData, value))
+    }
+}
+
+impl From<String> for LabError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+
+impl From<LabError> for io::Error {
+    fn from(value: LabError) -> Self {
+        match value {
+            LabError::IO(error) => error,
+            other => io::Error::new(other.io_kind(), other.to_string()),
+        }
     }
 }
 
@@ -299,5 +427,63 @@ mod tests {
             LabError::LeaderNotReady
         ));
         assert_eq!(LabError::other("boom").to_string(), "boom");
+    }
+
+    #[test]
+    fn ctx_appends_location_and_keeps_io_kind() {
+        let error = LabError::invalid("bad index").ctx("(lab.rs:1)");
+
+        assert_eq!(error.io_kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("(lab.rs:1)"));
+    }
+
+    #[test]
+    fn should_retry_mirrors_retry_leader() {
+        assert!(LabError::from(forward(2)).should_retry());
+        assert!(!LabError::from(io::Error::other("disk full")).should_retry());
+    }
+
+    #[tokio::test]
+    async fn join_error_maps_to_io() {
+        let handle = tokio::spawn(async { panic!("core task panicked") });
+        let error = LabError::from(handle.await.unwrap_err());
+
+        assert!(matches!(&error, LabError::IO(_)));
+        assert!(!error.retry_leader());
+    }
+
+    #[test]
+    fn io_error_retries_at_once() {
+        let error = LabError::from(io::Error::other("connection reset"));
+        assert!(matches!(error.into_rpc_error(2), RPCError::Network(_)));
+
+        let error = LabError::invalid("malformed header");
+        assert!(matches!(error.into_rpc_error(2), RPCError::Network(_)));
+    }
+
+    #[test]
+    fn remote_error_backs_off() {
+        let error = LabError::other("raft stopped");
+        assert!(matches!(error.into_rpc_error(2), RPCError::Unreachable(_)));
+    }
+
+    #[test]
+    fn rpc_error_passes_through() {
+        let error = LabError::RPC(RPCError::Unreachable(Unreachable::from_string("stopped")));
+        let rpc = error.into_rpc_error(2);
+
+        assert!(matches!(rpc, RPCError::Unreachable(e) if e.to_string().contains("stopped")));
+    }
+
+    #[test]
+    fn streaming_error_keeps_the_classification() {
+        assert!(matches!(
+            LabError::from(io::Error::other("connection reset")).into_streaming_error(2),
+            StreamingError::Network(_)
+        ));
+        assert!(matches!(
+            LabError::other("raft stopped").into_streaming_error(2),
+            StreamingError::Unreachable(_)
+        ));
     }
 }

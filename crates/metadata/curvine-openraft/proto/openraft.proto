@@ -1,0 +1,174 @@
+syntax = "proto3";
+
+package openraft_lab;
+
+message LeaderIdProto {
+    uint64 term = 1;
+    uint64 node_id = 2;
+}
+
+message LogIdProto {
+    LeaderIdProto leader_id = 1;
+    uint64 index = 2;
+}
+
+message VoteProto {
+    LeaderIdProto leader_id = 1;
+    bool committed = 2;
+}
+
+message MembershipProto {
+    repeated MembershipConfig configs = 1;
+    repeated MembershipNode nodes = 2;
+}
+
+message MembershipConfig {
+    repeated uint64 node_ids = 1;
+}
+
+message MembershipNode {
+    uint64 node_id = 1;
+    string hostname = 2;
+    uint32 port = 3;
+}
+
+enum EntryPayloadProto {
+    UNKNOWN = 0;
+    BLANK = 1;
+    NORMAL = 2;
+    MEMBERSHIP = 3;
+}
+
+message EntryProto {
+    LogIdProto log_id = 1;
+    EntryPayloadProto payload_kind = 2;
+    bytes normal = 3;
+    MembershipProto membership = 4;
+}
+
+message StoredMembershipProto {
+    LogIdProto log_id = 1;
+    MembershipProto membership = 2;
+}
+
+message SnapshotFileInfoProto {
+    string path = 1;
+    uint64 mtime = 2;
+    uint64 len = 3;
+}
+
+message SnapshotFileListProto {
+    string dir = 1;
+    repeated SnapshotFileInfoProto files = 2;
+}
+
+message SnapshotDataProto {
+    uint64 node_id = 1;
+    SnapshotFileListProto files_data = 2;
+    LogIdProto ufs_applied = 3;
+    uint64 op_id = 4;
+}
+
+message SnapshotProto {
+    SnapshotMetaProto meta = 1;
+    SnapshotDataProto data = 2;
+}
+
+enum KvCommandKind {
+    KV_UNKNOWN = 0;
+    KV_SET = 1;
+    KV_DELETE = 2;
+}
+
+message KvCommandProto {
+    KvCommandKind kind = 1;
+    bytes key = 2;
+    bytes value = 3;
+}
+
+message SnapshotMetaProto {
+    LogIdProto last_log_id = 1;
+    StoredMembershipProto last_membership = 2;
+}
+
+message AppendEntriesRequestProto {
+    VoteProto vote = 1;
+    LogIdProto prev_log_id = 2;
+    repeated EntryProto entries = 3;
+    LogIdProto leader_commit = 4;
+}
+
+message AppendErrorProto {
+    LogIdProto conflict = 1;
+    VoteProto higher_vote = 2;
+}
+
+message AppendEntriesResponseProto {
+    bool success = 1;
+    LogIdProto log_id = 2;
+    AppendErrorProto error = 3;
+}
+
+message VoteRequestProto {
+    VoteProto vote = 1;
+    LogIdProto last_log_id = 2;
+    VoteProto leadership_transfer_from = 3;
+}
+
+message VoteResponseProto {
+    VoteProto vote = 1;
+    bool vote_granted = 2;
+    LogIdProto last_log_id = 3;
+}
+
+message TransferLeaderRequestProto {
+    VoteProto from_leader = 1;
+    uint64 to_node_id = 2;
+    LogIdProto last_log_id = 3;
+}
+
+message TransferLeaderErrorProto {
+    enum Kind {
+        UNKNOWN = 0;
+        VOTE_CHANGED = 1;
+        LOG_NOT_FLUSHED = 2;
+    }
+    Kind kind = 1;
+    VoteProto expected_vote = 2;
+    VoteProto actual_vote = 3;
+    LogIdProto expected_log_id = 4;
+    LogIdProto actual_log_id = 5;
+}
+
+message TransferLeaderResponseProto {
+    bool ok = 1;
+    TransferLeaderErrorProto error = 2;
+}
+
+message SnapshotResponseProto {
+    VoteProto vote = 1;
+}
+
+message FullSnapshotRequestProto {
+    VoteProto vote = 1;
+    SnapshotProto snapshot = 2;
+}
+
+message SnapshotDownloadRequestProto {
+    string dir = 1;
+    SnapshotFileInfoProto snapshot_file = 2;
+    uint64 offset = 3;
+}
+
+message SnapshotDownloadResponseProto {
+    bool is_last = 1;
+    uint64 checksum = 2;
+}
+
+message ReportSnapshotRequestProto {
+    SnapshotProto snapshot = 1;
+}
+
+message ReportSnapshotResponseProto {
+    bool accepted = 1;
+}

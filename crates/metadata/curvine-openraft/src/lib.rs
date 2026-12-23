@@ -12,9 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Standalone openraft capability lab.
-//!
-//! Built as part of the default workspace members.
+use openraft_core::type_config::alias::{EntryOf, LogIdOf, VoteOf};
+
+#[cfg(not(feature = "fault-injection"))]
+pub(crate) use curvine_fault::__noop_fault_point as fault_point;
+#[cfg(feature = "fault-injection")]
+pub(crate) use curvine_fault::fault_point;
+
+/// Expose the exact openraft version this crate depends on so external state
+/// machines implement the same traits.
+pub use openraft_core;
 
 mod lab_error;
 pub use lab_error::LabError;
@@ -22,4 +29,20 @@ pub use lab_error::LabError;
 mod types;
 pub use types::*;
 
-pub type LabResult<T> = std::result::Result<T, LabError>;
+pub type LabResult<T> = Result<T, LabError>;
+pub type IoResult<T> = Result<T, std::io::Error>;
+
+pub type Config = LabTypeConfig;
+pub type Entry = EntryOf<Config>;
+pub type LogId = LogIdOf<Config>;
+pub type Vote = VoteOf<Config>;
+
+pub type LabRaft<SM> = openraft_core::Raft<Config, SM>;
+
+impl From<LabError> for curvine_error::FsError {
+    fn from(value: LabError) -> Self {
+        Self::OpenRaft(curvine_core_error::ErrorImpl::with_source(
+            value.to_string().into(),
+        ))
+    }
+}
