@@ -19,7 +19,7 @@ use crate::master::fs::follower_block_report::{
 use crate::master::fs::full_block_report::{
     FullReportInventory, FullReportProgress, FullReportTracker,
 };
-use crate::master::fs::policy::ChooseContext;
+use crate::master::fs::policy::{ChooseContext, NoAvailableWorker};
 use crate::master::journal::JournalSystem;
 use crate::master::meta::inode::{
     InodeFile, InodePath, InodePtr, InodeView, ViewAlias, PATH_SEPARATOR, ROOT_INODE_ID,
@@ -4780,7 +4780,8 @@ impl MasterFilesystem {
     /// replication factor; when the survivors already meet it, the stale
     /// replicas are only removed. A retry whose failed workers are already
     /// gone returns the current locations unchanged. When no worker can be
-    /// chosen the error is `FsError::NoAvailableWorker`. Errors (no worker,
+    /// chosen the error is `FsError::NoAvailableWorker`; any other worker
+    /// selection error is returned as is. Errors (no worker,
     /// block already written) leave the block as it was and leak no
     /// scheduled bytes.
     ///
@@ -4842,11 +4843,12 @@ impl MasterFilesystem {
                 let mut ctx = ChooseContext::with_block(validate, exclude);
                 ctx.replicas = need as u16;
                 // Typed so the client can tell "no spare worker" from an
-                // RPC failure without matching the message.
+                // RPC failure without matching the message. Any other
+                // selection error is internal and propagates unchanged.
                 self.worker_manager
                     .write()
                     .choose_worker(ctx)
-                    .map_err(|e| FsError::no_available_worker(e.to_string()))?
+                    .map_err(NoAvailableWorker::into_fs_error)?
             };
             match fs_dir.replace_block_workers_inode(
                 &journal_path,
@@ -9243,6 +9245,33 @@ mod tests {
             "{err}"
         );
         assert_eq!(pending_loc_ids(&fs), ids);
+    }
+
+    #[test]
+    fn replace_block_workers_maps_only_the_no_worker_case_to_no_available_worker() {
+        let (fs, located, _) = replacement_fixture("replace-error-kind", &[1, 2, 3]);
+        let ids: Vec<u32> = located.locs.iter().map(|w| w.worker_id).collect();
+
+        // Every worker excluded: the real "no spare worker" case.
+        let no_worker = fs
+            .worker_manager
+            .write()
+            .choose_worker(ChooseContext::with_num(1, 0, ids.clone()))
+            .unwrap_err();
+        let err = NoAvailableWorker::into_fs_error(no_worker);
+        assert!(matches!(err, FsError::NoAvailableWorker(_)), "{err:?}");
+
+        // Any other selection error is internal: it must stay an ordinary
+        // error so the client counts it as `rpc_error`, not `degraded`.
+        let internal = fs
+            .worker_manager
+            .write()
+            .choose_worker(ChooseContext::with_num(0, 0, vec![]))
+            .unwrap_err();
+        let msg = internal.to_string();
+        let err = NoAvailableWorker::into_fs_error(internal);
+        assert!(matches!(err, FsError::Common(_)), "{err:?}");
+        assert!(err.to_string().contains(&msg), "{err}");
     }
 
     #[test]

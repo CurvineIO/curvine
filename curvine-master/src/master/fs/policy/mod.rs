@@ -13,7 +13,7 @@
 // limitations under the License.
 
 mod worker_policy;
-pub use self::worker_policy::WorkerPolicy;
+pub use self::worker_policy::{NoAvailableWorker, WorkerPolicy};
 
 mod robin_worker_policy;
 pub use self::robin_worker_policy::RobinWorkerPolicy;

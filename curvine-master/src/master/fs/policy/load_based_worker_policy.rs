@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::master::fs::policy::{ChooseContext, WorkerPolicy};
-use curvine_core_error::{err_box, CommonResult};
+use crate::master::fs::policy::{ChooseContext, NoAvailableWorker, WorkerPolicy};
+use curvine_core_error::{err_box, err_msg, CommonResult};
 use curvine_model::{WorkerAddress, WorkerInfo};
 use indexmap::IndexMap;
 use std::collections::HashSet;
@@ -68,7 +68,7 @@ impl LoadBasedWorkerPolicy {
             .collect();
 
         if available_workers.is_empty() {
-            return err_box!("No available workers found");
+            return NoAvailableWorker::err(err_msg!("No available workers found"));
         }
 
         // Sort by load fraction descending order
@@ -93,7 +93,7 @@ impl WorkerPolicy for LoadBasedWorkerPolicy {
         ctx: ChooseContext,
     ) -> CommonResult<Vec<WorkerAddress>> {
         if workers.is_empty() {
-            return err_box!("No workers available");
+            return NoAvailableWorker::err(err_msg!("No workers available"));
         }
         if ctx.replicas < 1 {
             return err_box!("The number of replicas cannot be 0");
