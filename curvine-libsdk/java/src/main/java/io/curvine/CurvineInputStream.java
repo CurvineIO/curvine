@@ -14,6 +14,7 @@
 
 package io.curvine;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 
@@ -22,17 +23,18 @@ import org.apache.hadoop.fs.FSInputStream;
 import org.apache.hadoop.fs.FileSystem;
 
 public class CurvineInputStream extends FSInputStream {
-    private long nativeHandle;
-    private byte[] oneByte = new byte[1];
     private final CurvineFsMount libFs;
-    private boolean closed;
-    private long pos;
+    private final long nativeHandle;
     private final long fileSize;
-
-    private final long[] tmp = new long[] {0, 0};
-    private ByteBuffer buffer;
-
     private final FileSystem.Statistics statistics;
+    private final long[] tmp = new long[2];
+
+    // Only sequential reads and explicit seeks publish a new caller position.
+    private volatile long pos;
+    // Under the stream lock: end of the borrowed chunk, or -1 after a JNI failure.
+    private long nativePos;
+    private ByteBuffer buffer;
+    private boolean closed;
 
     public CurvineInputStream(CurvineFsMount libFs, long nativeHandle, long fileSize, FileSystem.Statistics statistics) {
         this.libFs = libFs;
@@ -48,120 +50,167 @@ public class CurvineInputStream extends FSInputStream {
     }
 
     @Override
-    public int read() throws IOException {
+    public synchronized int read() throws IOException {
         checkClosed();
-        if (read(oneByte, 0, oneByte.length) == -1) {
+        long current = pos;
+        ByteBuffer chunk = chunkAt(current);
+        if (chunk == null) {
             return -1;
         }
-        return oneByte[0] & 0xff;
+        int value = chunk.get() & 0xff;
+        pos = current + 1;
+        if (statistics != null) {
+            statistics.incrementBytesRead(1);
+        }
+        return value;
     }
 
     @Override
-    public int read(byte[] buf) throws IOException {
+    public synchronized int read(byte[] dst, int offset, int length) throws IOException {
         checkClosed();
-        return read(buf, 0, buf.length);
+        if (offset < 0 || length < 0 || offset > dst.length - length) {
+            throw new IndexOutOfBoundsException("Invalid destination range");
+        }
+        long current = pos;
+        int n = readAt(current, dst, offset, length);
+        if (n > 0) {
+            pos = current + n;
+        }
+        return n;
     }
 
     @Override
-    public int read(byte[] buf, int offset, int length) throws IOException {
+    public synchronized int read(long position, byte[] dst, int offset, int length) throws IOException {
         checkClosed();
+        validatePositionedReadArgs(position, dst, offset, length);
+        return readAt(position, dst, offset, length);
+    }
 
+    @Override
+    public synchronized void readFully(long position, byte[] dst, int offset, int length)
+            throws IOException {
+        checkClosed();
+        validatePositionedReadArgs(position, dst, offset, length);
+        int read = 0;
+        while (read < length) {
+            int n = readAt(position + read, dst, offset + read, length - read);
+            if (n < 0) {
+                throw new EOFException(FSExceptionMessages.EOF_IN_READ_FULLY);
+            }
+            read += n;
+        }
+    }
+
+    // Hadoop's check allows negative offsets when dst.length - offset >= length.
+    @Override
+    protected void validatePositionedReadArgs(long position, byte[] dst, int offset, int length)
+            throws EOFException {
+        if (offset < 0) {
+            throw new IndexOutOfBoundsException("Negative destination offset: " + offset);
+        }
+        super.validatePositionedReadArgs(position, dst, offset, length);
+    }
+
+    private int readAt(long position, byte[] dst, int offset, int length) throws IOException {
         if (length == 0) {
             return 0;
-        } else if (pos < 0) {
-            throw new IOException("position is negative");
-        } else if (pos >= fileSize) {
+        }
+        ByteBuffer chunk = chunkAt(position);
+        if (chunk == null) {
             return -1;
         }
-
-        if (buf.length - offset < length) {
-            throw new IndexOutOfBoundsException(
-                    FSExceptionMessages.TOO_MANY_BYTES_FOR_DEST_BUFFER
-                            + ": request length=" + length
-                            + ", with offset ="+ offset
-                            + "; buffer capacity =" + (buf.length - offset));
-        }
-
-        if (buffer == null || !buffer.hasRemaining()) {
-            libFs.read(nativeHandle, tmp);
-            if (tmp[1] <= 0) { // read end
-                return -1;
-            }
-            buffer = CurvineNative.createBuffer(tmp);
-            buffer.position((int) tmp[1]);
-            buffer.flip();
-        }
-
-        int size = Math.min(buffer.remaining(), length);
-        buffer.get(buf, offset, size);
-        pos += size;
-
+        int n = Math.min(length, chunk.remaining());
+        chunk.get(dst, offset, n);
         if (statistics != null) {
-            statistics.incrementBytesRead(size);
+            statistics.incrementBytesRead(n);
         }
-
-        return size;
+        return n;
     }
 
-    @Override
-    public void close() throws IOException {
-        if (closed) {
-            return;
+    // Position the borrowed chunk at the requested byte, fetching a new one only if needed.
+    private ByteBuffer chunkAt(long position) throws IOException {
+        if (position >= fileSize) {
+            return null;
         }
-        super.close();
-        try {
-            libFs.closeReader(nativeHandle);
-        } finally {
-            nativeHandle = 0;
-            buffer = null;
-            closed = true;
-            oneByte = null;
+        moveTo(position);
+        if (buffer == null || !buffer.hasRemaining()) {
+            invalidateChunk();
+            ByteBuffer next = readNativeChunk();
+            if (next == null || !next.hasRemaining()) {
+                return null;
+            }
+            nativePos = position + next.remaining();
+            buffer = next;
         }
-
+        return buffer;
     }
 
-    @Override
-    public void seek(long targetPos) throws IOException {
-        checkClosed();
-
-        if (targetPos < 0L) {
-            throw new IOException("Cannot seek to negative offset");
-        } else if (targetPos == pos) {
-            return;
-        }
-
-        // Check if we can reuse buffer data (only for backward seek within buffer)
-        // buffer contains data from (pos - buffer.position()) to (pos - buffer.position() + buffer.limit())
-        if (buffer != null && targetPos < pos) {
-            // Backward seek: check if targetPos is within the already-read portion of buffer
-            int alreadyRead = buffer.position();
-            long bufferStartPos = pos - alreadyRead;
-            if (targetPos >= bufferStartPos) {
-                // targetPos is within the buffer's already-read data, rewind buffer
-                int newBufferPos = (int) (targetPos - bufferStartPos);
-                buffer.position(newBufferPos);
-                pos = targetPos;
+    private void moveTo(long target) throws IOException {
+        if (buffer != null) {
+            long start = nativePos - buffer.limit();
+            if (target >= start && target <= nativePos) {
+                buffer.position((int) (target - start));
                 return;
             }
         }
-        // Forward seek or targetPos not in buffer: discard buffer and seek natively
-        if (targetPos != pos) {
-            // Discard buffer data.
-            buffer = null;
-            libFs.seek(nativeHandle, targetPos);
+        if (target != nativePos) {
+            invalidateChunk();
+            seekNative(target);
+            nativePos = target;
         }
-        pos = targetPos;
+    }
+
+    // JNI can advance the cursor or release the previous chunk even on failure.
+    private void invalidateChunk() {
+        buffer = null;
+        nativePos = -1;
+    }
+
+    ByteBuffer readNativeChunk() throws IOException {
+        libFs.read(nativeHandle, tmp);
+        return tmp[1] <= 0 ? null : CurvineNative.createBuffer(tmp);
+    }
+
+    void seekNative(long target) throws IOException {
+        libFs.seek(nativeHandle, target);
+    }
+
+    void closeNative() throws IOException {
+        libFs.closeReader(nativeHandle);
     }
 
     @Override
-    public long skip(long n) throws IOException {
-        if (n <= 0) {
-            return n < 0 ? -1 : 0;
+    public synchronized void close() throws IOException {
+        if (!closed) {
+            closed = true;
+            invalidateChunk();
+            closeNative();
         }
+    }
 
-        long toSkip = Math.min(n, fileSize - pos);
-        seek(pos + toSkip);
-        return toSkip;
+    @Override
+    public synchronized void seek(long target) throws IOException {
+        checkClosed();
+        if (target < 0) {
+            throw new IOException("Cannot seek to negative offset");
+        }
+        if (target != pos) {
+            if (target < fileSize) {
+                moveTo(target);
+            }
+            pos = target;
+        }
+    }
+
+    @Override
+    public synchronized long skip(long n) throws IOException {
+        checkClosed();
+        long current = pos;
+        long skipped = Math.max(0, Math.min(n, fileSize - current));
+        if (skipped > 0) {
+            seek(current + skipped);
+        }
+        return skipped;
     }
 
     @Override
@@ -176,8 +225,6 @@ public class CurvineInputStream extends FSInputStream {
 
     @Override
     public int available() {
-        long remaining = fileSize - pos;
-        // Avoid overflow: return Integer.MAX_VALUE if remaining exceeds int range
-        return remaining > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) remaining;
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(0, fileSize - pos));
     }
 }
