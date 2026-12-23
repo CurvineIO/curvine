@@ -205,7 +205,7 @@ fn purges_a_trashed_single_file_entry() {
 
 // Regression: a purge batch is one journal record and one Raft proposal, so it
 // is bounded by path bytes as well as inode count. With 4096 paths near
-// `max_path_len` (8000) an inode-only bound produced ~32 MiB batches, over the
+// `max_path_len` (4095) an inode-only bound produced ~16 MiB batches, over the
 // 16 MiB RPC frame. A small byte bound must split a batch the inode bound
 // alone would allow.
 #[test]

@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::common::LocalTime;
+use std::time::Instant;
 
-pub struct TimeSpent(u128);
+/// Elapsed time on the monotonic clock. The wall clock can step backwards
+/// (NTP, VM time sync), which is why it is not used here.
+pub struct TimeSpent(Instant);
 
 impl TimeSpent {
     pub fn new() -> Self {
-        Self(LocalTime::nanos())
+        Self(Instant::now())
     }
 
     pub fn log(&self, mark: &str) {
@@ -31,16 +33,16 @@ impl TimeSpent {
 
     // milliseconds
     pub fn used_ms(&self) -> u64 {
-        ((LocalTime::nanos() - self.0) / LocalTime::NANOSECONDS_PER_MILLISECOND) as u64
+        self.0.elapsed().as_millis() as u64
     }
 
     // microseconds
     pub fn used_us(&self) -> u64 {
-        ((LocalTime::nanos() - self.0) / 1000) as u64
+        self.0.elapsed().as_micros() as u64
     }
 
     pub fn reset(&mut self) {
-        self.0 = LocalTime::nanos();
+        self.0 = Instant::now();
     }
 }
 

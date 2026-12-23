@@ -20,11 +20,12 @@ use curvine_core_error::CommonResult;
 use curvine_error::FsResult;
 use curvine_model::{BlockLocation, CommitBlock};
 use curvine_raft::raft::RaftClient;
-use curvine_runtime::common::{LocalTime, TimeSpent};
+use curvine_runtime::common::TimeSpent;
 use curvine_runtime::sync::channel::BlockingReceiver;
 use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 pub struct SenderTask {
     pub(crate) client: RaftClient,
@@ -49,7 +50,7 @@ pub struct SenderTask {
     /// Fold consecutive `AddBlock` ops of the same inode into one record.
     /// Env kill switch: `CV_JOURNAL_COALESCE_ADD_BLOCK=0`.
     pub(crate) coalesce_add_block: bool,
-    pub(crate) last_flush_ms: u64,
+    pub(crate) last_flush: Instant,
     pub(crate) metrics: &'static MasterMetrics,
 }
 
@@ -71,7 +72,7 @@ impl SenderTask {
             batch_bytes: 0,
             tail_bytes: 0,
             coalesce_add_block: conf.coalesce_add_block,
-            last_flush_ms: LocalTime::mills(),
+            last_flush: Instant::now(),
             metrics: Master::get_metrics()?,
         };
 
@@ -244,7 +245,7 @@ impl SenderTask {
     }
 
     fn flush_interval_elapsed(&self) -> bool {
-        LocalTime::mills() - self.last_flush_ms >= self.flush_batch_ms
+        self.last_flush.elapsed().as_millis() >= u128::from(self.flush_batch_ms)
     }
 
     fn flush_pending(&mut self) -> FsResult<()> {
@@ -282,7 +283,7 @@ impl SenderTask {
 
         // Scroll to the next batch.
         self.batch.next();
-        self.last_flush_ms = LocalTime::mills();
+        self.last_flush = Instant::now();
 
         Ok(())
     }

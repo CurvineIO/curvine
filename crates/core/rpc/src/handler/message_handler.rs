@@ -19,6 +19,7 @@ use curvine_io::DataSlice;
 use curvine_runtime::runtime::Runtime;
 use log::info;
 use std::future::Future;
+use std::sync::Arc;
 
 /// Message Processors.
 pub trait MessageHandler: Send + Sync + 'static {
@@ -73,6 +74,21 @@ pub trait MessageHandler: Send + Sync + 'static {
                 }));
             }
             responses
+        }
+    }
+
+    #[allow(unused)]
+    fn async_handle_with_guard<G: Send + 'static>(
+        self: &Arc<Self>,
+        msg: Message,
+        guard: G,
+    ) -> impl Future<Output = Result<Message, Self::Error>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            let _guard = guard;
+            self.async_handle(msg).await
         }
     }
 

@@ -26,7 +26,7 @@ import java.nio.file.NotDirectoryException;
  * Maps Curvine error codes to standard Java IO exceptions for HDFS compatibility.
  *
  * <p>Numeric values MUST stay in lock-step with
- * {@code curvine-common/src/error/fs_error.rs::ErrorKind}.
+ * {@code crates/common/curvine-error/src/fs_error.rs::ErrorKind}.
  */
 public class CurvineException extends IOException {
     public static final int IO = 1;
@@ -57,6 +57,20 @@ public class CurvineException extends IOException {
     public static final int IS_A_DIRECTORY = 26;
     public static final int NOT_A_DIRECTORY = 27;
     public static final int INVALID_ARGUMENT = 28;
+    public static final int BLOCK_NOT_FOUND = 29;
+    public static final int READ_ONLY = 30;
+    public static final int NO_AVAILABLE_WORKER = 31;
+    public static final int NO_LOCAL_PATH = 32;
+    public static final int TRANSFER_OVERLOADED = 33;
+    public static final int TRANSFER_STORE_UNAVAILABLE = 34;
+    public static final int TRANSFER_ALREADY_RUNNING = 35;
+    public static final int TRANSFER_TARGET_CONFLICT = 36;
+    public static final int SNAPSHOT_NOT_READY = 37;
+    public static final int ENCODE = 38;
+    public static final int DECODE = 39;
+    public static final int CROSS_DEVICE = 40;
+    public static final int NAME_TOO_LONG = 41;
+    public static final int OPEN_RAFT = 42;
     public static final int COMMON = 10000;
 
     private final int errno;
