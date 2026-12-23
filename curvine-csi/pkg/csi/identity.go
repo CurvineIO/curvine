@@ -45,7 +45,7 @@ func (d *Driver) GetPluginInfo(ctx context.Context, request *csi.GetPluginInfoRe
 	return resp, nil
 }
 
-// GetPluginCapabilities returns the capabilities of the plugin
+// GetPluginCapabilities returns only capabilities implemented by the plugin.
 func (d *Driver) GetPluginCapabilities(ctx context.Context, request *csi.GetPluginCapabilitiesRequest) (*csi.GetPluginCapabilitiesResponse, error) {
 	// Generate request ID for log tracking
 	requestID := generateRequestID()
@@ -58,14 +58,6 @@ func (d *Driver) GetPluginCapabilities(ctx context.Context, request *csi.GetPlug
 			Type: &csi.PluginCapability_Service_{
 				Service: &csi.PluginCapability_Service{
 					Type: csi.PluginCapability_Service_CONTROLLER_SERVICE,
-				},
-			},
-		},
-		{
-			// Declare support for volume expansion capability
-			Type: &csi.PluginCapability_VolumeExpansion_{
-				VolumeExpansion: &csi.PluginCapability_VolumeExpansion{
-					Type: csi.PluginCapability_VolumeExpansion_OFFLINE,
 				},
 			},
 		},

@@ -370,3 +370,135 @@ async fn test_drop_closes_without_pooling_and_release_reuses_connection() {
     reused.release();
     assert_eq!(pool.idle_conn(), 1);
 }
+
+#[tokio::test]
+async fn test_idle_client_does_not_keep_pool_alive() {
+    let (pool, ctx) = (create_test_pool(true, 30_000), create_test_context());
+    let weak = Arc::downgrade(&pool);
+    let mut conn = pair(&pool, &ctx, false, 1).await;
+    conn.client.release();
+    assert_eq!(pool.idle_conn(), 1);
+
+    // This standalone pool has no cleaner. Teardown cannot depend on the idle timeout.
+    drop(pool);
+    assert!(weak.upgrade().is_none(), "idle client retained its pool");
+    assert_peer_closed(&mut conn.frame).await;
+}
+
+#[tokio::test]
+async fn test_repeated_checkout_restores_pool_but_drop_closes() {
+    let (pool, ctx) = (create_test_pool(true, 30_000), create_test_context());
+    let mut conn = pair(&pool, &ctx, false, 1).await;
+    // Only the accepted socket remains: a fresh connect cannot mask failed reuse.
+    drop(conn.listener);
+    conn.client.release();
+    for i in 0..8 {
+        let client = if i % 2 == 0 {
+            pool.acquire_write(&ctx, &conn.worker).await.unwrap()
+        } else {
+            pool.acquire_read(&ctx, &conn.worker).await.unwrap()
+        };
+        assert_eq!(pool.idle_conn(), 0);
+        assert!(Arc::ptr_eq(client.pool().as_ref().unwrap(), &pool));
+        client.release();
+        assert_eq!(pool.idle_conn(), 1);
+    }
+
+    let unfinished = pool.acquire_read(&ctx, &conn.worker).await.unwrap();
+    drop(unfinished);
+    assert_eq!(pool.idle_conn(), 0);
+    assert_peer_closed(&mut conn.frame).await;
+}
+
+#[tokio::test]
+async fn test_last_borrower_outlives_owner_with_an_idle_client() {
+    let ctx = create_test_context();
+    for release in [true, false] {
+        let pool = create_test_pool(true, 30_000);
+        let weak = Arc::downgrade(&pool);
+        let mut idle = pair(&pool, &ctx, false, 1).await;
+        let mut active = pair(&pool, &ctx, true, 2).await;
+        idle.client.release();
+        active.client.release();
+        let last = pool.acquire_read(&ctx, &active.worker).await.unwrap();
+        drop(pool);
+        assert_eq!(weak.upgrade().unwrap().idle_conn(), 1);
+        assert!(last.is_active());
+
+        if release {
+            last.release();
+        } else {
+            drop(last);
+        }
+        assert!(
+            weak.upgrade().is_none(),
+            "pool retained after last borrower"
+        );
+        assert_peer_closed(&mut idle.frame).await;
+        assert_peer_closed(&mut active.frame).await;
+    }
+}
+
+#[tokio::test]
+async fn test_full_pool_closes_excess_and_releases_idle_client_on_teardown() {
+    let pool = Arc::new(BlockClientPool::new(true, 1, 30_000));
+    let weak = Arc::downgrade(&pool);
+    let ctx = create_test_context();
+    let mut first = pair(&pool, &ctx, false, 1).await;
+    let mut excess = pair(&pool, &ctx, true, 2).await;
+    first.client.release();
+    excess.client.release();
+    assert_eq!(pool.idle_conn(), 1);
+    assert_peer_closed(&mut excess.frame).await;
+
+    drop(pool);
+    assert!(
+        weak.upgrade().is_none(),
+        "full pool retained by idle client"
+    );
+    assert_peer_closed(&mut first.frame).await;
+}
+
+#[tokio::test]
+async fn test_wrong_pool_closes_client_without_retaining_either_pool() {
+    let owner = create_test_pool(true, 30_000);
+    let other = create_test_pool(true, 30_000);
+    let weak_owner = Arc::downgrade(&owner);
+    let weak_other = Arc::downgrade(&other);
+    let mut conn = pair(&owner, &create_test_context(), false, 1).await;
+    other.release(conn.client);
+    assert_eq!((owner.idle_conn(), other.idle_conn()), (0, 0));
+    assert_peer_closed(&mut conn.frame).await;
+    drop((owner, other));
+    assert!(weak_owner.upgrade().is_none());
+    assert!(weak_other.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn test_cleaner_releases_pool_before_idle_timeout_after_context_drop() {
+    wait_for_test_server_ready().await;
+    let mut conf = ClusterConf::default();
+    conf.client.enable_block_conn_pool = true;
+    conf.client.block_conn_idle_size = 2;
+    conf.client.block_conn_idle_time_ms = 30_000;
+    conf.client.clean_task_interval_ms = 50;
+    let ctx = Arc::new(FsContext::with_rt(conf, TEST_SERVER.1.clone()).unwrap());
+    let worker = get_test_server_addr();
+    let reader = ctx.acquire_read(&worker).await.unwrap();
+    let writer = ctx.acquire_write(&worker).await.unwrap();
+    let pool = reader.pool().as_ref().unwrap().clone();
+    let weak = Arc::downgrade(&pool);
+    reader.release();
+    writer.release();
+    assert_eq!(pool.idle_conn(), 2);
+
+    FsContext::start_clean_task(&ctx, pool);
+    drop(ctx);
+    timeout(Duration::from_secs(2), async {
+        while weak.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cleaner exit must release the pool without waiting for idle expiry");
+}

@@ -5397,6 +5397,7 @@ fn released_first_block_replays_to_the_same_tree() -> CommonResult<()> {
             release_block_id: Some(block.block.id),
             ..Default::default()
         },
+        None,
     )?;
 
     replay_all_then_duplicate_last(&js, &loader)?;

@@ -114,6 +114,39 @@ pub struct SessionSummary {
     pub writer_hints: usize,
 }
 
+/// Returns committed block IDs that carry durable data (`block_len > 0` and at
+/// least one reported location) but fewer locations than `replicas`.
+fn under_replicated_commit_ids(commit_blocks: &[CommitBlock], replicas: u8) -> Vec<i64> {
+    let target = usize::from(replicas);
+    if target <= 1 {
+        return Vec::new();
+    }
+    commit_blocks
+        .iter()
+        .filter(|c| c.block_len > 0 && !c.locations.is_empty() && c.locations.len() < target)
+        .map(|c| c.block_id)
+        .collect()
+}
+
+fn report_under_replicated_commits(
+    replication_handler: Option<&MasterReplicationHandler>,
+    block_ids: Vec<i64>,
+) {
+    if block_ids.is_empty() {
+        return;
+    }
+    let Some(handler) = replication_handler else {
+        return;
+    };
+    let count = block_ids.len();
+    if let Err(e) = handler.report_under_replicated_blocks(0, block_ids) {
+        error!(
+            "Errors on reporting {} under-replicated committed blocks: {:?}",
+            count, e
+        );
+    }
+}
+
 #[derive(Default)]
 pub struct CompleteFileOptions {
     pub only_flush: bool,
@@ -163,6 +196,11 @@ pub struct MasterFilesystem {
     /// release can never remove a block another writer is using. Lock order:
     /// always taken after `fs_dir`, never held while taking another lock.
     pre_alloc: Arc<Mutex<HashMap<i64, PreAllocBlock>>>,
+    /// Block IDs committed with fewer replicas than `file.replicas` while the
+    /// file is still writable (AddBlock, `only_flush`, or non-final multi-writer
+    /// closes). Drained and reported only once `file.is_complete()` becomes true
+    /// so writable blocks are never replicated mid-write.
+    deferred_under_replicated: Arc<Mutex<HashMap<i64, Vec<i64>>>>,
     new_cache_files: Arc<Mutex<NewCacheFiles>>,
     /// `/.Trash/.purging` entries a synchronous delete is still purging. Entries
     /// are registered under the namespace write lock that stages them, so the
@@ -215,6 +253,9 @@ pub struct BlockReportResult {
 pub struct LostWorkerLocationCleanup {
     pub removed_block_ids: Vec<i64>,
     pub replication_block_ids: Vec<i64>,
+    /// UFS-backed cache files invalidated to UFS-only because their last
+    /// readable cache block location went away with the worker.
+    pub invalidated_files: usize,
 }
 
 pub(crate) enum BlockInodeState {
@@ -405,6 +446,7 @@ impl MasterFilesystem {
             )),
             pending_drain: Default::default(),
             pre_alloc: Default::default(),
+            deferred_under_replicated: Default::default(),
             new_cache_files: Default::default(),
             purging_inflight: Default::default(),
         }
@@ -447,6 +489,7 @@ impl MasterFilesystem {
             // Shared like `session_map`: CreateFile and CompleteFile may be
             // served by different handles on the same master.
             pre_alloc: js.fs().pre_alloc.clone(),
+            deferred_under_replicated: js.fs().deferred_under_replicated.clone(),
             new_cache_files: js.fs().new_cache_files.clone(),
             // Shared like `session_map`: every handle must agree on which
             // `.purging` entries a synchronous delete still owns.
@@ -752,8 +795,7 @@ impl MasterFilesystem {
         // The namespace deletion is final. Drop stale creator release rights,
         // but retain reservation credit until each worker confirms deletion.
         self.forget_pre_alloc(blocks.keys().copied());
-        let mut worker_manager = self.worker_manager.write();
-        worker_manager.remove_blocks(&DeleteResult {
+        self.remove_worker_blocks(&DeleteResult {
             inodes: 0,
             bytes: 0,
             blocks,
@@ -892,8 +934,7 @@ impl MasterFilesystem {
         // Overwriting an existing destination deletes it; release its blocks
         // just like a regular rename-with-replace.
         if let Some(replaced) = &restored.replaced {
-            let mut worker_manager = self.worker_manager.write();
-            worker_manager.remove_blocks(replaced);
+            self.remove_worker_blocks(replaced);
         }
 
         Ok(restored)
@@ -1048,8 +1089,7 @@ impl MasterFilesystem {
         let mut free_res = fs_dir.free(&inp, recursive)?;
         drop(fs_dir);
 
-        let mut worker_manager = self.worker_manager.write();
-        worker_manager.remove_blocks(&DeleteResult {
+        self.remove_worker_blocks(&DeleteResult {
             inodes: 0,
             bytes: 0,
             blocks: std::mem::take(&mut free_res.blocks),
@@ -1131,8 +1171,7 @@ impl MasterFilesystem {
             self.check_path_length(dst_canonical)?;
         }
         if let Some(del_res) = fs_dir.rename(&src_inp, &dst_inp, flags)? {
-            let mut worker_manager = self.worker_manager.write();
-            worker_manager.remove_blocks(&del_res);
+            self.remove_worker_blocks(&del_res);
         }
 
         Ok(true)
@@ -1300,8 +1339,7 @@ impl MasterFilesystem {
         }
         let clean_result = fs_dir.overwrite_file(inp, opts)?;
         if !clean_result.blocks.is_empty() {
-            let mut worker_manager = self.worker_manager.write();
-            worker_manager.remove_blocks(&clean_result);
+            self.remove_worker_blocks(&clean_result);
         }
         Ok(())
     }
@@ -1595,8 +1633,11 @@ impl MasterFilesystem {
         {
             return (statuses, has_more);
         }
-        let display_dir = inp.path().trim_end_matches(PATH_SEPARATOR);
         let canonical_dir = inp.canonical_path().trim_end_matches(PATH_SEPARATOR);
+        if !self.mount_table.has_mount_children(canonical_dir) {
+            return (statuses, has_more);
+        }
+        let display_dir = inp.path().trim_end_matches(PATH_SEPARATOR);
         let present: HashSet<&str> = statuses.iter().map(|status| status.name.as_str()).collect();
         let mut roots: Vec<FileStatus> = self
             .mount_table
@@ -1764,6 +1805,9 @@ impl MasterFilesystem {
     }
 
     fn resolve_path_raw(&self, fs_dir: &FsDir, path: &str) -> FsResult<InodePath> {
+        if !self.mount_table.path_is_under_bind_view(path) {
+            return Ok(InodePath::resolve(fs_dir.root_ptr(), path, &fs_dir.store)?);
+        }
         let (canonical, alias) = self.canonical_for(path)?;
         let mut inp = InodePath::resolve(fs_dir.root_ptr(), &canonical, &fs_dir.store)?;
         if let Some(alias) = alias {
@@ -1776,6 +1820,9 @@ impl MasterFilesystem {
     /// lock-free snapshot, so this is safe while `fs_dir` is held (never take
     /// the table lock here: mount writers hold it while waiting on `fs_dir`).
     fn canonical_for(&self, path: &str) -> FsResult<(String, Option<ViewAlias>)> {
+        if !self.mount_table.path_is_under_bind_view(path) {
+            return Ok((path.to_string(), None));
+        }
         let parsed = curvine_fs_api::Path::from_str(path)?;
         if !parsed.is_cv() {
             return Ok((path.to_string(), None));
@@ -1797,6 +1844,9 @@ impl MasterFilesystem {
     /// shared source tree (and, in fs_mode, its UFS root). Require unmounting
     /// the view instead.
     fn reject_bind_root_mutation(&self, path: &str) -> FsResult<()> {
+        if !self.mount_table.path_is_under_bind_view(path) {
+            return Ok(());
+        }
         let parsed = curvine_fs_api::Path::from_str(path)?;
         if !parsed.is_cv() {
             return Ok(());
@@ -1832,6 +1882,9 @@ impl MasterFilesystem {
     }
 
     fn check_mount_write(&self, path: &str) -> FsResult<()> {
+        if !self.mount_table.path_is_under_bind_view(path) {
+            return Ok(());
+        }
         let parsed = curvine_fs_api::Path::from_str(path)?;
         if !parsed.is_cv() {
             return Ok(());
@@ -2093,6 +2146,56 @@ impl MasterFilesystem {
         self.pre_alloc.lock().contains_key(&block_id)
     }
 
+    fn record_deferred_under_replicated(&self, inode_id: i64, ids: Vec<i64>) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut map = self.deferred_under_replicated.lock();
+        let entry = map.entry(inode_id).or_default();
+        for id in ids {
+            if !entry.contains(&id) {
+                entry.push(id);
+            }
+        }
+    }
+
+    fn take_deferred_under_replicated(&self, inode_id: i64) -> Vec<i64> {
+        let mut map = self.deferred_under_replicated.lock();
+        if map.is_empty() {
+            return Vec::new();
+        }
+        map.remove(&inode_id).unwrap_or_default()
+    }
+
+    fn prune_deferred_under_replicated(&self, block_ids: impl IntoIterator<Item = i64>) {
+        let mut map = self.deferred_under_replicated.lock();
+        if map.is_empty() {
+            return;
+        }
+        for block_id in block_ids {
+            let inode_id = InodeId::get_id(block_id);
+            if let Some(ids) = map.get_mut(&inode_id) {
+                ids.retain(|id| *id != block_id);
+                if ids.is_empty() {
+                    map.remove(&inode_id);
+                }
+            }
+        }
+    }
+
+    fn remove_worker_blocks(&self, delete_res: &DeleteResult) {
+        self.prune_deferred_under_replicated(delete_res.blocks.keys().copied());
+        let mut worker_manager = self.worker_manager.write();
+        worker_manager.remove_blocks(delete_res);
+    }
+
+    #[cfg(test)]
+    fn has_deferred_under_replicated(&self, inode_id: i64) -> bool {
+        self.deferred_under_replicated
+            .lock()
+            .contains_key(&inode_id)
+    }
+
     /// Document application to allocate a new block.
     #[allow(clippy::too_many_arguments)]
     pub fn add_block<T: AsRef<str>>(
@@ -2137,7 +2240,9 @@ impl MasterFilesystem {
             return self.create_locate_block(&canonical_path, extend_block, &locs);
         }
 
-        self.allocate_block(
+        let inode_id = inode.id();
+        let deferred = under_replicated_commit_ids(&commit_blocks, file.replicas);
+        let located = self.allocate_block(
             &mut fs_dir,
             &canonical_path,
             inode,
@@ -2145,7 +2250,9 @@ impl MasterFilesystem {
             commit_blocks,
             exclude_workers,
             file_len,
-        )
+        )?;
+        self.record_deferred_under_replicated(inode_id, deferred);
+        Ok(located)
     }
 
     /// Chooses workers and appends a new block; the caller holds `fs_dir`.
@@ -2218,6 +2325,7 @@ impl MasterFilesystem {
                 set_attr_opts,
                 release_block_id: None,
             },
+            None,
         )
     }
 
@@ -2242,10 +2350,12 @@ impl MasterFilesystem {
                 set_attr_opts: None,
                 release_block_id: None,
             },
+            None,
         )
         .map(|_| ())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn complete_file_with_opts<T: AsRef<str>>(
         &self,
         path: T,
@@ -2254,10 +2364,20 @@ impl MasterFilesystem {
         commit_blocks: Vec<CommitBlock>,
         client_name: T,
         options: CompleteFileOptions,
+        replication_handler: Option<&MasterReplicationHandler>,
     ) -> FsResult<Option<FileBlocks>> {
-        self.complete_file0(path, inode_id, len, commit_blocks, client_name, options)
+        self.complete_file0(
+            path,
+            inode_id,
+            len,
+            commit_blocks,
+            client_name,
+            options,
+            replication_handler,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn complete_file0<T: AsRef<str>>(
         &self,
         path: T,
@@ -2266,6 +2386,7 @@ impl MasterFilesystem {
         commit_blocks: Vec<CommitBlock>,
         client_name: T,
         options: CompleteFileOptions,
+        replication_handler: Option<&MasterReplicationHandler>,
     ) -> FsResult<Option<FileBlocks>> {
         let path = path.as_ref();
         let mut fs_dir = self.fs_dir.write();
@@ -2280,6 +2401,8 @@ impl MasterFilesystem {
                 tracker.files.remove(&inode.id());
             }
         }
+        let mut under_replicated =
+            under_replicated_commit_ids(&commit_blocks, inode.as_file_ref()?.replicas);
         let settle_blocks = WorkerManager::settle_snapshot(&commit_blocks);
         let committed: Vec<i64> = commit_blocks.iter().map(|v| v.block_id).collect();
         // Only the creator of a still-registered pre-allocation may release
@@ -2298,6 +2421,21 @@ impl MasterFilesystem {
             options.set_attr_opts,
             release_block_id,
         )?;
+        let file_completed = !options.only_flush && inode.as_file_ref()?.is_complete();
+        if !file_completed {
+            self.record_deferred_under_replicated(inode.id(), under_replicated);
+            under_replicated = Vec::new();
+        } else {
+            let mut deferred = self.take_deferred_under_replicated(inode.id());
+            if !deferred.is_empty() {
+                for id in under_replicated {
+                    if !deferred.contains(&id) {
+                        deferred.push(id);
+                    }
+                }
+                under_replicated = deferred;
+            }
+        }
         let cache_completion = if self.conf.read_cache_reservation_enabled
             && !options.only_flush
             && inode.as_file_ref()?.is_complete()
@@ -2351,6 +2489,7 @@ impl MasterFilesystem {
                 warn!("skip read-cache reservation confirmation: {error}");
             }
         }
+        report_under_replicated_commits(replication_handler, under_replicated);
         res
     }
 
@@ -3438,7 +3577,14 @@ impl MasterFilesystem {
             reason,
             block_ids
         );
-        let replication_block_ids = self.recover_removed_locations(worker_id, block_ids);
+        let (replication_block_ids, invalidated_files) =
+            self.recover_removed_locations(worker_id, block_ids);
+        if invalidated_files > 0 {
+            warn!(
+                "worker {} {} invalidated {} cache files to UFS-only",
+                worker_id, reason, invalidated_files
+            );
+        }
         if replication_block_ids.is_empty() {
             return;
         }
@@ -4339,18 +4485,25 @@ impl MasterFilesystem {
             }
             removed
         };
-        let replication_block_ids = self.recover_removed_locations(worker_id, &removed_block_ids);
+        let (replication_block_ids, invalidated_files) =
+            self.recover_removed_locations(worker_id, &removed_block_ids);
 
         Ok(LostWorkerLocationCleanup {
             removed_block_ids,
             replication_block_ids,
+            invalidated_files,
         })
     }
 
     /// After `worker_id` lost the given block locations, invalidate cache
     /// files that no replica can serve any more and schedule their surviving
-    /// replicas for deletion. Returns the blocks that still need repair.
-    fn recover_removed_locations(&self, worker_id: u32, removed_block_ids: &[i64]) -> Vec<i64> {
+    /// replicas for deletion. Returns the blocks that still need repair and
+    /// how many cache files were invalidated to UFS-only.
+    fn recover_removed_locations(
+        &self,
+        worker_id: u32,
+        removed_block_ids: &[i64],
+    ) -> (Vec<i64>, usize) {
         let mut invalidated = CacheInvalidationResult::default();
 
         for chunk in removed_block_ids.chunks(Self::LOST_WORKER_INVALIDATION_CHUNK) {
@@ -4377,12 +4530,10 @@ impl MasterFilesystem {
             .collect();
 
         if !invalidated.delete_result.blocks.is_empty() {
-            self.worker_manager
-                .write()
-                .remove_blocks(&invalidated.delete_result);
+            self.remove_worker_blocks(&invalidated.delete_result);
         }
 
-        replication_block_ids
+        (replication_block_ids, invalidated.invalidated_files)
     }
 
     pub fn set_attr<T: AsRef<str>>(&self, path: T, opts: SetAttrOpts) -> FsResult<FileStatus> {
@@ -4532,7 +4683,7 @@ impl MasterFilesystem {
         };
 
         if !del_res.blocks.is_empty() {
-            self.worker_manager.write().remove_blocks(&del_res);
+            self.remove_worker_blocks(&del_res);
         }
 
         let blocks = {
@@ -4924,6 +5075,18 @@ mod tests {
         assert_name_too_long(fs.create("/éééééé", false).unwrap_err());
         assert_name_too_long(fs.mkdir("/123456789012", false).unwrap_err());
         assert!(!fs.exists("/x").unwrap());
+    }
+
+    #[test]
+    fn default_max_path_len_leaves_room_for_the_nul_terminator() {
+        let fs = test_fs("default-path-max");
+        let at_limit = format!("/{}", "a".repeat(4094));
+        let over_limit = format!("/{}", "a".repeat(4095));
+        assert_eq!(at_limit.len(), 4095);
+
+        fs.create(&at_limit, false).unwrap();
+        assert_name_too_long(fs.create(&over_limit, false).unwrap_err());
+        assert!(!fs.exists(&over_limit).unwrap());
     }
 
     #[test]
@@ -6348,10 +6511,46 @@ mod tests {
             .unwrap();
 
         assert!(result.invalidated_block_ids.contains(&block_id));
+        assert_eq!(result.invalidated_files, 1);
         assert_eq!(
             result.delete_result.blocks.get(&block_id).map(Vec::len),
             Some(0)
         );
+    }
+
+    #[test]
+    fn lost_worker_cleanup_reports_invalidated_cache_files() {
+        let fs = test_fs("lost-worker-invalidated-cache");
+        let path = "/lost-worker-invalidated-cache.log";
+        let block_id = replication_file(&fs, path);
+        let mut commit = CommitBlock::from(&LocatedBlock::default());
+        commit.block_id = block_id;
+        commit.block_len = 4096;
+        commit.locations = vec![BlockLocation::with_id(100)];
+        fs.complete_file(path, None, 4096, vec![commit], "", false, None)
+            .unwrap();
+        fs.set_attr(
+            path,
+            SetAttrOptsBuilder::new()
+                .ttl_action(TtlAction::Delete)
+                .ufs_mtime(123)
+                .build(),
+        )
+        .unwrap();
+        assert!(fs.file_status(path).unwrap().storage_policy.both_exists());
+
+        let cleanup = fs.delete_locations(100).unwrap();
+
+        assert_eq!(cleanup.removed_block_ids, vec![block_id]);
+        assert_eq!(cleanup.invalidated_files, 1);
+        assert!(cleanup.replication_block_ids.is_empty());
+        assert!(fs.file_status(path).unwrap().storage_policy.ufs_only());
+        assert!(fs
+            .fs_dir
+            .read()
+            .get_block_locations(block_id)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -6561,6 +6760,546 @@ mod tests {
             locations.iter().map(|l| l.worker_id).collect::<Vec<_>>(),
             vec![100]
         );
+    }
+
+    #[test]
+    fn under_replicated_commit_ids_filters_by_target_replicas_and_data() {
+        let mk = |id, len, workers: &[u32]| CommitBlock {
+            block_id: id,
+            block_len: len,
+            locations: workers
+                .iter()
+                .copied()
+                .map(BlockLocation::with_id)
+                .collect(),
+        };
+        let commits = vec![
+            mk(1, 64, &[100, 200]),      // under-replicated (2 < 3)
+            mk(2, 64, &[100, 200, 300]), // full replicas (3 == 3)
+            mk(3, 0, &[100]),            // empty block
+            mk(4, 64, &[]),              // no locations
+        ];
+
+        assert_eq!(under_replicated_commit_ids(&commits, 3), vec![1]);
+        assert!(under_replicated_commit_ids(&commits, 1).is_empty());
+    }
+
+    fn three_replica_test_env(
+        name: &str,
+        path: &str,
+    ) -> (
+        MasterFilesystem,
+        i64,
+        Arc<crate::master::replication::master_replication_manager::MasterReplicationManager>,
+        MasterReplicationHandler,
+    ) {
+        use crate::master::replication::master_replication_manager::MasterReplicationManager;
+
+        let fs = test_fs(name);
+        for worker_id in [100, 200, 300] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = worker_id;
+            fs.add_test_worker(worker);
+        }
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(3)
+            .client_name("client-1".to_string())
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        let mut conf = ClusterConf::format();
+        conf.master.block_replication_enabled = true;
+        let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+        let handler = MasterReplicationHandler::new(manager.clone());
+        (fs, block.block.id, manager, handler)
+    }
+
+    #[test]
+    fn complete_file_close_enqueues_under_replicated_committed_block() {
+        let path = "/under-replicated-close.log";
+        let (fs, block_id, manager, handler) =
+            three_replica_test_env("under-replicated-close", path);
+
+        let commit = CommitBlock {
+            block_id,
+            block_len: 128,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        fs.complete_file_with_opts(
+            path,
+            None,
+            128,
+            vec![commit],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: false,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs.fs_dir
+                .read()
+                .get_block_locations(block_id)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(manager.has_pending_repair(block_id));
+    }
+
+    #[test]
+    fn complete_file_full_replicas_does_not_enqueue_repair() {
+        let path = "/full-replica-close.log";
+        let (fs, block_id, manager, handler) = three_replica_test_env("full-replica-close", path);
+
+        let commit = CommitBlock {
+            block_id,
+            block_len: 128,
+            locations: vec![
+                BlockLocation::with_id(100),
+                BlockLocation::with_id(200),
+                BlockLocation::with_id(300),
+            ],
+        };
+        fs.complete_file_with_opts(
+            path,
+            None,
+            128,
+            vec![commit],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: false,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+
+        assert!(!manager.has_pending_repair(block_id));
+    }
+
+    #[test]
+    fn complete_file_only_flush_defers_repair_until_close() {
+        let path = "/under-replicated-flush-then-close.log";
+        let (fs, block_id, manager, handler) =
+            three_replica_test_env("under-replicated-flush-then-close", path);
+
+        let commit = CommitBlock {
+            block_id,
+            block_len: 128,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        // Flush must not trigger replication while the file is still open.
+        fs.complete_file_with_opts(
+            path,
+            None,
+            128,
+            vec![commit],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: true,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(!manager.has_pending_repair(block_id));
+
+        // Closing from an unrelated writer leaves `client-1` open (`!is_complete()`),
+        // so repair must still wait until the last writer closes the file.
+        fs.complete_file_with_opts(
+            path,
+            None,
+            128,
+            vec![],
+            "other-client",
+            CompleteFileOptions {
+                only_flush: false,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(!manager.has_pending_repair(block_id));
+
+        // Closing later with no new commits still catches the degraded tail block.
+        fs.complete_file_with_opts(
+            path,
+            None,
+            128,
+            vec![],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: false,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert_eq!(
+            fs.fs_dir
+                .read()
+                .get_block_locations(block_id)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(manager.has_pending_repair(block_id));
+    }
+
+    #[test]
+    fn add_block_defers_under_replicated_previous_block_until_close() {
+        let path = "/under-replicated-add-block.log";
+        let (fs, block_0, manager, handler) =
+            three_replica_test_env("under-replicated-add-block", path);
+
+        let commit_0 = CommitBlock {
+            block_id: block_0,
+            block_len: 256,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        let next = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![commit_0],
+                vec![],
+                256,
+                Some(ExtendedBlock::new(
+                    block_0,
+                    256,
+                    StorageType::Disk,
+                    FileType::File,
+                )),
+            )
+            .unwrap();
+
+        assert_ne!(next.block.id, block_0);
+        // Writable file must not trigger repair before final close.
+        assert!(!manager.has_pending_repair(block_0));
+        assert!(!manager.has_pending_repair(next.block.id));
+
+        let commit_1 = CommitBlock {
+            block_id: next.block.id,
+            block_len: 128,
+            locations: vec![
+                BlockLocation::with_id(100),
+                BlockLocation::with_id(200),
+                BlockLocation::with_id(300),
+            ],
+        };
+        fs.complete_file_with_opts(
+            path,
+            None,
+            384,
+            vec![commit_1],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: false,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+
+        assert!(manager.has_pending_repair(block_0));
+        assert!(!manager.has_pending_repair(next.block.id));
+    }
+
+    #[test]
+    fn two_block_hflush_add_block_close_repairs_degraded_interior_block() {
+        let path = "/two-block-hflush-close.log";
+        let (fs, block_0, manager, handler) =
+            three_replica_test_env("two-block-hflush-close", path);
+
+        // Step 1: hflush block_0 at 2/3 replicas (drains client commit_blocks).
+        let commit_0 = CommitBlock {
+            block_id: block_0,
+            block_len: 256,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        fs.complete_file_with_opts(
+            path,
+            None,
+            256,
+            vec![commit_0],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: true,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(!manager.has_pending_repair(block_0));
+
+        // Step 2: allocate block_1 with an empty commit_blocks list.
+        let next = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                256,
+                Some(ExtendedBlock::new(
+                    block_0,
+                    256,
+                    StorageType::Disk,
+                    FileType::File,
+                )),
+            )
+            .unwrap();
+        let block_1 = next.block.id;
+        assert!(!manager.has_pending_repair(block_0));
+
+        // Step 3: close file committing healthy 3/3 block_1; interior block_0 must still be queued.
+        let commit_1 = CommitBlock {
+            block_id: block_1,
+            block_len: 128,
+            locations: vec![
+                BlockLocation::with_id(100),
+                BlockLocation::with_id(200),
+                BlockLocation::with_id(300),
+            ],
+        };
+        fs.complete_file_with_opts(
+            path,
+            None,
+            384,
+            vec![commit_1],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: false,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+
+        assert!(manager.has_pending_repair(block_0));
+        assert!(!manager.has_pending_repair(block_1));
+    }
+
+    #[test]
+    fn truncate_clears_deferred_under_replicated_blocks() {
+        let path = "/truncate-clears-deferred.log";
+        let (fs, block_0, manager, handler) =
+            three_replica_test_env("truncate-clears-deferred", path);
+        let inode_id = InodeId::get_id(block_0);
+
+        // Defer block_0 at 2/3 replicas while the writer remains open.
+        let commit_0 = CommitBlock {
+            block_id: block_0,
+            block_len: 128,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        fs.complete_file_with_opts(
+            path,
+            None,
+            128,
+            vec![commit_0],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: true,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(fs.has_deferred_under_replicated(inode_id));
+        assert!(!manager.has_pending_repair(block_0));
+
+        // Truncate removes block_0 and must clear its deferred entry.
+        let trunc_opts = CreateFileOptsBuilder::new()
+            .replicas(3)
+            .client_name("client-2".to_string())
+            .build();
+        fs.open_file(path, trunc_opts, OpenFlags::new_create().set_truncate(true))
+            .unwrap();
+        assert!(!fs.has_deferred_under_replicated(inode_id));
+
+        // Closing the remaining writer must not emit a stale repair for deleted block_0.
+        fs.complete_file_with_opts(
+            path,
+            None,
+            0,
+            vec![],
+            "client-2",
+            CompleteFileOptions {
+                only_flush: false,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(!fs.has_deferred_under_replicated(inode_id));
+        assert!(!manager.has_pending_repair(block_0));
+    }
+
+    #[test]
+    fn free_clears_deferred_under_replicated_blocks() {
+        let path = "/free-clears-deferred.log";
+        let fs = test_fs("free-clears-deferred");
+        for worker_id in [100, 200, 300] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = worker_id;
+            fs.add_test_worker(worker);
+        }
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(3)
+            .ttl_ms(60_000)
+            .ttl_action(TtlAction::Delete)
+            .client_name("client-1".to_string())
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+        let block_0 = block.block.id;
+        let inode_id = InodeId::get_id(block_0);
+        let mut conf = ClusterConf::format();
+        conf.master.block_replication_enabled = true;
+        let rt = Arc::new(curvine_runtime::runtime::AsyncRuntime::single());
+        let manager =
+            crate::master::replication::master_replication_manager::MasterReplicationManager::new(
+                &fs,
+                &conf,
+                &rt,
+                &fs.worker_manager,
+            )
+            .unwrap();
+        let handler = MasterReplicationHandler::new(manager.clone());
+
+        let commit_0 = CommitBlock {
+            block_id: block_0,
+            block_len: 128,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        fs.complete_file_with_opts(
+            path,
+            None,
+            128,
+            vec![commit_0],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: true,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(fs.has_deferred_under_replicated(inode_id));
+
+        // Free removes the file's blocks without going through release_deleted_blocks.
+        let free_res = fs.free(path, false).unwrap();
+        assert_eq!(free_res.inodes, 1);
+        assert!(!fs.has_deferred_under_replicated(inode_id));
+        assert!(!manager.has_pending_repair(block_0));
+    }
+
+    #[test]
+    fn rename_replace_clears_deferred_under_replicated_blocks() {
+        let dst_path = "/rename-dst.log";
+        let src_path = "/rename-src.log";
+        let (fs, block_0, manager, handler) =
+            three_replica_test_env("rename-replace-clears-deferred", dst_path);
+        let dst_inode_id = InodeId::get_id(block_0);
+
+        // Defer block_0 at 2/3 replicas while the destination file remains open.
+        let commit_0 = CommitBlock {
+            block_id: block_0,
+            block_len: 128,
+            locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+        };
+        fs.complete_file_with_opts(
+            dst_path,
+            None,
+            128,
+            vec![commit_0],
+            "client-1",
+            CompleteFileOptions {
+                only_flush: true,
+                return_file_blocks: false,
+                set_attr_opts: None,
+                release_block_id: None,
+            },
+            Some(&handler),
+        )
+        .unwrap();
+        assert!(fs.has_deferred_under_replicated(dst_inode_id));
+        assert!(!manager.has_pending_repair(block_0));
+
+        // Replacing dst via rename must prune block_0 from deferred_under_replicated.
+        let src_opts = CreateFileOptsBuilder::new()
+            .replicas(3)
+            .client_name("client-2".to_string())
+            .build();
+        fs.create_with_opts(src_path, src_opts, OpenFlags::new_create())
+            .unwrap();
+        fs.complete_file_with_opts(
+            src_path,
+            None,
+            0,
+            vec![],
+            "client-2",
+            CompleteFileOptions::default(),
+            Some(&handler),
+        )
+        .unwrap();
+
+        fs.rename(src_path, dst_path, RenameFlags::empty()).unwrap();
+        assert!(!fs.has_deferred_under_replicated(dst_inode_id));
+        assert!(!manager.has_pending_repair(block_0));
     }
 
     /// Quarantined report: location dropped, marker set, delete cleared, repair queued.
@@ -9835,6 +10574,7 @@ mod tests {
             vec![],
             "",
             close_opts(Some(block.block.id)),
+            None,
         )
         .unwrap();
 
@@ -9867,6 +10607,7 @@ mod tests {
             vec![commit],
             "",
             close_opts(Some(block.block.id)),
+            None,
         )
         .unwrap();
 
@@ -9892,6 +10633,7 @@ mod tests {
             vec![],
             "",
             close_opts(Some(block.block.id)),
+            None,
         );
         assert!(err.is_err());
 
@@ -9987,6 +10729,7 @@ mod tests {
             vec![],
             "",
             close_opts(Some(first.block.id)),
+            None,
         )
         .unwrap();
 
@@ -10021,6 +10764,7 @@ mod tests {
             vec![],
             "",
             close_opts(Some(first.block.id)),
+            None,
         )
         .unwrap();
         let fs_dir = fs.fs_dir.read();
@@ -10065,6 +10809,7 @@ mod tests {
             vec![],
             "",
             close_opts(Some(block_a.block.id)),
+            None,
         )
         .unwrap();
         // A's metadata is still dropped, but B keeps its reservation.
@@ -10100,6 +10845,7 @@ mod tests {
             vec![],
             "",
             close_opts(Some(first.block.id)),
+            None,
         )
         .unwrap();
         let assigned = fs
@@ -10867,6 +11613,102 @@ mod tests {
         assert!(String::from_utf8_lossy(&body).contains("ufs_path is required"));
     }
 
+    #[test]
+    fn path_bind_view_checks_track_view_lifecycle() {
+        let fs = test_fs("bind-view-fast-path");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-fast-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(None, "/data", &format!("file://{}", root.display()), &opts)
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        assert!(!fs.mount_table.path_is_under_bind_view("/view/f"));
+        assert!(fs.mount_table.path_is_under_bind_view("/data/"));
+        assert!(fs.mount_table.path_is_under_bind_view("/data//f"));
+        assert!(fs
+            .mount_table
+            .path_is_under_bind_view("cv://cluster/data/f"));
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        let too_long = "x".repeat(9000);
+        let err = mount_manager
+            .bind_mount("/too-long", source_id, &too_long, &view_opts)
+            .unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err}");
+
+        mount_manager
+            .bind_mount("/view", source_id, "", &view_opts)
+            .unwrap();
+        assert!(fs.mount_table.path_is_under_bind_view("/view/f"));
+        assert!(fs.mount_table.path_is_under_bind_view("/view"));
+        assert!(fs.mount_table.path_is_under_bind_view("/view/a/b/c"));
+        assert!(!fs.mount_table.path_is_under_bind_view("/data/f"));
+        assert!(!fs.mount_table.path_is_under_bind_view("/viewer/f"));
+        let parsed = curvine_fs_api::Path::from_str("/view/f").unwrap();
+        let (canonical, view) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/f");
+        assert!(view.is_some());
+
+        let update_opts = MountOptions::builder()
+            .update(true)
+            .update_only_explicit()
+            .add_property("rotate", "1")
+            .build();
+        mount_manager
+            .mount(None, "/data", "", &update_opts)
+            .unwrap();
+        assert!(fs.mount_table.path_is_under_bind_view("/view/f"));
+        let (canonical, view) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/data/f");
+        assert!(view.is_some());
+
+        mount_manager.umount("/view").unwrap();
+        assert!(!fs.mount_table.path_is_under_bind_view("/view/f"));
+        let (canonical, view) = fs.mount_table.canonical_cv_path(&parsed).unwrap();
+        assert_eq!(canonical, "/view/f");
+        assert!(view.is_none());
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn non_plain_paths_keep_resolving_without_bind_views() {
+        let fs = test_fs("non-plain-no-bind");
+        fs.mkdir("/data", true).unwrap();
+        fs.create("/data/f", false).unwrap();
+        assert!(fs.mount_table.path_is_under_bind_view("/data/"));
+        let fs_dir = fs.fs_dir.read();
+        assert_eq!(
+            fs.resolve_path(&fs_dir, "/data/").unwrap().canonical_path(),
+            "/data"
+        );
+        assert_eq!(
+            fs.resolve_path(&fs_dir, "/data//f")
+                .unwrap()
+                .canonical_path(),
+            "/data/f"
+        );
+        assert_eq!(
+            fs.resolve_path(&fs_dir, "cv://cluster/data/f")
+                .unwrap()
+                .canonical_path(),
+            "/data/f"
+        );
+    }
+
     #[tokio::test]
     async fn mount_api_creates_read_only_bind_view() {
         let fs = test_fs("mount-api-bind");
@@ -11348,6 +12190,16 @@ mod tests {
             .bind_mount("/view", source_id, "ds", &view_opts)
             .unwrap();
 
+        // The root path is an ancestor of every source root.
+        assert_eq!(
+            fs.mount_table.bind_view_source_ancestor("/").unwrap(),
+            Some("/view".to_string())
+        );
+
+        // A lookalike sibling is neither the source root nor below it.
+        fs.mkdir("/data/dsx", true).unwrap();
+        fs.delete("/data/dsx", true).unwrap();
+
         // A same-path rename is a no-op even for a view source root (S1).
         assert!(!fs
             .rename("/data/ds", "/data/ds", RenameFlags::empty())
@@ -11396,6 +12248,63 @@ mod tests {
         assert!(fs.file_status("/data/ds").is_err());
 
         mount_manager.umount("/root-view").unwrap();
+        mount_manager.umount("/data").unwrap();
+    }
+
+    #[test]
+    fn bind_source_guard_sees_descendant_behind_sibling_root() {
+        let fs = test_fs("bind-source-sibling");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let root = std::env::temp_dir().join(format!("curvine-bind-sib-{}", Utils::rand_str(8)));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let source_opts = MountOptions::builder()
+            .write_type(curvine_model::WriteType::CacheMode)
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        mount_manager
+            .mount(
+                None,
+                "/data",
+                &format!("file://{}", root.display()),
+                &source_opts,
+            )
+            .unwrap();
+        let source_id = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/data")
+            .unwrap()
+            .mount_id;
+        fs.mkdir("/data/ds", true).unwrap();
+        fs.mkdir("/data/ds/child", true).unwrap();
+        fs.mkdir("/data/ds-old", true).unwrap();
+
+        let view_opts = MountOptions::builder()
+            .access_mode(curvine_model::AccessMode::ReadWrite)
+            .build();
+        // `/data/ds-old` sorts before `/data/ds/child`, so the first root at or
+        // after `/data/ds` is the sibling and hides the descendant root.
+        mount_manager
+            .bind_mount("/view-old", source_id, "ds-old", &view_opts)
+            .unwrap();
+        mount_manager
+            .bind_mount("/view-child", source_id, "ds/child", &view_opts)
+            .unwrap();
+
+        let err = fs.delete("/data/ds", true).unwrap_err();
+        assert!(err.to_string().contains("bind view /view-child"), "{err}");
+        assert!(fs.exists("/data/ds").unwrap());
+        let err = fs
+            .rename("/data/ds", "/data/ds2", RenameFlags::empty())
+            .unwrap_err();
+        assert!(err.to_string().contains("bind view /view-child"), "{err}");
+        let err = fs.delete("/data/ds-old", true).unwrap_err();
+        assert!(err.to_string().contains("bind view /view-old"), "{err}");
+
+        mount_manager.umount("/view-old").unwrap();
+        mount_manager.umount("/view-child").unwrap();
         mount_manager.umount("/data").unwrap();
     }
 
