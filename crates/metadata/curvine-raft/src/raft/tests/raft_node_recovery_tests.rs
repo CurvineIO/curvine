@@ -3927,7 +3927,6 @@ impl PersistedRaft {
     fn validate(&self) -> RaftResult<()> {
         let store = self.mem_storage();
         validate_raw_node_state(
-            1,
             &store.initial_state().unwrap().hard_state,
             store.first_index().unwrap(),
             store.last_index().unwrap(),
@@ -3999,7 +3998,6 @@ fn preflight_matches_the_raw_node_startup_panics() {
     ];
     for (name, state) in &rejected {
         let error = state.validate().unwrap_err().to_string();
-        assert!(error.contains("raft_id=1"), "{name}: {error}");
         assert!(
             error.contains(&format!("hard_state.commit={}", state.commit)),
             "{name}: {error}"
@@ -4064,7 +4062,6 @@ fn preflight_matches_the_raw_node_startup_panics() {
 #[test]
 fn preflight_reports_the_range_of_a_commit_below_the_compacted_prefix() {
     let error = validate_raw_node_state(
-        3,
         &HardState {
             term: 7,
             vote: 1,
@@ -4077,11 +4074,45 @@ fn preflight_reports_the_range_of_a_commit_below_the_compacted_prefix() {
     )
     .unwrap_err()
     .to_string();
-    assert!(error.contains("raft_id=3"), "{error}");
     assert!(error.contains("hard_state.commit=99"), "{error}");
     assert!(error.contains("[100, 110]"), "{error}");
     assert!(error.contains("first_index=101"), "{error}");
     assert!(error.contains("last_index=110"), "{error}");
+}
+
+// A default hard state reports its persisted commit, not the value raft-rs
+// substitutes, and the lower bound separately.
+#[test]
+fn preflight_prints_the_persisted_commit_of_a_default_hard_state() {
+    let error = validate_raw_node_state(&HardState::default(), 101, 50, 0, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "hard_state=default (commit=0, raft-rs starts at first_index-1=100) is outside \
+             the local log range [100, 50]"
+        ),
+        "{error}"
+    );
+    assert!(!error.contains("hard_state.commit=100"), "{error}");
+}
+
+// The RocksDB store checks the persisted commit even for a default hard
+// state, so a compacted range with no STATE_KEY stays rejected, while the
+// preflight accepts it as raft-rs does.
+#[test]
+fn rocks_and_preflight_keep_their_default_hard_state_rules() {
+    let error = check_commit_range(&HardState::default(), 0, 101, 200, Some(100))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(
+            "invalid local raft storage: hard_state=default (commit=0) is outside \
+             the local log range [100, 200]"
+        ),
+        "{error}"
+    );
+    validate_raw_node_state(&HardState::default(), 101, 200, 0, Some(100)).unwrap();
 }
 
 fn startup_conf(name: &str) -> JournalConf {
@@ -4133,6 +4164,8 @@ fn start_candidate<A: LogStorage>(
 
 fn assert_startup_rejected(error: RaftError, needles: &[&str]) {
     let message = error.to_string();
+    // Every source of a startup storage error is wrapped the same way.
+    assert!(message.starts_with("raft_id=1: "), "{message}");
     for needle in needles {
         assert!(message.contains(needle), "missing {needle:?} in: {message}");
     }
@@ -4186,7 +4219,14 @@ fn a_restarting_voter_with_commit_past_its_log_fails_startup_without_a_panic() {
     let error = start_candidate(&rt, &conf, log_store, app_store.clone())
         .err()
         .expect("startup must fail");
-    assert_startup_rejected(error, &["raft_id=1", "hard_state.commit=10", "[3, 3]"]);
+    // RocksDB's own check and the generic preflight emit the same text.
+    assert_startup_rejected(
+        error,
+        &[
+            "invalid local raft storage: hard_state.commit=10 is outside \
+             the local log range [3, 3] (first_index=4, last_index=3, snapshot_index=3).",
+        ],
+    );
     assert_eq!(
         app_store.get_fsm_state(),
         before,
@@ -4224,8 +4264,8 @@ fn the_preflight_rejects_commit_past_tail_for_any_log_store() {
     assert_startup_rejected(
         error,
         &[
-            "raft_id=1",
-            "hard_state.commit=10 is outside the local log range [0, 0]",
+            "invalid local raft storage: hard_state.commit=10 is outside \
+             the local log range [0, 0] (first_index=1, last_index=0, snapshot_index=0).",
         ],
     );
 }

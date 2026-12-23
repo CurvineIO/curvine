@@ -62,6 +62,54 @@ fn is_leader_contact_message(message_type: MessageType) -> bool {
 const RESEED_HINT: &str = "Restore a consistent master meta+journal pair from a healthy voter; \
      do not restart this voter from an empty, partial, or corrupted local directory.";
 
+/// Wrap a startup storage error with the raft id, the same way for every
+/// source, so operators see one format.
+fn with_raft_id(id: u64, error: impl std::fmt::Display) -> RaftError {
+    RaftError::other(format!("raft_id={}: {}", id, error).into())
+}
+
+/// Print the persisted hard state; `commit` is the value that was checked.
+fn describe_hard_state(hard_state: &HardState, commit: u64) -> String {
+    if *hard_state != HardState::default() {
+        format!("hard_state.commit={}", hard_state.commit)
+    } else if commit != hard_state.commit {
+        format!(
+            "hard_state=default (commit={}, raft-rs starts at first_index-1={})",
+            hard_state.commit, commit
+        )
+    } else {
+        format!("hard_state=default (commit={})", hard_state.commit)
+    }
+}
+
+/// The commit-range check and its message, shared by the generic preflight
+/// and `RocksStorageCore::init_state` so every path reports the same text.
+/// Callers choose `commit`: the preflight passes what raft-rs will check,
+/// the RocksDB store passes the persisted value.
+pub(crate) fn check_commit_range(
+    hard_state: &HardState,
+    commit: u64,
+    first_index: u64,
+    last_index: u64,
+    snapshot_index: Option<u64>,
+) -> RaftResult<()> {
+    let lower = first_index.saturating_sub(1);
+    if commit < lower || commit > last_index {
+        let snapshot = snapshot_index.map_or_else(|| "none".to_string(), |index| index.to_string());
+        return err_box!(
+            "invalid local raft storage: {} is outside the local log range [{}, {}] (first_index={}, last_index={}, snapshot_index={}). {}",
+            describe_hard_state(hard_state, commit),
+            lower,
+            last_index,
+            first_index,
+            last_index,
+            snapshot,
+            RESEED_HINT
+        );
+    }
+    Ok(())
+}
+
 /// Check the invariants `RawNode::new` asserts with a panic, so an
 /// inconsistent local store fails startup with an error instead (#1368).
 ///
@@ -71,7 +119,6 @@ const RESEED_HINT: &str = "Restore a consistent master meta+journal pair from a 
 /// min(commit, last_index)`. This depends only on the values every
 /// `raft::Storage` backend reports, so it covers each log store.
 pub(crate) fn validate_raw_node_state(
-    id: u64,
     hard_state: &HardState,
     first_index: u64,
     last_index: u64,
@@ -85,31 +132,17 @@ pub(crate) fn validate_raw_node_state(
     } else {
         hard_state.commit
     };
-    let snapshot = snapshot_index.map_or_else(|| "none".to_string(), |index| index.to_string());
-
-    if commit < lower || commit > last_index {
-        return err_box!(
-            "invalid local raft storage on raft_id={}: hard_state.commit={} is outside the local log range [{}, {}] (first_index={}, last_index={}, snapshot_index={}). {}",
-            id,
-            commit,
-            lower,
-            last_index,
-            first_index,
-            last_index,
-            snapshot,
-            RESEED_HINT
-        );
-    }
+    check_commit_range(hard_state, commit, first_index, last_index, snapshot_index)?;
 
     let applied_upper = commit.min(last_index);
     if applied > 0 && (applied < lower || applied > applied_upper) {
+        let snapshot = snapshot_index.map_or_else(|| "none".to_string(), |index| index.to_string());
         return err_box!(
-            "invalid local raft storage on raft_id={}: applied={} is outside [{}, {}] (hard_state.commit={}, first_index={}, last_index={}, snapshot_index={}). {}",
-            id,
+            "invalid local raft storage: applied={} is outside [{}, {}] ({}, first_index={}, last_index={}, snapshot_index={}). {}",
             applied,
             lower,
             applied_upper,
-            commit,
+            describe_hard_state(hard_state, commit),
             first_index,
             last_index,
             snapshot,
@@ -277,8 +310,8 @@ where
     /// Read the persisted raft state and check it against the bounds
     /// `RawNode::new` enforces. `applied = 0` checks the hard state only.
     /// Runs before startup recovery touches the local stores, so a voter
-    /// with an inconsistent journal fails with an error naming its raft id
-    /// and range instead of a raft-rs panic (#1368).
+    /// whose raft state is outside its log range fails with an error naming
+    /// its raft id and range instead of a raft-rs panic (#1368).
     pub(crate) fn preflight_raft_state(
         ps: &PeerStorage<A, B>,
         applied: u64,
@@ -286,12 +319,11 @@ where
         let state = ps
             .log_store
             .initial_state()
-            .map_err(|e| RaftError::other(format!("raft_id={}: {}", ps.id, e).into()))?;
+            .map_err(|e| with_raft_id(ps.id, e))?;
         let first_index = ps.log_store.first_index().map_err(RaftError::raft)?;
         let last_index = ps.log_store.last_index().map_err(RaftError::raft)?;
         let check = |snapshot_index| {
             validate_raw_node_state(
-                ps.id,
                 &state.hard_state,
                 first_index,
                 last_index,
@@ -307,14 +339,17 @@ where
                 .ok()
                 .flatten()
                 .map(|snapshot| snapshot.get_metadata().index);
-            check(snapshot_index)?;
+            check(snapshot_index).map_err(|e| with_raft_id(ps.id, e))?;
         }
         Ok(state)
     }
 
     // Check whether recovery from snapshot is required.
     pub async fn install_snapshot(ps: &PeerStorage<A, B>, voters: Vec<u64>) -> RaftResult<u64> {
-        // Fail closed before the snapshot install or replay mutates anything.
+        // Fail closed for an inconsistent raft state (hard state or applied
+        // index outside the log range) before the snapshot install or replay
+        // mutates anything. A snapshot whose metadata disagrees with the
+        // journal passes these bounds; that surfaces later, during replay.
         let state = Self::preflight_raft_state(ps, 0)?;
         info!("init raft state: {:?}", state);
 

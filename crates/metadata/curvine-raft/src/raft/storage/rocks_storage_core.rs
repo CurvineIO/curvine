@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::proto::raft::SnapshotData;
+use crate::raft::raft_node::check_commit_range;
 use crate::raft::{RaftError, RaftResult, LOG_START_INDEX};
 use crate::rocksdb::{DBConf, DBEngine, RocksUtils, WriteBatch};
 use curvine_core_error::{err_box, err_ext, CommonResult, ErrorExt};
@@ -192,21 +193,15 @@ impl RocksStorageCore {
     }
 
     fn validate_hard_state_commit(&self, commit: u64) -> RaftResult<()> {
-        let snapshot_index = self.snapshot_metadata.index;
-        let first_index = self.first_index();
-        let lower_bound = first_index.saturating_sub(1);
-        let last_index = self.last_index();
-        if commit < lower_bound || commit > last_index {
-            return err_box!(
-                "invalid local raft storage: hard_state.commit={} is outside durable range [{}, {}], first_index={}, snapshot_index={}. Restore a consistent master meta+journal pair from a healthy voter; do not restart this voter from an empty or partial local directory.",
-                commit,
-                lower_bound,
-                last_index,
-                first_index,
-                snapshot_index
-            );
-        }
-        Ok(())
+        // Checks the persisted commit even for a default hard state, so a
+        // compacted range with no STATE_KEY stays rejected.
+        check_commit_range(
+            &self.raft_state.hard_state,
+            commit,
+            self.first_index(),
+            self.last_index(),
+            Some(self.snapshot_metadata.index),
+        )
     }
 
     pub fn hard_state(&self) -> &HardState {
