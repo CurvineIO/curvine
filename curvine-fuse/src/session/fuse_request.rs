@@ -72,12 +72,6 @@ impl FuseRequest {
         Ok(header)
     }
 
-    // Re-validate the frame and return the stored header.
-    pub fn parse_header(&self) -> FuseResult<&fuse_in_header> {
-        Self::decode_header(&self.buf)?;
-        Ok(&self.header)
-    }
-
     pub fn len(&self) -> usize {
         self.buf.len()
     }
@@ -116,8 +110,9 @@ impl FuseRequest {
         !matches!(self.opcode, FUSE_READ | FUSE_WRITE)
     }
 
-    pub fn get_header(&self) -> FuseResult<&fuse_in_header> {
-        Ok(&self.header)
+    /// The header decoded and validated in `from_bytes`.
+    pub fn get_header(&self) -> &fuse_in_header {
+        &self.header
     }
 
     pub fn parse_operator(&self) -> FuseResult<FuseOperator<'_>> {

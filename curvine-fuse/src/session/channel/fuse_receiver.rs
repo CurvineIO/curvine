@@ -93,9 +93,12 @@ impl Drop for PendingRequestGuard {
 
 /// Reads requests from the fuse fd, spawning a task per metadata request and
 /// dispatching read/write requests to the sender queue.
-/// FUSE ABI structures are `#[repr(C)]` with pointer-sized fields, and the
-/// decoder creates `&T` directly from the request bytes, so each request must
-/// start on an 8-byte boundary.
+/// Receive buffers start on an 8-byte boundary. This is no longer needed for
+/// soundness: `FuseDecoder` copies FUSE ABI structures out of the request bytes
+/// with `ptr::read_unaligned` and never forms `&T` over them, so decoding is
+/// correct at any offset. The alignment shim (`FUSE_ABI_ALIGN`,
+/// `align_request_base`, `prepare_receive_buf`) is kept only until a follow-up
+/// removes it.
 ///
 /// `bytes` allocates with alignment 1 (`Layout::from_size_align(cap, 1)`), so
 /// the base pointer is not guaranteed to be aligned. Instead of assuming
@@ -310,7 +313,7 @@ impl<T: FileSystem> FuseReceiver<T> {
         } else {
             FuseReqKind::Metadata
         };
-        let request_bytes = req.get_header().map(|h| h.len).unwrap_or(0);
+        let request_bytes = req.get_header().len;
         FuseReqLabels::new(req.opcode().as_str(), kind, request_bytes)
     }
 
@@ -327,7 +330,7 @@ impl<T: FileSystem> FuseReceiver<T> {
         if !self.audit_logging_enabled {
             return;
         }
-        let ino = req.get_header().map(|h| h.nodeid).unwrap_or(0);
+        let ino = req.get_header().nodeid;
         info!(
             target: "audit",
             "unique={} ino={} opcode={:?}",
@@ -936,8 +939,9 @@ mod tests {
         };
     }
 
-    /// `bytes` allocates with alignment 1, so the receive path must skip
-    /// padding itself before handing a request to the decoder.
+    /// `bytes` allocates with alignment 1, so the receive path skips padding
+    /// itself. The decoder does not depend on this (see `FUSE_ABI_ALIGN`); the
+    /// test pins the shim's behaviour until a follow-up removes it.
     #[test]
     fn request_base_is_word_aligned_after_prepare() {
         for extra in 0..16usize {
@@ -1776,7 +1780,7 @@ mod tests {
             opcode: &'static str,
         ) -> (Option<&'static str>, i32) {
             let pending = FastDashMap::default();
-            let (reply, mut rx) = metrics_reply(req.get_header().unwrap().unique, opcode);
+            let (reply, mut rx) = metrics_reply(req.get_header().unique, opcode);
             let _ = super::super::FuseReceiver::dispatch_meta(&pending, &fs(), req, &reply).await;
             match rx.try_recv().unwrap().expect("a RequestReply task") {
                 FuseTask::RequestReply {
