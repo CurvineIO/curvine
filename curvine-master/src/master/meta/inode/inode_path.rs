@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::master::meta::glob_utils::parse_glob_pattern;
 use crate::master::meta::inode::InodeView::{self, Dir, File, FileEntry};
 use crate::master::meta::inode::{
     InodeDir, InodeFile, InodePtr, EMPTY_PARENT_ID, PATH_SEPARATOR, ROOT_INODE_ID,
@@ -22,11 +21,38 @@ use curvine_core_error::{err_box, try_option, CommonResult};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
+#[derive(Clone, Debug)]
+pub struct ViewAlias {
+    /// View prefix, e.g. `/view`.
+    pub view_prefix: String,
+    /// Source prefix, e.g. `/data`.
+    pub source_prefix: String,
+}
+
+impl ViewAlias {
+    /// Map a canonical path back to the view's display path.
+    pub fn display_path(&self, canonical: &str) -> String {
+        if canonical == self.source_prefix {
+            return self.view_prefix.clone();
+        }
+        match canonical
+            .strip_prefix(&self.source_prefix)
+            .and_then(|rest| rest.strip_prefix(PATH_SEPARATOR))
+        {
+            Some(rest) => format!("{}{}{}", self.view_prefix, PATH_SEPARATOR, rest),
+            None => canonical.to_string(),
+        }
+    }
+}
+
 pub struct InodePath {
+    /// Display path exactly as supplied (the view prefix, when aliased).
     path: String,
     name: String,
     pub components: Vec<String>,
     pub inodes: Vec<InodePtr>,
+    /// Canonical path used for inode resolution and journaling.
+    canonical_path: String,
 }
 
 impl InodePath {
@@ -91,6 +117,7 @@ impl InodePath {
             name: name.to_string(),
             components,
             inodes,
+            canonical_path: path.as_ref().to_string(),
         };
 
         Ok(inode_path)
@@ -169,6 +196,7 @@ impl InodePath {
         }
 
         Ok(Self {
+            canonical_path: path_str.clone(),
             path: path_str,
             name: components_result.last().cloned().unwrap_or_else(|| {
                 format!(
@@ -214,22 +242,20 @@ impl InodePath {
             if let Dir(d) = curr_node.as_mut() {
                 let next_name = components.get(curr_index as usize + 1).map(|s| s.as_str());
                 if let Some(child_name_str) = next_name {
-                    // Check the child node name is a glob pattern or not
-                    let (is_glob_pattern, glob_pattern) = parse_glob_pattern(child_name_str);
+                    // Check the child node name is a glob pattern or not.
+                    // Backslash escapes make a metacharacter literal.
+                    let (is_glob_pattern, glob_pattern, literal_name) =
+                        curvine_fs_api::glob::parse_glob(child_name_str);
                     if is_glob_pattern {
                         let Some(glob_pattern) = glob_pattern else {
                             return err_box!("invalid glob pattern: {}", child_name_str);
                         };
-                        if let Some(children) = d.get_child_ptr_by_glob_pattern(&glob_pattern) {
-                            for child_ptr in children.iter() {
-                                parent_map.insert(
-                                    child_ptr.as_ref().id(),
-                                    (curr_index + 1, curr_node.id()),
-                                );
-                                queue.push_back((curr_index + 1, child_ptr.clone()));
-                            }
+                        for child_ptr in d.get_child_ptr_by_glob_pattern(&glob_pattern).iter() {
+                            parent_map
+                                .insert(child_ptr.as_ref().id(), (curr_index + 1, curr_node.id()));
+                            queue.push_back((curr_index + 1, child_ptr.clone()));
                         }
-                    } else if let Some(child) = d.get_child_ptr(child_name_str) {
+                    } else if let Some(child) = d.get_child_ptr(&literal_name) {
                         parent_map.insert(child.id(), (curr_index + 1, curr_node.id()));
                         queue.push_back((curr_index + 1, child));
                     }
@@ -256,6 +282,17 @@ impl InodePath {
     // Get the full full path.
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Canonical path used for inode resolution and journaling.
+    pub fn canonical_path(&self) -> &str {
+        &self.canonical_path
+    }
+
+    /// Attach a bind view: `path()` becomes the view display path while
+    /// `components`/`inodes` stay canonical.
+    pub fn set_display_alias(&mut self, alias: ViewAlias) {
+        self.path = alias.display_path(&self.canonical_path);
     }
 
     pub fn child_path(&self, child: impl AsRef<str>) -> String {

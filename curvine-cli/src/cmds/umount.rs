@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::util::*;
 use clap::Parser;
 use curvine_client_core::file::FsClient;
 use curvine_core_error::CommonResult;
@@ -27,7 +26,7 @@ pub struct UnMountCommand {
 impl UnMountCommand {
     pub async fn execute(&self, client: Arc<FsClient>) -> CommonResult<()> {
         let path = Path::from_str(&self.curvine_path)?;
-        let rep = handle_rpc_result(client.umount(&path)).await;
+        let rep = client.umount(&path).await?;
         println!("{}", rep);
         Ok(())
     }

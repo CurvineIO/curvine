@@ -777,6 +777,13 @@ def run_utcov_script():
                     print("Unittest completed successfully")
 
             # Step 2: Coverage
+            # The instrumented coverage build lands in target/llvm-cov-target;
+            # target/debug is no longer needed once the unittest step is done,
+            # and the two builds together exceed a standard CI runner disk (#2719).
+            target_debug = os.path.join(project_path, 'target', 'debug')
+            if os.path.isdir(target_debug):
+                print(f"Removing {target_debug} to free disk for the coverage build...")
+                shutil.rmtree(target_debug)
             utcov_status['message'] = 'Step 2/2: Running coverage...'
             print("="*80)
             print("Step 2/2: Running coverage...")

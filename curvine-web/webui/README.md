@@ -57,9 +57,11 @@ The master serves the UI itself:
 
 ```bash
 npm run lint
+npm test
 ```
 
-Run the linter before you open a pull request.
+Run the linter and the API client tests before you open a pull request.
+CI (`.github/workflows/webui-build.yml`) runs both.
 
 ## Directory map
 
@@ -82,12 +84,14 @@ Each page loads its data through `src/lib/api.ts`:
 | --- | --- | --- |
 | Overview | `overview` | `GET /api/overview` |
 | Config | `config` | `GET /api/config` |
-| Browse | `browse` | `GET /api/browse` |
+| Browse | `browse`, `mounts`, `overview` | `GET /api/browse`, `GET /api/mounts`, `GET /api/overview` |
 | Workers | `workers` | `GET /api/workers` |
 | Blocks | `blockLocations` | `GET /api/block_locations` |
 | Transfers | `transferJobs` | `GET /api/transfer/jobs` |
 | Transfer detail | `transferJob`, `transferTasks`, `cancelTransfer`, `retryTransfer` | `GET /api/transfer/jobs/:id`, `GET /api/transfer/jobs/:id/tasks`, `POST /api/transfer/jobs/:id/cancel`, `POST /api/transfer/jobs/:id/retry` |
 | Tenants | `transferTenants` | `GET /api/transfer/tenants` |
+
+`api.ts` also types the mount-lifecycle write methods (`free`, `mount`, `umount`), all served by the master and gated by `master.web_write_enabled`. A resync is a transfer job: submit it through `submitTransfer` with `kind: 'resync'`. `mountInfo` reads `GET /api/mount_info`, served by the master.
 
 ## Troubleshooting
 

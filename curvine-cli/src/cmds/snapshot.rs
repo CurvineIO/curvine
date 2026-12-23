@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::util::*;
 use clap::{Parser, Subcommand};
 use curvine_client_core::file::FsClient;
 use curvine_core_error::CommonResult;
@@ -49,7 +48,7 @@ impl SnapshotCommand {
     pub async fn execute(&self, client: Arc<FsClient>) -> CommonResult<()> {
         match self.action {
             SnapshotAction::Create { force } => {
-                let info = handle_rpc_result(client.create_leader_snapshot(force)).await;
+                let info = client.create_leader_snapshot(force).await?;
                 println!("snapshot dir: {}", info.dir);
                 println!("checkpoint cost: {} ms", info.cost_ms);
                 println!("journal truncation and checkpoint retention are applied asynchronously");

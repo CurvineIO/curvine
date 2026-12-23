@@ -132,7 +132,7 @@ are covered as follows:
 | [`ClientArtifactNativeSmoke`](java/src/test/java/io/curvine/ClientArtifactNativeSmoke.java) | Child JVM launched by `ClientArtifactIT`, not a separate JUnit test | Linux x86-64 and the native library bundled by release packaging. The parent test skips this check if either prerequisite is missing. |
 | [`LibFsTest`](java/src/test/java/io/curvine/LibFsTest.java) | Manual only | The Curvine JNI library and a test cluster matching the address in `jni1`. |
 | [`CurvineFileSystemTest`](java/src/test/java/io/curvine/CurvineFileSystemTest.java) | Manual only | The Curvine JNI library and a disposable cluster configured by `etc/curvine-site.xml`. |
-| [`BenchTest`](java/src/test/java/io/curvine/BenchTest.java) | Manual only | The same JNI and cluster setup; keep benchmark I/O off shared clusters. |
+| [`BenchTest`](java/src/test/java/io/curvine/BenchTest.java) | Manual only | The same JNI and cluster setup. Its static initializer hard-codes `fs.cv.default.master_addrs=localhost:51753`, overriding `etc/curvine-site.xml`; change that line to the disposable cluster's address before running, and keep benchmark I/O off shared clusters. |
 | [`ShellTest`](java/src/test/java/io/curvine/ShellTest.java) | Manual only | The same JNI and cluster setup; shell tests write to the cluster. |
 | [`SparkShuffleTransferToMmapTest`](java/src/test/java/io/curvine/SparkShuffleTransferToMmapTest.java) | Manual only; run its `main` method, not Surefire | The test classpath with zstd-jni and a writable test directory. Pass a directory on a Curvine FUSE mount as the first argument to exercise that mount rather than the default local temp directory. |
 
@@ -150,6 +150,11 @@ mounted paths through Curvine without changing table LOCATIONs - the job opts
 in via Hadoop configuration (`fs.cosn.impl` / `fs.s3a.impl` plus
 `fs.cv.proxy.*`). Per-job usage and the ZooKeeper global kill switch are
 documented in [hive-cosn-cache.md](hive-cosn-cache.md).
+
+The `-client.jar` contains both proxy classes. They stay inert for plain
+`cv://` use; enabling acceleration additionally requires the vendor connector
+(`hadoop-aws` 3.3.x or `hadoop-cos`) and Curator/ZooKeeper on the host
+classpath, which Hadoop hosts normally already provide.
 
 **`cannot allocate memory in static TLS block`** (large JNI `.so` + glibc): load from a real **`build/dist/lib`** path first (`CurvineNative` scans `java.library.path` entries); if it still fails, try preloading **`LD_PRELOAD`** with the same **`libcurvine_libsdk_<os>_<arch>_64.so`**, or use a host/OS image validated for Curvine JNI.
 

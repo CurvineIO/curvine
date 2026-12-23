@@ -34,6 +34,11 @@ pub struct CreateFileOpts {
     pub group: String,
     pub sync_ufs_meta: bool,
     pub ufs_len: i64,
+    /// Mount resync CAS: refuse the overwrite unless the inode still carries
+    /// this UFS mtime. `None` skips the check (normal writes never set it).
+    pub expected_ufs_mtime: Option<i64>,
+    /// Mount resync CAS on the Curvine length.
+    pub expected_len: Option<i64>,
 }
 
 impl CreateFileOpts {
@@ -51,6 +56,8 @@ impl CreateFileOpts {
             group: "".to_string(),
             sync_ufs_meta: false,
             ufs_len: 0,
+            expected_ufs_mtime: None,
+            expected_len: None,
         }
     }
 
@@ -94,6 +101,8 @@ pub struct CreateFileOptsBuilder {
     pub group: String,
     sync_ufs_meta: bool,
     ufs_len: i64,
+    expected_ufs_mtime: Option<i64>,
+    expected_len: Option<i64>,
 }
 
 impl Default for CreateFileOptsBuilder {
@@ -117,6 +126,8 @@ impl CreateFileOptsBuilder {
             group: "".to_string(),
             sync_ufs_meta: false,
             ufs_len: 0,
+            expected_ufs_mtime: None,
+            expected_len: None,
         }
     }
 
@@ -139,6 +150,8 @@ impl CreateFileOptsBuilder {
             group: "".to_string(),
             sync_ufs_meta: false,
             ufs_len: 0,
+            expected_ufs_mtime: None,
+            expected_len: None,
         }
     }
 
@@ -231,6 +244,8 @@ impl CreateFileOptsBuilder {
             group: self.group,
             sync_ufs_meta: self.sync_ufs_meta,
             ufs_len: self.ufs_len,
+            expected_ufs_mtime: self.expected_ufs_mtime,
+            expected_len: self.expected_len,
         }
     }
 }

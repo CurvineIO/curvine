@@ -22,15 +22,29 @@ use curvine_rocksdb::{DBConf, DBEngine, ReadOptions, RocksIterator, RocksUtils};
 use curvine_rocksdb::{
     DBIteratorWithThreadMode, DBPinnableSlice, Error, WriteBatchWithTransaction, DB,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 
 #[cfg(test)]
 thread_local! {
     static LOCATION_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Mount-table scans performed by `mount_roots` on this test thread. The
+    /// cache-exercising tests assert on the count so a refactor back to
+    /// scanning per lookup fails them.
+    static MOUNT_ROOT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Optional pause between the mount-table scan and the cache store, used
+    /// by the race test to interleave a mount mutation with a cold build.
+    static MOUNT_ROOT_SCAN_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub struct RocksInodeStore {
     pub(crate) db: DBEngine,
+    /// Mount roots by `cv_path`. The mount CF is keyed by random `mount_id`, so
+    /// a path lookup would otherwise scan it; the cache is built on first use
+    /// and invalidated by `add_mountpoint`/`remove_mountpoint`, the only
+    /// mutation points.
+    mount_roots: RwLock<Option<Arc<HashSet<String>>>>,
 }
 
 impl RocksInodeStore {
@@ -63,7 +77,10 @@ impl RocksInodeStore {
             .add_cf(Self::CF_LOCATION)
             .add_cf(Self::CF_COMMON);
         let db = DBEngine::new(conf, format)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            mount_roots: RwLock::new(None),
+        })
     }
 
     pub fn get_child_ids(
@@ -214,6 +231,30 @@ impl RocksInodeStore {
         self.db.bulk_scan(Self::CF_INODES)
     }
 
+    /// [`Self::bulk_scan_inodes`] over inode ids `[start, end)`; `end = None`
+    /// runs to the last inode.
+    pub fn bulk_scan_inodes_range<'a: 'b, 'b>(
+        &'a self,
+        start: i64,
+        end: Option<i64>,
+    ) -> CommonResult<DBIteratorWithThreadMode<'b, DB>> {
+        let start = RocksUtils::i64_to_bytes(start);
+        let end = end.map(RocksUtils::i64_to_bytes);
+        self.db
+            .bulk_scan_range(Self::CF_INODES, &start, end.as_ref().map(|e| &e[..]))
+    }
+
+    /// Lowest and highest inode id stored, `None` when there is no inode.
+    pub fn inode_id_bounds(&self) -> CommonResult<Option<(i64, i64)>> {
+        match self.db.key_bounds(Self::CF_INODES)? {
+            None => Ok(None),
+            Some((first, last)) => Ok(Some((
+                RocksUtils::i64_from_bytes(&first)?,
+                RocksUtils::i64_from_bytes(&last)?,
+            ))),
+        }
+    }
+
     /// Bulk-scan the entire `edges` CF with tuned ReadOptions.
     pub fn bulk_scan_edges<'a: 'b, 'b>(&'a self) -> CommonResult<DBIteratorWithThreadMode<'b, DB>> {
         self.db.bulk_scan(Self::CF_EDGES)
@@ -252,12 +293,16 @@ impl RocksInodeStore {
     pub fn add_mountpoint(&self, id: u32, entry: &MountInfo) -> CommonResult<()> {
         let key = RocksUtils::u8_u32_to_bytes(Self::PREFIX_MOUNT, id);
         let value = MetadataCodec::encode(entry)?;
-        self.db.put_cf(Self::CF_COMMON, key, value)
+        self.db.put_cf(Self::CF_COMMON, key, value)?;
+        self.invalidate_mount_roots();
+        Ok(())
     }
 
     pub fn remove_mountpoint(&self, id: u32) -> CommonResult<()> {
         let key = RocksUtils::u8_u32_to_bytes(Self::PREFIX_MOUNT, id);
-        self.db.delete_cf(Self::CF_COMMON, key)
+        self.db.delete_cf(Self::CF_COMMON, key)?;
+        self.invalidate_mount_roots();
+        Ok(())
     }
 
     pub fn get_mount_info(&self, id: u32) -> CommonResult<Option<MountInfo>> {
@@ -285,6 +330,60 @@ impl RocksInodeStore {
         }
 
         Ok(vec)
+    }
+
+    pub fn is_mount_root(&self, path: &str) -> CommonResult<bool> {
+        Ok(self.mount_roots()?.contains(path))
+    }
+
+    fn mount_roots(&self) -> CommonResult<Arc<HashSet<String>>> {
+        let cached = self
+            .mount_roots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(roots) = cached {
+            return Ok(roots);
+        }
+
+        // Build under the same write lock that invalidation takes, and re-check
+        // the cache first: a thread that scanned the table before a mount
+        // mutation must not store its stale set after the mutation cleared the
+        // cache. `is_mount_root` guards deletes, so a stale-false would let a
+        // client delete a mount root. The scan runs once per invalidation, so
+        // serialising it costs nothing.
+        let mut guard = self
+            .mount_roots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(roots) = guard.as_ref() {
+            return Ok(roots.clone());
+        }
+        let roots = Arc::new(
+            self.get_mount_table()?
+                .into_iter()
+                .map(|info| info.cv_path)
+                .collect::<HashSet<_>>(),
+        );
+        #[cfg(test)]
+        MOUNT_ROOT_SCANS.with(|count| count.set(count.get() + 1));
+        // The test hook runs while the write guard is held: a mount mutation
+        // cannot invalidate or replace the set between the scan and this store.
+        #[cfg(test)]
+        MOUNT_ROOT_SCAN_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
+        *guard = Some(roots.clone());
+        Ok(roots)
+    }
+
+    fn invalidate_mount_roots(&self) {
+        *self
+            .mount_roots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     pub fn get_locks(&self, id: i64) -> CommonResult<LockMeta> {
@@ -863,5 +962,171 @@ mod tests {
             assert_eq!(actual[id].len(), 1);
         }
         assert_eq!(skipped, 0, "iterator walked past the requested blocks");
+    }
+
+    fn mount_info(id: u32, cv_path: &str) -> MountInfo {
+        MountInfo {
+            mount_id: id,
+            cv_path: cv_path.to_string(),
+            ufs_path: format!("file:///tmp/mount-{}", id),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn is_mount_root_tracks_mountpoint_changes() {
+        let store = test_store("mount-roots");
+
+        assert!(!store.is_mount_root("/data/a").unwrap());
+        store.add_mountpoint(7, &mount_info(7, "/data/a")).unwrap();
+        assert!(store.is_mount_root("/data/a").unwrap());
+        assert!(!store.is_mount_root("/data/b").unwrap());
+
+        store.add_mountpoint(8, &mount_info(8, "/data/b")).unwrap();
+        assert!(store.is_mount_root("/data/b").unwrap());
+        store.remove_mountpoint(8).unwrap();
+        assert!(!store.is_mount_root("/data/b").unwrap());
+        assert!(store.is_mount_root("/data/a").unwrap());
+    }
+
+    fn mount_root_scans() -> usize {
+        MOUNT_ROOT_SCANS.with(|count| count.get())
+    }
+
+    #[test]
+    fn mount_root_cache_scans_once_until_a_mutation() {
+        let store = test_store("mount-roots-scans");
+        store.add_mountpoint(7, &mount_info(7, "/data/a")).unwrap();
+
+        let scans = mount_root_scans();
+        for _ in 0..3 {
+            assert!(store.is_mount_root("/data/a").unwrap());
+        }
+        assert_eq!(
+            mount_root_scans() - scans,
+            1,
+            "three lookups on a warm cache must not rescan the mount table"
+        );
+
+        // The invalidation on a mount mutation must force the next lookup to
+        // see the new set, and the lookup must rebuild exactly once.
+        let scans = mount_root_scans();
+        store.add_mountpoint(8, &mount_info(8, "/data/b")).unwrap();
+        assert!(store.is_mount_root("/data/b").unwrap());
+        assert_eq!(
+            mount_root_scans() - scans,
+            1,
+            "the first lookup after a mutation must rebuild the cache once"
+        );
+        let scans = mount_root_scans();
+        assert!(store.is_mount_root("/data/a").unwrap());
+        assert_eq!(
+            mount_root_scans() - scans,
+            0,
+            "later lookups must reuse the rebuilt cache"
+        );
+    }
+
+    #[test]
+    fn concurrent_cold_lookups_build_the_mount_root_cache_once() {
+        let store = test_store("mount-roots-cold");
+        store.add_mountpoint(7, &mount_info(7, "/data/a")).unwrap();
+        // Cold cache for the concurrent calls: the add above already cleared
+        // it, so no lookup before the threads start.
+        let scans_before = mount_root_scans();
+
+        let total = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let store = &store;
+                    scope.spawn(move || {
+                        let local = MOUNT_ROOT_SCANS.with(|count| count.get());
+                        assert!(store.is_mount_root("/data/a").unwrap());
+                        MOUNT_ROOT_SCANS.with(|count| count.get() - local)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .sum::<usize>()
+        });
+
+        assert_eq!(
+            total, 1,
+            "a cold cache must be built once, not once per concurrent reader"
+        );
+        assert_eq!(
+            mount_root_scans() - scans_before,
+            0,
+            "the test thread must reuse the cache the workers built"
+        );
+    }
+
+    #[test]
+    fn a_mount_mutation_cannot_be_published_over_a_cold_build() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let store = test_store("mount-roots-race");
+        store.add_mountpoint(7, &mount_info(7, "/data/a")).unwrap();
+        let scans_before = mount_root_scans();
+
+        let (scan_reached_tx, scan_reached_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let store = &store;
+            let lookup = scope.spawn(move || {
+                MOUNT_ROOT_SCAN_HOOK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        scan_reached_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }));
+                });
+                let found = store.is_mount_root("/data/a").unwrap();
+                MOUNT_ROOT_SCAN_HOOK.with(|hook| *hook.borrow_mut() = None);
+                found
+            });
+
+            scan_reached_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the cold lookup must reach the scan hook");
+
+            let (mutation_done_tx, mutation_done_rx) = mpsc::channel();
+            let mutation = scope.spawn(move || {
+                store.add_mountpoint(8, &mount_info(8, "/data/b")).unwrap();
+                mutation_done_tx.send(()).unwrap();
+            });
+
+            // The lookup has scanned {"/data/a"} and still holds the cache
+            // write lock until it stores that set, so the mutation cannot
+            // finish before the release below. With the scan moved outside the
+            // lock the mutation would finish here and the lookup would then
+            // republish the pre-mutation set over the invalidation.
+            assert!(
+                mutation_done_rx
+                    .recv_timeout(Duration::from_millis(500))
+                    .is_err(),
+                "a mount mutation finished while a cold lookup was mid-build"
+            );
+            release_tx.send(()).unwrap();
+            mutation_done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the mutation must finish once the lookup stores its set");
+            assert!(lookup.join().unwrap(), "the lookup must see /data/a");
+            mutation.join().unwrap();
+        });
+
+        assert!(
+            store.is_mount_root("/data/b").unwrap(),
+            "a lookup after both operations must reflect the new mount table"
+        );
+        assert!(store.is_mount_root("/data/a").unwrap());
+        assert_eq!(
+            mount_root_scans() - scans_before,
+            1,
+            "the test thread's lookup must rebuild the invalidated cache once"
+        );
     }
 }

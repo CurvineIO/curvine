@@ -216,8 +216,10 @@ impl EmbeddedTransfer {
             .into());
         }
 
-        // Dedicated runtime: the scheduler and metadata refresh loops must never
-        // compete with the master's request runtime.
+        // Dedicated runtime: the scheduler loop must never compete with the
+        // master's request runtime. The metadata refresh loop keeps a client and
+        // runtime of its own (see the cache below), so a dispatch tick cannot
+        // stall it either.
         let rt = Arc::new(conf.transfer_server_conf().create_runtime());
         let _ = TransferMetrics::get()?;
 
@@ -237,9 +239,18 @@ impl EmbeddedTransfer {
         );
 
         let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone())?;
+        // The refresh loop keeps its own client (and runtime): dispatch parking
+        // the scheduler runtime must not freeze the snapshot readiness reads.
+        let refresh_rt = Arc::new(Runtime::new(
+            format!("{}-transfer-refresh", conf.cluster_id),
+            1,
+            1,
+        ));
+        let refresh_fs = CurvineFileSystem::with_rt(conf.clone(), refresh_rt)?;
         let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
-        let cache = ClusterMetadataCache::with_snapshot_policy(
+        let cache = ClusterMetadataCache::with_refresh_fs(
             fs.clone(),
+            refresh_fs,
             conf.transfer.cluster_snapshot_max_staleness,
             conf.transfer.allow_submit_with_stale_snapshot,
         );

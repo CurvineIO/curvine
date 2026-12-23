@@ -15,6 +15,7 @@
 use crate::cli::FuseRuntimeArgs;
 use crate::fs::CurvineFileSystem;
 use crate::fuse_metrics::FuseMetrics;
+use crate::session::reload_client_name;
 use crate::session::FuseSession;
 use crate::web_server::WebServer;
 use curvine_config::FuseConf;
@@ -23,6 +24,7 @@ use curvine_error::FsError;
 use curvine_fs_api::{FileSystem, Path};
 use curvine_runtime::common::Logger;
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
+use curvine_sys::SignalGuard;
 use log::{info, warn};
 use std::sync::Arc;
 
@@ -50,7 +52,7 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
         );
     }
     info!("allocator: {}", curvine_alloc::allocator_type_name());
-    info!("git version: {}", curvine_sys::version::GIT_VERSION);
+    info!("git version: {}", curvine_sys::version::git_info().commit);
     cluster_conf.print();
 
     let rt = Arc::new(AsyncRuntime::new(
@@ -61,8 +63,28 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
 
     let fuse_rt = rt.clone();
 
+    // A hot-reload successor adopts the previous process's client name, so
+    // file locks and writers registered with the master under that name keep
+    // matching after the reload (#2693). A fresh mount gets `None` and keeps a
+    // generated UUID.
+    let reload_client_name = reload_client_name();
+    if let Some(name) = &reload_client_name {
+        info!("mount: adopting reload client name {}", name);
+    }
+
     rt.block_on(async move {
-        let fs = CurvineFileSystem::new(cluster_conf, fuse_rt.clone())?;
+        // Register the signal handlers before any startup work: CurvineFileSystem::new
+        // does the master handshake and FuseSession::new may restore a hot-restart
+        // successor's whole state. Until `run()` polls the pre-created receivers,
+        // lazily created streams would leave every handled signal at its default
+        // disposition and kill the process without a log line or an unmount (#2715).
+        let signals = SignalGuard::install().map_err(FsError::from_error)?;
+
+        let fs = CurvineFileSystem::new_with_client_name(
+            cluster_conf,
+            fuse_rt.clone(),
+            reload_client_name,
+        )?;
         let conf = fs.conf().clone();
 
         // Client-master version handshake: report this client's component_info
@@ -96,7 +118,7 @@ pub fn run_mount(args: FuseRuntimeArgs) -> CommonResult<()> {
 
         let mut session = FuseSession::new(fuse_rt.clone(), fs, conf).await?;
 
-        session.run().await
+        session.run_with_signals(signals).await
     })?;
 
     Ok(())

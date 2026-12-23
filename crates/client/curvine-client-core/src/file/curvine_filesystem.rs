@@ -33,11 +33,8 @@ use curvine_proto::GetCvMetadataSnapshotPageResponse;
 use curvine_rpc::client::ClientConf;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use log::info;
-use log::warn;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::time::timeout;
 
 #[derive(Clone)]
 pub struct CurvineFileSystem {
@@ -47,8 +44,26 @@ pub struct CurvineFileSystem {
 
 impl CurvineFileSystem {
     pub fn with_rt(conf: impl Into<ClusterConf>, rt: Arc<Runtime>) -> FsResult<Self> {
+        Self::with_rt_and_client_name(conf, rt, None)
+    }
+
+    /// Build a filesystem that adopts `client_name` instead of a fresh UUID.
+    ///
+    /// Used by the FUSE hot-reload successor to inherit the previous process's
+    /// client name so locks and writer sessions registered under it keep
+    /// matching after the reload (#2693). The heartbeat task started here then
+    /// renews the master session lease under the same name.
+    pub fn with_rt_and_client_name(
+        conf: impl Into<ClusterConf>,
+        rt: Arc<Runtime>,
+        client_name: Option<String>,
+    ) -> FsResult<Self> {
         let conf = conf.into();
-        let fs_context = Arc::new(FsContext::with_rt(conf, rt.clone())?);
+        let fs_context = Arc::new(FsContext::with_rt_and_client_name(
+            conf,
+            rt.clone(),
+            client_name,
+        )?);
         let fs_client = FsClient::new(fs_context.clone());
         let fs = Self {
             fs_context,
@@ -64,7 +79,7 @@ impl CurvineFileSystem {
         info!(
             "Create new filesystem, version: {}, masters: {}, threads: {}-{}, \
             buffer(rw): {}-{}, conn timeout(ms): {}-{}, rpc timeout(ms): {}-{}, data timeout(ms): {}",
-            curvine_sys::version::VERSION,
+            curvine_sys::version::full_version(),
             fs.conf().masters_string(),
             rt.io_threads(),
             rt.worker_threads(),
@@ -82,6 +97,21 @@ impl CurvineFileSystem {
 
     pub fn conf(&self) -> &ClusterConf {
         &self.fs_context.conf
+    }
+
+    /// Record the local mount path this client session serves.
+    ///
+    /// Set by the FUSE mount point, which is the only component that knows a
+    /// local path; every client heartbeat then reports it so the master can
+    /// attribute the session to a mount (#2930). SDK and CLI sessions never
+    /// call it and keep reporting no mount point.
+    pub fn set_session_mount_point(&self, mount_point: impl Into<String>) {
+        self.fs_context.set_session_mount_point(mount_point);
+    }
+
+    /// Local mount path reported on the client heartbeat, if any.
+    pub fn session_mount_point(&self) -> Option<String> {
+        self.fs_context.session_mount_point()
     }
 
     pub fn rpc_conf(&self) -> &ClientConf {
@@ -287,6 +317,16 @@ impl CurvineFileSystem {
         self.fs_client.list_status(path).await
     }
 
+    /// Expands a glob pattern into matching paths and lists every match.
+    pub async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        self.fs_client.glob_status(path).await
+    }
+
+    /// Expands a glob pattern and returns the matched entries themselves.
+    pub async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        self.fs_client.glob_entries(path).await
+    }
+
     pub async fn get_cv_metadata_snapshot_page(
         &self,
         page_token: Option<String>,
@@ -405,6 +445,22 @@ impl CurvineFileSystem {
         }
 
         self.fs_client.mount(ufs_path, cv_path, opts).await?;
+        Ok(())
+    }
+
+    pub async fn bind_mount(
+        &self,
+        cv_path: &Path,
+        source_mount_id: u32,
+        bind_sub_path: &str,
+        opts: MountOptions,
+    ) -> FsResult<()> {
+        if cv_path.is_root() {
+            return err_box!("bind path can not be root");
+        }
+        self.fs_client
+            .bind_mount(cv_path, source_mount_id, bind_sub_path, opts)
+            .await?;
         Ok(())
     }
 
@@ -527,17 +583,11 @@ impl CurvineFileSystem {
         Ok(())
     }
 
-    // close fs, report metrics
-    pub async fn cleanup(&self) {
-        let res = timeout(
-            Duration::from_secs(self.conf().client.close_timeout_secs),
-            self.metrics_report(),
-        )
-        .await;
-        if let Err(e) = res {
-            warn!("close {}", e);
-        }
-    }
+    // close fs. The SDK close path still calls this; client metric reporting is
+    // disabled because the master kept per-client gauge series, so its metric
+    // set grew with the client count (#2750). Nothing to flush; the reporting
+    // path is kept for a future bounded re-enablement.
+    pub async fn cleanup(&self) {}
 
     pub async fn write_batch_string(&self, files: &[(Path, &str)]) -> FsResult<()> {
         let chunk_size = self.fs_context().write_chunk_size();

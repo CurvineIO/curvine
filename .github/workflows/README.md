@@ -12,7 +12,7 @@ Secrets are referenced by name only. Configure them under
 
 | Workflow | Name | Trigger | Purpose | Secrets |
 | -------- | ---- | ------- | ------- | ------- |
-| [`build.yml`](build.yml) | Compile and Smoke Test | push (`main`, `release/**`), pull_request (`**`), dispatch | Compile the Rust workspace, run `cargo fmt`/Clippy (deny), and run the POSIX smoke test. | — |
+| [`build.yml`](build.yml) | Compile and Smoke Test | push (`main`, `release/**`), pull_request (`**`), dispatch | Compile the Rust workspace, run `cargo fmt`/Clippy (deny), the unit and cluster test suites, and the POSIX smoke test. Split into parallel jobs (`meta`, `clippy`, `build`, `test-unit`, `test-services`, `cluster-tests`). | — |
 | [`java-sdk-unit-test.yml`](java-sdk-unit-test.yml) | Java SDK Unit Test | pull_request / push on Java SDK & proto paths, dispatch | Run the Java SDK unit tests when the SDK or protobuf definitions change. | — |
 | [`fluid-config-test.yml`](fluid-config-test.yml) | Fluid Config Test | pull_request / push on `curvine-docker/fluid/**`, dispatch | Run the Fluid runtime script tests with the Python of both runtime images. | — |
 | [`csi-unit-test.yml`](csi-unit-test.yml) | CSI Unit Test | pull_request / push on `curvine-csi/**`, dispatch | Run `gofmt` and the CSI driver unit tests when the driver changes. | — |
@@ -23,7 +23,7 @@ Secrets are referenced by name only. Configure them under
 | [`issue-self-assign.yml`](issue-self-assign.yml) | Issue Self Assign | issue_comment (created) | Let contributors claim/release an issue with `/assign` and `/unassign`; enforce `good first issue` eligibility. | — |
 | [`gfi-pr-guard.yml`](gfi-pr-guard.yml) | GFI PR Guard | pull_request_target (opened, edited, reopened) | Comment when a pull request references a `good first issue` and its author is not a first-time contributor. | — |
 | [`gfi-stale.yml`](gfi-stale.yml) | GFI Stale Claims | schedule (daily `17 3 * * *`), dispatch | Release `good first issue` assignments that have no open pull request after 7 days. | — |
-| [`stale-prs.yml`](stale-prs.yml) | Stale PR Cleanup | schedule (daily `43 3 * * *`), dispatch | Label and warn pull requests unmerged after 14 days, then close them if they stay unmerged for 3 more days; `keep-open` exempts. | — |
+| [`stale-prs.yml`](stale-prs.yml) | Stale PR Cleanup | schedule (daily `43 3 * * *`), dispatch | Label and warn pull requests unmerged after 30 days, then close them if they stay unmerged for 3 more days; `keep-open` exempts. | — |
 | [`daily-ut-coverage.yml`](daily-ut-coverage.yml) | Daily UT and Coverage | schedule (daily `0 0 * * *`), dispatch | Run the full unit-test suite with coverage and publish a summary. | — |
 | [`scorecard.yml`](scorecard.yml) | Scorecard supply-chain security | branch_protection_rule, schedule (weekly `30 1 * * 1`), push (`main`), dispatch | Run the OSSF Scorecard supply-chain security checks. | — |
 | [`prepare-release.yml`](prepare-release.yml) | Prepare Release | dispatch | Bump the workspace version, open the version-bump PR, and open a release tracking issue. | `RELEASE_BOT_TOKEN` |
@@ -39,10 +39,12 @@ Secrets are referenced by name only. Configure them under
 
 These run automatically on pull requests:
 
-- **[`build.yml`](build.yml)** — compiles the workspace, runs `cargo fmt` and
-  Clippy (level `deny`), runs the unit tests of selected crates and the
-  `build/tests` launch and packaging script tests, and runs the POSIX smoke
-  test. Also runs on pushes to `main` and `release/**`.
+- **[`build.yml`](build.yml)** — runs `cargo fmt`, Clippy (level `deny`) and
+  the dependency-boundary guards, compiles the workspace, runs the unit tests
+  of selected crates, the cluster integration suites, the `build/tests` launch
+  and packaging script tests, and the POSIX smoke test. The jobs run in
+  parallel and share only the rust-cache dependency entry. Also runs on pushes
+  to `main` and `release/**`.
 - **[`java-sdk-unit-test.yml`](java-sdk-unit-test.yml)** — runs the Java SDK
   unit tests, but only when files under `curvine-libsdk/java/**`,
   `crates/common/curvine-proto/proto/**`, or the workflow itself change.
@@ -74,7 +76,7 @@ Pushing a `v*` tag makes **[`release.yml`](release.yml)** the single entry
 point that drives the whole release chain:
 
 ```
-prepare (parse tag + verify version)
+prepare (parse tag + align workspace version to the tag)
   ├─ binaries -> create-release (create the GitHub Release, upload binary tar.gz)
   ├─ runtime-image / csi-image (reusable: build and push multi-arch images)
   ├─ java-sdk (reusable: native .so + JAR attached to the Release; no Maven publish)
@@ -89,17 +91,22 @@ The sub-workflows — [`build-runtime-image.yml`](build-runtime-image.yml),
 (`workflow_call`). They no longer trigger on tag push; each keeps a
 `workflow_dispatch` entry only as a rerun/rescue channel.
 
-`trigger-helm-release.yml` verifies the release tag matches the Cargo workspace
-version and that the GHCR images for the tag exist, then sends a
+`trigger-helm-release.yml` aligns the release tag with the Cargo workspace
+version, verifies that the GHCR images for the tag exist, then sends a
 `repository_dispatch` (`curvine-release`) event to `CurvineIO/curvine-helm`,
 which tags `main` and packages the chart.
 
 ### Preparing a release
 
-Before tagging, run **[`prepare-release.yml`](prepare-release.yml)** (manual
-dispatch) to bump the workspace version, open the version-bump PR, and open the
-release tracking issue. `release.yml` rejects a `v*` tag whose version does not
-match `[workspace.package].version`.
+The pushed tag is the release anchor. Before the chain builds anything,
+`release.yml` aligns `[workspace.package].version`, `Cargo.lock`, and the Java
+SDK `pom.xml` to the tag version and then gates on that aligned tree, so a tag
+whose committed version lags behind still releases the tag it names (the
+mismatch is reported as a run warning). Tagging from a merge commit of
+**[`prepare-release.yml`](prepare-release.yml)** (manual dispatch) keeps the
+repository version and the tag in sync without the warning: it bumps the
+workspace version, opens the version-bump PR, and opens the release tracking
+issue.
 
 ## 4. Scheduled and security workflows
 
@@ -112,7 +119,7 @@ match `[workspace.package].version`.
 - **[`gfi-stale.yml`](gfi-stale.yml)** — runs daily and releases `good first
   issue` claims that have no open pull request after 7 days.
 - **[`stale-prs.yml`](stale-prs.yml)** — runs daily, labels pull requests that
-  are still unmerged 14 days after opening and leaves a warning comment, then
+  are still unmerged 30 days after opening and leaves a warning comment, then
   closes them once they stay unmerged for 3 more days. Pull requests carrying
   the `keep-open` label are exempt.
 

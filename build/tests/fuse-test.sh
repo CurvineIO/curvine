@@ -1370,6 +1370,13 @@ test_fuse_reload() {
     run_python_script_test "Testing FUSE hot reload functionality" "fuse_reload_test.py"
 }
 
+# Test 15b: FUSE hot reload across renames (#2692)
+test_fuse_reload_rename() {
+    CURRENT_TEST_GROUP="Test 15b: FUSE Hot Reload Across Renames"
+    print_header "$CURRENT_TEST_GROUP"
+    run_python_script_test "Testing FUSE hot reload across renames" "fuse_reload_rename_test.py"
+}
+
 # Test 16: Git clone operations
 test_git_clone() {
     CURRENT_TEST_GROUP="Test 16: Git Clone Operations"
@@ -1619,9 +1626,12 @@ main() {
     test_python_high_frequency_write
     if [ "$RUN_EXTENDED" = "1" ]; then
         test_fuse_reload
+        test_fuse_reload_rename
     else
         print_info "Extended test skipped (FUSE hot reload). Use --extended 1 to enable"
         record_json_skip "Test 15: FUSE Hot Reload" "Testing FUSE hot reload functionality" \
+            "skipped; use --extended 1"
+        record_json_skip "Test 15b: FUSE Hot Reload Across Renames" "Testing FUSE hot reload across renames" \
             "skipped; use --extended 1"
     fi
     test_mmap

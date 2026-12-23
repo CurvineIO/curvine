@@ -14,7 +14,10 @@
 
 use super::init_schema_with_timeout;
 use super::MysqlTransferStore;
-use crate::transfer::store_test::{assert_records, job, records_with_spec, task};
+use crate::transfer::store_test::{
+    assert_excluded_submitters, assert_records, job, records_with_spec, task,
+    verify_progress_page_walk, verify_task_outcome,
+};
 use crate::transfer::task_result_test::verify_result_lifecycle;
 use crate::transfer::TransferStore;
 use curvine_model::{TransferKind, TransferListFilter, TransferTaskState};
@@ -107,6 +110,18 @@ fn mysql_report_result_lifecycle() {
 }
 
 #[test]
+fn mysql_progress_page_walk() {
+    let Some(db) = TestDb::new() else { return };
+    verify_progress_page_walk(&db.open());
+}
+
+#[test]
+fn mysql_task_outcome() {
+    let Some(db) = TestDb::new() else { return };
+    verify_task_outcome(&db.open());
+}
+
+#[test]
 fn mysql_migration_times_out_on_metadata_lock_and_can_retry() {
     let Some(db) = TestDb::new() else { return };
     drop(db.open());
@@ -144,6 +159,12 @@ fn mysql_migration_times_out_on_metadata_lock_and_can_retry() {
             .unwrap(),
         Some(5)
     );
+}
+
+#[test]
+fn mysql_list_excludes_internal_submitters() {
+    let Some(db) = TestDb::new() else { return };
+    assert_excluded_submitters(&db.open());
 }
 
 #[test]

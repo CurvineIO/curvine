@@ -44,13 +44,18 @@ impl ChownCommand {
                     };
                     client.set_attr(&path, opts).await?;
                 }
-                println!(
-                    "Changed owner/group of '{}' set to '{:?}:{:?}'",
-                    path, owner, group
-                );
+                eprintln!("{}", Self::success_message(&path, owner, group));
 
                 Ok(())
             }
+        }
+    }
+
+    fn success_message(path: &CurvineURI, owner: Option<&str>, group: Option<&str>) -> String {
+        let owner = owner.unwrap_or_default();
+        match group {
+            Some(group) => format!("Changed owner/group of '{path}' set to '{owner}:{group}'"),
+            None => format!("Changed owner/group of '{path}' set to '{owner}'"),
         }
     }
 
@@ -87,7 +92,7 @@ impl ChownCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::ChownCommand;
+    use super::{ChownCommand, CurvineURI};
 
     fn parse(input: &str) -> (Option<&str>, Option<&str>) {
         ChownCommand::parse_owner_group(input).unwrap_or_else(|e| panic!("{input}: {e}"))
@@ -97,6 +102,23 @@ mod tests {
         match ChownCommand::parse_owner_group(input) {
             Ok(parsed) => panic!("{input} should be rejected, parsed as {parsed:?}"),
             Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn success_message_formats_owner_and_group_as_plain_text() {
+        let path = CurvineURI::new("/data/file").unwrap();
+        for (input, expected) in [
+            ("alice", "alice"),
+            ("alice:", "alice"),
+            (":staff", ":staff"),
+            ("alice:staff", "alice:staff"),
+        ] {
+            let (owner, group) = parse(input);
+            assert_eq!(
+                ChownCommand::success_message(&path, owner, group),
+                format!("Changed owner/group of '{path}' set to '{expected}'")
+            );
         }
     }
 

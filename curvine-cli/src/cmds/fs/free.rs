@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::util::*;
 use curvine_core_error::CommonResult;
 use curvine_fs_api::Path;
 use curvine_runtime::common::ByteUnit;
@@ -28,12 +27,11 @@ impl FreeCommand {
         match self {
             FreeCommand::Free { path, recursive } => {
                 if path.trim().is_empty() {
-                    eprintln!("Error: Path cannot be empty");
-                    std::process::exit(1);
+                    return Err("Path cannot be empty".into());
                 }
 
                 let path = Path::from_str(path)?;
-                let res = handle_rpc_result(client.free(&path, *recursive)).await;
+                let res = client.free(&path, *recursive).await?;
 
                 let bytes = u64::try_from(res.bytes).unwrap_or(0);
                 println!(

@@ -47,7 +47,9 @@ pub struct MasterConf {
     pub min_replication: u16,
     pub max_replication: u16,
 
+    /// Maximum accepted path length in bytes (inclusive) for namespace writes.
     pub max_path_len: usize,
+    /// Maximum number of nonempty path components for namespace writes.
     pub max_path_depth: usize,
 
     // fs request to retry the configuration
@@ -161,6 +163,22 @@ pub struct MasterConf {
     // with that identity. Turn it on deliberately in deployments that treat the master RPC as
     // admin-only.
     pub s3_allow_env_credentials: bool,
+
+    // Whether a COSN UFS mount may use `cosn.credentials.type = auto`, i.e.
+    // read all COS configuration from the worker's classpath `core-site.xml`
+    // instead of carrying it on the mount. Off by default: like S3 env
+    // credentials, this lets a mount borrow the node's own cloud identity, and
+    // the mount RPC is not authenticated. Turn it on only where the master RPC
+    // is restricted to trusted operators.
+    pub cosn_allow_env_credentials: bool,
+
+    // Whether the master's Web port may serve the mutating web routes
+    // (POST /api/mounts, DELETE /api/mounts/:mount_id, POST /api/fs/free).
+    // Off by default: the Web port has no authentication, so enabling it lets
+    // anyone who can reach it mutate the namespace and UFS mounts. While off,
+    // those routes answer 403. Turn it on deliberately in deployments that
+    // treat the master Web port as admin-only.
+    pub web_write_enabled: bool,
 
     // Eviction configuration
     pub enable_quota_eviction: bool,
@@ -370,7 +388,7 @@ impl MasterConf {
             max_subcompactions: 2,
             compression_type: DBConf::COMPRESSION_LZ4.to_string(),
             max_bytes_for_level_base: ByteUnit::gb(2),
-            enable_statistics: true,
+            enable_statistics: false,
             ..Default::default()
         }
     }
@@ -485,7 +503,7 @@ impl Default for MasterConf {
             max_block_size: 100 * 1024 * 1024 * 1024,
             min_replication: 1,
             max_replication: 100,
-            max_path_len: 8000,
+            max_path_len: 4095,
             max_path_depth: 1000,
 
             retry_cache_enable: true,
@@ -516,7 +534,11 @@ impl Default for MasterConf {
 
             s3_allow_env_credentials: false,
 
-            block_replication_enabled: false,
+            cosn_allow_env_credentials: false,
+
+            web_write_enabled: false,
+
+            block_replication_enabled: true,
             block_replication_concurrency_limit: 1000,
             block_replication_retry_interval: "5s".to_string(),
             block_replication_retry_interval_unit: Default::default(),
@@ -624,7 +646,7 @@ mod tests {
         assert_eq!(conf.rocksdb.max_background_jobs, 6);
         assert_eq!(conf.rocksdb.max_subcompactions, 2);
         assert_eq!(conf.rocksdb.max_bytes_for_level_base, ByteUnit::gb(2));
-        assert!(conf.rocksdb.enable_statistics);
+        assert!(!conf.rocksdb.enable_statistics);
         assert!(conf.rocksdb.use_bloom_filter);
     }
 
@@ -650,7 +672,7 @@ mod tests {
         assert_eq!(rocksdb.max_subcompactions, 2);
         assert_eq!(rocksdb.compression_type, DBConf::COMPRESSION_LZ4);
         assert_eq!(rocksdb.max_bytes_for_level_base, ByteUnit::gb(2));
-        assert!(rocksdb.enable_statistics);
+        assert!(!rocksdb.enable_statistics);
     }
 
     #[test]
@@ -828,6 +850,20 @@ mod tests {
         assert!(error
             .to_string()
             .contains("client_session_timeout must be greater than zero"));
+    }
+
+    #[test]
+    fn web_write_defaults_off() {
+        // The Web port is unauthenticated, so write APIs stay off unless an
+        // operator opts in explicitly.
+        assert!(!MasterConf::default().web_write_enabled);
+        assert!(!toml::from_str::<MasterConf>("").unwrap().web_write_enabled);
+    }
+
+    #[test]
+    fn web_write_enabled_can_be_turned_on() {
+        let conf: MasterConf = toml::from_str("web_write_enabled = true").unwrap();
+        assert!(conf.web_write_enabled);
     }
 }
 

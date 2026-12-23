@@ -176,6 +176,8 @@ pub struct FuseConf {
     // After performing a name search, if the same name is requested again, the kernel will check the cache first.
     // If the buffer record is still valid, the cache result will be returned directly, unlike user space for requests.
     // Default 1000ms (1 second). Sub-second granularity is supported (e.g. 500 = 0.5s).
+    // A change made through another client is not pushed to this mount: it
+    // shows up only once this timeout and the userspace window have expired.
     // `entry_timeout_ms` / `--entry-timeout-ms` kept so existing TOML and mount
     // scripts do not silently fall back to the default.
     #[serde(alias = "entry_timeout_ms")]
@@ -271,6 +273,10 @@ pub struct FuseConf {
     ///
     /// Linux only; on other platforms the value is accepted but has no effect.
     pub max_readahead_kb: Option<u32>,
+
+    /// Limit Curvine SDK prefetch to the requested range after a FUSE seek.
+    /// The first contiguous read restores prefetch up to the file length.
+    pub limit_prefetch_on_seek: bool,
 
     /// The following are some time types, which are initialized only after init is called.
     #[serde(skip_serializing, skip_deserializing)]
@@ -529,7 +535,6 @@ impl FuseConf {
                 FileUtils::create_dir(&path, false)?;
             }
 
-            //let point = CString::new(path.to_string_lossy().to_string())?;
             res.push(path)
         }
 
@@ -746,8 +751,10 @@ impl Default for FuseConf {
             remember: false,
             web_port: crate::ClusterConf::DEFAULT_FUSE_WEB_PORT,
 
-            max_background: 256,
-            congestion_threshold: 192,
+            // Kernel cap on outstanding background (readahead/writeback)
+            // requests; 768 is the 75% congestion mark.
+            max_background: 1024,
+            congestion_threshold: 768,
 
             enable_meta_cache: None,
             meta_cache_timeout: None,
@@ -763,6 +770,7 @@ impl Default for FuseConf {
             state_dir: std::env::temp_dir().to_string_lossy().to_string(),
 
             max_readahead_kb: None,
+            limit_prefetch_on_seek: false,
             attr_ttl: Default::default(),
             entry_ttl: Default::default(),
             negative_ttl: Default::default(),
@@ -803,6 +811,13 @@ mod tests {
     #[test]
     fn async_delete_is_opt_in() {
         assert!(!FuseConf::default().async_delete);
+    }
+
+    #[test]
+    fn limit_prefetch_on_seek_is_opt_in() {
+        assert!(!FuseConf::default().limit_prefetch_on_seek);
+        let conf: FuseConf = toml::from_str("io_threads = 1").unwrap();
+        assert!(!conf.limit_prefetch_on_seek);
     }
 
     #[test]

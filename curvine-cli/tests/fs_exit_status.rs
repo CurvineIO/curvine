@@ -87,3 +87,69 @@ fn pre_runtime_failure_is_reported_in_display_form() {
         stderr
     );
 }
+
+#[test]
+fn rpc_commands_return_errors_through_main() {
+    let conf_dir = tempfile::tempdir().expect("create test config directory");
+    let conf_path = conf_dir.path().join("curvine.toml");
+    std::fs::write(
+        &conf_path,
+        "[client]\nrpc_retry_max_duration_ms = 1\nconn_timeout_ms = 100\nrpc_timeout_ms = 100\n\
+         [cli.log]\nlog_dir = \"stderr\"\n",
+    )
+    .expect("write test config");
+
+    let cases: &[&[&str]] = &[
+        &["fs", "free", "/data"],
+        &["fs", "blocks", "/data"],
+        &["umount", "/data"],
+        &["report"],
+        &["snapshot", "create"],
+    ];
+
+    for args in cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_curvine-cli"))
+            .env_remove("CURVINE_CONF_FILE")
+            .arg("--conf")
+            .arg(&conf_path)
+            .args(["--master-addrs", "127.0.0.1:1"])
+            .args(*args)
+            .output()
+            .expect("run curvine-cli command");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} unexpectedly succeeded");
+        assert_eq!(
+            stderr.matches("Error:").count(),
+            1,
+            "{args:?} must print Error: once, stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("❌"),
+            "{args:?} must not print ❌ prefix, stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn empty_path_errors_are_reported_once_through_main() {
+    for args in [["fs", "free", ""], ["fs", "blocks", ""]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_curvine-cli"))
+            .env_remove("CURVINE_CONF_FILE")
+            .args(args)
+            .output()
+            .expect("run curvine-cli with empty path");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} unexpectedly succeeded");
+        assert_eq!(
+            stderr.matches("Error: Path cannot be empty").count(),
+            1,
+            "{args:?} must print Error: Path cannot be empty once, stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("❌"),
+            "{args:?} must not print ❌ prefix, stderr: {stderr}"
+        );
+    }
+}

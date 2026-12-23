@@ -99,6 +99,7 @@ impl MasterHandler {
             code,
             RpcCode::FileStatus
                 | RpcCode::ListStatus
+                | RpcCode::GlobStatus
                 | RpcCode::Exists
                 | RpcCode::GetBlockLocations
                 | RpcCode::ListOptions
@@ -173,6 +174,7 @@ impl MasterHandler {
             RpcCode::OpenFile => self.retry_check_open_file(ctx),
             RpcCode::FileStatus => self.file_status(ctx),
             RpcCode::ListStatus => self.list_status(ctx),
+            RpcCode::GlobStatus => self.glob_status(ctx),
             RpcCode::Exists => self.exists(ctx),
             RpcCode::GetBlockLocations => self.get_block_locations(ctx),
             RpcCode::ListOptions => self.list_options(ctx),
@@ -211,6 +213,7 @@ impl MasterHandler {
             | RpcCode::AssignWorker
             | RpcCode::SetLock
             | RpcCode::Mount
+            | RpcCode::BindMount
             | RpcCode::UnMount
             | RpcCode::RestoreTrash
             | RpcCode::EmptyTrash
@@ -295,6 +298,7 @@ impl MasterHandler {
                 | RpcCode::ListTransfers
                 | RpcCode::ListTransferTenants
                 | RpcCode::RetryTransfer
+                | RpcCode::SubmitLoadHints
         )
     }
 
@@ -716,6 +720,24 @@ impl MasterHandler {
         fs.list_status(&path)
     }
 
+    pub fn glob_status(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: GlobStatusRequest = ctx.parse_header()?;
+        ctx.set_audit(Some(header.path.to_string()), None);
+
+        let list = if header.entries_only.unwrap_or(false) {
+            self.fs.glob_entries(&header.path)?
+        } else {
+            self.fs.glob_status(&header.path)?
+        };
+        let res = list
+            .into_iter()
+            .map(ProtoUtils::file_status_to_pb)
+            .collect();
+
+        let rep_header = ListStatusResponse { statuses: res };
+        ctx.response(rep_header)
+    }
+
     // The add block internally determines whether it is a retry request.
     pub fn add_block(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let req: AddBlockRequest = ctx.parse_header()?;
@@ -791,6 +813,7 @@ impl MasterHandler {
                 set_attr_opts,
                 release_block_id: req.release_block_id,
             },
+            self.replication_handler.as_ref(),
         )
     }
 
@@ -1408,6 +1431,20 @@ impl MasterHandler {
         ctx.response(rep_header)
     }
 
+    fn bind_mount(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let request: BindMountRequest = ctx.parse_header()?;
+        let mnt_opt = ProtoUtils::mount_options_from_pb(request.mount_options);
+        ctx.set_audit(Some(request.cv_path.to_string()), None);
+
+        self.mount_manager.bind_mount(
+            &request.cv_path,
+            request.source_mount_id,
+            request.bind_sub_path.as_deref().unwrap_or_default(),
+            &mnt_opt,
+        )?;
+        ctx.response(BindMountResponse::default())
+    }
+
     fn umount(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let request: UnMountRequest = ctx.parse_header()?;
         ctx.set_audit(Some(request.cv_path.to_string()), None);
@@ -1557,11 +1594,10 @@ impl MasterHandler {
     }
 
     fn metrics_report(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        let header: MetricsReportRequest = ctx.parse_header()?;
-
-        let metrics = ProtoUtils::metrics_report_from_pb(header.metrics);
-        Master::get_metrics()?.metrics_report(&header.instance, metrics)?;
-
+        // Client metric ingestion is disabled: per-client gauge series made the
+        // master's metric set grow with the number of clients. Accept the report
+        // so older clients keep advancing their watermarks instead of logging an
+        // error on every interval, but do not decode or register anything.
         ctx.response(MetricsReportResponse {})
     }
 
@@ -1903,6 +1939,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::Free => self.retry_check_free(ctx),
                 RpcCode::Rename => self.retry_check_rename(ctx),
                 RpcCode::ListStatus => self.list_status(ctx),
+                RpcCode::GlobStatus => self.glob_status(ctx),
                 RpcCode::ListOptions => self.list_options(ctx),
                 RpcCode::GetBlockLocations => self.get_block_locations(ctx),
                 RpcCode::GetFileBlockDetails => self.get_file_block_details(ctx),
@@ -1917,6 +1954,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::SetLock => self.set_lock(ctx),
 
                 RpcCode::Mount => self.mount(ctx),
+                RpcCode::BindMount => self.bind_mount(ctx),
                 RpcCode::UnMount => self.umount(ctx),
                 RpcCode::GetMountTable => self.get_mount_table(ctx),
                 RpcCode::GetMountInfo => self.get_mount_info(ctx),
@@ -2052,9 +2090,12 @@ impl MessageHandler for MasterHandler {
 mod tests {
     use super::*;
     use crate::master::journal::JournalSystem;
-    use curvine_model::{TrashEntry, WorkerAddress};
+    use bytes::BytesMut;
+    use curvine_metrics::Metrics;
+    use curvine_model::{MetricType, MetricValue, TrashEntry, WorkerAddress};
     use curvine_rpc::message::{Builder, WORKER_MIRROR_SEQ_ID};
     use curvine_runtime::common::Utils;
+    use std::collections::HashMap;
 
     #[test]
     fn passive_worker_rpc_gate_requires_explicit_marker_and_allowlists_codes() {
@@ -2922,6 +2963,92 @@ mod tests {
     fn test_metrics() -> &'static MasterMetrics {
         Master::init_test_metrics();
         Master::get_metrics().unwrap()
+    }
+
+    /// A handler backed by a real master service so RPC handlers can be
+    /// exercised through `RpcContext` without the network layer.
+    fn test_rpc_handler(name: &str) -> (Master, MasterHandler) {
+        use curvine_config::JournalConf;
+        use curvine_rpc::handler::HandlerService;
+
+        Master::init_test_metrics();
+        let mut conf = ClusterConf {
+            testing: true,
+            format_master: true,
+            ..Default::default()
+        };
+        conf.master.meta_dir = Utils::test_sub_dir(format!("rpc-handler/meta-{name}"));
+        conf.journal = JournalConf::with_test();
+        conf.journal.journal_dir = Utils::test_sub_dir(format!("rpc-handler/journal-{name}"));
+        let master = Master::with_conf(conf).expect("test master must build");
+        let handler = master.service().get_message_handler(None);
+        (master, handler)
+    }
+
+    #[test]
+    fn metrics_report_acknowledges_a_header_it_cannot_decode() {
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+
+        // Garbage header: the handler must not decode reports any more, so an
+        // older client keeps advancing its watermarks instead of failing every
+        // interval. The old body returned a parse error here.
+        let msg = Builder::new_rpc(RpcCode::MetricsReport as i8)
+            .header(BytesMut::from(&b"not-protobuf"[..]))
+            .build();
+        let mut ctx = RpcContext::new(&msg);
+        let response = handler
+            .metrics_report(&mut ctx)
+            .expect("a garbage report header must still be acknowledged");
+
+        let decoded: MetricsReportResponse = response
+            .parse_header()
+            .expect("the acknowledgement must decode as MetricsReportResponse");
+        assert_eq!(decoded, MetricsReportResponse {});
+    }
+
+    #[test]
+    fn metrics_report_registers_no_per_instance_series() {
+        // The registry is process-global; serialize against the tests that
+        // assert exact gauge state.
+        let _metric_serial = Master::metric_test_serial();
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+
+        let gauge = "test_handler_reported_client_gauge";
+        for instance in ["handler-report-a", "handler-report-b"] {
+            let req = MetricsReportRequest {
+                instance: instance.to_string(),
+                source: String::new(),
+                metrics: ProtoUtils::metrics_report_to_pb(vec![MetricValue {
+                    metric_type: MetricType::Gauge,
+                    name: gauge.to_string(),
+                    value: 1.0,
+                    tags: HashMap::new(),
+                }]),
+            };
+            let msg = Builder::new_rpc(RpcCode::MetricsReport as i8)
+                .proto_header(req)
+                .build();
+            let mut ctx = RpcContext::new(&msg);
+            handler
+                .metrics_report(&mut ctx)
+                .expect("a valid report must still be acknowledged");
+        }
+
+        // This is the cardinality fix itself: restoring ingestion for any
+        // instance must fail here.
+        let leaked = Metrics::registry().gather().iter().any(|family| {
+            family.get_metric().iter().any(|metric| {
+                metric.get_label().iter().any(|label| {
+                    label.get_name() == MasterMetrics::INSTANCE_LABEL
+                        && matches!(label.get_value(), "handler-report-a" | "handler-report-b")
+                })
+            })
+        });
+        assert!(!leaked, "reports must not register per-instance series");
+        assert!(
+            Metrics::get(gauge).is_none(),
+            "the reported gauge family must not be registered"
+        );
     }
 
     fn trash_entry(path: &str, delete_ms: i64) -> TrashEntry {
@@ -3888,5 +4015,86 @@ pub(crate) mod read_cache_tests {
         let worker = wm.get_worker(100).unwrap();
         assert_eq!(worker.scheduled_blocks[&c.block.id].1, 16 * M);
         assert_eq!(worker.allocatable_available(), 88 * M);
+    }
+
+    #[test]
+    fn complete_file0_wires_replication_handler_for_under_replicated_commit() {
+        use crate::master::replication::master_replication_manager::MasterReplicationManager;
+        use crate::master::{Master, MountManager};
+        use curvine_model::{BlockLocation, ClientAddress};
+        use curvine_runtime::runtime::AsyncRuntime;
+
+        let mut conf = ClusterConf::format();
+        conf.master.meta_dir = format!(
+            "{}/curvine-handler-repl-{}",
+            std::env::temp_dir().display(),
+            Utils::uuid()
+        );
+        conf.master.block_replication_enabled = true;
+        let rt = Arc::new(AsyncRuntime::single());
+        let js = JournalSystem::from_conf(&conf).unwrap();
+        let fs = MasterFilesystem::with_js(&conf, &js);
+        fs.master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        for worker_id in [100, 200, 300] {
+            let mut worker = WorkerInfo::default();
+            worker.address.worker_id = worker_id;
+            fs.add_test_worker(worker);
+        }
+
+        let path = "/handler-under-replicated.log";
+        let opts = CreateFileOptsBuilder::new()
+            .create_parent(true)
+            .replicas(3)
+            .client_name("client-1".to_string())
+            .build();
+        fs.create_with_opts(path, opts, OpenFlags::new_create())
+            .unwrap();
+        let block = fs
+            .add_block(
+                path,
+                None,
+                ClientAddress::default(),
+                vec![],
+                vec![],
+                0,
+                None,
+            )
+            .unwrap();
+
+        let manager = MasterReplicationManager::new(&fs, &conf, &rt, &fs.worker_manager).unwrap();
+        let metrics = Master::get_metrics().unwrap();
+        let mount_manager = Arc::new(MountManager::new(fs.clone()));
+        let executor = Arc::new(GroupExecutor::new("test-ctrl", 1, 16));
+        let handler = MasterHandler::new(
+            &conf,
+            fs,
+            None,
+            None,
+            mount_manager,
+            executor,
+            manager.clone(),
+            rt,
+            metrics,
+        );
+
+        let req = CompleteFileRequest {
+            path: path.to_string(),
+            inode_id: None,
+            len: 128,
+            commit_blocks: vec![ProtoUtils::commit_block_to_pb(CommitBlock {
+                block_id: block.block.id,
+                block_len: 128,
+                locations: vec![BlockLocation::with_id(100), BlockLocation::with_id(200)],
+            })],
+            client_name: "client-1".to_string(),
+            only_flush: false,
+            return_file_blocks: Some(false),
+            set_attr_opts: None,
+            release_block_id: None,
+        };
+        handler.complete_file0(req, false).unwrap();
+
+        assert!(manager.has_pending_repair(block.block.id));
     }
 }

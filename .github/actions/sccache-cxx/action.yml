@@ -1,0 +1,89 @@
+# Compile cache for the C/C++ that build scripts compile. librocksdb-sys is the
+# expensive one (~9 minutes of g++ per job): cargo re-runs its build script
+# whenever the restored output does not match, and no Rust-side cache helps
+# because the time is spent inside the build script, not in a cargo unit.
+# sccache wraps the compiler and keys each object on the preprocessed source, so
+# a warm cache turns that into seconds.
+#
+# Only CC/CXX go through sccache. RUSTC_WRAPPER is deliberately NOT set: it is
+# part of cargo's fingerprint, so wrapping rustc would invalidate the target/
+# that rust-cache restores and force a rebuild of every crate.
+#
+# This action only restores. The one job that should persist the store does it
+# with actions/cache/save after its compile, using the $SCCACHE_CACHE_KEY this
+# action exports, so a run has a single writer and PRs do not write
+# PR-scoped entries (the same policy as the save-if on rust-cache).
+name: sccache for C/C++
+description: Install sccache, restore its object cache, and route CC/CXX through it.
+
+runs:
+  using: composite
+  steps:
+    # Downloaded rather than installed from a package or a third-party action:
+    # the image is Rocky 9 (ccache lives in EPEL, sccache does not) and the
+    # binary is a static musl build. Version and checksum are pinned here.
+    - name: Install sccache
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        version=0.20.1
+        asset="sccache-v${version}-x86_64-unknown-linux-musl.tar.gz"
+        curl -fsSL --retry 3 --retry-all-errors -o "/tmp/${asset}" \
+          "https://github.com/mozilla/sccache/releases/download/v${version}/${asset}"
+        echo "c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9  /tmp/${asset}" \
+          | sha256sum -c -
+        tar -xzf "/tmp/${asset}" -C /tmp
+        install -m 0755 "/tmp/sccache-v${version}-x86_64-unknown-linux-musl/sccache" /usr/local/bin/sccache
+        sccache --version
+
+        # The key follows Cargo.lock and the compiler, not just the lockfile:
+        # the `rocky9` tag is mutable, and a rebuilt image with a different
+        # toolchain must get a fresh entry. `actions/cache` skips saving on an
+        # exact-key hit, so a stale compiler identity would recompile RocksDB on
+        # every run forever. The sccache version is part of the identity too,
+        # since its object format is not guaranteed across releases.
+        compiler_id="$(
+          { sha256sum "$(command -v gcc)" "$(command -v g++)"; sccache --version; } \
+            | sha256sum | cut -c1-12
+        )"
+        {
+          echo "SCCACHE_CACHE_KEY=sccache-cxx-${RUNNER_OS}-$(sha256sum Cargo.lock | cut -c1-16)-${compiler_id}"
+          echo "SCCACHE_DIR=$HOME/.cache/sccache"
+          echo "SCCACHE_CACHE_SIZE=2G"
+        } >> "$GITHUB_ENV"
+        mkdir -p "$HOME/.cache/sccache"
+
+    # Objects are content-addressed, so restoring an older entry only costs
+    # misses, never wrong results; `restore-keys` therefore falls back to any
+    # previous compiler/lock regardless of the exact key.
+    - name: Restore C/C++ object cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/sccache
+        key: ${{ env.SCCACHE_CACHE_KEY }}
+        restore-keys: |
+          sccache-cxx-${{ runner.os }}-
+
+    - name: Route CC and CXX through sccache
+      shell: bash
+      run: |
+        set -euo pipefail
+        # `build/static-link-wrapper.sh` is cargo's linker here, and it does
+        # `exec "${CC:-cc}"`, so CC/CXX must each be a single executable path --
+        # the usual `CC="sccache gcc"` form makes every link fail with 127.
+        # These shims keep that contract and still send compiles through sccache.
+        mkdir -p /usr/local/lib/sccache-shims
+        cc=$(command -v gcc)
+        cxx=$(command -v g++)
+        for pair in "gcc:${cc}" "g++:${cxx}"; do
+          name=${pair%%:*}
+          compiler=${pair#*:}
+          printf '#!/bin/sh\nexec /usr/local/bin/sccache %s "$@"\n' "$compiler" \
+            > "/usr/local/lib/sccache-shims/${name}"
+          chmod 0755 "/usr/local/lib/sccache-shims/${name}"
+        done
+        {
+          echo "CC=/usr/local/lib/sccache-shims/gcc"
+          echo "CXX=/usr/local/lib/sccache-shims/g++"
+        } >> "$GITHUB_ENV"

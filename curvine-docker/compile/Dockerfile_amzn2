@@ -5,11 +5,17 @@ FROM amazonlinux:2
 ARG REPO_URL=https://github.com/curvineio/curvine
 LABEL org.opencontainers.image.source="${REPO_URL}"
 
-# 1. Install the basic toolchain and dependencies
+# 1. Install the basic toolchain and dependencies.
+# gcc/gcc-c++ (7.3 on Amazon Linux 2) are only the bootstrap compiler for the
+# GCC 11 toolchain built in section 1.1; every later step uses /opt/gcc-11.
 RUN yum install -y \
     gcc \
     gcc-c++ \
     make \
+    diffutils \
+    gzip \
+    bzip2 \
+    xz \
     fuse3 \
     fuse3-devel \
     clang \
@@ -35,6 +41,41 @@ RUN yum install -y \
     tar \
     fio \
     && yum clean all
+
+# 1.1. Build GCC 11 from source.
+# Amazon Linux 2 ships GCC 7.3 and amzn2-core stops at gcc10, while the Rust and
+# native builds need GCC >= 11 (C++17/20). The CentOS 7 devtoolset-11 packages
+# used by Dockerfile_centos7 have no aarch64 build, so the toolchain is compiled
+# here for both architectures. It is built against AL2's glibc 2.26, so the glibc
+# baseline of the artifacts produced with it does not change.
+# GCC_DIST_URL can be overridden to the canonical https://ftp.gnu.org/gnu/gcc.
+ARG GCC_VERSION=11.5.0
+ARG GCC_SHA256=a6e21868ead545cf87f0c01f84276e4b5281d672098591c1c896241f09363478
+ARG GCC_DIST_URL=https://mirrors.aliyun.com/gnu/gcc
+RUN cd /tmp && \
+    curl -fsSL -o gcc.tar.xz \
+        "${GCC_DIST_URL}/gcc-${GCC_VERSION}/gcc-${GCC_VERSION}.tar.xz" && \
+    echo "${GCC_SHA256}  gcc.tar.xz" | sha256sum -c - && \
+    tar -xf gcc.tar.xz && \
+    cd gcc-${GCC_VERSION} && \
+    ./contrib/download_prerequisites && \
+    mkdir build && cd build && \
+    ../configure \
+        --prefix=/opt/gcc-11 \
+        --disable-bootstrap \
+        --disable-multilib \
+        --enable-languages=c,c++ \
+        --with-system-zlib && \
+    make -j"$(nproc)" && \
+    make install-strip && \
+    ln -sf gcc /opt/gcc-11/bin/cc && \
+    cd /tmp && rm -rf gcc-${GCC_VERSION} gcc.tar.xz && \
+    rm -rf /var/cache/yum/* && \
+    echo "✓ GCC ${GCC_VERSION} installed successfully for $(uname -m)"
+ENV PATH="/opt/gcc-11/bin:${PATH}"
+ENV CC=/opt/gcc-11/bin/gcc
+ENV CXX=/opt/gcc-11/bin/g++
+ENV LD_LIBRARY_PATH="/opt/gcc-11/lib64:/opt/gcc-11/lib"
 
 # 1.2. Install FoundationDB client library (x86_64)
 # Required to link libfdb_c when building curvine-mds/curvine-server
@@ -88,6 +129,35 @@ RUN mkdir -p /app/protoc && cd /app/protoc && \
     rm -f *.zip
 ENV PATH="/app/protoc/bin:${PATH}"
 
+# 3.1. Install a pinned upstream CMake for every distro and architecture.
+# Distro CMake is unusable on el7/amzn2 (2.8, a modern one is only packaged as
+# cmake3) and differs on every other release, so native dependencies (SPDK,
+# RocksDB, ...) would otherwise be built with a different CMake per image. The
+# official binaries are static apart from glibc (>= 2.17), so the same tarball
+# runs on all base images on both architectures.
+ARG CMAKE_VERSION=3.31.6
+RUN ARCH=$(uname -m) && \
+    case "${ARCH}" in \
+        x86_64) \
+            CMAKE_ARCH="x86_64" && \
+            CMAKE_SHA256="5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf" ;; \
+        aarch64) \
+            CMAKE_ARCH="aarch64" && \
+            CMAKE_SHA256="b4cc788d63112b2749b40627e719eb5d3b8ed8f00c36d77189f4019cfe64bc9e" ;; \
+        *) echo "Unsupported architecture: ${ARCH}" && exit 1 ;; \
+    esac && \
+    echo "Installing CMake ${CMAKE_VERSION} for ${ARCH}..." && \
+    curl -fsSL -o /tmp/cmake.tar.gz \
+        "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-${CMAKE_ARCH}.tar.gz" && \
+    echo "${CMAKE_SHA256}  /tmp/cmake.tar.gz" | sha256sum -c - && \
+    mkdir -p /opt/cmake && \
+    tar -xzf /tmp/cmake.tar.gz -C /opt/cmake --strip-components=1 && \
+    rm -f /tmp/cmake.tar.gz && \
+    rm -rf /opt/cmake/doc /opt/cmake/man /opt/cmake/bin/cmake-gui \
+        /opt/cmake/share/applications/cmake-gui.desktop && \
+    echo "✓ CMake ${CMAKE_VERSION} installed successfully for ${ARCH}"
+ENV PATH="/opt/cmake/bin:${PATH}"
+
 # 4. Install Maven
 RUN cd /app && \
     MAVEN_VERSION=3.9.16 && \
@@ -127,7 +197,7 @@ RUN cd /opt && \
     rm -f ${JINDOSDK_FILE} && \
     echo "✓ JindoSDK ${JINDOSDK_VERSION} installed successfully for ${ARCH}"
 ENV JINDOSDK_HOME=/opt/jindosdk
-ENV LD_LIBRARY_PATH="${JINDOSDK_HOME}/lib"
+ENV LD_LIBRARY_PATH="/opt/gcc-11/lib64:/opt/gcc-11/lib:${JINDOSDK_HOME}/lib"
 
 # 5. Replace the configuration
 RUN mkdir -p /app/maven/conf
@@ -151,6 +221,15 @@ RUN rm -rf \
 
 
 WORKDIR /workspace
+
+# Compile images must provide GCC >= 11 (native dependencies need C++17/20) and
+# the pinned CMake, so fail the build early if a base image drifts. Every check
+# runs inside `test "$(...)"`: /bin/sh has no pipefail, so a bare
+# `g++ --version | head -n1` would report head's status and could never fail.
+RUN gcc --version | head -n1 && \
+    test "$(gcc -dumpversion | cut -d. -f1)" -ge 11 && \
+    test "$(g++ -dumpversion | cut -d. -f1)" -ge 11 && \
+    test "$(cmake --version | head -n1)" = "cmake version ${CMAKE_VERSION}"
 
 # Verify installation and show architecture
 RUN echo "Architecture: $(uname -m)" && \

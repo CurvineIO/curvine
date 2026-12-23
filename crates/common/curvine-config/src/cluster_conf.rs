@@ -90,6 +90,8 @@ impl ClusterConf {
     pub const DEFAULT_MASTER_WEB_PORT: u16 = 9001;
     pub const DEFAULT_WORKER_WEB_PORT: u16 = 9002;
     pub const DEFAULT_FUSE_WEB_PORT: u16 = 9003;
+    // Not 9003: a single host often runs FUSE and the S3 gateway side by side.
+    pub const DEFAULT_S3_GATEWAY_WEB_PORT: u16 = 9005;
 
     pub const ENV_MASTER_HOSTNAME: &'static str = "CURVINE_MASTER_HOSTNAME";
     pub const ENV_MDS_HOSTNAME: &'static str = "CURVINE_MDS_HOSTNAME";
@@ -446,7 +448,17 @@ pub struct S3GatewayConf {
     pub put_temp_dir: String,
     pub put_memory_buffer_threshold: usize,
     pub put_max_memory_buffer: usize,
+    /// Configured gateway access key.
+    ///
+    /// Never serialized: `ClusterConf` is returned by the master Web API
+    /// (`GET /api/config`) and logged at startup through `to_pretty_toml`, so
+    /// echoing it would publish an operator's static credential. Reading the
+    /// key pair from the configuration file is unaffected.
+    #[serde(skip_serializing)]
     pub access_key: Option<String>,
+    /// Configured gateway secret key. Never serialized, for the same reason as
+    /// [`Self::access_key`].
+    #[serde(skip_serializing)]
     pub secret_key: Option<String>,
     pub enable_distributed_auth: bool,
     pub credentials_path: Option<String>,
@@ -455,6 +467,27 @@ pub struct S3GatewayConf {
     pub web_port: u16,
     pub signed_chunk_spool_dir: String,
     pub signed_chunk_spool_max_bytes: u64,
+    /// Dedicated logging section for the standalone `curvine-s3-gateway`
+    /// process.
+    ///
+    /// `None` (the default) keeps the historical behavior: the gateway reads
+    /// `[master.log]`. A Gateway-only configuration file may set
+    /// `[s3_gateway.log]` instead, and a Gateway sharing its file with a master
+    /// can then give the two processes independent destinations and rotation.
+    /// This never changes master or worker logging; see
+    /// [`S3GatewayConf::log_conf`] for the resolution rule.
+    pub log: Option<LogConf>,
+}
+
+impl S3GatewayConf {
+    /// Logging configuration used by the standalone gateway process.
+    ///
+    /// `[s3_gateway.log]` wins when present; otherwise `master_log` (the
+    /// `[master.log]` section) is returned, so existing deployment files keep
+    /// their current logging without edits.
+    pub fn log_conf<'a>(&'a self, master_log: &'a LogConf) -> &'a LogConf {
+        self.log.as_ref().unwrap_or(master_log)
+    }
 }
 
 impl Default for S3GatewayConf {
@@ -471,9 +504,10 @@ impl Default for S3GatewayConf {
             credentials_path: None,
             cache_refresh_interval_secs: 30,
             get_chunk_size_mb: 1.0,
-            web_port: 9003,
+            web_port: ClusterConf::DEFAULT_S3_GATEWAY_WEB_PORT,
             signed_chunk_spool_dir: "/tmp/curvine-signed-spool".to_string(),
             signed_chunk_spool_max_bytes: 10 << 30,
+            log: None,
         }
     }
 }
@@ -483,6 +517,30 @@ mod tests {
     use super::ClusterConf;
     use crate::{RaftPeer, TransferMode};
     use curvine_runtime::common::Utils;
+
+    // Components that can share a host must not default to the same web port;
+    // the S3 gateway and FUSE both used 9003 before (#2876).
+    #[test]
+    fn default_web_ports_are_distinct() {
+        let conf = ClusterConf::default();
+        let ports = [
+            ("master", conf.master.web_port),
+            ("worker", conf.worker.web_port),
+            ("fuse", conf.fuse.web_port),
+            ("mds", conf.mds.web_port),
+            ("transfer", conf.transfer.web_port),
+            ("s3_gateway", conf.s3_gateway.web_port),
+        ];
+        for (i, (a, pa)) in ports.iter().enumerate() {
+            for (b, pb) in &ports[i + 1..] {
+                assert_ne!(pa, pb, "{a} and {b} both default to web port {pa}");
+            }
+        }
+        assert_eq!(
+            conf.s3_gateway.web_port,
+            ClusterConf::DEFAULT_S3_GATEWAY_WEB_PORT
+        );
+    }
 
     struct EnvVarsGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
@@ -802,6 +860,38 @@ mod tests {
         );
     }
 
+    // One replay cycle issues one raft-log point read and holds one batch per
+    // unit of the window, so an oversized value is a load error rather than a
+    // master that reads and buffers that many entries per cycle.
+    #[test]
+    fn oversized_ufs_replay_window_is_rejected() {
+        let path = std::env::temp_dir().join(format!(
+            "curvine-oversized-replay-window-conf-{}-{}.toml",
+            std::process::id(),
+            Utils::rand_str(6)
+        ));
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+                [journal]
+                ufs_replay_window = {}
+            "#,
+                super::JournalConf::MAX_UFS_REPLAY_WINDOW + 1
+            ),
+        )
+        .unwrap();
+        let err = ClusterConf::from(path.to_str().unwrap())
+            .expect_err("an oversized ufs_replay_window must be rejected")
+            .to_string();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            err.contains("journal.ufs_replay_window must be at most"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[test]
     fn transfer_init_skips_unused_master_validation() {
         let path = std::env::temp_dir().join(format!(
@@ -942,5 +1032,130 @@ mod tests {
         assert_eq!(conf.transfer.mode, Some(TransferMode::Embedded));
         assert_eq!(conf.transfer.log.file_name, "transfer.log");
         assert_eq!(conf.log.file_name, "curvine.log");
+    }
+
+    fn load_toml(text: &str) -> ClusterConf {
+        let path = std::env::temp_dir().join(format!(
+            "curvine-s3-gateway-log-{}-{}.toml",
+            std::process::id(),
+            Utils::rand_str(6)
+        ));
+        std::fs::write(&path, text).unwrap();
+        let conf = ClusterConf::from(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        conf
+    }
+
+    // Existing Gateway-only files only carry `[master.log]`; an absent
+    // `[s3_gateway.log]` must resolve to that section unchanged.
+    #[test]
+    fn s3_gateway_log_falls_back_to_master_log() {
+        let conf = load_toml(
+            r#"
+                [master.log]
+                level = "warn"
+                log_dir = "/var/log/curvine"
+                file_name = "master.log"
+                max_file_size_mb = 250
+                time_rotation = "daily"
+            "#,
+        );
+
+        assert!(conf.s3_gateway.log.is_none());
+        assert_eq!(conf.s3_gateway.log_conf(&conf.master.log), &conf.master.log);
+        assert_eq!(conf.master.log.file_name, "master.log");
+    }
+
+    // A dedicated section lets a gateway sharing its file with a master use
+    // its own destination, level and rotation, and leaves master logging alone.
+    #[test]
+    fn s3_gateway_log_section_overrides_master_log() {
+        let conf = load_toml(
+            r#"
+                [master.log]
+                level = "warn"
+                log_dir = "/var/log/curvine"
+                file_name = "master.log"
+
+                [s3_gateway.log]
+                level = "debug"
+                log_dir = "/var/log/gateway"
+                file_name = "s3-gateway.log"
+                max_file_size_mb = 32
+                time_rotation = "hourly"
+            "#,
+        );
+
+        let gateway_log = conf.s3_gateway.log_conf(&conf.master.log);
+        assert_eq!(gateway_log.level, "debug");
+        assert_eq!(gateway_log.log_dir, "/var/log/gateway");
+        assert_eq!(gateway_log.file_name, "s3-gateway.log");
+        assert_eq!(gateway_log.max_file_size_mb, 32);
+        assert_eq!(gateway_log.time_rotation, "hourly");
+
+        assert_eq!(conf.master.log.level, "warn");
+        assert_eq!(conf.master.log.log_dir, "/var/log/curvine");
+        assert_eq!(conf.master.log.file_name, "master.log");
+        assert_eq!(conf.master.log.max_file_size_mb, 100);
+        assert_eq!(conf.master.log.time_rotation, "");
+    }
+
+    // Keys omitted from a present `[s3_gateway.log]` take the `LogConf`
+    // defaults rather than leaking values from `[master.log]`.
+    #[test]
+    fn s3_gateway_log_uses_log_conf_defaults_for_omitted_keys() {
+        let conf = load_toml(
+            r#"
+                [master.log]
+                level = "warn"
+                log_dir = "/var/log/curvine"
+                file_name = "master.log"
+
+                [s3_gateway.log]
+                log_dir = "stdout"
+            "#,
+        );
+
+        let gateway_log = conf.s3_gateway.log_conf(&conf.master.log);
+        assert_eq!(gateway_log.log_dir, "stdout");
+        assert_eq!(gateway_log.level, "INFO");
+        assert_eq!(gateway_log.file_name, "");
+    }
+
+    // The configured gateway key pair is read from the file but must never be
+    // echoed by a serializer: `to_pretty_toml` is logged at startup and the
+    // master's `GET /api/config` serializes the same struct. Non-secret
+    // neighbours stay visible. Placeholder values carry spaces so the
+    // repository's credential scanner does not read this test as a leak.
+    #[test]
+    fn s3_gateway_credentials_are_not_serialized() {
+        let access = "test access key";
+        let secret = "test secret key";
+        let conf = load_toml(&format!(
+            r#"
+                [s3_gateway]
+                access_key = "{access}"
+                secret_key = "{secret}"
+                credentials_path = "/etc/curvine/s3-credentials"
+            "#
+        ));
+
+        // Deserialization still carries the pair the gateway needs.
+        assert_eq!(conf.s3_gateway.access_key.as_deref(), Some(access));
+        assert_eq!(conf.s3_gateway.secret_key.as_deref(), Some(secret));
+
+        let toml = conf.to_pretty_toml().unwrap();
+        assert!(!toml.contains(access), "{toml}");
+        assert!(!toml.contains(secret), "{toml}");
+        assert!(!toml.contains("access_key"), "{toml}");
+        assert!(!toml.contains("secret_key"), "{toml}");
+        assert!(toml.contains("credentials_path"), "{toml}");
+
+        let json = serde_json::to_string(&conf).unwrap();
+        assert!(!json.contains(access), "{json}");
+        assert!(!json.contains(secret), "{json}");
+        assert!(!json.contains("access_key"), "{json}");
+        assert!(!json.contains("secret_key"), "{json}");
+        assert!(json.contains("credentials_path"), "{json}");
     }
 }

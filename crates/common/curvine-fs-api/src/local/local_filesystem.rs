@@ -33,6 +33,15 @@ impl LocalFilesystem {
     pub fn new(chunk_size: usize) -> Self {
         Self { chunk_size }
     }
+
+    // Object stores have no directories, so a UFS path may name a file whose
+    // parent does not exist yet. Create it, as the OpenDAL fs backend did.
+    fn create_parent(path: &Path) -> FsResult<()> {
+        if let Some(parent) = std::path::Path::new(path.path()).parent() {
+            fs::create_dir_all(parent)?;
+        }
+        Ok(())
+    }
 }
 
 impl FileSystem<LocalWriter, LocalReader> for LocalFilesystem {
@@ -54,6 +63,7 @@ impl FileSystem<LocalWriter, LocalReader> for LocalFilesystem {
     }
 
     async fn create(&self, path: &Path, overwrite: bool) -> FsResult<LocalWriter> {
+        Self::create_parent(path)?;
         LocalWriter::open_write(path, overwrite, self.chunk_size)
     }
 
@@ -70,6 +80,7 @@ impl FileSystem<LocalWriter, LocalReader> for LocalFilesystem {
     }
 
     async fn rename(&self, src: &Path, dst: &Path) -> FsResult<bool> {
+        Self::create_parent(dst)?;
         fs::rename(src.path(), dst.path())?;
         Ok(true)
     }
@@ -157,5 +168,59 @@ impl FileSystem<LocalWriter, LocalReader> for LocalFilesystem {
         };
 
         Ok(ListStream::new(stream))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LocalFilesystem;
+    use crate::{FileSystem, Path};
+    use curvine_runtime::common::Utils;
+    use futures::executor::block_on;
+    use std::fs;
+
+    fn base(name: &str) -> String {
+        Utils::test_sub_dir(format!("local-ufs-{}-{}", name, Utils::rand_id()))
+    }
+
+    fn ufs_path(path: &str) -> Path {
+        Path::from_str(format!("file://{}", path)).unwrap()
+    }
+
+    #[test]
+    fn create_makes_missing_parent_dirs() {
+        let dir = base("create");
+        let file = format!("{}/a/b/obj.txt", dir);
+        let fs = LocalFilesystem::new(1024);
+
+        let writer = block_on(fs.create(&ufs_path(&file), true)).unwrap();
+        drop(writer);
+
+        assert!(fs::metadata(&file).unwrap().is_file());
+    }
+
+    #[test]
+    fn create_without_overwrite_still_refuses_an_existing_file() {
+        let dir = base("no-overwrite");
+        let file = format!("{}/obj.txt", dir);
+        fs::write(&file, b"keep").unwrap();
+        let fs = LocalFilesystem::new(1024);
+
+        assert!(block_on(fs.create(&ufs_path(&file), false)).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn rename_makes_missing_destination_parent_dirs() {
+        let dir = base("rename");
+        let src = format!("{}/src.txt", dir);
+        let dst = format!("{}/x/y/dst.txt", dir);
+        fs::write(&src, b"data").unwrap();
+        let fs = LocalFilesystem::new(1024);
+
+        assert!(block_on(fs.rename(&ufs_path(&src), &ufs_path(&dst))).unwrap());
+
+        assert_eq!(fs::read(&dst).unwrap(), b"data");
+        assert!(fs::metadata(&src).is_err());
     }
 }

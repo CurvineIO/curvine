@@ -224,7 +224,6 @@ fn filesystem(masters: &[&Master]) -> CurvineFileSystem {
     let mut conf = ClusterConf::default();
     let client = &mut conf.client;
     client.hostname = "127.0.0.1".into();
-    client.metric_report_enable = false;
     // Keep the mock call sequence scoped to the handshake and statfs request.
     client.heartbeat_interval_ms = 0;
     client.master_addrs = masters.iter().map(|m| m.addr.clone()).collect();
@@ -242,7 +241,7 @@ fn filesystem(masters: &[&Master]) -> CurvineFileSystem {
 #[test]
 fn capacity_rpc_uses_one_lazy_handshake_and_no_full_info_refresh() {
     assert_eq!(RpcCode::ClientHeartbeat as i8, 59);
-    assert_eq!(RpcCode::GetFilesystemCapacity as i8, 64);
+    assert_eq!(RpcCode::GetFilesystemCapacity as i8, 69);
     let master = Master::start(Reply::capacity(CAPACITY), Some((400, 250)));
     let fs = filesystem(&[&master]);
     let client = fs.fs_client();

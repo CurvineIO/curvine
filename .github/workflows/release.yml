@@ -9,6 +9,10 @@ name: Release
 #
 # Each sub-pipeline remains runnable standalone via its own workflow_dispatch
 # for rescue/rerun scenarios.
+#
+# The tag is the release anchor: `prepare` (and every job that gates on the
+# version) aligns the checked-out tree to the tag version before building, so a
+# tag whose committed [workspace.package].version lags behind still releases.
 
 on:
   push:
@@ -84,6 +88,25 @@ jobs:
         with:
           ref: ${{ steps.meta.outputs.tag }}
 
+      # The tag is the release anchor: build.sh injects BUILD_VERSION into the
+      # Java pom and the Cargo workspace, so a stale hand-maintained version
+      # must not block a tag release. Align the checked-out tree to the tag and
+      # keep the consistency gate below as the verification that it landed.
+      - name: Align workspace version to release tag
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.build_version }}
+        run: |
+          set -euo pipefail
+          if [ ! -f build/bump-release-version.sh ]; then
+            echo "::warning::build/bump-release-version.sh is missing on this tag; only the version gate will run"
+            exit 0
+          fi
+          CURRENT="$(bash -c 'source build/version.sh; get_workspace_version Cargo.toml')"
+          if [ "$CURRENT" != "$RELEASE_VERSION" ]; then
+            echo "::warning::tag version ${RELEASE_VERSION} differs from the committed [workspace.package].version ${CURRENT}; releasing ${RELEASE_VERSION}"
+          fi
+          bash build/bump-release-version.sh "${RELEASE_VERSION}"
+
       - name: Validate release tag vs Cargo version
         run: |
           bash build/validate-release-version.sh "${{ steps.meta.outputs.tag }}"
@@ -102,6 +125,20 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.tag }}
+
+      # Same tag-is-the-anchor alignment as the prepare job: each job checks out
+      # the tag independently, and `make dist` only patches the workspace
+      # version when the Python SDK is built.
+      - name: Align workspace version to release tag
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.build_version }}
+        run: |
+          set -euo pipefail
+          if [ -f build/bump-release-version.sh ]; then
+            bash build/bump-release-version.sh "${RELEASE_VERSION}"
+          else
+            echo "::warning::build/bump-release-version.sh is missing on this tag; skipping alignment"
+          fi
 
       # hdfs-sys (opendal-hdfs) uses java-locator which shells out to `which`
       - name: Ensure which is available for hdfs-sys build
@@ -160,8 +197,16 @@ jobs:
         with:
           path: artifacts
 
+      # Consumers that cannot read the release API digest still need an
+      # expected SHA-256; publish one next to the tarball.
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd artifacts/curvine-rocky9-x86_64
+          sha256sum curvine-*.tar.gz > SHA256SUMS
+
       - name: Create Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           # Explicit tag: on a manual dispatch from main, this job's event ref
           # is the branch, not the requested release tag.
@@ -187,6 +232,12 @@ jobs:
   runtime-image:
     name: Runtime image
     needs: prepare
+    # Reusable workflows cannot elevate caller permissions: each nested job's
+    # `permissions:` must be granted by this caller job, so packages: write is
+    # declared here explicitly (the workflow-level default is only read).
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/build-runtime-image.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
@@ -197,6 +248,9 @@ jobs:
   csi-image:
     name: CSI image
     needs: prepare
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/build-csi-image.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
@@ -208,6 +262,11 @@ jobs:
   java-sdk:
     name: Java SDK
     needs: [prepare, create-release]
+    # The nested `publish` job requests contents: write to upload the JARs to
+    # the GitHub Release, so it must be granted here.
+    permissions:
+      contents: write
+      packages: read
     uses: ./.github/workflows/build-java-sdk.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}
@@ -252,6 +311,8 @@ jobs:
 
           echo "${assets}" | grep -q '^curvine-.*\.tar\.gz$' \
             || { echo "::error::binary tarball missing from release ${TAG}"; exit 1; }
+          echo "${assets}" | grep -q '^SHA256SUMS$' \
+            || { echo "::error::SHA256SUMS missing from release ${TAG}"; exit 1; }
           echo "${assets}" | grep -q '^curvine-hadoop-.*\.jar$' \
             || { echo "::error::curvine-hadoop JAR missing from release ${TAG}"; exit 1; }
           echo "${assets}" | grep -q '^curvine-hadoop-.*-client\.jar$' \
@@ -263,6 +324,11 @@ jobs:
   helm-dispatch:
     name: Helm release dispatch
     needs: [prepare, verify]
+    # trigger-helm-release.yml needs contents/actions/packages: read.
+    permissions:
+      contents: read
+      actions: read
+      packages: read
     uses: ./.github/workflows/trigger-helm-release.yml
     with:
       tag: ${{ needs.prepare.outputs.tag }}

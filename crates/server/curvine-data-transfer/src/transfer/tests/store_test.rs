@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{MemoryTransferStore, TransferStore};
+use super::{
+    MemoryTransferStore, TransferPlanBatch, TransferStore, TransferTaskOutcome,
+    TransferTaskStateUpdate,
+};
 use curvine_model::{
     TransferCommand, TransferJobRecord, TransferKind, TransferListFilter, TransferProgress,
     TransferState, TransferTaskRecord, TransferTaskState,
@@ -101,7 +104,7 @@ pub(super) fn assert_records(
     assert_eq!(pending, std::slice::from_ref(task));
 }
 
-fn job_with_paths(
+pub(super) fn job_with_paths(
     kind: TransferKind,
     job_id: &str,
     request_id: &str,
@@ -191,6 +194,87 @@ fn assert_path_filter(store: &dyn TransferStore) {
     assert!(list(Some("part_0001")).is_empty());
 }
 
+/// The exclusion hides the jobs Curvine starts on its own and keeps everything
+/// else, also when combined with the explicit submitter filter and a page limit.
+pub(crate) fn assert_excluded_submitters(store: &dyn TransferStore) {
+    let user = job_with_paths(
+        TransferKind::Load,
+        "job-user",
+        "request-user",
+        "s3://bucket/data/user",
+        "/cv/data/user",
+    );
+    let mut internal = job_with_paths(
+        TransferKind::Export,
+        "job-internal",
+        "request-internal",
+        "/cv/data/internal",
+        "s3://bucket/data/internal",
+    );
+    internal.submitter = curvine_model::INTERNAL_SUBMITTERS[0].to_string();
+    store.create_or_get_by_request_id(user).unwrap();
+    store.create_or_get_by_request_id(internal).unwrap();
+
+    let ids = |filter: TransferListFilter| -> Vec<String> {
+        store
+            .list_transfers(filter)
+            .unwrap()
+            .into_iter()
+            .map(|job| job.job_id)
+            .collect()
+    };
+    let excluded = || {
+        curvine_model::INTERNAL_SUBMITTERS
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let mut all = ids(TransferListFilter {
+        limit: 10,
+        ..Default::default()
+    });
+    all.sort();
+    assert_eq!(
+        all,
+        vec!["job-internal".to_string(), "job-user".to_string()]
+    );
+
+    assert_eq!(
+        ids(TransferListFilter {
+            excluded_submitters: excluded(),
+            limit: 10,
+            ..Default::default()
+        }),
+        vec!["job-user".to_string()]
+    );
+
+    // The exclusion is ANDed with an explicit submitter, so asking for the
+    // internal submitter and excluding it is empty rather than contradictory.
+    assert!(ids(TransferListFilter {
+        submitter: Some(curvine_model::INTERNAL_SUBMITTERS[0].to_string()),
+        excluded_submitters: excluded(),
+        limit: 10,
+        ..Default::default()
+    })
+    .is_empty());
+
+    // A page still fills with the filtered rows.
+    assert_eq!(
+        ids(TransferListFilter {
+            excluded_submitters: excluded(),
+            limit: 1,
+            ..Default::default()
+        }),
+        vec!["job-user".to_string()]
+    );
+}
+
+#[test]
+fn memory_list_excludes_internal_submitters() {
+    assert_excluded_submitters(&MemoryTransferStore::new());
+}
+
 #[test]
 fn memory_list_filters_by_path_substring() {
     assert_path_filter(&MemoryTransferStore::new());
@@ -271,6 +355,248 @@ fn legacy_record_json_defaults_new_fields_and_rejects_unknown_kinds() {
     }
 }
 
+#[test]
+fn failed_scan_query_filters_by_watermark() {
+    let job = job(TransferKind::Load);
+    let store = MemoryTransferStore::new();
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let mut old = task(&job);
+    old.task_id = "old".into();
+    old.state = TransferTaskState::Failed;
+    old.updated_at = 10;
+    let mut new = task(&job);
+    new.task_id = "new".into();
+    new.state = TransferTaskState::Failed;
+    new.updated_at = 20;
+    let mut completed = task(&job);
+    completed.task_id = "completed".into();
+    completed.state = TransferTaskState::Completed;
+    completed.updated_at = 30;
+    store.insert_tasks(vec![old, new, completed]).unwrap();
+
+    let scan = store
+        .list_failed_tasks_updated_after(&job.job_id, job.run_id, 10, 10)
+        .unwrap();
+    assert_eq!(scan.tasks.len(), 1);
+    assert_eq!(scan.tasks[0].task_id, "new");
+    assert_eq!(scan.through_ms, 20);
+}
+
+#[test]
+fn bulk_requeue_scan_resumes_from_cursor() {
+    let mut job = job(TransferKind::Load);
+    job.state = TransferState::Running;
+    job.owner = "owner".into();
+    job.lease_epoch = 1;
+    job.lease_expire_at = 10_000;
+    let store = MemoryTransferStore::new();
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let mut skipped = task(&job);
+    skipped.task_id = "task-a".into();
+    skipped.state = TransferTaskState::Failed;
+    let mut retryable = task(&job);
+    retryable.task_id = "task-b".into();
+    retryable.state = TransferTaskState::Failed;
+    retryable.progress.loaded_size = 5;
+    let mut tail = task(&job);
+    tail.task_id = "task-c".into();
+    tail.state = TransferTaskState::Failed;
+    store.insert_tasks(vec![skipped, retryable, tail]).unwrap();
+
+    let page = store
+        .requeue_failed_tasks_with_progress(&job.job_id, job.run_id, "owner", 1, 1, 100, "", 2)
+        .unwrap();
+    assert_eq!(page.requeued, 1);
+    assert_eq!(page.resume_after.as_deref(), Some("task-b"));
+
+    let page = store
+        .requeue_failed_tasks_with_progress(
+            &job.job_id,
+            job.run_id,
+            "owner",
+            1,
+            1,
+            100,
+            page.resume_after.as_deref().unwrap(),
+            2,
+        )
+        .unwrap();
+    assert_eq!(page.requeued, 0);
+    assert_eq!(page.resume_after, None, "the second chunk is exhausted");
+
+    let pending = store
+        .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 10)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].task_id, "task-b");
+}
+
+#[test]
+fn requeueing_failed_task_increments_retry_count() {
+    let mut job = job(TransferKind::Load);
+    job.state = TransferState::Running;
+    job.owner = "owner".into();
+    job.lease_epoch = 1;
+    job.lease_expire_at = 10_000;
+    let store = MemoryTransferStore::new();
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let mut task = task(&job);
+    task.state = TransferTaskState::Failed;
+    task.progress.loaded_size = 1;
+    store.insert_tasks(vec![task]).unwrap();
+
+    assert!(store
+        .update_task_state(TransferTaskStateUpdate {
+            job_id: job.job_id.clone(),
+            run_id: job.run_id,
+            owner: job.owner.clone(),
+            lease_epoch: job.lease_epoch,
+            task_id: "task-1".into(),
+            from_states: vec![TransferTaskState::Failed],
+            state: TransferTaskState::Pending,
+            message: "retry".into(),
+            now_ms: 100,
+        })
+        .unwrap());
+    let pending = store
+        .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 1)
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].retry_count, 1);
+}
+
+/// Walk a job with `list_task_progress_page_after` and check the contract every
+/// store must keep: each task of the run exactly once, nothing from another
+/// run, no result payload, and an empty page after the last cursor. The IDs mix
+/// case so byte order and a database collation can disagree; the walk must not
+/// depend on which order the store uses.
+pub(super) fn verify_progress_page_walk(store: &impl TransferStore) {
+    let job = job(TransferKind::Load);
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let ids = ["task-a", "Task-B", "task-c", "TASK-d", "task-E"];
+    let mut tasks = ids
+        .into_iter()
+        .map(|id| {
+            let mut record = task(&job);
+            record.task_id = id.to_string();
+            record.result_json = r#"{"count":1}"#.into();
+            record
+        })
+        .collect::<Vec<_>>();
+    let mut other_run = task(&job);
+    other_run.run_id = job.run_id + 1;
+    other_run.task_id = "task-other-run".into();
+    tasks.push(other_run);
+    store.insert_tasks(tasks).unwrap();
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        let page = store
+            .list_task_progress_page_after(&job.job_id, job.run_id, cursor.as_deref(), 2)
+            .unwrap();
+        let Some(last) = page.last() else { break };
+        assert!(page.len() <= 2, "page exceeds limit: {}", page.len());
+        assert!(
+            page.iter().all(|t| t.result_json.is_empty()),
+            "progress pages must not carry result payloads"
+        );
+        cursor = Some(last.task_id.clone());
+        seen.extend(page.iter().map(|t| t.task_id.clone()));
+        pages += 1;
+        assert!(pages <= ids.len(), "walk did not terminate: {seen:?}");
+    }
+    assert_eq!(pages, 3, "5 tasks in pages of 2: {seen:?}");
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        seen.len(),
+        "a task was returned twice: {seen:?}"
+    );
+    let mut expected = ids.map(String::from).to_vec();
+    expected.sort();
+    assert_eq!(sorted, expected, "walk must cover the run exactly");
+
+    // A middle cursor resumes after it, and a cursor at the last task is empty.
+    let rest = store
+        .list_task_progress_page_after(&job.job_id, job.run_id, Some(&seen[1]), 10)
+        .unwrap();
+    assert_eq!(
+        rest.iter().map(|t| t.task_id.clone()).collect::<Vec<_>>(),
+        seen[2..]
+    );
+    let after_last = store
+        .list_task_progress_page_after(&job.job_id, job.run_id, seen.last().map(|s| s.as_str()), 10)
+        .unwrap();
+    assert!(after_last.is_empty());
+}
+
+#[test]
+fn memory_progress_page_walk() {
+    verify_progress_page_walk(&MemoryTransferStore::new());
+}
+
+/// Every store reports the same outcome for the same rows: the completed and
+/// failed counts, and the summary message built from the first failed task
+/// that has an error. Without a failed task the message is empty, whatever the
+/// other tasks reported.
+pub(super) fn verify_task_outcome(store: &impl TransferStore) {
+    let job = job(TransferKind::Load);
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let row = |id: &str, state: TransferTaskState, message: &str| {
+        let mut record = task(&job);
+        record.task_id = id.to_string();
+        record.state = state;
+        record.progress.message = message.to_string();
+        record
+    };
+    let outcome = || store.task_outcome(&job.job_id, job.run_id).unwrap();
+    let projected_summary =
+        || TransferTaskOutcome::from(store.task_summary(&job.job_id, job.run_id).unwrap());
+
+    store
+        .insert_tasks(vec![row(
+            "task-1",
+            TransferTaskState::Completed,
+            "task completed successfully",
+        )])
+        .unwrap();
+    assert_eq!(
+        outcome(),
+        TransferTaskOutcome {
+            completed: 1,
+            failed: 0,
+            failure_message: String::new(),
+        }
+    );
+    assert_eq!(outcome(), projected_summary());
+
+    store
+        .insert_tasks(vec![
+            row("task-2", TransferTaskState::Failed, ""),
+            row("task-3", TransferTaskState::Failed, "disk  full\nagain"),
+            row("task-4", TransferTaskState::Canceled, "transfer canceled"),
+        ])
+        .unwrap();
+    assert_eq!(
+        outcome(),
+        TransferTaskOutcome {
+            completed: 1,
+            failed: 2,
+            failure_message: "2 transfer task(s) failed: disk full again".to_string(),
+        }
+    );
+    assert_eq!(outcome(), projected_summary());
+}
+
+#[test]
+fn memory_task_outcome() {
+    verify_task_outcome(&MemoryTransferStore::new());
+}
+
 #[cfg(feature = "transfer-store-sqlite")]
 mod sqlite {
     use super::*;
@@ -300,6 +626,114 @@ mod sqlite {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn sqlite_progress_page_walk() {
+        let db = TestDb::new();
+        verify_progress_page_walk(&db.open());
+    }
+
+    #[test]
+    fn sqlite_task_outcome() {
+        let db = TestDb::new();
+        verify_task_outcome(&db.open());
+    }
+
+    #[test]
+    fn sqlite_plan_batches_clear_and_append_in_short_transactions() {
+        let db = TestDb::new();
+        let store = db.open();
+        let mut job = job(TransferKind::Load);
+        job.state = TransferState::Planning;
+        job.owner = "owner".into();
+        job.lease_epoch = 1;
+        job.lease_expire_at = 10_000;
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+
+        let mut old = task(&job);
+        old.task_id = "old".into();
+        store.insert_tasks(vec![old]).unwrap();
+        assert_eq!(
+            store
+                .clear_planned_tasks(&job.job_id, job.run_id, "owner", 1, 100, 10)
+                .unwrap(),
+            Some(1)
+        );
+        assert!(store
+            .list_transfer_tasks(&job.job_id, job.run_id)
+            .unwrap()
+            .is_empty());
+
+        let mut new = task(&job);
+        new.task_id = "new".into();
+        assert!(store
+            .append_planned_tasks(TransferPlanBatch {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: "owner".into(),
+                lease_epoch: 1,
+                tasks: vec![new],
+                now_ms: 100,
+            })
+            .unwrap());
+        assert_eq!(
+            store
+                .list_transfer_tasks(&job.job_id, job.run_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.get_transfer(&job.job_id).unwrap().unwrap().state,
+            TransferState::Planning
+        );
+        assert_eq!(
+            store
+                .clear_planned_tasks(&job.job_id, job.run_id, "owner", 2, 100, 10)
+                .unwrap(),
+            None
+        );
+        assert!(!store
+            .append_planned_tasks(TransferPlanBatch {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: "owner".into(),
+                lease_epoch: 2,
+                tasks: Vec::new(),
+                now_ms: 100,
+            })
+            .unwrap());
+        assert_eq!(
+            store
+                .clear_planned_tasks(&job.job_id, job.run_id, "owner", 1, 20_000, 10)
+                .unwrap(),
+            None
+        );
+        assert!(store
+            .finish_planned_tasks(crate::transfer::TransferPlannedTasks {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: "owner".into(),
+                lease_epoch: 1,
+                tasks: Vec::new(),
+                total_files: 1,
+                total_size: 100,
+                skipped_files: 0,
+                skipped_size: 0,
+                message: "planned".into(),
+                now_ms: 100,
+            })
+            .unwrap());
+        assert_eq!(
+            store.get_transfer(&job.job_id).unwrap().unwrap().state,
+            TransferState::Dispatching
+        );
+    }
+
+    #[test]
+    fn sqlite_list_excludes_internal_submitters() {
+        assert_excluded_submitters(&SqliteTransferStore::open(":memory:").unwrap());
     }
 
     #[test]
@@ -428,5 +862,93 @@ mod sqlite {
             .unwrap();
         assert!(store.get_transfer(&job.job_id).is_err());
         assert!(store.list_active_transfers().is_err());
+    }
+
+    #[test]
+    fn sqlite_requeueing_failed_task_increments_retry_count() {
+        let mut job = job(TransferKind::Load);
+        job.state = TransferState::Running;
+        job.owner = "owner".into();
+        job.lease_epoch = 1;
+        job.lease_expire_at = 10_000;
+        let db = TestDb::new();
+        let store = db.open();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+        let mut task = task(&job);
+        task.state = TransferTaskState::Failed;
+        task.progress.loaded_size = 1;
+        store.insert_tasks(vec![task]).unwrap();
+        assert!(store
+            .update_task_state(TransferTaskStateUpdate {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: job.owner.clone(),
+                lease_epoch: job.lease_epoch,
+                task_id: "task-1".into(),
+                from_states: vec![TransferTaskState::Failed],
+                state: TransferTaskState::Pending,
+                message: "retry".into(),
+                now_ms: 100,
+            })
+            .unwrap());
+        let pending = store
+            .list_tasks_by_state(&job.job_id, job.run_id, TransferTaskState::Pending, 1)
+            .unwrap();
+        assert_eq!(pending[0].retry_count, 1);
+    }
+
+    #[test]
+    fn plan_batches_clear_old_rows_and_append_without_publishing() {
+        let mut job = job(TransferKind::Load);
+        job.state = TransferState::Planning;
+        job.owner = "owner".into();
+        job.lease_epoch = 1;
+        job.lease_expire_at = 10_000;
+        let store = MemoryTransferStore::new();
+        store.create_or_get_by_request_id(job.clone()).unwrap();
+
+        let mut old = task(&job);
+        old.task_id = "old".into();
+        store.insert_tasks(vec![old]).unwrap();
+        assert_eq!(
+            store
+                .clear_planned_tasks("job-1", job.run_id, "owner", 1, 100, 10)
+                .unwrap(),
+            Some(1)
+        );
+        assert!(store
+            .list_transfer_tasks("job-1", job.run_id)
+            .unwrap()
+            .is_empty());
+
+        let mut new = task(&job);
+        new.task_id = "new".into();
+        assert!(store
+            .append_planned_tasks(TransferPlanBatch {
+                job_id: job.job_id.clone(),
+                run_id: job.run_id,
+                owner: "owner".into(),
+                lease_epoch: 1,
+                tasks: vec![new],
+                now_ms: 100,
+            })
+            .unwrap());
+        assert_eq!(
+            store
+                .list_transfer_tasks("job-1", job.run_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.get_transfer("job-1").unwrap().unwrap().state,
+            TransferState::Planning
+        );
+        assert_eq!(
+            store
+                .clear_planned_tasks("job-1", job.run_id, "other", 1, 100, 10)
+                .unwrap(),
+            None
+        );
     }
 }

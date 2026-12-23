@@ -3,7 +3,14 @@ import type {
   ConfigMap,
   FileBlocks,
   FileStatus,
+  FreeRequest,
+  FreeResponse,
+  MountInfo,
+  MountRequest,
+  MountResponse,
   Overview,
+  UmountRequest,
+  UmountResponse,
   WorkersResponse,
 } from '@/lib/types'
 import type {
@@ -12,6 +19,9 @@ import type {
   TransferJobState,
   TransferJobsQuery,
   TransferJobsResponse,
+  TransferMount,
+  TransferSubmitRequest,
+  TransferSubmitResponse,
   TransferTasksResponse,
   TransferTenantsResponse,
 } from '@/lib/transfer-types'
@@ -54,9 +64,18 @@ interface PageQuery {
   page_token?: string | null
 }
 
+/** Task page filters; `state` is a task state (no partial_success). */
+interface TaskQuery extends PageQuery {
+  path?: string
+  state?: string
+  worker?: string
+}
+
 interface InternalOptions extends RequestOptions {
   query?: object
   method?: 'GET' | 'POST'
+  /** Serialized as a JSON request body; sets the Content-Type header. */
+  body?: unknown
 }
 
 let requestSeq = 0
@@ -118,12 +137,30 @@ function failed(error: unknown, seq: number) {
 
 async function request<T>(path: string, options: InternalOptions = {}): Promise<T> {
   const seq = ++requestSeq
-  const { query, method = 'GET', signal, quiet = false } = options
+  const { query, method = 'GET', body: requestBody, signal, quiet = false } = options
+  const hasBody = requestBody !== undefined
+  const controller = new AbortController()
+  let timedOut = false
+  const abort = () => controller.abort()
+  if (signal?.aborted) {
+    abort()
+  } else {
+    signal?.addEventListener('abort', abort, { once: true })
+  }
+  const timeout = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      timedOut = true
+      controller.abort()
+    }
+  }, 10000)
   try {
     const response = await fetch(`${API_BASE}${path}${queryString(query)}`, {
       method,
-      headers: { Accept: 'application/json' },
-      signal,
+      headers: hasBody
+        ? { Accept: 'application/json', 'Content-Type': 'application/json' }
+        : { Accept: 'application/json' },
+      body: hasBody ? JSON.stringify(requestBody) : undefined,
+      signal: controller.signal,
     })
     if (!response.ok) {
       throw await toResponseError(response)
@@ -140,11 +177,19 @@ async function request<T>(path: string, options: InternalOptions = {}): Promise<
       clearApiError()
     }
     return body
-  } catch (error) {
+  } catch (cause) {
+    const error = timedOut
+      ? new ApiError('Request Timeout', 408)
+      : controller.signal.aborted
+        ? new DOMException('The request was aborted', 'AbortError')
+        : cause
     if (!quiet && !isAbort(error)) {
       failed(error, seq)
     }
     throw error
+  } finally {
+    clearTimeout(timeout)
+    signal?.removeEventListener('abort', abort)
   }
 }
 
@@ -165,21 +210,39 @@ export const api = {
     request<FileBlocks>('/block_locations', { ...options, query: { path } }),
   workers: (options?: RequestOptions) => request<WorkersResponse>('/workers', options),
 
+  /** Mount table (read-only); secret properties are masked by the master. */
+  mounts: (options?: RequestOptions) => request<MountInfo[]>('/mounts', options),
+  mountInfo: (path: string, options?: RequestOptions) =>
+    request<MountInfo | null>('/mount_info', { ...options, query: { path } }),
+
+  /** Mount lifecycle writes; gated by `master.web_write_enabled` + leader. */
+  free: (body: FreeRequest, options?: RequestOptions) =>
+    request<FreeResponse>('/free', { ...options, method: 'POST', body }),
+  mount: (body: MountRequest, options?: RequestOptions) =>
+    request<MountResponse>('/mount', { ...options, method: 'POST', body }),
+  umount: (body: UmountRequest, options?: RequestOptions) =>
+    request<UmountResponse>('/umount', { ...options, method: 'POST', body }),
+
   /** Transfer API, served by a standalone transfer process. */
+  submitTransfer: (body: TransferSubmitRequest, options?: RequestOptions) =>
+    request<TransferSubmitResponse>('/transfer/jobs', { ...options, method: 'POST', body }),
   transferJobs: (query: TransferJobsQuery = {}, options?: RequestOptions) =>
     request<TransferJobsResponse>('/transfer/jobs', { ...options, query }),
-  transferJob: (jobId: string, query: PageQuery = {}, options?: RequestOptions) =>
+  transferJob: (jobId: string, query: TaskQuery = {}, options?: RequestOptions) =>
     request<TransferJobDetailResponse>(`/transfer/jobs/${encodeURIComponent(jobId)}`, {
       ...options,
       query,
     }),
-  transferTasks: (jobId: string, query: PageQuery = {}, options?: RequestOptions) =>
+  transferTasks: (jobId: string, query: TaskQuery = {}, options?: RequestOptions) =>
     request<TransferTasksResponse>(`/transfer/jobs/${encodeURIComponent(jobId)}/tasks`, {
       ...options,
       query,
     }),
   transferTenants: (query: PageQuery = {}, options?: RequestOptions) =>
     request<TransferTenantsResponse>('/transfer/tenants', { ...options, query }),
+  /** Mount paths for the target preview; the transfer process sanitizes them. */
+  transferMounts: (options?: RequestOptions) =>
+    request<TransferMount[]>('/transfer/mounts', options),
   cancelTransfer: (jobId: string, options?: RequestOptions) =>
     request<TransferJobState>(`/transfer/jobs/${encodeURIComponent(jobId)}/cancel`, {
       ...options,

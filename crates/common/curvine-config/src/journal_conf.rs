@@ -140,6 +140,13 @@ pub struct JournalConf {
     pub raft_max_committed_size_per_ready: u64,
     pub raft_batch_size: usize,
 
+    // Lets raft fold several append messages to one follower into a single
+    // message. The fold ignores `raft_max_size_per_msg`: a lagging follower can
+    // receive up to `raft_max_inflight_msgs` messages' worth of entries in one
+    // frame, past the 64 MiB RPC frame limit, and the send then fails on every
+    // retry. Off keeps every append within `raft_max_size_per_msg`.
+    pub raft_batch_append: bool,
+
     // Raft requests to retry the cache configuration to prevent duplicate requests.
     pub raft_retry_cache_size: u64,
     pub raft_retry_cache_ttl: String,
@@ -166,11 +173,32 @@ pub struct JournalConf {
     /// written by a newer-schema leader during a rolling upgrade. Skipping is
     /// permanent: the dropped ops are never replayed again and this master may
     /// diverge from its peers.
+    ///
+    /// For recovery, preserve the checkpoint and journal first. Validate a
+    /// consistent checkpoint and retained committed log on an isolated copy,
+    /// comparing Raft indexes and terms (journal op IDs are not Raft indexes).
+    /// Enabling `journal.ignore_reply_error` does not repair missing namespace
+    /// history and must not substitute for validating the recovery input.
     pub ignore_reply_error: bool,
     pub max_retry_num: u64,
     pub skip_failed_ufs_replay_after_retry: bool,
     pub scan_batch_size: u64,
     pub retry_interval_secs: u64,
+
+    /// How many independent UFS replay entries may be applied concurrently.
+    /// 1 keeps the historical one-entry-per-cycle behaviour; entries that
+    /// rename or delete (and entries sharing a UFS key) always run alone,
+    /// because they order the object writes behind them. `0` is replayed as
+    /// `1`.
+    ///
+    /// Rejected at load above [`JournalConf::MAX_UFS_REPLAY_WINDOW`]: every
+    /// entry of the window is one raft-log point read whose decoded batch is
+    /// held until the window finishes, and an entry that owes an export holds
+    /// a transfer submission until that export completes. A window past the
+    /// transfer engine's running-transfer budget cannot run more of them, it
+    /// only multiplies the log reads and the batches one cycle holds.
+    #[serde(default = "default_ufs_replay_window")]
+    pub ufs_replay_window: usize,
 
     // Max timeout for copying data to UFS, expressed as a duration string (e.g. "20m").
     // Default: 20 minutes.
@@ -248,6 +276,21 @@ pub struct JournalConf {
 
 impl JournalConf {
     pub const DEFAULT_NODE_ID: u64 = 0;
+
+    /// Ceiling for [`Self::ufs_replay_window`], enforced when a configuration
+    /// is loaded and again by the replayer that builds the window.
+    ///
+    /// An entry of the window is one raft-log point read whose decoded batch
+    /// stays in memory until that window's effects finish, and an entry that
+    /// owes an export submits a transfer and waits for it to complete. The
+    /// transfer engine runs at most `transfer.max_running_transfers` transfers
+    /// at once (default 64), so a larger window cannot overlap more exports
+    /// than that: the extra entries only queue behind the running ones while
+    /// the replayer holds up to `window` batches, each up to
+    /// `writer_flush_batch_bytes` (4 MiB by default). 64 bounds the concurrent
+    /// exports the replayer creates and its worst-case held log payload at the
+    /// transfer engine's default capacity.
+    pub const MAX_UFS_REPLAY_WINDOW: usize = 64;
 
     /// Derives a conservative follower-read/passive-state contact deadline as
     /// two Raft heartbeat periods. Configuration validation also requires it
@@ -365,6 +408,10 @@ impl JournalConf {
     }
 }
 
+fn default_ufs_replay_window() -> usize {
+    1
+}
+
 impl Default for JournalConf {
     fn default() -> Self {
         let journal_dir = format!("testing/journal-{}", Utils::rand_id());
@@ -411,7 +458,11 @@ impl Default for JournalConf {
 
             conn_size: 1,
 
-            raft_tick_interval_ms: 1000,
+            // Elections after 3-9 s, heartbeats every 0.9 s. Shorter ticks let a
+            // leader stall of ~1-2 s (fsync jitter, CPU throttling) trigger an
+            // election, and a Curvine election is expensive: the old leader
+            // reinstalls its snapshot and in-memory job state moves.
+            raft_tick_interval_ms: 300,
             raft_election_tick: 10,
             raft_heartbeat_tick: 3,
             raft_min_election_ticks: 10,
@@ -421,6 +472,7 @@ impl Default for JournalConf {
             raft_max_inflight_msgs: 256,
             raft_max_committed_size_per_ready: 16 * 1024 * 1024,
             raft_batch_size: 8,
+            raft_batch_append: false,
 
             raft_retry_cache_size: 100_000,
             raft_retry_cache_ttl: "10m".to_string(),
@@ -432,6 +484,7 @@ impl Default for JournalConf {
             skip_failed_ufs_replay_after_retry: true,
             scan_batch_size: 1000,
             retry_interval_secs: 10,
+            ufs_replay_window: default_ufs_replay_window(),
             ufs_copy_timeout: "20m".to_owned(), // 20 minutes
 
             rocksdb,

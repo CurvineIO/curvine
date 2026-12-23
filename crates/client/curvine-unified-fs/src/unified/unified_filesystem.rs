@@ -25,7 +25,9 @@ use curvine_config::ClusterConf;
 use curvine_core_error::{err_box, err_ext};
 use curvine_error::FsError;
 use curvine_error::FsResult;
-use curvine_fs_api::{FileSystem, FsKind, ListStream, Path, Reader, RpcCode, Writer};
+use curvine_fs_api::{
+    FileSystem, FsKind, ListStream, Path, Reader, RpcCode, UfsReadSource, Writer,
+};
 use curvine_model::{
     CreateFileOpts, DeleteResult, FileAllocOpts, FileLock, FileStatus, FilesystemCapacity,
     FilesystemInfo, FreeResult, ListOptions, MkdirOpts, MkdirOptsBuilder, MountInfo, MountOptions,
@@ -45,6 +47,9 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time;
 
+#[path = "auto_cache_batch.rs"]
+mod auto_cache_batch;
+
 const TRANSFER_SUBMIT_MAX_ATTEMPTS: usize = 3;
 
 #[allow(clippy::large_enum_variant)]
@@ -52,6 +57,12 @@ const TRANSFER_SUBMIT_MAX_ATTEMPTS: usize = 3;
 enum CacheValidity {
     Valid,
     Invalid(Option<FileStatus>),
+}
+
+#[allow(clippy::large_enum_variant)]
+enum CacheLookup {
+    Hit(FallbackFsReader),
+    Miss(&'static str),
 }
 
 #[derive(Clone)]
@@ -112,11 +123,25 @@ pub struct UnifiedFileSystem {
     enable_read_ufs: bool,
     audit_logging_enabled: bool,
     async_cache_pending: AsyncCachePending,
+    batch_hints: Option<tokio::sync::mpsc::Sender<auto_cache_batch::Hint>>,
     metrics: &'static ClientMetrics,
 }
 
 impl UnifiedFileSystem {
     pub fn with_rt(conf: impl Into<ClusterConf>, rt: Arc<Runtime>) -> FsResult<Self> {
+        Self::with_rt_and_client_name(conf, rt, None)
+    }
+
+    /// Build a filesystem that adopts `client_name` instead of a fresh UUID.
+    ///
+    /// Used by the FUSE hot-reload successor to inherit the previous process's
+    /// client name, so file locks and writer sessions registered under that
+    /// name keep matching after the reload (#2693).
+    pub fn with_rt_and_client_name(
+        conf: impl Into<ClusterConf>,
+        rt: Arc<Runtime>,
+        client_name: Option<String>,
+    ) -> FsResult<Self> {
         let conf = conf.into();
         let update_interval_ms = conf.client.mount_update_ttl_ms;
         let enable_unified = conf.client.enable_unified_fs;
@@ -125,8 +150,10 @@ impl UnifiedFileSystem {
         let async_cache_pending_capacity = conf.transfer.client_pending_queue_size();
         let async_cache_submit_concurrency = conf.transfer.client_submit_concurrency();
 
-        let cv = CurvineFileSystem::with_rt(conf, rt.clone())?;
-        let fs = UnifiedFileSystem {
+        let batch_size = (conf.transfer.enable_batch_load && conf.transfer.is_standalone())
+            .then_some(conf.transfer.client_batch_size);
+        let cv = CurvineFileSystem::with_rt_and_client_name(conf, rt.clone(), client_name)?;
+        let mut fs = UnifiedFileSystem {
             cv,
             mount_cache: Arc::new(MountCache::new(update_interval_ms)),
             enable_unified,
@@ -136,9 +163,16 @@ impl UnifiedFileSystem {
                 async_cache_pending_capacity,
                 async_cache_submit_concurrency,
             ),
+            batch_hints: None,
             metrics: FsContext::get_metrics(),
         };
-
+        if let Some(size) = batch_size {
+            fs.batch_hints = Some(auto_cache_batch::start(
+                &fs,
+                size,
+                async_cache_pending_capacity,
+            )?);
+        }
         Ok(fs)
     }
 
@@ -234,9 +268,11 @@ impl UnifiedFileSystem {
     // Kept free of cache lookups so the verdict can be unit tested: the mount
     // cache is only populated from master RPCs.
     fn check_mount_write(mnt: &MountInfo, rpc_code: RpcCode, path: &Path) -> FsResult<()> {
-        if mnt.is_read_only_cache_mode() && Self::is_mount_write_rpc(rpc_code) {
+        let read_only = mnt.is_read_only_cache_mode()
+            || (mnt.bind_of.is_some() && mnt.access_mode.is_read_only());
+        if read_only && Self::is_mount_write_rpc(rpc_code) {
             return err_ext!(FsError::read_only_msg(format!(
-                "{} on read_only cache_mode mount {}",
+                "{} on read_only mount {}",
                 rpc_code, path
             )));
         }
@@ -265,7 +301,30 @@ impl UnifiedFileSystem {
         rpc_code: RpcCode,
     ) -> FsResult<Option<(Path, Arc<MountValue>)>> {
         match self.get_mount(path, rpc_code).await? {
-            Some(v) if v.1.info.is_cache_mode() => Ok(Some(v)),
+            Some((ufs_path, mount)) if mount.info.is_cache_mode() => {
+                // A cache-mode mutation writes the UFS object directly, so the
+                // master's later rejection cannot undo it. When this op runs
+                // through a writable view, refresh the mount first: another
+                // client may have turned the view read-only, and the cached
+                // record would still allow the write.
+                if mount.info.bind_of.is_some() && mount.info.access_mode.is_read_write() {
+                    self.mount_cache.check_update(self, true).await?;
+                    match self.get_mount(path, rpc_code).await? {
+                        Some((fresh_path, fresh)) if fresh.info.is_cache_mode() => {
+                            if fresh.info.access_mode.is_read_only() {
+                                return err_ext!(FsError::read_only_msg(format!(
+                                    "write through read-only bind view {}",
+                                    fresh.info.cv_path
+                                )));
+                            }
+                            Ok(Some((fresh_path, fresh)))
+                        }
+                        _ => Ok(None),
+                    }
+                } else {
+                    Ok(Some((ufs_path, mount)))
+                }
+            }
             _ => Ok(None),
         }
     }
@@ -295,6 +354,20 @@ impl UnifiedFileSystem {
         self.cv.master_handshake()
     }
 
+    /// Record the local mount path this client session serves.
+    ///
+    /// Only the FUSE mount point has one; every client heartbeat then reports it
+    /// so the master can attribute the session to a mount (#2930). SDK and CLI
+    /// sessions never call it and keep reporting no mount point.
+    pub fn set_session_mount_point(&self, mount_point: impl Into<String>) {
+        self.cv.set_session_mount_point(mount_point);
+    }
+
+    /// Local mount path reported on the client heartbeat, if any.
+    pub fn session_mount_point(&self) -> Option<String> {
+        self.cv.session_mount_point()
+    }
+
     pub async fn get_filesystem_info_bytes(&self) -> FsResult<BytesMut> {
         let fut = async { self.cv.get_filesystem_info_bytes().await };
         self.track("GetFilesystemInfo", "", "", fut).await
@@ -308,6 +381,37 @@ impl UnifiedFileSystem {
         };
         self.track("Mount", cv_path.path(), ufs_path.full_path(), fut)
             .await
+    }
+
+    pub async fn bind_mount(
+        &self,
+        cv_path: &Path,
+        source_mount_id: u32,
+        bind_sub_path: &str,
+        opts: MountOptions,
+    ) -> FsResult<()> {
+        let fut = async {
+            let result = self
+                .cv
+                .bind_mount(cv_path, source_mount_id, bind_sub_path, opts)
+                .await;
+            if let Err(err) = result {
+                // The bind may have created a view before the client-side
+                // verification failed and removed it again. Refresh so the
+                // cache cannot keep serving that transient view; the refresh
+                // must not mask the original bind error.
+                if let Err(refresh_err) = self.mount_cache.check_update(self, true).await {
+                    warn!(
+                        "failed to refresh mount cache after bind error: {}",
+                        refresh_err
+                    );
+                }
+                return Err(err);
+            }
+            self.mount_cache.check_update(self, true).await?;
+            Ok(())
+        };
+        self.track("BindMount", cv_path.path(), "", fut).await
     }
 
     pub async fn umount(&self, cv_path: &Path) -> FsResult<()> {
@@ -507,33 +611,56 @@ impl UnifiedFileSystem {
         }
     }
 
+    async fn open_after_cache_miss(
+        &self,
+        path: &Path,
+        ufs_path: &Path,
+        mount: &MountValue,
+        reason: &'static str,
+    ) -> FsResult<UnifiedReader> {
+        if !self.enable_read_ufs {
+            return err_ext!(FsError::unsupported_ufs_read(path.path()));
+        }
+        debug!("read from ufs, ufs path {}, cv path: {}", ufs_path, path);
+        let ufs = mount.ufs()?;
+        // Count an attempted open even when it fails, independently of bytes read.
+        self.metrics.ufs_fallback.with_label_values(&[reason]).inc();
+        let reader = ufs.open(ufs_path).await?;
+        Ok(reader.with_ufs_source(UfsReadSource::Foreground))
+    }
+
     async fn get_cv_reader(
         &self,
         cv_path: &Path,
         ufs_path: &Path,
         mount: &MountValue,
-    ) -> FsResult<Option<FallbackFsReader>> {
+    ) -> FsResult<CacheLookup> {
         let mut blocks = match self.cv.get_block_locations(cv_path).await {
             Ok(blocks) => blocks,
             Err(e) => {
-                if !matches!(e, FsError::FileNotFound(_) | FsError::Expired(_)) {
-                    error!("failed to get block locations for {}: {}", cv_path, e)
-                }
-                return Ok(None);
+                let reason = match e {
+                    FsError::FileNotFound(_) => "cache_miss",
+                    FsError::Expired(_) => "cache_invalid",
+                    _ => {
+                        error!("failed to get block locations for {}: {}", cv_path, e);
+                        "metadata_error"
+                    }
+                };
+                return Ok(CacheLookup::Miss(reason));
             }
         };
 
         if mount.info.is_fs_mode() {
             if blocks.cv_exists() {
                 let cv_reader = FsReader::new(cv_path.clone(), self.cv.fs_context(), blocks)?;
-                Ok(Some(FallbackFsReader::new(
+                Ok(CacheLookup::Hit(FallbackFsReader::new(
                     cv_reader,
                     ufs_path.clone(),
                     mount.ufs()?,
                     mount.info.is_fs_mode(),
                 )))
             } else if blocks.ufs_exists() {
-                Ok(None)
+                Ok(CacheLookup::Miss("cache_miss"))
             } else {
                 err_box!("path {} data lost", cv_path)
             }
@@ -545,20 +672,31 @@ impl UnifiedFileSystem {
                 CacheValidity::Valid => {
                     blocks.status.apply_ufs_fields();
                     let cv_reader = FsReader::new(cv_path.clone(), self.cv.fs_context(), blocks)?;
-                    Ok(Some(FallbackFsReader::new(
+                    Ok(CacheLookup::Hit(FallbackFsReader::new(
                         cv_reader,
                         ufs_path.clone(),
                         mount.ufs()?,
                         mount.info.is_fs_mode(),
                     )))
                 }
-                CacheValidity::Invalid(_) => Ok(None),
+                CacheValidity::Invalid(_) => Ok(CacheLookup::Miss("cache_invalid")),
             }
         }
     }
 
     pub fn async_cache(&self, source_path: &Path) -> FsResult<()> {
-        let source_path = source_path.clone_uri();
+        self.async_cache_at_mount(source_path, None)
+    }
+
+    fn async_cache_at_mount(
+        &self,
+        source_path: &Path,
+        observed: Option<Arc<MountValue>>,
+    ) -> FsResult<()> {
+        let source_path = match observed.as_ref() {
+            Some(mount) if !source_path.is_cv() => mount.get_cv_path(source_path)?.clone_uri(),
+            _ => source_path.clone_uri(),
+        };
         let pending_permit = match self.async_cache_pending.try_admit(source_path.clone()) {
             AsyncCacheAdmission::Accepted(pending) => pending,
             AsyncCacheAdmission::AlreadyPending => {
@@ -581,10 +719,21 @@ impl UnifiedFileSystem {
                 return Ok(());
             }
         };
+        if let Some(sender) = &self.batch_hints {
+            if sender
+                .try_send(auto_cache_batch::Hint::new(pending_permit, observed))
+                .is_err()
+            {
+                self.metrics
+                    .async_cache_admission_skipped
+                    .with_label_values(&["overloaded"])
+                    .inc();
+            }
+            return Ok(());
+        }
         let fs = self.clone();
         let log = self.audit_logging_enabled;
         let metrics = self.metrics;
-
         self.fs_context().rt().spawn(async move {
             let _pending_permit = pending_permit;
             let _submit_permit = match fs
@@ -641,7 +790,15 @@ impl UnifiedFileSystem {
             .cache_transfer_command(&Path::from_str(source_path)?)
             .await?;
         let target_path = command.target_path.clone();
-        let rep = submit_transfer_with_backoff(&client, command).await?;
+        let rep = match submit_transfer_with_backoff(&client, command).await {
+            Ok(rep) => rep,
+            // A concurrent load of the same object (another alias or the
+            // source mount) already warms it; this async request is satisfied.
+            Err(FsError::TransferAlreadyRunning(_)) => {
+                return Ok(("SubmitTransfer".to_string(), String::new(), target_path));
+            }
+            Err(err) => return Err(err),
+        };
         Ok(("SubmitTransfer".to_string(), rep.job_id, target_path))
     }
 
@@ -666,24 +823,42 @@ impl UnifiedFileSystem {
         } else {
             (mount.get_cv_path(requested_path)?, requested_path.clone())
         };
+        // A view and its source must submit the same transfer job key
+        // (kind:source:target); the target is the canonical source path. The
+        // command carries the policy of the mount that was actually addressed
+        // (a view), so the shared job still creates the inode with the
+        // caller's ttl/replicas/block size. Two views of one object share the
+        // first job's policy; a later submit with a different policy dedups
+        // onto it (one inode has one policy).
+        let cv_path = self.mount_cache.canonical_cv_path(&cv_path)?;
         // Resolving the UFS handler fails for a mount without usable UFS
         // backing, and the UFS object itself has to be there already.
         mount.ufs()?.get_status(&ufs_path).await?;
 
-        Ok(TransferCommand {
+        // Normalize the Curvine side: `cv://authority/path` and `/path` are
+        // one job key, and the server normalizes the target but not the id.
+        let cv_target = cv_path.path();
+        let mut command = TransferCommand {
             kind: TransferKind::Load,
             source_path: ufs_path.clone_uri(),
-            target_path: cv_path.clone_uri(),
+            target_path: cv_target.to_string(),
             client_request_id: TransferCommand::default_client_request_id(
                 TransferKind::Load,
                 ufs_path.clone_uri(),
-                cv_path.clone_uri(),
+                cv_target,
             ),
             submitter: "curvine-client".to_string(),
             tenant: String::new(),
             options: Default::default(),
             files: Vec::new(),
-        })
+        };
+        // Only a view overrides policy. An ordinary mount's command keeps the
+        // pre-upgrade shape so a persisted request id still dedups (and the
+        // planner reads that mount's policy directly).
+        if mount.info.bind_of.is_some() {
+            command.apply_mount_policy(&mount.info);
+        }
+        Ok(command)
     }
 
     /// Waits until `path`'s data has reached the far side of its mount.
@@ -730,7 +905,16 @@ impl UnifiedFileSystem {
 
         let command = self.cache_transfer_command(path).await?;
         let client = TransferClient::with_context(self.fs_context())?;
-        let job = submit_transfer_with_backoff(&client, command).await?;
+        let job = match submit_transfer_with_backoff(&client, command).await {
+            Ok(job) => job,
+            // Another alias (or the source mount) is loading the same object
+            // with its own policy. Join it by waiting for the inode to become
+            // a valid cache copy instead of failing.
+            Err(FsError::TransferAlreadyRunning(_)) => {
+                return self.wait_cache_inode_loaded(path, fail_if_not_found).await;
+            }
+            Err(err) => return Err(err),
+        };
         wait_transfer_complete(
             &client,
             &job.job_id,
@@ -738,6 +922,57 @@ impl UnifiedFileSystem {
             fail_if_not_found,
         )
         .await
+    }
+
+    /// Polls until `path`'s Curvine inode is a complete, valid cache copy.
+    /// Used when another transfer (a different alias of the same object)
+    /// already owns the load, so this client cannot wait on its own job id.
+    async fn wait_cache_inode_loaded(&self, path: &Path, fail_if_not_found: bool) -> FsResult<()> {
+        let mount = self
+            .mount_cache
+            .get_mount(self, path)
+            .await?
+            .ok_or_else(|| FsError::common(format!("{} is not mounted", path)))?;
+        let cv_path = if path.is_cv() {
+            path.clone()
+        } else {
+            mount.get_cv_path(path)?
+        };
+        let cv_path = self.mount_cache.canonical_cv_path(&cv_path)?;
+        let client_conf = &self.cv.conf().client;
+        let timeout = Duration::from_millis(client_conf.max_sync_wait_timeout_ms);
+        let mut ticks = 0_u64;
+        let mut last_err: Option<FsError> = None;
+        let wait = async {
+            loop {
+                match self.cv.get_status(&cv_path).await {
+                    Ok(status) if status.is_complete() && status.cv_valid(None) => return Ok(()),
+                    Ok(_) => {}
+                    Err(err) if is_not_found(&err) && fail_if_not_found => return Err(err),
+                    Err(err) => last_err = Some(err),
+                }
+                ticks += 1;
+                let sleep_ms = client_conf
+                    .sync_check_interval_max_ms
+                    .min(client_conf.sync_check_interval_min_ms.saturating_mul(ticks));
+                time::sleep(Duration::from_millis(sleep_ms)).await;
+            }
+        };
+        match time::timeout(timeout, wait).await {
+            Ok(res) => res,
+            Err(_) => {
+                let reason = match &last_err {
+                    Some(err) => format!(", last error: {}", err),
+                    None => String::new(),
+                };
+                err_box!(
+                    "timed out after {} ms waiting for another load of {} to finish{}",
+                    timeout.as_millis(),
+                    path.path(),
+                    reason
+                )
+            }
+        }
     }
 
     /// Polls until the fs_mode write-back of `cv_path` is visible in `ufs_path`.
@@ -892,6 +1127,14 @@ impl UnifiedFileSystem {
         Box::pin(self.open_with_opts0(path, opts, flags, false))
     }
 
+    async fn delete_cv_cache_best_effort(&self, path: &Path) {
+        if let Err(e) = self.cv.delete_with_opts(path, false, true).await {
+            if !matches!(e, FsError::FileNotFound(_)) {
+                warn!("failed to delete cache for {}: {}", path, e);
+            }
+        }
+    }
+
     async fn open_cv_writer(
         &self,
         path: &Path,
@@ -954,43 +1197,41 @@ impl UnifiedFileSystem {
                 }
 
                 Some((ufs_path, mount)) => {
-                    if let Err(e) = self.cv.delete_with_opts(path, false, true).await {
-                        if !matches!(e, FsError::FileNotFound(_)) {
-                            warn!("failed to delete cache for {}: {}", path, e);
-                        }
-                    }
-
                     write_path = ufs_path.full_path().to_owned();
                     let ufs = mount.ufs()?;
                     if flags.append() {
-                        return ufs.append(&ufs_path).await;
-                    }
-
-                    let writer = ufs.create(&ufs_path, flags.overwrite()).await?;
-
-                    if mount.info.write_cache_enabled() {
-                        let mirror_opts = mount.info.merge_create_opts(opts);
-                        match WriteCacheWriter::new(
-                            writer,
-                            self.cv.clone(),
-                            ufs,
-                            path.clone(),
-                            ufs_path.clone(),
-                            mirror_opts,
-                        )
-                        .await
-                        {
-                            Ok(writer) => Ok(UnifiedWriter::WriteCache(Box::new(writer))),
-                            Err((writer, e)) => {
-                                warn!(
-                                    "failed to open write cache mirror for cv_path={}, ufs_path={}: {}",
-                                    path, ufs_path, e
-                                );
-                                Ok(writer)
-                            }
-                        }
-                    } else {
+                        let writer = ufs.append(&ufs_path).await?;
+                        self.delete_cv_cache_best_effort(path).await;
                         Ok(writer)
+                    } else {
+                        let writer = ufs.create(&ufs_path, flags.overwrite()).await?;
+
+                        if mount.info.write_cache_enabled() {
+                            let mirror_opts = mount.info.merge_create_opts(opts);
+                            match WriteCacheWriter::new(
+                                writer,
+                                self.cv.clone(),
+                                ufs,
+                                path.clone(),
+                                ufs_path.clone(),
+                                mirror_opts,
+                            )
+                            .await
+                            {
+                                Ok(writer) => Ok(UnifiedWriter::WriteCache(Box::new(writer))),
+                                Err((writer, e)) => {
+                                    warn!(
+                                        "failed to open write cache mirror for cv_path={}, ufs_path={}: {}",
+                                        path, ufs_path, e
+                                    );
+                                    self.delete_cv_cache_best_effort(path).await;
+                                    Ok(writer)
+                                }
+                            }
+                        } else {
+                            self.delete_cv_cache_best_effort(path).await;
+                            Ok(writer)
+                        }
                     }
                 }
             }
@@ -1081,7 +1322,7 @@ impl UnifiedFileSystem {
         flags: RenameFlags,
     ) -> FsResult<bool> {
         let fut = async {
-            let _ = self.get_mount_checked(dst, RpcCode::Rename).await?;
+            let dst_mount = self.get_mount_checked(dst, RpcCode::Rename).await?;
             match self.get_mount_checked(src, RpcCode::Rename).await? {
                 None => self.cv.rename_with_flags(src, dst, flags).await,
                 Some((src_ufs, mount)) => {
@@ -1090,7 +1331,29 @@ impl UnifiedFileSystem {
                             "rename flags through unified mount"
                         ));
                     }
-                    let dst_ufs = mount.get_ufs_path(dst)?;
+                    let Some((dst_ufs, dst_mount)) = dst_mount else {
+                        // Different filesystem (a plain Curvine path): EXDEV,
+                        // so `mv` falls back to copy+remove.
+                        return err_ext!(FsError::cross_device(
+                            "rename to a path outside its unified mount"
+                        ));
+                    };
+                    // A bind view and its source share the inode tree: renaming
+                    // between the two names is a no-op, not a UFS move. Compare
+                    // the canonical source mounts first: independent mounts may
+                    // expose the same object and must stay cross-device.
+                    let src_source_id = mount.info.bind_of.unwrap_or(mount.info.mount_id);
+                    let dst_source_id = dst_mount.info.bind_of.unwrap_or(dst_mount.info.mount_id);
+                    if src_source_id != dst_source_id {
+                        return err_ext!(FsError::cross_device("rename across unified mounts"));
+                    }
+                    // Same filesystem: a real rename is only a no-op when both
+                    // names resolve to the same inode (view/source aliases).
+                    let src_canonical = self.mount_cache.canonical_cv_path(src)?;
+                    let dst_canonical = self.mount_cache.canonical_cv_path(dst)?;
+                    if src_canonical == dst_canonical {
+                        return Ok(true);
+                    }
                     let res = mount.ufs()?.rename(&src_ufs, &dst_ufs).await?;
 
                     // The cv entry only mirrors ufs data here; purge it instead
@@ -1414,39 +1677,37 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
                 Some(v) => v,
             };
 
-            if let Some(reader) = self.get_cv_reader(path, &ufs_path, &mount).await? {
-                debug!(
-                    "read from Curvine(cache), ufs path {}, cv path: {}",
-                    ufs_path, path
-                );
+            match self.get_cv_reader(path, &ufs_path, &mount).await? {
+                CacheLookup::Hit(reader) => {
+                    debug!(
+                        "read from Curvine(cache), ufs path {}, cv path: {}",
+                        ufs_path, path
+                    );
 
-                self.metrics
-                    .mount_cache_hits
-                    .with_label_values(&[mount.mount_id()])
-                    .inc();
+                    self.metrics
+                        .mount_cache_hits
+                        .with_label_values(&[mount.mount_id()])
+                        .inc();
 
-                Ok(UnifiedReader::Fallback(reader))
-            } else {
-                self.metrics
-                    .mount_cache_misses
-                    .with_label_values(&[mount.mount_id()])
-                    .inc();
-
-                if mount.info.auto_cache() {
-                    // Auto-cache is advisory: scheduling failures must not block the
-                    // foreground read from falling back to UFS.
-                    if let Err(err) = self.async_cache(&ufs_path) {
-                        warn!("skip async cache request for {}: {}", ufs_path, err);
-                    }
+                    Ok(UnifiedReader::Fallback(reader))
                 }
+                CacheLookup::Miss(reason) => {
+                    self.metrics
+                        .mount_cache_misses
+                        .with_label_values(&[mount.mount_id()])
+                        .inc();
 
-                read_path = ufs_path.full_path().to_owned();
-                // Reading from ufs
-                if self.enable_read_ufs {
-                    debug!("read from ufs, ufs path {}, cv path: {}", ufs_path, path);
-                    mount.ufs()?.open(&ufs_path).await
-                } else {
-                    err_ext!(FsError::unsupported_ufs_read(path.path()))
+                    if mount.info.auto_cache() {
+                        // Admission is per addressed cache target, even when multiple
+                        // mounts read the same UFS object. Batch routing resolves the source.
+                        if let Err(err) = self.async_cache_at_mount(path, Some(mount.clone())) {
+                            warn!("skip async cache request for {}: {}", path, err);
+                        }
+                    }
+
+                    read_path = ufs_path.full_path().to_owned();
+                    self.open_after_cache_miss(path, &ufs_path, &mount, reason)
+                        .await
                 }
             }
         };
@@ -1505,6 +1766,42 @@ impl FileSystem<UnifiedWriter, UnifiedReader> for UnifiedFileSystem {
             }
         };
         self.track("ListStatus", path.path(), "", fut).await
+    }
+
+    /// Expands a glob pattern into matching Curvine paths. As with
+    /// [`FileSystem::list_status`], only a cache_mode mount reads UFS, and it
+    /// does so literally (the unescaped name): a pattern under a mount is not
+    /// expanded. An fs_mode mount lists the Curvine tree.
+    async fn glob_status(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        let fut = async {
+            match self.get_mount_checked(path, RpcCode::GlobStatus).await? {
+                None => self.cv.glob_status(path).await,
+                Some((_, mount)) => {
+                    let literal = Path::from_str(curvine_fs_api::glob::unescape_glob(path.path()))?;
+                    let ufs_path = mount.get_ufs_path(&literal)?;
+                    mount.ufs()?.list_status(&ufs_path).await
+                }
+            }
+        };
+        self.track("GlobStatus", path.path(), "", fut).await
+    }
+
+    /// Expands a glob pattern into the matched entries themselves. As with
+    /// [`FileSystem::get_status`], only a cache_mode mount resolves the entry
+    /// in UFS; an fs_mode mount uses the Curvine tree.
+    async fn glob_entries(&self, path: &Path) -> FsResult<Vec<FileStatus>> {
+        let fut = async {
+            match self.get_mount_checked(path, RpcCode::GlobStatus).await? {
+                None => self.cv.glob_entries(path).await,
+                Some((_, mount)) => {
+                    let literal = Path::from_str(curvine_fs_api::glob::unescape_glob(path.path()))?;
+                    let ufs_path = mount.get_ufs_path(&literal)?;
+                    let status = mount.ufs()?.get_status(&ufs_path).await?;
+                    Ok(vec![status])
+                }
+            }
+        };
+        self.track("GlobEntries", path.path(), "", fut).await
     }
 
     async fn list_status_bytes(&self, path: &Path) -> FsResult<BytesMut> {
@@ -1703,6 +2000,101 @@ mod tests {
             ..MountInfo::default()
         };
         assert!(UnifiedFileSystem::check_mount_write(&read_write, RpcCode::Delete, &path).is_ok());
+    }
+
+    #[test]
+    fn cache_miss_counts_attempts_only_when_ufs_reads_are_allowed() {
+        use curvine_fs_api::Reader;
+
+        let rt = Arc::new(AsyncRuntime::single());
+        let mut fs = UnifiedFileSystem::with_rt(ClusterConf::default(), rt.clone()).unwrap();
+        let file = std::env::temp_dir().join(format!("curvine-miss-{}", std::process::id()));
+        let path = Path::new("/mnt/object").unwrap();
+        let ufs_path = Path::new(format!("file://{}", file.display())).unwrap();
+        let mount = MountValue::new(MountInfo {
+            ufs_path: ufs_path.full_path().to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let attempts = fs.metrics.ufs_fallback.with_label_values(&["cache_miss"]);
+        let before = attempts.get();
+        std::fs::write(&file, b"data").unwrap();
+        rt.block_on(async {
+            fs.enable_read_ufs = false;
+            assert!(fs
+                .open_after_cache_miss(&path, &ufs_path, &mount, "cache_miss")
+                .await
+                .is_err());
+            assert_eq!(attempts.get(), before);
+
+            fs.enable_read_ufs = true;
+            let mut reader = fs
+                .open_after_cache_miss(&path, &ufs_path, &mount, "cache_miss")
+                .await
+                .unwrap();
+            assert_eq!(reader.read_chunk(None).await.unwrap().len(), 4);
+            assert_eq!(attempts.get(), before + 1);
+            drop(reader);
+            std::fs::remove_file(file).unwrap();
+            assert!(fs
+                .open_after_cache_miss(&path, &ufs_path, &mount, "cache_miss")
+                .await
+                .is_err());
+            assert_eq!(attempts.get(), before + 2);
+        });
+    }
+
+    #[test]
+    fn glob_status_lists_a_cache_mode_mount_literally() {
+        use curvine_fs_api::FileSystem;
+
+        let dir = std::env::temp_dir().join(format!(
+            "curvine-glob-mount-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+
+        let mut conf = ClusterConf::default();
+        conf.client.mount_update_ttl_ms = 60_000;
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = UnifiedFileSystem::with_rt(conf, rt.clone()).unwrap();
+        fs.mount_cache
+            .insert_mount_for_test(MountInfo {
+                mount_id: 1,
+                cv_path: "/mnt".to_string(),
+                ufs_path: format!("file://{}", dir.display()),
+                write_type: WriteType::CacheMode,
+                access_mode: AccessMode::ReadWrite,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let statuses = rt
+            .block_on(fs.glob_status(&Path::from_str("/mnt").unwrap()))
+            .expect("list the mounted directory");
+        assert_eq!(statuses.len(), 2, "{statuses:?}");
+        assert!(statuses.iter().any(|s| s.name == "a.txt"));
+        assert!(statuses.iter().any(|s| s.name == "b.txt"));
+
+        let entries = rt
+            .block_on(fs.glob_entries(&Path::from_str("/mnt/a.txt").unwrap()))
+            .expect("list the mounted file entry");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "a.txt");
+
+        // A pattern under a cache_mode mount is not expanded; it is a literal
+        // (missing) name, matching list_status.
+        assert!(rt
+            .block_on(fs.glob_status(&Path::from_str("/mnt/*.txt").unwrap()))
+            .is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

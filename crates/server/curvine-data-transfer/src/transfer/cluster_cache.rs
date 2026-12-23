@@ -16,7 +16,7 @@ use curvine_client_core::file::CurvineFileSystem;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::Path;
-use curvine_model::{MountInfo, TransferKind, WorkerInfo};
+use curvine_model::{MountInfo, TransferKind, WorkerAddress, WorkerInfo};
 use curvine_runtime::common::LocalTime;
 use curvine_runtime::runtime::RpcRuntime;
 use log::warn;
@@ -41,6 +41,11 @@ type RejectedWorkerKinds = HashMap<(u32, String), HashSet<TransferKind>>;
 #[derive(Clone)]
 pub struct ClusterMetadataCache {
     fs: CurvineFileSystem,
+    /// Client used by the refresh loop. Its RPC futures run on this client's
+    /// runtime, so the loop must own a client built on a runtime of its own;
+    /// sharing the scheduler's runtime kept the snapshot stale while dispatch
+    /// parked every worker.
+    refresh_fs: CurvineFileSystem,
     snapshot: Arc<RwLock<ClusterSnapshot>>,
     rejected_worker_sessions: Arc<RwLock<HashSet<(u32, String)>>>,
     rejected_worker_kinds: Arc<RwLock<RejectedWorkerKinds>>,
@@ -59,8 +64,21 @@ impl ClusterMetadataCache {
         max_staleness: Duration,
         allow_stale_snapshot: bool,
     ) -> Self {
+        let refresh_fs = fs.clone();
+        Self::with_refresh_fs(fs, refresh_fs, max_staleness, allow_stale_snapshot)
+    }
+
+    /// `refresh_fs` is used only by the refresh loop; pass a client built on a
+    /// dedicated runtime when the caller shares `fs` with the scheduler.
+    pub fn with_refresh_fs(
+        fs: CurvineFileSystem,
+        refresh_fs: CurvineFileSystem,
+        max_staleness: Duration,
+        allow_stale_snapshot: bool,
+    ) -> Self {
         Self {
             fs,
+            refresh_fs,
             snapshot: Arc::new(RwLock::new(ClusterSnapshot::default())),
             rejected_worker_sessions: Arc::new(RwLock::new(HashSet::new())),
             rejected_worker_kinds: Arc::new(RwLock::new(HashMap::new())),
@@ -72,6 +90,20 @@ impl ClusterMetadataCache {
 
     pub fn snapshot(&self) -> ClusterSnapshot {
         self.snapshot.read().clone()
+    }
+
+    /// Address of the worker that ran a task attempt.
+    ///
+    /// An exact `(worker_id, session)` match is preferred. A restarted worker
+    /// keeps its numeric id but gets a new session, so the lookup falls back to
+    /// the id: the id identifies the node that ran the task, and historical
+    /// tasks keep their address after a restart. Only live workers are in the
+    /// snapshot, so a removed worker still resolves to `None`.
+    pub fn worker_address(&self, worker_id: u32, worker_session_id: &str) -> Option<WorkerAddress> {
+        if worker_id == 0 {
+            return None;
+        }
+        worker_address_in(&self.snapshot.read().workers, worker_id, worker_session_id)
     }
 
     #[cfg(test)]
@@ -170,8 +202,8 @@ impl ClusterMetadataCache {
     }
 
     async fn refresh_inner(&self) -> FsResult<()> {
-        let mounts = self.fs.get_mount_table().await?;
-        let fs_info = self.fs.get_filesystem_info().await?;
+        let mounts = self.refresh_fs.get_mount_table().await?;
+        let fs_info = self.refresh_fs.get_filesystem_info().await?;
         let mut workers = fs_info.live_workers;
         {
             let mut rejected = self.rejected_worker_sessions.write();
@@ -308,6 +340,24 @@ impl ClusterMetadataCache {
         self.find_mount_with_version(kind, source, target, &matches)
     }
 
+    /// Like [`Self::find_mount_with_refresh`], but always refreshes first. A
+    /// job that compares its snapshot with the live mount (resync) must not
+    /// start from an entry the cache kept across an unmount/mount or update.
+    pub fn find_mount_refreshed(
+        &self,
+        kind: TransferKind,
+        source: &Path,
+        target: &Path,
+        matches: impl Fn(&MountInfo) -> bool,
+    ) -> FsResult<MountSnapshot> {
+        {
+            let _guard = self.refresh_lock.lock();
+            // SubmitTransfer is synchronous and may run within a Tokio task.
+            self.refresh_blocking()?;
+        }
+        self.find_mount_with_version(kind, source, target, &matches)
+    }
+
     fn matching_mount_snapshot(
         snapshot: &ClusterSnapshot,
         matches: &impl Fn(&MountInfo) -> bool,
@@ -432,7 +482,7 @@ impl ClusterMetadataCache {
     }
 
     pub fn start_refresh_loop(self, interval: Duration, stop: Arc<AtomicBool>) {
-        let rt = self.fs.clone_runtime();
+        let rt = self.refresh_fs.clone_runtime();
         rt.spawn(async move {
             while !stop.load(Ordering::Relaxed) {
                 if let Err(err) = self.refresh().await {
@@ -448,6 +498,25 @@ impl ClusterMetadataCache {
 
 fn worker_supports_task(worker: &WorkerInfo, task_type: TransferKind) -> bool {
     worker.transfer_capabilities.task_types.contains(&task_type)
+}
+
+fn worker_address_in(
+    workers: &[WorkerInfo],
+    worker_id: u32,
+    worker_session_id: &str,
+) -> Option<WorkerAddress> {
+    let exact = workers.iter().find(|worker| {
+        !worker_session_id.is_empty()
+            && worker.worker_id() == worker_id
+            && worker.worker_session_id == worker_session_id
+    });
+    exact
+        .or_else(|| {
+            workers
+                .iter()
+                .find(|worker| worker.worker_id() == worker_id)
+        })
+        .map(|worker| worker.address.clone())
 }
 
 fn missing_task_capability(task_type: TransferKind) -> FsError {
@@ -517,11 +586,48 @@ mod tests {
         let legacy = worker(vec![TransferKind::Load, TransferKind::Export]);
         assert!(worker_supports_task(&legacy, TransferKind::Load));
     }
+
+    #[test]
+    fn worker_address_requires_the_matching_session() {
+        let mut first = worker(vec![TransferKind::Load]);
+        first.address.worker_id = 7;
+        first.address.hostname = "host-a".to_string();
+        first.address.ip_addr = "192.0.2.7".to_string();
+        first.address.rpc_port = 8995;
+        first.worker_session_id = "session-a".to_string();
+        let mut second = first.clone();
+        second.worker_session_id = "session-b".to_string();
+
+        let workers = [first, second];
+        let address = worker_address_in(&workers, 7, "session-a").unwrap();
+        assert_eq!(address.worker_id, 7);
+        assert_eq!(address.ip_addr, "192.0.2.7");
+        assert_eq!(address.rpc_port, 8995);
+        // A restarted worker keeps the id with a new session; historical tasks
+        // still resolve to the node, while an unknown id resolves to nothing.
+        assert_eq!(
+            worker_address_in(&workers, 7, "session-old")
+                .unwrap()
+                .ip_addr,
+            "192.0.2.7"
+        );
+        assert_eq!(
+            worker_address_in(&workers, 7, "").unwrap().ip_addr,
+            "192.0.2.7"
+        );
+        assert!(worker_address_in(&workers, 8, "session-a").is_none());
+    }
 }
 
 fn target_path_from_mount(kind: TransferKind, source: &str, mount: &MountInfo) -> Option<String> {
+    // A view shares the source's objects (its ufs_path is the resolved source
+    // subdirectory); preferring it would produce a view target and a different
+    // transfer job key.
+    if mount.bind_of.is_some() {
+        return None;
+    }
     let (from, to) = match kind {
-        TransferKind::Load => (&mount.ufs_path, &mount.cv_path),
+        TransferKind::Load | TransferKind::Resync => (&mount.ufs_path, &mount.cv_path),
         TransferKind::Export => (&mount.cv_path, &mount.ufs_path),
     };
     if !Path::has_prefix(source, from) {

@@ -121,6 +121,7 @@ pub(crate) fn errno_of(value: &FsError) -> i32 {
         FsError::ParentNotDir(_) => Some(libc::ENOTDIR),
         FsError::NotADirectory(_) => Some(libc::ENOTDIR),
         FsError::InvalidPath(_) => Some(libc::EINVAL),
+        FsError::NameTooLong(_) => Some(libc::ENAMETOOLONG),
         FsError::InvalidFileSize(_) => Some(libc::EFBIG),
         FsError::InvalidArgument(_) => Some(libc::EINVAL),
         FsError::DiskOutOfSpace(_) => Some(libc::ENOSPC),
@@ -133,6 +134,7 @@ pub(crate) fn errno_of(value: &FsError) -> i32 {
         FsError::InProgress(_) => Some(libc::EBUSY),
         FsError::UnsupportedUfsRead(_) => Some(libc::EOPNOTSUPP),
         FsError::ReadOnly(_) => Some(libc::EROFS),
+        FsError::CrossDevice(_) => Some(libc::EXDEV),
         _ => None,
     };
 
@@ -241,6 +243,15 @@ mod tests {
         let err: FuseError = elapsed.into();
         assert_eq!(err.errno, libc::ETIMEDOUT);
         assert_eq!(errno_label(err.errno), "ETIMEDOUT");
+    }
+
+    #[test]
+    fn name_too_long_maps_to_enametoolong() {
+        use curvine_core_error::ErrorExt;
+
+        let wire = FsError::name_too_long("path exceeds master limits").encode();
+        let err = FuseError::from(FsError::decode(wire));
+        assert_eq!(err.errno(), libc::ENAMETOOLONG);
     }
 
     #[test]

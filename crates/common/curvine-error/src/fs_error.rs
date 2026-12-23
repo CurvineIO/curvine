@@ -76,6 +76,8 @@ pub enum ErrorKind {
     SnapshotNotReady = 37,
     Encode = 38,
     Decode = 39,
+    CrossDevice = 40,
+    NameTooLong = 41,
 
     #[num_enum(default)]
     Common = 10000,
@@ -160,6 +162,10 @@ pub enum FsError {
     #[error("{0}")]
     InvalidPath(ErrorImpl<StringError>),
 
+    // The path or one of its names exceeds a filesystem limit (ENAMETOOLONG).
+    #[error("{0}")]
+    NameTooLong(ErrorImpl<StringError>),
+
     // Invalid operation argument (POSIX EINVAL), distinct from InvalidPath.
     #[error("{0}")]
     InvalidArgument(ErrorImpl<StringError>),
@@ -188,6 +194,10 @@ pub enum FsError {
     // Read-only file system or mount
     #[error("{0}")]
     ReadOnly(ErrorImpl<StringError>),
+
+    // Cross-mount rename/link (POSIX EXDEV).
+    #[error("{0}")]
+    CrossDevice(ErrorImpl<StringError>),
 
     // Pipeline replication error with failed worker info
     #[error("{0}")]
@@ -311,6 +321,10 @@ impl FsError {
         Self::ReadOnly(ErrorImpl::with_source(msg.into().into()))
     }
 
+    pub fn cross_device(msg: impl Into<String>) -> Self {
+        Self::CrossDevice(ErrorImpl::with_source(msg.into().into()))
+    }
+
     pub fn job_not_found(job_id: impl AsRef<str>) -> Self {
         let msg = format!("Job {} not found", job_id.as_ref());
         Self::JobNotFound(ErrorImpl::with_source(msg.into()))
@@ -362,6 +376,17 @@ impl FsError {
         Self::InvalidFileSize(ErrorImpl::with_source(msg.into()))
     }
 
+    // A block length above u32::MAX is a different constraint than the file
+    // size limit, so the message must name it or clients chase the wrong cap.
+    pub fn block_too_large(len: i64) -> Self {
+        let msg = format!(
+            "block length {} exceeds maximum supported block length {}",
+            len,
+            u32::MAX
+        );
+        Self::InvalidFileSize(ErrorImpl::with_source(msg.into()))
+    }
+
     pub fn parent_not_dir(path: impl AsRef<str>) -> Self {
         let msg = format!("{} is not a directory", path.as_ref());
         Self::ParentNotDir(ErrorImpl::with_source(msg.into()))
@@ -389,6 +414,10 @@ impl FsError {
     pub fn invalid_path(path: impl AsRef<str>, ext_msg: impl AsRef<str>) -> Self {
         let msg = format!("Path {} is invalid, {}", path.as_ref(), ext_msg.as_ref());
         Self::InvalidPath(ErrorImpl::with_source(msg.into()))
+    }
+
+    pub fn name_too_long(msg: impl Into<String>) -> Self {
+        Self::NameTooLong(ErrorImpl::with_source(msg.into().into()))
     }
 
     /// Invalid operation argument (maps to POSIX EINVAL).
@@ -475,6 +504,7 @@ impl FsError {
             FsError::BlockNotFound(_) => ErrorKind::BlockNotFound,
             FsError::Lease(_) => ErrorKind::Lease,
             FsError::InvalidPath(_) => ErrorKind::InvalidPath,
+            FsError::NameTooLong(_) => ErrorKind::NameTooLong,
             FsError::InvalidArgument(_) => ErrorKind::InvalidArgument,
             FsError::DiskOutOfSpace(_) => ErrorKind::DiskOutOfSpace,
             FsError::InProgress(_) => ErrorKind::InProgress,
@@ -483,6 +513,7 @@ impl FsError {
             FsError::Expired(_) => ErrorKind::Expired,
             FsError::UnsupportedUfsRead(_) => ErrorKind::UnsupportedUfsRead,
             FsError::ReadOnly(_) => ErrorKind::ReadOnly,
+            FsError::CrossDevice(_) => ErrorKind::CrossDevice,
             FsError::Pipeline(_) => ErrorKind::Pipeline,
             FsError::MinReplicasNotMet(_) => ErrorKind::MinReplicasNotMet,
             FsError::NoAvailableWorker(_) => ErrorKind::NoAvailableWorker,
@@ -626,6 +657,7 @@ impl ErrorExt for FsError {
             FsError::BlockNotFound(e) => FsError::BlockNotFound(e.ctx(ctx)),
             FsError::Lease(e) => FsError::Lease(e.ctx(ctx)),
             FsError::InvalidPath(e) => FsError::InvalidPath(e.ctx(ctx)),
+            FsError::NameTooLong(e) => FsError::NameTooLong(e.ctx(ctx)),
             FsError::InvalidArgument(e) => FsError::InvalidArgument(e.ctx(ctx)),
             FsError::DiskOutOfSpace(e) => FsError::DiskOutOfSpace(e.ctx(ctx)),
             FsError::InProgress(e) => FsError::InProgress(e.ctx(ctx)),
@@ -634,6 +666,7 @@ impl ErrorExt for FsError {
             FsError::Expired(e) => FsError::Expired(e.ctx(ctx)),
             FsError::UnsupportedUfsRead(e) => FsError::UnsupportedUfsRead(e.ctx(ctx)),
             FsError::ReadOnly(e) => FsError::ReadOnly(e.ctx(ctx)),
+            FsError::CrossDevice(e) => FsError::CrossDevice(e.ctx(ctx)),
             FsError::Pipeline(e) => FsError::Pipeline(e.ctx(ctx)),
             FsError::MinReplicasNotMet(e) => FsError::MinReplicasNotMet(e.ctx(ctx)),
             FsError::NoAvailableWorker(e) => FsError::NoAvailableWorker(e.ctx(ctx)),
@@ -671,6 +704,7 @@ impl ErrorExt for FsError {
             FsError::BlockNotFound(e) => e.encode(ErrorKind::BlockNotFound),
             FsError::Lease(e) => e.encode(ErrorKind::Lease),
             FsError::InvalidPath(e) => e.encode(ErrorKind::InvalidPath),
+            FsError::NameTooLong(e) => e.encode(ErrorKind::NameTooLong),
             FsError::InvalidArgument(e) => e.encode(ErrorKind::InvalidArgument),
             FsError::DiskOutOfSpace(e) => e.encode(ErrorKind::DiskOutOfSpace),
             FsError::InProgress(e) => e.encode(ErrorKind::InProgress),
@@ -679,6 +713,7 @@ impl ErrorExt for FsError {
             FsError::Expired(e) => e.encode(ErrorKind::Expired),
             FsError::UnsupportedUfsRead(e) => e.encode(ErrorKind::UnsupportedUfsRead),
             FsError::ReadOnly(e) => e.encode(ErrorKind::ReadOnly),
+            FsError::CrossDevice(e) => e.encode(ErrorKind::CrossDevice),
             FsError::Pipeline(e) => e.encode(ErrorKind::Pipeline),
             FsError::MinReplicasNotMet(e) => e.encode(ErrorKind::MinReplicasNotMet),
             FsError::NoAvailableWorker(e) => e.encode(ErrorKind::NoAvailableWorker),
@@ -719,6 +754,7 @@ impl ErrorExt for FsError {
             ErrorKind::BlockNotFound => FsError::BlockNotFound(de.into_string()),
             ErrorKind::Lease => FsError::Lease(de.into_string()),
             ErrorKind::InvalidPath => FsError::InvalidPath(de.into_string()),
+            ErrorKind::NameTooLong => FsError::NameTooLong(de.into_string()),
             ErrorKind::InvalidArgument => FsError::InvalidArgument(de.into_string()),
             ErrorKind::DiskOutOfSpace => FsError::DiskOutOfSpace(de.into_string()),
             ErrorKind::InProgress => FsError::InProgress(de.into_string()),
@@ -727,6 +763,7 @@ impl ErrorExt for FsError {
             ErrorKind::Expired => FsError::Expired(de.into_string()),
             ErrorKind::UnsupportedUfsRead => FsError::UnsupportedUfsRead(de.into_string()),
             ErrorKind::ReadOnly => FsError::ReadOnly(de.into_string()),
+            ErrorKind::CrossDevice => FsError::CrossDevice(de.into_string()),
             ErrorKind::Pipeline => FsError::Pipeline(de.into_string()),
             ErrorKind::MinReplicasNotMet => FsError::MinReplicasNotMet(de.into_string()),
             ErrorKind::NoAvailableWorker => FsError::NoAvailableWorker(de.into_string()),
@@ -755,6 +792,15 @@ mod tests {
     use super::ErrorKind;
     use crate::FsError;
     use curvine_core_error::{ErrorExt, ErrorImpl};
+
+    #[test]
+    fn name_too_long_round_trip() {
+        assert_eq!(ErrorKind::NameTooLong as i32, 41);
+        let error = FsError::name_too_long("path is too long").ctx("mkdir");
+        let decoded = FsError::decode(error.encode());
+        assert!(matches!(decoded, FsError::NameTooLong(_)));
+        assert!(decoded.to_string().contains("path is too long"));
+    }
 
     #[test]
     pub fn error_test() {

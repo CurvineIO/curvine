@@ -18,6 +18,7 @@
 
 use clap::{Parser, Subcommand};
 use curvine_alloc as _;
+use curvine_client::version;
 use curvine_config::ClusterConf;
 use curvine_core_error::CommonResult;
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
@@ -25,12 +26,11 @@ use curvine_s3_gateway::auth::{
     AccessKeyStoreEnum, CredentialEntry, CredentialStore, CurvineAccessKeyStore,
     LocalAccessKeyStore, SecretKey,
 };
-use curvine_sys::version;
 use rand::Rng;
 use std::sync::Arc;
 
 #[derive(Debug, Parser, Clone)]
-#[command(version = version::VERSION)]
+#[command(version = version::full_version())]
 pub struct ObjectArgs {
     #[arg(
         short,
@@ -105,7 +105,16 @@ fn main() -> CommonResult<()> {
         }
     };
 
-    curvine_runtime::common::Logger::init(conf.master.log.clone());
+    // A standalone gateway owns its logging: prefer the dedicated
+    // `[s3_gateway.log]` section and fall back to `[master.log]` so existing
+    // Gateway-only files keep working unchanged.
+    let log_section = if conf.s3_gateway.log.is_some() {
+        "[s3_gateway.log]"
+    } else {
+        "[master.log]"
+    };
+    curvine_runtime::common::Logger::init(conf.s3_gateway.log_conf(&conf.master.log).clone());
+    tracing::info!("S3 Gateway logging configured by {}", log_section);
 
     if let Some(Commands::Credential { action }) = &args.command {
         return handle_credential_command(&args, &conf, action.clone());

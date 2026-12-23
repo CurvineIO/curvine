@@ -2,6 +2,9 @@
 mod sql_record;
 mod task_result;
 
+mod batch_load;
+pub use batch_load::{BatchFile, BatchProbe, LoadBatchStore, BATCH_FILE_PREFIX, BATCH_RUN_PREFIX};
+
 mod store;
 pub use self::store::*;
 
@@ -23,9 +26,16 @@ mod mysql_store;
 pub use self::mysql_store::MysqlTransferStore;
 
 #[cfg(feature = "transfer-store-postgres")]
+mod pg_compat;
+#[cfg(feature = "transfer-store-postgres")]
 mod postgres_store;
 #[cfg(feature = "transfer-store-postgres")]
 pub use self::postgres_store::PostgresTransferStore;
+
+#[cfg(feature = "transfer-store-postgres")]
+mod postgres_async_worker;
+#[cfg(feature = "transfer-store-postgres")]
+pub use self::postgres_async_worker::AsyncPostgresWorker;
 
 mod metrics;
 pub use self::metrics::TransferMetrics;
@@ -50,6 +60,9 @@ pub use self::planner::{
     TaskDispatchContext, TaskPayloadBuilder, TransferPlanner, TransferPlannerPlugin,
 };
 
+mod resync_planner;
+pub use self::resync_planner::ResyncPlanner;
+
 #[cfg(test)]
 #[path = "tests/planner_routing_test.rs"]
 mod planner_routing_test;
@@ -58,8 +71,14 @@ mod planner_routing_test;
 #[path = "tests/planner_test.rs"]
 mod planner_test;
 
+#[cfg(test)]
+#[path = "tests/planner_walk_test.rs"]
+mod planner_walk_test;
+
 mod service;
-pub use self::service::{progress_to_proto, task_summary_to_proto, TransferService};
+pub use self::service::{
+    progress_to_proto, task_summary_to_proto, TransferService, TransferTaskFilter,
+};
 
 #[cfg(test)]
 #[path = "tests/service_test.rs"]

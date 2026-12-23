@@ -31,11 +31,11 @@
         <maven.compiler.target>1.8</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <java.version>1.8</java.version>
-        <test.runner.version>3.6.1</test.runner.version>
+        <test.runner.version>3.7.0</test.runner.version>
         <scala.version>2.12.18</scala.version>
         <scala.compat.version>2.12</scala.compat.version>
         <dependency.scope>compile</dependency.scope>
-        <protobuf.version>4.36.2</protobuf.version>
+        <protobuf.version>4.37.0</protobuf.version>
         <!-- Hadoop 3.5.0 is compiled for Java 17; the SDK still ships Java 8
              bytecode, so stay on the last Java 8 compatible line until the
              Java baseline moves. -->
@@ -68,7 +68,7 @@
         <dependency>
             <groupId>com.github.luben</groupId>
             <artifactId>zstd-jni</artifactId>
-            <version>1.6.0-1</version>
+            <version>1.6.0-2</version>
             <scope>test</scope>
         </dependency>
 
@@ -245,7 +245,7 @@
             <plugin>
                 <groupId>net.alchim31.maven</groupId>
                 <artifactId>scala-maven-plugin</artifactId>
-                <version>4.10.0</version>
+                <version>4.10.2</version>
                 <executions>
                     <execution>
                         <id>scala-compile</id>
@@ -366,14 +366,6 @@
                                         <exclude>org/slf4j/impl/**</exclude>
                                         <exclude>org/apache/log4j/**</exclude>
                                         <exclude>org/apache/hadoop/**</exclude>
-                                        <exclude>io/curvine/S3aProxyFileSystem.class</exclude>
-                                        <exclude>io/curvine/S3aProxyFileSystem$*</exclude>
-                                        <exclude>io/curvine/CosnProxyFileSystem.class</exclude>
-                                        <exclude>io/curvine/CosnProxyFileSystem$*</exclude>
-                                        <exclude>io/curvine/CurvineFilesystemProvider.class</exclude>
-                                        <exclude>io/curvine/CurvineFilesystemProvider$*</exclude>
-                                        <exclude>io/curvine/CurvineFallbackInputStream.class</exclude>
-                                        <exclude>io/curvine/CurvineFallbackInputStream$*</exclude>
                                         <exclude>io/curvine/CurvineShell.class</exclude>
                                         <exclude>scala/**</exclude>
                                         <exclude>io/curvine/bench/**</exclude>
@@ -435,7 +427,7 @@
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
                 <artifactId>build-helper-maven-plugin</artifactId>
-                <version>3.8.0</version>
+                <version>3.9.0</version>
                 <executions>
                     <execution>
                         <id>add-source</id>

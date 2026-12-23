@@ -88,9 +88,13 @@ impl OpenAction {
             libc::O_RDONLY => Ok(Self::ReadOnly),
             libc::O_WRONLY => Ok(Self::WriteOnly),
             libc::O_RDWR => Ok(Self::ReadWrite),
+            // O_ACCMODE == 3 is not a real access mode: Linux VFS treats it as
+            // "requires read+write" and only an implementation that cannot do
+            // that returns an error. EINVAL is the right answer here, and
+            // callers must not read EOPNOTSUPP as "filesystem cannot do this".
             _ => err_fuse!(
-                libc::EOPNOTSUPP,
-                "Failed to open: Not supported open flag {}",
+                libc::EINVAL,
+                "Failed to open: invalid access mode in flags {}",
                 flags
             ),
         }
@@ -382,4 +386,33 @@ pub struct Ioctl<'a> {
     pub header: &'a fuse_in_header,
     pub arg: &'a fuse_ioctl_in,
     pub in_data: &'a [u8],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OpenAction;
+
+    /// `O_ACCMODE == 3` is an invalid access mode; Linux answers EINVAL, and
+    /// callers must not read it as "filesystem does not support this operation".
+    #[test]
+    fn invalid_access_mode_is_einval() {
+        let err = OpenAction::try_from(3 | libc::O_CREAT as u32).unwrap_err();
+        assert_eq!(err.errno(), libc::EINVAL);
+    }
+
+    #[test]
+    fn valid_access_modes_are_accepted() {
+        assert_eq!(
+            OpenAction::try_from(libc::O_RDONLY as u32).unwrap(),
+            OpenAction::ReadOnly
+        );
+        assert_eq!(
+            OpenAction::try_from(libc::O_WRONLY as u32).unwrap(),
+            OpenAction::WriteOnly
+        );
+        assert_eq!(
+            OpenAction::try_from(libc::O_RDWR as u32).unwrap(),
+            OpenAction::ReadWrite
+        );
+    }
 }

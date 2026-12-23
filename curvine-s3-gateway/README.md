@@ -31,7 +31,7 @@ master_addrs = [
 ]
 ```
 
-Gateway settings live in the `[s3_gateway]` section, see [Configuration File](#configuration-file). The S3 API listens on `s3_gateway.listen` (default `0.0.0.0:9900`) and the metrics server on `s3_gateway.web_port` (default `9003`). The FUSE client also uses port `9003` by default, so change one of them if both run on the same host.
+Gateway settings live in the `[s3_gateway]` section, see [Configuration File](#configuration-file). The S3 API listens on `s3_gateway.listen` (default `0.0.0.0:9900`) and the metrics server on `s3_gateway.web_port` (default `9005`). The default stays clear of the master, worker and FUSE web ports (`9001`, `9002`, `9003`), so the gateway and FUSE can run on the same host without overrides. Releases before #2876 defaulted to `9003`; set `web_port = 9003` explicitly to keep scraping `/metrics` or probing `/healthz` on the old port.
 
 ### 2. Create a credential
 
@@ -62,6 +62,13 @@ Put `--conf` before `credential` so the command uses the same credential store a
 ```
 
 `--listen` and `--region` override the values from `[s3_gateway]`, except when they equal the built-in defaults (`0.0.0.0:9900`, `us-east-1`). The binary treats those values as "not set", so `--listen 0.0.0.0:9900` falls back to `s3_gateway.listen`.
+
+To run the gateway together with the rest of the cluster:
+
+- **systemd**: `bin/curvine-systemd.sh install` also installs `curvine-s3-gateway.service`, which runs `bin/curvine-s3-gateway.sh run` in the foreground. It is not enabled by default; run `systemctl enable --now curvine-s3-gateway.service` on the hosts that serve S3. See [build/systemd/README.md](../build/systemd/README.md).
+- **Cluster scripts**: set `CURVINE_ENABLE_S3_GATEWAY=1` in `conf/curvine-env.sh`. `bin/local-cluster.sh` and `bin/restart-all.sh` then start the gateway after master and worker and stop it before them. With the flag off (the default) they do not start it, but they still stop a gateway that has a pid file, so a restart never leaves one running unmanaged.
+
+Pick one of the two per host. A gateway under systemd writes no pid file, so while `curvine-s3-gateway.service` is active the scripts skip starting a second gateway and print a message instead.
 
 ### 4. Run several gateways
 
@@ -147,8 +154,17 @@ enable_distributed_auth = false
 cache_refresh_interval_secs = 30
 # GET read chunk size in MiB
 get_chunk_size_mb = 1.0
-# Gateway metrics/health web port
-web_port = 9003
+# Gateway metrics/health web port (9003 before #2876)
+web_port = 9005
+
+# Optional dedicated logging for this gateway process, see Logging Configuration
+# [s3_gateway.log]
+# level = "info"
+# log_dir = "logs"
+# file_name = "s3-gateway.log"
+# max_file_size_mb = 100
+# time_rotation = "daily"
+# max_log_files = 10
 ```
 
 ### Command Line Arguments
@@ -379,18 +395,43 @@ curl http://localhost:9900/healthz
 
 The gateway refuses to start when it finds no credential: none in `[s3_gateway]`, none in the credential store and none in the environment. Create one first, see [Create a credential](#2-create-a-credential), or set `CURVINE_S3_ALLOW_EMPTY_CREDENTIALS=1` to start it anyway.
 
-On a running gateway, `/healthz` on the S3 port needs no signature. It answers `200 ok`, or `503 no credentials configured` while the credential store is empty, for example after a start with `CURVINE_S3_ALLOW_EMPTY_CREDENTIALS=1` or after every credential was removed. A credential added while the gateway runs is picked up within `s3_gateway.cache_refresh_interval_secs` (default `30`). The web port (`s3_gateway.web_port`, default `9003`) also serves `/healthz`, which always answers `ok` without checking credentials, and Prometheus metrics at `/metrics`.
+On a running gateway, `/healthz` on the S3 port needs no signature. It answers `200 ok`, or `503 no credentials configured` while the credential store is empty, for example after a start with `CURVINE_S3_ALLOW_EMPTY_CREDENTIALS=1` or after every credential was removed. A credential added while the gateway runs is picked up within `s3_gateway.cache_refresh_interval_secs` (default `30`). The web port (`s3_gateway.web_port`, default `9005`) also serves `/healthz`, which always answers `ok` without checking credentials, and Prometheus metrics at `/metrics`.
 
 ### Logging Configuration
 
-The gateway logs with the `log` entry of the `[master]` section in the file passed with `--conf`. `RUST_LOG` has no effect, because this logger is installed before the gateway starts. For debug logs on the console:
+The gateway logs with the `[s3_gateway.log]` section when the file has one, and with `[master.log]` otherwise. Both use the same schema, so the gateway logs to its own destination and rotation policy without affecting the master, and existing Gateway-only files keep working unchanged. `RUST_LOG` has no effect, because this logger is installed before the gateway starts.
 
 ```toml
-[master]
-log = { level = "debug", log_dir = "stdout" }
+[s3_gateway.log]
+# trace, debug, info (default), warn or error
+level = "info"
+# Directory for the log files (default "logs"), or "stdout" / "stderr"
+log_dir = "logs"
+# Base name of the log file; defaults to "curvine.log" when not set
+file_name = "s3-gateway.log"
+# Rotate at this size in MB (0 removes the size limit, see below)
+max_file_size_mb = 100
+# "daily" or "hourly"; empty means no time-based rotation
+# time_rotation = "daily"
+# Number of rotated files to keep (default 10)
+# max_log_files = 10
 ```
 
-`level` is one of `trace`, `debug`, `info` (the default), `warn` and `error`. `log_dir` is a directory for the log files (default `logs`), or `stdout` or `stderr`. A master that reads the same file gets the same settings, so give the gateway its own copy of the file if that matters.
+`log_dir` is a directory for the log files (default `logs`), or `stdout` or `stderr`; the file is only rotated when `log_dir` is a directory. Keys you leave out of a present `[s3_gateway.log]` take the plain defaults above, not the values from `[master.log]`, so set `file_name` explicitly when the gateway should write its own file.
+
+Rotation cannot be turned off completely. `max_file_size_mb = 0` removes the size limit, but with `time_rotation` empty as well the logger falls back to daily rotation so a log file never grows without limit; an unrecognized `time_rotation` value is logged and falls back to daily in the same way. To keep rotation predictable, pick `daily`, `hourly`, or a non-zero `max_file_size_mb`.
+
+Without `[s3_gateway.log]`, the gateway reads `[master.log]` verbatim, which is the historical behavior and still the right choice when a Gateway-only file has no dedicated section. Master and worker logging ignore `[s3_gateway.log]` entirely.
+
+For debug logs on the console:
+
+```toml
+[s3_gateway.log]
+level = "debug"
+log_dir = "stdout"
+```
+
+On startup the gateway logs which section configured it, so either form is easy to confirm.
 
 ### Metrics
 
@@ -418,7 +459,7 @@ The gateway provides detailed logging for monitoring:
    echo $AWS_SECRET_ACCESS_KEY
    
    # More detail in the gateway log: set level = "debug" in the
-   # [master] log entry (see Logging Configuration)
+   # [s3_gateway.log] section (see Logging Configuration)
    ```
 
 3. **Configuration File Errors**
@@ -453,8 +494,9 @@ The gateway provides detailed logging for monitoring:
 Set the level in the file passed with `--conf` (see [Logging Configuration](#logging-configuration)), then start the gateway with that file:
 
 ```toml
-[master]
-log = { level = "debug", log_dir = "stdout" }  # "trace" is more verbose
+[s3_gateway.log]
+level = "debug"  # "trace" is more verbose
+log_dir = "stdout"
 ```
 
 ```bash

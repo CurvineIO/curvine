@@ -24,7 +24,7 @@ mod rpc_code;
 pub use self::rpc_code::RpcCode;
 
 mod reader;
-pub use self::reader::Reader;
+pub use self::reader::{Reader, UfsReadSource};
 
 mod writer;
 pub use self::writer::Writer;
@@ -34,6 +34,8 @@ pub use self::filesystem::FileSystem;
 
 mod list_stream;
 pub use self::list_stream::ListStream;
+
+pub mod glob;
 
 pub mod local;
 

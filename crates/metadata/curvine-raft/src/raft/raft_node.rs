@@ -289,6 +289,13 @@ where
                 // log store application snapshot.
                 snapshot.data = data.encode_to_vec();
                 ps.log_store.apply_snapshot(snapshot.clone())?;
+                // A snapshot taken while UFS side effects were still owed
+                // carries that journal range in its payload. Restore it below
+                // `first_index` so UFS replay can finish after this member is
+                // promoted. A range that cannot be restored is reported and
+                // left to the UFS replayer's gap detection: failing here would
+                // keep the member from ever starting again.
+                ps.restore_owed_entries(&data)?;
                 crate::fault_point! {
                     async,
                     name: "raft.recovery.snapshot.before_apply",
@@ -903,6 +910,17 @@ where
             self.role_monitor.step_down();
         }
 
+        // raft-rs puts only messages that may leave before persistence in
+        // `messages()`; replies that must wait go to `persisted_messages()`.
+        // A leader's MsgAppend does not depend on its own log being durable
+        // (Raft thesis §10.2.1): ship it first so the followers' fsync overlaps
+        // the local one. Commit still cannot pass the local tail: this driver
+        // steps the followers' acks only after the synchronous append below has
+        // returned, and raft-rs self-acks the leader's entries only in `advance`.
+        if self.is_leader() && !ready.messages().is_empty() {
+            self.send_messages(ready.take_messages()).await?;
+        }
+
         // Persist entries before the HardState that may commit them. A crash may
         // leave extra uncommitted entries, but must never leave commit past tail.
         if !ready.entries().is_empty() {
@@ -914,7 +932,8 @@ where
             store.set_hard_state(hs)?;
         }
 
-        // Raft messages may be sent only after their Ready state is durable.
+        // A follower's or candidate's messages may be sent only after their
+        // Ready state is durable.
         if !ready.messages().is_empty() {
             self.send_messages(ready.take_messages()).await?;
         }

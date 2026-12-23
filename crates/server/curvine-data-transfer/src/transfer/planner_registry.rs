@@ -32,12 +32,15 @@ impl PlannerRegistry {
         Self::default()
     }
 
-    /// A registry for the two built-in kinds, shared by submission and planning.
-    pub fn with_load_export() -> Arc<Self> {
+    /// A registry for the built-in kinds, shared by submission and planning.
+    pub fn with_builtin() -> Arc<Self> {
         let mut registry = Self::new();
         registry
             .register(super::LoadExportPlanner)
             .expect("Load/Export planner registration must be unique");
+        registry
+            .register(super::ResyncPlanner)
+            .expect("Resync planner registration must be unique");
         Arc::new(registry)
     }
 

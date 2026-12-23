@@ -13,6 +13,8 @@
 // limitations under the License.
 
 use curvine_codec::{CodecResult, Decode, Encode, Reader, Writer};
+use curvine_core_error::err_ext;
+use curvine_error::{FsError, FsResult};
 use curvine_model::{BlockLocation, CommitBlock, FileAllocOpts, WorkerAddress};
 use serde::{Deserialize, Serialize};
 
@@ -30,7 +32,7 @@ impl BlockMeta {
     pub fn new(id: i64, len: i64) -> Self {
         Self {
             id,
-            len: len as u32,
+            len: u32::try_from(len).expect("BlockMeta::new length must fit in u32"),
             replicas: 1,
             locs: None,
             alloc_opts: None,
@@ -70,10 +72,23 @@ impl BlockMeta {
         self.len() == 0
     }
 
-    pub fn commit(&mut self, commit: &CommitBlock) {
-        self.len = (self.len as i64).max(commit.block_len) as u32;
+    /// Validates a commit without applying it, so a batch can be checked as a
+    /// whole before any block in it changes.
+    pub fn checked_len(&self, commit: &CommitBlock) -> FsResult<u32> {
+        // block_len is client-supplied, so reject an out-of-range length before
+        // touching the inode: a silent cast would persist a truncated block.
+        let new_len = (self.len as i64).max(commit.block_len);
+        let Ok(len) = u32::try_from(new_len) else {
+            return err_ext!(FsError::block_too_large(new_len));
+        };
+        Ok(len)
+    }
+
+    pub fn commit(&mut self, commit: &CommitBlock) -> FsResult<()> {
+        self.len = self.checked_len(commit)?;
         let _ = self.locs.take();
         let _ = self.alloc_opts.take();
+        Ok(())
     }
 
     pub fn assign_worker(&mut self, workers: &[WorkerAddress]) -> bool {
@@ -121,5 +136,47 @@ impl Decode for BlockMeta {
             locs,
             alloc_opts,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BlockMeta;
+    use curvine_error::FsError;
+    use curvine_model::CommitBlock;
+
+    fn commit(block_id: i64, block_len: i64) -> CommitBlock {
+        CommitBlock {
+            block_id,
+            block_len,
+            locations: vec![],
+        }
+    }
+
+    #[test]
+    fn commit_keeps_the_larger_length() {
+        let mut meta = BlockMeta::new(1, 10);
+        meta.commit(&commit(1, 12)).unwrap();
+        assert_eq!(meta.len(), 12);
+        meta.commit(&commit(1, 4)).unwrap();
+        assert_eq!(meta.len(), 12, "a shorter replay must not shrink the block");
+    }
+
+    #[test]
+    fn commit_rejects_a_length_beyond_u32() {
+        let mut meta = BlockMeta::new(1, 10);
+        let err = meta
+            .commit(&commit(1, u32::MAX as i64 + 1))
+            .expect_err("an out-of-range commit must be rejected");
+        assert!(
+            matches!(err, FsError::InvalidFileSize(_)),
+            "the rejection must stay EFBIG: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("block length 4294967296") && msg.contains("4294967295"),
+            "the error must name the block-length limit, not the file-size limit: {msg}"
+        );
+        assert_eq!(meta.len(), 10, "a rejected commit must not touch the block");
     }
 }

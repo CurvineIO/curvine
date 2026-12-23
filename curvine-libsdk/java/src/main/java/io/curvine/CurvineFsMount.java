@@ -154,6 +154,14 @@ public class CurvineFsMount {
         });
     }
 
+    public byte[] globStatus(String path) throws IOException {
+        return filesystem.withOpen(nativeHandle -> {
+            byte[] bytes = CurvineNative.globStatus(nativeHandle, path);
+            checkError(bytes);
+            return bytes;
+        });
+    }
+
     public void rename(String src, String dst) throws IOException {
         filesystem.withOpen(nativeHandle -> {
             checkError(CurvineNative.rename(nativeHandle, src, dst));

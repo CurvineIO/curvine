@@ -47,6 +47,7 @@ Focus **exclusively on code content**:
 | Design | Naming, module boundaries, abstractions, consistency with existing patterns; challenge speculative generality; a refactor must **reduce** the concepts a reader holds, not relocate the same branches |
 | Tests | Assertions fail on the intended regression; real entry path (client/fuse/CSI/CLI) where the bug lives |
 | Performance | Potential performance impact on critical paths: **data read/write** (block I/O patterns, extra buffer copies, sync/fsync frequency, read amplification), **message communication** (RPC payload size, serialization/deserialization overhead, extra network round trips, connection churn), and **metadata operations** (inode lookup cost, lock granularity and hold time, journal/rocksdb write amplification). Trace hot-path call chains to judge whether the change adds work per request/block/message. Any change likely to cause a significant performance regression **must** generate a comment with concrete improvement suggestions (e.g., batching, caching, avoiding copies, narrowing locks, async-ifying blocking calls). |
+| Schema changes | **I/O-moving master RocksDB structure changes** — column family additions/removals, key-layout changes, `DBConf`/table options affecting write/compaction/memory/scan behavior, or fields on hot records (`InodeView`, `BlockLocation`, encoded via `MetadataCodec` / `curvine-codec`) — require performance test result data (before/after metadata benchmark, write amplification/compaction, startup/replay, upgrade over existing data). Appending an optional field to a cold record such as `MountInfo` (written only on mount add/remove) needs the compatibility test below, not benchmark data, unless it can affect I/O. **New message fields** — proto fields require a backward-compatibility test (old payload decoded by new code with documented defaults; old reader ignores the unknown field or a new-client -> old-server test). Persisted record fields (`curvine-codec`) require a schema version bump gated by `reader.version() >= N`, a test decoding a previous-version record (old data, new reader) with documented defaults, and an explicit downgrade statement: older readers reject newer schema versions and trailing bytes, so downgrade is refused rather than silently mis-decoded unless an explicit migration is added. |
 | Dependencies | `Cargo.toml` / `Cargo.lock` additions and version bumps; changelog, lockfile diff, and whether the existing stack already solves the need |
 
 **Ignore:** commit message quality, PR description wording, pure formatting nits (run `make format` separately), and issues already enforced by a green gate (`cargo fmt`, clippy, PR title check, compile CI). Ignore PR wording as a review axis; still **read** the PR body to reconstruct intent and the author's verification story.
@@ -77,6 +78,8 @@ Prefer the remedy that removes moving pieces over one that spreads the same comp
 6. **Wire compatibility.** Breaking proto/RPC/SDK changes are called out with a migration path or an explicit compatibility decision.
 7. **Backward-compatible evolution of functions and proto messages.** New parameters on Rust functions and public struct fields **must** be appended at the end and be defaultable. New proto fields **must** use the next unused (highest) field number and be `optional` (proto2) or `optional`/without `required`-style semantics (proto3), never `required`. Reordering, renumbering, reusing, or retagging existing proto fields, and inserting new `required` fields into an existing message, are blockers. See [references/manual-checks.md](references/manual-checks.md#backward-compatible-evolution).
 8. **No deferred cleanup.** "I'll clean it up later" is not acceptable unless this PR files or links a follow-up issue with an owner. Wire-compat leftovers and incomplete detach cleanup must be fixed here.
+9. **I/O-moving master RocksDB structure changes carry test result data.** A PR that can move RocksDB I/O — adding or removing a column family, changing the key-prefix layout, changing `DBConf`/table options that affect write, compaction, memory, or scan behavior, or adding/removing/retyping fields on hot records such as `InodeView` and `BlockLocation` — **must** include the corresponding test result data, because these sit on the hottest metadata path and can regress write amplification, compaction, and scan cost broadly. Require before/after numbers for the affected metadata operations, RocksDB write-amplification/compaction metrics, master startup/replay over a populated database, and an upgrade/restart check over data written by the previous version. An I/O-moving structure change with no test result data is `must-fix`. Appending an optional field to a cold record such as `MountInfo` (written only on mount add/remove) does not require a metadata benchmark, RocksDB write-amplification metrics, or a startup/replay run unless the change can affect I/O; it is still subject to the compatibility test in requirement 10. See [references/manual-checks.md](references/manual-checks.md#master-rocksdb-structure-changes).
+10. **New message fields carry a backward-compatibility test.** Adding a field to a proto message or a persisted metadata record **must** include a compatibility test: the new code decodes a payload produced by the previous version (field absent) with the documented default and unchanged behavior. For **proto messages**, a previous-version reader must tolerate a populated new-version payload (unknown fields ignored; or a new-client -> old-server test). For **persisted records** (`curvine-codec`), old readers reject newer schema versions and trailing bytes, so require a schema version bump with a `reader.version() >= N` gate and documented defaults, a test decoding a previous-version record (old data, new reader), and an explicit downgrade statement: downgrade is refused (old readers reject the newer schema version rather than mis-decode it) unless an explicit migration is added. A PR that adds a message field without the matching test is `must-fix`. See [references/manual-checks.md](references/manual-checks.md#compatibility-tests-for-new-message-fields).
 
 ## Communication Rules
 
@@ -179,7 +182,7 @@ The map orients the review; it does not replace reading surrounding code.
 
 **Reconstruct intent before reading production code.** From the PR title, body, and linked issue, write one sentence: what behavior should change, and why. If that sentence cannot be formed, stop and ask — do not review hunks against an invented spec.
 
-**Inspect the verification story** in the same pass: which tests the author ran, which dirty crates they cover, and any manual check. A green CI job is not a substitute. Missing crate-level evidence for a behavior change is `must-fix`.
+**Inspect the verification story** in the same pass: which tests the author ran, which dirty crates they cover, and any manual check. A green CI job is not a substitute. Missing crate-level evidence for a behavior change is `must-fix`. When the diff adds message fields or can move master RocksDB I/O, the PR body must also carry the compatibility tests required by requirement 10 and, for requirement 9's I/O-moving structure changes, the benchmark test data.
 
 Ignore comments authored by:
 
@@ -216,6 +219,8 @@ Inspect the actual code changes using [references/manual-checks.md](references/m
 * lifecycle / concurrency defects (races, cancellation, incomplete cleanup)
 * interface-contract mismatches (proto, fs-api, SDK both sides)
 * backward-compatibility violations: new function/struct/proto parameters not appended at the end; new proto fields marked `required` instead of `optional`; reordered/renumbered/reused field numbers
+* I/O-moving master RocksDB structure changes (column families, key layout, `DBConf`/table options, hot record fields such as `InodeView`/`BlockLocation`) without the required test result data; cold record field appends such as `MountInfo` need only the compatibility test
+* new message fields without the matching backward-compatibility test: proto fields need old payload decoded by new code with documented defaults and old-reader unknown-field tolerance (or a new-client -> old-server test); persisted `curvine-codec` records need old-data/new-reader coverage with documented defaults plus an explicit downgrade statement (downgrade refused)
 * performance regressions in critical paths — if the impact is significant, drafting a **quantified** comment with improvement suggestions is mandatory
 * missing validation or edge-case handling
 * unsafe or brittle logic (`unwrap` on hot paths, `unsafe`, lock order)
@@ -234,7 +239,22 @@ Prefer line-specific comments when possible.
 
 Use a general PR comment only for cross-file or high-level issues.
 
-## Step 5: Build a Local Draft Checklist
+## Step 5: Write the PR Analysis in Chinese
+
+After the code review (Steps 3-4), write a local analysis block in the chat explaining the PR in Chinese. Output it before the findings table, using this template:
+
+```markdown
+## PR Analysis
+
+- **Problem**: <what the PR fixes, and why the problem exists>
+- **Feature**: <what behavior or capability is added or changed>
+- **Context**: <linked issue, related PRs, affected layers/crates, constraints and background>
+- **Approach**: <how the change solves it - key mechanisms, data flow, design choices>
+```
+
+Base the analysis on the reconstructed intent plus the code actually read — do not copy the PR description. Keep each section to a few sentences. Write the prose in Chinese, and translate the headings and labels into Chinese as well (this file stays English; only the chat output is Chinese). Keep code identifiers, paths, and SHAs verbatim. This block is PR-level and is written once, before the findings table; the closing Wrap-up Summary is the per-comment record, so do not duplicate its content here. This block is for the local chat only and must never be posted to GitHub.
+
+## Step 6: Build a Local Draft Checklist
 
 Before posting anything, output a local checklist for the user.
 
@@ -276,7 +296,16 @@ After the findings table, record a **local verdict** (do not post this block to 
 
 Do not choose Approve without evidence of review. A findings table with zero comments is valid when the change is sound; still state what was inspected.
 
-## Step 6: Draft the Review Comments Locally
+### Generate the local HTML report
+
+After recording the local verdict, use [cv-review-report](../cv-review-report/SKILL.md)
+to produce `.review/pr-<number>/report.html` from the exact reviewed merge base and
+head. Include the reviewed findings, file-level explanations, and hunk-level
+explanations. Report its path to the user before requesting any posting approval.
+If the report cannot be generated, explain the limitation rather than claiming it
+exists. The report is local and does not authorize or replace GitHub review comments.
+
+## Step 7: Draft the Review Comments Locally
 
 For each draft comment, include:
 
@@ -314,7 +343,7 @@ Required: write_block now copies the packet into a new Vec on every call. On the
 or write in place to avoid the copy.
 ```
 
-## Step 7: Ask for Confirmation Before Posting
+## Step 8: Ask for Confirmation Before Posting
 
 Before posting anything, pass every drafted comment through
 [cv-sensitive-review](../cv-sensitive-review/SKILL.md):
@@ -329,7 +358,7 @@ After listing the local draft comments and the verdict, stop and ask the user to
 
 Do not submit anything to GitHub until the user explicitly says to proceed.
 
-## Step 8: Submit Comments to GitHub After Confirmation
+## Step 9: Submit Comments to GitHub After Confirmation
 
 When submitting GitHub comments from the shell, always pass the review body through a HEREDOC or another shell-safe quoted form. Do **not** embed raw backticks directly inside a double-quoted shell argument, because shell command substitution can corrupt the posted comment text.
 
@@ -379,16 +408,20 @@ Post only the comments the user approved.
 - [ ] Dirty crates / layers mapped from the file list
 - [ ] Tests reviewed before production implementation
 - [ ] Changed files read in full (not just hunks)
+- [ ] PR analysis block written in Chinese after the code review (problem / feature / context / approach)
 - [ ] Callers / definitions of changed symbols checked
 - [ ] Dead code listed; deletion not assumed
 - [ ] Module conventions verified (sources of truth / existing patterns)
 - [ ] Manual checks applied for contracts, lifecycle, consumer fit, test strength
 - [ ] Backward compatibility verified: new function/struct/proto parameters appended at the end; new proto fields are `optional`/`repeated` with new field numbers; no reordered/renumbered/reused fields
+- [ ] I/O-moving master RocksDB structure changes (column families, key layout, `DBConf`/table options, hot record fields such as `InodeView`/`BlockLocation`) carry the required test result data: before/after metadata benchmark, write amplification/compaction metrics, startup/replay, upgrade over existing data; cold record appends (e.g. `MountInfo`) are covered by the compatibility test below
+- [ ] New message/proto fields carry the matching backward-compatibility test: proto fields — old payload (field absent) decoded by the new code with documented defaults, plus old-reader unknown-field tolerance (or new-client -> old-server); persisted `curvine-codec` records — old data decoded by the new code with documented defaults plus an explicit downgrade statement (downgrade refused: old readers reject newer schema versions and trailing bytes)
 - [ ] Cargo.toml / Cargo.lock reviewed when present
 - [ ] Performance impact assessed for data read/write, RPC, and metadata paths; significant regressions have mandatory quantified comments with suggestions
 - [ ] Structural findings include a named remedy
 - [ ] Findings table produced with severity (`blocker` / `must-fix` / `suggestion`)
 - [ ] Local verdict recorded (Approve / Request changes / Comment) with evidence
+- [ ] Local HTML report generated, or its generation failure explained
 - [ ] User decided on next action (fix / post / discuss)
 - [ ] Review posted only after explicit approval; posted comments use Critical / Required / Optional prefixes
 - [ ] Wrap-up summary emitted per the Wrap-up Summary section, including its Chinese translation
@@ -411,6 +444,7 @@ Then append the same summary in Chinese under a `### Summary (Chinese)` heading:
 ## Related
 
 * Handle existing reviewer comments → [cv-address-pr-review](../cv-address-pr-review/SKILL.md)
+* Explain the review in a local interactive report → [cv-review-report](../cv-review-report/SKILL.md)
 * Fix findings and update PR → [cv-create-pr](../cv-create-pr/SKILL.md)
 * Review during issue fix → [cv-handle-issue](../cv-handle-issue/SKILL.md)
 * CSI-specific scenarios → [cv-csi-test](../cv-csi-test/SKILL.md)

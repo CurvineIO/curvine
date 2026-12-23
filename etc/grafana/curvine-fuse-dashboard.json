@@ -575,7 +575,7 @@
         "textMode": "auto",
         "orientation": "auto"
       },
-      "description": "increase over range. reason=completed|run_all_error|run_all_panic|term_signal|fd_watcher. No data means no shutdowns in the selected range (expected in a healthy running cluster)."
+      "description": "increase over range. reason=completed|run_all_error|run_all_panic|term_signal|fd_watcher|watcher_gone. No data means no shutdowns in the selected range (expected in a healthy running cluster)."
     },
     {
       "id": 7,

@@ -177,6 +177,7 @@ pub struct TransferTenantsCommand {
 enum TransferKindArg {
     Load,
     Export,
+    Resync,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -513,6 +514,7 @@ impl From<TransferKindArg> for TransferKind {
         match value {
             TransferKindArg::Load => TransferKind::Load,
             TransferKindArg::Export => TransferKind::Export,
+            TransferKindArg::Resync => TransferKind::Resync,
         }
     }
 }
@@ -550,7 +552,7 @@ fn print_jobs_table(jobs: &[TransferJobStatusProto], full_id: bool, verbose: boo
             display_id(&job.job_id, full_id),
             kind_name(job.kind).to_string(),
             state_name(job.state).to_string(),
-            progress_text(job.progress.loaded_size, job.progress.total_size),
+            job_progress_text(job),
         ];
         if verbose {
             row.push(owner_text(job.owner.as_deref()));
@@ -590,10 +592,7 @@ fn print_status_summary(
         table.add_row(["Kind".to_string(), kind_name(job.kind).to_string()]);
     }
     table.add_row(["State".to_string(), state_name(job.state).to_string()]);
-    table.add_row([
-        "Progress".to_string(),
-        progress_text(job.progress.loaded_size, job.progress.total_size),
-    ]);
+    table.add_row(["Progress".to_string(), job_progress_text(job)]);
     if let Some(summary) = task_summary {
         table.add_row(["Files".to_string(), task_summary_text(summary)]);
     }
@@ -772,6 +771,18 @@ fn truncate_middle(value: &str, max_len: usize) -> String {
     format!("{head}...{tail_text}")
 }
 
+/// A resync moves no data, so its progress is counted in entries (one task
+/// per entry to reconcile) rather than bytes.
+fn job_progress_text(job: &TransferJobStatusProto) -> String {
+    if job.kind == TransferKind::Resync as i32 {
+        let loaded = job.progress.loaded_files.unwrap_or_default();
+        let total = job.progress.total_files.unwrap_or_default();
+        let skipped = job.progress.skipped_files.unwrap_or_default();
+        return format!("{loaded} / {total} entries ({skipped} already in sync)");
+    }
+    progress_text(job.progress.loaded_size, job.progress.total_size)
+}
+
 fn progress_text(loaded: i64, total: i64) -> String {
     if total <= 0 {
         return bytes_to_string(loaded.max(0));
@@ -806,6 +817,7 @@ fn kind_name(kind: i32) -> &'static str {
     match kind {
         1 => "Load",
         2 => "Export",
+        3 => "Resync",
         _ => "Unknown",
     }
 }

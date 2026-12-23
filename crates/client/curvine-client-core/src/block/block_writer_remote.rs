@@ -16,7 +16,7 @@ use crate::block::block_client::BlockClient;
 use crate::block::block_writer::rollback_on_failure;
 use crate::file::FsContext;
 use curvine_core_error::err_box;
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_io::DataSlice;
 use curvine_model::{ExtendedBlock, StorageType, WorkerAddress};
 use curvine_proto::DataHeaderProto;
@@ -25,7 +25,7 @@ use curvine_runtime::common::Utils;
 pub struct BlockWriterRemote {
     block: ExtendedBlock,
     worker_address: WorkerAddress,
-    client: BlockClient,
+    client: Option<BlockClient>,
     pos: i64,
     seq_id: i32,
     req_id: i64,
@@ -72,13 +72,7 @@ impl BlockWriterRemote {
                 Vec::new(),
             )
             .await?;
-
         if block_size != write_context.block_size {
-            // write_block already succeeded on the worker. Only abort when
-            // this is a freshly allocated block: for a committed reopen the
-            // SPDK layout reuses the extent without preserving the committed
-            // state, and an abort would free an extent the master still
-            // references (see rollback_on_failure in block_writer.rs).
             if rollback_on_failure(&block, pos) {
                 let _ = client
                     .write_commit(&block, pos, block_size, req_id, 0, true)
@@ -91,9 +85,9 @@ impl BlockWriterRemote {
             );
         }
 
-        let writer = Self {
+        Ok(Self {
             block,
-            client,
+            client: Some(client),
             pos,
             seq_id,
             req_id,
@@ -101,14 +95,30 @@ impl BlockWriterRemote {
             pending_header: None,
             block_size,
             actual_storage_type: write_context.storage_type,
-        };
-
-        Ok(writer)
+        })
     }
 
     fn next_seq_id(&mut self) -> i32 {
         self.seq_id += 1;
         self.seq_id
+    }
+
+    fn client_ref(&self) -> FsResult<&BlockClient> {
+        self.client
+            .as_ref()
+            .ok_or_else(|| FsError::common("Remote writer is closed"))
+    }
+
+    fn client_mut(&mut self) -> FsResult<&mut BlockClient> {
+        self.client
+            .as_mut()
+            .ok_or_else(|| FsError::common("Remote writer is closed"))
+    }
+
+    fn take_client(&mut self) -> FsResult<BlockClient> {
+        self.client
+            .take()
+            .ok_or_else(|| FsError::common("Remote writer is closed"))
     }
 
     // Write data.
@@ -118,7 +128,7 @@ impl BlockWriterRemote {
 
         let header = self.pending_header.take();
 
-        self.client
+        self.client_ref()?
             .write_data(chunk, self.req_id, next_seq_id, header)
             .await?;
 
@@ -129,10 +139,26 @@ impl BlockWriterRemote {
         Ok(())
     }
 
+    pub(super) async fn write_group(&mut self, chunks: Vec<DataSlice>, bytes: i64) -> FsResult<()> {
+        let next = self
+            .seq_id
+            .checked_add(1)
+            .ok_or_else(|| curvine_error::FsError::common("write sequence exhausted"))?;
+        let req_id = self.req_id;
+        let header = self.pending_header.take();
+        self.client_mut()?
+            .write_group(chunks, req_id, next, header)
+            .await?;
+        self.seq_id = next;
+        self.pos += bytes;
+        self.block.len = self.block.len.max(self.pos);
+        Ok(())
+    }
+
     // refresh.
     pub async fn flush(&mut self) -> FsResult<()> {
         let next_seq_id = self.next_seq_id();
-        self.client
+        self.client_ref()?
             .write_flush(self.pos, self.req_id, next_seq_id)
             .await?;
 
@@ -141,32 +167,28 @@ impl BlockWriterRemote {
 
     // Write complete
     pub async fn complete(&mut self) -> FsResult<()> {
-        let next_seq_id = self.next_seq_id();
-        self.client
-            .write_commit(
-                &self.block,
-                self.pos,
-                self.block_size,
-                self.req_id,
-                next_seq_id,
-                false,
-            )
-            .await?;
-        Ok(())
+        self.finish(false).await
     }
 
     pub async fn cancel(&mut self) -> FsResult<()> {
+        self.finish(true).await
+    }
+
+    async fn finish(&mut self, cancel: bool) -> FsResult<()> {
+        let client = self.take_client()?;
         let next_seq_id = self.next_seq_id();
-        self.client
+        client
             .write_commit(
                 &self.block,
                 self.pos,
                 self.block_size,
                 self.req_id,
                 next_seq_id,
-                true,
+                cancel,
             )
-            .await
+            .await?;
+        client.release();
+        Ok(())
     }
 
     // Get the number of bytes left to writable in the current block.

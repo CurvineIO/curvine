@@ -92,6 +92,18 @@ impl DBEngine {
     }
 
     pub fn restore<T: AsRef<str>>(&mut self, checkpoint: T) -> CommonResult<()> {
+        self.restore_skipping(checkpoint, &[])
+    }
+
+    /// Restore the database from a checkpoint, leaving entries named in `skip`
+    /// out of the rebuilt database directory. A snapshot directory can carry
+    /// payload files (e.g. the journal entries a snapshot still owes to the UFS
+    /// replayer) that are not part of the RocksDB checkpoint.
+    pub fn restore_skipping<T: AsRef<str>>(
+        &mut self,
+        checkpoint: T,
+        skip: &[&str],
+    ) -> CommonResult<()> {
         let db_path = self.conf.data_dir.clone();
         let db_opt = self.conf.create_db_opts();
         let cfs = self.conf.get_cf_with_opts();
@@ -103,7 +115,7 @@ impl DBEngine {
         // Remove the original database directory before linking the checkpoint.
         FileUtils::delete_path(&db_path, true)?;
 
-        try_err!(RocksUtils::link_dir(checkpoint, &db_path));
+        try_err!(RocksUtils::link_dir_skipping(checkpoint, &db_path, skip));
         self.db = try_err!(DB::open_cf_with_opts(&db_opt, &db_path, cfs));
 
         // Now that self.db points to the restored DB and the temporary DB handle is dropped,
@@ -257,6 +269,35 @@ impl DBEngine {
         let opt = self.conf.create_bulk_scan_opt();
         let iter = self.db.iterator_cf_opt(cf, opt, IteratorMode::Start);
         Ok(iter)
+    }
+
+    /// [`Self::bulk_scan`] over `[start, end)` (`end = None`: to the last key),
+    /// so several threads can each read one slice of a column family.
+    pub fn bulk_scan_range<'a: 'b, 'b>(
+        &'a self,
+        cf: &str,
+        start: &[u8],
+        end: Option<&[u8]>,
+    ) -> CommonResult<DBIteratorWithThreadMode<'b, DB>> {
+        let cf = self.cf(cf)?;
+        let mut opt = self.conf.create_bulk_scan_opt();
+        if let Some(end) = end {
+            opt.set_iterate_upper_bound(end);
+        }
+        let mode = IteratorMode::From(start, Direction::Forward);
+        Ok(self.db.iterator_cf_opt(cf, opt, mode))
+    }
+
+    /// First and last key of a column family (as a key pair), `None` when it
+    /// is empty.
+    pub fn key_bounds(&self, cf: &str) -> CommonResult<Option<KVBytes>> {
+        let cf = self.cf(cf)?;
+        let first = self.db.iterator_cf(cf, IteratorMode::Start).next();
+        let last = self.db.iterator_cf(cf, IteratorMode::End).next();
+        match (first, last) {
+            (Some(first), Some(last)) => Ok(Some((try_err!(first).0, try_err!(last).0))),
+            _ => Ok(None),
+        }
     }
 
     pub fn get_db(&self) -> &DB {

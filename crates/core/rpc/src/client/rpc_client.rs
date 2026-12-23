@@ -26,6 +26,7 @@ use log::warn;
 use socket2::SockRef;
 use std::io::ErrorKind;
 use std::mem::MaybeUninit;
+use std::net::Shutdown;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
@@ -52,6 +53,36 @@ impl Clone for BoxSender {
 pub struct RpcClient {
     sender: BoxSender,
     state: Arc<ClientState>,
+}
+
+// Raw frames may be partially transmitted or consumed at an await point.
+// Cancellation bypasses normal error handling, so only a completed operation
+// may leave the connection reusable. Buffered clients have their own dispatcher
+// and must not poison a shared connection when one caller is cancelled.
+struct InFlightGuard<'a> {
+    client: &'a RpcClient,
+    armed: bool,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn new(client: &'a RpcClient) -> Self {
+        Self {
+            client,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.client.set_closed();
+        }
+    }
 }
 
 impl RpcClient {
@@ -91,6 +122,7 @@ impl RpcClient {
     }
 
     pub async fn rpc(&self, msg: impl RefMessage) -> IOResult<Message> {
+        self.check_open()?;
         let req_id = msg.req_id();
         let seq_id = msg.seq_id();
 
@@ -117,10 +149,10 @@ impl RpcClient {
         let BoxSender::Frame(f) = &self.sender else {
             return err_box!("pipelined send needs a raw client");
         };
-        if let Err(e) = f.as_mut().send(msg).await {
-            self.set_closed();
-            return Err(e);
-        }
+        self.check_open()?;
+        let mut guard = InFlightGuard::new(self);
+        f.as_mut().send(msg).await?;
+        guard.disarm();
         Ok(())
     }
 
@@ -129,19 +161,37 @@ impl RpcClient {
         let BoxSender::Frame(f) = &self.sender else {
             return err_box!("pipelined receive needs a raw client");
         };
-        let msg = match f.as_mut().receive().await {
-            Ok(msg) => msg,
-            Err(e) => {
-                self.set_closed();
-                return Err(e);
-            }
-        };
+        self.check_open()?;
+        let mut guard = InFlightGuard::new(self);
+        let msg = f.as_mut().receive().await?;
         if msg.is_empty() {
-            self.set_closed();
             return err_box!("Connection {} is closed", self.state.conn_info());
         }
         RawClient::check_response(req_id, seq_id, &msg)?;
+        guard.disarm();
         Ok(msg)
+    }
+
+    /// Send several memory buffers as one request on an exclusively owned raw connection.
+    pub async fn rpc_gathered(
+        self,
+        dur: Duration,
+        msg: &Message,
+        chunks: &[curvine_io::DataSlice],
+    ) -> IOResult<(Self, Message)> {
+        let reply = timeout(dur, async {
+            let BoxSender::Frame(f) = &self.sender else {
+                return err_box!("gathered send needs a raw client");
+            };
+            // A cancelled or failed gathered send leaves a partial frame on the
+            // wire; poison the connection exactly like `send` does.
+            let mut guard = InFlightGuard::new(&self);
+            f.as_mut().send_gathered(msg, chunks).await?;
+            guard.disarm();
+            self.receive(msg.req_id(), msg.seq_id()).await
+        })
+        .await??;
+        Ok((self, reply))
     }
 
     pub async fn timeout_send(&self, dur: Duration, msg: impl RefMessage) -> IOResult<()> {
@@ -252,8 +302,21 @@ impl RpcClient {
         true
     }
 
+    fn check_open(&self) -> IOResult<()> {
+        if self.is_closed() {
+            return err_box!("Connection {} is closed", self.state.conn_info());
+        }
+        Ok(())
+    }
+
     pub fn set_closed(&self) {
-        self.state.set_closed()
+        self.state.set_closed();
+        if let BoxSender::Frame(frame) = &self.sender {
+            // Marking state alone leaves the peer waiting for the rest of a
+            // frame until this client is dropped. Shut down both directions
+            // now, including when a cancelled client has not reached the pool.
+            let _ = SockRef::from(frame.as_ref().io()).shutdown(Shutdown::Both);
+        }
     }
 
     pub(crate) fn same_connection(&self, other: &Self) -> bool {
@@ -278,10 +341,13 @@ impl RpcClient {
 }
 
 #[cfg(test)]
-mod idle_raw_client_tests {
+mod raw_client_tests {
     use super::*;
+    use crate::message::Builder;
+    use curvine_io::DataSlice;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::JoinHandle;
 
     async fn connected_pair() -> (RpcClient, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -343,6 +409,74 @@ mod idle_raw_client_tests {
         let (client, _peer) = connected_pair().await;
         client.set_closed();
         assert!(!client.is_active());
+    }
+
+    const RPC_DEADLINE: Duration = Duration::from_secs(60);
+    const PEER_WAIT: Duration = Duration::from_secs(5);
+    type GatheredCall = JoinHandle<IOResult<(RpcClient, Message)>>;
+
+    async fn pending_gathered_request() -> (GatheredCall, RpcFrame, Message) {
+        let (client, socket) = connected_pair().await;
+        let call = tokio::spawn(async move {
+            let msg = Builder::new_rpc(1).req_id(7).seq_id(3).build();
+            let chunks = [DataSlice::from_str("first"), DataSlice::from_str("second")];
+            client.rpc_gathered(RPC_DEADLINE, &msg, &chunks).await
+        });
+        let mut peer = RpcFrame::with_client(socket, 4096);
+        let request = timeout(PEER_WAIT, peer.receive()).await.unwrap().unwrap();
+        assert_eq!(request.data.as_slice(), b"firstsecond");
+        assert_eq!((request.req_id(), request.seq_id()), (7, 3));
+        (call, peer, request)
+    }
+
+    async fn assert_peer_eof(peer: &mut RpcFrame) {
+        let count = timeout(PEER_WAIT, peer.io_mut().read(&mut [0]))
+            .await
+            .expect("peer did not observe connection closure")
+            .unwrap();
+        assert_eq!(count, 0, "peer expected EOF after the gathered RPC");
+    }
+
+    #[tokio::test]
+    async fn gathered_timeout_closes_connection_with_reply_outstanding() {
+        let (call, mut peer, _) = pending_gathered_request().await;
+        // Advance the RPC deadline only after the peer has read the full frame.
+        tokio::time::pause();
+        tokio::time::advance(RPC_DEADLINE).await;
+        let Err(error) = timeout(PEER_WAIT, call).await.unwrap().unwrap() else {
+            panic!("unanswered gathered request succeeded");
+        };
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        tokio::time::resume();
+        assert_peer_eof(&mut peer).await;
+    }
+
+    #[tokio::test]
+    async fn gathered_cancellation_closes_connection_with_reply_outstanding() {
+        let (call, mut peer, _) = pending_gathered_request().await;
+        call.abort();
+        let Err(error) = timeout(PEER_WAIT, call).await.unwrap() else {
+            panic!("gathered request finished before cancellation");
+        };
+        assert!(error.is_cancelled());
+        assert_peer_eof(&mut peer).await;
+    }
+
+    #[tokio::test]
+    async fn gathered_rejects_mismatched_reply_ids_and_closes_connection() {
+        for (req_id, seq_id, field) in [(8, 3, "req_id"), (7, 4, "seq_id")] {
+            let (call, mut peer, request) = pending_gathered_request().await;
+            let reply = Builder::success(&request)
+                .req_id(req_id)
+                .seq_id(seq_id)
+                .build();
+            peer.send(reply).await.unwrap();
+            let Err(error) = timeout(PEER_WAIT, call).await.unwrap().unwrap() else {
+                panic!("gathered request accepted the wrong {field}");
+            };
+            assert!(error.to_string().contains(field), "{error}");
+            assert_peer_eof(&mut peer).await;
+        }
     }
 }
 

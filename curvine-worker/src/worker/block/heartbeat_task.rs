@@ -166,6 +166,19 @@ impl HeartbeatTask {
         }
     }
 
+    /// Report newly quarantined blocks so the master drops the location.
+    pub(crate) fn report_quarantined_task(
+        store: &BlockStore,
+        report_blocks: &DashMap<i64, BlockReportInfo>,
+    ) {
+        for meta in store.take_quarantined_blocks() {
+            report_blocks.insert(
+                meta.id,
+                BlockReportInfo::with_quarantined(meta.id, meta.storage_type(), meta.len),
+            );
+        }
+    }
+
     /// Re-check blocks whose reads failed a chunk CRC or found the file
     /// truncated. A block whose damage is confirmed is removed and reported as
     /// a corrupted deletion, so master drops the location and restores the
@@ -234,8 +247,31 @@ impl HeartbeatTask {
     }
 
     pub fn put_missing_report(&self, blocks: Vec<BlockReportInfo>) {
+        Self::requeue_report(&self.report_blocks, blocks);
+    }
+
+    /// Put back a batch whose report failed.
+    ///
+    /// `blocks` was drained before the RPC, so an entry that is in
+    /// `report_blocks` now was queued while the RPC was in flight and is newer
+    /// for that block. It wins: overwriting it with the drained entry would
+    /// lose the newest state for good, since nothing re-derives it and the
+    /// worker sends no full report until it re-registers.
+    ///
+    /// This also drops a drained `Deleted(B)` when the newer entry is a
+    /// re-created `Finalized(B)`, which would leave `B` in `pending_deletes`
+    /// with nothing to acknowledge it. That cannot happen while a block id is
+    /// never handed out twice: master ids are `inode id + per-file sequence`,
+    /// `next_seq` survives an overwrite, `DeleteBlock` is only queued for
+    /// blocks no live file owns, and a block removed as corrupt stays fenced
+    /// against `open_block` until its `Deleted` is acknowledged. If block ids
+    /// ever become reusable, settle the dropped delete here instead.
+    pub(crate) fn requeue_report(
+        report_blocks: &DashMap<i64, BlockReportInfo>,
+        blocks: Vec<BlockReportInfo>,
+    ) {
         for block in blocks {
-            self.report_blocks.insert(block.id, block);
+            report_blocks.entry(block.id).or_insert(block);
         }
     }
 
@@ -263,9 +299,11 @@ impl LoopTask for HeartbeatTask {
     type Error = FsError;
 
     fn run(&self) -> FsResult<()> {
-        // Retry pending quarantines before the delete commands and the block
-        // report below can see the block.
+        // Retry pending quarantines, then queue every block quarantined since
+        // the last tick (including one the retry just landed) for this
+        // heartbeat's incremental report.
         self.store.retry_uncertain_unquarantined();
+        Self::report_quarantined_task(&self.store, &self.report_blocks);
         // Perform heartbeat sending.
         let mut proof = self.capacity_proof.lock().unwrap();
         if let Err(error) = proof.recover(|| {

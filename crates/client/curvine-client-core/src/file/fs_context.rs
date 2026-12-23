@@ -96,6 +96,13 @@ pub struct FsContext {
     // false and is cleared on any failure, so a lock is only stamped
     // session-owned while a lease is actually confirmed (#1878).
     session_active: AtomicBool,
+    // Local mount path this session serves, carried on every `ClientHeartbeat`
+    // so the master can attribute a session to a mount and `/api/sessions` can
+    // name the mount behind a zombie row (#2930). Only the FUSE mount knows it;
+    // SDK/CLI/data-transfer sessions never set it and keep reporting `None`.
+    // Interior mutability because the context is shared behind an `Arc` and the
+    // mount path is recorded after construction.
+    session_mount_point: FastRwLock<Option<String>>,
 }
 
 impl FsContext {
@@ -106,6 +113,23 @@ impl FsContext {
     }
 
     pub fn with_rt(conf: impl Into<ClusterConf>, rt: Arc<Runtime>) -> FsResult<Self> {
+        Self::with_rt_and_client_name(conf, rt, None)
+    }
+
+    /// Build a context that adopts `client_name` instead of generating a fresh
+    /// UUID.
+    ///
+    /// The FUSE hot-reload successor passes the previous process's client name
+    /// so it keeps owning what that name owns: the master keys file locks and
+    /// writer sessions by client id, and the client heartbeat leases both by
+    /// name, so adopting the name keeps lock unlock/re-lock working and stops
+    /// the session reaper from releasing locks and writers the restored mount
+    /// still holds (#2693). `None` or an empty name falls back to a fresh UUID.
+    pub fn with_rt_and_client_name(
+        conf: impl Into<ClusterConf>,
+        rt: Arc<Runtime>,
+        client_name: Option<String>,
+    ) -> FsResult<Self> {
         let conf = conf.into();
         if conf.client.follower_reads_enabled && conf.client.follower_write_sticky_ms == 0 {
             return err_box!(
@@ -113,10 +137,14 @@ impl FsContext {
             );
         }
 
+        let client_name = client_name
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(Utils::uuid);
         let hostname = conf.client.hostname.to_owned();
         let ip = NetUtils::local_ip(&hostname);
         let client_addr = ClientAddress {
-            client_name: Utils::uuid(),
+            client_name,
             hostname,
             ip_addr: ip,
             port: 0,
@@ -172,12 +200,35 @@ impl FsContext {
             handshake_lock: tokio::sync::Mutex::new(()),
             handshake_started: AtomicBool::new(false),
             session_active: AtomicBool::new(false),
+            session_mount_point: FastRwLock::new(None),
         };
         Ok(context)
     }
 
     pub fn clone_client_name(&self) -> String {
         self.client_addr.client_name.clone()
+    }
+
+    /// Record the local mount path this session serves.
+    ///
+    /// Only the FUSE entry point knows it, so it is the only caller: SDK, CLI and
+    /// data-transfer sessions keep reporting `None`. The path is stored exactly as
+    /// given, because a mount directory name may legitimately contain leading or
+    /// trailing whitespace (`FuseConf::check_mnt` preserves it) and the master
+    /// must see the path that is really mounted. `trim` only decides whether the
+    /// value is blank, so an unset mount path never overwrites a recorded one.
+    pub fn set_session_mount_point(&self, mount_point: impl Into<String>) {
+        let mount_point = mount_point.into();
+        if mount_point.trim().is_empty() {
+            return;
+        }
+        *self.session_mount_point.write() = Some(mount_point);
+    }
+
+    /// Local mount path reported on `ClientHeartbeat`, or `None` when this
+    /// session does not serve a mount.
+    pub fn session_mount_point(&self) -> Option<String> {
+        self.session_mount_point.read().clone()
     }
 
     /// Cache the master's advertised version / protocol / capabilities from
@@ -286,10 +337,13 @@ impl FsContext {
         // T10: pre-check the worker's version/protocol before opening a data
         // connection (diagnose-only; logs mismatches, never refuses).
         self.precheck_worker(addr);
+        let metrics = &Self::get_metrics().block_connections;
         let client = self
             .connector
             .create_client(&addr.inet_addr(), false)
-            .await?;
+            .await
+            .inspect_err(|_| metrics.connect_error.inc())?;
+        metrics.created.inc();
         Ok(BlockClient::new(client, addr.clone(), self))
     }
 
@@ -481,14 +535,20 @@ impl FsContext {
         }
     }
 
-    async fn client_heartbeat(context: &Arc<FsContext>) -> FsResult<()> {
-        let req = ClientHeartbeatRequest {
-            client: context.client_addr_pb(),
-            heartbeat_interval_ms: context.heartbeat_interval_ms(),
+    /// Payload of one `ClientHeartbeat`, split out from the RPC so the reported
+    /// mount path can be checked without a master (#2930).
+    fn heartbeat_request(&self) -> ClientHeartbeatRequest {
+        ClientHeartbeatRequest {
+            client: self.client_addr_pb(),
+            heartbeat_interval_ms: self.heartbeat_interval_ms(),
             pid: std::process::id().into(),
-            mount_point: None,
+            mount_point: self.session_mount_point(),
             client_version: Some(curvine_sys::version::PKG_VERSION.to_string()),
-        };
+        }
+    }
+
+    async fn client_heartbeat(context: &Arc<FsContext>) -> FsResult<()> {
+        let req = context.heartbeat_request();
         let rep: ClientHeartbeatResponse = FsClient::new(context.clone())
             .rpc(RpcCode::ClientHeartbeat, req)
             .await?;
@@ -505,13 +565,12 @@ impl FsContext {
     }
 
     pub fn start_clean_task(context: &Arc<FsContext>, pool: Arc<BlockClientPool>) {
-        let metric_report_enable = context.conf.client.metric_report_enable;
         let interval = Duration::from_millis(context.conf.client.clean_task_interval_ms);
         let context = Arc::downgrade(context);
 
         if let Some(strong_context) = context.upgrade() {
             strong_context.clone_runtime().spawn(async move {
-                Self::run_clean_task(context, pool, metric_report_enable, interval).await;
+                Self::run_clean_task(context, pool, interval).await;
             });
         }
     }
@@ -519,7 +578,6 @@ impl FsContext {
     async fn run_clean_task(
         context: Weak<FsContext>,
         pool: Arc<BlockClientPool>,
-        metric_report_enable: bool,
         interval: std::time::Duration,
     ) {
         let mut interval = tokio::time::interval(interval);
@@ -528,19 +586,16 @@ impl FsContext {
 
             pool.clear_idle_conn();
 
-            if metric_report_enable {
-                let Some(context) = context.upgrade() else {
-                    return;
-                };
-                if let Err(e) = Self::metrics_report(&context).await {
-                    warn!("metrics report: {}", e);
-                }
-            } else if context.strong_count() == 0 {
+            if context.strong_count() == 0 {
                 return;
             }
         }
     }
 
+    // Client metric reporting is disabled because the master kept per-client
+    // gauge series, so its metric set grew with the client count (#2750). Kept
+    // for a future bounded re-enablement.
+    #[allow(dead_code)]
     async fn metrics_report(context: &Arc<FsContext>) -> FsResult<()> {
         let (metrics, watermarks) = ClientMetrics::encode()?;
         FsClient::new(context.clone())
@@ -561,6 +616,83 @@ mod tests {
         let mut conf = ClusterConf::default();
         conf.client.heartbeat_interval_ms = heartbeat_interval_ms;
         FsContext::new(conf).unwrap()
+    }
+
+    fn context_with_client_name(name: Option<&str>) -> FsContext {
+        let conf = ClusterConf::default();
+        let rt = Arc::new(conf.client_rpc_conf().create_runtime());
+        FsContext::with_rt_and_client_name(conf, rt, name.map(str::to_string)).unwrap()
+    }
+
+    #[test]
+    fn adopted_client_name_replaces_the_generated_uuid() {
+        // A FUSE hot-reload successor adopts its predecessor's client name:
+        // the master keys locks and writer sessions by it, and the heartbeat
+        // renews the session lease under it (#2693).
+        let ctx = context_with_client_name(Some("reload-inherited-name"));
+        assert_eq!(ctx.clone_client_name(), "reload-inherited-name");
+    }
+
+    #[test]
+    fn blank_client_name_falls_back_to_a_generated_uuid() {
+        for blank in [None, Some(""), Some("  \t ")] {
+            let ctx = context_with_client_name(blank);
+            assert!(
+                !ctx.clone_client_name().trim().is_empty(),
+                "blank client name {:?} must fall back to a generated uuid",
+                blank
+            );
+        }
+    }
+
+    #[test]
+    fn heartbeat_reports_no_mount_point_until_a_mount_sets_one() {
+        // SDK/CLI/data-transfer sessions never call the setter, so their
+        // heartbeat keeps the pre-#2930 payload of no mount point.
+        let ctx = context(12_000);
+        assert_eq!(ctx.session_mount_point(), None);
+        assert_eq!(ctx.heartbeat_request().mount_point, None);
+    }
+
+    #[test]
+    fn heartbeat_carries_the_mount_point_a_mount_recorded() {
+        // The FUSE mount records the local path it serves; every following
+        // heartbeat must carry it so /api/sessions can name the mount (#2930).
+        let ctx = context(12_000);
+        ctx.set_session_mount_point("/mnt/curvine");
+
+        assert_eq!(ctx.session_mount_point().as_deref(), Some("/mnt/curvine"));
+        assert_eq!(
+            ctx.heartbeat_request().mount_point.as_deref(),
+            Some("/mnt/curvine")
+        );
+    }
+
+    #[test]
+    fn mount_point_whitespace_is_reported_unchanged() {
+        // A mount directory may legitimately contain leading or trailing
+        // whitespace: the heartbeat must report the path that is really mounted,
+        // not a trimmed lookalike that may be missing or a different mount.
+        let ctx = context(12_000);
+        ctx.set_session_mount_point("  /mnt/curvine  ");
+
+        assert_eq!(
+            ctx.session_mount_point().as_deref(),
+            Some("  /mnt/curvine  ")
+        );
+        assert_eq!(
+            ctx.heartbeat_request().mount_point.as_deref(),
+            Some("  /mnt/curvine  ")
+        );
+    }
+
+    #[test]
+    fn blank_mount_point_never_clears_a_recorded_one() {
+        let ctx = context(12_000);
+        ctx.set_session_mount_point("/mnt/curvine ");
+        ctx.set_session_mount_point("   ");
+
+        assert_eq!(ctx.session_mount_point().as_deref(), Some("/mnt/curvine "));
     }
 
     #[test]

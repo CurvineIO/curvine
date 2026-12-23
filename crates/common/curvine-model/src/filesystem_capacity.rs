@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// Handshake capability for the capacity RPC at wire ID 64.
-/// The earlier prototype advertised `filesystem-capacity` for ID 59.
+/// Handshake capability for the capacity RPC at wire ID 69.
+/// Unreleased builds of this change used IDs 59 and 64; both now belong to
+/// other RPCs.
 pub const FILESYSTEM_CAPACITY_CAPABILITY: &str = "filesystem-capacity-v1";
 
 /// Allocatable filesystem capacity reported by `statfs(2)`.

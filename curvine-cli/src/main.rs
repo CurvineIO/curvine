@@ -22,12 +22,12 @@ mod util;
 
 use clap::{error::ErrorKind, CommandFactory, Parser};
 use commands::Commands;
+use curvine_build_info::version;
 use curvine_config::{ClusterConf, ConfigLoader};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_net::net::InetAddr;
 use curvine_runtime::common::{Logger, Utils};
 use curvine_runtime::runtime::RpcRuntime;
-use curvine_sys::version;
 use curvine_transfer_client::TransferClient;
 use curvine_unified_fs::UnifiedFileSystem;
 use std::process::ExitCode;
@@ -36,7 +36,7 @@ use std::sync::Arc;
 #[derive(Parser, Debug)]
 #[command(
     author,
-    version = version::VERSION,
+    version = version::full_version(),
     about,
     long_about = None
 )]
@@ -202,7 +202,7 @@ fn run() -> CommonResult<()> {
         // Same string as `--version`: the release version plus the commit this
         // binary was built from. Never `env!("CARGO_PKG_VERSION")`, which
         // ignores BUILD_VERSION and reports the stale Cargo workspace number.
-        println!("curvine-cli {}", version::VERSION);
+        println!("curvine-cli {}", version::full_version());
         return Ok(());
     }
 
@@ -238,7 +238,7 @@ fn run() -> CommonResult<()> {
                 cmd.execute_transfer_only(transfer_client.clone()).await
             }
             Some(Commands::Transfer(cmd)) => cmd.execute(transfer_client.clone()).await,
-            Some(Commands::Mount(cmd)) => cmd.execute(curvine_fs).await,
+            Some(Commands::Mount(cmd)) => cmd.execute(curvine_fs, transfer_client.clone()).await,
             Some(Commands::UnMount(cmd)) => cmd.execute(fs_client).await,
             Some(Commands::Node(cmd)) => cmd.execute(fs_client, conf.clone()).await,
             Some(Commands::Snapshot(cmd)) => cmd.execute(fs_client).await,

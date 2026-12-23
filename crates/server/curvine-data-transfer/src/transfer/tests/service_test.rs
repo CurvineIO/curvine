@@ -15,15 +15,16 @@
 use std::sync::Arc;
 
 use curvine_model::{
-    FileStatus, StoragePolicy, StorageState, StorageType, TransferKind, TransferState, TtlAction,
+    FileStatus, StoragePolicy, StorageState, StorageType, TransferJobRecord, TransferKind,
+    TransferState, TransferTaskRecord, TransferTaskState, TtlAction, WorkerAddress,
 };
 use curvine_proto::SubmitTransferRequest;
 
 use super::service::{
     auto_repair_eligible, auto_repair_in_cooldown, cv_cache_target_needs_repair,
-    AUTO_REPAIR_COOLDOWN_MS,
+    task_matches_worker, TransferTaskFilter, AUTO_REPAIR_COOLDOWN_MS,
 };
-use super::{MemoryTransferStore, TransferService};
+use super::{MemoryTransferStore, TransferService, TransferStore};
 
 fn load_submit_request(client_request_id: &str) -> SubmitTransferRequest {
     SubmitTransferRequest {
@@ -282,13 +283,14 @@ fn planned_totals_and_completed_files_land_in_the_job_summary() {
         stale_deadline_at: 0,
         updated_at: 10,
     };
+    store.insert_tasks(vec![task]).unwrap();
     assert!(store
-        .persist_planned_tasks(TransferPlannedTasks {
+        .finish_planned_tasks(TransferPlannedTasks {
             job_id: submitted.job_id.clone(),
             run_id: submitted.run_id,
             owner: lease.owner.clone(),
             lease_epoch: lease.lease_epoch,
-            tasks: vec![task],
+            tasks: Vec::new(),
             total_files: 1,
             total_size: 100,
             skipped_files: 2,
@@ -354,4 +356,323 @@ fn planned_totals_and_completed_files_land_in_the_job_summary() {
     assert_eq!(job.summary.total_size, 100);
     assert_eq!(job.summary.loaded_files, 1);
     assert_eq!(job.summary.loaded_size, 100);
+}
+
+#[cfg(feature = "transfer-store-postgres")]
+#[path = "../../../tests/common/pg_schema.rs"]
+pub(super) mod pg_schema;
+
+#[cfg(feature = "transfer-server")]
+#[test]
+fn batch_hint_rpc_shares_a_manifest_and_rejects_stale_or_invalid_hints() {
+    use super::cluster_cache::ClusterSnapshot;
+    use super::{
+        ClusterMetadataCache, LoadBatchStore, PostgresTransferStore, TransferHandler, TransferStore,
+    };
+    use curvine_client_core::file::CurvineFileSystem;
+    use curvine_config::ClusterConf;
+    use curvine_fs_api::RpcCode;
+    use curvine_model::{MountInfo, TransferCommand};
+    use curvine_proto::{SubmitLoadHintsRequest, SubmitLoadHintsResponse};
+    use curvine_rpc::{handler::MessageHandler, message::Builder};
+    use curvine_runtime::runtime::Runtime;
+    use std::time::Duration;
+
+    let Some((url, _schema)) = pg_schema::test_store_url() else {
+        return;
+    };
+    let store = Arc::new(PostgresTransferStore::open(&url).unwrap());
+    store.configure(true).unwrap();
+    let rt = Arc::new(Runtime::single());
+    let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+    let cache = ClusterMetadataCache::new(fs);
+    let mount = MountInfo {
+        cv_path: "/cache".into(),
+        ufs_path: "s3://bucket/data".into(),
+        mount_id: 42,
+        auto_cache: true,
+        ..Default::default()
+    };
+    cache.set_test_snapshot(ClusterSnapshot {
+        mounts: vec![mount.clone()],
+        ..Default::default()
+    });
+    let service = TransferService::with_cache(store.clone(), cache, Duration::from_secs(30))
+        .with_batch_load(true, 2, 16);
+    let mut cmd = TransferCommand {
+        kind: TransferKind::Load,
+        source_path: mount.ufs_path.clone(),
+        target_path: mount.cv_path.clone(),
+        client_request_id: "manifest".into(),
+        submitter: "curvine-cli".into(),
+        files: vec!["one".into()],
+        ..Default::default()
+    };
+    cmd.set_overwrite(true);
+    let job = service
+        .submit_transfer(SubmitTransferRequest {
+            source_path: cmd.source_path.clone(),
+            target_path: cmd.target_path.clone(),
+            kind: cmd.kind as i32,
+            submitter: cmd.submitter.clone(),
+            tenant: cmd.tenant.clone(),
+            client_request_id: cmd.client_request_id.clone(),
+            command: serde_json::to_vec(&cmd).unwrap(),
+            protocol_version: Some(2),
+        })
+        .unwrap();
+    let handler = TransferHandler::new(service);
+    let hints = SubmitLoadHintsRequest {
+        request_id: "hints".into(),
+        mount_id: 42,
+        source_root: mount.ufs_path.clone(),
+        target_root: mount.cv_path.clone(),
+        mount_fingerprint: mount.load_hint_fingerprint().unwrap(),
+        sources: vec!["s3://bucket/data/one".into(), "s3://other/outside".into()],
+    };
+    let send = |req| -> curvine_error::FsResult<SubmitLoadHintsResponse> {
+        let msg = Builder::new()
+            .code(RpcCode::SubmitLoadHints)
+            .proto_header(req)
+            .build();
+        Ok(handler.handle(&msg)?.parse_header()?)
+    };
+    for _ in 0..2 {
+        let rep = send(hints.clone()).unwrap();
+        assert!(rep.results[0].accepted);
+        assert!(!rep.results[1].accepted);
+    }
+    let mut old = hints;
+    old.mount_fingerprint = "obsolete".into();
+    assert!(send(old).is_err());
+    for _ in 0..3 {
+        store.advance(2).unwrap();
+    }
+    store.request_cancel(&job.job_id, 1, 5000).unwrap();
+    store.advance(2).unwrap();
+    let work = store.claim(60000, 3, 2).unwrap();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].job.target_path, "/cache/one");
+    assert!(store.claim(60000, 3, 2).unwrap().is_empty());
+}
+
+fn filtered_task(
+    job: &TransferJobRecord,
+    index: usize,
+    file: &str,
+    state: TransferTaskState,
+    worker_id: u32,
+) -> TransferTaskRecord {
+    let mut task = super::store_test::task(job);
+    task.task_id = format!("{}_task_{}", job.job_id, index);
+    task.source_path = format!("file:///source/{file}");
+    task.target_path = format!("/target/{file}");
+    task.state = state;
+    task.worker_id = worker_id;
+    task.worker_session_id = format!("session-{worker_id}");
+    task
+}
+
+#[test]
+fn task_page_filters_by_path_state_and_worker() {
+    let store = Arc::new(MemoryTransferStore::new());
+    let service = TransferService::new(store.clone());
+    let job = super::store_test::job(TransferKind::Load);
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    store
+        .insert_tasks(vec![
+            filtered_task(&job, 0, "dt=2026-01/a.bin", TransferTaskState::Completed, 7),
+            filtered_task(&job, 1, "dt=2026-01/b.bin", TransferTaskState::Failed, 7),
+            filtered_task(&job, 2, "dt=2026-02/c.bin", TransferTaskState::Failed, 9),
+            filtered_task(&job, 3, "other/d.bin", TransferTaskState::Running, 9),
+        ])
+        .unwrap();
+
+    let status = |filter: TransferTaskFilter| {
+        service
+            .get_transfer_status_with_workers("job-1", Some(50), None, &filter)
+            .unwrap()
+    };
+
+    // Path is a case-insensitive substring of source or target.
+    let (_, counts, tasks, _, workers) = status(TransferTaskFilter {
+        path: Some("DT=2026-02".into()),
+        ..Default::default()
+    });
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_id, "job-1_task_2");
+    // Summary stays job-wide even though the page is filtered.
+    assert_eq!(counts.completed, 1);
+    assert_eq!(counts.failed, 2);
+    assert_eq!(counts.running, 1);
+    // Worker facets cover the whole job, deduplicated by worker id.
+    assert_eq!(
+        workers
+            .iter()
+            .map(|worker| worker.worker_id)
+            .collect::<Vec<_>>(),
+        vec![7, 9]
+    );
+
+    let (_, counts, tasks, _, _) = status(TransferTaskFilter {
+        state: Some(TransferTaskState::Failed),
+        ..Default::default()
+    });
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(counts.failed, 2);
+
+    let (_, _, tasks, _, _) = status(TransferTaskFilter {
+        worker: Some("9".into()),
+        ..Default::default()
+    });
+    assert_eq!(tasks.len(), 2);
+    assert!(tasks.iter().all(|task| task.worker_id == 9));
+
+    let (_, _, tasks, _, _) = status(TransferTaskFilter {
+        path: Some("dt=2026-01".into()),
+        state: Some(TransferTaskState::Failed),
+        worker: Some("7".into()),
+    });
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_id, "job-1_task_1");
+}
+
+#[test]
+fn filtered_task_page_paginates_over_matches_only() {
+    let store = Arc::new(MemoryTransferStore::new());
+    let service = TransferService::new(store.clone());
+    let job = super::store_test::job(TransferKind::Load);
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    store
+        .insert_tasks(vec![
+            filtered_task(&job, 0, "hit/a.bin", TransferTaskState::Failed, 7),
+            filtered_task(&job, 1, "miss/b.bin", TransferTaskState::Completed, 7),
+            filtered_task(&job, 2, "hit/c.bin", TransferTaskState::Failed, 7),
+            filtered_task(&job, 3, "miss/d.bin", TransferTaskState::Completed, 7),
+            filtered_task(&job, 4, "hit/e.bin", TransferTaskState::Failed, 7),
+        ])
+        .unwrap();
+
+    let filter = TransferTaskFilter {
+        path: Some("hit".into()),
+        state: Some(TransferTaskState::Failed),
+        ..Default::default()
+    };
+    let (_, _, first, token, _) = service
+        .get_transfer_status_with_workers("job-1", Some(2), None, &filter)
+        .unwrap();
+    assert_eq!(
+        first
+            .iter()
+            .map(|task| task.task_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["job-1_task_0", "job-1_task_2"]
+    );
+    let token = token.expect("filtered task page must continue");
+
+    let (_, _, second, token, _) = service
+        .get_transfer_status_with_workers("job-1", Some(2), Some(token), &filter)
+        .unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].task_id, "job-1_task_4");
+    assert!(token.is_none());
+}
+
+#[test]
+fn numeric_worker_filter_matches_the_id_exactly() {
+    let job = super::store_test::job(TransferKind::Load);
+    let mut task = filtered_task(&job, 0, "a.bin", TransferTaskState::Running, 12);
+    task.worker_session_id = "7f3c2a10-0000-4000-8000-000000000000".to_string();
+    let address = WorkerAddress {
+        worker_id: 12,
+        hostname: "host-7".to_string(),
+        ip_addr: "192.0.2.7".to_string(),
+        rpc_port: 8997,
+        ..Default::default()
+    };
+
+    // A numeric filter is an exact worker id: its digits must not leak into a
+    // neighbour's session, hostname or address.
+    assert!(task_matches_worker(&task, "12", Some(&address)));
+    assert!(!task_matches_worker(&task, "7", Some(&address)));
+    assert!(!task_matches_worker(&task, "1", Some(&address)));
+
+    // Any other value still searches the session, hostname and ip:port.
+    assert!(task_matches_worker(&task, "7f3c", Some(&address)));
+    assert!(task_matches_worker(&task, "host-7", Some(&address)));
+    assert!(task_matches_worker(&task, "192.0", Some(&address)));
+    assert!(task_matches_worker(&task, "192.0.2.7:8997", Some(&address)));
+    assert!(!task_matches_worker(&task, "host-8", Some(&address)));
+}
+
+#[test]
+fn worker_id_filter_does_not_pick_up_a_neighbours_rows() {
+    use std::time::Duration;
+
+    use curvine_client_core::file::CurvineFileSystem;
+    use curvine_config::ClusterConf;
+    use curvine_model::WorkerInfo;
+    use curvine_runtime::runtime::AsyncRuntime;
+
+    use super::cluster_cache::ClusterSnapshot;
+    use super::ClusterMetadataCache;
+
+    let worker = |worker_id: u32, hostname: &str, ip_addr: &str, rpc_port: u32| {
+        WorkerInfo::new(
+            WorkerAddress {
+                worker_id,
+                hostname: hostname.to_string(),
+                ip_addr: ip_addr.to_string(),
+                rpc_port,
+                ..Default::default()
+            },
+            1,
+        )
+    };
+    let store = Arc::new(MemoryTransferStore::new());
+    let rt = Arc::new(AsyncRuntime::single());
+    let fs = CurvineFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+    let cache = ClusterMetadataCache::new(fs);
+    cache.set_snapshot_for_test(ClusterSnapshot {
+        version: 1,
+        mounts: Vec::new(),
+        workers: vec![
+            worker(7, "host-7", "192.0.2.7", 8997),
+            worker(12, "host-12", "192.0.2.12", 8998),
+        ],
+        updated_at: 1,
+    });
+    let service = TransferService::with_cache(store.clone(), cache, Duration::from_secs(60));
+    let job = super::store_test::job(TransferKind::Load);
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let mut seven = filtered_task(&job, 0, "seven.bin", TransferTaskState::Running, 7);
+    seven.worker_session_id = "7f3c-7bc0-7000-8000-000000000007".to_string();
+    let mut twelve = filtered_task(&job, 1, "twelve.bin", TransferTaskState::Running, 12);
+    twelve.worker_session_id = "12ab-12c0-1200-8000-000000000012".to_string();
+    store.insert_tasks(vec![seven, twelve]).unwrap();
+
+    let filtered = |worker: &str| {
+        service
+            .get_transfer_status_with_workers(
+                "job-1",
+                Some(50),
+                None,
+                &TransferTaskFilter {
+                    worker: Some(worker.to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .2
+    };
+
+    // Selecting worker 7 must not drag in worker 12's task just because its
+    // session, hostname or address contains the digit.
+    let tasks = filtered("7");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_id, "job-1_task_0");
+
+    let tasks = filtered("12");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_id, "job-1_task_1");
 }

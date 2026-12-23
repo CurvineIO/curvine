@@ -15,11 +15,9 @@
 use crate::worker::block::BlockMeta;
 use curvine_core_error::{err_box, CommonResult};
 use curvine_error::{ErrorKind, FsError, FsResult};
-use curvine_model::{HeartbeatStatus, NOT_REGISTERED_PREFIX};
+use curvine_model::{BlockReportStatus, HeartbeatStatus, NOT_REGISTERED_PREFIX};
 use curvine_net::net::NodeAddr;
-use curvine_proto::{
-    BlockReportInfoProto, BlockReportListRequest, BlockReportStatusProto, WorkerHeartbeatRequest,
-};
+use curvine_proto::{BlockReportInfoProto, BlockReportListRequest, WorkerHeartbeatRequest};
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use log::warn;
 use prost::Message;
@@ -129,23 +127,15 @@ impl FullReportSnapshot {
             worker_session_id: Some(self.worker_session_id.clone()),
             blocks: Vec::with_capacity(batch.len()),
         };
-        request.blocks.extend(batch.iter().map(|block| {
-            let status = match block.state {
-                crate::worker::block::BlockState::Finalized => BlockReportStatusProto::Finalized,
-                crate::worker::block::BlockState::Writing
-                | crate::worker::block::BlockState::Recovering
-                | crate::worker::block::BlockState::Allocating
-                | crate::worker::block::BlockState::Finalizing
-                | crate::worker::block::BlockState::Quarantined => BlockReportStatusProto::Writing,
-            };
-            BlockReportInfoProto {
+        request
+            .blocks
+            .extend(batch.iter().map(|block| BlockReportInfoProto {
                 id: block.id,
-                status: status.into(),
+                status: BlockReportStatus::from(block.state).into(),
                 block_size: block.len,
                 storage_type: block.storage_type.into(),
                 corrupted: None,
-            }
-        }));
+            }));
         request
     }
 }
@@ -1491,6 +1481,16 @@ mod tests {
 
             fanout.publish_heartbeat(start);
             wait_for_calls(&transport, 1).await;
+            // The call is recorded before its shared byte permit is released.
+            // Wait for the initial Start to drain so the exact report budget
+            // tests Running overflow, not a race with the Start RPC.
+            timeout(Duration::from_secs(1), async {
+                while fanout.global_bytes.used.load(Ordering::Acquire) != start_bytes {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
 
             transport.slow_peer.store(2, Ordering::Release);
             transport.slow_blocked.store(false, Ordering::Release);
@@ -1859,7 +1859,7 @@ mod tests {
     }
 
     #[test]
-    fn full_resync_keeps_quarantined_blocks_out_of_finalized_replicas() {
+    fn full_resync_reports_quarantined_blocks_as_quarantined() {
         let mut snapshot = snapshot();
         snapshot.blocks = Arc::new(vec![BlockMeta {
             id: 42,
@@ -1875,7 +1875,7 @@ mod tests {
         assert_eq!(request.blocks[0].id, 42);
         assert_eq!(
             request.blocks[0].status,
-            BlockReportStatusProto::Writing as i32
+            curvine_proto::BlockReportStatusProto::Quarantined as i32
         );
         assert_eq!(request.blocks[0].corrupted, None);
     }
