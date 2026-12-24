@@ -21,19 +21,19 @@ use curvine_model::MountOptions;
 use curvine_model::ProtoUtils;
 use curvine_model::{
     BlockLocation, BlockReportInfo, BlockReportList, BlockReportStatus, ClientAddress, CommitBlock,
-    CreateFileOpts, CreateFileOptsBuilder, DeleteResult, ExtendedBlock, FileAllocOpts, FileType,
-    HeartbeatStatus, LocatedBlock, MkdirOptsBuilder, StorageType, TtlAction, WorkerAddress,
-    WorkerCommand, WorkerInfo, WorkerStatus, WriteType,
+    ContentSummarySource, CreateFileOpts, CreateFileOptsBuilder, DeleteResult, ExtendedBlock,
+    FileAllocOpts, FileType, HeartbeatStatus, LocatedBlock, MkdirOptsBuilder, StorageType,
+    TtlAction, WorkerAddress, WorkerCommand, WorkerInfo, WorkerStatus, WriteType,
 };
 use curvine_model::{OpenFlags, RenameFlags, SetAttrOptsBuilder};
 use curvine_proto::{
     BlockReportInfoProto, BlockReportListRequest, ClientAddressProto, ClientHeartbeatRequest,
     ClientHeartbeatResponse, CompleteFileRequest, CompleteFileResponse, CreateFileRequest,
     CreateFileResponse, CreateLeaderSnapshotRequest, CreateLeaderSnapshotResponse, DeleteRequest,
-    EmptyTrashRequest, EmptyTrashResponse, GetFilesystemInfoRequest, ListTrashRequest,
-    ListTrashResponse, MkdirOptsProto, MkdirRequest, MountRequest, OpenFileRequest,
-    OpenFileResponse, RenameRequest, RestoreTrashRequest, RestoreTrashResponse,
-    WorkerHeartbeatRequest, WorkerHeartbeatResponse,
+    EmptyTrashRequest, EmptyTrashResponse, GetContentSummaryRequest, GetContentSummaryResponse,
+    GetFilesystemInfoRequest, ListTrashRequest, ListTrashResponse, MkdirOptsProto, MkdirRequest,
+    MountRequest, OpenFileRequest, OpenFileResponse, RenameRequest, RestoreTrashRequest,
+    RestoreTrashResponse, WorkerHeartbeatRequest, WorkerHeartbeatResponse,
 };
 use curvine_raft::conf::JournalConf;
 use curvine_raft::raft::storage::{AppStorage, ApplyMsg};
@@ -54,6 +54,7 @@ use curvine_server::master::meta::inode::ttl::InodeTtlExecutor;
 use curvine_server::master::meta::trash;
 use curvine_server::master::meta::InodeId;
 use curvine_server::master::replication::master_replication_manager::MasterReplicationManager;
+use curvine_server::master::space::DirSpaceManager;
 use curvine_server::master::{Master, MasterHandler, RpcContext};
 use prost::Message as ProtoMessage;
 use raft::eraftpb::Entry;
@@ -254,6 +255,19 @@ fn new_handler_with_role(
     configure: impl FnOnce(&mut ClusterConf),
     active: bool,
 ) -> MasterHandler {
+    new_handler_with_setup(test_name, configure, active, false).0
+}
+
+fn new_handler_with_setup(
+    test_name: &str,
+    configure: impl FnOnce(&mut ClusterConf),
+    active: bool,
+    dir_space_enabled: bool,
+) -> (
+    MasterHandler,
+    MasterFilesystem,
+    Option<Arc<DirSpaceManager>>,
+) {
     Master::init_test_metrics();
 
     let test_id = Utils::rand_str(8);
@@ -278,14 +292,21 @@ fn new_handler_with_role(
         .expect("test master retry cache configuration should be valid");
 
     let mount_manager = journal_system.mount_manager();
+    let dir_space_manager = dir_space_enabled.then(|| {
+        Arc::new(DirSpaceManager::new(
+            fs.clone(),
+            mount_manager.clone(),
+            Arc::new(conf.master.clone()),
+        ))
+    });
     let rt = Arc::new(AsyncRuntime::single());
     let replication_manager =
         MasterReplicationManager::new(&fs, &conf, &rt, &journal_system.worker_manager())
             .expect("test master replication manager should initialize");
     let control_rpc_executor = Arc::new(GroupExecutor::new("master-handler-test", 1, 16));
-    MasterHandler::new(
+    let handler = MasterHandler::new(
         &conf,
-        fs,
+        fs.clone(),
         retry_cache,
         None,
         mount_manager,
@@ -293,6 +314,29 @@ fn new_handler_with_role(
         replication_manager,
         rt,
         Master::get_metrics().expect("test master metrics should initialize"),
+    )
+    .with_dir_space_manager(dir_space_manager.clone());
+    (handler, fs, dir_space_manager)
+}
+
+fn new_handler_for_test_with_dir_space(
+    test_name: &str,
+    dir_space_enabled: bool,
+) -> (
+    MasterHandler,
+    MasterFilesystem,
+    Option<Arc<DirSpaceManager>>,
+) {
+    new_handler_with_setup(
+        test_name,
+        |conf| {
+            conf.master.dir_space.enabled = dir_space_enabled;
+            if dir_space_enabled {
+                conf.master.init().unwrap();
+            }
+        },
+        true,
+        dir_space_enabled,
     )
 }
 
@@ -5592,4 +5636,81 @@ fn test_idempotent_rename_onto_own_hard_link() -> CommonResult<()> {
     assert_eq!(replayed.persisted_nlink, Some(2), "{replayed:?}");
     assert_eq!(replayed.edges_to_inode, 2, "{replayed:?}");
     Ok(())
+}
+
+#[test]
+fn content_summary_capability_advertised_when_dir_space_enabled() {
+    let _guard = master_fs_test_serial();
+    let (handler, _fs, _) = new_handler_for_test_with_dir_space("content-summary-cap", true);
+
+    let msg = Builder::new_rpc(RpcCode::GetFilesystemInfo)
+        .proto_header(GetFilesystemInfoRequest::default())
+        .build();
+    let mut ctx = RpcContext::new(&msg);
+    let rep = handler.get_filesystem_info(&mut ctx).unwrap();
+    let header: curvine_proto::GetFilesystemInfoResponse = rep.parse_header().unwrap();
+    let capabilities = header.compatibility.unwrap().server.capabilities;
+    assert!(capabilities
+        .iter()
+        .any(|cap| cap == "get-content-summary-snapshot-v1"));
+}
+
+#[test]
+fn content_summary_capability_absent_when_dir_space_disabled() {
+    let _guard = master_fs_test_serial();
+    let (handler, _fs, _) = new_handler_for_test_with_dir_space("content-summary-cap-off", false);
+    let msg = Builder::new_rpc(RpcCode::GetFilesystemInfo)
+        .proto_header(GetFilesystemInfoRequest::default())
+        .build();
+    let mut ctx = RpcContext::new(&msg);
+    let rep = handler.get_filesystem_info(&mut ctx).unwrap();
+    let header: curvine_proto::GetFilesystemInfoResponse = rep.parse_header().unwrap();
+    let capabilities = header.compatibility.unwrap().server.capabilities;
+    assert!(!capabilities
+        .iter()
+        .any(|cap| cap == "get-content-summary-snapshot-v1"));
+}
+
+#[test]
+fn content_summary_file_returns_live_summary_without_snapshot_metadata() {
+    let _guard = master_fs_test_serial();
+    let (handler, fs, _) = new_handler_for_test_with_dir_space("content-summary-file", true);
+    let opts = CreateFileOptsBuilder::new()
+        .create_parent(true)
+        .replicas(2)
+        .build();
+    fs.create_with_opts("/fdir/file.txt", opts, OpenFlags::new_create())
+        .unwrap();
+    fs.complete_file("/fdir/file.txt", None, 12, vec![], "", false, None)
+        .unwrap();
+
+    let msg = Builder::new_rpc(RpcCode::GetContentSummary)
+        .proto_header(GetContentSummaryRequest {
+            path: "/fdir/file.txt".to_string(),
+        })
+        .build();
+    let mut ctx = RpcContext::new(&msg);
+    let rep = handler.get_content_summary(&mut ctx).unwrap();
+    let header: GetContentSummaryResponse = rep.parse_header().unwrap();
+    let summary = ProtoUtils::content_summary_from_pb(header.summary.expect("summary"));
+    assert_eq!(summary.source, Some(ContentSummarySource::LiveFile));
+    assert_eq!(summary.logical_bytes, 12);
+    assert_eq!(summary.replicated_bytes, 24);
+    assert!(summary.snapshot.is_none());
+}
+
+#[test]
+fn content_summary_directory_without_snapshot_is_not_ready() {
+    let _guard = master_fs_test_serial();
+    let (handler, fs, _) = new_handler_for_test_with_dir_space("content-summary-dir", true);
+    fs.mkdir("/data", true).unwrap();
+
+    let msg = Builder::new_rpc(RpcCode::GetContentSummary)
+        .proto_header(GetContentSummaryRequest {
+            path: "/data".to_string(),
+        })
+        .build();
+    let mut ctx = RpcContext::new(&msg);
+    let err = handler.get_content_summary(&mut ctx).unwrap_err();
+    assert!(matches!(err, FsError::SnapshotNotReady(_)));
 }

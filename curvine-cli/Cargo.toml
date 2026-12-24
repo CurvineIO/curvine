@@ -48,6 +48,7 @@ raft = { workspace = true }
 
 [dev-dependencies]
 curvine-io = { workspace = true }
+curvine-rpc = { workspace = true }
 tempfile = { workspace = true }
 
 [features]

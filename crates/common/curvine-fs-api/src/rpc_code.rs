@@ -220,4 +220,12 @@ mod tests {
 
         assert!(!RpcCode::OpenFile.allows_follower_read(None));
     }
+
+    #[test]
+    fn content_summary_rpc_code_is_stable() {
+        // Dir-space content summary uses master RPC code 68.
+        assert_eq!(RpcCode::GetContentSummary as i8, 68);
+        assert_eq!(RpcCode::from(68), RpcCode::GetContentSummary);
+        assert_eq!(RpcCode::from(68i8).to_string(), "GetContentSummary");
+    }
 }
