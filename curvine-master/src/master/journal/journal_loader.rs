@@ -1073,8 +1073,7 @@ impl JournalLoader {
              but that inode already belongs to path={} dir={} (allocator watermark before this entry={:?}). \
              The journal assigns one inode to two namespace objects; replaying it would corrupt both. \
              Recovery: preserve the checkpoint and journal, then restart this master with \
-             journal.ignore_reply_error=true, which skips every failing replay entry including this one; \
-             afterwards search the replay log for other \"skip failed journal\" entries and check the namespace against its peers",
+             journal.ignore_reply_error=true to skip only this entry, and verify the namespace against its peers",
             op_id,
             path,
             inode_id,
