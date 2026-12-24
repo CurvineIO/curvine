@@ -1868,7 +1868,7 @@ fn postgres_batch_cancel_and_concurrent_completion_share_one_task_view() {
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
-    let store = PostgresTransferStore::open(&url).unwrap();
+    let (store, store_app) = named_store(&url);
     store.configure(true).unwrap();
     let (input, paths) = batch_manifest("cancel", &["a"]);
     let job = store.admit(input, paths, 1, false).unwrap();
@@ -1898,7 +1898,7 @@ fn postgres_batch_cancel_and_concurrent_completion_share_one_task_view() {
     std::thread::scope(|s| {
         let cancel = s.spawn(|| store.advance(2));
         let mut observer = admin_client(&url).unwrap();
-        wait_for_blocked_client(&mut observer, holder);
+        wait_for_blocked_client(&mut observer, holder, &store_app);
         reporter
             .complete_files(vec![(file.job.job_id, 64)])
             .unwrap();
@@ -1947,13 +1947,15 @@ fn postgres_batch_upgrades_existing_store_while_draining() {
     assert!(store.claim_cancellations(1).unwrap().is_empty());
 }
 
-fn wait_for_blocked_client(observer: &mut postgres::Client, holder: i32) -> i32 {
+fn wait_for_blocked_client(observer: &mut postgres::Client, holder: i32, blocked_app: &str) -> i32 {
     let start = std::time::Instant::now();
     loop {
         if let Some(row) = observer
             .query_opt(
-                "select pid from pg_stat_activity where $1=any(pg_blocking_pids(pid)) limit 1",
-                &[&holder],
+                "select pid from pg_stat_activity \
+                 where application_name = $2 and $1 = any(pg_blocking_pids(pid)) \
+                 limit 1",
+                &[&holder, &blocked_app],
             )
             .unwrap()
         {
@@ -1961,10 +1963,79 @@ fn wait_for_blocked_client(observer: &mut postgres::Client, holder: i32) -> i32 
         }
         assert!(
             start.elapsed() < std::time::Duration::from_secs(10),
-            "expected a blocked PostgreSQL connection"
+            "expected blocked PostgreSQL connection '{blocked_app}' waiting on pid {holder}"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+#[test]
+fn wait_for_blocked_client_ignores_unrelated_blocked_backends() {
+    let Some((url, _schema)) = test_store_url() else {
+        return;
+    };
+    let mut observer = admin_client(&url).unwrap();
+    observer
+        .batch_execute(
+            "create table blocked_client_barrier(id int primary key);
+             insert into blocked_client_barrier values(1), (2);",
+        )
+        .unwrap();
+    let mut fence_db = admin_client(&url).unwrap();
+    let mut fence = fence_db.transaction().unwrap();
+    fence
+        .batch_execute("set local idle_in_transaction_session_timeout='20s'")
+        .unwrap();
+    let rows = fence
+        .query(
+            "select pg_backend_pid() from blocked_client_barrier order by id for update",
+            &[],
+        )
+        .unwrap();
+    let holder: i32 = rows[0].get(0);
+
+    let decoy_app = format!("curvine-decoy-{}", uuid::Uuid::new_v4().simple());
+    let target_app = format!("curvine-target-{}", uuid::Uuid::new_v4().simple());
+    let mut decoy_db = admin_client(&format!("{url}&application_name={decoy_app}")).unwrap();
+    let mut target_db = admin_client(&format!("{url}&application_name={target_app}")).unwrap();
+
+    std::thread::scope(|s| {
+        let decoy = s.spawn(move || {
+            decoy_db
+                .query_one(
+                    "select id from blocked_client_barrier where id = 1 for update",
+                    &[],
+                )
+                .unwrap();
+        });
+        let decoy_pid = wait_for_blocked_client(&mut observer, holder, &decoy_app);
+
+        let target = s.spawn(move || {
+            target_db
+                .query_one(
+                    "select id from blocked_client_barrier where id = 2 for update",
+                    &[],
+                )
+                .unwrap();
+        });
+        let target_pid = wait_for_blocked_client(&mut observer, holder, &target_app);
+        assert_ne!(
+            target_pid, decoy_pid,
+            "wait_for_blocked_client must not match an unrelated blocked backend"
+        );
+        let matched_app: String = observer
+            .query_one(
+                "select application_name from pg_stat_activity where pid = $1",
+                &[&target_pid],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(matched_app, target_app);
+
+        fence.commit().unwrap();
+        decoy.join().unwrap();
+        target.join().unwrap();
+    });
 }
 
 #[test]
@@ -1972,8 +2043,8 @@ fn postgres_batch_report_during_summary_parking_wakes_the_run() {
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
-    let store = PostgresTransferStore::open(&url).unwrap();
-    let reporter = PostgresTransferStore::open(&url).unwrap();
+    let (store, store_app) = named_store(&url);
+    let (reporter, reporter_app) = named_store(&url);
     store.configure(true).unwrap();
     let (input, paths) = batch_manifest("wake", &["a"]);
     let job = store.admit(input, paths, 1, false).unwrap();
@@ -2003,9 +2074,9 @@ fn postgres_batch_report_during_summary_parking_wakes_the_run() {
         .get(0);
     std::thread::scope(|s| {
         let refresh = s.spawn(|| store.advance(1));
-        let refreshing_pid = wait_for_blocked_client(&mut observer, holder);
+        let refreshing_pid = wait_for_blocked_client(&mut observer, holder, &store_app);
         let report = s.spawn(|| reporter.complete_files(vec![(file.job.job_id, 64)]));
-        wait_for_blocked_client(&mut observer, refreshing_pid);
+        wait_for_blocked_client(&mut observer, refreshing_pid, &reporter_app);
         fence.commit().unwrap();
         refresh.join().unwrap().unwrap();
         assert_eq!(report.join().unwrap().unwrap().len(), 1);
@@ -2029,8 +2100,8 @@ fn postgres_batch_attachment_and_completion_lock_overlapping_targets_in_order() 
     let Some((url, _schema)) = test_store_url() else {
         return;
     };
-    let store = PostgresTransferStore::open(&url).unwrap();
-    let reporter = PostgresTransferStore::open(&url).unwrap();
+    let (store, store_app) = named_store(&url);
+    let (reporter, reporter_app) = named_store(&url);
     store.configure(true).unwrap();
     let (job, paths) = batch_manifest("first", &["z", "a"]);
     store.admit(job, paths, 1, false).unwrap();
@@ -2071,9 +2142,9 @@ fn postgres_batch_attachment_and_completion_lock_overlapping_targets_in_order() 
         .get(0);
     std::thread::scope(|s| {
         let attach = s.spawn(|| store.advance(2));
-        let attaching = wait_for_blocked_client(&mut observer, pid);
+        let attaching = wait_for_blocked_client(&mut observer, pid, &store_app);
         let complete = s.spawn(|| reporter.complete_files(results));
-        wait_for_blocked_client(&mut observer, attaching);
+        wait_for_blocked_client(&mut observer, attaching, &reporter_app);
         barrier.commit().unwrap();
         attach.join().unwrap().unwrap();
         assert_eq!(complete.join().unwrap().unwrap().len(), 2);
