@@ -339,9 +339,7 @@ mod tests {
     use crate::master::journal::AddBlockEntry;
     use crate::master::meta::BlockMeta;
 
-    // Clear of ROOT_INODE_ID (1000): replay rejects a create that reuses an
-    // inode id another path owns, the root included.
-    const FILE_ID: i64 = 2_000;
+    const FILE_ID: i64 = 1_000;
     const FILE_PATH: &str = "/coalesce/file";
 
     fn workers() -> Vec<curvine_model::WorkerAddress> {

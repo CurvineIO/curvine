@@ -20,7 +20,7 @@ use crate::master::journal::master_transfer_client;
 use crate::master::journal::*;
 use crate::master::meta::inode::InodeView::File;
 use crate::master::meta::inode::{InodePath, InodeView, EMPTY_PARENT_ID};
-use crate::master::meta::{FsDir, InodeId};
+use crate::master::meta::InodeId;
 use crate::master::{Master, MasterMetrics, MountManager, SyncFsDir};
 use curvine_config::{ClusterConf, JournalConf};
 use curvine_core_error::{err_box, CommonResult};
@@ -301,20 +301,15 @@ impl JournalLoader {
             description: "Before one journal operation is replayed",
             context: {"op_id" => entry.op_id() as i64},
         }
-        // The allocator watermark before this entry raises it. Every inode the
-        // store holds has an id at or below it, so a create above it cannot
-        // collide and replay skips the store lookup for it.
-        let prior_inode_id = {
+        {
             let fs_dir = self.fs_dir.read();
-            let prior = fs_dir.last_inode_id();
             fs_dir.update_op_id(entry.op_id());
             if let Some(inode_id) = entry.inode_id() {
                 fs_dir.update_last_inode_id(inode_id)?;
             }
-            prior
-        };
+        }
 
-        let result = self.apply_entry_at(entry.clone(), Some(prior_inode_id));
+        let result = self.apply_entry(entry.clone());
         crate::fault_point! {
             sync,
             name: "master.replay.after_entry",
@@ -400,13 +395,7 @@ impl JournalLoader {
                     continue;
                 }
 
-                return err_box!(
-                    "failed to apply journal at entry index={}, term={}: {:?}: {}",
-                    entry.index,
-                    entry.term,
-                    op_entry,
-                    e
-                );
+                return err_box!("failed to apply journal: {:?}: {}", op_entry, e);
             }
         }
 
@@ -949,18 +938,12 @@ impl JournalLoader {
     }
 
     pub fn apply_entry(&self, entry: JournalEntry) -> CommonResult<()> {
-        self.apply_entry_at(entry, None)
-    }
-
-    /// `prior_inode_id` is the allocator watermark before this entry raised
-    /// it; `None` means unknown, and every create then checks the store.
-    fn apply_entry_at(&self, entry: JournalEntry, prior_inode_id: Option<i64>) -> CommonResult<()> {
         debug!("replay entry: {:?}", entry);
 
         match entry {
-            JournalEntry::Mkdir(e) => self.mkdir(e, prior_inode_id),
+            JournalEntry::Mkdir(e) => self.mkdir(e),
 
-            JournalEntry::CreateFile(e) => self.create_file(e, prior_inode_id),
+            JournalEntry::CreateFile(e) => self.create_file(e),
 
             JournalEntry::OverWriteFile(e) => self.overwrite_file(e),
 
@@ -984,7 +967,7 @@ impl JournalLoader {
 
             JournalEntry::SetAttr(e) => self.set_attr(e),
 
-            JournalEntry::Symlink(e) => self.symlink(e, prior_inode_id),
+            JournalEntry::Symlink(e) => self.symlink(e),
 
             JournalEntry::Link(e) => self.link(e),
 
@@ -1022,66 +1005,16 @@ impl JournalLoader {
         fs_dir.store.apply_cache_invalidations(entry.inodes)
     }
 
-    fn mkdir(&self, entry: MkdirEntry, prior_inode_id: Option<i64>) -> CommonResult<()> {
-        self.replay_create(
-            entry.op_id,
-            &entry.path,
-            entry.dir.parent_id,
-            prior_inode_id,
-            |name| InodeView::new_dir(name, entry.dir),
-        )
+    fn mkdir(&self, entry: MkdirEntry) -> CommonResult<()> {
+        self.replay_create(entry.op_id, &entry.path, entry.dir.parent_id, |name| {
+            InodeView::new_dir(name, entry.dir)
+        })
     }
 
-    fn create_file(&self, entry: CreateFileEntry, prior_inode_id: Option<i64>) -> CommonResult<()> {
-        self.replay_create(
-            entry.op_id,
-            &entry.path,
-            entry.file.parent_id,
-            prior_inode_id,
-            |name| InodeView::new_file(name, entry.file),
-        )
-    }
-
-    /// Fail closed when a replayed create names an inode id that another live
-    /// namespace object already owns (#1716, #957).
-    ///
-    /// The caller has already handled the id sitting at the entry's own path
-    /// (an idempotent replay). Adding the inode anyway would overwrite the
-    /// other object's record and leave two paths on one inode, which surfaces
-    /// much later as an unrelated replay failure. `prior_inode_id` lets the
-    /// common case skip the lookup: the store holds no id above it.
-    fn ensure_inode_id_unclaimed(
-        fs_dir: &FsDir,
-        op_id: u64,
-        path: &str,
-        inode_id: i64,
-        is_dir: bool,
-        prior_inode_id: Option<i64>,
-    ) -> CommonResult<()> {
-        if prior_inode_id.is_some_and(|prior| inode_id > prior) {
-            return Ok(());
-        }
-        let Some(existing) = fs_dir.store.get_inode(inode_id, None)? else {
-            // The allocator can run ahead of inodes that were never created.
-            return Ok(());
-        };
-        let existing_path = fs_dir
-            .get_inode_path(inode_id)
-            .unwrap_or_else(|e| format!("<unresolved: {}>", e));
-        err_box!(
-            "duplicate inode id in committed journal: create op_id={} path={} records inode={} dir={}, \
-             but that inode already belongs to path={} dir={} (allocator watermark before this entry={:?}). \
-             The journal assigns one inode to two namespace objects; replaying it would corrupt both. \
-             Recovery: preserve the checkpoint and journal, then restart this master with \
-             journal.ignore_reply_error=true to skip only this entry, and verify the namespace against its peers",
-            op_id,
-            path,
-            inode_id,
-            is_dir,
-            existing_path,
-            existing.is_dir(),
-            prior_inode_id
-        )
+    fn create_file(&self, entry: CreateFileEntry) -> CommonResult<()> {
+        self.replay_create(entry.op_id, &entry.path, entry.file.parent_id, |name| {
+            InodeView::new_file(name, entry.file)
+        })
     }
 
     fn replay_create(
@@ -1089,7 +1022,6 @@ impl JournalLoader {
         op_id: u64,
         path: &str,
         expected_parent: i64,
-        prior_inode_id: Option<i64>,
         make_child: impl FnOnce(String) -> InodeView,
     ) -> CommonResult<()> {
         let mut fs_dir = self.fs_dir.write();
@@ -1121,14 +1053,6 @@ impl JournalLoader {
                 op_id, path, child.id(), child.is_dir(), existing.id(), existing.is_dir()
             );
         }
-        Self::ensure_inode_id_unclaimed(
-            &fs_dir,
-            op_id,
-            path,
-            child.id(),
-            child.is_dir(),
-            prior_inode_id,
-        )?;
         fs_dir.add_last_inode(inp, child)?;
         Ok(())
     }
@@ -1316,21 +1240,10 @@ impl JournalLoader {
         Ok(())
     }
 
-    pub fn symlink(&self, entry: SymlinkEntry, prior_inode_id: Option<i64>) -> CommonResult<()> {
+    pub fn symlink(&self, entry: SymlinkEntry) -> CommonResult<()> {
         let link_path = entry.link;
         let mut fs_dir = self.fs_dir.write();
         let inp = InodePath::resolve(fs_dir.root_ptr(), &link_path, &fs_dir.store)?;
-        let at_link = inp.get_last_inode().map(|inode| inode.id());
-        if at_link != Some(entry.new_inode.id) {
-            Self::ensure_inode_id_unclaimed(
-                &fs_dir,
-                entry.op_id,
-                &link_path,
-                entry.new_inode.id,
-                false,
-                prior_inode_id,
-            )?;
-        }
         match fs_dir.unprotected_symlink(inp, entry.new_inode, entry.force) {
             Ok(_) => Ok(()),
             Err(FsError::FileAlreadyExists(_)) => {
@@ -1790,146 +1703,6 @@ mod tests {
         drop(loader);
         js.shutdown();
         fs::remove_dir_all(root)?;
-        Ok(())
-    }
-
-    fn batch_entry(index: u64, ops: Vec<JournalEntry>) -> Entry {
-        let mut batch = JournalBatch::new(index);
-        for op in ops {
-            batch.push(op);
-        }
-        Entry {
-            index,
-            term: 3,
-            data: batch.encode().unwrap(),
-            ..Default::default()
-        }
-    }
-
-    // #1716: after a restore the allocator watermark sits far above an entry
-    // that is still replayed. A create already present at its own path is an
-    // idempotent replay, and one that names no live inode still applies.
-    #[test]
-    fn replay_below_restored_watermark_is_not_fatal() -> FsResult<()> {
-        let (conf, root) = ignore_reply_error_conf("restored-watermark", false);
-        let js = JournalSystem::from_conf(&conf)?;
-        let fs = js.fs();
-        let loader = js.journal_loader();
-
-        loader.apply_entry(replay_mkdir("/staging", 9001))?;
-        let watermark = 9001 + 200_000;
-        loader.fs_dir.read().update_last_inode_id(watermark)?;
-
-        // Already in the tree, legacy unset parent (`parent_id: -1`).
-        loader.apply0(
-            false,
-            false,
-            &batch_entry(1, vec![replay_mkdir("/staging", 9001)]),
-        )?;
-        // Below the watermark but never created here.
-        loader.apply0(
-            false,
-            false,
-            &batch_entry(
-                2,
-                vec![replay_mkdir_with_parent("/staging/attempt", 9002, 9001)],
-            ),
-        )?;
-
-        assert!(fs.exists("/staging/attempt")?);
-        assert_eq!(loader.get_fsm_state().applied.index, 2);
-        assert_eq!(fs.last_inode_id(), watermark);
-
-        drop(loader);
-        drop(fs);
-        js.shutdown();
-        let _ = fs::remove_dir_all(&root);
-        Ok(())
-    }
-
-    // #957/#1716: a committed create that reuses an inode id another path owns
-    // must fail before it overwrites that inode's record.
-    #[test]
-    fn replay_rejects_inode_id_owned_by_another_path() -> FsResult<()> {
-        let (conf, root) = ignore_reply_error_conf("reused-inode-id", false);
-        let js = JournalSystem::from_conf(&conf)?;
-        let fs = js.fs();
-        let loader = js.journal_loader();
-
-        loader.apply0(
-            false,
-            false,
-            &batch_entry(1, vec![replay_file("/first", 9101, EMPTY_PARENT_ID)]),
-        )?;
-        for (index, reuse) in [
-            (2, replay_file("/second", 9101, EMPTY_PARENT_ID)),
-            (2, replay_mkdir("/second", 9101)),
-        ] {
-            let err = loader
-                .apply0(false, false, &batch_entry(index, vec![reuse]))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("duplicate inode id"), "{err}");
-            assert!(err.contains("path=/second"), "{err}");
-            assert!(err.contains("path=/first"), "{err}");
-            assert!(err.contains("index=2"), "{err}");
-            assert!(err.contains("journal.ignore_reply_error"), "{err}");
-        }
-
-        // A direct replay without a known watermark checks the store too.
-        assert!(loader
-            .apply_entry(replay_file("/second", 9101, EMPTY_PARENT_ID))
-            .is_err());
-
-        assert!(!fs.exists("/second")?);
-        let dir = loader.fs_dir.read();
-        assert_eq!(dir.get_inode_path(9101)?, "/first");
-        assert!(dir.store.get_inode(9101, None)?.unwrap().is_file());
-        drop(dir);
-        assert_eq!(loader.get_fsm_state().applied.index, 1);
-
-        drop(loader);
-        drop(fs);
-        js.shutdown();
-        let _ = fs::remove_dir_all(&root);
-        Ok(())
-    }
-
-    // The documented recovery path: with `ignore_reply_error` only the
-    // conflicting create is skipped and the rest of the batch still applies.
-    #[test]
-    fn ignore_reply_error_skips_only_the_reused_inode_create() -> FsResult<()> {
-        let (conf, root) = ignore_reply_error_conf("reused-inode-id-skip", true);
-        let js = JournalSystem::from_conf(&conf)?;
-        let fs = js.fs();
-        let loader = js.journal_loader();
-
-        loader.apply0(
-            false,
-            false,
-            &batch_entry(1, vec![replay_file("/first", 9201, EMPTY_PARENT_ID)]),
-        )?;
-        loader.apply0(
-            false,
-            false,
-            &batch_entry(
-                2,
-                vec![
-                    replay_file("/second", 9201, EMPTY_PARENT_ID),
-                    replay_mkdir("/third", 9202),
-                ],
-            ),
-        )?;
-
-        assert!(!fs.exists("/second")?);
-        assert!(fs.exists("/third")?);
-        assert_eq!(loader.fs_dir.read().get_inode_path(9201)?, "/first");
-        assert_eq!(loader.get_fsm_state().applied.index, 2);
-
-        drop(loader);
-        drop(fs);
-        js.shutdown();
-        let _ = fs::remove_dir_all(&root);
         Ok(())
     }
 
