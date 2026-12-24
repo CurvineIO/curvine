@@ -2004,39 +2004,43 @@ impl fs::FileSystem for CurvineFileSystem {
         // dcache path reconstruction: an evicted ancestor would abort this
         // handler and leak the handle, writer and deferred delete (#1395).
         // Path is optional context; path-free cleanup always runs.
-        let initial_path = self.state.get_path(ino).ok();
-        // Hold the path lock for the whole RELEASE: this is what serializes
-        // RELEASE with fs_unlink / fs_create and with other RELEASEs of the
-        // same path (duplicate deferred deletes, lock teardown interleaving).
-        // When the dcache path is gone, the unlink-time recorded path is used
-        // for the deferred delete instead, so the lock covers that target too.
-        let initial_fallback = initial_path
-            .is_none()
-            .then(|| self.state.deferred_delete_path(ino))
-            .flatten()
-            .and_then(|p| Path::from_str(&p).ok());
-        let delete_lock_target = initial_path.or(initial_fallback);
-        let _guard = match &delete_lock_target {
-            Some(p) => Some(self.state.lock_path(p).await),
-            None => {
-                warn!(
-                    "release ino={}: no dcache or recorded path available, \
-                     running path-free cleanup",
-                    ino
-                );
-                None
+        //
+        // Hold the path lock for the whole RELEASE: this serializes RELEASE
+        // with fs_unlink / fs_create / fs_open and with other RELEASEs of the
+        // same path. The target can move while waiting (a concurrent unlink
+        // stages the inode under the hidden deferred path), so re-check the
+        // target under the lock and re-acquire if it changed.
+        let mut _guard: Option<tokio::sync::MutexGuard<'_, ()>> = None;
+        let mut locked_target: Option<Path> = None;
+        let (path, fallback_delete_path) = loop {
+            let path = self.state.get_path(ino).ok();
+            let fallback = path
+                .is_none()
+                .then(|| self.state.deferred_delete_path(ino))
+                .flatten()
+                .and_then(|p| Path::from_str(&p).ok());
+            let target = path.clone().or_else(|| fallback.clone());
+            let same_target = match (&locked_target, &target) {
+                (Some(locked), Some(target)) => locked.full_path() == target.full_path(),
+                (None, None) => true,
+                _ => false,
+            };
+            if same_target {
+                if target.is_none() {
+                    warn!(
+                        "release ino={}: no dcache or recorded path available, \
+                         running path-free cleanup",
+                        ino
+                    );
+                }
+                break (path, fallback);
+            }
+            drop(_guard.take());
+            locked_target = target.clone();
+            if let Some(target) = &target {
+                _guard = Some(self.state.lock_path(target).await);
             }
         };
-
-        // Recompute under the lock: a concurrent unlink may have staged this
-        // inode on the master while we waited, moving the delete target from
-        // the original (now reusable) name to the hidden staging path.
-        let path = self.state.get_path(ino).ok();
-        let fallback_delete_path = path
-            .is_none()
-            .then(|| self.state.deferred_delete_path(ino))
-            .flatten()
-            .and_then(|p| Path::from_str(&p).ok());
 
         let (handle, mut release_result) = self.state.release_handle(ino, op.arg.fh).await?;
 

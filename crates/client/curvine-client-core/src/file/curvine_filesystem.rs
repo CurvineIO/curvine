@@ -203,7 +203,17 @@ impl CurvineFileSystem {
         opts: CreateFileOpts,
         flags: OpenFlags,
     ) -> impl Future<Output = FsResult<FsWriter>> + 'a {
-        self.open_with_opts0(path, opts, flags, true)
+        self.open_with_opts0(path, None, opts, flags, true)
+    }
+
+    pub fn open_with_opts_by_id<'a>(
+        &'a self,
+        path: &'a Path,
+        inode_id: i64,
+        opts: CreateFileOpts,
+        flags: OpenFlags,
+    ) -> impl Future<Output = FsResult<FsWriter>> + 'a {
+        self.open_with_opts0(path, Some(inode_id), opts, flags, true)
     }
 
     /// `open_with_opts` without first-block pre-allocation, for a caller that
@@ -214,20 +224,29 @@ impl CurvineFileSystem {
         opts: CreateFileOpts,
         flags: OpenFlags,
     ) -> impl Future<Output = FsResult<FsWriter>> + 'a {
-        self.open_with_opts0(path, opts, flags, false)
+        self.open_with_opts0(path, None, opts, flags, false)
     }
 
     async fn open_with_opts0(
         &self,
         path: &Path,
+        inode_id: Option<i64>,
         opts: CreateFileOpts,
         flags: OpenFlags,
         alloc_first_block: bool,
     ) -> FsResult<FsWriter> {
-        let (file_block, first_block) = self
-            .fs_client
-            .open_for_write(path, opts, flags, alloc_first_block)
-            .await?;
+        let (file_block, first_block) = match inode_id {
+            Some(inode_id) => {
+                self.fs_client
+                    .open_for_write_by_id(path, inode_id, opts, flags, alloc_first_block)
+                    .await?
+            }
+            None => {
+                self.fs_client
+                    .open_for_write(path, opts, flags, alloc_first_block)
+                    .await?
+            }
+        };
         let writer = FsWriter::with_first_block(
             self.fs_context.clone(),
             path.clone(),

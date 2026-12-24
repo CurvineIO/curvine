@@ -45,6 +45,13 @@ use log::{debug, error, info, warn};
 use std::borrow::Cow;
 use std::sync::Arc;
 
+const STATUS_PATH_RETRY_LIMIT: usize = 32;
+const STATUS_PATH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1);
+
+fn should_retry_status_path(path_changed: bool, has_existing_entry: bool) -> bool {
+    path_changed || has_existing_entry
+}
+
 #[derive(Clone, Copy)]
 struct ProbeSnapshot {
     child: Option<u64>,
@@ -496,7 +503,14 @@ impl NodeState {
     ) -> FuseResult<Arc<FuseWriter>> {
         self.writers
             .get_or_create(ino, async {
-                let writer = self.fs.open_with_opts(path, opts, flags).await?;
+                let writer = match self.deferred_delete_staged_master_id(ino) {
+                    Some(master_id) => {
+                        self.fs
+                            .open_with_opts_by_id(path, master_id, opts, flags)
+                            .await?
+                    }
+                    None => self.fs.open_with_opts(path, opts, flags).await?,
+                };
                 let writer = FuseWriter::new(&self.conf, self.fs.clone_runtime(), writer);
                 Ok(Arc::new(writer))
             })
@@ -1293,17 +1307,39 @@ impl NodeState {
             return FuseUtils::status_to_attr(&self.conf, &status);
         }
 
-        let path = {
-            let dir = self.dir_read();
+        let status = {
+            let mut retries = 0;
+            loop {
+                let (path, child) = {
+                    let dir = self.dir_read();
 
-            if self.enable_meta_cache && dir.dir_scan_valid(ino, self.meta_cache_ttl) {
-                return err_fuse!(libc::ENOENT, "inode {} {} not found", ino, name);
+                    if self.enable_meta_cache && dir.dir_scan_valid(ino, self.meta_cache_ttl) {
+                        return err_fuse!(libc::ENOENT, "inode {} {} not found", ino, name);
+                    }
+
+                    (dir.get_path_name(ino, name)?, dir.get_ino(ino, Some(name)))
+                };
+
+                match self.fs.get_status(&path).await {
+                    Ok(status) => break status,
+                    Err(e)
+                        if matches!(e, FsError::FileNotFound(_))
+                            && retries < STATUS_PATH_RETRY_LIMIT =>
+                    {
+                        retries += 1;
+                        let next_path = self.get_path_name(ino, name)?;
+                        let path_changed = next_path != path;
+                        if !should_retry_status_path(path_changed, child.is_some()) {
+                            return Err(e.into());
+                        }
+                        if !path_changed {
+                            tokio::time::sleep(STATUS_PATH_RETRY_DELAY).await;
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
-
-            dir.get_path_name(ino, name)?
         };
-
-        let status = self.fs.get_status(&path).await?;
         // Real FUSE Lookup path: record `node_cache_total{operation=lookup}` via the
         // existing `do_lookup_recorded` hit/miss machinery (is_real_lookup=true).
         let attr = self.do_lookup_recorded(ino, name, &status, true, self.conf.metrics_enabled)?;
@@ -1396,12 +1432,49 @@ impl NodeState {
         }
     }
 
+    async fn resolve_status_for_stat(
+        &self,
+        ino: u64,
+        name: Option<&str>,
+    ) -> FuseResult<(FileStatus, Option<ProbeSnapshot>)> {
+        let mut retries = 0;
+        loop {
+            match self.probe_status(ino, name)? {
+                StatProbe::Hit(status) => return Ok((status, None)),
+                StatProbe::Miss { path, snapshot } => match self.fs.get_status(&path).await {
+                    Ok(status) => return Ok((status, Some(snapshot))),
+                    Err(e)
+                        if matches!(e, FsError::FileNotFound(_))
+                            && retries < STATUS_PATH_RETRY_LIMIT =>
+                    {
+                        retries += 1;
+                        match self.probe_status(ino, name)? {
+                            StatProbe::Hit(status) => return Ok((status, None)),
+                            StatProbe::Miss {
+                                path: next_path, ..
+                            } => {
+                                let path_changed = next_path != path;
+                                let existing = name.is_none() || snapshot.child.is_some();
+                                if !should_retry_status_path(path_changed, existing) {
+                                    return Err(e.into());
+                                }
+                                if !path_changed {
+                                    tokio::time::sleep(STATUS_PATH_RETRY_DELAY).await;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                },
+            }
+        }
+    }
+
     pub async fn fs_stat(&self, ino: u64, name: Option<&str>) -> FuseResult<FileStatus> {
-        let (path, snapshot) = match self.probe_status(ino, name)? {
-            StatProbe::Hit(status) => return Ok(status),
-            StatProbe::Miss { path, snapshot } => (path, snapshot),
+        let (mut status, snapshot) = self.resolve_status_for_stat(ino, name).await?;
+        let Some(snapshot) = snapshot else {
+            return Ok(status);
         };
-        let mut status = self.fs.get_status(&path).await?;
         self.apply_time_floor(ino, name, &mut status);
 
         self.cache_resolved_status(ino, name, &status, snapshot);
@@ -1417,21 +1490,17 @@ impl NodeState {
     }
 
     pub async fn fs_stat_guarded(&self, ino: u64) -> FuseResult<FileStatus> {
-        let (path, snapshot) = match self.probe_status(ino, None)? {
-            StatProbe::Hit(status) => return Ok(status),
-            StatProbe::Miss { path, snapshot } => (path, snapshot),
-        };
-        if let Some(status) = self.unlinked_status(ino) {
-            return Ok(status);
-        }
-        let mut status = match self.fs.get_status(&path).await {
-            Ok(status) => status,
+        let (mut status, snapshot) = match self.resolve_status_for_stat(ino, None).await {
+            Ok(resolved) => resolved,
             Err(e) => {
                 if let Some(status) = self.unlinked_status(ino) {
                     return Ok(status);
                 }
-                return Err(e.into());
+                return Err(e);
             }
+        };
+        let Some(snapshot) = snapshot else {
+            return Ok(status);
         };
         if let Some(status) = self.unlinked_status(ino) {
             return Ok(status);
@@ -1987,7 +2056,7 @@ impl NodeState {
 #[cfg(test)]
 mod test {
     use crate::fs::state::file_handle::FileHandle;
-    use crate::fs::state::node_state::ProbeSnapshot;
+    use crate::fs::state::node_state::{should_retry_status_path, ProbeSnapshot};
     use crate::fs::state::{DirHandle, NodeState};
     #[cfg(target_os = "linux")]
     use crate::fs::FuseWriter;
@@ -2022,6 +2091,14 @@ mod test {
             None,
             FileStatus::with_name(ino as i64, "f".to_string(), false),
         ))
+    }
+
+    #[test]
+    fn status_path_retry_handles_rename_and_negative_lookups() {
+        assert!(!should_retry_status_path(false, false));
+        assert!(should_retry_status_path(true, false));
+        assert!(should_retry_status_path(false, true));
+        assert!(should_retry_status_path(true, true));
     }
 
     fn dir_handle(ino: u64, fh: u64) -> Arc<DirHandle> {

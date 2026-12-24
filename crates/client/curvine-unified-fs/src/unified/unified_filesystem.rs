@@ -1121,7 +1121,19 @@ impl UnifiedFileSystem {
         opts: CreateFileOpts,
         flags: OpenFlags,
     ) -> impl Future<Output = FsResult<UnifiedWriter>> + 'a {
-        Box::pin(self.open_with_opts0(path, opts, flags, true))
+        Box::pin(self.open_with_opts0(path, None, opts, flags, true))
+    }
+
+    /// Open an existing Curvine file by inode id, even when its current path
+    /// is the hidden deferred-delete staging path.
+    pub fn open_with_opts_by_id<'a>(
+        &'a self,
+        path: &'a Path,
+        inode_id: i64,
+        opts: CreateFileOpts,
+        flags: OpenFlags,
+    ) -> impl Future<Output = FsResult<UnifiedWriter>> + 'a {
+        Box::pin(self.open_with_opts0(path, Some(inode_id), opts, flags, true))
     }
 
     /// `open_with_opts` without first-block pre-allocation on the Curvine
@@ -1132,7 +1144,7 @@ impl UnifiedFileSystem {
         opts: CreateFileOpts,
         flags: OpenFlags,
     ) -> impl Future<Output = FsResult<UnifiedWriter>> + 'a {
-        Box::pin(self.open_with_opts0(path, opts, flags, false))
+        Box::pin(self.open_with_opts0(path, None, opts, flags, false))
     }
 
     async fn delete_cv_cache_best_effort(&self, path: &Path) {
@@ -1146,20 +1158,26 @@ impl UnifiedFileSystem {
     async fn open_cv_writer(
         &self,
         path: &Path,
+        inode_id: Option<i64>,
         opts: CreateFileOpts,
         flags: OpenFlags,
         alloc_first_block: bool,
     ) -> FsResult<FsWriter> {
-        if alloc_first_block {
-            self.cv.open_with_opts(path, opts, flags).await
-        } else {
-            self.cv.open_without_first_block(path, opts, flags).await
+        match inode_id {
+            Some(inode_id) => {
+                self.cv
+                    .open_with_opts_by_id(path, inode_id, opts, flags)
+                    .await
+            }
+            None if alloc_first_block => self.cv.open_with_opts(path, opts, flags).await,
+            None => self.cv.open_without_first_block(path, opts, flags).await,
         }
     }
 
     async fn open_with_opts0(
         &self,
         path: &Path,
+        inode_id: Option<i64>,
         opts: CreateFileOpts,
         flags: OpenFlags,
         alloc_first_block: bool,
@@ -1176,15 +1194,18 @@ impl UnifiedFileSystem {
             match self.get_mount(path, rpc_code).await? {
                 None => {
                     let writer = self
-                        .open_cv_writer(path, opts, flags, alloc_first_block)
+                        .open_cv_writer(path, inode_id, opts, flags, alloc_first_block)
                         .await?;
                     Ok(UnifiedWriter::Cv(writer))
                 }
 
                 Some((_, mount)) if mount.info.is_fs_mode() => {
+                    if inode_id.is_some() {
+                        return err_ext!(FsError::unsupported("open_by_id through a mount"));
+                    }
                     let opts = mount.info.merge_create_opts(opts);
                     let mut writer = self
-                        .open_cv_writer(path, opts.clone(), flags, alloc_first_block)
+                        .open_cv_writer(path, None, opts.clone(), flags, alloc_first_block)
                         .await?;
                     if writer.file_blocks().data_exists() || flags.overwrite() {
                         Ok(UnifiedWriter::Cv(writer))
@@ -1205,6 +1226,9 @@ impl UnifiedFileSystem {
                 }
 
                 Some((ufs_path, mount)) => {
+                    if inode_id.is_some() {
+                        return err_ext!(FsError::unsupported("open_by_id through a mount"));
+                    }
                     write_path = ufs_path.full_path().to_owned();
                     let ufs = mount.ufs()?;
                     if flags.append() {

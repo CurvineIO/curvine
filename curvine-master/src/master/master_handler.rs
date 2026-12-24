@@ -405,13 +405,14 @@ impl MasterHandler {
     pub fn retry_check_open_file(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: OpenFileRequest = ctx.parse_header()?;
 
+        let inode_id = Some(header.inode_id()).filter(|v| *v > 0);
         let opts = ProtoUtils::create_opts_from_pb(header.opts);
         let flags = OpenFlags::new(header.flags);
         let audit_path = format!("{}:{}", flags.access_mark(), header.path);
         ctx.set_audit(Some(audit_path), None);
 
         let path = header.path;
-        let file_blocks = self.open_file0(ctx.msg.req_id(), path.clone(), opts, flags)?;
+        let file_blocks = self.open_file0(ctx.msg.req_id(), path.clone(), inode_id, opts, flags)?;
         // Only an open that leaves the file empty is about to write block 0.
         let wants_first_block = !flags.read_only()
             && (flags.create() || flags.truncate())
@@ -437,24 +438,41 @@ impl MasterHandler {
         &self,
         req_id: i64,
         path: String,
+        inode_id: Option<i64>,
         opts: CreateFileOpts,
         flags: OpenFlags,
     ) -> FsResult<FileBlocks> {
         if flags.read_only() {
-            return self.get_block_locations_for_read(&path);
+            return self.get_block_locations_for_read(&path, inode_id);
         }
 
         if self.check_is_retry(req_id)? {
-            return self.fs.get_block_locations(&path);
+            return match inode_id {
+                Some(inode_id) => self.fs.get_block_locations_by_id(&path, inode_id),
+                None => self.fs.get_block_locations(&path),
+            };
         }
 
-        let res = self.fs.open_file(path, opts, flags);
+        let res = self.fs.open_file_by_id(path, inode_id, opts, flags);
         self.set_req_cache(req_id, res)
     }
 
-    fn get_block_locations_for_read(&self, path: &str) -> FsResult<FileBlocks> {
+    fn get_block_locations_for_read(
+        &self,
+        path: &str,
+        inode_id: Option<i64>,
+    ) -> FsResult<FileBlocks> {
         if self.fs.master_monitor.is_active() {
-            return self.fs.get_block_locations(path);
+            return match inode_id {
+                Some(inode_id) => self.fs.get_block_locations_by_id(path, inode_id),
+                None => self.fs.get_block_locations(path),
+            };
+        }
+
+        if inode_id.is_some() {
+            return err_ext!(FsError::not_leader(
+                "Follower by-id block locations are not ready"
+            ));
         }
 
         self.fs
@@ -903,7 +921,7 @@ impl MasterHandler {
         let req: GetBlockLocationsRequest = ctx.parse_header()?;
         ctx.set_audit(Some(req.path.to_string()), None);
 
-        let blocks = self.get_block_locations_for_read(&req.path)?;
+        let blocks = self.get_block_locations_for_read(&req.path, None)?;
         let rep_header = GetBlockLocationsResponse {
             blocks: ProtoUtils::file_blocks_to_pb(blocks),
         };

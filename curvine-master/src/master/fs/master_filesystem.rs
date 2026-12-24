@@ -1557,7 +1557,18 @@ impl MasterFilesystem {
         opts: CreateFileOpts,
         flags: OpenFlags,
     ) -> FsResult<FileBlocks> {
+        self.open_file_by_id(path, None, opts, flags)
+    }
+
+    pub fn open_file_by_id<T: AsRef<str>>(
+        &self,
+        path: T,
+        inode_id: Option<i64>,
+        opts: CreateFileOpts,
+        flags: OpenFlags,
+    ) -> FsResult<FileBlocks> {
         let path = path.as_ref();
+        let inode_id = inode_id.filter(|v| *v > 0);
 
         if flags.read_only() {
             if flags.truncate() {
@@ -1566,36 +1577,62 @@ impl MasterFilesystem {
             if flags.create() {
                 return err_box!("cannot combine O_RDONLY with O_CREAT");
             }
-            return self.get_block_locations(path);
+            return match inode_id {
+                Some(inode_id) => self.get_block_locations_by_id(path, inode_id),
+                None => self.get_block_locations(path),
+            };
         }
 
         self.check_mount_write(path)?;
         let mut fs_dir = self.fs_dir.write();
         self.check_mount_write(path)?;
-        let inp = self.resolve_path(&fs_dir, path)?;
-        Self::check_not_reserved_path(inp.path())?;
-
-        let inode = match inp.get_last_inode() {
-            None => {
-                return if flags.create() {
-                    drop(fs_dir);
-                    let status = self.create_with_opts(path, opts, flags)?;
-                    Ok(FileBlocks::new(status, vec![]))
-                } else {
-                    err_ext!(FsError::file_not_found(inp.path()))
+        let (inp, locs_path) = match inode_id {
+            Some(inode_id) => {
+                let inode = self.resolve_file_inode_at(&fs_dir, path, Some(inode_id))?;
+                let live_path = fs_dir.get_inode_path(inode.id())?;
+                if !(trash::is_deferred_entry_path(&live_path)
+                    && live_path == trash::deferred_entry_path(inode.id()))
+                {
+                    Self::check_not_reserved_path(&live_path)?;
                 }
-            }
-
-            Some(inode) => {
                 if inode.is_dir() {
-                    return err_box!("{} is a directory", inp.path());
+                    return err_box!("{} is a directory", live_path);
                 }
                 // O_CREAT | O_EXCL must create the file. An existing one is rejected
-                // under the lock that resolved the path, before any truncate or reopen.
+                // under the lock that resolved the inode, before any truncate or reopen.
                 if flags.create() && flags.exclusive() {
-                    return err_ext!(FsError::file_exists(inp.path()));
+                    return err_ext!(FsError::file_exists(&live_path));
                 }
-                inode
+                let inp = InodePath::resolve(fs_dir.root_ptr(), &live_path, &fs_dir.store)?;
+                (inp, live_path)
+            }
+            None => {
+                let inp = self.resolve_path(&fs_dir, path)?;
+                Self::check_not_reserved_path(inp.path())?;
+
+                match inp.get_last_inode() {
+                    None => {
+                        return if flags.create() {
+                            drop(fs_dir);
+                            let status = self.create_with_opts(path, opts, flags)?;
+                            Ok(FileBlocks::new(status, vec![]))
+                        } else {
+                            err_ext!(FsError::file_not_found(inp.path()))
+                        }
+                    }
+
+                    Some(inode) => {
+                        if inode.is_dir() {
+                            return err_box!("{} is a directory", inp.path());
+                        }
+                        // O_CREAT | O_EXCL must create the file. An existing one is rejected
+                        // under the lock that resolved the path, before any truncate or reopen.
+                        if flags.create() && flags.exclusive() {
+                            return err_ext!(FsError::file_exists(inp.path()));
+                        }
+                    }
+                };
+                (inp, path.to_owned())
             }
         };
 
@@ -1605,6 +1642,10 @@ impl MasterFilesystem {
             return Ok(FileBlocks::new(status, vec![]));
         }
 
+        let inode = match inp.get_last_inode() {
+            Some(inode) => inode,
+            None => return err_ext!(FsError::file_not_found(path)),
+        };
         self.invalidate_cache_completion(inode.as_file_ref()?);
         let status = fs_dir.reopen_file(&inp, opts.client_name)?;
         let file = inode.as_file_ref()?;
@@ -1613,7 +1654,7 @@ impl MasterFilesystem {
             // pre-allocated by its creator, so that creator may no longer
             // release it.
             self.forget_pre_alloc(file.blocks.iter().map(|v| v.id));
-            self.get_block_locs(path, &fs_dir, file)?
+            self.get_block_locs(&locs_path, &fs_dir, file)?
         } else {
             vec![]
         };
@@ -2642,6 +2683,22 @@ impl MasterFilesystem {
         };
 
         Ok(locate_blocks)
+    }
+
+    pub fn get_block_locations_by_id<T: AsRef<str>>(
+        &self,
+        path: T,
+        inode_id: i64,
+    ) -> FsResult<FileBlocks> {
+        let fs_dir = self.fs_dir.read();
+        let path = path.as_ref();
+        let inode = self.resolve_file_inode_at(&fs_dir, path, Some(inode_id))?;
+        let file = inode.as_file_ref()?;
+        let block_locs = self.get_block_locs(path, &fs_dir, file)?;
+        Ok(FileBlocks {
+            status: inode.to_file_status(path)?,
+            block_locs,
+        })
     }
 
     pub fn get_file_block_details<T: AsRef<str>>(&self, path: T) -> FsResult<FileBlockDetails> {
@@ -10065,6 +10122,51 @@ mod tests {
             .unwrap();
         assert_eq!(blocks.status.id, inode_id);
         assert_eq!(blocks.status.len, 0);
+
+        let opened = fs
+            .open_file_by_id(
+                "/data.log",
+                Some(inode_id),
+                CreateFileOpts::with_create(false),
+                OpenFlags::new_write_only(),
+            )
+            .unwrap();
+        assert_eq!(opened.status.id, inode_id);
+        assert_eq!(opened.status.path, hidden);
+        let read_open = fs
+            .open_file_by_id(
+                "/data.log",
+                Some(inode_id),
+                CreateFileOpts::with_create(false),
+                OpenFlags::RDONLY,
+            )
+            .unwrap();
+        assert_eq!(read_open.status.id, inode_id);
+        let missing = fs
+            .open_file_by_id(
+                "/data.log",
+                Some(inode_id + 1_000_000),
+                CreateFileOpts::with_create(false),
+                OpenFlags::new_write_only(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(missing, FsError::FileNotFound(_)),
+            "got {:?}",
+            missing
+        );
+        let path_only = fs
+            .open_file(
+                &hidden,
+                CreateFileOpts::with_create(false),
+                OpenFlags::new_write_only(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(path_only, FsError::InvalidArgument(_)),
+            "got {:?}",
+            path_only
+        );
 
         // Open-handle locks also target the staged inode by id while the
         // original path already points at the recreated file.

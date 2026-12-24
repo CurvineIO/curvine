@@ -299,7 +299,7 @@ impl FsClient {
         opts: CreateFileOpts,
         flags: OpenFlags,
     ) -> FsResult<FileBlocks> {
-        let (file_blocks, _) = self.open_file0(path, opts, flags, false).await?;
+        let (file_blocks, _) = self.open_file0(path, opts, flags, false, None).await?;
         Ok(file_blocks)
     }
 
@@ -314,11 +314,41 @@ impl FsClient {
         flags: OpenFlags,
         alloc_first_block: bool,
     ) -> FsResult<(FileBlocks, Option<LocatedBlock>)> {
+        self.open_for_write_at(path, None, opts, flags, alloc_first_block)
+            .await
+    }
+
+    pub async fn open_for_write_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        opts: CreateFileOpts,
+        flags: OpenFlags,
+        alloc_first_block: bool,
+    ) -> FsResult<(FileBlocks, Option<LocatedBlock>)> {
+        if inode_id <= 0 {
+            return Err(FsError::invalid_argument(format!(
+                "invalid inode id for open: {}",
+                inode_id
+            )));
+        }
+        self.open_for_write_at(path, Some(inode_id), opts, flags, alloc_first_block)
+            .await
+    }
+
+    async fn open_for_write_at(
+        &self,
+        path: &Path,
+        inode_id: Option<i64>,
+        opts: CreateFileOpts,
+        flags: OpenFlags,
+        alloc_first_block: bool,
+    ) -> FsResult<(FileBlocks, Option<LocatedBlock>)> {
         let alloc = alloc_first_block
             && self.can_alloc_first_block()
             && !flags.read_only()
             && (flags.create() || flags.truncate());
-        self.open_file0(path, opts, flags, alloc).await
+        self.open_file0(path, opts, flags, alloc, inode_id).await
     }
 
     async fn open_file0(
@@ -327,6 +357,7 @@ impl FsClient {
         opts: CreateFileOpts,
         flags: OpenFlags,
         alloc_first_block: bool,
+        inode_id: Option<i64>,
     ) -> FsResult<(FileBlocks, Option<LocatedBlock>)> {
         // Any non-read-only access mode or status bit could create or mutate
         // metadata. Treat unknown flag bits conservatively as a write too.
@@ -340,6 +371,7 @@ impl FsClient {
             opts: ProtoUtils::create_opts_to_pb(opts, self.context.clone_client_name()),
             flags: flags.value(),
             first_block_client: alloc_first_block.then(|| self.context.client_addr_pb()),
+            inode_id,
         };
         let rep_header: OpenFileResponse = self.rpc(RpcCode::OpenFile, header).await?;
         let file_blocks = ProtoUtils::file_blocks_from_pb(rep_header.file_blocks);
@@ -2431,6 +2463,7 @@ mod tests {
                 opts: CreateFileOptsProto::default(),
                 flags: OpenFlags::RDONLY.bits(),
                 first_block_client: None,
+                inode_id: None,
             };
             client
                 .rpc::<OpenFileRequest, OpenFileResponse>(RpcCode::OpenFile, read_open)
@@ -2444,6 +2477,7 @@ mod tests {
                 opts: CreateFileOptsProto::default(),
                 flags: OpenFlags::new_write_only().bits(),
                 first_block_client: None,
+                inode_id: None,
             };
             client
                 .rpc::<OpenFileRequest, OpenFileResponse>(RpcCode::OpenFile, write_open)

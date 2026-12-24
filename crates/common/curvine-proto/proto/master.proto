@@ -89,6 +89,9 @@ message OpenFileRequest {
     // Same as CreateFileRequest.first_block_client. Only honoured when the open
     // leaves the file empty (O_CREAT on a missing file, or O_TRUNC).
     optional ClientAddressProto first_block_client = 4;
+    // When set, open the file by inode id instead of resolving `path`. Used by
+    // FUSE handles on files staged under the hidden deferred-delete area.
+    optional int64 inode_id = 5 [default = 0];
 }
 
 message OpenFileResponse {
