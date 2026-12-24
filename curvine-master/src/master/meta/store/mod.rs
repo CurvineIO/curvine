@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod client_owner_index;
+pub(crate) use self::client_owner_index::ClientOwnerIndex;
+
 mod inode_store;
 pub use self::inode_store::{InodeStore, OwnerKind, PurgeItem, PurgeTarget};
 
