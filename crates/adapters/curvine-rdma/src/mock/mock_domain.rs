@@ -25,6 +25,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 /// In-process loopback domain.
+#[derive(Default)]
 pub struct MockDomain {
     pub(super) shared: Arc<MockShared>,
 }
@@ -36,8 +37,10 @@ impl MockDomain {
         }
     }
 
-    // SAFETY: the caller must keep the buffer alive and unaliased until the
-    // region is deregistered and all operations on it have completed.
+    /// # Safety
+    ///
+    /// The caller must keep the buffer alive and unaliased until the region
+    /// is deregistered and all operations on it have completed.
     pub unsafe fn register(&self, buffer: &mut [u8], access: Access) -> RdmaResult<MemoryRegion> {
         if buffer.is_empty() {
             return Err(RdmaError::InvalidConfig(
