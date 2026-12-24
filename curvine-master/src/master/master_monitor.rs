@@ -147,6 +147,12 @@ impl MasterMonitor {
         self.is_active() && self.applied_term() == self.term()
     }
 
+    /// Serving term, or `None` while leader/AppliedTerm is not stable.
+    pub fn serving_term(&self) -> Option<u64> {
+        let term = self.term();
+        (self.is_active() && self.applied_term() == term && self.term() == term).then_some(term)
+    }
+
     /// Rejects a namespace mutation unless this node is serving writes (#2297).
     ///
     /// Callers re-check it under their write lock: a request admitted while this
