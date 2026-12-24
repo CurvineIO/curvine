@@ -773,7 +773,7 @@ impl LogStorage for RocksLogStorage {
         let state = self.state.clone();
         let previous = spawn_blocking(move || Self::save_snapshot_to(&db, &state, &snapshot))
             .await
-            .map_err(LabError::other)?;
+            .map_err(LabError::other)??;
 
         crate::fault_point! {
             async,
@@ -784,7 +784,7 @@ impl LogStorage for RocksLogStorage {
                 "snapshot_id" => snapshot_id as i64,
             },
         }
-        previous
+        Ok(previous)
     }
 
     async fn read_snapshot(&self) -> LabResult<Option<StoredSnapshot>> {
