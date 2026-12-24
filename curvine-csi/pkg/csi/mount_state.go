@@ -181,14 +181,19 @@ type MountState struct {
 // overwrite the Secret with a table that lost every existing mount's ownership
 // record.
 func NewMountState(client *K8sClient) (*MountState, error) {
+	return newMountStateWithContext(context.Background(), client)
+}
+
+func newMountStateWithContext(ctx context.Context, client *K8sClient) (*MountState, error) {
 	ms := &MountState{
-		client:     client,
-		mounts:     make(map[string]*MountInfo),
+		client: client,
+		mounts: make(map[string]*MountInfo),
+		// Runtime operations keep Background; ctx only bounds this startup read.
 		ctx:        context.Background(),
 		instanceID: nextInstanceID(),
 	}
 
-	if err := ms.loadFromSecret(); err != nil {
+	if err := ms.loadFromSecret(ctx); err != nil {
 		return nil, fmt.Errorf("failed to load mount state from Secret: %w", err)
 	}
 
@@ -204,11 +209,11 @@ func getMountKey(mntPath, clusterID string) string {
 // key means this node has never staged a volume and is not an error; every
 // other failure (API error, corrupt JSON) is returned so the caller fails
 // closed instead of overwriting persisted ownership with an empty table.
-func (ms *MountState) loadFromSecret() error {
+func (ms *MountState) loadFromSecret(ctx context.Context) error {
 	ms.mutex.Lock()
 	defer ms.mutex.Unlock()
 
-	secret, err := ms.client.GetSecret(ms.ctx)
+	secret, err := ms.client.GetSecret(ctx)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil

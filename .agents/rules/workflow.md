@@ -40,6 +40,10 @@ bash "$SCAN" --range origin/main...HEAD      # PR diff
 
 Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`, `revert`
 
+Include the `(#<issueNumber>)` suffix when the PR addresses an issue. For a small,
+self-contained PR with no issue (focused fix, test, docs, chore), omit the suffix;
+commit messages then reference the PR number instead.
+
 ## PR body sections
 
 1. **Summary**

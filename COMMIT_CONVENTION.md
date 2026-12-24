@@ -4,7 +4,7 @@ This project uses [Conventional Commits](https://www.conventionalcommits.org/) s
 
 ## ⚠️ Important Requirement
 
-**All commit messages must include an associated Issue ID** in the format `(#number)`.
+**All commit messages must include an associated Issue ID** in the format `(#number)`. When a change has no linked issue, reference the PR instead (`(#<prNumber>)`).
 
 ## Format
 
