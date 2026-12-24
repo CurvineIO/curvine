@@ -127,6 +127,11 @@ pub struct Inode {
     /// backwards.
     #[serde(default)]
     pub status_time_floor: Option<i64>,
+
+    /// Bumped when a shared writer for this inode completes, so open read
+    /// handles know their cached FileBlocks snapshot may be stale.
+    #[serde(skip)]
+    pub layout_version: u64,
 }
 
 impl Inode {

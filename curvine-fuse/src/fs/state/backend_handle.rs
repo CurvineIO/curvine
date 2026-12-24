@@ -25,6 +25,7 @@ use curvine_model::{CreateFileOptsBuilder, FileStatus, LockFlags, OpenFlags};
 use curvine_runtime::sync::AsyncMutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Per-handle lock-owner bookkeeping.
@@ -60,6 +61,7 @@ pub struct BackendHandle {
     /// Open-time file status snapshot. Guarded by a lock because the read path
     /// refreshes it in place after a dirty-read reopen (`read()` takes `&self`).
     status: std::sync::RwLock<FileStatus>,
+    layout_version: AtomicU64,
 
     fh_locks: std::sync::Mutex<HandleLock>,
 }
@@ -92,8 +94,39 @@ impl BackendHandle {
             reader: reader.map(|reader| AsyncMutex::new(ReaderState::new(reader))),
             writer,
             status: std::sync::RwLock::new(status),
+            layout_version: AtomicU64::new(0),
             fh_locks: std::sync::Mutex::new(HandleLock::default()),
         }
+    }
+
+    pub fn set_layout_version(&self, version: u64) {
+        self.layout_version.store(version, Ordering::Release);
+    }
+
+    async fn reopen_reader(
+        &self,
+        state: &NodeState,
+        reader_state: &mut ReaderState,
+        expected_id: i64,
+    ) -> FuseResult<()> {
+        let path = state
+            .get_path(self.ino)
+            .unwrap_or_else(|_| reader_state.reader.path().clone());
+        let new_reader = state.new_reader(&path).await?;
+        let reopened_id = new_reader.status().id;
+        if expected_id > 0 && reopened_id > 0 && expected_id != reopened_id {
+            return err_fuse!(
+                libc::ENOENT,
+                "reader reopen of ino {} resolved {} to file id {}, expected {}",
+                self.ino,
+                path.full_path(),
+                reopened_id,
+                expected_id
+            );
+        }
+        self.refresh_status(new_reader.status().clone());
+        reader_state.reader = Arc::new(new_reader);
+        Ok(())
     }
 
     /// Defensive upper bound for a single read/write request size.
@@ -167,26 +200,23 @@ impl BackendHandle {
                 // Reopen through the dcache path so a renamed or staged-unlinked
                 // inode does not rebind to a new file that reused the open-time
                 // name.
-                let path = state
-                    .get_path(self.ino)
-                    .unwrap_or_else(|_| reader_state.reader.path().clone());
-                let new_reader = state.new_reader(&path).await?;
                 let expected_id = writer.status().id;
-                let reopened_id = new_reader.status().id;
-                if expected_id > 0 && reopened_id > 0 && expected_id != reopened_id {
-                    return err_fuse!(
-                        libc::ENOENT,
-                        "dirty-read reopen of ino {} resolved {} to file id {}, expected {}",
-                        self.ino,
-                        path.full_path(),
-                        reopened_id,
-                        expected_id
-                    );
-                }
-                // Refresh status from the reopened reader before installing it.
-                self.refresh_status(new_reader.status().clone());
-                reader_state.reader = Arc::new(new_reader);
+                self.reopen_reader(state, &mut reader_state, expected_id)
+                    .await?;
                 reader_state.read_ver = target_ver;
+            }
+        } else {
+            // A read handle opened while a writer was active can outlive that
+            // writer. Its reader still holds the last flushed FileBlocks/length
+            // snapshot; after the writer completes, refresh it before serving
+            // cached reads (dropped page cache would otherwise leak zeros).
+            let layout_version = state.layout_version(self.ino);
+            if self.layout_version.load(Ordering::Acquire) != layout_version {
+                let expected_id = reader_state.reader.status().id;
+                self.reopen_reader(state, &mut reader_state, expected_id)
+                    .await?;
+                reader_state.read_ver = 0;
+                self.set_layout_version(layout_version);
             }
         }
 
@@ -418,6 +448,7 @@ impl BackendHandle {
             reader: reader.map(|reader| AsyncMutex::new(ReaderState::new(reader))),
             writer,
             status: std::sync::RwLock::new(restored_status),
+            layout_version: AtomicU64::new(0),
 
             fh_locks: std::sync::Mutex::new(locks),
         };

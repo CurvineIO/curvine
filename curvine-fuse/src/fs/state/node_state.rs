@@ -493,6 +493,20 @@ impl NodeState {
         self.writers.get(&ino).await
     }
 
+    pub fn layout_version(&self, ino: u64) -> u64 {
+        self.dir_read()
+            .get_inode(ino, None)
+            .map(|inode| inode.layout_version)
+            .unwrap_or(0)
+    }
+
+    pub fn bump_layout_version(&self, ino: u64) {
+        let mut dir = self.dir_write();
+        if let Some(inode) = dir.get_inode_mut(ino, None) {
+            inode.layout_version = inode.layout_version.wrapping_add(1);
+        }
+    }
+
     // Caller resolves ino first so writer-map key matches the handle inode.
     pub async fn get_or_create_writer(
         &self,
@@ -501,8 +515,9 @@ impl NodeState {
         flags: OpenFlags,
         opts: CreateFileOpts,
     ) -> FuseResult<Arc<FuseWriter>> {
-        self.writers
-            .get_or_create(ino, async {
+        let writer = self
+            .writers
+            .get_or_create::<FuseError, _>(ino, async {
                 let writer = match self.deferred_delete_staged_master_id(ino) {
                     Some(master_id) => {
                         self.fs
@@ -514,7 +529,9 @@ impl NodeState {
                 let writer = FuseWriter::new(&self.conf, self.fs.clone_runtime(), writer);
                 Ok(Arc::new(writer))
             })
-            .await
+            .await?;
+        self.bump_layout_version(ino);
+        Ok(writer)
     }
 
     pub async fn new_writer(
@@ -555,6 +572,7 @@ impl NodeState {
 
         // Read-only: only a reader, no writer to register in the writers map.
         if mode == OpenFlags::RDONLY {
+            let layout_version = ino.map(|ino| self.layout_version(ino)).unwrap_or(0);
             let reader = self.new_reader(path).await?;
             let mut status = reader.status().clone();
             let ino = match ino {
@@ -563,7 +581,13 @@ impl NodeState {
             };
             status.id = ino as i64;
             let handle = self
-                .insert_handle_with_writer(ino, Some(Arc::new(reader)), None, status)
+                .insert_handle_with_writer_version(
+                    ino,
+                    Some(Arc::new(reader)),
+                    None,
+                    status,
+                    layout_version,
+                )
                 .await;
             return Ok(handle);
         }
@@ -582,10 +606,12 @@ impl NodeState {
                 let writer = self.new_writer(path, flags, opts).await?;
                 let ino = self.next_ino(writer.status())?;
                 let writer = self.writers.insert::<FuseError>(ino, writer).await?;
+                self.bump_layout_version(ino);
                 (ino, writer)
             }
         };
 
+        let layout_version = self.layout_version(ino);
         let reader = if mode == OpenFlags::RDWR {
             if writer.is_ufs() {
                 warn!(
@@ -614,7 +640,7 @@ impl NodeState {
         status.id = ino as i64;
 
         let handle = self
-            .insert_handle_with_writer(ino, reader, Some(writer), status)
+            .insert_handle_with_writer_version(ino, reader, Some(writer), status, layout_version)
             .await;
 
         Ok(handle)
@@ -624,14 +650,19 @@ impl NodeState {
     /// existed, with the same flush/complete cleanup RELEASE would run.
     async fn release_writer_ref(&self, ino: u64, writer: &Arc<FuseWriter>) {
         let writer = writer.clone();
+        let node_state = self;
         let (_, res) = self
             .writers
             .release_with_cleanup(ino, move |last| async move {
-                if last {
+                let result = if last {
                     writer.complete(None).await
                 } else {
                     writer.flush(None).await
+                };
+                if last {
+                    node_state.bump_layout_version(ino);
                 }
+                result
             })
             .await;
         if let Err(e) = res {
@@ -654,6 +685,19 @@ impl NodeState {
         writer: Option<Arc<FuseWriter>>,
         status: FileStatus,
     ) -> Arc<FileHandle> {
+        let layout_version = self.layout_version(ino);
+        self.insert_handle_with_writer_version(ino, reader, writer, status, layout_version)
+            .await
+    }
+
+    async fn insert_handle_with_writer_version(
+        &self,
+        ino: u64,
+        reader: Option<Arc<FuseReader>>,
+        writer: Option<Arc<FuseWriter>>,
+        status: FileStatus,
+        layout_version: u64,
+    ) -> Arc<FileHandle> {
         let handle = Arc::new(FileHandle::new_backend(
             ino,
             self.next_fh(),
@@ -661,6 +705,7 @@ impl NodeState {
             writer,
             status,
         ));
+        handle.set_layout_version(layout_version);
 
         let mut lock = self.handles.write();
         Self::insert_file_handle_locked(&mut lock, handle.ino(), handle.fh(), handle.clone());
@@ -780,14 +825,20 @@ impl NodeState {
         // A failed reader close must not strand a shared writer reference.
         let writer_result = if handle.has_writer() {
             let cleanup_handle = handle.clone();
+            let node_state = self;
+            let writer_ino = handle.ino();
             let (_, cleanup_result) = self
                 .writers
-                .release_with_cleanup(handle.ino(), move |last| async move {
-                    if last {
+                .release_with_cleanup(writer_ino, move |last| async move {
+                    let result = if last {
                         cleanup_handle.complete(None).await
                     } else {
                         cleanup_handle.flush(None).await
+                    };
+                    if last {
+                        node_state.bump_layout_version(writer_ino);
                     }
+                    result
                 })
                 .await;
             cleanup_result
@@ -1760,6 +1811,7 @@ impl NodeState {
             Some(inode_id) => self.fs.resize_by_id(&path, inode_id, opts).await?,
             None => self.fs.resize(&path, opts).await?,
         }
+        self.bump_layout_version(ino);
         // The filesystem resize API does not expose its returned FileBlocks, so
         // fetch the authoritative timestamps when no active writer is available.
         Ok(self.fs.get_status(&path).await?)
@@ -3631,6 +3683,50 @@ mod test {
             assert!(!state.has_open_handles(ino));
             assert!(state.find_writer(ino).await.is_none());
             assert!(state.find_handle(ino, handle.fh()).is_err());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn last_writer_release_bumps_layout_version() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let task_rt = rt.clone();
+
+        rt.block_on(async move {
+            let mut conf = ClusterConf::default();
+            conf.fuse.metrics_enabled = false;
+            let fs = UnifiedFileSystem::with_rt(conf, task_rt.clone()).unwrap();
+            let state = NodeState::new(fs).unwrap();
+            let ino = {
+                let mut tree = state.dir_write();
+                tree.lookup(
+                    FUSE_ROOT_ID,
+                    "layout",
+                    FileStatus::with_name(400, "layout".to_string(), false),
+                    true,
+                )
+                .unwrap()
+                .ino
+            };
+            let local_writer = LocalWriter::new(&Path::from_str("/dev/null").unwrap(), 1).unwrap();
+            let status = local_writer.status().clone();
+            let writer = Arc::new(FuseWriter::new(
+                &state.conf,
+                task_rt,
+                UnifiedWriter::Local(local_writer),
+            ));
+            state
+                .writers
+                .insert::<FuseError>(ino, writer.clone())
+                .await
+                .unwrap();
+            let handle = state
+                .insert_handle_with_writer(ino, None, Some(writer), status)
+                .await;
+            let layout_before = state.layout_version(ino);
+            let (_, result) = state.release_handle(ino, handle.fh()).await.unwrap();
+            assert!(result.is_ok(), "writer complete must succeed: {:?}", result);
+            assert_eq!(state.layout_version(ino), layout_before + 1);
         });
     }
 

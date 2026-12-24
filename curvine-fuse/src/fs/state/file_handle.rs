@@ -46,6 +46,12 @@ impl FileHandle {
         }
     }
 
+    pub fn set_layout_version(&self, version: u64) {
+        match self {
+            FileHandle::Backend(h) => h.set_layout_version(version),
+        }
+    }
+
     pub fn fh(&self) -> u64 {
         match self {
             FileHandle::Backend(h) => h.fh,
