@@ -29,11 +29,13 @@ use curvine_data_transfer::transfer::EmbeddedTransfer;
 use curvine_error::{ErrorKind, FsError, FsResult};
 use curvine_fs_api::Path;
 use curvine_fs_api::RpcCode;
+use curvine_fs_api::MASTER_CAPABILITY_GET_CONTENT_SUMMARY_SNAPSHOT;
 use curvine_model::ProtoUtils;
 use curvine_model::{
-    CompatibilityMode, CompatibilityPolicy, CompatibilityVerdict, CreateFileOpts, DeleteBlockCmd,
-    DeleteResult, FileBlockDetails, FileBlocks, FileStatus, FilesystemInfo, FreeResult,
-    HeartbeatStatus, OpenFlags, RenameFlags, RestoreTrashResult, WorkerCommand, WorkerInfo,
+    CompatibilityMode, CompatibilityPolicy, CompatibilityVerdict, ContentSummary,
+    ContentSummarySnapshot, ContentSummarySource, CreateFileOpts, DeleteBlockCmd, DeleteResult,
+    FileBlockDetails, FileBlocks, FileStatus, FilesystemInfo, FreeResult, HeartbeatStatus,
+    OpenFlags, RenameFlags, RestoreTrashResult, WorkerCommand, WorkerInfo,
 };
 use curvine_net::net::ConnState;
 use curvine_proto::*;
@@ -46,6 +48,10 @@ use prost::Message as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use tokio::sync::oneshot;
+
+use crate::master::space::{
+    DirSpaceManager, DirSpaceQueryError, DirSpaceQueryResult, SnapshotMiss, SnapshotSource,
+};
 
 pub struct MasterHandler {
     pub(crate) fs: MasterFilesystem,
@@ -73,6 +79,7 @@ pub struct MasterHandler {
     // incompatible or legacy peer does not spam identical warnings on every
     // heartbeat or statfs call.
     compat_warned: DashMap<String, CompatibilityVerdict>,
+    dir_space_manager: Option<Arc<DirSpaceManager>>,
 }
 
 impl MasterHandler {
@@ -272,6 +279,7 @@ impl MasterHandler {
             master_compatibility,
             compatibility_policy,
             compat_warned: DashMap::new(),
+            dir_space_manager: None,
         }
     }
 
@@ -281,6 +289,90 @@ impl MasterHandler {
     pub fn with_embedded_transfer(mut self, transfer: Option<Arc<EmbeddedTransfer>>) -> Self {
         self.embedded_transfer = transfer;
         self
+    }
+
+    /// Attaches the dir-space manager so GetContentSummary can serve published
+    /// namespace snapshots, and advertises the matching master capability.
+    pub fn with_dir_space_manager(mut self, manager: Option<Arc<DirSpaceManager>>) -> Self {
+        if manager.is_some()
+            && !self
+                .master_compatibility
+                .server
+                .capabilities
+                .iter()
+                .any(|c| c == MASTER_CAPABILITY_GET_CONTENT_SUMMARY_SNAPSHOT)
+        {
+            self.master_compatibility
+                .server
+                .capabilities
+                .push(MASTER_CAPABILITY_GET_CONTENT_SUMMARY_SNAPSHOT.to_string());
+        }
+        self.dir_space_manager = manager;
+        self
+    }
+
+    fn content_summary_from_dir_query(result: DirSpaceQueryResult) -> FsResult<ContentSummary> {
+        let dir_id = result.dir_id;
+        let agg = result.snapshot.entries.get(&dir_id).ok_or_else(|| {
+            FsError::snapshot_not_ready(format!("directory inode {dir_id} not in snapshot"))
+        })?;
+        let source = match result.source {
+            SnapshotSource::Global => ContentSummarySource::Global,
+            SnapshotSource::TrackedPoint => ContentSummarySource::TrackedPoint,
+        };
+        let meta = &result.snapshot.meta;
+        Ok(ContentSummary::from_snapshot(
+            agg.logical_bytes,
+            agg.replicated_bytes,
+            agg.file_count,
+            agg.directory_count,
+            source,
+            ContentSummarySnapshot {
+                generation: meta.generation,
+                started_ms: meta.started_ms,
+                finished_ms: meta.finished_ms,
+                anomaly_count: meta.anomaly_count,
+                degraded: meta.degraded,
+            },
+        ))
+    }
+
+    pub fn get_content_summary(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
+        let header: GetContentSummaryRequest = ctx.parse_header()?;
+        let path_str = header.path;
+        ctx.set_audit(Some(path_str.clone()), None);
+
+        let path = Path::from_str(&path_str)?;
+        let status = self.fs.file_status_by_id(path.path(), None)?;
+
+        if !status.is_dir {
+            let summary = ContentSummary::live_file(status.len.max(0) as u64, status.replicas);
+            return ctx.response(GetContentSummaryResponse {
+                summary: Some(ProtoUtils::content_summary_to_pb(summary)),
+            });
+        }
+
+        let manager = self
+            .dir_space_manager
+            .as_ref()
+            .ok_or_else(|| FsError::unsupported("dir-space content summary"))?;
+
+        let query = manager.query(path.path()).map_err(|err| match err {
+            DirSpaceQueryError::Disabled => FsError::unsupported("dir-space content summary"),
+            DirSpaceQueryError::Path(p) => FsError::file_not_found(p),
+            DirSpaceQueryError::SnapshotMiss(SnapshotMiss::NoSnapshot)
+            | DirSpaceQueryError::SnapshotMiss(SnapshotMiss::NotInSnapshot) => {
+                FsError::snapshot_not_ready(path_str.as_str())
+            }
+        })?;
+
+        if query.dir_id != status.id {
+            return Err(FsError::snapshot_not_ready(path_str.as_str()));
+        }
+        let summary = Self::content_summary_from_dir_query(query)?;
+        ctx.response(GetContentSummaryResponse {
+            summary: Some(ProtoUtils::content_summary_to_pb(summary)),
+        })
     }
 
     fn is_transfer_rpc(code: RpcCode) -> bool {
@@ -1929,6 +2021,7 @@ impl MessageHandler for MasterHandler {
                 RpcCode::ListOptions => self.list_options(ctx),
                 RpcCode::GetBlockLocations => self.get_block_locations(ctx),
                 RpcCode::GetFileBlockDetails => self.get_file_block_details(ctx),
+                RpcCode::GetContentSummary => self.get_content_summary(ctx),
                 RpcCode::GetFilesystemInfo => self.get_filesystem_info(ctx),
                 RpcCode::SetAttr => self.set_attr_retry_check(ctx),
                 RpcCode::Symlink => self.symlink_retry_check(ctx),

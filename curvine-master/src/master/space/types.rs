@@ -159,8 +159,9 @@ pub struct SnapshotMeta {
 #[derive(Debug, Clone)]
 pub struct DirSpaceSnapshot {
     pub meta: SnapshotMeta,
+    /// Serving term that owns this snapshot; consumers reject stale terms.
+    pub(crate) term: u64,
     /// Configuration epoch when the scan started.
-    #[allow(dead_code)]
     pub(crate) config_epoch: u64,
     pub root_id: i64,
     pub source: SnapshotSource,
