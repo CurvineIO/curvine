@@ -37,7 +37,7 @@ impl JobCtl {
     }
 
     pub fn advance_state(&self, target_state: JobState) {
-        self.0.advance_state(target_state)
+        self.0.advance_state(target_state);
     }
 
     pub fn state(&self) -> JobState {
