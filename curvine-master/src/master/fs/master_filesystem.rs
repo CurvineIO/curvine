@@ -11552,6 +11552,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn raw_ufs_mount_uri_is_canonicalized_before_storage() {
+        let fs = test_fs("mount-raw-ufs-uri");
+        let mount_manager = crate::master::mount::MountManager::new(fs.clone());
+        let opts = MountOptions::builder()
+            .add_property("s3.endpoint_url", "http://s3.example.com")
+            .add_property("s3.region_name", "us-east-1")
+            .add_property("s3.credentials.access", "access-key")
+            .add_property("s3.credentials.secret", "secret-key")
+            .build();
+
+        mount_manager
+            .mount(None, "/raw-ufs", "S3://Bucket/Key", &opts)
+            .unwrap();
+
+        let stored = mount_manager
+            .get_mount_table()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.cv_path == "/raw-ufs")
+            .unwrap();
+        assert_eq!(stored.ufs_path, "s3://Bucket/Key");
+
+        let base = curvine_fs_api::Path::from_str("S3://Bucket/Key").unwrap();
+        let found = mount_manager.get_mount_info(&base).unwrap().unwrap();
+        assert_eq!(found.cv_path, "/raw-ufs");
+
+        let below = curvine_fs_api::Path::from_str("S3://Bucket/Key/Object").unwrap();
+        let found = mount_manager.get_mount_info(&below).unwrap().unwrap();
+        assert_eq!(found.cv_path, "/raw-ufs");
+
+        let err = mount_manager
+            .mount(None, "/raw-ufs-dup", "s3://Bucket/Key", &opts)
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+
+        let restored = crate::master::mount::MountManager::new(fs.clone());
+        restored.restore().unwrap();
+        let found = restored.get_mount_info(&below).unwrap().unwrap();
+        assert_eq!(found.cv_path, "/raw-ufs");
+    }
+
     #[tokio::test]
     async fn mount_api_defaults_write_cache_by_mode() {
         let fs = test_fs("mount-api-defaults");
