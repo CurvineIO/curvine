@@ -487,12 +487,18 @@ impl FuseConf {
     /// between persist and restore. Callers report it as a warning only: the
     /// state file is created exclusively and checked by owner on restore, and
     /// the default, the sticky temp directory (1777), is not flagged.
+    #[cfg(unix)]
     pub fn state_dir_unsafe_mode(&self) -> Option<u32> {
         use std::os::unix::fs::PermissionsExt;
 
         let meta = std::fs::metadata(&self.state_dir).ok()?;
         let mode = meta.permissions().mode() & 0o7777;
         (meta.is_dir() && mode & 0o002 != 0 && mode & 0o1000 == 0).then_some(mode)
+    }
+
+    #[cfg(not(unix))]
+    pub fn state_dir_unsafe_mode(&self) -> Option<u32> {
+        None
     }
 
     /// Parses raw cluster TOML text and returns the unrecognized keys found
