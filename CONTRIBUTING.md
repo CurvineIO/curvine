@@ -217,10 +217,10 @@ When your commits are ready:
 
 The skill runs `make format`, checks the diff, and drafts:
 
-- **Title**: `<type>(<module>): <description> (#<issueNumber>)`
+- **Title**: `<type>(<module>): <description> (#<issueNumber>)` — the suffix is required when the PR addresses an issue; omit it for a small, self-contained PR with no issue
 - **Body**: Summary, Issue Describe / Design, Changes table, Test verified table, Dependencies
 
-PRs are created as drafts unless you ask for a ready PR. Record the exact tests you ran in **Test verified**; a green CI job alone is not a verification story. Commit messages follow [COMMIT_CONVENTION.md](COMMIT_CONVENTION.md) and should reference the related issue as `(#number)`.
+PRs are created as drafts unless you ask for a ready PR. Record the exact tests you ran in **Test verified**; a green CI job alone is not a verification story. Commit messages follow [COMMIT_CONVENTION.md](COMMIT_CONVENTION.md) and should reference the related issue (or, when the change has no linked issue, the PR) as `(#number)`.
 
 ### 4. Review code
 
