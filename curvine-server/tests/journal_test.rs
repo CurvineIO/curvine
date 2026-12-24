@@ -56,14 +56,26 @@ fn replay_entries(
     loader: &JournalLoader,
     entries: Vec<curvine_server::master::journal::JournalEntry>,
 ) -> CommonResult<()> {
+    replay_entries_from(loader, 1, entries)
+}
+
+// Replays `entries` as raft indexes `first_index..`. The loader skips indexes
+// at or below its applied index, so entries replayed after a restored
+// snapshot must start above the snapshot's applied index.
+fn replay_entries_from(
+    loader: &JournalLoader,
+    first_index: u64,
+    entries: Vec<curvine_server::master::journal::JournalEntry>,
+) -> CommonResult<()> {
     let rt = AsyncRuntime::single();
     rt.block_on(async move {
         for (offset, entry) in entries.into_iter().enumerate() {
-            let mut batch = JournalBatch::new(offset as u64 + 1);
+            let index = first_index + offset as u64;
+            let mut batch = JournalBatch::new(index);
             batch.push(entry);
             let entry = Entry {
                 term: 1,
-                index: offset as u64 + 1,
+                index,
                 data: batch.encode()?,
                 ..Default::default()
             };
@@ -368,6 +380,99 @@ fn promoted_follower_does_not_reissue_a_replayed_block_id() -> CommonResult<()> 
     // Promote the follower: it leads term 1, the term of what it replayed, so
     // the serving gate is open and it serves the write. The next block must
     // be new.
+    follower.master_monitor.set_role_for_test(RoleState::Leader);
+    follower.master_monitor.set_term_for_test(1);
+    assert!(follower.master_monitor.is_serving());
+    let next = |fs: &MasterFilesystem| {
+        fs.add_block(
+            path,
+            None,
+            address.clone(),
+            vec![commit(&second, 10)],
+            vec![],
+            20,
+            Some(second.clone()),
+        )
+        .map(|located| located.block.id)
+    };
+    let follower_next = next(&follower)?;
+    assert_ne!(follower_next, first.id);
+    assert_ne!(follower_next, second.id);
+    assert_eq!(
+        follower_next,
+        next(&leader)?,
+        "the follower allocates the block the leader would have"
+    );
+    Ok(())
+}
+
+// A snapshot restores the file's block allocator, but `AddBlock` entries
+// replayed on top of it still do not carry it. Here the snapshot predates
+// every block, so only the replayed entries can move the allocator (#1716).
+#[test]
+fn promoted_follower_does_not_reissue_a_block_id_replayed_after_a_snapshot() -> CommonResult<()> {
+    let _serial = serialize_metrics_sensitive_test();
+    Master::init_test_metrics();
+
+    let worker = WorkerInfo::default();
+    let address = ClientAddress::default();
+    let path = "/snapshot.log";
+    let commit = |block: &ExtendedBlock, len: i64| CommitBlock {
+        block_id: block.id,
+        block_len: len,
+        locations: vec![BlockLocation::with_id(worker.worker_id())],
+    };
+
+    let mut leader_conf = ClusterConf {
+        testing: true,
+        ..Default::default()
+    };
+    leader_conf.change_test_meta_dir(format!("block-seq-snap-leader-{}", Utils::rand_str(6)));
+    let leader_js = JournalSystem::from_conf(&leader_conf)?;
+    let leader = MasterFilesystem::with_js(&leader_conf, &leader_js);
+    leader.master_monitor.set_role_for_test(RoleState::Leader);
+    leader.add_test_worker(worker.clone());
+
+    leader.create(path, true)?;
+    let create_entries = leader_js.fs().fs_dir.read().take_entries();
+    // `JournalSystem::create_snapshot` marks only index 1 committed, so the
+    // snapshot must cover exactly one entry: a file directly under the root.
+    assert_eq!(create_entries.len(), 1);
+    let snapshot_index = 1;
+
+    // The follower replays the create and snapshots before any block exists.
+    let mut follower_conf = leader_conf.clone();
+    follower_conf.change_test_meta_dir(format!("block-seq-snap-follower-{}", Utils::rand_str(6)));
+    let follower_js = JournalSystem::from_conf(&follower_conf)?;
+    replay_entries(&follower_js.journal_loader(), create_entries)?;
+    follower_js.create_snapshot()?;
+    follower_js.shutdown();
+
+    follower_conf.format_master = false;
+    let follower_js = reopen_journal_system(&follower_conf)?;
+    follower_js.apply_snapshot()?;
+    let loader = follower_js.journal_loader();
+    assert_eq!(loader.get_fsm_state().applied.index, snapshot_index);
+
+    let first = leader
+        .add_block(path, None, address.clone(), vec![], vec![], 0, None)?
+        .block;
+    let second = leader
+        .add_block(
+            path,
+            None,
+            address.clone(),
+            vec![commit(&first, 10)],
+            vec![],
+            10,
+            Some(first.clone()),
+        )?
+        .block;
+    let block_entries = leader_js.fs().fs_dir.read().take_entries();
+    replay_entries_from(&loader, snapshot_index + 1, block_entries)?;
+
+    let follower = MasterFilesystem::with_js(&follower_conf, &follower_js);
+    follower.add_test_worker(worker.clone());
     follower.master_monitor.set_role_for_test(RoleState::Leader);
     follower.master_monitor.set_term_for_test(1);
     assert!(follower.master_monitor.is_serving());
