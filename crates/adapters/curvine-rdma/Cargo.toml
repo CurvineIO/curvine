@@ -1,0 +1,16 @@
+[package]
+name = "curvine-rdma"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Curvine RDMA transport abstraction layer (provider-agnostic)."
+
+[dependencies]
+curvine-error = { workspace = true }
+curvine-io = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
