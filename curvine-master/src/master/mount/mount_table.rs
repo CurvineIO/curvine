@@ -352,6 +352,16 @@ impl MountTable {
         Ok(())
     }
 
+    /// True when at least one mount writes through to UFS, so a journal
+    /// replay may owe it a UFS side effect.
+    pub fn has_fs_mode_mount(&self) -> bool {
+        self.snapshot
+            .load()
+            .mountid2entry
+            .values()
+            .any(|entry| entry.is_fs_mode())
+    }
+
     // ufs maybe mounted already or has prefix overlap with existing mounts.
     pub fn exists(&self, ufs_path: &str) -> FsResult<bool> {
         let inner = self.snapshot.load();

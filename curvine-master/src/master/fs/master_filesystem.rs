@@ -2392,7 +2392,6 @@ impl MasterFilesystem {
         let mut fs_dir = self.fs_dir.write();
         self.check_mount_write(path)?;
         let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
-        let canonical_path = fs_dir.get_inode_path(inode.id())?;
         if self.conf.read_cache_reservation_enabled {
             let mut tracker = self.cache_creation_tracker();
             // Complete/flush can update block metadata even on a closed inode.
@@ -2412,7 +2411,7 @@ impl MasterFilesystem {
             .release_block_id
             .filter(|id| self.pre_alloc.lock().contains_key(id));
         let released = fs_dir.complete_file(
-            &canonical_path,
+            path,
             &mut inode,
             len,
             commit_blocks,
