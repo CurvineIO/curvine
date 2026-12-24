@@ -23,7 +23,7 @@ use crate::master::quota::eviction::EvictionConf;
 use crate::master::{
     MasterMonitor, MetaRaftJournal, MountManager, QuotaManager, SyncFsDir, SyncWorkerManager,
 };
-use curvine_config::ClusterConf;
+use curvine_config::{ClusterConf, JournalBackend};
 use curvine_core_error::err_box;
 use curvine_error::FsResult;
 use curvine_raft::conf::JournalConfExt;
@@ -272,6 +272,11 @@ impl JournalSystem {
     }
 
     pub fn from_conf(conf: &ClusterConf) -> FsResult<Self> {
+        if conf.journal.backend == JournalBackend::OpenRaft {
+            return err_box!(
+                "journal.backend=\"openraft\" is not wired yet; set journal.backend=\"raft-rs\""
+            );
+        }
         // Check the persistent marker before any directory formatting, even if
         // the configuration flag was removed during an interrupted recovery.
         let local_id = conf.journal.node_id()?;
