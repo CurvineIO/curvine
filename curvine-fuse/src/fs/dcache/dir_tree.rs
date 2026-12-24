@@ -163,6 +163,12 @@ impl DirTree {
         }
     }
 
+    pub fn clear_deleted_child(&mut self, parent: u64, name: &str) -> FuseResult<()> {
+        let dir = self.get_dir_mut_check(parent)?;
+        dir.clear_deleted_child(name);
+        Ok(())
+    }
+
     fn remove_inode(&mut self, ino: u64) {
         self.inodes.remove(&ino);
     }
@@ -1249,6 +1255,18 @@ mod test {
         t.clear_mark_delete(300).unwrap();
         assert!(!t.get_dir_check(FUSE_ROOT_ID).unwrap().is_deleted_child("d"));
         assert!(!t.get_inode_check(300, None).unwrap().mark_delete);
+    }
+
+    #[test]
+    fn clear_deleted_child_allows_relinked_name_lookup() {
+        let mut t = DirTree::default();
+        t.lookup(FUSE_ROOT_ID, "d", file_st("d", 777), true)
+            .unwrap();
+        t.unlink(FUSE_ROOT_ID, "d", true).unwrap();
+        assert!(t.check_deleted_child(FUSE_ROOT_ID, Some("d")).is_err());
+
+        t.clear_deleted_child(FUSE_ROOT_ID, "d").unwrap();
+        assert!(t.check_deleted_child(FUSE_ROOT_ID, Some("d")).is_ok());
     }
 
     /// Repeated lookup on the same name: n_lookup increases each time; ref_ctr increments only on first dirent.

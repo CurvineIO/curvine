@@ -860,6 +860,10 @@ impl NodeState {
 
     /// Clear inode `mark_delete` and the `deleted_children` entry for a specific
     /// hardlink name under `parent` (not the inode's primary parent/name).
+    pub fn clear_deleted_child(&self, parent: u64, name: &str) -> FuseResult<()> {
+        self.dir_write().clear_deleted_child(parent, name)
+    }
+
     pub fn clear_unlink_state(&self, ino: u64, parent: u64, name: &str) -> FuseResult<()> {
         let mut dir = self.dir_write();
         if let Some(inode) = dir.get_inode_mut(ino, None) {

@@ -2238,6 +2238,9 @@ impl fs::FileSystem for CurvineFileSystem {
         );
 
         self.fs.link(&src_path, &des_path).await?;
+        // The master now owns the destination name, so a cached negative
+        // marker from an earlier unlink of that name must not hide it.
+        self.state.clear_deleted_child(parent_ino, name)?;
         // Master is the source of truth for nlink after a successful link.
         // Always refresh via lookup_link/fs_stat(parent, name) rather than
         // synthesizing dcache_nlink+1 (concurrent hardlinks and stale dcache
