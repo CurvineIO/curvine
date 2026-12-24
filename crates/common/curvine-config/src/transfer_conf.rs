@@ -101,7 +101,7 @@ pub struct TransferConf {
         default = "TransferConf::default_ufs_max_concurrency_per_endpoint"
     )]
     pub ufs_max_concurrency_per_endpoint: usize,
-    #[serde(skip, default = "TransferConf::default_task_max_retries")]
+    #[serde(default = "TransferConf::default_task_max_retries")]
     pub task_max_retries: usize,
 
     #[serde(skip)]
@@ -553,6 +553,15 @@ mod tests {
     use super::{TransferConf, TransferKind, TransferMode, TransferStoreType};
     use curvine_runtime::common::DurationUnit;
     use std::time::Duration;
+
+    #[test]
+    fn task_max_retries_defaults_and_is_configurable() {
+        assert_eq!(TransferConf::default().task_max_retries, 3);
+        let conf: TransferConf = toml::from_str("task_max_retries = 7").unwrap();
+        assert_eq!(conf.task_max_retries, 7);
+        let defaulted: TransferConf = toml::from_str("").unwrap();
+        assert_eq!(defaulted.task_max_retries, 3);
+    }
 
     #[test]
     fn default_enables_the_built_in_kinds() {

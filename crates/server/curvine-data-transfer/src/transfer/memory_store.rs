@@ -839,7 +839,7 @@ impl TransferStore for MemoryTransferStore {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>> {
         let mut inner = self.inner.lock();
         let Some(job) = inner.jobs.get(job_id) else {
@@ -854,12 +854,16 @@ impl TransferStore for MemoryTransferStore {
         }
 
         let mut stale = Vec::new();
-        for task in inner.tasks.values_mut().filter(|task| {
-            task.job_id == job_id
-                && task.run_id == run_id
-                && task.state == TransferTaskState::Running
-                && task.stale_deadline_at < now_ms
-        }) {
+        for task_id in task_ids {
+            let Some(task) = inner
+                .tasks
+                .get_mut(&(job_id.to_string(), run_id, task_id.clone()))
+            else {
+                continue;
+            };
+            if task.state != TransferTaskState::Running || task.stale_deadline_at >= now_ms {
+                continue;
+            }
             task.result_json.clear();
             task.state = TransferTaskState::Stale;
             task.retry_count = task.retry_count.saturating_add(1);
@@ -867,9 +871,6 @@ impl TransferStore for MemoryTransferStore {
             task.progress.update_time = now_ms;
             task.updated_at = now_ms;
             stale.push(StaleTaskAttempt { task: task.clone() });
-            if stale.len() >= limit {
-                break;
-            }
         }
         Ok(stale)
     }

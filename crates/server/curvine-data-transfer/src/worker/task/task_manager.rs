@@ -120,6 +120,10 @@ pub struct TaskManager {
     terminal_report_pending: Arc<Semaphore>,
     terminal_recovery: TerminalRecovery,
     retained_task_limit: usize,
+    /// Cadence of the queued-attempt heartbeat: an accepted task waiting for an
+    /// execution permit reports Loading progress at this interval so the
+    /// scheduler's stale timer does not expire before the copy starts.
+    report_interval: Duration,
     /// Tasks the worker has admitted and not finished: running, or waiting for
     /// a concurrency permit. Beyond `max_queued_tasks` new submissions are
     /// rejected with a retryable "queue full" response so the master paces its
@@ -295,6 +299,7 @@ impl TaskManager {
             terminal_report_semaphore,
             terminal_recovery,
             retained_task_limit,
+            report_interval: conf.job.task_report_interval,
             terminal_report_pending: Arc::new(Semaphore::new(
                 conf.job
                     .worker_max_queued_tasks
@@ -481,6 +486,15 @@ impl TaskManager {
             .as_ref()
             .map(|metric| InFlightMetric::new(metric, kind));
 
+        // `ClusterConf::default()` carries a zero duration because only
+        // `init()` parses the string form; fall back to the 10s default so the
+        // queued heartbeat never spins without waiting.
+        let report_interval = if self.report_interval.is_zero() {
+            Duration::from_secs(10)
+        } else {
+            self.report_interval
+        };
+        let heartbeat_reporter = reporter.clone();
         // Spawn task with concurrency control: count slot first, then the
         // adaptive byte reservation when enabled.
         self.rt.spawn(async move {
@@ -497,16 +511,34 @@ impl TaskManager {
                 }),
                 ..outcome.into()
             };
-            let permits = tokio::select! {
-                biased;
-                _ = context.wait_for_cancel() => None,
-                permits = acquire_execution_permits(
-                    semaphore,
-                    class_semaphore,
-                    gate.clone(),
-                    context.info.clone(),
-                    declared_bytes,
-                ) => Some(permits),
+            let mut acquire = Box::pin(acquire_execution_permits(
+                semaphore,
+                class_semaphore,
+                gate.clone(),
+                context.info.clone(),
+                declared_bytes,
+            ));
+            let permits = loop {
+                tokio::select! {
+                    biased;
+                    _ = context.wait_for_cancel() => break None,
+                    permits = &mut acquire => break Some(permits),
+                    _ = tokio::time::sleep(report_interval) => {
+                        // A queued attempt holds no permit yet; report Loading
+                        // progress so the scheduler does not read the wait as a
+                        // dead attempt and expire the stale deadline.
+                        if context.is_cancel() || context.info.transfer_report.is_none() {
+                            continue;
+                        }
+                        let progress = context.progress();
+                        if let Err(err) = heartbeat_reporter.report(progress, None).await {
+                            debug!(
+                                "queued transfer task heartbeat report failed: job={} task={} err={}",
+                                context.info.job.job_id, task_id, err
+                            );
+                        }
+                    }
+                }
             };
             // Cancellation may race a permit becoming ready on another thread.
             let permits = permits.filter(|_| !context.is_cancel());

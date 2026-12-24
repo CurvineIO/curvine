@@ -293,6 +293,82 @@ fn queued_cancellation_reports_without_waiting_for_class_or_global_capacity() {
     }
 }
 
+#[test]
+fn queued_task_reports_loading_progress_while_waiting_for_a_permit() {
+    let rt = Arc::new(Runtime::single());
+    let port = NetUtils::hold_available_port();
+    let recorder = ReportRecorder::default();
+    let server = RpcServer::with_rt(
+        rt.clone(),
+        ServerConf::with_hostname("127.0.0.1", port),
+        recorder.clone(),
+    );
+    let mut listener = server.new_state_listener();
+    let server_task = rt.spawn(async move { server.run().await });
+    let mut conf = ClusterConf::default();
+    conf.transfer.endpoints = vec![format!("127.0.0.1:{port}")];
+    conf.job.worker_max_concurrent_tasks = 1;
+    conf.job.worker_max_queued_tasks = 2;
+    conf.job.task_report_interval = Duration::from_millis(40);
+    let mut manager = TaskManager::with_rt(rt.clone(), &conf, "session").unwrap();
+    let (started, mut events) = mpsc::unbounded_channel();
+    let release = Arc::new(Semaphore::new(0));
+    let mut registry = JobRegistry::new();
+    registry
+        .register(HeldPlugin {
+            task_type: TransferKind::Load,
+            class: ResourceClass::Network,
+            started,
+            release: release.clone(),
+        })
+        .unwrap();
+    manager.registry = Arc::new(registry);
+
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            listener.wait_startup().await.unwrap();
+            // Hold the only execution permit so the submitted task stays queued.
+            let permit = manager
+                .worker_task_semaphore
+                .clone()
+                .try_acquire_owned()
+                .unwrap();
+            assert!(manager.submit_task(sample_task()).unwrap().accepted);
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let queued = recorder.0.lock().unwrap().iter().any(|report| {
+                        report.task_id == "task"
+                            && report.state == TransferTaskStateProto::TransferTaskRunning as i32
+                            && report.progress.loaded_size == 0
+                    });
+                    if queued {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("queued task must report Loading progress while waiting for a permit");
+            assert!(
+                events.try_recv().is_err(),
+                "the executor must not start before a permit is available"
+            );
+
+            drop(permit);
+            assert_eq!(events.recv().await.as_deref(), Some("task"));
+            release.add_permits(1);
+            while manager.tasks.contains("task") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+    server_task.abort();
+    let _ = rt.block_on(server_task);
+}
+
 #[tokio::test]
 async fn defaults_equal_current_behavior() {
     let mut job = JobConf::default();

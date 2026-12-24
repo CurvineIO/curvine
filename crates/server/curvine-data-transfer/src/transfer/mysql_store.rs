@@ -885,7 +885,7 @@ impl TransferStore for MysqlTransferStore {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>> {
         let mut conn = self.conn()?;
         let mut tx = conn
@@ -909,23 +909,25 @@ impl TransferStore for MysqlTransferStore {
             tx.commit().map_err(mysql_err)?;
             return Ok(Vec::new());
         }
-        let rows: Vec<TaskRow> = tx
-            .exec(
-                "select record_json, spec_blob, result_json from transfer_tasks
-                 where job_id = :job_id and run_id = :run_id and state = 2
-                   and stale_deadline_at < :now_ms
-                 order by stale_deadline_at asc
-                 limit :limit for update",
-                params! {
-                    "job_id" => job_id,
-                    "run_id" => run_id,
-                    "now_ms" => now_ms,
-                    "limit" => limit as u64,
-                },
-            )
-            .map_err(mysql_err)?;
-        let mut stale = Vec::with_capacity(rows.len());
-        for row in rows {
+        let mut stale = Vec::with_capacity(task_ids.len());
+        for task_id in task_ids {
+            let row: Option<TaskRow> = tx
+                .exec_first(
+                    "select record_json, spec_blob, result_json from transfer_tasks
+                     where job_id = :job_id and run_id = :run_id and task_id = :task_id
+                       and state = 2 and stale_deadline_at < :now_ms
+                     for update",
+                    params! {
+                        "job_id" => job_id,
+                        "run_id" => run_id,
+                        "task_id" => task_id.as_str(),
+                        "now_ms" => now_ms,
+                    },
+                )
+                .map_err(mysql_err)?;
+            let Some(row) = row else {
+                continue;
+            };
             let mut task = decode_task(row)?;
             task.result_json.clear();
             task.state = TransferTaskState::Stale;

@@ -158,7 +158,7 @@ fn verify_stale_attempt_is_dropped(store: Arc<impl TransferStore>) {
                 &lease.owner,
                 lease.lease_epoch,
                 i64::MAX - 1,
-                1
+                &[old.task_id.clone()],
             )
             .unwrap()
             .len(),

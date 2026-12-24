@@ -271,6 +271,10 @@ pub trait TransferStore: Send + Sync + 'static {
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>>;
 
+    /// Mark the given attempts stale when they are still Running and their
+    /// stale deadline has passed. The caller passes only the task ids whose
+    /// worker probe confirmed the attempt is no longer alive, so a task that
+    /// merely has not been probed yet is never marked stale by mistake.
     fn mark_stale_attempts(
         &self,
         job_id: &str,
@@ -278,7 +282,7 @@ pub trait TransferStore: Send + Sync + 'static {
         owner: &str,
         lease_epoch: u64,
         now_ms: i64,
-        limit: usize,
+        task_ids: &[String],
     ) -> FsResult<Vec<StaleTaskAttempt>>;
 
     fn list_stale_running_tasks(
