@@ -2659,10 +2659,12 @@ version = "0.6.1-alpha"
 dependencies = [
  "bincode",
  "bytes",
+ "curvine-config",
  "curvine-core-error",
  "curvine-error",
  "curvine-io",
  "curvine-rocksdb",
+ "curvine-rpc",
  "curvine-runtime",
  "num_enum",
  "openraft",

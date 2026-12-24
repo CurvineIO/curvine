@@ -18,11 +18,25 @@ use openraft_core::type_config::alias::{EntryOf, LogIdOf, VoteOf};
 /// machines implement the same traits.
 pub use openraft_core;
 
+pub mod codec;
+
 mod lab_error;
 pub use lab_error::LabError;
 
 mod types;
 pub use types::*;
+
+mod proto_utils;
+pub use self::proto_utils::ProtoUtils;
+
+mod raft_utils;
+pub use raft_utils::RaftUtils;
+
+mod lab_group;
+pub use lab_group::LabGroup;
+
+mod conf;
+pub use conf::JournalConfExt;
 
 pub type LabResult<T> = Result<T, LabError>;
 pub type IoResult<T> = Result<T, std::io::Error>;
