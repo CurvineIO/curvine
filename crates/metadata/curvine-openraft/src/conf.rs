@@ -15,7 +15,7 @@
 use crate::{LabError, LabGroup, LabNode, LabResult};
 use curvine_config::JournalConf;
 use curvine_core_error::err_ext;
-use curvine_runtime::common::FastHashMap;
+use curvine_runtime::common::{FastHashMap, FastHashSet};
 use openraft_core::{Config as RaftConfig, SnapshotPolicy};
 
 /// Per-entry bound on the protobuf framing that `EntryProto` adds around the
@@ -34,7 +34,7 @@ pub trait JournalConfExt {
 
     fn node_id(&self) -> LabResult<u64>;
 
-    fn get_group(&self) -> LabGroup;
+    fn get_group(&self) -> LabResult<LabGroup>;
 }
 
 impl JournalConfExt for JournalConf {
@@ -127,16 +127,29 @@ impl JournalConfExt for JournalConf {
         Ok(peer.id)
     }
 
-    fn get_group(&self) -> LabGroup {
+    fn get_group(&self) -> LabResult<LabGroup> {
         let mut nodes = FastHashMap::default();
+        let mut addrs = FastHashSet::default();
         for peer in &self.journal_addrs {
+            if nodes.contains_key(&peer.id) {
+                return err_ext!(LabError::invalid(format!(
+                    "journal_addrs has duplicate node id {}",
+                    peer.id
+                )));
+            }
+            if !addrs.insert((peer.hostname.as_str(), peer.port)) {
+                return err_ext!(LabError::invalid(format!(
+                    "journal_addrs has duplicate address {}:{}",
+                    peer.hostname, peer.port
+                )));
+            }
             nodes.insert(
                 peer.id,
                 LabNode::new(peer.hostname.clone(), peer.port as u32),
             );
         }
 
-        LabGroup::new(nodes)
+        Ok(LabGroup::new(nodes))
     }
 }
 
@@ -291,7 +304,7 @@ mod tests {
 
         assert_eq!(conf.node_id().unwrap(), 1);
 
-        let group = conf.get_group();
+        let group = conf.get_group().unwrap();
         assert_eq!(group.nodes().len(), 2);
         assert_eq!(group.nodes().get(&2).unwrap().hostname, "master2");
         assert_eq!(group.nodes().get(&2).unwrap().port, 8996);
@@ -301,6 +314,29 @@ mod tests {
             ..conf.clone()
         };
         assert!(stray.node_id().is_err());
+    }
+
+    #[test]
+    fn duplicate_journal_peers_are_rejected() {
+        // Two peers with the same id collapse to one member; two peers with the
+        // same address make that member's route ambiguous.
+        let duplicate_id = JournalConf {
+            journal_addrs: vec![
+                RaftPeer::new(1, "master1", 8996),
+                RaftPeer::new(1, "master2", 8996),
+            ],
+            ..Default::default()
+        };
+        assert!(duplicate_id.get_group().is_err());
+
+        let duplicate_addr = JournalConf {
+            journal_addrs: vec![
+                RaftPeer::new(1, "master1", 8996),
+                RaftPeer::new(2, "master1", 8996),
+            ],
+            ..Default::default()
+        };
+        assert!(duplicate_addr.get_group().is_err());
     }
 
     #[test]
