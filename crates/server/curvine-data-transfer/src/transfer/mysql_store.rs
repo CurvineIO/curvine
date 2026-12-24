@@ -891,11 +891,14 @@ impl TransferStore for MysqlTransferStore {
         let mut tx = conn
             .start_transaction(TxOpts::default())
             .map_err(mysql_err)?;
+        // Lock the job row first so this transaction, which locks several task
+        // rows, is ordered with batched reports and attempt starts.
         let valid_owner: Option<u8> = tx
             .exec_first(
                 "select 1 from transfer_jobs
                  where job_id = :job_id and run_id = :run_id and owner = :owner
-                   and lease_epoch = :lease_epoch and lease_expire_at > :now_ms",
+                   and lease_epoch = :lease_epoch and lease_expire_at > :now_ms
+                 for update",
                 params! {
                     "job_id" => job_id,
                     "run_id" => run_id,

@@ -17,11 +17,57 @@ use super::*;
 use crate::worker::task::{JobFuture, JobPlugin, TaskExecCtx, TaskOutcome};
 use curvine_config::WorkerTaskClassLimit;
 use curvine_error::FsError;
-use curvine_net::net::NetUtils;
-use curvine_proto::TransferTaskStateProto;
+use curvine_fs_api::RpcCode;
+use curvine_net::net::{ConnState, NetUtils};
+use curvine_proto::{
+    TransferTaskReportRequest, TransferTaskReportResponse, TransferTaskStateProto,
+};
+use curvine_rpc::handler::{HandlerService, MessageHandler};
+use curvine_rpc::message::{Builder, Message};
 use curvine_rpc::server::{RpcServer, ServerConf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// Report endpoint that holds the first report response until released, so a
+/// test can observe the task manager while a queued heartbeat is in flight.
+#[derive(Clone)]
+struct BlockingFirstReport {
+    reports: ReportRecorder,
+    arrived: Arc<tokio::sync::Notify>,
+    release: Arc<StdMutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    blocked: Arc<AtomicBool>,
+}
+
+impl HandlerService for BlockingFirstReport {
+    type Item = Self;
+
+    fn get_message_handler(&self, _: Option<ConnState>) -> Self::Item {
+        self.clone()
+    }
+}
+
+impl MessageHandler for BlockingFirstReport {
+    type Error = FsError;
+
+    fn handle(&self, msg: &Message) -> FsResult<Message> {
+        assert_eq!(RpcCode::from(msg.code()), RpcCode::ReportTransferTask);
+        let report: TransferTaskReportRequest = msg.parse_header()?;
+        let accepted = report.result_ref.is_none();
+        self.reports.0.lock().unwrap().push(report);
+        if !self.blocked.swap(true, Ordering::AcqRel) {
+            self.arrived.notify_one();
+            let guard = self.release.lock().unwrap();
+            if let Some(release) = guard.as_ref() {
+                let _ = release.recv();
+            }
+        }
+        Ok(Builder::success(msg)
+            .proto_header(TransferTaskReportResponse { accepted })
+            .build())
+    }
+}
 
 struct HeldPlugin {
     task_type: TransferKind,
@@ -310,6 +356,7 @@ fn queued_task_reports_loading_progress_while_waiting_for_a_permit() {
     conf.job.worker_max_concurrent_tasks = 1;
     conf.job.worker_max_queued_tasks = 2;
     conf.job.task_report_interval = Duration::from_millis(40);
+    conf.transfer.task_stale_timeout = Duration::from_millis(120);
     let mut manager = TaskManager::with_rt(rt.clone(), &conf, "session").unwrap();
     let (started, mut events) = mpsc::unbounded_channel();
     let release = Arc::new(Semaphore::new(0));
@@ -357,6 +404,77 @@ fn queued_task_reports_loading_progress_while_waiting_for_a_permit() {
 
             drop(permit);
             assert_eq!(events.recv().await.as_deref(), Some("task"));
+            release.add_permits(1);
+            while manager.tasks.contains("task") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+    server_task.abort();
+    let _ = rt.block_on(server_task);
+}
+
+#[test]
+fn queued_task_starts_promptly_while_heartbeat_report_is_in_flight() {
+    let rt = Arc::new(Runtime::new("queued-heartbeat", 3, 3));
+    let port = NetUtils::hold_available_port();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let handler = BlockingFirstReport {
+        reports: ReportRecorder::default(),
+        arrived: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(StdMutex::new(Some(release_rx))),
+        blocked: Arc::new(AtomicBool::new(false)),
+    };
+    let server = RpcServer::with_rt(
+        rt.clone(),
+        ServerConf::with_hostname("127.0.0.1", port),
+        handler.clone(),
+    );
+    let mut listener = server.new_state_listener();
+    let server_task = rt.spawn(async move { server.run().await });
+    let mut conf = ClusterConf::default();
+    conf.transfer.endpoints = vec![format!("127.0.0.1:{port}")];
+    conf.job.worker_max_concurrent_tasks = 1;
+    conf.job.worker_max_queued_tasks = 2;
+    conf.job.task_report_interval = Duration::from_millis(40);
+    conf.transfer.task_stale_timeout = Duration::from_millis(120);
+    let mut manager = TaskManager::with_rt(rt.clone(), &conf, "session").unwrap();
+    let (started, mut events) = mpsc::unbounded_channel();
+    let release = Arc::new(Semaphore::new(0));
+    let mut registry = JobRegistry::new();
+    registry
+        .register(HeldPlugin {
+            task_type: TransferKind::Load,
+            class: ResourceClass::Network,
+            started,
+            release: release.clone(),
+        })
+        .unwrap();
+    manager.registry = Arc::new(registry);
+
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            listener.wait_startup().await.unwrap();
+            let permit = manager
+                .worker_task_semaphore
+                .clone()
+                .try_acquire_owned()
+                .unwrap();
+            assert!(manager.submit_task(sample_task()).unwrap().accepted);
+            tokio::time::timeout(Duration::from_secs(2), handler.arrived.notified())
+                .await
+                .expect("queued heartbeat must reach the report endpoint");
+            // Release the execution permit while the heartbeat response is
+            // still held: the executor must start without waiting for it.
+            drop(permit);
+            let started = tokio::time::timeout(Duration::from_millis(500), events.recv()).await;
+            let _ = release_tx.send(());
+            assert_eq!(
+                started.expect("a blocked heartbeat must not delay a freed permit"),
+                Some("task".to_string())
+            );
             release.add_permits(1);
             while manager.tasks.contains("task") {
                 tokio::task::yield_now().await;
