@@ -69,6 +69,8 @@ type nodeService struct {
 
 	targetLocks [targetLockStripeCount]ctxMutex
 	volumeLocks [targetLockStripeCount]sync.Mutex
+
+	stopOnce sync.Once
 }
 
 const targetLockStripeCount = 256
@@ -591,6 +593,15 @@ func newNodeService(ctx context.Context, nodeID string) (*nodeService, error) {
 		mountState:  mountState,
 		k8sClient:   k8sClient,
 	}, nil
+}
+
+// Stop shuts down background loops owned by the node service.
+func (n *nodeService) Stop() {
+	n.stopOnce.Do(func() {
+		if n.fuseManager != nil {
+			n.fuseManager.StopBackground()
+		}
+	})
 }
 
 // Two ways use curvine

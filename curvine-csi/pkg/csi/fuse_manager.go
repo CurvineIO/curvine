@@ -1933,11 +1933,23 @@ func procStartTime(pid int) (string, error) {
 	return startTime, err
 }
 
+// StopBackground stops the health checker and waits for it to exit.
+func (fm *FuseManager) StopBackground() {
+	if fm.healthCheck != nil {
+		fm.healthCheck.Stop()
+	}
+}
+
 // HealthChecker periodically checks FUSE process health
 type HealthChecker struct {
 	fm            *FuseManager
 	checkInterval time.Duration
 	stopCh        chan struct{}
+	doneCh        chan struct{}
+	stopOnce      sync.Once
+	mu            sync.Mutex
+	started       bool
+	stopped       bool
 }
 
 // NewHealthChecker creates a new health checker
@@ -1946,11 +1958,25 @@ func NewHealthChecker(fm *FuseManager) *HealthChecker {
 		fm:            fm,
 		checkInterval: 30 * time.Second,
 		stopCh:        make(chan struct{}),
+		doneCh:        make(chan struct{}),
 	}
 }
 
 // Start starts the health checker
 func (hc *HealthChecker) Start() {
+	hc.mu.Lock()
+	if hc.started {
+		hc.mu.Unlock()
+		return
+	}
+	hc.started = true
+	stopped := hc.stopped
+	hc.mu.Unlock()
+	if stopped {
+		close(hc.doneCh)
+		return
+	}
+	defer close(hc.doneCh)
 	ticker := time.NewTicker(hc.checkInterval)
 	defer ticker.Stop()
 
@@ -1964,9 +1990,16 @@ func (hc *HealthChecker) Start() {
 	}
 }
 
-// Stop stops the health checker
+// Stop stops the health checker and waits for a running loop to exit.
 func (hc *HealthChecker) Stop() {
-	close(hc.stopCh)
+	hc.mu.Lock()
+	hc.stopped = true
+	started := hc.started
+	hc.mu.Unlock()
+	hc.stopOnce.Do(func() { close(hc.stopCh) })
+	if started {
+		<-hc.doneCh
+	}
 }
 
 // checkHealth checks health of all FUSE processes
