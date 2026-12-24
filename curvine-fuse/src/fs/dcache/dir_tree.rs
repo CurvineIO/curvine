@@ -452,11 +452,24 @@ impl DirTree {
     }
 
     pub fn forget(&mut self, ino: u64, n_lookup: u64) -> FuseResult<()> {
+        self.forget_guarded(ino, n_lookup, |_| false)
+    }
+
+    pub fn forget_guarded(
+        &mut self,
+        ino: u64,
+        n_lookup: u64,
+        has_handle: impl Fn(u64) -> bool,
+    ) -> FuseResult<()> {
         let should_unref = match self.get_inode_mut(ino, None) {
             None => return Ok(()),
             Some(inode) => {
                 inode.sub_lookup(n_lookup);
-                inode.should_unref()
+                let has_children = inode
+                    .dir
+                    .as_ref()
+                    .is_some_and(|dir| !dir.children.is_empty());
+                inode.should_unref() && !has_children && !has_handle(ino)
             }
         };
         if should_unref {
@@ -1053,6 +1066,35 @@ mod test {
         // Second forget is idempotent
         t.forget(f, 1).unwrap();
         assert!(t.get_inode(f, None).is_none());
+    }
+
+    #[test]
+    fn forget_keeps_inode_with_open_handle() {
+        let mut t = DirTree::default();
+        let f = t
+            .lookup(FUSE_ROOT_ID, "open", file_st("open", 0), true)
+            .unwrap()
+            .ino;
+        t.unlink(FUSE_ROOT_ID, "open", true).unwrap();
+        t.forget_guarded(f, 1, |ino| ino == f).unwrap();
+        assert!(t.get_inode(f, None::<&str>).is_some());
+        assert_eq!(t.get_inode_check(f, None).unwrap().n_lookup(), 0);
+        t.forget_guarded(f, 0, |_| false).unwrap();
+        assert!(t.get_inode(f, None::<&str>).is_none());
+    }
+
+    #[test]
+    fn forget_keeps_directory_with_cached_children() {
+        let mut t = DirTree::default();
+        let d = t
+            .lookup(FUSE_ROOT_ID, "parent", dir_st("parent", 0), true)
+            .unwrap()
+            .ino;
+        let child = t.lookup(d, "child", file_st("child", 0), true).unwrap().ino;
+        t.forget_guarded(d, 1, |_| false).unwrap();
+        assert!(t.get_inode(d, None::<&str>).is_some());
+        assert_eq!(t.get_inode_check(child, None).unwrap().parent, d);
+        assert_eq!(t.try_get_path(child, None).unwrap().path(), "/parent/child");
     }
 
     #[test]

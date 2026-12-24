@@ -441,7 +441,8 @@ impl NodeState {
 
     pub fn forget(&self, ino: u64, n_lookup: u64) -> FuseResult<()> {
         let before = self.dir_read().inode_lens();
-        self.dir_write().forget(ino, n_lookup)?;
+        self.dir_write()
+            .forget_guarded(ino, n_lookup, |ino| self.has_open_handles(ino))?;
         let after = self.dir_read().inode_lens();
         for _ in 0..before.saturating_sub(after) {
             FuseMetrics::with(|m| {
@@ -455,7 +456,9 @@ impl NodeState {
         let before = self.dir_read().inode_lens();
         let mut dir = self.dir_write();
         for node in nodes {
-            if let Err(e) = dir.forget(node.nodeid, node.nlookup) {
+            if let Err(e) =
+                dir.forget_guarded(node.nodeid, node.nlookup, |ino| self.has_open_handles(ino))
+            {
                 warn!("batch_forget {:?}: {}", node, e);
             }
         }
@@ -1488,24 +1491,27 @@ impl NodeState {
         opts: CreateFileOpts,
     ) -> FuseResult<Arc<FileHandle>> {
         let flags = OpenFlags::new(flags);
-        const MAX_ATTEMPTS: usize = 128;
-        for attempt in 0..MAX_ATTEMPTS {
+        const RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + RETRY_BUDGET;
+        loop {
             // A concurrent rename of an ancestor can move the backend directory
             // between path reconstruction and the create RPC. Recompute the
-            // path from the dcache and retry only on ENOENT.
-            let path = self.get_path_name(ino, name)?;
-            let res = {
-                let _guard = self.lock_path(&path).await;
-                self.fs_create_at(ino, name, &path, flags, &opts).await
+            // path from the dcache and retry only on ENOENT; the path itself can
+            // briefly disappear if the directory inode was forgotten mid-move.
+            let res = match self.get_path_name(ino, name) {
+                Ok(path) => {
+                    let _guard = self.lock_path(&path).await;
+                    self.fs_create_at(ino, name, &path, flags, &opts).await
+                }
+                Err(e) => Err(e),
             };
             match res {
-                Err(e) if e.is_enoent() && attempt + 1 < MAX_ATTEMPTS => {
+                Err(e) if e.is_enoent() && tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
                 other => return other,
             }
         }
-        unreachable!("create retry loop returns on its final attempt")
     }
 
     async fn fs_create_at(
