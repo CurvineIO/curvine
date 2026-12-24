@@ -540,6 +540,11 @@ impl TaskManager {
                     }
                 }
             };
+            // A canceled wait may still hold the class permit it acquired
+            // before blocking on the global permit. Drop the acquire future
+            // now so the permit is released before the terminal report and
+            // cleanup run, matching the previous single-select behavior.
+            drop(acquire);
             // Cancellation may race a permit becoming ready on another thread.
             let permits = permits.filter(|_| !context.is_cancel());
             let mut execution = match permits {
