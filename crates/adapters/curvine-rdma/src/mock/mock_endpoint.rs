@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::connect_guard::ConnectGuard;
 use super::cq_entry::CqEntry;
 use super::ep_state::EpState;
 use super::mock_ep::MockEp;
@@ -137,38 +138,60 @@ impl MockEndpoint {
 
     fn detach(&mut self) {
         let _conn = lock(&self.shared.conn);
-        let (remote_id, pending_clients) = {
+        let (remote_id, connecting_target, pending_clients) = {
             let mut state = lock(&self.ep.state);
             if state.closed {
                 return;
             }
             state.closed = true;
             let remote_id = state.remote.take();
+            let connecting_target = state.connecting.take();
             let pending_clients: Vec<u32> = state.pending_conn.drain(..).collect();
             flush_pending_recvs(&mut state);
-            (remote_id, pending_clients)
+            (remote_id, connecting_target, pending_clients)
         };
         lock(&self.shared.eps).remove(&self.ep.id);
         if let Some(remote_id) = remote_id {
             if let Ok(peer) = self.shared.ep(remote_id) {
                 let mut state = lock(&peer.state);
                 state.pending_conn.retain(|id| *id != self.ep.id);
-                if state.remote == Some(self.ep.id) {
+                let cleared = state.remote == Some(self.ep.id);
+                if cleared {
                     state.remote = None;
                     if !state.closed {
                         flush_pending_recvs(&mut state);
                     }
                 }
+                drop(state);
+                if cleared {
+                    peer.connect_notify.notify_one();
+                }
+            }
+        }
+        if let Some(connecting_target) = connecting_target {
+            if let Ok(target) = self.shared.ep(connecting_target) {
+                let mut state = lock(&target.state);
+                state.pending_conn.retain(|id| *id != self.ep.id);
             }
         }
         for client_id in pending_clients {
             if let Ok(client) = self.shared.ep(client_id) {
                 let mut state = lock(&client.state);
+                let mut wake = false;
+                if state.connecting == Some(self.ep.id) {
+                    state.connecting = None;
+                    wake = true;
+                }
                 if state.remote == Some(self.ep.id) {
                     state.remote = None;
                     if !state.closed {
                         flush_pending_recvs(&mut state);
                     }
+                    wake = true;
+                }
+                drop(state);
+                if wake {
+                    client.connect_notify.notify_one();
                 }
             }
         }
@@ -191,45 +214,81 @@ impl RdmaEndpoint for MockEndpoint {
         state.remote.map(encode_ep)
     }
 
-    fn connect(
-        &mut self,
-        remote: &EndpointAddr,
-        _timeout_ms: u64,
-    ) -> BoxFuture<'_, RdmaResult<()>> {
+    fn connect(&mut self, remote: &EndpointAddr, timeout_ms: u64) -> BoxFuture<'_, RdmaResult<()>> {
         let target_id = decode_ep(remote);
+        let shared = self.shared.clone();
+        let ep = self.ep.clone();
         Box::pin(async move {
             let target_id = target_id?;
-            let _conn = lock(&self.shared.conn);
-            let mut state = lock(&self.ep.state);
-            if state.closed {
-                return Err(RdmaError::NotConnected);
-            }
-            if state.remote.is_some() || !state.pending_conn.is_empty() {
-                return Err(RdmaError::InvalidConfig(
-                    "endpoint is already connected".to_string(),
-                ));
-            }
-            if target_id == self.ep.id {
-                return Err(RdmaError::InvalidConfig(
-                    "endpoint cannot connect to itself".to_string(),
-                ));
-            }
-            let target = self.shared.ep(target_id)?;
-            let mut target_state = lock(&target.state);
-            if target_state.closed {
-                return Err(RdmaError::NotConnected);
-            }
-            if target_state.remote.is_some() || !target_state.pending_conn.is_empty() {
-                return Err(RdmaError::InvalidConfig(
-                    "endpoint already has a peer".to_string(),
-                ));
-            }
-            state.remote = Some(target_id);
-            target_state.pending_conn.push_back(self.ep.id);
-            drop(target_state);
-            drop(state);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            let target = {
+                let _conn = lock(&shared.conn);
+                let mut state = lock(&ep.state);
+                if state.closed {
+                    return Err(RdmaError::NotConnected);
+                }
+                if state.remote.is_some()
+                    || state.connecting.is_some()
+                    || !state.pending_conn.is_empty()
+                {
+                    return Err(RdmaError::InvalidConfig(
+                        "endpoint is already connected".to_string(),
+                    ));
+                }
+                if target_id == ep.id {
+                    return Err(RdmaError::InvalidConfig(
+                        "endpoint cannot connect to itself".to_string(),
+                    ));
+                }
+                let target = shared.ep(target_id)?;
+                let mut target_state = lock(&target.state);
+                if target_state.closed {
+                    return Err(RdmaError::NotConnected);
+                }
+                if target_state.remote.is_some()
+                    || target_state.connecting.is_some()
+                    || !target_state.pending_conn.is_empty()
+                {
+                    return Err(RdmaError::InvalidConfig(
+                        "endpoint already has a peer".to_string(),
+                    ));
+                }
+                state.connecting = Some(target_id);
+                target_state.pending_conn.push_back(ep.id);
+                drop(target_state);
+                target
+            };
             target.accept_notify.notify_one();
-            Ok(())
+            let mut guard = ConnectGuard::new(shared.clone(), ep.clone(), target_id);
+            loop {
+                {
+                    let _conn = lock(&shared.conn);
+                    let state = lock(&ep.state);
+                    if state.closed {
+                        return Err(RdmaError::NotConnected);
+                    }
+                    if state.remote == Some(target_id) {
+                        guard.disarm();
+                        return Ok(());
+                    }
+                    let target = shared.ep(target_id)?;
+                    let target_state = lock(&target.state);
+                    if target_state.closed
+                        || state.connecting != Some(target_id)
+                        || !target_state.pending_conn.contains(&ep.id)
+                    {
+                        return Err(RdmaError::NotConnected);
+                    }
+                }
+                if timeout_ms == 0 || tokio::time::Instant::now() >= deadline {
+                    return Err(RdmaError::Timeout);
+                }
+                let notified = ep.connect_notify.notified();
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            }
         })
     }
 
@@ -237,29 +296,41 @@ impl RdmaEndpoint for MockEndpoint {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
             loop {
-                {
+                let accepted = {
                     let _conn = lock(&self.shared.conn);
                     let mut state = lock(&self.ep.state);
                     if state.closed {
                         return Err(RdmaError::NotConnected);
                     }
-                    if state.remote.is_some() {
+                    if state.remote.is_some() || state.connecting.is_some() {
                         return Err(RdmaError::InvalidConfig(
                             "endpoint is already connected".to_string(),
                         ));
                     }
+                    let mut accepted = None;
                     while let Some(client_id) = state.pending_conn.pop_front() {
                         let Ok(client) = self.shared.ep(client_id) else {
                             continue;
                         };
-                        let client_state = lock(&client.state);
-                        if client_state.closed || client_state.remote != Some(self.ep.id) {
+                        let mut client_state = lock(&client.state);
+                        if client_state.closed
+                            || client_state.connecting != Some(self.ep.id)
+                            || client_state.remote.is_some()
+                        {
                             continue;
                         }
                         state.remote = Some(client_id);
+                        client_state.connecting = None;
+                        client_state.remote = Some(self.ep.id);
                         drop(client_state);
-                        return Ok(encode_ep(client_id));
+                        accepted = Some((client_id, client));
+                        break;
                     }
+                    accepted
+                };
+                if let Some((client_id, client)) = accepted {
+                    client.connect_notify.notify_one();
+                    return Ok(encode_ep(client_id));
                 }
                 if timeout_ms == 0 || tokio::time::Instant::now() >= deadline {
                     return Err(RdmaError::Timeout);

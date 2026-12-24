@@ -24,6 +24,7 @@ use crate::RdmaEndpoint;
 use crate::RdmaError;
 use crate::RegisteredSlice;
 use crate::RemoteRegion;
+use std::time::Duration;
 
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -42,8 +43,9 @@ fn connect_pair(domain: &MockDomain) -> (Box<dyn RdmaEndpoint>, Box<dyn RdmaEndp
         let mut server = domain.create_endpoint(8, 8).unwrap();
         let mut client = domain.create_endpoint(8, 8).unwrap();
         let addr = server.local_addr().unwrap();
-        client.connect(&addr, 1000).await.unwrap();
-        server.accept(1000).await.unwrap();
+        let (connected, accepted) = tokio::join!(client.connect(&addr, 1000), server.accept(1000));
+        connected.unwrap();
+        accepted.unwrap();
         (server, client)
     })
 }
@@ -63,9 +65,10 @@ fn endpoints_connect_and_exchange_messages() {
         let mut client = domain.create_endpoint(8, 8).unwrap();
 
         let server_addr = server.local_addr().unwrap();
-        client.connect(&server_addr, 1000).await.unwrap();
-        let peer = server.accept(1000).await.unwrap();
-        assert_eq!(peer, client.local_addr().unwrap());
+        let (connected, peer) =
+            tokio::join!(client.connect(&server_addr, 1000), server.accept(1000));
+        connected.unwrap();
+        assert_eq!(peer.unwrap(), client.local_addr().unwrap());
 
         let recv_slice = RegisteredSlice::new(&server_region, 0, 64).unwrap();
         server.post_recv(recv_slice, 7).unwrap();
@@ -185,8 +188,9 @@ fn tx_queue_is_bounded() {
         let mut server = domain.create_endpoint(8, 8).unwrap();
         let mut ep = domain.create_endpoint(1, 8).unwrap();
         let addr = server.local_addr().unwrap();
-        ep.connect(&addr, 1000).await.unwrap();
-        server.accept(1000).await.unwrap();
+        let (connected, accepted) = tokio::join!(ep.connect(&addr, 1000), server.accept(1000));
+        connected.unwrap();
+        accepted.unwrap();
         (server, ep)
     });
     let local = RegisteredSlice::new(&ra, 0, 5).unwrap();
@@ -275,13 +279,14 @@ fn operations_require_connection() {
 fn reconnect_is_rejected() {
     let domain = MockDomain::new();
     runtime().block_on(async {
-        let server = domain.create_endpoint(8, 8).unwrap();
+        let mut server = domain.create_endpoint(8, 8).unwrap();
         let other = domain.create_endpoint(8, 8).unwrap();
         let mut client = domain.create_endpoint(8, 8).unwrap();
-        client
-            .connect(&server.local_addr().unwrap(), 10)
-            .await
-            .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let (connected, accepted) =
+            tokio::join!(client.connect(&server_addr, 1000), server.accept(1000));
+        connected.unwrap();
+        accepted.unwrap();
         assert!(matches!(
             client.connect(&other.local_addr().unwrap(), 10).await,
             Err(RdmaError::InvalidConfig(_))
@@ -323,7 +328,10 @@ fn multiple_peers_are_rejected() {
         let mut other = domain.create_endpoint(8, 8).unwrap();
         let server_addr = server.local_addr().unwrap();
         let client_addr = client.local_addr().unwrap();
-        client.connect(&server_addr, 1000).await.unwrap();
+        let (connected, accepted) =
+            tokio::join!(client.connect(&server_addr, 1000), server.accept(1000));
+        connected.unwrap();
+        assert_eq!(accepted.unwrap(), client_addr);
         assert!(matches!(
             other.connect(&server_addr, 1000).await,
             Err(RdmaError::InvalidConfig(_))
@@ -332,18 +340,109 @@ fn multiple_peers_are_rejected() {
             other.connect(&client_addr, 1000).await,
             Err(RdmaError::InvalidConfig(_))
         ));
-        server.accept(1000).await.unwrap();
         assert!(matches!(
             server.accept(0).await,
-            Err(RdmaError::InvalidConfig(_))
-        ));
-        assert!(matches!(
-            other.connect(&server_addr, 1000).await,
             Err(RdmaError::InvalidConfig(_))
         ));
         server.shutdown().unwrap();
         client.shutdown().unwrap();
         other.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn pending_connection_reserves_peer() {
+    let domain = MockDomain::new();
+    runtime().block_on(async {
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let mut other = domain.create_endpoint(8, 8).unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let mut connecting = client.connect(&server_addr, 1000);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut connecting)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            other.connect(&server_addr, 1000).await,
+            Err(RdmaError::InvalidConfig(_))
+        ));
+        assert_eq!(server.accept(1000).await.unwrap(), client_addr);
+        connecting.await.unwrap();
+        server.shutdown().unwrap();
+        client.shutdown().unwrap();
+        other.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn connect_waits_for_accept_and_client_io_works_immediately() {
+    let domain = MockDomain::new();
+    let mut dst = AlignedBuffer::new(16).unwrap();
+    let region = register(&domain, dst.as_mut_slice(), Access::data_plane());
+    let remote = RemoteRegion::from_local(&region, 0, 8).unwrap();
+    runtime().block_on(async {
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let addr = server.local_addr().unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let mut connecting = client.connect(&addr, 1000);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut connecting)
+                .await
+                .is_err()
+        );
+        assert_eq!(server.accept(1000).await.unwrap(), client_addr);
+        connecting.await.unwrap();
+        assert_eq!(client.remote_addr().unwrap(), addr);
+        client.post_inject_write(b"ok", remote).unwrap();
+        server.shutdown().unwrap();
+        client.shutdown().unwrap();
+    });
+    domain.deregister(&region).unwrap();
+    assert_eq!(&dst.as_slice()[..2], b"ok");
+}
+
+#[test]
+fn connect_timeout_cleans_pending_state() {
+    let domain = MockDomain::new();
+    runtime().block_on(async {
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let addr = server.local_addr().unwrap();
+        assert!(matches!(
+            client.connect(&addr, 10).await,
+            Err(RdmaError::Timeout)
+        ));
+        assert!(client.remote_addr().is_none());
+        assert!(matches!(server.accept(0).await, Err(RdmaError::Timeout)));
+        let (connected, accepted) = tokio::join!(client.connect(&addr, 1000), server.accept(1000));
+        connected.unwrap();
+        accepted.unwrap();
+        server.shutdown().unwrap();
+        client.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn cancelled_connect_cleans_pending_state() {
+    let domain = MockDomain::new();
+    runtime().block_on(async {
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let addr = server.local_addr().unwrap();
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(20), client.connect(&addr, 1000)).await;
+        assert!(cancelled.is_err());
+        assert!(client.remote_addr().is_none());
+        assert!(matches!(server.accept(0).await, Err(RdmaError::Timeout)));
+        let (connected, accepted) = tokio::join!(client.connect(&addr, 1000), server.accept(1000));
+        connected.unwrap();
+        accepted.unwrap();
+        server.shutdown().unwrap();
+        client.shutdown().unwrap();
     });
 }
 
@@ -619,8 +718,9 @@ fn unpolled_receive_completions_count_toward_capacity() {
         let mut server = domain.create_endpoint(8, 1).unwrap();
         let mut client = domain.create_endpoint(8, 8).unwrap();
         let addr = server.local_addr().unwrap();
-        client.connect(&addr, 1000).await.unwrap();
-        server.accept(1000).await.unwrap();
+        let (connected, accepted) = tokio::join!(client.connect(&addr, 1000), server.accept(1000));
+        connected.unwrap();
+        accepted.unwrap();
         (server, client)
     });
 
@@ -704,10 +804,12 @@ fn shutdown_releases_endpoint() {
 fn dropped_endpoint_releases_address() {
     let domain = MockDomain::new();
     let (mut server, client_addr) = runtime().block_on(async {
-        let server = domain.create_endpoint(8, 8).unwrap();
+        let mut server = domain.create_endpoint(8, 8).unwrap();
         let mut client = domain.create_endpoint(8, 8).unwrap();
         let addr = server.local_addr().unwrap();
-        client.connect(&addr, 1000).await.unwrap();
+        let (connected, accepted) = tokio::join!(client.connect(&addr, 1000), server.accept(1000));
+        connected.unwrap();
+        accepted.unwrap();
         (server, client.local_addr().unwrap())
     });
 

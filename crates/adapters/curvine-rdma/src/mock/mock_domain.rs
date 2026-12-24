@@ -83,6 +83,7 @@ impl MockDomain {
             id,
             state: Mutex::new(EpState::default()),
             accept_notify: Notify::new(),
+            connect_notify: Notify::new(),
         });
         lock(&self.shared.eps).insert(id, ep.clone());
         Ok(Box::new(MockEndpoint {

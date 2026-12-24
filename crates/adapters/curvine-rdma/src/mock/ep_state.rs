@@ -21,6 +21,7 @@ pub(super) struct EpState {
     pub(super) pending_recv: VecDeque<PendingRecv>,
     pub(super) cq: VecDeque<CqEntry>,
     pub(super) pending_conn: VecDeque<u32>,
+    pub(super) connecting: Option<u32>,
     pub(super) remote: Option<u32>,
     pub(super) rx_outstanding: usize,
     pub(super) closed: bool,

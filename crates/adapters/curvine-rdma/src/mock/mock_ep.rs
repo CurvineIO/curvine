@@ -20,4 +20,5 @@ pub(super) struct MockEp {
     pub(super) id: u32,
     pub(super) state: Mutex<EpState>,
     pub(super) accept_notify: Notify,
+    pub(super) connect_notify: Notify,
 }

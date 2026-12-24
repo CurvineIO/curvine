@@ -32,4 +32,8 @@ impl BufferPool for HeapBufferPool {
     fn acquire(&self) -> RdmaResult<AlignedBuffer> {
         AlignedBuffer::new(self.buffer_size)
     }
+
+    fn release(&self, buffer: AlignedBuffer) {
+        drop(buffer);
+    }
 }

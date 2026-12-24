@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod connect_guard;
 mod cq_entry;
 mod ep_state;
 mod mock_domain;
