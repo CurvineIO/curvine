@@ -441,7 +441,12 @@ impl CurvineFileSystem {
             lock.end = u64::MAX;
         }
 
-        if let Err(e) = self.fs.set_lock(&path, lock).await {
+        let inode_id = self.state.master_id(handler.ino());
+        let result = match inode_id {
+            Some(inode_id) => self.fs.set_lock_by_id(&path, inode_id, lock).await,
+            None => self.fs.set_lock(&path, lock).await,
+        };
+        if let Err(e) = result {
             return Err(e.into());
         }
 
@@ -450,14 +455,32 @@ impl CurvineFileSystem {
 
     /// Serialize one Master lock-state operation with close-time lock cleanup.
     /// Blocking SETLKW retries acquire this guard per attempt, never while waiting.
-    async fn get_lock_ordered(&self, path: &Path, lock: FileLock) -> FuseResult<Option<FileLock>> {
+    async fn get_lock_ordered(
+        &self,
+        path: &Path,
+        inode_id: Option<i64>,
+        lock: FileLock,
+    ) -> FuseResult<Option<FileLock>> {
         let _guard = self.state.lock_path(path).await;
-        Ok(self.fs.get_lock(path, lock).await?)
+        let result = match inode_id {
+            Some(inode_id) => self.fs.get_lock_by_id(path, inode_id, lock).await?,
+            None => self.fs.get_lock(path, lock).await?,
+        };
+        Ok(result)
     }
 
-    async fn set_lock_ordered(&self, path: &Path, lock: FileLock) -> FuseResult<Option<FileLock>> {
+    async fn set_lock_ordered(
+        &self,
+        path: &Path,
+        inode_id: Option<i64>,
+        lock: FileLock,
+    ) -> FuseResult<Option<FileLock>> {
         let _guard = self.state.lock_path(path).await;
-        Ok(self.fs.set_lock(path, lock).await?)
+        let result = match inode_id {
+            Some(inode_id) => self.fs.set_lock_by_id(path, inode_id, lock).await?,
+            None => self.fs.set_lock(path, lock).await?,
+        };
+        Ok(result)
     }
 
     fn record_negative_entry(&self) {
@@ -1977,18 +2000,18 @@ impl fs::FileSystem for CurvineFileSystem {
         // dcache path reconstruction: an evicted ancestor would abort this
         // handler and leak the handle, writer and deferred delete (#1395).
         // Path is optional context; path-free cleanup always runs.
-        let path = self.state.get_path(ino).ok();
+        let initial_path = self.state.get_path(ino).ok();
         // Hold the path lock for the whole RELEASE: this is what serializes
         // RELEASE with fs_unlink / fs_create and with other RELEASEs of the
         // same path (duplicate deferred deletes, lock teardown interleaving).
         // When the dcache path is gone, the unlink-time recorded path is used
         // for the deferred delete instead, so the lock covers that target too.
-        let fallback_delete_path = path
+        let initial_fallback = initial_path
             .is_none()
             .then(|| self.state.deferred_delete_path(ino))
             .flatten()
             .and_then(|p| Path::from_str(&p).ok());
-        let delete_lock_target = path.clone().or_else(|| fallback_delete_path.clone());
+        let delete_lock_target = initial_path.or(initial_fallback);
         let _guard = match &delete_lock_target {
             Some(p) => Some(self.state.lock_path(p).await),
             None => {
@@ -2000,6 +2023,16 @@ impl fs::FileSystem for CurvineFileSystem {
                 None
             }
         };
+
+        // Recompute under the lock: a concurrent unlink may have staged this
+        // inode on the master while we waited, moving the delete target from
+        // the original (now reusable) name to the hidden staging path.
+        let path = self.state.get_path(ino).ok();
+        let fallback_delete_path = path
+            .is_none()
+            .then(|| self.state.deferred_delete_path(ino))
+            .flatten()
+            .and_then(|p| Path::from_str(&p).ok());
 
         let (handle, mut release_result) = self.state.release_handle(ino, op.arg.fh).await?;
 
@@ -2424,11 +2457,12 @@ impl fs::FileSystem for CurvineFileSystem {
 
     async fn get_lk(&self, op: GetLk<'_>) -> FuseResult<fuse_lk_out> {
         let path = self.state.get_path(op.header.nodeid)?;
+        let inode_id = self.state.master_id(op.header.nodeid);
         let lock = self.to_file_lock(op.arg, op.header.pid);
 
         self.state.fs_fsync(op.header.nodeid, None).await?;
 
-        let conflict = self.get_lock_ordered(&path, lock).await?;
+        let conflict = self.get_lock_ordered(&path, inode_id, lock).await?;
         let lk = match conflict {
             Some(lk) => fuse_file_lock {
                 start: lk.start,
@@ -2448,6 +2482,7 @@ impl fs::FileSystem for CurvineFileSystem {
 
     async fn set_lk(&self, op: SetLk<'_>) -> FuseResult<()> {
         let path = self.state.get_path(op.header.nodeid)?;
+        let inode_id = self.state.master_id(op.header.nodeid);
         self.ensure_writable_path(&path)?;
         let handle = self.state.find_handle(op.header.nodeid, op.arg.fh)?;
 
@@ -2462,7 +2497,7 @@ impl fs::FileSystem for CurvineFileSystem {
             lock.end = u64::MAX;
         }
 
-        let conflict = self.set_lock_ordered(&path, lock).await?;
+        let conflict = self.set_lock_ordered(&path, inode_id, lock).await?;
         if conflict.is_none() {
             if is_unlock {
                 // Full-range unlock drops this owner from handle bookkeeping so a
@@ -2482,6 +2517,7 @@ impl fs::FileSystem for CurvineFileSystem {
 
     async fn set_lkw(&self, op: SetLkW<'_>) -> FuseResult<()> {
         let path = self.state.get_path(op.header.nodeid)?;
+        let inode_id = self.state.master_id(op.header.nodeid);
         self.ensure_writable_path(&path)?;
         let handle = self.state.find_handle(op.header.nodeid, op.arg.fh)?;
 
@@ -2517,7 +2553,7 @@ impl fs::FileSystem for CurvineFileSystem {
             ),
         );
         loop {
-            let conflict = self.set_lock_ordered(&path, lock.clone()).await?;
+            let conflict = self.set_lock_ordered(&path, inode_id, lock.clone()).await?;
             if conflict.is_none() {
                 wait_guard.clear_blocked_by();
                 if is_unlock {
@@ -2567,7 +2603,7 @@ impl fs::FileSystem for CurvineFileSystem {
                 // deadlock (LTP fcntl17) still observes the cycle. If the lock
                 // is free now (OFD unlock/re-lock race, LTP fcntl34), acquire
                 // instead of returning a false EDEADLK.
-                let conflict2 = self.set_lock_ordered(&path, lock.clone()).await?;
+                let conflict2 = self.set_lock_ordered(&path, inode_id, lock.clone()).await?;
                 if conflict2.is_none() {
                     wait_guard.clear_blocked_by();
                     if is_unlock {
@@ -4367,6 +4403,25 @@ mod tests {
             (ino, status)
         }
 
+        /// Seed the post-unlink deferred state directly: these tests exercise
+        /// RELEASE cleanup without a running master, while production unlink
+        /// with an open handle stages the file on the master first.
+        fn defer_unlink_state(fs: &CurvineFileSystem, parent: u64, name: &str, path: &str) -> u64 {
+            let ino = fs
+                .state
+                .dir_read()
+                .get_inode(parent, Some(name))
+                .unwrap()
+                .ino;
+            {
+                let mut tree = fs.state.dir_write();
+                let (last_link, _) = tree.unlink(parent, name, true).unwrap();
+                assert!(last_link);
+                tree.set_deferred_delete_path(ino, path.to_owned());
+            }
+            ino
+        }
+
         fn hdr(ino: u64) -> fuse_in_header {
             fuse_in_header {
                 nodeid: ino,
@@ -4477,9 +4532,8 @@ mod tests {
                     .insert_handle_with_writer(ino, None, None, status)
                     .await;
 
-                // Unlink while the handle is open: fs_unlink defers the
-                // backend delete and records the unlink-time Curvine path.
-                fs.state.fs_unlink(dir_ino, "staledel").await.unwrap();
+                // Open-file unlink deferred state with the unlink-time path.
+                defer_unlink_state(&fs, dir_ino, "staledel", "/dir/staledel");
                 assert!(fs.state.dir_read().pending_delete(ino));
                 let recorded = fs
                     .state
@@ -4532,6 +4586,50 @@ mod tests {
                 }
                 assert!(result.is_ok(), "release itself completes");
                 assert!(!fs.state.has_open_handles(ino), "handle must be freed");
+            });
+        }
+
+        /// Open-file unlink now requires the master staging step. If the
+        /// master is unreachable the dcache unlink must roll back so the name
+        /// stays visible and the handle is not left marked deleted.
+        #[test]
+        fn unlink_with_open_handle_rolls_back_when_master_unavailable() {
+            crate::FuseMetrics::ensure_init().unwrap();
+            let rt = Arc::new(AsyncRuntime::single());
+            rt.block_on(async {
+                let fs = CurvineFileSystem::new(rpc_conf(), rt.clone()).unwrap();
+
+                let dir_ino = {
+                    let mut tree = fs.state.dir_write();
+                    let mut dir_status = FileStatus::with_name(304, "dir".to_string(), true);
+                    dir_status.path = "/dir".to_string();
+                    dir_status.nlink = 2;
+                    tree.lookup(FUSE_ROOT_ID, "dir", dir_status, true)
+                        .unwrap()
+                        .ino
+                };
+                let (ino, status) = {
+                    let mut tree = fs.state.dir_write();
+                    let mut st = FileStatus::with_name(305, "f".to_string(), false);
+                    st.path = "/dir/f".to_string();
+                    let ino = tree.lookup(dir_ino, "f", st.clone(), true).unwrap().ino;
+                    tree.forget(ino, 1).unwrap();
+                    (ino, st)
+                };
+                let _handle = fs
+                    .state
+                    .insert_handle_with_writer(ino, None, None, status)
+                    .await;
+
+                let result = fs.state.fs_unlink(dir_ino, "f").await;
+                assert!(result.is_err(), "staging failure must fail unlink");
+                assert!(!fs.state.dir_read().pending_delete(ino));
+                assert_eq!(
+                    fs.state.get_path(ino).unwrap().full_path(),
+                    "/dir/f",
+                    "dcache name must be restored after rollback"
+                );
+                assert!(fs.state.get_ino(dir_ino, Some("f")).is_some());
             });
         }
 
@@ -4588,7 +4686,7 @@ mod tests {
 
                 // Unlink /b/f while the handle is open -> deferred, recording
                 // the unlink-time path /b/f.
-                fs.state.fs_unlink(dir_b, "f").await.unwrap();
+                defer_unlink_state(&fs, dir_b, "f", "/b/f");
                 assert!(fs.state.dir_read().pending_delete(a_ino));
                 assert_eq!(
                     fs.state.deferred_delete_path(a_ino).as_deref(),
@@ -4671,7 +4769,7 @@ mod tests {
                     .insert_handle_with_writer(ino, None, None, status)
                     .await;
 
-                fs.state.fs_unlink(dir_ino, "success").await.unwrap();
+                defer_unlink_state(&fs, dir_ino, "success", "/dir/success");
                 assert!(fs.state.dir_read().pending_delete(ino));
                 assert!(fs.state.deferred_delete_master_id(ino).is_some());
 
@@ -4737,7 +4835,7 @@ mod tests {
                     .await;
 
                 // Unlink while open: deferred, path /a/f recorded with master id 603.
-                fs.state.fs_unlink(dir_a, "f").await.unwrap();
+                defer_unlink_state(&fs, dir_a, "f", "/a/f");
                 assert!(fs.state.dir_read().pending_delete(ino));
                 assert_eq!(fs.state.deferred_delete_master_id(ino), Some(603));
 

@@ -266,6 +266,10 @@ impl CurvineFileSystem {
             .await
     }
 
+    pub async fn defer_delete(&self, path: &Path, inode_id: i64) -> FsResult<String> {
+        self.fs_client.defer_delete(path, inode_id).await
+    }
+
     /// Deletes without waiting for the master to reclaim the entry; see
     /// [`FsClient::delete_async`].
     pub async fn delete_async(&self, path: &Path, recursive: bool) -> FsResult<DeleteResult> {
@@ -468,6 +472,15 @@ impl CurvineFileSystem {
         self.fs_client.set_attr(path, opts).await
     }
 
+    pub async fn set_attr_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        opts: SetAttrOpts,
+    ) -> FsResult<FileStatus> {
+        self.fs_client.set_attr_by_id(path, inode_id, opts).await
+    }
+
     pub async fn symlink(&self, target: &str, link: &Path, force: bool) -> FsResult<()> {
         self.fs_client.symlink(target, link, force).await
     }
@@ -522,12 +535,40 @@ impl CurvineFileSystem {
         Ok(())
     }
 
+    pub async fn resize_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        opts: FileAllocOpts,
+    ) -> FsResult<()> {
+        self.fs_client.resize_by_id(path, inode_id, opts).await?;
+        Ok(())
+    }
+
     pub async fn get_lock(&self, path: &Path, lock: FileLock) -> FsResult<Option<FileLock>> {
         self.fs_client.get_lock(path, lock).await
     }
 
+    pub async fn get_lock_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        lock: FileLock,
+    ) -> FsResult<Option<FileLock>> {
+        self.fs_client.get_lock_by_id(path, inode_id, lock).await
+    }
+
     pub async fn set_lock(&self, path: &Path, lock: FileLock) -> FsResult<Option<FileLock>> {
         self.fs_client.set_lock(path, lock).await
+    }
+
+    pub async fn set_lock_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        lock: FileLock,
+    ) -> FsResult<Option<FileLock>> {
+        self.fs_client.set_lock_by_id(path, inode_id, lock).await
     }
 
     pub fn clone_runtime(&self) -> Arc<Runtime> {

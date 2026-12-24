@@ -1918,7 +1918,16 @@ impl FsDir {
             None => return err_ext!(FsError::file_not_found(inp.path())),
         };
 
-        let meta = self.store.get_locks(inode.id())?;
+        self.get_lock_inode(inode.id(), lock, validity)
+    }
+
+    pub fn get_lock_inode(
+        &self,
+        inode_id: i64,
+        lock: &FileLock,
+        validity: &LockValidity,
+    ) -> FsResult<Option<FileLock>> {
+        let meta = self.store.get_locks(inode_id)?;
         Ok(meta.find_conflict(lock, validity, LocalTime::mills()))
     }
 
@@ -1985,7 +1994,16 @@ impl FsDir {
             None => return err_ext!(FsError::file_not_found(inp.path())),
         };
 
-        let mut meta = self.store.get_locks(inode.id())?;
+        self.set_lock_inode(inode.id(), lock, validity)
+    }
+
+    pub fn set_lock_inode(
+        &self,
+        inode_id: i64,
+        lock: FileLock,
+        validity: &LockValidity,
+    ) -> FsResult<Option<FileLock>> {
+        let mut meta = self.store.get_locks(inode_id)?;
         let before = meta.session_owned_clients();
         let (conflict, changed) = meta.set_lock_with_change(lock, validity, LocalTime::mills());
 
@@ -1994,8 +2012,8 @@ impl FsDir {
         }
 
         let locks = meta.to_vec();
-        self.store.apply_set_locks(inode.id(), &before, &locks)?;
-        self.journal_writer.log_set_locks(self, inode.id(), locks)?;
+        self.store.apply_set_locks(inode_id, &before, &locks)?;
+        self.journal_writer.log_set_locks(self, inode_id, locks)?;
 
         Ok(conflict)
     }

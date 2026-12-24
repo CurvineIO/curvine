@@ -104,6 +104,11 @@ pub struct Inode {
     #[serde(default)]
     pub deferred_delete_master_id: Option<i64>,
 
+    /// True when the master moved the last link to the hidden deferred-delete
+    /// area and `deferred_delete_path` holds that staging path.
+    #[serde(default)]
+    pub deferred_delete_staged: bool,
+
     /// Master-side file id captured when this inode first entered the dcache,
     /// before `status.id` is overwritten with the local FUSE ino.
     ///

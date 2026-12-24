@@ -823,6 +823,17 @@ impl NodeState {
             .set_deferred_delete_path(ino, path.full_path().to_owned());
     }
 
+    /// Record the master-side hidden staging path of an open-file unlink.
+    pub fn set_deferred_delete_staged_path(&self, ino: u64, path: &str, master_id: i64) {
+        self.dir_write()
+            .set_deferred_delete_staged_path(ino, path.to_owned(), master_id);
+    }
+
+    /// Master file id when the pending deferred delete was staged on the master.
+    pub fn deferred_delete_staged_master_id(&self, ino: u64) -> Option<i64> {
+        self.dir_read().deferred_delete_staged_master_id(ino)
+    }
+
     /// The recorded unlink-time path of a pending deferred delete, if any.
     pub fn deferred_delete_path(&self, ino: u64) -> Option<String> {
         self.dir_read().deferred_delete_path(ino)
@@ -850,6 +861,7 @@ impl NodeState {
         let mut dir = self.dir_write();
         if let Some(inode) = dir.get_inode_mut(ino, None) {
             inode.mark_delete = false;
+            inode.deferred_delete_staged = false;
         }
         if let Ok(parent_dir) = dir.get_dir_mut_check(parent) {
             parent_dir.clear_deleted_child(name);
@@ -908,10 +920,11 @@ impl NodeState {
 
         // Always mark for deletion and remove the directory entry first, and check
         // has_open_handles inside the same dir_write critical section.
-        let (has_handles, last_link, rollback) = {
+        let (has_handles, last_link, rollback, master_id) = {
             let mut dir = self.dir_write();
+            let master_id = dir.master_id(ino);
             let (last_link, rollback) = dir.unlink(parent, name, true)?;
-            (self.has_open_handles(ino), last_link, rollback)
+            (self.has_open_handles(ino), last_link, rollback, master_id)
         };
 
         // Removing one of several hard links must reach the master immediately:
@@ -939,9 +952,9 @@ impl NodeState {
 
         if has_handles {
             debug!("unlink ino={}, path={}: open handles, deferring", ino, path);
-            self.bump_parent_times(parent);
-            self.set_deferred_delete_path(ino, &path);
-            return Ok(());
+            return self
+                .defer_open_unlink(ino, parent, &path, master_id, rollback)
+                .await;
         }
 
         // Defer if a concurrent fs_open registered a handle while we waited.
@@ -950,9 +963,9 @@ impl NodeState {
                 "unlink ino={}, path={}: handle appeared, deferring",
                 ino, path
             );
-            self.bump_parent_times(parent);
-            self.set_deferred_delete_path(ino, &path);
-            return Ok(());
+            return self
+                .defer_open_unlink(ino, parent, &path, master_id, rollback)
+                .await;
         }
 
         match self.delete_path(&path, false).await {
@@ -969,6 +982,39 @@ impl NodeState {
         // inode primary path — hardlinks share one inode across names).
         self.clear_unlink_state(ino, parent, name)?;
 
+        Ok(())
+    }
+
+    async fn defer_open_unlink(
+        &self,
+        ino: u64,
+        parent: u64,
+        path: &Path,
+        master_id: Option<i64>,
+        rollback: crate::fs::dcache::UnlinkRollback,
+    ) -> FuseResult<()> {
+        if let Some(master_id) = master_id {
+            match self.fs.defer_delete(path, master_id).await {
+                Ok(Some(deferred_path)) => {
+                    debug!(
+                        "unlink ino={}, path={}: master staged deferred delete at {}",
+                        ino,
+                        path.full_path(),
+                        deferred_path
+                    );
+                    self.bump_parent_times(parent);
+                    self.set_deferred_delete_staged_path(ino, &deferred_path, master_id);
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.restore_unlink_state(rollback)?;
+                    return Err(e.into());
+                }
+            }
+        }
+        self.bump_parent_times(parent);
+        self.set_deferred_delete_path(ino, path);
         Ok(())
     }
 
@@ -1442,15 +1488,40 @@ impl NodeState {
         opts: CreateFileOpts,
     ) -> FuseResult<Arc<FileHandle>> {
         let flags = OpenFlags::new(flags);
-        let path = self.get_path_name(ino, name)?;
-        let _guard = self.lock_path(&path).await;
+        const MAX_ATTEMPTS: usize = 128;
+        for attempt in 0..MAX_ATTEMPTS {
+            // A concurrent rename of an ancestor can move the backend directory
+            // between path reconstruction and the create RPC. Recompute the
+            // path from the dcache and retry only on ENOENT.
+            let path = self.get_path_name(ino, name)?;
+            let res = {
+                let _guard = self.lock_path(&path).await;
+                self.fs_create_at(ino, name, &path, flags, &opts).await
+            };
+            match res {
+                Err(e) if e.is_enoent() && attempt + 1 < MAX_ATTEMPTS => {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                other => return other,
+            }
+        }
+        unreachable!("create retry loop returns on its final attempt")
+    }
 
+    async fn fs_create_at(
+        &self,
+        ino: u64,
+        name: &str,
+        path: &Path,
+        flags: OpenFlags,
+        opts: &CreateFileOpts,
+    ) -> FuseResult<Arc<FileHandle>> {
         let handle = if flags.read_only() {
             // The file is completed right away, so a pre-allocated first
             // block would only be journaled, reserved and released again.
             let writer = self
                 .fs
-                .open_without_first_block(&path, opts.clone(), flags.set_write_only())
+                .open_without_first_block(path, opts.clone(), flags.set_write_only())
                 .await?;
             let writer = FuseWriter::new(&self.conf, self.fs.clone_runtime(), writer);
             let mut status = writer.status().clone();
@@ -1463,9 +1534,11 @@ impl NodeState {
             // first materialized there would record the ino as its master id;
             // the writer still carries the true backend id (#2692).
             self.set_master_id(child_ino, writer.status().id);
-            return self.new_handle(Some(child_ino), &path, flags, opts).await;
+            return self
+                .new_handle(Some(child_ino), path, flags, opts.clone())
+                .await;
         } else {
-            self.new_handle(None, &path, flags, opts).await?
+            self.new_handle(None, path, flags, opts.clone()).await?
         };
         self.lookup_status(ino, name, &handle.status())?;
         // Same recording as the read_only branch: `handle.status()` is
@@ -1501,7 +1574,8 @@ impl NodeState {
     pub async fn fs_set_attr(&self, ino: u64, opts: SetAttrOpts) -> FuseResult<FileStatus> {
         let mtime = opts.mtime;
         let explicit_mtime = mtime.is_some();
-        let path = self.get_path_common(ino, None)?;
+        let path = self.get_path(ino)?;
+        let staged_id = self.deferred_delete_staged_master_id(ino);
         let status = if let Some(mtime) = mtime {
             let fs = self.fs.clone();
             let writer_path = path.clone();
@@ -1511,7 +1585,10 @@ impl NodeState {
                 .with_resource_result(&ino, |writer| async move {
                     // Serialize with RELEASE cleanup. Otherwise complete can
                     // overwrite an mtime that a following utimensat just set.
-                    let status = match fs.fuse_set_attr(&writer_path, writer_opts).await? {
+                    let status = match fs
+                        .fuse_set_attr_by_id(&writer_path, staged_id, writer_opts)
+                        .await?
+                    {
                         Some(status) => status,
                         None => fs.get_status(&writer_path).await?,
                     };
@@ -1526,13 +1603,13 @@ impl NodeState {
                     writer.wait_mtime(receiver).await?;
                     status
                 }
-                None => match self.fs.fuse_set_attr(&path, opts).await? {
+                None => match self.fs.fuse_set_attr_by_id(&path, staged_id, opts).await? {
                     Some(status) => status,
                     None => self.fs.get_status(&path).await?,
                 },
             }
         } else {
-            match self.fs.fuse_set_attr(&path, opts).await? {
+            match self.fs.fuse_set_attr_by_id(&path, staged_id, opts).await? {
                 Some(status) => status,
                 None => self.fs.get_status(&path).await?,
             }
@@ -1556,6 +1633,7 @@ impl NodeState {
         opts.validate()?;
 
         let path = self.get_path(ino)?;
+        let staged_id = self.deferred_delete_staged_master_id(ino);
         // Keep fallocate/truncate ordered with the inode's active writer when
         // one exists, regardless of which file handle the syscall supplied.
         if let Some(writer) = self.find_writer(ino).await {
@@ -1567,7 +1645,10 @@ impl NodeState {
             return handle.resize(opts).await;
         }
 
-        self.fs.resize(&path, opts).await?;
+        match staged_id {
+            Some(inode_id) => self.fs.resize_by_id(&path, inode_id, opts).await?,
+            None => self.fs.resize(&path, opts).await?,
+        }
         // The filesystem resize API does not expose its returned FileBlocks, so
         // fetch the authoritative timestamps when no active writer is available.
         Ok(self.fs.get_status(&path).await?)

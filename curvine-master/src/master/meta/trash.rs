@@ -43,6 +43,18 @@ pub const TRASH_PURGING_ROOT: &str = "/.Trash/.purging";
 
 const TRASH_PURGING_PREFIX: &str = ".Trash/.purging/";
 
+// Hidden home for the last link of an open file unlinked in the namespace. The
+// original name is freed immediately and the old inode stays resolvable by
+// path until its last handle closes, while listings, restores and retention
+// scans ignore this internal directory. It is intentionally not part of
+// `is_staging_path`: old file descriptors still need path-based metadata
+// operations until release removes the entry.
+pub const TRASH_DEFERRED_NAME: &str = ".deferred";
+
+pub const TRASH_DEFERRED_ROOT: &str = "/.Trash/.deferred";
+
+const TRASH_DEFERRED_PREFIX: &str = ".Trash/.deferred/";
+
 // Internal xattr keys. The NUL prefix keeps them out of client-visible
 // xattr listings, matching the convention used for \0curvine.ctime.
 pub const TRASH_XATTR_ORIGIN: &str = "\0curvine.trash.origin";
@@ -173,6 +185,27 @@ pub fn purging_entry_path(entry_name: &str) -> String {
     format!("{}{}{}", TRASH_PURGING_ROOT, PATH_SEPARATOR, entry_name)
 }
 
+// True for the deferred-delete root itself and every path below it.
+pub fn is_deferred_path(path: &str) -> bool {
+    match path.strip_prefix(TRASH_DEFERRED_ROOT) {
+        Some(rest) => rest.is_empty() || rest.starts_with(PATH_SEPARATOR),
+        None => false,
+    }
+}
+
+// Deferred-delete entries are always direct children of the deferred root.
+pub fn is_deferred_entry_path(path: &str) -> bool {
+    let path = path.trim_start_matches(PATH_SEPARATOR);
+    match path.strip_prefix(TRASH_DEFERRED_PREFIX) {
+        Some(name) => !name.is_empty() && !name.contains(PATH_SEPARATOR),
+        None => false,
+    }
+}
+
+pub fn deferred_entry_path(inode_id: i64) -> String {
+    format!("{}{}{}", TRASH_DEFERRED_ROOT, PATH_SEPARATOR, inode_id)
+}
+
 // Internal staging areas that clients must never see or modify.
 pub fn is_staging_path(path: &str) -> bool {
     is_pending_path(path) || is_purging_path(path)
@@ -190,7 +223,7 @@ pub fn is_trash_entry_path(path: &str) -> bool {
         return false;
     }
     let first = rel.split(PATH_SEPARATOR).next().unwrap_or_default();
-    if first == TRASH_PENDING_NAME || first == TRASH_PURGING_NAME {
+    if first == TRASH_PENDING_NAME || first == TRASH_PURGING_NAME || first == TRASH_DEFERRED_NAME {
         return false;
     }
     split_entry_rel_path(rel).is_some()
@@ -285,6 +318,7 @@ mod tests {
         ));
         assert!(!is_trash_entry_path("/.Trash/.pending/1700000000000-42"));
         assert!(!is_trash_entry_path("/.Trash/.purging/1700000000000-42"));
+        assert!(!is_trash_entry_path("/.Trash/.deferred/1700000000000-42"));
         assert!(!is_trash_entry_path("/plain.log"));
         assert!(!is_trash_entry_path("/a/.Trash/entry"));
     }
@@ -363,6 +397,14 @@ mod tests {
         assert!(is_staging_path("/.Trash/.pending/x"));
         assert!(is_staging_path("/.Trash/.purging/x"));
         assert!(!is_staging_path("/.Trash/1700000000000-42"));
+        assert!(is_deferred_path(TRASH_DEFERRED_ROOT));
+        assert!(is_deferred_path("/.Trash/.deferred/42"));
+        assert!(!is_deferred_path("/.Trash/.deferredx"));
+        assert!(is_deferred_entry_path("/.Trash/.deferred/42"));
+        assert!(!is_deferred_entry_path(TRASH_DEFERRED_ROOT));
+        assert!(!is_deferred_entry_path("/.Trash/.deferred/a/b"));
+        assert!(is_reserved_path(TRASH_DEFERRED_ROOT));
+        assert!(!is_staging_path("/.Trash/.deferred/42"));
     }
 
     #[test]

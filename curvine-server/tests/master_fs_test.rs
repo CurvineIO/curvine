@@ -30,9 +30,10 @@ use curvine_proto::{
     BlockReportInfoProto, BlockReportListRequest, ClientAddressProto, ClientHeartbeatRequest,
     ClientHeartbeatResponse, CompleteFileRequest, CompleteFileResponse, CreateFileRequest,
     CreateFileResponse, CreateLeaderSnapshotRequest, CreateLeaderSnapshotResponse, DeleteRequest,
-    EmptyTrashRequest, EmptyTrashResponse, GetFilesystemInfoRequest, ListTrashRequest,
-    ListTrashResponse, MkdirOptsProto, MkdirRequest, MountRequest, OpenFileRequest,
-    OpenFileResponse, RenameRequest, RestoreTrashRequest, RestoreTrashResponse,
+    DeleteResponse, EmptyTrashRequest, EmptyTrashResponse, GetFilesystemInfoRequest,
+    GetLockRequest, GetLockResponse, ListTrashRequest, ListTrashResponse, MkdirOptsProto,
+    MkdirRequest, MountRequest, OpenFileRequest, OpenFileResponse, RenameRequest,
+    RestoreTrashRequest, RestoreTrashResponse, SetLockRequest, SetLockResponse,
     WorkerHeartbeatRequest, WorkerHeartbeatResponse,
 };
 use curvine_raft::conf::JournalConf;
@@ -2464,6 +2465,7 @@ fn delete_request_skip_trash_controls_recycle_bin() -> CommonResult<()> {
             recursive: false,
             skip_trash: Some(true),
             async_delete: None,
+            ..Default::default()
         },
     )?;
     assert!(!res.trashed);
@@ -2478,6 +2480,7 @@ fn delete_request_skip_trash_controls_recycle_bin() -> CommonResult<()> {
             recursive: false,
             skip_trash: Some(false),
             async_delete: None,
+            ..Default::default()
         },
     )?;
     assert!(res.trashed);
@@ -2501,6 +2504,7 @@ fn trash_rpc_list_restore_empty() -> CommonResult<()> {
             recursive: false,
             skip_trash: Some(false),
             async_delete: None,
+            ..Default::default()
         })
         .build();
     let mut del_ctx = RpcContext::new(&del_msg);
@@ -2548,6 +2552,7 @@ fn trash_rpc_list_restore_empty() -> CommonResult<()> {
             recursive: false,
             skip_trash: Some(false),
             async_delete: None,
+            ..Default::default()
         })
         .build();
     let mut del_ctx = RpcContext::new(&del_msg);
@@ -2690,6 +2695,7 @@ fn trash_rpc_dispatches_through_handle() -> CommonResult<()> {
             recursive: false,
             skip_trash: Some(false),
             async_delete: None,
+            ..Default::default()
         })
         .build();
     let delete_rep = handler.handle(&delete_msg)?;
@@ -2797,6 +2803,144 @@ fn create_leader_snapshot_rpc_is_rejected_on_a_standby_master() -> CommonResult<
         rep.to_error_msg()
     );
 
+    Ok(())
+}
+
+#[test]
+fn deferred_delete_rpc_returns_hidden_path_and_frees_name() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let handler =
+        new_handler_with_active_master("defer-rpc", |conf| conf.master.trash_enabled = true);
+    let fs = handler.clone_fs();
+
+    let created = fs.create("/defer/a.log", true)?;
+    let delete_msg = Builder::new_rpc(RpcCode::Delete)
+        .proto_header(DeleteRequest {
+            path: "/defer/a.log".to_string(),
+            recursive: false,
+            skip_trash: Some(false),
+            async_delete: Some(false),
+            defer_open_file: Some(true),
+            inode_id: Some(created.id),
+        })
+        .build();
+    let delete_rep = handler.handle(&delete_msg)?;
+    assert!(delete_rep.is_success(), "{}", delete_rep.to_error_msg());
+    let delete_rep: DeleteResponse = delete_rep.parse_header()?;
+    let hidden = delete_rep
+        .deferred_path
+        .expect("deferred delete must report the staging path");
+    assert_eq!(hidden, trash::deferred_entry_path(created.id));
+    assert!(!fs.exists("/defer/a.log")?);
+
+    // The original name can be recreated while the staged inode survives.
+    let recreated = fs.create("/defer/a.log", true)?;
+    assert_ne!(recreated.id, created.id);
+    assert_eq!(
+        fs.file_status_by_id("/defer/a.log", Some(created.id))?.id,
+        created.id
+    );
+
+    // An open handle can still lock the staged inode through the recreated
+    // path by supplying the master inode id.
+    let owner_lock = curvine_model::FileLock {
+        client_id: "old-handle".to_string(),
+        owner_id: 1,
+        pid: 1,
+        lock_type: curvine_model::LockType::WriteLock,
+        lock_flags: curvine_model::LockFlags::Plock,
+        start: 0,
+        end: 100,
+        session_owned: true,
+        ..Default::default()
+    };
+    let set_lock_msg = Builder::new_rpc(RpcCode::SetLock)
+        .proto_header(SetLockRequest {
+            path: "/defer/a.log".to_string(),
+            lock: ProtoUtils::file_lock_to_pb(owner_lock),
+            inode_id: Some(created.id),
+        })
+        .build();
+    let set_lock_rep = handler.handle(&set_lock_msg)?;
+    assert!(set_lock_rep.is_success(), "{}", set_lock_rep.to_error_msg());
+    let set_lock_rep: SetLockResponse = set_lock_rep.parse_header()?;
+    assert!(set_lock_rep.conflict.is_none());
+
+    let get_lock_msg = Builder::new_rpc(RpcCode::GetLock)
+        .proto_header(GetLockRequest {
+            path: "/defer/a.log".to_string(),
+            lock: ProtoUtils::file_lock_to_pb(curvine_model::FileLock {
+                client_id: "other-handle".to_string(),
+                owner_id: 2,
+                pid: 2,
+                lock_type: curvine_model::LockType::WriteLock,
+                lock_flags: curvine_model::LockFlags::Plock,
+                start: 0,
+                end: 100,
+                session_owned: true,
+                ..Default::default()
+            }),
+            inode_id: Some(created.id),
+        })
+        .build();
+    let get_lock_rep = handler.handle(&get_lock_msg)?;
+    assert!(get_lock_rep.is_success(), "{}", get_lock_rep.to_error_msg());
+    let get_lock_rep: GetLockResponse = get_lock_rep.parse_header()?;
+    let conflict = ProtoUtils::file_lock_from_pb(
+        get_lock_rep
+            .conflict
+            .expect("the lock on the staged inode must conflict"),
+    );
+    assert_eq!(conflict.client_id, "old-handle");
+
+    let release_msg = Builder::new_rpc(RpcCode::Delete)
+        .proto_header(DeleteRequest {
+            path: hidden,
+            recursive: false,
+            skip_trash: Some(false),
+            async_delete: Some(false),
+            ..Default::default()
+        })
+        .build();
+    let release_rep = handler.handle(&release_msg)?;
+    assert!(release_rep.is_success(), "{}", release_rep.to_error_msg());
+    assert!(matches!(
+        fs.file_status_by_id("/defer/a.log", Some(created.id))
+            .unwrap_err(),
+        curvine_error::FsError::FileNotFound(_)
+    ));
+    assert!(fs.exists("/defer/a.log")?);
+
+    Ok(())
+}
+
+#[test]
+fn deferred_delete_staged_rename_replays_on_follower() -> CommonResult<()> {
+    let _serial = master_fs_test_serial();
+    let (leader, journal_system, loader, _follower_js, follower) =
+        setup_pair_with_conf("deferred-replay", |conf| conf.master.trash_enabled = true);
+
+    let created = leader.create("/data/open.log", true)?;
+    let hidden = leader
+        .defer_delete_if_active("/data/open.log", created.id)?
+        .expect("leader must stage");
+    let entries = journal_system.fs().fs_dir.read().take_entries();
+    apply_entries(&loader, &entries, 1)?;
+
+    assert!(!follower.exists("/data/open.log")?);
+    assert_eq!(
+        follower
+            .file_status_by_id("/data/open.log", Some(created.id))?
+            .id,
+        created.id
+    );
+    follower.delete(&hidden, false)?;
+    assert!(matches!(
+        follower
+            .file_status_by_id("/data/open.log", Some(created.id))
+            .unwrap_err(),
+        curvine_error::FsError::FileNotFound(_)
+    ));
     Ok(())
 }
 

@@ -17,7 +17,7 @@ use crate::master::fs::{
     BlockReportResult, CompleteFileOptions, DeleteMode, FsRetryCache, MasterFilesystem,
     OperationStatus,
 };
-use crate::master::meta::trash::TrashCursor;
+use crate::master::meta::trash::{self, TrashCursor};
 use crate::master::meta::TrashListing;
 use crate::master::replication::master_replication_handler::MasterReplicationHandler;
 use crate::master::replication::master_replication_manager::MasterReplicationManager;
@@ -498,6 +498,24 @@ impl MasterHandler {
             }
         }
 
+        if header.defer_open_file() {
+            if mount_info.is_some() {
+                return err_ext!(FsError::invalid_argument(
+                    "cannot defer an open-file delete through a mount"
+                ));
+            }
+            let res = match self
+                .fs
+                .defer_delete_if_active(&header.path, header.inode_id())?
+            {
+                Some(_) => Ok(DeleteResult::default()),
+                None => Err(FsError::not_leader(
+                    "deferred delete lost serving readiness before the namespace mutation",
+                )),
+            };
+            return self.set_req_cache(req_id, res);
+        }
+
         // Mounted deletes are UFS-first on the client, so the backing object is
         // already gone when this runs and a trash entry could never be restored.
         // Keep mounted deletes permanent until trash supports UFS routing; an
@@ -533,6 +551,8 @@ impl MasterHandler {
     pub fn retry_check_delete(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
         let header: DeleteRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
+        let deferred_path = (header.defer_open_file() && header.inode_id() > 0)
+            .then(|| trash::deferred_entry_path(header.inode_id()));
 
         let res = self.delete0(ctx.msg.req_id(), header)?;
         let trashed = res.trashed;
@@ -541,6 +561,7 @@ impl MasterHandler {
             res: Some(ProtoUtils::delete_res_to_pb(res)),
             trashed: Some(trashed),
             purge_pending: Some(purge_pending),
+            deferred_path,
         };
         ctx.response(rep_header)
     }
@@ -1474,7 +1495,7 @@ impl MasterHandler {
         ctx.set_audit(Some(header.path.to_string()), None);
 
         let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
-        let status = self.fs.set_attr(header.path, opts)?;
+        let status = self.fs.set_attr_by_id(header.path, header.inode_id, opts)?;
 
         ctx.response(SetAttrResponse {
             status: ProtoUtils::file_status_to_pb(status),
@@ -1659,7 +1680,7 @@ impl MasterHandler {
         let lock = ProtoUtils::file_lock_from_pb(header.lock);
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let conflict = self.fs.get_lock(header.path, lock)?;
+        let conflict = self.fs.get_lock_by_id(header.path, header.inode_id, lock)?;
         let rep_header = GetLockResponse {
             conflict: conflict.map(ProtoUtils::file_lock_to_pb),
         };
@@ -1676,7 +1697,7 @@ impl MasterHandler {
         );
         ctx.set_audit(Some(audit), None);
 
-        let conflict = self.fs.set_lock(header.path, lock)?;
+        let conflict = self.fs.set_lock_by_id(header.path, header.inode_id, lock)?;
         let rep_header = SetLockResponse {
             conflict: conflict.map(ProtoUtils::file_lock_to_pb),
         };

@@ -584,6 +584,21 @@ impl UnifiedFileSystem {
         self.track("Resize", path.path(), "", fut).await
     }
 
+    pub async fn resize_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        opts: FileAllocOpts,
+    ) -> FsResult<()> {
+        let fut = async {
+            match self.get_mount_checked(path, RpcCode::ResizeFile).await? {
+                None => self.cv.resize_by_id(path, inode_id, opts).await,
+                Some(_) => err_ext!(FsError::unsupported("resize_by_id")),
+            }
+        };
+        self.track("Resize", path.path(), "", fut).await
+    }
+
     async fn check_cache_validity(
         &self,
         cv_status: &FileStatus,
@@ -1266,10 +1281,22 @@ impl UnifiedFileSystem {
         path: &Path,
         opts: SetAttrOpts,
     ) -> FsResult<Option<FileStatus>> {
+        self.fuse_set_attr_by_id(path, None, opts).await
+    }
+
+    pub async fn fuse_set_attr_by_id(
+        &self,
+        path: &Path,
+        inode_id: Option<i64>,
+        opts: SetAttrOpts,
+    ) -> FsResult<Option<FileStatus>> {
         let fut = async {
             match self.get_mount_checked(path, RpcCode::SetAttr).await? {
                 None => {
-                    let status = self.cv.set_attr(path, opts).await?;
+                    let status = match inode_id {
+                        Some(id) if id > 0 => self.cv.set_attr_by_id(path, id, opts).await?,
+                        _ => self.cv.set_attr(path, opts).await?,
+                    };
                     Ok(Some(status))
                 }
 
@@ -1289,10 +1316,40 @@ impl UnifiedFileSystem {
         self.track("GetLock", path.path(), "", fut).await
     }
 
+    pub async fn get_lock_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        lock: FileLock,
+    ) -> FsResult<Option<FileLock>> {
+        let fut = async {
+            match self.get_mount_checked(path, RpcCode::GetLock).await? {
+                None => self.cv.get_lock_by_id(path, inode_id, lock).await,
+                Some(_) => err_ext!(FsError::unsupported("get_lock")),
+            }
+        };
+        self.track("GetLock", path.path(), "", fut).await
+    }
+
     pub async fn set_lock(&self, path: &Path, lock: FileLock) -> FsResult<Option<FileLock>> {
         let fut = async {
             match self.get_mount_checked(path, RpcCode::SetLock).await? {
                 None => self.cv.set_lock(path, lock).await,
+                Some(_) => err_ext!(FsError::unsupported("set_lock")),
+            }
+        };
+        self.track("SetLock", path.path(), "", fut).await
+    }
+
+    pub async fn set_lock_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        lock: FileLock,
+    ) -> FsResult<Option<FileLock>> {
+        let fut = async {
+            match self.get_mount_checked(path, RpcCode::SetLock).await? {
+                None => self.cv.set_lock_by_id(path, inode_id, lock).await,
                 Some(_) => err_ext!(FsError::unsupported("set_lock")),
             }
         };
@@ -1382,6 +1439,19 @@ impl UnifiedFileSystem {
     /// the backing UFS object and there is nothing left to restore.
     pub async fn delete_async(&self, path: &Path, recursive: bool) -> FsResult<DeleteResult> {
         self.delete_mode(path, recursive, false, true).await
+    }
+
+    /// Stages the last link of an open Curvine file under its hidden deferred
+    /// path. Returns `None` when the path lives on a UFS mount (the caller
+    /// keeps the local deferred fallback) and the staging path otherwise.
+    pub async fn defer_delete(&self, path: &Path, inode_id: i64) -> FsResult<Option<String>> {
+        let fut = async {
+            match self.get_mount(path, RpcCode::Delete).await? {
+                None => self.cv.defer_delete(path, inode_id).await.map(Some),
+                Some(_) => Ok(None),
+            }
+        };
+        self.track("DeferDelete", path.path(), "", fut).await
     }
 
     async fn delete_mode(

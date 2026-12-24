@@ -421,6 +421,8 @@ impl FsClient {
             recursive,
             skip_trash: Some(skip_trash),
             async_delete: Some(async_delete),
+            defer_open_file: Some(false),
+            inode_id: None,
         };
 
         let rep: DeleteResponse = self.rpc(RpcCode::Delete, header).await?;
@@ -430,6 +432,28 @@ impl FsClient {
         res.trashed = trashed;
         res.purge_pending = purge_pending;
         Ok(res)
+    }
+
+    /// Moves the last link of an open file into the master's hidden deferred
+    /// area and returns the staging path, freeing the original name at once.
+    pub async fn defer_delete(&self, path: &Path, inode_id: i64) -> FsResult<String> {
+        let _mutation_guard = self.mutation_guard([path]);
+        let header = DeleteRequest {
+            path: path.encode(),
+            recursive: false,
+            skip_trash: Some(false),
+            async_delete: Some(false),
+            defer_open_file: Some(true),
+            inode_id: Some(inode_id),
+        };
+        let rep: DeleteResponse = self.rpc(RpcCode::Delete, header).await?;
+        match rep.deferred_path {
+            Some(deferred_path) if !deferred_path.is_empty() => Ok(deferred_path),
+            _ => err_box!(
+                "master did not return a deferred delete path for inode {}",
+                inode_id
+            ),
+        }
     }
 
     pub async fn list_trash_page(
@@ -1151,10 +1175,29 @@ impl FsClient {
     }
 
     pub async fn set_attr(&self, path: &Path, opts: SetAttrOpts) -> FsResult<FileStatus> {
+        self.set_attr0(path, None, opts).await
+    }
+
+    pub async fn set_attr_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        opts: SetAttrOpts,
+    ) -> FsResult<FileStatus> {
+        self.set_attr0(path, Some(inode_id), opts).await
+    }
+
+    async fn set_attr0(
+        &self,
+        path: &Path,
+        inode_id: Option<i64>,
+        opts: SetAttrOpts,
+    ) -> FsResult<FileStatus> {
         let _mutation_guard = self.mutation_guard([path]);
         let req = SetAttrRequest {
             path: path.encode(),
             opts: ProtoUtils::set_attr_opts_to_pb(opts),
+            inode_id,
         };
         let rep: SetAttrResponse = self.rpc(RpcCode::SetAttr, req).await?;
         Ok(ProtoUtils::file_status_from_pb(rep.status))
@@ -1293,15 +1336,52 @@ impl FsClient {
     }
 
     pub async fn get_lock(&self, path: &Path, lock: FileLock) -> FsResult<Option<FileLock>> {
+        self.get_lock0(path, None, lock).await
+    }
+
+    pub async fn get_lock_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        lock: FileLock,
+    ) -> FsResult<Option<FileLock>> {
+        self.get_lock0(path, Some(inode_id), lock).await
+    }
+
+    async fn get_lock0(
+        &self,
+        path: &Path,
+        inode_id: Option<i64>,
+        lock: FileLock,
+    ) -> FsResult<Option<FileLock>> {
         let req = GetLockRequest {
             path: path.encode(),
             lock: ProtoUtils::file_lock_to_pb(lock),
+            inode_id,
         };
         let rep: GetLockResponse = self.rpc(RpcCode::GetLock, req).await?;
         Ok(rep.conflict.map(ProtoUtils::file_lock_from_pb))
     }
 
     pub async fn set_lock(&self, path: &Path, lock: FileLock) -> FsResult<Option<FileLock>> {
+        self.set_lock0(path, None, lock).await
+    }
+
+    pub async fn set_lock_by_id(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        lock: FileLock,
+    ) -> FsResult<Option<FileLock>> {
+        self.set_lock0(path, Some(inode_id), lock).await
+    }
+
+    async fn set_lock0(
+        &self,
+        path: &Path,
+        inode_id: Option<i64>,
+        lock: FileLock,
+    ) -> FsResult<Option<FileLock>> {
         let _mutation_guard = self.mutation_guard([path]);
         // Stamp session ownership at the RPC boundary: FUSE and SDK callers do not
         // know whether a lease is confirmed, and the master needs the flag to
@@ -1316,6 +1396,7 @@ impl FsClient {
         let req = SetLockRequest {
             path: path.encode(),
             lock: ProtoUtils::file_lock_to_pb(lock),
+            inode_id,
         };
         let rep: SetLockResponse = self.rpc(RpcCode::SetLock, req).await?;
         Ok(rep.conflict.map(ProtoUtils::file_lock_from_pb))

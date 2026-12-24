@@ -192,6 +192,62 @@ impl FsDir {
         Ok(dst_path)
     }
 
+    /// Moves the last link of an open file into `/.Trash/.deferred/<inode_id>`
+    /// in one journaled rename. The original name becomes free immediately,
+    /// while the old inode stays addressable by inode id and hidden path until
+    /// the last handle releases it.
+    pub fn stage_deferred_delete(&mut self, inp: &InodePath, inode_id: i64) -> FsResult<String> {
+        if inode_id <= 0 {
+            return err_ext!(FsError::invalid_argument(format!(
+                "invalid deferred delete inode id: {}",
+                inode_id
+            )));
+        }
+        if inp.is_root() || trash::is_trash_path(inp.canonical_path()) {
+            return err_ext!(FsError::invalid_argument(format!(
+                "cannot defer delete inside the reserved namespace: {}",
+                inp.path()
+            )));
+        }
+        let inode = match inp.get_last_inode() {
+            Some(v) => v,
+            None => return err_ext!(FsError::file_not_found(inp.path())),
+        };
+        if inode.id() != inode_id {
+            return err_ext!(FsError::file_not_found(inp.path()).ctx(format!(
+                "expected inode_id={}, found {}",
+                inode_id,
+                inode.id()
+            )));
+        }
+        let file = inode.as_file_ref()?;
+        if file.nlink() != 1 {
+            return err_ext!(FsError::invalid_argument(format!(
+                "deferred delete requires a single-link file: {} (nlink={})",
+                inp.path(),
+                file.nlink()
+            )));
+        }
+
+        self.ensure_trash_root()?;
+        self.ensure_deferred_root()?;
+
+        let dst_path = trash::deferred_entry_path(inode_id);
+        let dst_inp = InodePath::resolve(self.root_ptr(), &dst_path, &self.store)?;
+        if dst_inp.get_last_inode().is_some() {
+            return err_ext!(FsError::file_exists(&dst_path));
+        }
+        let op_ms = LocalTime::mills() as i64;
+        self.rename_with_mtime(
+            inp,
+            &dst_inp,
+            RenameFlags::NO_REPLACE | RenameFlags::PURGE,
+            op_ms,
+        )?;
+        debug!("staged deferred delete {} as {}", inp.path(), dst_path);
+        Ok(dst_path)
+    }
+
     /// Claims a retention-expired trash entry for reclamation by moving it into
     /// `/.Trash/.pending/<name>` in one journaled rename.
     ///
@@ -236,6 +292,10 @@ impl FsDir {
 
     fn ensure_pending_root(&mut self) -> FsResult<()> {
         self.ensure_trash_dir(trash::TRASH_PENDING_ROOT)
+    }
+
+    fn ensure_deferred_root(&mut self) -> FsResult<()> {
+        self.ensure_trash_dir(trash::TRASH_DEFERRED_ROOT)
     }
 
     fn ensure_trash_dir(&mut self, path: &str) -> FsResult<()> {
@@ -288,7 +348,10 @@ impl FsDir {
     // so this order is also the listing order.
     fn trash_source_of(child: &InodeView) -> Option<TrashSource> {
         let name = child.name();
-        if name == trash::TRASH_PENDING_NAME || name == trash::TRASH_PURGING_NAME {
+        if name == trash::TRASH_PENDING_NAME
+            || name == trash::TRASH_PURGING_NAME
+            || name == trash::TRASH_DEFERRED_NAME
+        {
             return None;
         }
         if child.is_dir() && trash::is_checkpoint_name(name) {

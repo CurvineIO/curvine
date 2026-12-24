@@ -423,6 +423,7 @@ impl DirTree {
             inode.add_ref(1);
             inode.add_link(1);
             inode.mark_delete = false;
+            inode.deferred_delete_staged = false;
         }
 
         let parent_dir = self.get_dir_mut_check(rb.parent)?;
@@ -567,7 +568,14 @@ impl DirTree {
                 let inode = self.get_inode_mut_check(existing_ino, None)?;
                 let was_canonical = inode.parent == new_id && inode.name == new_name;
                 inode.sub_ref(1);
-                inode.sub_link(1);
+                if inode.status.is_dir {
+                    // POSIX: an open directory removed by rename-over reports
+                    // nlink 0, not 2 - 1 = 1 (generic/035).
+                    inode.status.nlink = 0;
+                    inode.mark_delete = true;
+                } else {
+                    inode.sub_link(1);
+                }
                 (inode.should_unref(), was_canonical)
             };
             if should_remove {
@@ -667,6 +675,13 @@ impl DirTree {
     }
 
     pub fn get_path(&self, ino: u64) -> FuseResult<Path> {
+        if let Some(inode) = self.get_inode(ino, None) {
+            if inode.is_deleted() && inode.deferred_delete_staged {
+                if let Some(path) = &inode.deferred_delete_path {
+                    return Ok(Path::from_str(path)?);
+                }
+            }
+        }
         self.get_path_common(ino, None)
     }
 
@@ -684,6 +699,7 @@ impl DirTree {
             inode.mark_delete = false;
             inode.deferred_delete_path = None;
             inode.deferred_delete_master_id = None;
+            inode.deferred_delete_staged = false;
             (inode.parent, inode.name.clone())
         };
         // A missing parent directory means there is no deleted_children entry
@@ -733,10 +749,29 @@ impl DirTree {
     pub fn set_deferred_delete_path(&mut self, ino: u64, path: String) {
         if let Some(inode) = self.inodes.get_mut(&ino) {
             inode.deferred_delete_path = Some(path);
+            inode.deferred_delete_staged = false;
             // The master file id captured when this inode was materialized
             // (before `status.id` was re-stamped with the FUSE ino).
             inode.deferred_delete_master_id = inode.master_id;
         }
+    }
+
+    /// Record the master-side hidden staging path for an open file whose last
+    /// link was moved out of the namespace.
+    pub fn set_deferred_delete_staged_path(&mut self, ino: u64, path: String, master_id: i64) {
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.deferred_delete_path = Some(path);
+            inode.deferred_delete_master_id = Some(master_id);
+            inode.master_id = Some(master_id);
+            inode.deferred_delete_staged = true;
+        }
+    }
+
+    /// Master file id of a deferred delete that was staged on the master.
+    pub fn deferred_delete_staged_master_id(&self, ino: u64) -> Option<i64> {
+        self.get_inode(ino, None)
+            .filter(|inode| inode.is_deleted() && inode.deferred_delete_staged)
+            .and_then(|inode| inode.deferred_delete_master_id)
     }
 
     /// The recorded unlink-time path of a pending deferred delete, if any.
@@ -1565,6 +1600,30 @@ mod test {
         assert!(t.get_inode(dst, None).is_none());
     }
 
+    #[test]
+    fn rename_over_directory_reports_nlink_zero_until_forget() {
+        let mut t = DirTree::default();
+        let mut src_st = dir_st("src", 0);
+        src_st.nlink = 2;
+        let src = t.lookup(FUSE_ROOT_ID, "src", src_st, true).unwrap().ino;
+        let mut dst_st = dir_st("dst", 0);
+        dst_st.nlink = 2;
+        let dst = t.lookup(FUSE_ROOT_ID, "dst", dst_st, true).unwrap().ino;
+
+        t.rename(FUSE_ROOT_ID, "src", FUSE_ROOT_ID, "dst").unwrap();
+
+        assert_eq!(t.get_ino(FUSE_ROOT_ID, Some("dst")), Some(src));
+        let victim = t.get_inode_check(dst, None).unwrap();
+        assert_eq!(
+            victim.nlink, 0,
+            "rename-over directory victim must report nlink 0"
+        );
+        assert!(victim.is_unlinked());
+
+        t.forget(dst, 1).unwrap();
+        assert!(t.get_inode(dst, None).is_none());
+    }
+
     /// Rename-over-target: target ref_ctr hits zero but n_lookup > 0 → inode kept until forget;
     /// matches deferred delete and kernel dentry lifetime.
     #[test]
@@ -1821,6 +1880,61 @@ mod test {
             tree.get_inode(ino, None::<&str>).is_none(),
             "completed deferred-delete state may be evicted after TTL expiry"
         );
+    }
+
+    /// A master-staged unlink keeps the inode reachable by its hidden path
+    /// after the original dentry and ancestor leave the dcache.
+    #[test]
+    fn staged_deferred_delete_keeps_hidden_path_after_ancestor_eviction() {
+        let mut tree = DirTree::default();
+        let dir = tree
+            .lookup(FUSE_ROOT_ID, "dir", dir_st("dir", 701), true)
+            .unwrap()
+            .ino;
+        let ino = tree.lookup(dir, "f", file_st("f", 702), true).unwrap().ino;
+        tree.forget(ino, 1).unwrap();
+
+        tree.unlink(dir, "f", true).unwrap();
+        tree.set_deferred_delete_staged_path(ino, "/.Trash/.deferred/702".to_owned(), 702);
+        assert_eq!(
+            tree.get_path(ino).unwrap().full_path(),
+            "/.Trash/.deferred/702"
+        );
+        assert_eq!(tree.deferred_delete_staged_master_id(ino), Some(702));
+        assert_eq!(tree.master_id(ino), Some(702));
+
+        tree.forget(dir, 1).unwrap();
+        tree.get_inode_mut(dir, None).unwrap().last_access = 0;
+        evict_all(&mut tree, |_| false);
+        assert!(tree.get_inode(dir, None::<&str>).is_none());
+        assert_eq!(
+            tree.get_path(ino).unwrap().full_path(),
+            "/.Trash/.deferred/702"
+        );
+
+        tree.clear_mark_delete(ino).unwrap();
+        assert_eq!(tree.deferred_delete_staged_master_id(ino), None);
+        assert_eq!(tree.deferred_delete_path(ino), None);
+        assert_eq!(tree.deferred_delete_master_id(ino), None);
+    }
+
+    #[test]
+    fn non_staged_deferred_path_does_not_override_evicted_path() {
+        let mut tree = DirTree::default();
+        let dir = tree
+            .lookup(FUSE_ROOT_ID, "dir", dir_st("dir", 711), true)
+            .unwrap()
+            .ino;
+        let ino = tree.lookup(dir, "f", file_st("f", 712), true).unwrap().ino;
+        tree.forget(ino, 1).unwrap();
+        tree.unlink(dir, "f", true).unwrap();
+        tree.set_deferred_delete_path(ino, "/dir/f".to_owned());
+
+        tree.forget(dir, 1).unwrap();
+        tree.get_inode_mut(dir, None).unwrap().last_access = 0;
+        evict_all(&mut tree, |_| false);
+        assert!(tree.get_path(ino).is_err());
+        assert_eq!(tree.deferred_delete_path(ino).as_deref(), Some("/dir/f"));
     }
 
     /// Regression: unstable backend ids must not allocate fresh ids repeatedly.

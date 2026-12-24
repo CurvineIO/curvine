@@ -664,6 +664,67 @@ impl MasterFilesystem {
         Ok(Some(delete_res))
     }
 
+    /// Moves the last link of an open file into the hidden deferred-delete
+    /// area while the serving write lock is held. Returns `None` when this
+    /// node lost serving readiness before the mutation.
+    pub fn defer_delete_if_active(&self, path: &str, inode_id: i64) -> FsResult<Option<String>> {
+        if inode_id <= 0 {
+            return err_ext!(FsError::invalid_argument(format!(
+                "invalid deferred delete inode id: {}",
+                inode_id
+            )));
+        }
+        let parsed = curvine_fs_api::Path::from_str(path)?;
+        if self.mount_table.covering_mount(&parsed)?.is_some() {
+            return err_ext!(FsError::unsupported("deferred delete through a mount"));
+        }
+        let mut fs_dir = self.fs_dir.write();
+        if !self.master_monitor.is_serving() {
+            return Ok(None);
+        }
+        self.check_mount_write(path)?;
+        self.reject_bind_root_mutation(path)?;
+        let dst_path = trash::deferred_entry_path(inode_id);
+        let inp = match self.resolve_path(&fs_dir, path) {
+            Ok(inp) => inp,
+            Err(FsError::FileNotFound(_)) => {
+                if self.deferred_entry_matches(&fs_dir, &dst_path, inode_id)? {
+                    return Ok(Some(dst_path));
+                }
+                return err_ext!(FsError::file_not_found(path));
+            }
+            Err(e) => return Err(e),
+        };
+        if inp.is_empty() || inp.get_last_inode().is_none() {
+            if self.deferred_entry_matches(&fs_dir, &dst_path, inode_id)? {
+                return Ok(Some(dst_path));
+            }
+            return err_ext!(FsError::file_not_found(path));
+        }
+        self.reject_bind_source_mutation(inp.canonical_path())?;
+        if inp.is_root() || trash::is_trash_path(inp.canonical_path()) {
+            return err_ext!(FsError::invalid_argument(format!(
+                "cannot defer delete inside the reserved namespace: {}",
+                inp.path()
+            )));
+        }
+        let dst = fs_dir.stage_deferred_delete(&inp, inode_id)?;
+        Ok(Some(dst))
+    }
+
+    fn deferred_entry_matches(
+        &self,
+        fs_dir: &FsDir,
+        dst_path: &str,
+        inode_id: i64,
+    ) -> FsResult<bool> {
+        let dst_inp = InodePath::resolve(fs_dir.root_ptr(), dst_path, &fs_dir.store)?;
+        Ok(matches!(
+            dst_inp.get_last_inode(),
+            Some(inode) if inode.id() == inode_id && inode.is_file()
+        ))
+    }
+
     /// Returns the delete result and, when the subtree was staged for a bounded
     /// purge, the `/.Trash/.purging` path the caller must purge after releasing
     /// the namespace lock.
@@ -681,9 +742,14 @@ impl MasterFilesystem {
 
         // Removing the root would orphan every trashed entry. Entries below it
         // stay permanently deletable so the recycle bin can be emptied.
-        if inp.path() == trash::TRASH_ROOT {
+        if inp.path() == trash::TRASH_ROOT || inp.path() == trash::TRASH_DEFERRED_ROOT {
             return err_ext!(FsError::invalid_argument(
                 "the recycle bin root cannot be deleted"
+            ));
+        }
+        if trash::is_deferred_path(inp.path()) && !trash::is_deferred_entry_path(inp.path()) {
+            return err_ext!(FsError::invalid_argument(
+                "only direct deferred-delete entries can be removed"
             ));
         }
 
@@ -1912,7 +1978,9 @@ impl MasterFilesystem {
     fn hide_pending(dir_path: &str, mut statuses: Vec<FileStatus>) -> Vec<FileStatus> {
         if dir_path == trash::TRASH_ROOT {
             statuses.retain(|status| {
-                status.name != trash::TRASH_PENDING_NAME && status.name != trash::TRASH_PURGING_NAME
+                status.name != trash::TRASH_PENDING_NAME
+                    && status.name != trash::TRASH_PURGING_NAME
+                    && status.name != trash::TRASH_DEFERRED_NAME
             });
         }
         statuses
@@ -4537,11 +4605,36 @@ impl MasterFilesystem {
     }
 
     pub fn set_attr<T: AsRef<str>>(&self, path: T, opts: SetAttrOpts) -> FsResult<FileStatus> {
-        self.check_mount_write(path.as_ref())?;
+        self.set_attr_by_id(path, None, opts)
+    }
+
+    pub fn set_attr_by_id<T: AsRef<str>>(
+        &self,
+        path: T,
+        inode_id: Option<i64>,
+        opts: SetAttrOpts,
+    ) -> FsResult<FileStatus> {
+        let path = path.as_ref();
+        self.check_mount_write(path)?;
         let mut fs_dir = self.fs_dir.write();
-        self.check_mount_write(path.as_ref())?;
-        let inp = self.resolve_path(&fs_dir, path.as_ref())?;
-        Self::check_not_reserved_path(inp.path())?;
+        self.check_mount_write(path)?;
+        let inp = match inode_id {
+            Some(v) if v > 0 => {
+                let inode = self.resolve_file_inode_at(&fs_dir, path, Some(v))?;
+                let live_path = fs_dir.get_inode_path(inode.id())?;
+                if !(trash::is_deferred_entry_path(&live_path)
+                    && live_path == trash::deferred_entry_path(inode.id()))
+                {
+                    Self::check_not_reserved_path(&live_path)?;
+                }
+                InodePath::resolve(fs_dir.root_ptr(), &live_path, &fs_dir.store)?
+            }
+            _ => {
+                let inp = self.resolve_path(&fs_dir, path)?;
+                Self::check_not_reserved_path(inp.path())?;
+                inp
+            }
+        };
         Self::check_not_internal_x_attr(&opts)?;
         let status = fs_dir.set_attr(inp, opts)?;
         let completion = if self.conf.read_cache_reservation_enabled {
@@ -4650,7 +4743,10 @@ impl MasterFilesystem {
 
         let path = path.as_ref();
         self.check_mount_write(path)?;
-        Self::check_not_reserved_path(path)?;
+        let by_id_deferred = inode_id.is_some_and(|v| v > 0) && trash::is_deferred_entry_path(path);
+        if !by_id_deferred {
+            Self::check_not_reserved_path(path)?;
+        }
         // This snapshot only rejects individually impossible requests; it is not a
         // reservation, so concurrent fallocates may observe the same capacity.
         // Worker-side block allocation remains the hard enforcement point.
@@ -4668,7 +4764,11 @@ impl MasterFilesystem {
                 // A by-id request may carry a stale path, so also check where
                 // the inode actually lives.
                 let live_path = fs_dir.get_inode_path(inode.id())?;
-                Self::check_not_reserved_path(&live_path)?;
+                if !(trash::is_deferred_entry_path(&live_path)
+                    && live_path == trash::deferred_entry_path(inode.id()))
+                {
+                    Self::check_not_reserved_path(&live_path)?;
+                }
             }
             let file = inode.as_file_ref()?;
             Self::validate_alloc_capacity(file.len, file.replicas, &opts, available)?;
@@ -4768,25 +4868,48 @@ impl MasterFilesystem {
     }
 
     pub fn get_lock<T: AsRef<str>>(&self, path: T, lock: FileLock) -> FsResult<Option<FileLock>> {
-        let path = path.as_ref();
+        self.get_lock_by_id(path, None, lock)
+    }
 
+    pub fn get_lock_by_id<T: AsRef<str>>(
+        &self,
+        path: T,
+        inode_id: Option<i64>,
+        lock: FileLock,
+    ) -> FsResult<Option<FileLock>> {
+        let path = path.as_ref();
         let validity = self.lock_validity();
         let fs_dir = self.fs_dir.read();
-        let inp = self.resolve_path(&fs_dir, path)?;
-
-        fs_dir.get_lock(inp, &lock, &validity)
+        if inode_id.is_none_or(|id| id <= 0) {
+            let inp = self.resolve_path(&fs_dir, path)?;
+            return fs_dir.get_lock(inp, &lock, &validity);
+        }
+        let inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
+        fs_dir.get_lock_inode(inode.id(), &lock, &validity)
     }
 
     pub fn set_lock<T: AsRef<str>>(&self, path: T, lock: FileLock) -> FsResult<Option<FileLock>> {
+        self.set_lock_by_id(path, None, lock)
+    }
+
+    pub fn set_lock_by_id<T: AsRef<str>>(
+        &self,
+        path: T,
+        inode_id: Option<i64>,
+        lock: FileLock,
+    ) -> FsResult<Option<FileLock>> {
         let path = path.as_ref();
         self.check_mount_write(path)?;
 
         let validity = self.lock_validity();
         let fs_dir = self.fs_dir.write();
         self.check_mount_write(path)?;
-        let inp = self.resolve_path(&fs_dir, path)?;
-
-        fs_dir.set_lock(inp, lock, &validity)
+        if inode_id.is_none_or(|id| id <= 0) {
+            let inp = self.resolve_path(&fs_dir, path)?;
+            return fs_dir.set_lock(inp, lock, &validity);
+        }
+        let inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
+        fs_dir.set_lock_inode(inode.id(), lock, &validity)
     }
 
     /// Point-in-time view of the client sessions for the status surface (#1885).
@@ -9901,6 +10024,151 @@ mod tests {
     }
 
     #[test]
+    fn deferred_delete_stages_open_file_and_frees_original_name() {
+        let fs = test_fs_with_trash("deferred-stage");
+        fs.master_monitor.set_role_for_test(RoleState::Leader);
+        let created = fs.create("/data.log", true).unwrap();
+        let inode_id = created.id;
+        assert!(inode_id > 0);
+
+        let hidden = fs
+            .defer_delete_if_active("/data.log", inode_id)
+            .unwrap()
+            .expect("serving master must stage the deferred delete");
+        assert_eq!(hidden, trash::deferred_entry_path(inode_id));
+        assert!(!fs.exists("/data.log").unwrap());
+
+        // Retrying after a lost response resolves the staged entry by id.
+        assert_eq!(
+            fs.defer_delete_if_active("/data.log", inode_id).unwrap(),
+            Some(hidden.clone())
+        );
+
+        // Recreating the original name must produce a distinct inode.
+        let recreated = fs.create("/data.log", true).unwrap();
+        assert_ne!(recreated.id, inode_id);
+        let staged = fs.file_status_by_id("/data.log", Some(inode_id)).unwrap();
+        assert_eq!(staged.id, inode_id);
+
+        // Operations through the old open handle still work by inode id while
+        // the original path already names the new file.
+        let updated = fs
+            .set_attr_by_id(
+                "/data.log",
+                Some(inode_id),
+                SetAttrOptsBuilder::new().mode(0o600).build(),
+            )
+            .unwrap();
+        assert_eq!(updated.id, inode_id);
+        let blocks = fs
+            .resize_by_id("/data.log", Some(inode_id), FileAllocOpts::with_truncate(0))
+            .unwrap();
+        assert_eq!(blocks.status.id, inode_id);
+        assert_eq!(blocks.status.len, 0);
+
+        // Open-handle locks also target the staged inode by id while the
+        // original path already points at the recreated file.
+        assert!(fs
+            .set_lock_by_id("/data.log", Some(inode_id), lock_for("old-handle", 1, true))
+            .unwrap()
+            .is_none());
+        let lock_conflict = fs
+            .get_lock_by_id(
+                "/stale/hardlink-name",
+                Some(inode_id),
+                lock_for("other-handle", 2, true),
+            )
+            .unwrap()
+            .expect("the staged inode lock must be visible by id");
+        assert_eq!(lock_conflict.client_id, "old-handle");
+
+        // Path-only mutation of the reserved staging path is still rejected.
+        for err in [
+            fs.set_attr(&hidden, SetAttrOptsBuilder::new().mode(0o600).build())
+                .unwrap_err(),
+            fs.resize(&hidden, FileAllocOpts::with_truncate(0))
+                .unwrap_err(),
+        ] {
+            assert!(matches!(err, FsError::InvalidArgument(_)), "got {:?}", err);
+        }
+
+        // Deferred entries stay hidden from trash listings and are not swept
+        // by empty_trash or retention scans.
+        assert!(fs.list_trash().unwrap().is_empty());
+        let trash_children: Vec<String> = fs
+            .list_status(trash::TRASH_ROOT)
+            .unwrap()
+            .into_iter()
+            .map(|status| status.name)
+            .collect();
+        assert!(
+            trash_children.is_empty(),
+            "staging roots stay hidden: {trash_children:?}"
+        );
+        fs.empty_trash().unwrap();
+        fs.file_status_by_id("/data.log", Some(inode_id)).unwrap();
+
+        // The owner release removes the hidden entry directly.
+        fs.delete(&hidden, false).unwrap();
+        let err = fs
+            .file_status_by_id("/data.log", Some(inode_id))
+            .unwrap_err();
+        assert!(matches!(err, FsError::FileNotFound(_)), "got {:?}", err);
+    }
+
+    #[test]
+    fn deferred_delete_rejects_invalid_targets_and_protects_namespace() {
+        let fs = test_fs_with_trash("deferred-guards");
+        fs.master_monitor.set_role_for_test(RoleState::Leader);
+        fs.create("/data.log", true).unwrap();
+        let inode_id = fs.file_status("/data.log").unwrap().id;
+
+        // Wrong id leaves the original entry untouched.
+        let err = fs
+            .defer_delete_if_active("/data.log", inode_id + 1)
+            .unwrap_err();
+        assert!(matches!(err, FsError::FileNotFound(_)), "got {:?}", err);
+        assert!(fs.exists("/data.log").unwrap());
+
+        // Only the last link can be staged.
+        fs.link("/data.log", "/other.log").unwrap();
+        let err = fs
+            .defer_delete_if_active("/data.log", inode_id)
+            .unwrap_err();
+        assert!(matches!(err, FsError::InvalidArgument(_)), "got {:?}", err);
+        assert!(fs.exists("/data.log").unwrap());
+
+        // The staging root and non-direct descendants cannot be deleted.
+        for path in [trash::TRASH_DEFERRED_ROOT, "/.Trash/.deferred/1/child"] {
+            let err = fs.delete(path, true).unwrap_err();
+            assert!(matches!(err, FsError::InvalidArgument(_)), "got {:?}", err);
+        }
+
+        // A staged file itself cannot be staged again.
+        let fs = test_fs_with_trash("deferred-guards-stage");
+        fs.master_monitor.set_role_for_test(RoleState::Leader);
+        let created = fs.create("/once.log", true).unwrap();
+        let hidden = fs
+            .defer_delete_if_active("/once.log", created.id)
+            .unwrap()
+            .unwrap();
+        let err = fs.defer_delete_if_active(&hidden, created.id).unwrap_err();
+        assert!(matches!(err, FsError::InvalidArgument(_)), "got {:?}", err);
+    }
+
+    #[test]
+    fn deferred_delete_requires_serving_leader() {
+        let fs = test_fs_with_trash("deferred-not-serving");
+        let created = fs.create("/data.log", true).unwrap();
+        fs.master_monitor.set_role_for_test(RoleState::Follower);
+        assert_eq!(
+            fs.defer_delete_if_active("/data.log", created.id).unwrap(),
+            None
+        );
+        assert!(fs.exists("/data.log").unwrap());
+    }
+
+    #[test]
     fn trash_entries_remain_permanently_deletable() {
         let fs = test_fs("reserved-delete-entry");
         let (path, _) = seed_trash_entry(&fs, "entry.log");
@@ -11077,6 +11345,57 @@ mod tests {
             end: 100,
             session_owned,
         }
+    }
+
+    #[test]
+    fn lock_by_id_resolves_a_deleted_hardlink_path_to_its_inode() {
+        let fs = lock_test_fs("lock-by-id-stale-hardlink", true);
+        let created = fs.create("/tmp-hardlink.log", true).unwrap();
+        let inode_id = created.id;
+        fs.link("/tmp-hardlink.log", "/kept-link.log").unwrap();
+        fs.delete("/tmp-hardlink.log", false).unwrap();
+        assert!(!fs.exists("/tmp-hardlink.log").unwrap());
+        assert_eq!(
+            fs.file_status("/kept-link.log").unwrap().id,
+            inode_id,
+            "the surviving hardlink must keep the inode"
+        );
+
+        assert!(fs
+            .set_lock_by_id(
+                "/tmp-hardlink.log",
+                Some(inode_id),
+                lock_for("owner-client", 1, true),
+            )
+            .unwrap()
+            .is_none());
+        let conflict = fs
+            .get_lock_by_id(
+                "/tmp-hardlink.log",
+                Some(inode_id),
+                lock_for("other-client", 2, true),
+            )
+            .unwrap()
+            .expect("getlock by inode id must see the lock on the stale path");
+        assert_eq!(conflict.client_id, "owner-client");
+
+        for err in [
+            fs.set_lock("/tmp-hardlink.log", lock_for("other-client", 2, true))
+                .unwrap_err(),
+            fs.get_lock("/tmp-hardlink.log", lock_for("other-client", 2, true))
+                .unwrap_err(),
+        ] {
+            assert!(matches!(err, FsError::FileNotFound(_)), "got {:?}", err);
+        }
+
+        let err = fs
+            .set_lock_by_id(
+                "/kept-link.log",
+                Some(inode_id + 100_000),
+                lock_for("other-client", 2, true),
+            )
+            .unwrap_err();
+        assert!(matches!(err, FsError::FileNotFound(_)), "got {:?}", err);
     }
 
     #[test]

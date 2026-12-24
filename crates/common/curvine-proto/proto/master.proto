@@ -109,6 +109,12 @@ message DeleteRequest {
     // the background instead of walking the subtree before replying. Combined
     // with skip_trash the request stays permanent and synchronous.
     optional bool async_delete = 4 [default = false];
+    // Move the last link of an open file to the hidden deferred-delete area
+    // instead of removing it, so the original name can be reused immediately
+    // while open handles keep operating on the old inode.
+    optional bool defer_open_file = 5 [default = false];
+    // Inode of the file being deferred; required when defer_open_file is set.
+    optional int64 inode_id = 6 [default = 0];
 }
 
 message DeleteResponse {
@@ -120,6 +126,8 @@ message DeleteResponse {
     // counts are zero for an async delete, and cover only what was already
     // reclaimed when a staged recursive delete stopped early.
     optional bool purge_pending = 3 [default = false];
+    // Hidden staging path of a deferred open-file delete.
+    optional string deferred_path = 4;
 }
 
 message FreeRequest {
@@ -396,6 +404,7 @@ message SetAttrOptsProto {
 message SetAttrRequest {
     required string path = 1;
     required SetAttrOptsProto opts = 2;
+    optional int64 inode_id = 3;
 }
 
 message SetAttrResponse {
@@ -489,6 +498,7 @@ message AssignWorkerResponse {
 message GetLockRequest {
     required string path = 1;
     required FileLockProto lock = 2;
+    optional int64 inode_id = 3;
 }
 
 // GetLock response
@@ -500,6 +510,7 @@ message GetLockResponse {
 message SetLockRequest {
     required string path = 1;
     required FileLockProto lock = 2;
+    optional int64 inode_id = 3;
 }
 
 // SetLock response
