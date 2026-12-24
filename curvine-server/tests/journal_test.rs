@@ -25,7 +25,7 @@ use curvine_raft::raft::storage::{AppStorage, ApplyMsg};
 use curvine_raft::raft::{NodeId, RaftPeer, RoleState};
 use curvine_runtime::common::{FileUtils, Logger, TimeSpent, Utils};
 use curvine_runtime::runtime::{AsyncRuntime, RpcRuntime};
-use curvine_server::master::fs::MasterFilesystem;
+use curvine_server::master::fs::{CompleteFileOptions, MasterFilesystem};
 use curvine_server::master::journal::{
     CompleteFileEntry, JournalBatch, JournalEntry, JournalLoader, JournalSystem,
     ReleaseWriterEntry, UfsLoader,
@@ -491,6 +491,93 @@ fn promoted_follower_does_not_reissue_a_block_id_replayed_after_a_snapshot() -> 
     let follower_next = next(&follower)?;
     assert_ne!(follower_next, first.id);
     assert_ne!(follower_next, second.id);
+    assert_eq!(
+        follower_next,
+        next(&leader)?,
+        "the follower allocates the block the leader would have"
+    );
+    Ok(())
+}
+
+// A released block leaves the list but not the allocator. The follower takes
+// `next_seq` from the CompleteFile that released the pre-allocated first
+// block, and the later AddBlock must raise it past the block it adds (#1716).
+#[test]
+fn promoted_follower_does_not_reissue_a_block_id_after_a_released_block() -> CommonResult<()> {
+    let _serial = serialize_metrics_sensitive_test();
+    Master::init_test_metrics();
+
+    let worker = WorkerInfo::default();
+    let address = ClientAddress::default();
+    let path = "/released/open.log";
+    let commit = |block: &ExtendedBlock, len: i64| CommitBlock {
+        block_id: block.id,
+        block_len: len,
+        locations: vec![BlockLocation::with_id(worker.worker_id())],
+    };
+
+    let mut leader_conf = ClusterConf {
+        testing: true,
+        ..Default::default()
+    };
+    leader_conf.change_test_meta_dir(format!("block-seq-rel-leader-{}", Utils::rand_str(6)));
+    let leader_js = JournalSystem::from_conf(&leader_conf)?;
+    let leader = MasterFilesystem::with_js(&leader_conf, &leader_js);
+    leader.master_monitor.set_role_for_test(RoleState::Leader);
+    leader.add_test_worker(worker.clone());
+
+    // Pre-allocate the first block, release it unwritten with a flush that
+    // keeps the file open, then allocate the block the writer really uses.
+    let status = leader.create(path, true)?;
+    let released = leader
+        .alloc_first_block(path, status.id, address.clone())
+        .expect("empty file gets a first block")
+        .block;
+    leader.complete_file_with_opts(
+        path,
+        Some(status.id),
+        0,
+        vec![],
+        "",
+        CompleteFileOptions {
+            only_flush: true,
+            release_block_id: Some(released.id),
+            ..Default::default()
+        },
+        None,
+    )?;
+    assert!(leader.get_block_locations(path)?.block_locs.is_empty());
+    let current = leader
+        .add_block(path, None, address.clone(), vec![], vec![], 0, None)?
+        .block;
+    assert_ne!(current.id, released.id);
+    let entries = leader_js.fs().fs_dir.read().take_entries();
+
+    let mut follower_conf = leader_conf.clone();
+    follower_conf.change_test_meta_dir(format!("block-seq-rel-follower-{}", Utils::rand_str(6)));
+    let follower_js = JournalSystem::from_conf(&follower_conf)?;
+    let follower = MasterFilesystem::with_js(&follower_conf, &follower_js);
+    follower.add_test_worker(worker.clone());
+    replay_entries(&follower_js.journal_loader(), entries)?;
+
+    follower.master_monitor.set_role_for_test(RoleState::Leader);
+    follower.master_monitor.set_term_for_test(1);
+    assert!(follower.master_monitor.is_serving());
+    let next = |fs: &MasterFilesystem| {
+        fs.add_block(
+            path,
+            None,
+            address.clone(),
+            vec![commit(&current, 10)],
+            vec![],
+            10,
+            Some(current.clone()),
+        )
+        .map(|located| located.block.id)
+    };
+    let follower_next = next(&follower)?;
+    assert_ne!(follower_next, released.id);
+    assert_ne!(follower_next, current.id);
     assert_eq!(
         follower_next,
         next(&leader)?,
