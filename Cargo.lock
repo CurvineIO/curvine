@@ -2501,6 +2501,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "curvine-libfabric"
+version = "0.6.1-alpha"
+dependencies = [
+ "cc",
+ "curvine-rdma",
+ "pkg-config",
+ "tokio",
+]
+
+[[package]]
 name = "curvine-libsdk"
 version = "0.6.1-alpha"
 dependencies = [
