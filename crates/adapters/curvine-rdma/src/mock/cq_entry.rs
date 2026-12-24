@@ -17,4 +17,5 @@ use crate::Completion;
 pub(super) struct CqEntry {
     pub(super) completion: Completion,
     pub(super) frees_tx: bool,
+    pub(super) frees_rx: bool,
 }

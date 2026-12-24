@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::{RdmaError, RdmaResult};
-use std::alloc::{alloc, dealloc, Layout};
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ptr::NonNull;
 
 /// A page-aligned heap buffer.
@@ -49,8 +49,8 @@ impl AlignedBuffer {
             .map_err(|e| RdmaError::InvalidConfig(format!("invalid buffer layout: {e}")))?;
 
         // SAFETY: `layout` has a non-zero size (checked above), as required by
-        // `std::alloc::alloc`. A null result is handled as an error.
-        let raw = unsafe { alloc(layout) };
+        // `std::alloc::alloc_zeroed`. A null result is handled as an error.
+        let raw = unsafe { alloc_zeroed(layout) };
         let ptr = NonNull::new(raw).ok_or_else(|| {
             RdmaError::Memory(format!("failed to allocate {len} bytes (align {align})"))
         })?;
@@ -87,5 +87,17 @@ impl Drop for AlignedBuffer {
             .expect("aligned buffer layout must stay valid for deallocation");
         // SAFETY: `ptr` was allocated with the same layout and is freed once.
         unsafe { dealloc(self.ptr.as_ptr(), layout) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AlignedBuffer;
+
+    #[test]
+    fn new_buffer_is_zero_initialized() {
+        let buffer = AlignedBuffer::new(4096).unwrap();
+        assert!(!buffer.is_empty());
+        assert!(buffer.as_slice().iter().all(|&byte| byte == 0));
     }
 }

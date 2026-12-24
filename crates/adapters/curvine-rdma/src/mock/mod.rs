@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod cq_entry;
+mod ep_state;
 mod mock_domain;
 mod mock_endpoint;
 mod mock_ep;

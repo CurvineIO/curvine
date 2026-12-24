@@ -11,6 +11,4 @@ description = "Curvine RDMA transport abstraction layer (provider-agnostic)."
 curvine-error = { workspace = true }
 curvine-io = { workspace = true }
 thiserror = { workspace = true }
-
-[dev-dependencies]
 tokio = { workspace = true }

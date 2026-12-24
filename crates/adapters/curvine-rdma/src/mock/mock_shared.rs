@@ -16,8 +16,19 @@ use super::mock_ep::MockEp;
 use super::region_backing::RegionBacking;
 use crate::{RdmaError, RdmaResult};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+static NEXT_EP: AtomicU32 = AtomicU32::new(1);
+static NEXT_REGION: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_ep_id() -> u32 {
+    NEXT_EP.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(super) fn next_region_id() -> u64 {
+    NEXT_REGION.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -27,8 +38,7 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(super) struct MockShared {
     pub(super) eps: Mutex<HashMap<u32, Arc<MockEp>>>,
     pub(super) regions: Mutex<HashMap<u64, Arc<RegionBacking>>>,
-    pub(super) next_ep: AtomicU32,
-    pub(super) next_region: AtomicU64,
+    pub(super) conn: Mutex<()>,
 }
 
 impl MockShared {

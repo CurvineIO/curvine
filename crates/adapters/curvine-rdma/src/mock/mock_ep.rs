@@ -12,15 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::cq_entry::CqEntry;
-use super::pending_recv::PendingRecv;
-use std::collections::VecDeque;
+use super::ep_state::EpState;
 use std::sync::Mutex;
+use tokio::sync::Notify;
 
 pub(super) struct MockEp {
     pub(super) id: u32,
-    pub(super) pending_recv: Mutex<VecDeque<PendingRecv>>,
-    pub(super) cq: Mutex<VecDeque<CqEntry>>,
-    pub(super) pending_conn: Mutex<VecDeque<u32>>,
-    pub(super) remote: Mutex<Option<u32>>,
+    pub(super) state: Mutex<EpState>,
+    pub(super) accept_notify: Notify,
 }

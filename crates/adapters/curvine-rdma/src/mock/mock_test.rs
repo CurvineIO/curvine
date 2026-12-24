@@ -33,7 +33,7 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 fn register(domain: &MockDomain, buffer: &mut [u8], access: Access) -> MemoryRegion {
-    // SAFETY: the buffer outlives its registration within each test.
+    // SAFETY: tests keep the buffer alive and unaliased until they deregister the region.
     unsafe { domain.register(buffer, access) }.unwrap()
 }
 
@@ -54,9 +54,9 @@ fn endpoints_connect_and_exchange_messages() {
     let pool = HeapBufferPool::new(64);
     let mut server_buf = pool.acquire().unwrap();
     let mut client_buf = pool.acquire().unwrap();
+    client_buf.as_mut_slice()[..10].copy_from_slice(b"hello rdma");
     let server_region = register(&domain, server_buf.as_mut_slice(), Access::data_plane());
     let client_region = register(&domain, client_buf.as_mut_slice(), Access::data_plane());
-    client_buf.as_mut_slice()[..10].copy_from_slice(b"hello rdma");
 
     runtime().block_on(async {
         let mut server = domain.create_endpoint(8, 8).unwrap();
@@ -76,7 +76,6 @@ fn endpoints_connect_and_exchange_messages() {
         assert_eq!(server.poll_completions(&mut completions).unwrap(), 1);
         assert_eq!(completions[0].ctx, 7);
         assert_eq!(completions[0].transferred(), Some(10));
-        assert_eq!(&server_buf.as_slice()[..10], b"hello rdma");
 
         let mut completions = Vec::new();
         assert_eq!(client.poll_completions(&mut completions).unwrap(), 1);
@@ -87,6 +86,7 @@ fn endpoints_connect_and_exchange_messages() {
 
     domain.deregister(&server_region).unwrap();
     domain.deregister(&client_region).unwrap();
+    assert_eq!(&server_buf.as_slice()[..10], b"hello rdma");
 }
 
 #[test]
@@ -94,30 +94,38 @@ fn one_sided_write_and_read_round_trip() {
     let domain = MockDomain::new();
     let pool = HeapBufferPool::new(64);
     let mut src = pool.acquire().unwrap();
-    let mut dst = pool.acquire().unwrap();
+    let mut write_dst = pool.acquire().unwrap();
+    let mut read_src = pool.acquire().unwrap();
+    let mut read_dst = pool.acquire().unwrap();
     src.as_mut_slice()[..5].copy_from_slice(b"curv!");
+    read_src.as_mut_slice()[..5].copy_from_slice(b"fare!");
     let src_region = register(&domain, src.as_mut_slice(), Access::data_plane());
-    let dst_region = register(&domain, dst.as_mut_slice(), Access::data_plane());
-    let mut ep = domain.create_endpoint(8, 8).unwrap();
+    let write_dst_region = register(&domain, write_dst.as_mut_slice(), Access::data_plane());
+    let read_src_region = register(&domain, read_src.as_mut_slice(), Access::data_plane());
+    let read_dst_region = register(&domain, read_dst.as_mut_slice(), Access::data_plane());
+    let (mut server, mut ep) = connect_pair(&domain);
 
     let src_slice = RegisteredSlice::new(&src_region, 0, 5).unwrap();
-    let dst_remote = RemoteRegion::from_local(&dst_region, 0, 5).unwrap();
+    let dst_remote = RemoteRegion::from_local(&write_dst_region, 0, 5).unwrap();
     ep.post_write(src_slice, dst_remote, 1).unwrap();
-    assert_eq!(&dst.as_slice()[..5], b"curv!");
 
-    src.as_mut_slice()[..5].copy_from_slice(b"fare!");
-    let src_remote = RemoteRegion::from_local(&src_region, 0, 5).unwrap();
-    let dst_slice = RegisteredSlice::new(&dst_region, 0, 5).unwrap();
+    let src_remote = RemoteRegion::from_local(&read_src_region, 0, 5).unwrap();
+    let dst_slice = RegisteredSlice::new(&read_dst_region, 0, 5).unwrap();
     ep.post_read(dst_slice, src_remote, 2).unwrap();
-    assert_eq!(&dst.as_slice()[..5], b"fare!");
 
     let mut completions = Vec::new();
     ep.poll_completions(&mut completions).unwrap();
     assert_eq!(completions.len(), 2);
     assert!(completions.iter().all(Completion::is_ok));
 
+    server.shutdown().unwrap();
+    ep.shutdown().unwrap();
     domain.deregister(&src_region).unwrap();
-    domain.deregister(&dst_region).unwrap();
+    domain.deregister(&write_dst_region).unwrap();
+    domain.deregister(&read_src_region).unwrap();
+    domain.deregister(&read_dst_region).unwrap();
+    assert_eq!(&write_dst.as_slice()[..5], b"curv!");
+    assert_eq!(&read_dst.as_slice()[..5], b"fare!");
 }
 
 #[test]
@@ -125,13 +133,18 @@ fn inject_write_is_bounded() {
     let domain = MockDomain::new();
     let mut buf = AlignedBuffer::new(16).unwrap();
     let region = register(&domain, buf.as_mut_slice(), Access::data_plane());
-    let mut ep = domain.create_endpoint(8, 8).unwrap();
+    let (mut server, mut ep) = connect_pair(&domain);
     let remote = RemoteRegion::from_local(&region, 0, 16).unwrap();
 
     ep.post_inject_write(b"1234567", remote).unwrap();
-    assert_eq!(&buf.as_slice()[..7], b"1234567");
-    assert!(ep.post_inject_write(b"0123456789", remote).is_err());
+    assert!(matches!(
+        ep.post_inject_write(b"0123456789", remote),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    server.shutdown().unwrap();
+    ep.shutdown().unwrap();
     domain.deregister(&region).unwrap();
+    assert_eq!(&buf.as_slice()[..7], b"1234567");
 }
 
 #[test]
@@ -157,6 +170,7 @@ fn rx_queue_is_bounded() {
     ep.post_recv(slice, 1).unwrap();
     assert_eq!(ep.rx_size_left(), 0);
     assert!(matches!(ep.post_recv(slice, 2), Err(RdmaError::QueueFull)));
+    ep.shutdown().unwrap();
     domain.deregister(&region).unwrap();
 }
 
@@ -167,7 +181,14 @@ fn tx_queue_is_bounded() {
     let mut b = AlignedBuffer::new(16).unwrap();
     let ra = register(&domain, a.as_mut_slice(), Access::data_plane());
     let rb = register(&domain, b.as_mut_slice(), Access::data_plane());
-    let mut ep = domain.create_endpoint(1, 8).unwrap();
+    let (mut server, mut ep) = runtime().block_on(async {
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut ep = domain.create_endpoint(1, 8).unwrap();
+        let addr = server.local_addr().unwrap();
+        ep.connect(&addr, 1000).await.unwrap();
+        server.accept(1000).await.unwrap();
+        (server, ep)
+    });
     let local = RegisteredSlice::new(&ra, 0, 5).unwrap();
     let remote = RemoteRegion::from_local(&rb, 0, 5).unwrap();
 
@@ -183,6 +204,8 @@ fn tx_queue_is_bounded() {
     assert_eq!(completions.len(), 1);
     assert_eq!(ep.tx_size_left(), 1);
 
+    server.shutdown().unwrap();
+    ep.shutdown().unwrap();
     domain.deregister(&ra).unwrap();
     domain.deregister(&rb).unwrap();
 }
@@ -205,6 +228,7 @@ fn send_without_posted_recv_reports_queue_full() {
     assert_eq!(server.poll_completions(&mut recv_cq).unwrap(), 0);
 
     server.shutdown().unwrap();
+    client.shutdown().unwrap();
     domain.deregister(&region).unwrap();
 }
 
@@ -212,11 +236,26 @@ fn send_without_posted_recv_reports_queue_full() {
 fn operations_require_connection() {
     let domain = MockDomain::new();
     let mut buf = AlignedBuffer::new(16).unwrap();
+    let mut other_buf = AlignedBuffer::new(16).unwrap();
     let region = register(&domain, buf.as_mut_slice(), Access::data_plane());
+    let other_region = register(&domain, other_buf.as_mut_slice(), Access::data_plane());
     let mut ep = domain.create_endpoint(8, 8).unwrap();
     let slice = RegisteredSlice::new(&region, 0, 8).unwrap();
+    let remote = RemoteRegion::from_local(&other_region, 0, 8).unwrap();
     assert!(matches!(
         ep.post_send(slice, 1),
+        Err(RdmaError::NotConnected)
+    ));
+    assert!(matches!(
+        ep.post_write(slice, remote, 2),
+        Err(RdmaError::NotConnected)
+    ));
+    assert!(matches!(
+        ep.post_read(slice, remote, 3),
+        Err(RdmaError::NotConnected)
+    ));
+    assert!(matches!(
+        ep.post_inject_write(b"x", remote),
         Err(RdmaError::NotConnected)
     ));
 
@@ -226,7 +265,10 @@ fn operations_require_connection() {
         runtime().block_on(client.connect(&unknown, 100)),
         Err(RdmaError::NotConnected)
     ));
+    ep.shutdown().unwrap();
+    client.shutdown().unwrap();
     domain.deregister(&region).unwrap();
+    domain.deregister(&other_region).unwrap();
 }
 
 #[test]
@@ -258,13 +300,74 @@ fn accept_times_out() {
 }
 
 #[test]
+fn accept_waits_for_connection_until_deadline() {
+    let domain = MockDomain::new();
+    runtime().block_on(async {
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let addr = server.local_addr().unwrap();
+        let (accepted, connected) = tokio::join!(server.accept(1000), client.connect(&addr, 1000));
+        assert_eq!(accepted.unwrap(), client.local_addr().unwrap());
+        connected.unwrap();
+        server.shutdown().unwrap();
+        client.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn multiple_peers_are_rejected() {
+    let domain = MockDomain::new();
+    runtime().block_on(async {
+        let mut server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let mut other = domain.create_endpoint(8, 8).unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client_addr = client.local_addr().unwrap();
+        client.connect(&server_addr, 1000).await.unwrap();
+        assert!(matches!(
+            other.connect(&server_addr, 1000).await,
+            Err(RdmaError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            other.connect(&client_addr, 1000).await,
+            Err(RdmaError::InvalidConfig(_))
+        ));
+        server.accept(1000).await.unwrap();
+        assert!(matches!(
+            server.accept(0).await,
+            Err(RdmaError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            other.connect(&server_addr, 1000).await,
+            Err(RdmaError::InvalidConfig(_))
+        ));
+        server.shutdown().unwrap();
+        client.shutdown().unwrap();
+        other.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn connect_validates_target_when_polled() {
+    let domain = MockDomain::new();
+    runtime().block_on(async {
+        let server = domain.create_endpoint(8, 8).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fut = client.connect(&addr, 100);
+        drop(server);
+        assert!(matches!(fut.await, Err(RdmaError::NotConnected)));
+    });
+}
+
+#[test]
 fn write_length_mismatch_is_rejected() {
     let domain = MockDomain::new();
     let mut a = AlignedBuffer::new(16).unwrap();
     let mut b = AlignedBuffer::new(16).unwrap();
     let ra = register(&domain, a.as_mut_slice(), Access::data_plane());
     let rb = register(&domain, b.as_mut_slice(), Access::data_plane());
-    let mut ep = domain.create_endpoint(8, 8).unwrap();
+    let (mut server, mut ep) = connect_pair(&domain);
 
     let local = RegisteredSlice::new(&ra, 0, 5).unwrap();
     let remote = RemoteRegion::from_local(&rb, 0, 4).unwrap();
@@ -277,6 +380,8 @@ fn write_length_mismatch_is_rejected() {
         Err(RdmaError::InvalidConfig(_))
     ));
 
+    server.shutdown().unwrap();
+    ep.shutdown().unwrap();
     domain.deregister(&ra).unwrap();
     domain.deregister(&rb).unwrap();
 }
@@ -288,7 +393,7 @@ fn access_permissions_are_enforced() {
     let mut b = AlignedBuffer::new(16).unwrap();
     let src = register(&domain, a.as_mut_slice(), Access::data_plane());
     let dst = register(&domain, b.as_mut_slice(), Access::none());
-    let mut ep = domain.create_endpoint(8, 8).unwrap();
+    let (mut server, mut ep) = connect_pair(&domain);
 
     let local = RegisteredSlice::new(&src, 0, 5).unwrap();
     let remote = RemoteRegion::from_local(&dst, 0, 5).unwrap();
@@ -303,8 +408,89 @@ fn access_permissions_are_enforced() {
         Err(RdmaError::PermissionDenied(_))
     ));
 
+    server.shutdown().unwrap();
+    ep.shutdown().unwrap();
     domain.deregister(&src).unwrap();
     domain.deregister(&dst).unwrap();
+}
+
+#[test]
+fn descriptors_are_validated_before_allocation() {
+    let domain = MockDomain::new();
+    let mut src = AlignedBuffer::new(16).unwrap();
+    let mut dst = AlignedBuffer::new(16).unwrap();
+    let src_region = register(&domain, src.as_mut_slice(), Access::data_plane());
+    let dst_region = register(&domain, dst.as_mut_slice(), Access::data_plane());
+    let (mut server, mut ep) = connect_pair(&domain);
+
+    let forged_local = RegisteredSlice {
+        region: &src_region,
+        offset: 0,
+        len: usize::MAX,
+    };
+    assert!(matches!(
+        ep.post_send(forged_local, 1),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        ep.post_recv(forged_local, 2),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    let overflow_local = RegisteredSlice {
+        region: &src_region,
+        offset: usize::MAX,
+        len: 1,
+    };
+    assert!(matches!(
+        ep.post_send(overflow_local, 3),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        ep.post_recv(overflow_local, 4),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+
+    let local = RegisteredSlice::new(&src_region, 0, 8).unwrap();
+    let forged_remote = RemoteRegion {
+        addr: dst_region.addr,
+        len: usize::MAX,
+        key: dst_region.key,
+    };
+    assert!(matches!(
+        ep.post_write(local, forged_remote, 5),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        ep.post_read(local, forged_remote, 6),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        ep.post_inject_write(b"x", forged_remote),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    let bad_addr = RemoteRegion {
+        addr: dst_region.addr.saturating_sub(1),
+        len: 8,
+        key: dst_region.key,
+    };
+    assert!(matches!(
+        ep.post_write(local, bad_addr, 7),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    let unknown_region = RemoteRegion {
+        addr: dst_region.addr,
+        len: 8,
+        key: u64::MAX,
+    };
+    assert!(matches!(
+        ep.post_write(local, unknown_region, 8),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+
+    server.shutdown().unwrap();
+    ep.shutdown().unwrap();
+    domain.deregister(&src_region).unwrap();
+    domain.deregister(&dst_region).unwrap();
 }
 
 #[test]
@@ -313,9 +499,9 @@ fn oversized_message_reports_completion_error() {
     let (mut server, mut client) = connect_pair(&domain);
     let mut recv_buf = AlignedBuffer::new(16).unwrap();
     let mut send_buf = AlignedBuffer::new(16).unwrap();
+    send_buf.as_mut_slice()[..10].copy_from_slice(b"hello rdma");
     let recv_region = register(&domain, recv_buf.as_mut_slice(), Access::data_plane());
     let send_region = register(&domain, send_buf.as_mut_slice(), Access::data_plane());
-    send_buf.as_mut_slice()[..10].copy_from_slice(b"hello rdma");
 
     let recv = RegisteredSlice::new(&recv_region, 0, 4).unwrap();
     server.post_recv(recv, 1).unwrap();
@@ -333,6 +519,7 @@ fn oversized_message_reports_completion_error() {
     assert!(send_cq[0].result.is_err());
 
     server.shutdown().unwrap();
+    client.shutdown().unwrap();
     domain.deregister(&recv_region).unwrap();
     domain.deregister(&send_region).unwrap();
 }
@@ -355,6 +542,138 @@ fn deregister_unknown_region_is_rejected() {
 }
 
 #[test]
+fn shutdown_is_terminal() {
+    let domain = MockDomain::new();
+    let mut buf = AlignedBuffer::new(16).unwrap();
+    let region = register(&domain, buf.as_mut_slice(), Access::data_plane());
+    let (mut server, mut client) = connect_pair(&domain);
+    let mut other = domain.create_endpoint(8, 8).unwrap();
+    let other_addr = other.local_addr().unwrap();
+    let slice = RegisteredSlice::new(&region, 0, 8).unwrap();
+    client.shutdown().unwrap();
+
+    assert!(matches!(
+        client.post_recv(slice, 1),
+        Err(RdmaError::NotConnected)
+    ));
+    assert!(matches!(
+        client.post_send(slice, 2),
+        Err(RdmaError::NotConnected)
+    ));
+    assert!(matches!(
+        runtime().block_on(client.accept(0)),
+        Err(RdmaError::NotConnected)
+    ));
+    assert!(matches!(
+        runtime().block_on(client.connect(&other_addr, 100)),
+        Err(RdmaError::NotConnected)
+    ));
+
+    server.shutdown().unwrap();
+    other.shutdown().unwrap();
+    domain.deregister(&region).unwrap();
+}
+
+#[test]
+fn shutdown_flushes_pending_receives() {
+    let domain = MockDomain::new();
+    let (mut server, mut client) = connect_pair(&domain);
+    let mut server_buf = AlignedBuffer::new(16).unwrap();
+    let mut client_buf = AlignedBuffer::new(16).unwrap();
+    let server_region = register(&domain, server_buf.as_mut_slice(), Access::data_plane());
+    let client_region = register(&domain, client_buf.as_mut_slice(), Access::data_plane());
+    let server_recv = RegisteredSlice::new(&server_region, 0, 8).unwrap();
+    server.post_recv(server_recv, 1).unwrap();
+    let client_recv = RegisteredSlice::new(&client_region, 0, 8).unwrap();
+    client.post_recv(client_recv, 2).unwrap();
+
+    server.shutdown().unwrap();
+
+    let mut server_cq = Vec::new();
+    server.poll_completions(&mut server_cq).unwrap();
+    assert_eq!(server_cq.len(), 1);
+    assert_eq!(server_cq[0].ctx, 1);
+    assert!(matches!(&server_cq[0].result, Err(RdmaError::NotConnected)));
+    let mut client_cq = Vec::new();
+    client.poll_completions(&mut client_cq).unwrap();
+    assert_eq!(client_cq.len(), 1);
+    assert_eq!(client_cq[0].ctx, 2);
+    assert!(matches!(&client_cq[0].result, Err(RdmaError::NotConnected)));
+    assert!(client.remote_addr().is_none());
+
+    client.shutdown().unwrap();
+    domain.deregister(&server_region).unwrap();
+    domain.deregister(&client_region).unwrap();
+}
+
+#[test]
+fn unpolled_receive_completions_count_toward_capacity() {
+    let domain = MockDomain::new();
+    let pool = HeapBufferPool::new(64);
+    let mut server_buf = pool.acquire().unwrap();
+    let mut client_buf = pool.acquire().unwrap();
+    client_buf.as_mut_slice()[..5].copy_from_slice(b"hello");
+    let server_region = register(&domain, server_buf.as_mut_slice(), Access::data_plane());
+    let client_region = register(&domain, client_buf.as_mut_slice(), Access::data_plane());
+    let (mut server, mut client) = runtime().block_on(async {
+        let mut server = domain.create_endpoint(8, 1).unwrap();
+        let mut client = domain.create_endpoint(8, 8).unwrap();
+        let addr = server.local_addr().unwrap();
+        client.connect(&addr, 1000).await.unwrap();
+        server.accept(1000).await.unwrap();
+        (server, client)
+    });
+
+    let recv = RegisteredSlice::new(&server_region, 0, 5).unwrap();
+    server.post_recv(recv, 1).unwrap();
+    let send = RegisteredSlice::new(&client_region, 0, 5).unwrap();
+    client.post_send(send, 2).unwrap();
+    let mut client_cq = Vec::new();
+    client.poll_completions(&mut client_cq).unwrap();
+    assert_eq!(client_cq.len(), 1);
+
+    assert_eq!(server.rx_size_left(), 0);
+    assert!(matches!(
+        server.post_recv(recv, 3),
+        Err(RdmaError::QueueFull)
+    ));
+    let mut server_cq = Vec::new();
+    assert_eq!(server.poll_completions(&mut server_cq).unwrap(), 1);
+    assert_eq!(server_cq[0].ctx, 1);
+    assert_eq!(server_cq[0].transferred(), Some(5));
+    assert_eq!(server.rx_size_left(), 1);
+
+    server.post_recv(recv, 4).unwrap();
+    server.shutdown().unwrap();
+    let mut drained = Vec::new();
+    server.poll_completions(&mut drained).unwrap();
+    client.shutdown().unwrap();
+    domain.deregister(&server_region).unwrap();
+    domain.deregister(&client_region).unwrap();
+    assert_eq!(&server_buf.as_slice()[..5], b"hello");
+}
+
+#[test]
+fn domains_do_not_share_ids() {
+    let domain_a = MockDomain::new();
+    let domain_b = MockDomain::new();
+    let ep_a = domain_a.create_endpoint(8, 8).unwrap();
+    let mut ep_b = domain_b.create_endpoint(8, 8).unwrap();
+    let addr_a = ep_a.local_addr().unwrap();
+    assert!(matches!(
+        runtime().block_on(ep_b.connect(&addr_a, 100)),
+        Err(RdmaError::NotConnected)
+    ));
+    let mut buf = AlignedBuffer::new(16).unwrap();
+    let region = register(&domain_a, buf.as_mut_slice(), Access::data_plane());
+    assert!(matches!(
+        domain_b.deregister(&region),
+        Err(RdmaError::InvalidConfig(_))
+    ));
+    domain_a.deregister(&region).unwrap();
+}
+
+#[test]
 fn shutdown_releases_endpoint() {
     let domain = MockDomain::new();
     let mut buf = AlignedBuffer::new(16).unwrap();
@@ -362,6 +681,8 @@ fn shutdown_releases_endpoint() {
     let (mut server, mut client) = connect_pair(&domain);
     let client_addr = client.local_addr().unwrap();
     client.shutdown().unwrap();
+    assert!(client.remote_addr().is_none());
+    assert!(server.remote_addr().is_none());
 
     let slice = RegisteredSlice::new(&region, 0, 8).unwrap();
     assert!(matches!(
@@ -375,6 +696,7 @@ fn shutdown_releases_endpoint() {
         Err(RdmaError::NotConnected)
     ));
     server.shutdown().unwrap();
+    other.shutdown().unwrap();
     domain.deregister(&region).unwrap();
 }
 

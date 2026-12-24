@@ -12,17 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::ep_state::EpState;
 use super::mock_endpoint::MockEndpoint;
 use super::mock_ep::MockEp;
-use super::mock_shared::{lock, MockShared};
+use super::mock_shared::{lock, next_ep_id, next_region_id, MockShared};
 use super::region_backing::RegionBacking;
 use crate::Access;
 use crate::MemoryRegion;
 use crate::RdmaEndpoint;
 use crate::{RdmaError, RdmaResult};
-use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 
 /// In-process loopback domain.
 #[derive(Default)]
@@ -32,9 +32,7 @@ pub struct MockDomain {
 
 impl MockDomain {
     pub fn new() -> Self {
-        Self {
-            shared: Arc::new(MockShared::default()),
-        }
+        Self::default()
     }
 
     /// # Safety
@@ -47,10 +45,10 @@ impl MockDomain {
                 "registered buffer must not be empty".to_string(),
             ));
         }
-        let id = self.shared.next_region.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = next_region_id();
         let ptr = buffer.as_mut_ptr();
         let len = buffer.len();
-        let backing = Arc::new(RegionBacking { ptr, len, access });
+        let backing = Arc::new(RegionBacking::new(ptr, len, access));
         lock(&self.shared.regions).insert(id, backing);
         Ok(MemoryRegion {
             id,
@@ -61,12 +59,13 @@ impl MockDomain {
     }
 
     pub fn deregister(&self, region: &MemoryRegion) -> RdmaResult<()> {
-        lock(&self.shared.regions)
+        let backing = lock(&self.shared.regions)
             .remove(&region.id)
-            .map(|_| ())
             .ok_or_else(|| {
                 RdmaError::InvalidConfig(format!("region {} is not registered", region.id))
-            })
+            })?;
+        backing.close();
+        Ok(())
     }
 
     pub fn create_endpoint(
@@ -79,13 +78,11 @@ impl MockDomain {
                 "endpoint queue depth must be greater than zero".to_string(),
             ));
         }
-        let id = self.shared.next_ep.fetch_add(1, Ordering::Relaxed) + 1;
+        let id = next_ep_id();
         let ep = Arc::new(MockEp {
             id,
-            pending_recv: Mutex::new(VecDeque::new()),
-            cq: Mutex::new(VecDeque::new()),
-            pending_conn: Mutex::new(VecDeque::new()),
-            remote: Mutex::new(None),
+            state: Mutex::new(EpState::default()),
+            accept_notify: Notify::new(),
         });
         lock(&self.shared.eps).insert(id, ep.clone());
         Ok(Box::new(MockEndpoint {

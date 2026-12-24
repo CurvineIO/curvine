@@ -12,20 +12,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::mock_shared::lock;
 use crate::{Access, RdmaError, RdmaResult};
+use std::sync::Mutex;
 
 pub(super) struct RegionBacking {
-    pub(super) ptr: *mut u8,
-    pub(super) len: usize,
-    pub(super) access: Access,
+    ptr: *mut u8,
+    len: usize,
+    access: Access,
+    closed: Mutex<bool>,
 }
 
-// SAFETY: registered memory is addressed by pointer; the owner keeps the
-// buffer alive and synchronizes access until deregister.
+// SAFETY: raw memory access is serialized by the internal mutex; the owner
+// keeps the buffer alive and unaliased until deregister.
 unsafe impl Send for RegionBacking {}
 unsafe impl Sync for RegionBacking {}
 
 impl RegionBacking {
+    pub(super) fn new(ptr: *mut u8, len: usize, access: Access) -> Self {
+        Self {
+            ptr,
+            len,
+            access,
+            closed: Mutex::new(false),
+        }
+    }
+
+    pub(super) fn close(&self) {
+        *lock(&self.closed) = true;
+    }
+
     pub(super) fn base(&self) -> u64 {
         self.ptr as u64
     }
@@ -47,8 +63,15 @@ impl RegionBacking {
     }
 
     pub(super) fn read(&self, offset: usize, dst: &mut [u8]) -> RdmaResult<()> {
+        let closed = lock(&self.closed);
+        if *closed {
+            return Err(RdmaError::InvalidConfig(
+                "region is deregistered".to_string(),
+            ));
+        }
         self.check_range(offset, dst.len(), "read")?;
-        // SAFETY: registration keeps ptr..ptr+len valid until deregister.
+        // SAFETY: registration keeps ptr..ptr+len valid until deregister, and
+        // the state lock excludes close while the copy is in progress.
         unsafe {
             std::ptr::copy_nonoverlapping(self.ptr.add(offset), dst.as_mut_ptr(), dst.len());
         }
@@ -56,15 +79,22 @@ impl RegionBacking {
     }
 
     pub(super) fn write(&self, offset: usize, src: &[u8]) -> RdmaResult<()> {
+        let closed = lock(&self.closed);
+        if *closed {
+            return Err(RdmaError::InvalidConfig(
+                "region is deregistered".to_string(),
+            ));
+        }
         self.check_range(offset, src.len(), "write")?;
-        // SAFETY: registration keeps ptr..ptr+len valid until deregister.
+        // SAFETY: registration keeps ptr..ptr+len valid until deregister, and
+        // the state lock excludes close while the copy is in progress.
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(offset), src.len());
         }
         Ok(())
     }
 
-    fn check_range(&self, offset: usize, len: usize, op: &str) -> RdmaResult<()> {
+    pub(super) fn check_range(&self, offset: usize, len: usize, op: &str) -> RdmaResult<()> {
         let end = offset
             .checked_add(len)
             .ok_or_else(|| RdmaError::InvalidConfig("rma range overflow".to_string()))?;

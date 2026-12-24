@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::cq_entry::CqEntry;
+use super::ep_state::EpState;
 use super::mock_ep::MockEp;
 use super::mock_shared::{lock, MockShared};
 use super::pending_recv::PendingRecv;
@@ -26,6 +27,7 @@ use crate::RegisteredSlice;
 use crate::RemoteRegion;
 use crate::{RdmaError, RdmaResult};
 use std::sync::Arc;
+use std::time::Duration;
 
 const MAX_INJECT: usize = 8;
 
@@ -62,6 +64,16 @@ fn mirror_error(err: &RdmaError) -> RdmaError {
     }
 }
 
+fn flush_pending_recvs(state: &mut EpState) {
+    while let Some(slot) = state.pending_recv.pop_front() {
+        state.cq.push_back(CqEntry {
+            completion: Completion::err(slot.ctx, RdmaError::NotConnected),
+            frees_tx: false,
+            frees_rx: true,
+        });
+    }
+}
+
 pub(super) struct MockEndpoint {
     pub(super) shared: Arc<MockShared>,
     pub(super) ep: Arc<MockEp>,
@@ -72,8 +84,25 @@ pub(super) struct MockEndpoint {
 
 impl MockEndpoint {
     fn remote_ep(&self) -> RdmaResult<Arc<MockEp>> {
-        let id = lock(&self.ep.remote).ok_or(RdmaError::NotConnected)?;
+        let state = lock(&self.ep.state);
+        if state.closed {
+            return Err(RdmaError::NotConnected);
+        }
+        let id = state.remote.ok_or(RdmaError::NotConnected)?;
+        drop(state);
         self.shared.ep(id)
+    }
+
+    fn live_peer(&self) -> RdmaResult<Arc<MockEp>> {
+        let peer = self.remote_ep()?;
+        let state = lock(&peer.state);
+        let live = !state.closed && state.remote == Some(self.ep.id);
+        drop(state);
+        if live {
+            Ok(peer)
+        } else {
+            Err(RdmaError::NotConnected)
+        }
     }
 
     fn backing(&self, id: u64) -> RdmaResult<Arc<RegionBacking>> {
@@ -89,18 +118,12 @@ impl MockEndpoint {
     }
 
     fn push_tx(&mut self, completion: Completion) {
-        lock(&self.ep.cq).push_back(CqEntry {
+        lock(&self.ep.state).cq.push_back(CqEntry {
             completion,
             frees_tx: true,
+            frees_rx: false,
         });
         self.tx_inflight += 1;
-    }
-
-    fn push_remote(ep: &MockEp, completion: Completion) {
-        lock(&ep.cq).push_back(CqEntry {
-            completion,
-            frees_tx: false,
-        });
     }
 
     fn deliver(&self, slot: &PendingRecv, payload: &[u8]) -> RdmaResult<()> {
@@ -113,12 +136,42 @@ impl MockEndpoint {
     }
 
     fn detach(&mut self) {
-        if let Some(remote_id) = lock(&self.ep.remote).take() {
+        let _conn = lock(&self.shared.conn);
+        let (remote_id, pending_clients) = {
+            let mut state = lock(&self.ep.state);
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            let remote_id = state.remote.take();
+            let pending_clients: Vec<u32> = state.pending_conn.drain(..).collect();
+            flush_pending_recvs(&mut state);
+            (remote_id, pending_clients)
+        };
+        lock(&self.shared.eps).remove(&self.ep.id);
+        if let Some(remote_id) = remote_id {
             if let Ok(peer) = self.shared.ep(remote_id) {
-                lock(&peer.pending_conn).retain(|id| *id != self.ep.id);
+                let mut state = lock(&peer.state);
+                state.pending_conn.retain(|id| *id != self.ep.id);
+                if state.remote == Some(self.ep.id) {
+                    state.remote = None;
+                    if !state.closed {
+                        flush_pending_recvs(&mut state);
+                    }
+                }
             }
         }
-        lock(&self.shared.eps).remove(&self.ep.id);
+        for client_id in pending_clients {
+            if let Ok(client) = self.shared.ep(client_id) {
+                let mut state = lock(&client.state);
+                if state.remote == Some(self.ep.id) {
+                    state.remote = None;
+                    if !state.closed {
+                        flush_pending_recvs(&mut state);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -134,7 +187,8 @@ impl RdmaEndpoint for MockEndpoint {
     }
 
     fn remote_addr(&self) -> Option<EndpointAddr> {
-        lock(&self.ep.remote).map(encode_ep)
+        let state = lock(&self.ep.state);
+        state.remote.map(encode_ep)
     }
 
     fn connect(
@@ -142,36 +196,93 @@ impl RdmaEndpoint for MockEndpoint {
         remote: &EndpointAddr,
         _timeout_ms: u64,
     ) -> BoxFuture<'_, RdmaResult<()>> {
-        let target = decode_ep(remote).and_then(|id| self.shared.ep(id));
+        let target_id = decode_ep(remote);
         Box::pin(async move {
-            if lock(&self.ep.remote).is_some() {
+            let target_id = target_id?;
+            let _conn = lock(&self.shared.conn);
+            let mut state = lock(&self.ep.state);
+            if state.closed {
+                return Err(RdmaError::NotConnected);
+            }
+            if state.remote.is_some() || !state.pending_conn.is_empty() {
                 return Err(RdmaError::InvalidConfig(
                     "endpoint is already connected".to_string(),
                 ));
             }
-            let target = target?;
-            *lock(&self.ep.remote) = Some(target.id);
-            lock(&target.pending_conn).push_back(self.ep.id);
+            if target_id == self.ep.id {
+                return Err(RdmaError::InvalidConfig(
+                    "endpoint cannot connect to itself".to_string(),
+                ));
+            }
+            let target = self.shared.ep(target_id)?;
+            let mut target_state = lock(&target.state);
+            if target_state.closed {
+                return Err(RdmaError::NotConnected);
+            }
+            if target_state.remote.is_some() || !target_state.pending_conn.is_empty() {
+                return Err(RdmaError::InvalidConfig(
+                    "endpoint already has a peer".to_string(),
+                ));
+            }
+            state.remote = Some(target_id);
+            target_state.pending_conn.push_back(self.ep.id);
+            drop(target_state);
+            drop(state);
+            target.accept_notify.notify_one();
             Ok(())
         })
     }
 
-    fn accept(&mut self, _timeout_ms: u64) -> BoxFuture<'_, RdmaResult<EndpointAddr>> {
+    fn accept(&mut self, timeout_ms: u64) -> BoxFuture<'_, RdmaResult<EndpointAddr>> {
         Box::pin(async move {
-            let client = lock(&self.ep.pending_conn)
-                .pop_front()
-                .ok_or(RdmaError::Timeout)?;
-            *lock(&self.ep.remote) = Some(client);
-            Ok(encode_ep(client))
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            loop {
+                {
+                    let _conn = lock(&self.shared.conn);
+                    let mut state = lock(&self.ep.state);
+                    if state.closed {
+                        return Err(RdmaError::NotConnected);
+                    }
+                    if state.remote.is_some() {
+                        return Err(RdmaError::InvalidConfig(
+                            "endpoint is already connected".to_string(),
+                        ));
+                    }
+                    while let Some(client_id) = state.pending_conn.pop_front() {
+                        let Ok(client) = self.shared.ep(client_id) else {
+                            continue;
+                        };
+                        let client_state = lock(&client.state);
+                        if client_state.closed || client_state.remote != Some(self.ep.id) {
+                            continue;
+                        }
+                        state.remote = Some(client_id);
+                        drop(client_state);
+                        return Ok(encode_ep(client_id));
+                    }
+                }
+                if timeout_ms == 0 || tokio::time::Instant::now() >= deadline {
+                    return Err(RdmaError::Timeout);
+                }
+                let notified = self.ep.accept_notify.notified();
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            }
         })
     }
 
     fn poll_completions(&mut self, out: &mut Vec<Completion>) -> RdmaResult<usize> {
-        let mut cq = lock(&self.ep.cq);
-        let n = cq.len();
-        for entry in cq.drain(..) {
+        let mut state = lock(&self.ep.state);
+        let n = state.cq.len();
+        let entries: Vec<CqEntry> = state.cq.drain(..).collect();
+        for entry in entries {
             if entry.frees_tx {
                 self.tx_inflight = self.tx_inflight.saturating_sub(1);
+            }
+            if entry.frees_rx {
+                state.rx_outstanding = state.rx_outstanding.saturating_sub(1);
             }
             out.push(entry.completion);
         }
@@ -181,36 +292,57 @@ impl RdmaEndpoint for MockEndpoint {
     fn post_send(&mut self, local: RegisteredSlice<'_>, ctx: u64) -> RdmaResult<()> {
         self.reserve_tx()?;
         let backing = self.backing(local.region.id)?;
+        backing.check_range(local.offset, local.len, "send")?;
         let mut payload = vec![0u8; local.len];
         backing.read(local.offset, &mut payload)?;
 
         let remote = self.remote_ep()?;
+        let mut remote_state = lock(&remote.state);
+        if remote_state.closed || remote_state.remote != Some(self.ep.id) {
+            return Err(RdmaError::NotConnected);
+        }
         let len = payload.len();
-        if let Some(slot) = lock(&remote.pending_recv).pop_front() {
+        let local_completion = if let Some(slot) = remote_state.pending_recv.pop_front() {
             match self.deliver(&slot, &payload) {
                 Ok(()) => {
-                    Self::push_remote(&remote, Completion::ok(slot.ctx, len));
-                    self.push_tx(Completion::ok(ctx, len));
+                    remote_state.cq.push_back(CqEntry {
+                        completion: Completion::ok(slot.ctx, len),
+                        frees_tx: false,
+                        frees_rx: true,
+                    });
+                    Completion::ok(ctx, len)
                 }
                 Err(err) => {
                     let local_err = mirror_error(&err);
-                    Self::push_remote(&remote, Completion::err(slot.ctx, err));
-                    self.push_tx(Completion::err(ctx, local_err));
+                    remote_state.cq.push_back(CqEntry {
+                        completion: Completion::err(slot.ctx, err),
+                        frees_tx: false,
+                        frees_rx: true,
+                    });
+                    Completion::err(ctx, local_err)
                 }
             }
         } else {
-            self.push_tx(Completion::err(ctx, RdmaError::QueueFull));
-        }
+            Completion::err(ctx, RdmaError::QueueFull)
+        };
+        drop(remote_state);
+        self.push_tx(local_completion);
         Ok(())
     }
 
     fn post_recv(&mut self, local: RegisteredSlice<'_>, ctx: u64) -> RdmaResult<()> {
-        if lock(&self.ep.pending_recv).len() >= self.rx_depth {
-            return Err(RdmaError::QueueFull);
-        }
         let backing = self.backing(local.region.id)?;
         backing.check_access(Access::LOCAL_WRITE)?;
-        lock(&self.ep.pending_recv).push_back(PendingRecv {
+        backing.check_range(local.offset, local.len, "recv")?;
+        let mut state = lock(&self.ep.state);
+        if state.closed {
+            return Err(RdmaError::NotConnected);
+        }
+        if state.rx_outstanding >= self.rx_depth {
+            return Err(RdmaError::QueueFull);
+        }
+        state.rx_outstanding += 1;
+        state.pending_recv.push_back(PendingRecv {
             ctx,
             region: local.region.id,
             offset: local.offset,
@@ -226,19 +358,22 @@ impl RdmaEndpoint for MockEndpoint {
         ctx: u64,
     ) -> RdmaResult<()> {
         self.reserve_tx()?;
+        self.live_peer()?;
         if local.len != remote.len {
             return Err(RdmaError::InvalidConfig(format!(
                 "write length mismatch: local {} remote {}",
                 local.len, remote.len
             )));
         }
+        let local_backing = self.backing(local.region.id)?;
+        local_backing.check_range(local.offset, local.len, "write local")?;
+        let remote_backing = self.backing(remote.key)?;
+        remote_backing.check_access(Access::REMOTE_WRITE)?;
+        let offset = remote_backing.offset_of(remote.addr)?;
+        remote_backing.check_range(offset, remote.len, "write remote")?;
         let mut staging = vec![0u8; local.len];
-        self.backing(local.region.id)?
-            .read(local.offset, &mut staging)?;
-        let backing = self.backing(remote.key)?;
-        backing.check_access(Access::REMOTE_WRITE)?;
-        let offset = backing.offset_of(remote.addr)?;
-        backing.write(offset, &staging)?;
+        local_backing.read(local.offset, &mut staging)?;
+        remote_backing.write(offset, &staging)?;
         self.push_tx(Completion::ok(ctx, staging.len()));
         Ok(())
     }
@@ -250,19 +385,22 @@ impl RdmaEndpoint for MockEndpoint {
         ctx: u64,
     ) -> RdmaResult<()> {
         self.reserve_tx()?;
+        self.live_peer()?;
         if local.len != remote.len {
             return Err(RdmaError::InvalidConfig(format!(
                 "read length mismatch: local {} remote {}",
                 local.len, remote.len
             )));
         }
-        let mut staging = vec![0u8; remote.len];
         let remote_backing = self.backing(remote.key)?;
         remote_backing.check_access(Access::REMOTE_READ)?;
         let remote_offset = remote_backing.offset_of(remote.addr)?;
-        remote_backing.read(remote_offset, &mut staging)?;
+        remote_backing.check_range(remote_offset, remote.len, "read remote")?;
         let local_backing = self.backing(local.region.id)?;
         local_backing.check_access(Access::LOCAL_WRITE)?;
+        local_backing.check_range(local.offset, local.len, "read local")?;
+        let mut staging = vec![0u8; remote.len];
+        remote_backing.read(remote_offset, &mut staging)?;
         local_backing.write(local.offset, &staging)?;
         self.push_tx(Completion::ok(ctx, staging.len()));
         Ok(())
@@ -270,6 +408,7 @@ impl RdmaEndpoint for MockEndpoint {
 
     fn post_inject_write(&mut self, buf: &[u8], remote: RemoteRegion) -> RdmaResult<()> {
         self.reserve_tx()?;
+        self.live_peer()?;
         if buf.len() > MAX_INJECT {
             return Err(RdmaError::InvalidConfig(format!(
                 "inject write payload {} exceeds {MAX_INJECT} bytes",
@@ -284,6 +423,7 @@ impl RdmaEndpoint for MockEndpoint {
         let backing = self.backing(remote.key)?;
         backing.check_access(Access::REMOTE_WRITE)?;
         let offset = backing.offset_of(remote.addr)?;
+        backing.check_range(offset, remote.len, "inject write")?;
         backing.write(offset, buf)?;
         Ok(())
     }
@@ -293,8 +433,8 @@ impl RdmaEndpoint for MockEndpoint {
     }
 
     fn rx_size_left(&self) -> usize {
-        self.rx_depth
-            .saturating_sub(lock(&self.ep.pending_recv).len())
+        let state = lock(&self.ep.state);
+        self.rx_depth.saturating_sub(state.rx_outstanding)
     }
 
     fn shutdown(&mut self) -> RdmaResult<()> {
