@@ -13,6 +13,10 @@
 // limitations under the License.
 
 use super::*;
+#[path = "clock_scale.rs"]
+mod clock_scale;
+#[path = "directory.rs"]
+mod directory;
 use crate::master::fs::DeleteMode;
 use crate::master::journal::JournalSystem;
 use curvine_runtime::runtime::AsyncRuntime;
