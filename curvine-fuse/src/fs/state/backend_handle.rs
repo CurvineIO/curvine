@@ -164,8 +164,25 @@ impl BackendHandle {
                 .publish_dirty_read_snapshot(reader_state.read_ver)
                 .await?
             {
-                let path = reader_state.reader.path().clone();
+                // Reopen through the dcache path so a renamed or staged-unlinked
+                // inode does not rebind to a new file that reused the open-time
+                // name.
+                let path = state
+                    .get_path(self.ino)
+                    .unwrap_or_else(|_| reader_state.reader.path().clone());
                 let new_reader = state.new_reader(&path).await?;
+                let expected_id = writer.status().id;
+                let reopened_id = new_reader.status().id;
+                if expected_id > 0 && reopened_id > 0 && expected_id != reopened_id {
+                    return err_fuse!(
+                        libc::ENOENT,
+                        "dirty-read reopen of ino {} resolved {} to file id {}, expected {}",
+                        self.ino,
+                        path.full_path(),
+                        reopened_id,
+                        expected_id
+                    );
+                }
                 // Refresh status from the reopened reader before installing it.
                 self.refresh_status(new_reader.status().clone());
                 reader_state.reader = Arc::new(new_reader);

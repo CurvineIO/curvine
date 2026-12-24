@@ -1562,8 +1562,40 @@ impl NodeState {
         opts: CreateFileOpts,
     ) -> FuseResult<Arc<FileHandle>> {
         let flags = OpenFlags::new(flags);
-        let path = self.get_path(ino)?;
-        self.new_handle(Some(ino), &path, flags, opts).await
+        const MAX_PATH_RETRIES: usize = 32;
+        for _ in 0..MAX_PATH_RETRIES {
+            let path = self.get_path(ino)?;
+            // Serialize OPEN with UNLINK and RELEASE on the same path. The lock
+            // must cover validation, backend open and handle insertion so an
+            // unlink either sees this handle (and defers the master delete) or
+            // wins first and makes this open fail.
+            let _guard = self.lock_path(&path).await;
+            let current = self.resolve_open_target_locked(ino, &path)?;
+            if current.full_path() != path.full_path() {
+                continue;
+            }
+            return self.new_handle(Some(ino), &current, flags, opts).await;
+        }
+        err_fuse!(libc::ENOENT, "inode {} path changed while opening", ino)
+    }
+
+    fn resolve_open_target_locked(&self, ino: u64, observed_path: &Path) -> FuseResult<Path> {
+        let dir = self.dir_read();
+        let Some(inode) = dir.get_inode(ino, None) else {
+            return err_fuse!(libc::ENOENT, "inode {} no longer exists", ino);
+        };
+        if !(inode.is_deleted() && inode.deferred_delete_staged)
+            && !inode.is_root()
+            && dir.get_ino(inode.parent, Some(&inode.name)) != Some(ino)
+        {
+            return err_fuse!(
+                libc::ENOENT,
+                "inode {} is no longer linked at {}",
+                ino,
+                observed_path.full_path()
+            );
+        }
+        dir.get_path(ino)
     }
 
     pub async fn new_meta_handle(
@@ -3099,6 +3131,51 @@ mod test {
             .complete_deferred_delete(ino, Err(FsError::file_not_found("/pending")))
             .unwrap();
         assert!(!state.dir_read().pending_delete(ino));
+    }
+
+    #[test]
+    fn open_target_rejects_unlinked_or_reused_names_but_allows_staged_delete() {
+        let rt = Arc::new(AsyncRuntime::single());
+        let fs = UnifiedFileSystem::with_rt(ClusterConf::default(), rt).unwrap();
+        let state = NodeState::new(fs).unwrap();
+        let observed = Path::from_str("/pending").unwrap();
+
+        let ino = {
+            let mut dir = state.dir_write();
+            let status = FileStatus::with_name(123, "pending".to_string(), false);
+            let ino = dir
+                .lookup(FUSE_ROOT_ID, "pending", status, true)
+                .unwrap()
+                .ino;
+            dir.unlink(FUSE_ROOT_ID, "pending", true).unwrap();
+            dir.set_deferred_delete_staged_path(ino, "/.Trash/.deferred/123".to_owned(), 123);
+            ino
+        };
+        assert_eq!(
+            state
+                .resolve_open_target_locked(ino, &observed)
+                .unwrap()
+                .full_path(),
+            "/.Trash/.deferred/123"
+        );
+
+        // Immediate unlink clears the deferred flag; the old inode must not
+        // open the name that was removed or reused afterwards.
+        state
+            .clear_unlink_state(ino, FUSE_ROOT_ID, "pending")
+            .unwrap();
+        assert!(state.resolve_open_target_locked(ino, &observed).is_err());
+
+        let new_ino = {
+            let mut dir = state.dir_write();
+            let new_status = FileStatus::with_name(456, "pending".to_string(), false);
+            dir.lookup(FUSE_ROOT_ID, "pending", new_status, true)
+                .unwrap()
+                .ino
+        };
+        assert_ne!(new_ino, ino);
+        assert!(state.resolve_open_target_locked(ino, &observed).is_err());
+        assert_eq!(state.get_path(ino).unwrap().full_path(), "/pending");
     }
 
     #[test]

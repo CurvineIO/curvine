@@ -1907,8 +1907,12 @@ impl fs::FileSystem for CurvineFileSystem {
             return err_fuse!(libc::ENAMETOOLONG);
         }
 
-        let path = self.state.get_path_common(ino, Some(name))?;
-        self.ensure_writable_path(&path)?;
+        // A writable create resolves its own path inside fs_create's retry loop;
+        // resolving it here can race a concurrent rename and fail before retry.
+        if self.conf.readonly {
+            let path = self.state.get_path_common(ino, Some(name))?;
+            self.ensure_writable_path(&path)?;
+        }
 
         let mode = self
             .normalize_file_creation_mode(op.header, op.arg.mode, op.arg.umask)
