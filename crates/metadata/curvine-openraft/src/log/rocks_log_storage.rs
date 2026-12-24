@@ -258,6 +258,11 @@ impl RocksLogStorage {
 
         for entry in entries {
             let index = entry.log_id_parts().1;
+            if index == u64::MAX {
+                return err_ext!(LabError::invalid(
+                    "log index u64::MAX is reserved for the exclusive range end"
+                ));
+            }
             if let Some(prev) = prev_index.filter(|prev| index != prev.saturating_add(1)) {
                 return err_ext!(LabError::invalid(format!(
                     "non-contiguous append: entry index {} does not follow {}",
@@ -379,8 +384,10 @@ impl RocksLogStorage {
         let (snapshot_applied, ufs_applied) = Self::snapshot_watermarks(db)?;
 
         let advance = last_purged.is_none_or(|purged| log_id.index > purged.index);
+        let beyond_tail =
+            Self::stored_tail(last_log, last_purged).is_none_or(|tail| log_id.index > tail.index);
         if let Some(applied) = snapshot_applied {
-            if advance && log_id.index > applied {
+            if advance && !beyond_tail && log_id.index > applied {
                 return err_ext!(LabError::invalid(format!(
                     "purge target {} is beyond the durable snapshot at index {}",
                     log_id.index, applied
@@ -396,9 +403,14 @@ impl RocksLogStorage {
 
         let mut batch = WriteBatch::new(db);
         if new_physical > physical_purged {
+            let start = if physical_purged == 0 {
+                0
+            } else {
+                physical_purged.saturating_add(1)
+            };
             batch.delete_range_cf(
                 Self::LOGS_CF,
-                Self::log_key(physical_purged.saturating_add(1)),
+                Self::log_key(start),
                 Self::log_key(new_physical.saturating_add(1)),
             )?;
         }
@@ -1248,6 +1260,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_purge_past_tail_and_snapshot_succeeds() {
+        let mut store = open("purge-recovery-past-snapshot", true);
+        store
+            .append(blank_entries(1..=5), IOFlushed::noop())
+            .await
+            .unwrap();
+        store.save_snapshot(stored_snapshot(4)).await.unwrap();
+
+        store.purge(log_id(8)).await.unwrap();
+
+        let state = store.get_log_state().await.unwrap();
+        assert_eq!(state.last_purged_log_id.map(|l| l.index), Some(8));
+        assert_eq!(state.last_log_id.map(|l| l.index), Some(8));
+        assert!(store.try_get_log_entries(..).await.unwrap().is_empty());
+        assert!(store.entry_at_retained(4).await.unwrap().is_none());
+        assert_eq!(
+            store
+                .entry_at_retained(5)
+                .await
+                .unwrap()
+                .map(|e| e.log_id_parts().1),
+            Some(5)
+        );
+        store
+            .append(blank_entries(9..=9), IOFlushed::noop())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn snapshot_below_purge_marker_is_rejected() {
         let mut store = open("snapshot-below-purge", true);
         store
@@ -1327,6 +1369,35 @@ mod tests {
             assert_eq!(entry.map(|e| e.log_id_parts().1), Some(index));
         }
         assert!(store.entry_at_retained(11).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn purge_from_zero_removes_the_initial_membership_entry() {
+        let mut store = open("purge-zero-based", true);
+        store
+            .append(blank_entries(0..=10), IOFlushed::noop())
+            .await
+            .unwrap();
+        store
+            .save_snapshot(stored_snapshot_ufs(10, 6))
+            .await
+            .unwrap();
+
+        store.purge(log_id(10)).await.unwrap();
+
+        assert!(store.entry_at_retained(0).await.unwrap().is_none());
+        assert!(store.entry_at_retained(6).await.unwrap().is_none());
+        for index in 7..=10 {
+            assert_eq!(
+                store
+                    .entry_at_retained(index)
+                    .await
+                    .unwrap()
+                    .map(|e| e.log_id_parts().1),
+                Some(index)
+            );
+        }
+        assert!(store.try_get_log_entries(..).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1505,6 +1576,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn append_rejects_reserved_max_index() {
+        let mut store = open("append-reserved-max", true);
+        let max = u64::MAX;
+
+        let err = store
+            .append(vec![blank_entry(max)], IOFlushed::noop())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("reserved"));
+
+        let state = store.get_log_state().await.unwrap();
+        assert_eq!(state.last_log_id, None);
+        assert_eq!(state.last_purged_log_id, None);
+        assert!(store.try_get_log_entries(..).await.unwrap().is_empty());
+
+        store
+            .append(vec![blank_entry(max - 1)], IOFlushed::noop())
+            .await
+            .unwrap();
+        assert_eq!(
+            indices(&store.try_get_log_entries(max - 1..).await.unwrap()),
+            vec![max - 1]
+        );
+        let err = store
+            .append(vec![blank_entry(max)], IOFlushed::noop())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            indices(&store.try_get_log_entries(..).await.unwrap()),
+            vec![max - 1]
+        );
+    }
+
+    #[tokio::test]
     async fn non_contiguous_append_errors() {
         let mut store = open("non-contiguous", true);
         let entries = vec![blank_entry(1), blank_entry(3)];
@@ -1612,6 +1719,88 @@ mod tests {
             .append(blank_entries(11..=11), IOFlushed::noop())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncate_below_purge_marker_errors_without_mutation() {
+        let mut store = open("truncate-below-purge", true);
+        store
+            .append(blank_entries(1..=10), IOFlushed::noop())
+            .await
+            .unwrap();
+        store.purge(log_id(10)).await.unwrap();
+
+        let err = store
+            .truncate_after(Some(log_id_term(5, 1)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("below the purge marker"));
+
+        let state = store.get_log_state().await.unwrap();
+        assert_eq!(state.last_purged_log_id.map(|l| l.index), Some(10));
+        assert_eq!(state.last_log_id.map(|l| l.index), Some(10));
+        for index in [5, 10] {
+            assert_eq!(
+                store
+                    .entry_at_retained(index)
+                    .await
+                    .unwrap()
+                    .map(|e| e.log_id_parts().1),
+                Some(index)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn truncate_at_purge_marker_with_different_log_id_errors_without_mutation() {
+        let mut store = open("truncate-purge-marker-mismatch", true);
+        store
+            .append(blank_entries(1..=10), IOFlushed::noop())
+            .await
+            .unwrap();
+        store.purge(log_id(10)).await.unwrap();
+
+        let err = store
+            .truncate_after(Some(log_id_term(10, 2)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("different log id"));
+
+        let state = store.get_log_state().await.unwrap();
+        assert_eq!(state.last_purged_log_id.map(|l| l.index), Some(10));
+        assert_eq!(state.last_log_id.map(|l| l.index), Some(10));
+        let retained = store.entry_at_retained(10).await.unwrap().unwrap();
+        assert_eq!(retained.log_id(), log_id_term(10, 1));
+    }
+
+    #[tokio::test]
+    async fn append_suffix_ending_below_stored_tail_errors_without_mutation() {
+        let mut store = open("append-short-suffix", true);
+        store
+            .append(blank_entries(1..=5), IOFlushed::noop())
+            .await
+            .unwrap();
+
+        let err = store
+            .append(vec![entry_at(3, 2), entry_at(4, 2)], IOFlushed::noop())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("below the stored tail"));
+
+        let state = store.get_log_state().await.unwrap();
+        assert_eq!(state.last_log_id.map(|l| l.index), Some(5));
+        assert_eq!(state.last_purged_log_id, None);
+        assert_eq!(
+            indices(&store.try_get_log_entries(..).await.unwrap()),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            store.try_get_log_entries(3..=3).await.unwrap()[0].log_id(),
+            log_id_term(3, 1)
+        );
     }
 
     #[tokio::test]
