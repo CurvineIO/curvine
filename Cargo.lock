@@ -3055,6 +3055,7 @@ name = "curvine-ufs-api"
 version = "0.6.1-alpha"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "curvine-config",
  "curvine-core-error",
@@ -3063,7 +3064,10 @@ dependencies = [
  "curvine-runtime",
  "fastrand 1.9.0",
  "futures",
+ "http 1.6.0",
  "log",
+ "rsa",
+ "sha1",
  "tokio",
  "url",
 ]
@@ -3105,7 +3109,9 @@ dependencies = [
  "http 1.6.0",
  "log",
  "opendal",
+ "rsa",
  "tokio",
+ "url",
 ]
 
 [[package]]
