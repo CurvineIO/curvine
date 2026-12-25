@@ -1236,6 +1236,38 @@ mod tests {
         assert!(file.release_unwritten_block(12).is_none());
     }
 
+    /// A resize that carries the release must drop the untouched block before
+    /// it extends, so the extension allocates a block the client can
+    /// materialize instead of turning the released one into a hole no worker
+    /// ever wrote.
+    #[test]
+    fn resize_allocates_a_fresh_block_after_releasing_the_pre_allocated_tail() {
+        let worker = WorkerAddress {
+            worker_id: 1,
+            ..Default::default()
+        };
+
+        let mut file = test_file(8);
+        file.blocks
+            .push(BlockMeta::with_pre(10, std::slice::from_ref(&worker)));
+
+        assert!(file.release_unwritten_block(10).is_some());
+        file.resize(FileAllocOpts::with_truncate(16)).unwrap();
+
+        assert_eq!(file.blocks.len(), 2, "16 bytes of block size 8");
+        assert!(
+            !file.block_ids().contains(&10),
+            "the released block must not come back in the block list"
+        );
+        for block in &file.blocks {
+            assert!(
+                block.alloc_opts.is_some(),
+                "every extended block must be a fresh allocation"
+            );
+            assert!(block.locs.is_none(), "a fresh allocation has no workers");
+        }
+    }
+
     #[test]
     fn inode_file_round_trips_all_fields() {
         let file = InodeFile {

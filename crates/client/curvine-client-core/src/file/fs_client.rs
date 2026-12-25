@@ -1231,7 +1231,7 @@ impl FsClient {
     }
 
     pub async fn resize(&self, path: &Path, alloc_opts: FileAllocOpts) -> FsResult<FileBlocks> {
-        self.resize0(path, None, alloc_opts).await
+        self.resize0(path, None, alloc_opts, None).await
     }
 
     pub async fn resize_by_id(
@@ -1240,7 +1240,23 @@ impl FsClient {
         inode_id: i64,
         alloc_opts: FileAllocOpts,
     ) -> FsResult<FileBlocks> {
-        self.resize0(path, Some(inode_id), alloc_opts).await
+        self.resize0(path, Some(inode_id), alloc_opts, None).await
+    }
+
+    /// `resize_by_id` that also drops `release_block_id`, a block that was
+    /// pre-allocated at create time and never written.
+    ///
+    /// Carrying the release on the resize request keeps a sparse extend from
+    /// paying a separate CompleteFile that exists only to release the block.
+    pub async fn resize_by_id_release(
+        &self,
+        path: &Path,
+        inode_id: i64,
+        alloc_opts: FileAllocOpts,
+        release_block_id: Option<i64>,
+    ) -> FsResult<FileBlocks> {
+        self.resize0(path, Some(inode_id), alloc_opts, release_block_id)
+            .await
     }
 
     async fn resize0(
@@ -1248,12 +1264,14 @@ impl FsClient {
         path: &Path,
         inode_id: Option<i64>,
         alloc_opts: FileAllocOpts,
+        release_block_id: Option<i64>,
     ) -> FsResult<FileBlocks> {
         let _mutation_guard = self.mutation_guard([path]);
         let req = FileResizeRequest {
             path: path.encode(),
             opts: ProtoUtils::file_alloc_opts_to_pb(alloc_opts),
             inode_id,
+            release_block_id,
         };
 
         let rep: FileResizeResponse = self.rpc(RpcCode::ResizeFile, req).await?;

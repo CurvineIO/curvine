@@ -171,3 +171,101 @@ fn disabled_flag_keeps_the_add_block_path() -> CommonResult<()> {
         Ok(())
     })
 }
+
+/// A sparse extend that jumps past the pre-allocated block must leave no
+/// unreadable hole behind: the resize has to release the untouched block
+/// before the master allocates the new ones.
+#[test]
+fn sparse_extend_past_the_preallocated_block_reads_zeros() -> CommonResult<()> {
+    let testing = Testing::builder().default().build()?;
+    let cluster = testing.start_cluster()?;
+    let mut conf = testing.get_active_cluster_conf()?;
+    conf.client.short_circuit = false;
+    conf.client.block_size = BLOCK_SIZE;
+    conf.client.alloc_first_block_on_create = true;
+    let rt = Arc::new(conf.client_rpc_conf().create_runtime());
+    let fs = testing.get_fs(Some(rt.clone()), Some(conf))?;
+    let master = cluster.get_active_master_fs();
+
+    rt.block_on(async move {
+        let path = Path::from_str("/first_block/sparse.data")?;
+        let mut writer = fs.create(&path, true).await?;
+        let pre_allocated = master_block_ids(&master, path.path())?;
+        assert_eq!(pre_allocated.len(), 1, "create should pre-allocate block 0");
+
+        writer.seek(BLOCK_SIZE * 2).await?;
+        writer.write(b"z").await?;
+
+        // The resize itself carries the release only when the master
+        // advertises it; otherwise the writer keeps the separate flush.
+        assert!(
+            fs.master_handshake()
+                .capabilities()
+                .iter()
+                .any(|cap| cap == curvine_model::CAP_RESIZE_RELEASE_BLOCK),
+            "the master must advertise the resize release"
+        );
+        writer.complete().await?;
+
+        // The resize released the untouched block instead of extending it into
+        // a hole that no worker ever wrote.
+        assert!(
+            !master_block_ids(&master, path.path())?.contains(&pre_allocated[0]),
+            "the unwritten pre-allocated block must be released by the resize"
+        );
+
+        let mut expect = vec![0u8; (BLOCK_SIZE * 2) as usize];
+        expect.push(b'z');
+        assert_eq!(read_all(&fs, &path).await?, expect);
+        Ok(())
+    })
+}
+
+/// A resize must not release a block another writer already uses: only the
+/// create-time owner keeps that right, and a reopen hands it away.
+#[test]
+fn resize_keeps_a_preallocated_block_another_writer_uses() -> CommonResult<()> {
+    let testing = Testing::builder().default().build()?;
+    let cluster = testing.start_cluster()?;
+    let mut conf = testing.get_active_cluster_conf()?;
+    conf.client.short_circuit = false;
+    conf.client.block_size = BLOCK_SIZE;
+    conf.client.alloc_first_block_on_create = true;
+    let rt = Arc::new(conf.client_rpc_conf().create_runtime());
+    let fs = testing.get_fs(Some(rt.clone()), Some(conf))?;
+    let master = cluster.get_active_master_fs();
+
+    rt.block_on(async move {
+        let path = Path::from_str("/first_block/resize_two_writers.data")?;
+        let mut owner = fs.create(&path, true).await?;
+        let pre_allocated = master_block_ids(&master, path.path())?;
+        assert_eq!(pre_allocated.len(), 1, "create should pre-allocate block 0");
+
+        let opts = fs.create_opts_builder().build();
+        let mut user = fs
+            .open_with_opts(&path, opts, OpenFlags::new_write_only())
+            .await?;
+        user.write(b"from user").await?;
+        user.complete().await?;
+
+        // The owner never wrote its block and now extends past it: releasing
+        // it would drop the block that already holds `user`'s data.
+        owner.seek(BLOCK_SIZE * 2).await?;
+        owner.write(b"!").await?;
+        owner.complete().await?;
+
+        assert!(
+            master_block_ids(&master, path.path())?.contains(&pre_allocated[0]),
+            "a block another writer committed must survive the resize"
+        );
+
+        let data = read_all(&fs, &path).await?;
+        assert_eq!(&data[..9], b"from user");
+        assert!(
+            data[9..BLOCK_SIZE as usize].iter().all(|&b| b == 0),
+            "the committed tail must read as zeros up to the block size"
+        );
+        assert_eq!(data[BLOCK_SIZE as usize * 2], b'!');
+        Ok(())
+    })
+}

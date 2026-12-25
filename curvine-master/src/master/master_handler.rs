@@ -251,7 +251,8 @@ impl MasterHandler {
         metrics.active_connections.inc();
         // Build the master's compatibility payload once; GetFilesystemInfo can
         // be hot (statfs) and the underlying version metadata is immutable.
-        let master_version = curvine_sys::version::component_version("master");
+        let master_version = curvine_sys::version::component_version("master")
+            .with_capabilities(vec![curvine_model::CAP_RESIZE_RELEASE_BLOCK.to_string()]);
         // The advertised contract and the enforcement policy both come from
         // the configured compatibility section; defaults are lenient diagnose
         // with no bounds, so old components are never rejected by default.
@@ -1626,10 +1627,11 @@ impl MasterHandler {
         let header: FileResizeRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let file_blocks = self.fs.resize_by_id(
+        let file_blocks = self.fs.resize_by_id_release(
             &header.path,
             header.inode_id,
             ProtoUtils::file_alloc_opts_from_pb(header.opts),
+            header.release_block_id,
         )?;
         let rep_header = FileResizeResponse {
             file_blocks: ProtoUtils::file_blocks_to_pb(file_blocks),

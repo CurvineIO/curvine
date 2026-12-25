@@ -1813,31 +1813,52 @@ impl FsDir {
     /// * `DeleteResult` - Contains blocks that need to be deleted from workers
     ///
     /// # Process
-    /// 1. Resize the file metadata (extend or truncate blocks)
-    /// 2. Complete the file operation to update metadata state
-    /// 3. Collect locations of blocks to be deleted
-    /// 4. Persist changes to store and write journal entry
+    /// 1. Drop a pre-allocated block the client never wrote, when asked to
+    /// 2. Resize the file metadata (extend or truncate blocks)
+    /// 3. Complete the file operation to update metadata state
+    /// 4. Collect locations of blocks to be deleted
+    /// 5. Persist changes to store and write journal entry
     pub fn resize(&mut self, inp: &InodePath, opts: FileAllocOpts) -> FsResult<DeleteResult> {
         let mut inode = match inp.get_last_inode() {
             Some(v) => v,
             None => return err_ext!(FsError::file_not_found(inp.path())),
         };
-        self.resize_inode(inp.path(), &mut inode, opts)
+        self.resize_inode(inp.path(), &mut inode, opts, None)
+            .map(|(del_res, _)| del_res)
     }
 
+    /// Resizes a file, optionally dropping `release_block_id` first.
+    ///
+    /// A pre-allocated block the client never wrote is released before the
+    /// resize moves block boundaries: extending it in place would leave a
+    /// hole without data on any worker, while a released block lets the
+    /// extension allocate a fresh, materializable one.
+    /// `release_unwritten_block` only drops an empty, uncommitted tail, so a
+    /// block that already holds data or was handed to another writer is kept.
     pub fn resize_inode(
         &mut self,
         audit_path: &str,
         inode: &mut InodePtr,
         opts: FileAllocOpts,
-    ) -> FsResult<DeleteResult> {
+        release_block_id: Option<i64>,
+    ) -> FsResult<(DeleteResult, Option<BlockMeta>)> {
         let file = inode.as_file_mut()?;
 
-        if file.len == opts.len {
-            return Ok(DeleteResult::new());
+        let released = release_block_id.and_then(|id| file.release_unwritten_block(id));
+        let len_changed = file.len != opts.len;
+        let del_blocks = if len_changed {
+            let del_blocks = file.resize(opts.clone())?;
+            debug!("resize file {} success, opts: {:?}", audit_path, opts);
+            del_blocks
+        } else {
+            vec![]
+        };
+
+        // A release alone still changes the block list, so it has to be
+        // applied and journaled even when the length stays the same.
+        if !len_changed && released.is_none() {
+            return Ok((DeleteResult::new(), None));
         }
-        let del_blocks = file.resize(opts.clone())?;
-        debug!("resize file {} success, opts: {:?}", audit_path, opts);
 
         let writers_before = file.writer_clients();
         file.complete(file.len, &[], "", true)?;
@@ -1852,7 +1873,7 @@ impl FsDir {
         self.journal_writer
             .log_complete_file(self, audit_path, inode.as_file_ref()?, vec![])?;
 
-        Ok(del_res)
+        Ok((del_res, released))
     }
 
     pub fn assign_worker(

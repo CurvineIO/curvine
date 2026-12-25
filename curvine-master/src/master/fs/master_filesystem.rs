@@ -4645,6 +4645,21 @@ impl MasterFilesystem {
         inode_id: Option<i64>,
         opts: FileAllocOpts,
     ) -> FsResult<FileBlocks> {
+        self.resize_by_id_release(path, inode_id, opts, None)
+    }
+
+    /// `resize_by_id` that also drops `release_block_id`, a block that was
+    /// pre-allocated at create time and never written.
+    ///
+    /// The release rides on the resize request so a sparse extend does not
+    /// pay a separate CompleteFile that exists only to drop the block.
+    pub fn resize_by_id_release<T: AsRef<str>>(
+        &self,
+        path: T,
+        inode_id: Option<i64>,
+        opts: FileAllocOpts,
+        release_block_id: Option<i64>,
+    ) -> FsResult<FileBlocks> {
         opts.validate()?;
 
         let path = path.as_ref();
@@ -4659,7 +4674,7 @@ impl MasterFilesystem {
             self.worker_manager.read().available_bytes()
         };
 
-        let (del_res, inode_id) = {
+        let (del_res, inode_id, released_entry) = {
             let mut fs_dir = self.fs_dir.write();
             self.check_mount_write(path)?;
             let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
@@ -4677,12 +4692,35 @@ impl MasterFilesystem {
             // from it, and a view alias would resolve to the view (or to
             // nothing after it is unmounted).
             let canonical_path = fs_dir.get_inode_path(inode_id)?;
-            let del_res = fs_dir.resize_inode(&canonical_path, &mut inode, opts)?;
-            (del_res, inode_id)
+            // Only the creator of a still-registered pre-allocation may release
+            // it, exactly like CompleteFile's release_block_id.
+            let release = release_block_id.filter(|id| self.pre_alloc.lock().contains_key(id));
+            let (del_res, released) =
+                fs_dir.resize_inode(&canonical_path, &mut inode, opts, release)?;
+            let released_entry = released.and_then(|block| {
+                self.pre_alloc
+                    .lock()
+                    .remove(&block.id)
+                    .map(|entry| (block.id, entry))
+            });
+            (del_res, inode_id, released_entry)
         };
 
         if !del_res.blocks.is_empty() {
             self.remove_worker_blocks(&del_res);
+        }
+
+        // Settle the released block's remaining credit after the namespace
+        // lock is gone (same order as CompleteFile and delete).
+        if let Some((block_id, entry)) = released_entry {
+            let releases: Vec<_> = entry
+                .stamps
+                .iter()
+                .map(|&(worker_id, _)| (block_id, 0, worker_id))
+                .collect();
+            self.worker_manager
+                .write()
+                .settle_committed_blocks(&releases);
         }
 
         let blocks = {
@@ -10594,6 +10632,34 @@ mod tests {
         assert!(blocks.block_locs.is_empty());
         assert_eq!(blocks.status.len, 0);
         assert!(blocks.status.is_complete);
+        assert_eq!(scheduled_bytes(&fs), 0, "reservation must be returned");
+    }
+
+    #[test]
+    fn resize_releases_the_unwritten_first_block() {
+        let fs = first_block_fs("first-block-resize-release");
+        let status = fs.create("/a.log", true).unwrap();
+        let block = fs
+            .alloc_first_block("/a.log", status.id, ClientAddress::default())
+            .expect("empty file gets a first block");
+        assert_eq!(scheduled_bytes(&fs), status.block_size);
+
+        // The resize carries the release, so the extension allocates a fresh
+        // block instead of extending the untouched one into a hole no worker
+        // ever wrote.
+        let blocks = fs
+            .resize_by_id_release(
+                "/a.log",
+                Some(status.id),
+                FileAllocOpts::with_truncate(status.block_size),
+                Some(block.block.id),
+            )
+            .unwrap();
+
+        assert_eq!(blocks.status.len, status.block_size);
+        assert_eq!(blocks.block_locs.len(), 1);
+        assert_ne!(blocks.block_locs[0].block.id, block.block.id);
+        assert!(blocks.block_locs[0].block.alloc_opts.is_some());
         assert_eq!(scheduled_bytes(&fs), 0, "reservation must be returned");
     }
 

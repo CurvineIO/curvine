@@ -21,6 +21,7 @@ use curvine_fs_api::Path;
 use curvine_io::DataSlice;
 use curvine_model::{
     CommitBlock, FileAllocOpts, FileBlocks, FileStatus, LocatedBlock, SetAttrOpts, WriteFileBlocks,
+    CAP_RESIZE_RELEASE_BLOCK,
 };
 use curvine_runtime::common::FastHashSet;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
@@ -120,6 +121,26 @@ pub struct FsWriterBase {
 
 fn needs_append_block(file_blocks: &WriteFileBlocks, file_len: i64, pos: i64) -> bool {
     pos > file_len || (pos == file_len && file_blocks.get_block(pos).is_none())
+}
+
+/// Whether `resize` must publish block data before the master may move block
+/// boundaries.
+///
+/// Block writers and commit metadata always are data. An untouched
+/// pre-allocated `first_block` is not: a master that advertises
+/// [`CAP_RESIZE_RELEASE_BLOCK`] drops it on the resize request itself, and only
+/// an older master needs the flush that exists solely to release it.
+fn should_flush_before_resize(
+    cur_writer: bool,
+    cached_writers: usize,
+    has_commit_blocks: bool,
+    unwritten_first_block: bool,
+    release_on_resize: bool,
+) -> bool {
+    cur_writer
+        || cached_writers > 0
+        || has_commit_blocks
+        || (unwritten_first_block && !release_on_resize)
 }
 
 impl FsWriterBase {
@@ -288,14 +309,21 @@ impl FsWriterBase {
         Ok(())
     }
 
-    fn has_pending_blocks(&self) -> bool {
-        self.cur_writer.is_some()
-            || !self.cache_writers.is_empty()
-            || self.file_blocks.has_commit_blocks()
-            || self.first_block.is_some()
+    /// Whether the master drops a pre-allocated block on the resize request.
+    ///
+    /// A master that predates [`CAP_RESIZE_RELEASE_BLOCK`] would extend the
+    /// untouched block in place, leaving a hole no worker ever wrote.
+    fn resizes_with_release(&self) -> bool {
+        self.fs_context
+            .master_handshake()
+            .capabilities()
+            .iter()
+            .any(|cap| cap == CAP_RESIZE_RELEASE_BLOCK)
     }
 
-    /// Hands the unused pre-allocated block to the next CompleteFile.
+    /// Hands the unused pre-allocated block to the next request that releases
+    /// it: a CompleteFile, or a resize whose master advertises
+    /// [`CAP_RESIZE_RELEASE_BLOCK`].
     ///
     /// Taken before the request is sent: if the response is lost the block
     /// may already be gone on the master, so it must not be written later.
@@ -635,7 +663,8 @@ impl FsWriterBase {
     /// Resize the file to the specified length.
     ///
     /// This method coordinates the resize operation between client and master:
-    /// 1. Submit all pending blocks before resize to ensure data consistency
+    /// 1. Submit pending blocks before resize to ensure data consistency; an
+    ///    untouched pre-allocated first block is released by step 2 instead
     /// 2. Request master to resize the file metadata
     /// 3. Handle blocks that need reassignment due to resize
     /// 4. Update local writer state with new file blocks
@@ -657,14 +686,28 @@ impl FsWriterBase {
         // fallocate(2) extend on an open fd often follows fully committed
         // writes; forcing complete() whenever len > 0 can surface EIO from a
         // redundant metadata complete on an already-consistent file.
-        if self.has_pending_blocks() {
+        if should_flush_before_resize(
+            self.cur_writer.is_some(),
+            self.cache_writers.len(),
+            self.file_blocks.has_commit_blocks(),
+            self.first_block.is_some(),
+            self.resizes_with_release(),
+        ) {
             self.flush().await?;
         }
 
-        // Step 2: Execute resize operation
+        // Step 2: Execute the resize, releasing an untouched pre-allocated
+        // first block on the same request. The flush above already took the
+        // release when it ran, so the block is released exactly once.
+        let release_block_id = self.take_release_block();
         let file_blocks = self
             .fs_client
-            .resize_by_id(&self.path, self.file_blocks.status.id, opts)
+            .resize_by_id_release(
+                &self.path,
+                self.file_blocks.status.id,
+                opts,
+                release_block_id,
+            )
             .await?;
         let mut file_blocks = WriteFileBlocks::new(file_blocks);
         let block_size = file_blocks.status.block_size;
@@ -708,7 +751,8 @@ impl FsWriterBase {
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_writers_in_place, needs_append_block, record_durable_commit, PendingBlockWriter,
+        complete_writers_in_place, needs_append_block, record_durable_commit,
+        should_flush_before_resize, PendingBlockWriter,
     };
     use curvine_error::{FsError, FsResult};
     use curvine_model::{
@@ -761,6 +805,8 @@ mod tests {
         block_id: i64,
         block_len: i64,
         step: Rc<Cell<Step>>,
+        /// Optional counter so a test can assert a writer was never completed.
+        completes: Option<Rc<Cell<usize>>>,
     }
 
     impl ScriptedWriter {
@@ -769,6 +815,7 @@ mod tests {
                 block_id,
                 block_len,
                 step: Rc::new(Cell::new(step)),
+                completes: None,
             }
         }
 
@@ -779,6 +826,9 @@ mod tests {
 
     impl PendingBlockWriter for ScriptedWriter {
         async fn complete_block(&mut self) -> FsResult<CommitBlock> {
+            if let Some(completes) = &self.completes {
+                completes.set(completes.get() + 1);
+            }
             match self.step.get() {
                 Step::Commit => Ok(CommitBlock {
                     block_id: self.block_id,
@@ -801,6 +851,16 @@ mod tests {
         );
         for (block_id, step) in steps {
             writers.insert(block_id, ScriptedWriter::new(block_id, 64, step));
+        }
+        writers
+    }
+
+    /// Like [`writer_cache`], but every writer reports how often it was
+    /// completed.
+    fn counted_writer_cache(steps: Vec<(i64, Step)>, completes: Rc<Cell<usize>>) -> WriterCache {
+        let mut writers = writer_cache(steps);
+        for (_, writer) in writers.iter_mut() {
+            writer.completes = Some(completes.clone());
         }
         writers
     }
@@ -921,5 +981,55 @@ mod tests {
         assert!(durable_blocks.contains(&2));
         assert!(file_blocks.has_commit_blocks());
         assert!(writers.is_empty());
+    }
+
+    /// The resize pre-step completes writers only when this predicate says so.
+    /// An untouched pre-allocated block carries no data, so it must not send
+    /// any writer into `complete()` just to release it.
+    #[test]
+    fn resize_skips_the_flush_for_an_unwritten_first_block() {
+        let completes = Rc::new(Cell::new(0));
+        let mut writers = counted_writer_cache(vec![(1, Step::Commit)], completes.clone());
+        let mut commits = Vec::new();
+
+        // Only the pre-allocated block is pending and the master releases it on
+        // the resize request, so no writer is completed.
+        let flush = should_flush_before_resize(false, 0, false, true, true);
+        assert!(!flush, "an untouched first block is not data to publish");
+        if flush {
+            futures::executor::block_on(complete_writers_in_place(&mut writers, |commit| {
+                commits.push(commit.block_id);
+                Ok(())
+            }))
+            .expect("the scripted writer completes");
+        }
+        assert_eq!(
+            completes.get(),
+            0,
+            "resize must not flush an untouched block"
+        );
+        assert!(commits.is_empty());
+
+        // A cached writer still forces the flush, and is completed exactly once.
+        let flush = should_flush_before_resize(false, writers.len(), false, true, true);
+        assert!(flush, "a cached block writer is data to publish");
+        if flush {
+            futures::executor::block_on(complete_writers_in_place(&mut writers, |commit| {
+                commits.push(commit.block_id);
+                Ok(())
+            }))
+            .expect("the scripted writer completes");
+        }
+        assert_eq!(completes.get(), 1);
+        assert_eq!(commits, vec![1]);
+
+        // A commit block waiting for the master is data to publish too.
+        assert!(should_flush_before_resize(false, 0, true, false, true));
+        assert!(should_flush_before_resize(true, 0, false, false, true));
+
+        // A master without the capability would extend the untouched block
+        // into a hole, so the release keeps its own flush.
+        assert!(should_flush_before_resize(false, 0, false, true, false));
+        assert!(!should_flush_before_resize(false, 0, false, false, false));
     }
 }
