@@ -15,9 +15,9 @@
 use std::path::{Component, Path};
 
 use bytes::BytesMut;
-use curvine_core_error::err_box;
+use curvine_core_error::{err_box, err_ext};
 
-use crate::LabResult;
+use crate::{LabError, LabResult};
 
 /// Helpers that do not belong to any single raft component.
 pub struct RaftUtils;
@@ -31,7 +31,9 @@ impl RaftUtils {
                 .components()
                 .any(|component| !matches!(component, Component::Normal(_)))
         {
-            return err_box!("snapshot file path must be relative: {path}");
+            return err_ext!(LabError::invalid(format!(
+                "snapshot file path must be relative: {path}"
+            )));
         }
         Ok(Path::new(dir).join(relative).display().to_string())
     }
