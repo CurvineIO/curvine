@@ -288,11 +288,15 @@ impl FsWriterBase {
         Ok(())
     }
 
-    fn has_pending_blocks(&self) -> bool {
+    /// Writer state that a `resize` must flush before crossing the master
+    /// RPC: writers holding data, or commit blocks whose metadata still
+    /// waits for the master. An untouched `first_block` does not count:
+    /// flushing it only releases the pre-allocation, which is the extra RPC
+    /// a sparse write pays today.
+    fn has_flushable_writers(&self) -> bool {
         self.cur_writer.is_some()
             || !self.cache_writers.is_empty()
             || self.file_blocks.has_commit_blocks()
-            || self.first_block.is_some()
     }
 
     /// Hands the unused pre-allocated block to the next CompleteFile.
@@ -657,8 +661,18 @@ impl FsWriterBase {
         // fallocate(2) extend on an open fd often follows fully committed
         // writes; forcing complete() whenever len > 0 can surface EIO from a
         // redundant metadata complete on an already-consistent file.
-        if self.has_pending_blocks() {
+        //
+        // An untouched first_block is not flushable state: a flush would
+        // only release the pre-allocation, the extra RPC a sparse write
+        // pays. When nothing else is pending, drop the local handle
+        // without the release; the master keeps the tolerated "allocated
+        // but never written" block until the file's CompleteFile cleans
+        // it up. When a flush does run, `complete0` releases the handle
+        // in the same request as before.
+        if self.has_flushable_writers() {
             self.flush().await?;
+        } else {
+            self.first_block = None;
         }
 
         // Step 2: Execute resize operation
