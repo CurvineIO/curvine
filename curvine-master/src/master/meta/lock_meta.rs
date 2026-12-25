@@ -64,18 +64,6 @@ impl LockValidity {
     }
 }
 
-/// Distinct client ids holding a session-owned lock in `locks`.
-///
-/// Only these need an entry in the client ownership index (#1880): legacy locks
-/// keep the `lock_expire_time` path and are never reclaimed per client.
-pub(crate) fn session_owned_clients(locks: &[FileLock]) -> HashSet<String> {
-    locks
-        .iter()
-        .filter(|lock| lock.session_owned)
-        .map(|lock| lock.client_id.clone())
-        .collect()
-}
-
 #[derive(Default, Serialize, Deserialize)]
 pub struct LockMeta {
     plock: HashMap<String, Vec<FileLock>>,

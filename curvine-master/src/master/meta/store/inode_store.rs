@@ -15,7 +15,7 @@
 use crate::master::fs::DeleteResult;
 use crate::master::meta::inode::ttl::TtlBucketList;
 use crate::master::meta::inode::{Inode, InodeFile, InodePath, InodePtr, InodeView, ROOT_INODE_ID};
-use crate::master::meta::store::{InodeWriteBatch, RocksInodeStore};
+use crate::master::meta::store::{ClientOwnerIndex, InodeWriteBatch, RocksInodeStore};
 use crate::master::meta::{FileSystemStats, FsDir, LockMeta};
 use crate::master::Master;
 use crate::master::MetadataCodec;
@@ -41,12 +41,23 @@ struct SnapshotData {
     dirs: HashMap<i64, InodeView>,
     /// Files sorted by id, reduced to what assembling the tree needs.
     files: Vec<(i64, FileSlot)>,
+    /// Derived client ownership hints collected during the scan.
+    writer_owners: Vec<(String, i64)>,
+    lock_owners: Vec<(String, i64)>,
 }
 
-/// What one inode-range scan produced: its directories and its files.
-type InodeRangePart = (Vec<(i64, InodeView)>, Vec<(i64, FileSlot)>);
-/// All directories by id, and all files sorted by id.
-type LoadedInodes = (HashMap<i64, InodeView>, Vec<(i64, FileSlot)>);
+/// What one inode-range scan produced: its directories, files, and writer hints.
+type InodeRangePart = (
+    Vec<(i64, InodeView)>,
+    Vec<(i64, FileSlot)>,
+    Vec<(String, i64)>,
+);
+/// All directories by id, all files sorted by id, and all writer hints.
+type LoadedInodes = (
+    HashMap<i64, InodeView>,
+    Vec<(i64, FileSlot)>,
+    Vec<(String, i64)>,
+);
 
 /// Upper bound on restore scan threads.
 const RESTORE_MAX_THREADS: usize = 16;
@@ -148,34 +159,17 @@ pub struct PurgeItem {
 /// The index is derived state: it is rebuilt from the inode/lock records if it is
 /// ever lost, and every entry is verified against the inode before it is acted on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
 pub enum OwnerKind {
     /// A lock in the per-inode lock table (session-owned owners only).
-    Lock = 1,
+    Lock,
     /// A writer marker inside the inode (`WriteFeature`).
-    Writer = 2,
-}
-
-impl OwnerKind {
-    pub fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    pub fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            1 => Some(Self::Lock),
-            2 => Some(Self::Writer),
-            _ => None,
-        }
-    }
+    Writer,
 }
 
 pub enum PurgeTarget {
     Dir(InodeView),
     File(i64),
 }
-
-use crate::master::meta::session_owned_clients;
 
 // Currently, only RockSDB is supported.
 // Note: InodeStore is intentionally NOT Clone.
@@ -186,6 +180,7 @@ pub struct InodeStore {
     pub(crate) store: Arc<RocksInodeStore>,
     pub(crate) fs_stats: Arc<FileSystemStats>,
     ttl_bucket_list: Arc<TtlBucketList>,
+    client_owners: ClientOwnerIndex,
 }
 
 impl InodeStore {
@@ -196,6 +191,7 @@ impl InodeStore {
             store: Arc::new(store),
             fs_stats: Arc::new(FileSystemStats::new()?),
             ttl_bucket_list,
+            client_owners: ClientOwnerIndex::new(),
         })
     }
 
@@ -203,58 +199,17 @@ impl InodeStore {
         self.ttl_bucket_list.clone()
     }
 
-    /// Stage the client ownership index for one inode's writer markers.
-    ///
-    /// Lives in the apply path so the leader, followers and journal replay all
-    /// derive the same index from the same journaled facts, and rides in the same
-    /// batch as the inode write so the two can never diverge (#1880).
-    fn stage_writer_owners(
-        &self,
-        batch: &mut InodeWriteBatch<'_>,
-        ino: i64,
-        before: &[String],
-        after: &[String],
-    ) -> CommonResult<()> {
-        let before: HashSet<&String> = before.iter().collect();
-        let after: HashSet<&String> = after.iter().collect();
-        for client in after.difference(&before) {
-            batch.add_client_owner(client.as_str(), OwnerKind::Writer, ino)?;
-        }
-        for client in before.difference(&after) {
-            batch.remove_client_owner(client.as_str(), OwnerKind::Writer, ino)?;
-        }
-        Ok(())
-    }
-
-    /// Stage the client ownership index for one inode's session-owned locks.
-    fn stage_lock_owners(
-        &self,
-        batch: &mut InodeWriteBatch<'_>,
-        ino: i64,
-        before: &HashSet<String>,
-        after: &[FileLock],
-    ) -> CommonResult<()> {
-        let after = session_owned_clients(after);
-        for client in after.difference(before) {
-            batch.add_client_owner(client, OwnerKind::Lock, ino)?;
-        }
-        for client in before.difference(&after) {
-            batch.remove_client_owner(client, OwnerKind::Lock, ino)?;
-        }
-        Ok(())
-    }
-
-    /// Record one ownership hint. The lock table is the source of truth, so the
-    /// lock-owner index is always derivable from it; the rebuild is exercised
-    /// only by `client_owner_tests`. The apply paths above ride in the same
-    /// batch through [`InodeWriteBatch::add_client_owner`].
+    /// Record one ownership hint. The inode writer markers and lock table are
+    /// the source of truth; this is only used by focused tests.
+    #[cfg(test)]
     pub fn add_client_owner(&self, client_id: &str, kind: OwnerKind, ino: i64) -> CommonResult<()> {
-        self.store.add_client_owner(client_id, kind, ino)
+        self.client_owners.add(client_id, kind, ino);
+        Ok(())
     }
 
     /// Ownership hints held by `client_id`, for the session reaper (#1884).
     pub fn get_client_owners(&self, client_id: &str) -> CommonResult<Vec<(OwnerKind, i64)>> {
-        self.store.get_client_owners(client_id)
+        Ok(self.client_owners.get_client_owners(client_id))
     }
 
     /// At most `limit` hints of `client_id`, optionally of one `kind` (#1884).
@@ -264,18 +219,19 @@ impl InodeStore {
         kind: Option<OwnerKind>,
         limit: usize,
     ) -> CommonResult<Vec<(OwnerKind, i64)>> {
-        self.store.get_client_owners_limited(client_id, kind, limit)
+        Ok(self
+            .client_owners
+            .get_client_owners_limited(client_id, kind, limit))
     }
 
-    /// Resumable scan over the lock hints of every client (#1884). See
-    /// [`RocksInodeStore::scan_lock_owners`].
+    /// Resumable scan over the lock hints of every client (#1884).
     #[allow(clippy::type_complexity)]
     pub fn scan_lock_owners(
         &self,
         cursor: Option<&[u8]>,
         limit: usize,
     ) -> CommonResult<(Vec<(String, i64, Vec<u8>)>, Option<Vec<u8>>)> {
-        self.store.scan_lock_owners(cursor, limit)
+        self.client_owners.scan_lock_owners(cursor, limit)
     }
 
     /// Drop one ownership hint. The reaper calls this after acting on a hint, and
@@ -287,7 +243,8 @@ impl InodeStore {
         kind: OwnerKind,
         ino: i64,
     ) -> CommonResult<()> {
-        self.store.remove_client_owner(client_id, kind, ino)
+        self.client_owners.remove(client_id, kind, ino);
+        Ok(())
     }
 
     pub fn apply_add(&self, parent: &InodeView, child: &InodeView) -> CommonResult<()> {
@@ -297,15 +254,18 @@ impl InodeStore {
         batch.write_inode(parent)?;
         batch.add_child(parent.id(), child.name(), child.id())?;
 
+        batch.commit()?;
+
         // A freshly allocated inode has no stored predecessor, so every writer
         // marker it carries is new (#1880).
-        if child.is_file() {
-            for client in child.writer_clients() {
-                batch.add_client_owner(&client, OwnerKind::Writer, child.id())?;
+        if let InodeView::File(file) = child {
+            if let Some(write) = file.write_feature() {
+                for client in &write.clients {
+                    self.client_owners
+                        .add(client, OwnerKind::Writer, child.id());
+                }
             }
         }
-
-        batch.commit()?;
 
         self.ttl_bucket_list.add(child);
 
@@ -339,6 +299,7 @@ impl InodeStore {
         // an earlier item.
         let mut staged: HashMap<i64, Option<InodeView>> = HashMap::new();
         let mut ttl_removals = Vec::new();
+        let mut owner_removals = Vec::new();
         let mut del_res = DeleteResult::new();
         let mut deleted_files = 0i64;
         let mut deleted_dirs = 0i64;
@@ -368,6 +329,7 @@ impl InodeStore {
                         &mut batch,
                         &mut staged,
                         &mut ttl_removals,
+                        &mut owner_removals,
                     )?;
                     del_res.inodes += res.inodes;
                     del_res.bytes += res.bytes;
@@ -378,6 +340,7 @@ impl InodeStore {
         }
 
         batch.commit()?;
+        self.client_owners.remove_writers(&owner_removals);
 
         for inode in &ttl_removals {
             self.ttl_bucket_list.remove(inode);
@@ -407,6 +370,7 @@ impl InodeStore {
         // Borrow nodes while walking instead of repeatedly cloning subtrees.
         stack.push_back((parent.id(), del_name, del));
         let mut del_res = DeleteResult::new();
+        let mut owner_removals = Vec::new();
         let mut deleted_files = 0i64;
         let mut deleted_dirs = 0i64;
 
@@ -430,7 +394,12 @@ impl InodeStore {
 
                 _ => {
                     deleted_files += 1;
-                    let res = self.decrement_inode_nlink(inode.id(), ctime, &mut batch)?;
+                    let res = self.decrement_inode_nlink(
+                        inode.id(),
+                        ctime,
+                        &mut batch,
+                        &mut owner_removals,
+                    )?;
                     del_res.inodes += res.inodes;
                     del_res.bytes += res.bytes;
                     del_res.blocks.extend(res.blocks);
@@ -439,6 +408,7 @@ impl InodeStore {
         }
 
         batch.commit()?;
+        self.client_owners.remove_writers(&owner_removals);
 
         if deleted_files > 0 {
             self.fs_stats.add_file_count(-deleted_files);
@@ -596,14 +566,9 @@ impl InodeStore {
                 batch.add_location(commit.block_id, item)?;
             }
         }
-        self.stage_writer_owners(
-            &mut batch,
-            file.id(),
-            writers_before,
-            &file.writer_clients(),
-        )?;
 
         batch.commit()?;
+        self.sync_file_writer_owners(file, writers_before);
 
         // Refresh TTL index in case set_attr_opts changed ttl_ms/ttl_action or
         // file.complete() advanced mtime (TTL expiration = mtime + ttl_ms).
@@ -619,13 +584,9 @@ impl InodeStore {
     ) -> CommonResult<()> {
         let mut batch = self.store.new_batch();
         batch.write_inode(file)?;
-        self.stage_writer_owners(
-            &mut batch,
-            file.id(),
-            writers_before,
-            &file.writer_clients(),
-        )?;
-        batch.commit()
+        batch.commit()?;
+        self.sync_file_writer_owners(file, writers_before);
+        Ok(())
     }
 
     pub fn apply_reopen_file(
@@ -635,13 +596,15 @@ impl InodeStore {
     ) -> CommonResult<()> {
         let mut batch = self.store.new_batch();
         batch.write_inode(file)?;
-        self.stage_writer_owners(
-            &mut batch,
-            file.id(),
-            writers_before,
-            &file.writer_clients(),
-        )?;
-        batch.commit()
+        batch.commit()?;
+        self.sync_file_writer_owners(file, writers_before);
+        Ok(())
+    }
+
+    fn sync_file_writer_owners(&self, file: &InodeView, writers_before: &[String]) {
+        let writers_after = file.writer_clients();
+        self.client_owners
+            .sync_writers(file.id(), writers_before, &writers_after);
     }
 
     pub fn apply_set_attr(&self, inodes: Vec<InodeView>) -> CommonResult<()> {
@@ -744,13 +707,15 @@ impl InodeStore {
 
         // Decrement nlink count of the file being unlinked.
         // If nlink reaches 0 the inode is also deleted and del_res.blocks will be populated.
+        let mut owner_removals = Vec::new();
         let del_res = if let InodeView::File(_) = child {
-            self.decrement_inode_nlink(child.id(), ctime, &mut batch)?
+            self.decrement_inode_nlink(child.id(), ctime, &mut batch, &mut owner_removals)?
         } else {
             DeleteResult::new()
         };
 
         batch.commit()?;
+        self.client_owners.remove_writers(&owner_removals);
 
         self.fs_stats.decrement_file_count();
 
@@ -783,9 +748,12 @@ impl InodeStore {
 
         // Decrement nlink count of the original inode.
         // If nlink reaches 0 the inode is also deleted and del_res.blocks will be populated.
-        let del_res = self.decrement_inode_nlink(inode_id, ctime, &mut batch)?;
+        let mut owner_removals = Vec::new();
+        let del_res =
+            self.decrement_inode_nlink(inode_id, ctime, &mut batch, &mut owner_removals)?;
 
         batch.commit()?;
+        self.client_owners.remove_writers(&owner_removals);
 
         self.fs_stats.decrement_file_count();
 
@@ -798,11 +766,18 @@ impl InodeStore {
         inode_id: i64,
         ctime: i64,
         batch: &mut InodeWriteBatch<'_>,
+        owner_removals: &mut Vec<(String, i64)>,
     ) -> CommonResult<DeleteResult> {
         let mut staged = HashMap::new();
         let mut ttl_removals = Vec::new();
-        let del_res =
-            self.stage_decrement_nlink(inode_id, ctime, batch, &mut staged, &mut ttl_removals)?;
+        let del_res = self.stage_decrement_nlink(
+            inode_id,
+            ctime,
+            batch,
+            &mut staged,
+            &mut ttl_removals,
+            owner_removals,
+        )?;
 
         for inode in &ttl_removals {
             self.ttl_bucket_list.remove(inode);
@@ -812,6 +787,7 @@ impl InodeStore {
 
     // Stages one nlink decrement, reading through `staged` so repeated names of
     // the same inode inside a purge batch accumulate instead of resetting.
+    #[allow(clippy::too_many_arguments)]
     fn stage_decrement_nlink(
         &self,
         inode_id: i64,
@@ -819,6 +795,7 @@ impl InodeStore {
         batch: &mut InodeWriteBatch<'_>,
         staged: &mut HashMap<i64, Option<InodeView>>,
         ttl_removals: &mut Vec<InodeView>,
+        owner_removals: &mut Vec<(String, i64)>,
     ) -> CommonResult<DeleteResult> {
         let mut del_res = DeleteResult::new();
         let mut inode_view = match staged.remove(&inode_id) {
@@ -850,10 +827,14 @@ impl InodeStore {
 
         if last_link {
             // The inode is about to disappear, so no client can own writer state
-            // on it any more. Staged in the same batch as the delete, which also
-            // covers recursive delete and purge (#1880).
-            for client in inode_view.writer_clients() {
-                batch.remove_client_owner(&client, OwnerKind::Writer, inode_id)?;
+            // on it any more. Applied to the index only after the batch commits,
+            // which also covers recursive delete and purge (#1880).
+            if let InodeView::File(file) = &inode_view {
+                if let Some(write) = file.write_feature() {
+                    for client in &write.clients {
+                        owner_removals.push((client.clone(), inode_id));
+                    }
+                }
             }
             batch.delete_inode(inode_id)?;
             ttl_removals.push(inode_view);
@@ -930,11 +911,27 @@ impl InodeStore {
         timer.mark("scan_edges");
 
         // --- 1b. Scan and decode inodes CF in parallel id ranges ---
-        let (dirs, files) = self.load_inodes()?;
+        let (dirs, files, writer_owners) = self.load_inodes()?;
         timer.inode_count = dirs.len() + files.len();
         timer.mark("scan_inodes");
 
-        Ok(SnapshotData { edges, dirs, files })
+        let mut lock_owners = Vec::new();
+        self.store.scan_locks(|ino, meta| {
+            let (plock, flock) = meta.locks();
+            for lock in plock.values().flatten().chain(flock.values()) {
+                if lock.session_owned {
+                    lock_owners.push((lock.client_id.clone(), ino));
+                }
+            }
+        })?;
+
+        Ok(SnapshotData {
+            edges,
+            dirs,
+            files,
+            writer_owners,
+            lock_owners,
+        })
     }
 
     /// Reads the inodes column family with one thread per id range. Ranges are
@@ -943,7 +940,7 @@ impl InodeStore {
     /// keys are big-endian, so it scans after every positive id.
     fn load_inodes(&self) -> CommonResult<LoadedInodes> {
         let Some((first, last)) = self.store.inode_id_bounds()? else {
-            return Ok((HashMap::new(), Vec::new()));
+            return Ok((HashMap::new(), Vec::new(), Vec::new()));
         };
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -967,18 +964,21 @@ impl InodeStore {
             Ok(parts)
         })?;
 
-        let dir_count = parts.iter().map(|(d, _)| d.len()).sum();
-        let file_count = parts.iter().map(|(_, f)| f.len()).sum();
+        let dir_count = parts.iter().map(|(d, _, _)| d.len()).sum();
+        let file_count = parts.iter().map(|(_, f, _)| f.len()).sum();
+        let owner_count = parts.iter().map(|(_, _, o)| o.len()).sum();
         let mut dirs = HashMap::with_capacity(dir_count);
         let mut files = Vec::with_capacity(file_count);
-        for (part_dirs, part_files) in parts {
+        let mut writer_owners = Vec::with_capacity(owner_count);
+        for (part_dirs, part_files, part_owners) in parts {
             dirs.extend(part_dirs);
             files.extend(part_files);
+            writer_owners.extend(part_owners);
         }
         if !files.is_sorted_by_key(|(id, _)| *id) {
             files.sort_unstable_by_key(|(id, _)| *id);
         }
-        Ok((dirs, files))
+        Ok((dirs, files, writer_owners))
     }
 
     /// Splits the ids `first..=last` into up to `parts` ordered ranges
@@ -1013,6 +1013,7 @@ impl InodeStore {
         };
         let mut dirs = Vec::new();
         let mut files = Vec::new();
+        let mut writer_owners = Vec::new();
         for item in iter {
             let (key, value) = try_err!(item);
             let id = RocksUtils::i64_from_bytes(&key)?;
@@ -1020,6 +1021,13 @@ impl InodeStore {
             if inode.is_dir() {
                 dirs.push((id, inode));
             } else {
+                if let InodeView::File(file) = &inode {
+                    if let Some(write) = file.write_feature() {
+                        for client in &write.clients {
+                            writer_owners.push((client.clone(), id));
+                        }
+                    }
+                }
                 let slot = FileSlot {
                     ttl: FileTtl::of(&inode),
                     linked: false,
@@ -1027,7 +1035,7 @@ impl InodeStore {
                 files.push((id, slot));
             }
         }
-        Ok((dirs, files))
+        Ok((dirs, files, writer_owners))
     }
 
     /// Phase 2 + 3: Assemble the in-memory directory tree from bulk-loaded data.
@@ -1043,6 +1051,8 @@ impl InodeStore {
             mut edges,
             mut dirs,
             mut files,
+            writer_owners,
+            lock_owners,
         } = data;
 
         // Load root metadata from the bulk-loaded inodes (or create default).
@@ -1149,6 +1159,7 @@ impl InodeStore {
         if has_repairs {
             repair_batch.commit()?;
         }
+        self.client_owners.rebuild(writer_owners, lock_owners);
         timer.mark("build_tree");
 
         Ok((last_inode_id, root))
@@ -1441,6 +1452,7 @@ impl InodeStore {
 
         let conf = self.store.db.conf().clone();
         let data_dir = conf.data_dir.clone();
+        self.client_owners.clear();
 
         // The database points to a temporary directory, which releases the lock.
         let tmp_path = Utils::temp_file();
@@ -1533,8 +1545,9 @@ impl InodeStore {
     ) -> CommonResult<()> {
         let mut batch = self.store.new_batch();
         batch.set_locks(id, locks)?;
-        self.stage_lock_owners(&mut batch, id, before, locks)?;
-        batch.commit()
+        batch.commit()?;
+        self.client_owners.sync_locks(id, before, locks);
+        Ok(())
     }
 
     pub fn get_rocksdb_metrics(&self) -> CommonResult<HashMap<String, u64>> {

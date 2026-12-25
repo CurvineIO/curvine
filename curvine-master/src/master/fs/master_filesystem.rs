@@ -4793,10 +4793,10 @@ impl MasterFilesystem {
     /// Hint counts come from the ownership index, so a session that owns a lot of
     /// state is visible *before* it expires.
     ///
-    /// Cost: one `fs_dir.read()` and one unbounded ownership-index prefix scan per
+    /// Cost: one `fs_dir.read()` and one in-memory ownership-index lookup per
     /// session, on every call. That suits polling with fleets of hundreds of
     /// mounts; a caller that needs more must page or cap. The read guard is taken
-    /// per session on purpose, so metadata writers can run between scans instead
+    /// per session on purpose, so metadata writers can run between lookups instead
     /// of waiting for the whole fleet.
     pub fn session_summary(&self) -> FsResult<Vec<SessionSummary>> {
         // Session times are `monotonic_ms` values: judge `live` on that clock and
@@ -4870,7 +4870,7 @@ impl MasterFilesystem {
     }
 
     /// One bounded slice of the lock hints of every client, for the reaper's
-    /// orphan pass. See `RocksInodeStore::scan_lock_owners`.
+    /// orphan pass. See `ClientOwnerIndex::scan_lock_owners`.
     #[allow(clippy::type_complexity)]
     pub fn scan_lock_owners(
         &self,
