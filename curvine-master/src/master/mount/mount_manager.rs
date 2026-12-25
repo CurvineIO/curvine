@@ -528,6 +528,10 @@ impl MountManager {
         self.mount_table.get_mount_info(path)
     }
 
+    pub fn has_fs_mode_mount(&self) -> bool {
+        self.mount_table.has_fs_mode_mount()
+    }
+
     /// Reject a mutating HTTP/API request on a standby or replaying master.
     pub fn check_serving(&self) -> FsResult<()> {
         self.master_fs.master_monitor.check_serving()
