@@ -49,11 +49,13 @@ fn is_strong(tag: &str) -> bool {
 ///
 /// S3 also accepts an unquoted value, and comparison is case-insensitive
 /// because digests are compared as text.
-fn etag_value(tag: &str) -> String {
-    tag.trim()
-        .trim_start_matches("W/")
-        .trim_matches('"')
-        .to_ascii_lowercase()
+pub(crate) fn etag_value(tag: &str) -> String {
+    let trimmed = tag.trim();
+    let without_weak = trimmed
+        .strip_prefix("W/")
+        .or_else(|| trimmed.strip_prefix("w/"))
+        .unwrap_or(trimmed);
+    without_weak.trim_matches('"').to_ascii_lowercase()
 }
 
 /// Conditional request headers, as received.
@@ -1019,13 +1021,7 @@ fn parse_nonneg_i32(raw: Option<&str>, name: &str) -> Result<Option<u32>, String
 ///
 /// Quoting and a weak prefix are presentation; the digest is what must match.
 fn same_etag(left: &str, right: &str) -> bool {
-    fn value(tag: &str) -> String {
-        tag.trim()
-            .trim_start_matches("W/")
-            .trim_matches('"')
-            .to_ascii_lowercase()
-    }
-    value(left) == value(right)
+    etag_value(left) == etag_value(right)
 }
 
 /// S3 minimum size for a part other than the last one.
@@ -1152,11 +1148,7 @@ fn completed_parts_digest(parts: &[(String, u32)]) -> String {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
     for (etag, part_num) in parts {
-        let clean = etag
-            .trim()
-            .trim_start_matches("W/")
-            .trim_matches('"')
-            .to_ascii_lowercase();
+        let clean = etag_value(etag);
         hasher.update(part_num.to_le_bytes());
         hasher.update(b":");
         hasher.update(clean.as_bytes());
@@ -1434,7 +1426,7 @@ impl crate::s3::s3_api::MultiUploadObjectHandler for S3Handlers {
                 // as a 400, while a genuine I/O failure stays a 500.
                 return Err(e);
             }
-            part_etags.push(etag.trim_matches('"').to_ascii_lowercase());
+            part_etags.push(etag_value(etag));
         }
 
         if let Err(e) = writer.complete().await {
@@ -1689,11 +1681,12 @@ impl ListObjectVersionsHandler for S3Handlers {
 fn multipart_etag(part_etags: &[String]) -> String {
     let mut ctx = md5::Context::new();
     for etag in part_etags {
-        match hex::decode(etag) {
+        let clean = etag_value(etag);
+        match hex::decode(&clean) {
             Ok(bytes) => ctx.consume(&bytes),
             // A part ETag that is not a hex MD5 cannot be part of a spec ETag;
             // hashing its text keeps the value deterministic.
-            Err(_) => ctx.consume(etag.as_bytes()),
+            Err(_) => ctx.consume(clean.as_bytes()),
         }
     }
     format!("\"{:x}-{}\"", ctx.compute(), part_etags.len())
@@ -1729,6 +1722,20 @@ mod multipart_etag_tests {
     fn multipart_etag_is_not_a_placeholder() {
         let etag = multipart_etag(&["d41d8cd98f00b204e9800998ecf8427e".to_string()]);
         assert!(!etag.contains("not-computed"), "{etag}");
+    }
+
+    #[test]
+    fn multipart_etag_normalizes_weak_quoted_and_padded_parts() {
+        let plain = multipart_etag(&["d41d8cd98f00b204e9800998ecf8427e".to_string()]);
+        for form in [
+            "\"d41d8cd98f00b204e9800998ecf8427e\"",
+            "W/\"d41d8cd98f00b204e9800998ecf8427e\"",
+            "w/\"D41D8CD98F00B204E9800998ECF8427E\"",
+            " \"d41d8cd98f00b204e9800998ecf8427e\" ",
+            " W/\"d41d8cd98f00b204e9800998ecf8427e\" ",
+        ] {
+            assert_eq!(multipart_etag(&[form.to_string()]), plain, "{form}");
+        }
     }
 }
 
@@ -1884,9 +1891,27 @@ mod precondition_tests {
         assert!(is_strong("abc"));
         assert!(!is_strong("W/\"abc\""));
         assert!(!is_strong("w/\"abc\""));
-        for form in ["\"a826\"", "a826", "W/\"a826\"", "\"A826\""] {
+        for form in [
+            "\"a826\"",
+            "a826",
+            "W/\"a826\"",
+            "w/\"a826\"",
+            "\"A826\"",
+            " w/\"A826\" ",
+        ] {
             assert_eq!(etag_value(form), "a826", "{form}");
         }
+        assert_eq!(
+            evaluate_precondition_headers(
+                &Preconditions {
+                    if_none_match: Some("w/\"a826\"".to_string()),
+                    ..Default::default()
+                },
+                Some("\"a826\""),
+                None
+            ),
+            Some(304)
+        );
     }
 }
 
