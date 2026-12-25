@@ -32,14 +32,11 @@ use std::path::Path;
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
     apply_task_report_progress, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
-    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate, STALE_TASK_ID_BATCH,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
 const TRANSFER_SCHEMA_VERSION: i64 = SPEC_SCHEMA_VERSION as i64;
-/// Task ids per `IN (...)` batch when marking stale attempts. Keeps the
-/// parameter count below SQLite's limit while still using one query per batch.
-const STALE_TASK_ID_BATCH: usize = 256;
 
 pub struct SqliteTransferStore {
     conn: Mutex<Connection>,

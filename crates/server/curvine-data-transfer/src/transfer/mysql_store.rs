@@ -28,16 +28,13 @@ use super::sql_record::{job_record_json, task_record_json, SCHEMA_LOCK_WAIT_SECS
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
     apply_task_report_progress, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
-    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate, STALE_TASK_ID_BATCH,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 5;
 const TRANSFER_SCHEMA_VERSION: u64 = SPEC_SCHEMA_VERSION;
 const TRANSFER_SCHEMA_V3: u64 = 3;
 const TRANSFER_SCHEMA_V4: u64 = 4;
-/// Task ids per `IN (...)` batch when marking stale attempts. Keeps the
-/// placeholder list bounded while still using one query per batch.
-const STALE_TASK_ID_BATCH: usize = 256;
 
 type JobRow = (String, u32, Option<Vec<u8>>);
 type TaskRow = (String, Option<Vec<u8>>, Option<String>);

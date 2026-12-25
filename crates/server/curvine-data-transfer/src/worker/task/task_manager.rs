@@ -504,11 +504,8 @@ impl TaskManager {
         } else {
             self.report_interval
         };
-        // Never sleep past half the stale window, otherwise the next heartbeat
-        // can arrive after the deadline renewed by the previous one.
-        let heartbeat_interval = report_interval
-            .min(self.task_stale_timeout / 2)
-            .max(Duration::from_millis(1));
+        let heartbeat_interval =
+            queued_heartbeat_interval(report_interval, self.task_stale_timeout);
         let initial_heartbeat_delay = queued_heartbeat_delay(
             &context.info.task_id,
             self.task_stale_timeout,
@@ -1047,6 +1044,15 @@ fn default_task_stale_timeout() -> Duration {
         .as_duration()
 }
 
+/// Interval between queued attempt heartbeats. Never sleep past half the stale
+/// window, otherwise the next heartbeat can arrive after the deadline renewed
+/// by the previous one; keep a 1ms floor so the loop always yields.
+fn queued_heartbeat_interval(report_interval: Duration, stale_timeout: Duration) -> Duration {
+    report_interval
+        .min(stale_timeout / 2)
+        .max(Duration::from_millis(1))
+}
+
 /// Delay before a queued attempt's first heartbeat. Waiting half the stale
 /// timeout means tasks admitted before then send no queued report at all, and
 /// the per-task offset spreads the heartbeats of one dispatch wave.
@@ -1142,9 +1148,10 @@ mod task_result_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        admit_task, priced_inflight_bytes, publish, queued_heartbeat_delay, release_admission,
-        reserve_slot, AdmissionSlot, JobExecutor, JobRegistry, Published, TaskContext,
-        TaskEnvelope, TaskManager, TaskStore, TaskSubmitResult,
+        admit_task, priced_inflight_bytes, publish, queued_heartbeat_delay,
+        queued_heartbeat_interval, release_admission, reserve_slot, AdmissionSlot, JobExecutor,
+        JobRegistry, Published, TaskContext, TaskEnvelope, TaskManager, TaskStore,
+        TaskSubmitResult,
     };
     use crate::worker::task::{JobFuture, JobPlugin, ProgressReporter, ResourceClass, TaskOutcome};
     use curvine_config::ClusterConf;
@@ -1206,6 +1213,24 @@ mod tests {
                 "delay plus jitter must stay before the stale deadline"
             );
         }
+    }
+
+    #[test]
+    fn queued_heartbeat_interval_stays_inside_the_stale_window() {
+        let stale = Duration::from_secs(60);
+        let interval = queued_heartbeat_interval(Duration::from_secs(10), stale);
+        assert_eq!(interval, Duration::from_secs(10));
+        assert!(interval <= stale / 2);
+        assert!(interval >= Duration::from_millis(1));
+
+        // A report interval larger than half the stale window is clamped.
+        let clamped = queued_heartbeat_interval(Duration::from_secs(10), Duration::from_secs(20));
+        assert_eq!(clamped, Duration::from_secs(10));
+        assert!(clamped <= Duration::from_secs(20) / 2);
+
+        // Degenerate inputs still yield a non-zero interval.
+        let floor = queued_heartbeat_interval(Duration::ZERO, Duration::ZERO);
+        assert_eq!(floor, Duration::from_millis(1));
     }
 
     #[test]

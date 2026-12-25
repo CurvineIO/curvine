@@ -2235,6 +2235,8 @@ impl TransferStore for PostgresTransferStore {
             if !owner_valid {
                 return Ok(Vec::new());
             }
+            // `task_ids` is one array parameter, so no placeholder batching
+            // is needed here.
             let rows = tx
                 .query(
                     "select record_json, spec_blob from transfer_tasks

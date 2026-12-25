@@ -1361,12 +1361,25 @@ where
         .collect::<Vec<_>>()
         .await;
         let mut confirmed_stale = Vec::new();
+        let mut failed_probes = 0usize;
+        let mut first_error = None;
         for probe in probes {
             match probe {
                 Ok(Some(task_id)) => confirmed_stale.push(task_id),
                 Ok(None) => {}
-                Err(err) => warn!("Ignoring stale task probe failure: {}", err),
+                Err(err) => {
+                    failed_probes += 1;
+                    if first_error.is_none() {
+                        first_error = Some(err.to_string());
+                    }
+                }
             }
+        }
+        if let Some(err) = first_error {
+            warn!(
+                "Ignoring {} stale task probe failure(s) for job {}: {}",
+                failed_probes, job.job_id, err
+            );
         }
         Ok(confirmed_stale)
     }
