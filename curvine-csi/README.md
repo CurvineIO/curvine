@@ -162,6 +162,8 @@ What to edit before you apply, if your cluster differs:
   | --- | --- | --- |
   | `FUSE_STAGING_BASE_DIR` | `/var/lib/kubelet/plugins/kubernetes.io/csi/curvine` | Embedded mode: each mount is staged at `<base>/<mount-key>/fuse-mount`. This is the container's view of `<kubelet-root>/plugins/kubernetes.io/csi/curvine`, i.e. the directory kubelet's bind targets live under. |
   | `STANDALONE_HOST_MOUNT_BASE_DIR` | `/var/lib/kubelet/plugins/curvine` | Standalone mode: `<base>/<mount-key>/fuse-mount` on the **host**, mounted into each mount pod and bound into the pod volumes. It must also be visible at the same path inside the node plugin container, because the driver binds from there. |
+  | `RECONCILE_INTERVAL` | `30s` | Embedded node plugin: background reconcile scan interval (minimum `1s`; invalid values log an error and fall back to the default). Cleanup still requires the stable window below. |
+  | `RECONCILE_GRACE_RUNS` | `2` | Embedded node plugin: consecutive stable passes required before removing a zero-reference mount or a stateless runtime orphan (minimum `1`; invalid values fall back to the default). |
 
   The two values describe different namespaces (container vs host), so they differ whenever the kubelet root is mounted under another path in the node plugin. **Changing these env vars alone is not enough:** the node plugin's `hostPath` volumes must mount the kubelet root that contains the paths named here, and use `mountPropagation: Bidirectional`; for standalone mode the host-side and container-side paths must be identical. Otherwise the driver writes to a path the container cannot see (or that kubelet never looks at), and staging fails or times out with the pod stuck in `ContainerCreating`. For k0s with the kubelet root mounted at its real path, set both, and adjust the manifest `hostPath` volumes and `DRIVER_REG_SOCK_PATH` accordingly:
 
@@ -206,6 +208,7 @@ Volumes are configured through StorageClass `parameters` for dynamic provisionin
 - **No volume expansion.** `ControllerExpandVolume` in [`pkg/csi/controller.go`](pkg/csi/controller.go) and `NodeExpandVolume` in both node services return `Unimplemented`, and `deploy/` has no `csi-resizer` sidecar, so a PVC cannot be resized. [`examples/storage-class.yaml`](examples/storage-class.yaml) sets `allowVolumeExpansion: false` for this reason.
 - **No volume stats.** `NodeGetVolumeStats` returns `Unimplemented`, so kubelet reports no capacity or usage metrics for these volumes.
 - **No snapshots or capacity reporting.** The snapshot RPCs, `ListVolumes`, `GetCapacity` and `ControllerGetVolume` return `Unimplemented`.
+- **Daemon-less stateless mount cleanup.** The background reconciler skips a staging `fuse-mount` path that appears only in mountinfo with no live FUSE process and no persisted mount-state entry, because there is no cluster identity to derive a lifecycle lock key. Detach such a leftover mount manually.
 
 #### Ownership-state loss and host mount verification
 

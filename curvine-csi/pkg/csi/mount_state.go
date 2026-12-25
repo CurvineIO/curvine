@@ -910,10 +910,12 @@ func (ms *MountState) CheckTeardownClaim(mntPath, clusterID, claimID string) err
 	})
 }
 
-// ClaimPendingTeardown takes ownership of an existing teardown fence so a
-// retried Stage/Publish can finish cleanup left by a failed rollback. An
-// active fence owned by another live instance is rejected; an expired fence is
-// taken over so a crashed owner cannot block the mount forever.
+// ClaimPendingTeardown takes ownership of an existing teardown fence, or
+// persists a fence for a legacy zero-reference entry, so a retried
+// Stage/Publish or the reconciler can finish cleanup left by a failed
+// rollback. An active fence owned by another live instance is rejected; an
+// expired fence is taken over so a crashed owner cannot block the mount
+// forever.
 func (ms *MountState) ClaimPendingTeardown(mntPath, clusterID string) (string, bool, error) {
 	ms.writeMu.Lock()
 	defer ms.writeMu.Unlock()
@@ -926,11 +928,15 @@ func (ms *MountState) ClaimPendingTeardown(mntPath, clusterID string) (string, b
 		pending = false
 		key := getMountKey(mntPath, clusterID)
 		mount, exists := next[key]
-		if !exists || mount.TeardownClaim == "" {
+		if !exists {
 			return false, nil
 		}
 		now := ms.nowTime()
-		if mount.TeardownClaimOwner != owner && teardownClaimActive(mount, now) {
+		if mount.TeardownClaim == "" {
+			if !isZeroReferenceMount(mount) {
+				return false, nil
+			}
+		} else if mount.TeardownClaimOwner != owner && teardownClaimActive(mount, now) {
 			return false, fmt.Errorf("%w: %s", errMountTeardownActive, key)
 		}
 		claim = nextTeardownClaimToken()
@@ -1014,6 +1020,13 @@ func (ms *MountState) claimOwnerID() string {
 		ms.instanceID = nextInstanceID()
 	}
 	return ms.instanceID
+}
+
+func isZeroReferenceMount(mount *MountInfo) bool {
+	if mount == nil {
+		return false
+	}
+	return mount.RefCount == 0 && len(mount.Volumes) == 0 && len(mount.StageVolumes) == 0
 }
 
 func teardownClaimActive(mount *MountInfo, now time.Time) bool {
