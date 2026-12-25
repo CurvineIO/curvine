@@ -409,13 +409,26 @@ mod tests {
         for path in [relative, absolute] {
             let list = SnapshotFileList {
                 dir: dir.clone(),
-                files: vec![SnapshotFileInfo { path, mtime, len }],
+                files: vec![SnapshotFileInfo {
+                    path: path.clone(),
+                    mtime,
+                    len,
+                }],
             };
             let err = list
                 .check_ready()
-                .expect_err("manifest paths must stay under the checkpoint directory")
-                .to_string();
-            assert!(err.contains("must be relative"), "{err}");
+                .expect_err("manifest paths must stay under the checkpoint directory");
+            assert_eq!(
+                err.io_kind(),
+                std::io::ErrorKind::InvalidData,
+                "invalid manifest paths must be rejected as InvalidData: {err}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("must be relative"), "{msg}");
+            assert!(
+                msg.contains(&path),
+                "the error must name the rejected path: {msg}"
+            );
         }
     }
 }
