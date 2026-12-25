@@ -79,11 +79,12 @@ The dashboard shows all modules with **Run / Cancel** buttons.
 > happens in cvtest, not here. PR CI executes every `tool:suite` line of the
 > pinned cvtest `ci-fast.txt` manifest in order; the currently pinned revision
 > holds only the 53-case `ltp:posix-cv-smoke` suite, and bumping `CVTEST_REF`
-> is what enables a mixed lane (`ltp:posix-cv-smoke` + `pjdfstest:full`,
-> 238 files / 8778 assertions; TODO cases are skipped and accepted failures
-> are baselined in cvtest so only new regressions turn the gate red).
-> It runs in the existing build job and reuses the binaries that job already
-> compiled.
+> is what enables a mixed lane (`ltp:posix-cv-smoke` + `pjdfstest:full`).
+> Once a cvtest revision wiring `pjdfstest` is pinned, that lane runs the
+> full 238-file tree (8778 planned assertions), skips `# TODO` assertions and
+> uses cvtest's known-failures baseline so only new regressions turn the gate
+> red. It runs in the existing build job and reuses the binaries that job
+> already compiled.
 > Generic `smoketest`, `fs-cv-smoke`, full `syscalls-cv`,
 > and pressure suites are intentionally excluded. The Portal path above stays
 > for local/interactive use with **stock** LTP suites only (`smoketest`,

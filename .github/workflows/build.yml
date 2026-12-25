@@ -252,8 +252,9 @@ jobs:
   # runs against curvine-server + curvine-fuse.
   build:
     runs-on: ubuntu-latest
-    # The pjdfstest leg of ci-fast.txt runs the full upstream tree (238 .t
-    # files); FUSE latency puts it well beyond the old 90-minute budget.
+    # 90 minutes for the pjdfstest:full suite budget (cvtest PR #7) plus ~30
+    # minutes for the workspace build and LTP smoke. Diagnostics also run on
+    # cancellation so a timed-out suite still prints its logs.
     timeout-minutes: 120
     # curvine-tests extends curvine-compile:rocky9 and includes the build tools,
     # FUSE userspace packages, and pinned LTP used by the PR POSIX smoke test.
@@ -402,20 +403,33 @@ jobs:
           # ci-fast.txt is tool-agnostic: one `tool:suite` per line. cvtest
           # validates the tool name, so this workflow must not hard-code it;
           # a mixed lane (e.g. ltp + pjdfstest) runs every entry in order.
-          while IFS= read -r suite; do
-            suite="$(printf '%s' "$suite" | sed -e 's/#.*//' \
+          # Read the manifest with command substitution so a missing file
+          # aborts under set -e instead of leaving a green zero-suite step.
+          manifest=cvtest/suites/ci-fast.txt
+          test -f "$manifest" || { echo "missing $manifest" >&2; exit 1; }
+          manifest_lines="$(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' "$manifest")"
+          [ -n "$manifest_lines" ] || { echo "$manifest listed no suites" >&2; exit 1; }
+          mapfile -t entries <<< "$manifest_lines"
+
+          for raw in "${entries[@]}"; do
+            suite="$(printf '%s' "$raw" | sed -e 's/#.*//' \
               -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
             [ -n "$suite" ] || continue
+            if ! [[ "$suite" =~ ^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+$ ]]; then
+              echo "invalid suite entry in $manifest: $suite" >&2
+              exit 1
+            fi
             name="${suite/:/-}"
             echo "== $suite"
+            # /dev/null keeps a suite from consuming the manifest; entries
+            # were already read into an array above, so this is belt-and-braces.
             ./cvtest/cvtest run --suite "$suite" --mount "$MOUNT_PATH" \
               --json "$GITHUB_WORKSPACE/posix-results/${name}.json" \
-              --log "$GITHUB_WORKSPACE/posix-results/${name}.log"
-          done < <(sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' \
-            cvtest/suites/ci-fast.txt)
+              --log "$GITHUB_WORKSPACE/posix-results/${name}.log" < /dev/null
+          done
 
       - name: Print POSIX smoke diagnostics
-        if: ${{ failure() && github.event_name == 'pull_request' }}
+        if: ${{ (failure() || cancelled()) && github.event_name == 'pull_request' }}
         run: |
           for log_file in build/dist/logs/*.out posix-results/*.log; do
             if [ -f "$log_file" ]; then
