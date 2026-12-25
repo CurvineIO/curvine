@@ -449,6 +449,23 @@ impl WriteHandler {
             }
             // The watermark is only meaningful once the bytes it covers reached
             // stable storage, so sync the block before recording its length.
+            let durable_len = match file.durable_len() {
+                Ok(len) => len,
+                Err(e) => {
+                    Self::record_write_error(self.metrics, context.dir_id, &e);
+                    return Err(e.into());
+                }
+            };
+            // An hflush with no new bytes since the last flush has nothing left
+            // to make durable: the extent is already fsynced and the sidecar
+            // already records it, so a second fsync plus a sidecar
+            // write/rename/fsync would only cost latency. `durable_len` alone
+            // cannot decide this - a client may seek back and overwrite flushed
+            // bytes without changing the extent - so the session also tracks
+            // whether it wrote since its last sync.
+            if file.sync_is_redundant(durable_len) {
+                return Ok(msg.success());
+            }
             if let Err(e) = file.sync_data() {
                 Self::record_write_error(self.metrics, context.dir_id, &e);
                 return Err(e.into());
@@ -463,18 +480,14 @@ impl WriteHandler {
             // device, which has no staging file to protect.
             let path = std::path::Path::new(file.path());
             if path.is_absolute() {
-                let durable_len = match file.durable_len() {
-                    Ok(len) => len,
-                    Err(e) => {
-                        Self::record_write_error(self.metrics, context.dir_id, &e);
-                        return Err(e.into());
-                    }
-                };
                 if let Err(e) = write_watermark::write(path, durable_len as u64) {
                     Self::record_write_error(self.metrics, context.dir_id, &e);
                     return Err(e.into());
                 }
             }
+            // Marked only after the sidecar publish: a failed publish must be
+            // retried by the next flush instead of reading as already durable.
+            file.mark_synced(durable_len);
         }
 
         Ok(msg.success())
@@ -1399,6 +1412,270 @@ mod tests {
         assert_eq!(std::fs::metadata(path)?.len(), 5);
 
         let _ = crate::worker::storage::write_watermark::remove(path);
+        Ok(())
+    }
+
+    /// Counts flushes and syncs so a test can tell a redundant flush from one
+    /// that had to make bytes durable. `as_local()` stays `None`, so the durable
+    /// extent of such a session is its cursor.
+    struct CountingSyncBlockIO {
+        flushes: Arc<Mutex<usize>>,
+        syncs: Arc<Mutex<usize>>,
+    }
+
+    impl BlockIO for CountingSyncBlockIO {
+        fn read_region(
+            &mut self,
+            _enable_send_file: bool,
+            _len: i32,
+        ) -> curvine_io::IOResult<DataSlice> {
+            Err(curvine_io::IOError::new(std::io::Error::other(
+                "read not supported",
+            )))
+        }
+
+        fn write_region(&mut self, _region: &DataSlice) -> curvine_io::IOResult<()> {
+            Ok(())
+        }
+
+        fn write_all(&mut self, _buf: &[u8]) -> curvine_io::IOResult<()> {
+            Err(curvine_io::IOError::new(std::io::Error::other(
+                "write_all not supported",
+            )))
+        }
+
+        fn read_all(&mut self, _buf: &mut [u8]) -> curvine_io::IOResult<()> {
+            Err(curvine_io::IOError::new(std::io::Error::other(
+                "read_all not supported",
+            )))
+        }
+
+        fn flush(&mut self) -> curvine_io::IOResult<()> {
+            *self.flushes.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        fn sync_data(&mut self) -> curvine_io::IOResult<()> {
+            *self.syncs.lock().unwrap() += 1;
+            Ok(())
+        }
+
+        fn seek(&mut self, pos: i64) -> curvine_io::IOResult<i64> {
+            Ok(pos)
+        }
+
+        fn pos(&self) -> i64 {
+            0
+        }
+
+        fn len(&self) -> i64 {
+            0
+        }
+
+        fn path(&self) -> &str {
+            "counting-sync"
+        }
+
+        fn resize(
+            &mut self,
+            _truncate: bool,
+            _off: i64,
+            _len: i64,
+            _mode: i32,
+        ) -> curvine_io::IOResult<()> {
+            Err(curvine_io::IOError::new(std::io::Error::other(
+                "resize not supported",
+            )))
+        }
+    }
+
+    fn data_frame(req_id: i64, seq_id: i32, data: &'static str) -> Message {
+        Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(req_id)
+            .seq_id(seq_id)
+            .data(DataSlice::from_str(data))
+            .build()
+    }
+
+    fn seek_frame(req_id: i64, seq_id: i32, offset: i64) -> Message {
+        Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(req_id)
+            .seq_id(seq_id)
+            .proto_header(DataHeaderProto {
+                offset,
+                flush: false,
+                is_last: false,
+            })
+            .build()
+    }
+
+    fn flush_frame(req_id: i64, seq_id: i32) -> Message {
+        Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(req_id)
+            .seq_id(seq_id)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: true,
+                is_last: false,
+            })
+            .build()
+    }
+
+    // An hflush that carries no new bytes must not fsync nor republish the
+    // watermark. New bytes must restore both, including an overwrite that keeps
+    // the durable extent unchanged.
+    #[test]
+    fn empty_flush_skips_sync_until_new_bytes_arrive() -> FsResult<()> {
+        let block_size = 512_i64;
+        let flushes = Arc::new(Mutex::new(0_usize));
+        let syncs = Arc::new(Mutex::new(0_usize));
+        let file = BlockWriteContext::new(
+            CountingSyncBlockIO {
+                flushes: flushes.clone(),
+                syncs: syncs.clone(),
+            },
+            0,
+            block_size,
+            0,
+        )?;
+
+        let context = WriteContext {
+            block: ExtendedBlock::new(1, 0, StorageType::Disk, FileType::File),
+            req_id: 7,
+            chunk_size: 1024,
+            short_circuit: false,
+            off: 0,
+            block_size,
+            dir_id: 0,
+            dir_metrics: None,
+        };
+
+        let store = create_test_store("flush-skip-sync")?;
+        let mut handler = WriteHandler {
+            store,
+            context: Some(context),
+            file: Some(file),
+            lease: None,
+            is_commit: false,
+            io_slow_us: 0,
+            metrics: Worker::get_metrics()?,
+            client_addr: "test".to_string(),
+            pending_abort: None,
+            aborted: false,
+        };
+
+        let count = |counter: &Arc<Mutex<usize>>| *counter.lock().unwrap();
+
+        let _: Message = handler.write(&data_frame(7, 1, "0123456789"))?;
+        let _: Message = handler.write(&flush_frame(7, 2))?;
+        assert_eq!(
+            (count(&flushes), count(&syncs)),
+            (1, 1),
+            "a flush with new bytes must sync once"
+        );
+
+        let _: Message = handler.write(&flush_frame(7, 3))?;
+        let _: Message = handler.write(&flush_frame(7, 4))?;
+        assert_eq!(
+            (count(&flushes), count(&syncs)),
+            (3, 1),
+            "empty hflush must still flush the user-space buffer but skip the sync"
+        );
+
+        // A backward seek overwrite leaves the durable extent at 10 while making
+        // the bytes inside it dirty again, so the extent alone must not skip.
+        let _: Message = handler.write(&seek_frame(7, 5, 0))?;
+        let _: Message = handler.write(&data_frame(7, 6, "abcdefghij"))?;
+        let _: Message = handler.write(&flush_frame(7, 7))?;
+        assert_eq!(
+            (count(&flushes), count(&syncs)),
+            (4, 2),
+            "an overwrite that keeps the durable extent must still sync"
+        );
+
+        let _: Message = handler.write(&flush_frame(7, 8))?;
+        assert_eq!(
+            (count(&flushes), count(&syncs)),
+            (5, 2),
+            "once the overwrite is synced, another empty flush is redundant again"
+        );
+
+        Ok(())
+    }
+
+    // The same skip must hold for a staging block: repeated empty hflush may not
+    // republish the watermark sidecar, and the next new bytes must.
+    #[test]
+    fn empty_hflush_does_not_rewrite_the_watermark_sidecar() -> FsResult<()> {
+        let block_size = 512_i64;
+        let store = create_test_store("flush-watermark-skip")?;
+        let block = ExtendedBlock::new(3, 0, StorageType::Mem, FileType::File);
+        let mut handler = WriteHandler::new(store, "test".to_string())?;
+
+        let open = curvine_proto::BlockWriteRequest {
+            block: curvine_model::ProtoUtils::extend_block_to_pb(ExtendedBlock {
+                len: block_size,
+                ..block.clone()
+            }),
+            off: 0,
+            block_size,
+            short_circuit: false,
+            client_name: "test".to_string(),
+            chunk_size: block_size as i32,
+            pipeline_stream: Vec::new(),
+            component_info: None,
+        };
+        let msg = Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Open)
+            .req_id(7)
+            .seq_id(0)
+            .proto_header(open)
+            .build();
+        handler.open(&msg)?;
+
+        let _: Message = handler.write(&data_frame(7, 1, "hello"))?;
+        let _: Message = handler.write(&flush_frame(7, 2))?;
+
+        let path = handler
+            .file
+            .as_ref()
+            .expect("open must keep the block writer")
+            .path()
+            .to_string();
+        let path = std::path::PathBuf::from(path);
+        assert_eq!(
+            crate::worker::storage::write_watermark::read(&path),
+            Some(5)
+        );
+
+        // Dropping the sidecar makes a publish observable: a flush that skips
+        // it leaves it absent, one that republishes it recreates it.
+        crate::worker::storage::write_watermark::remove(&path)?;
+
+        let _: Message = handler.write(&flush_frame(7, 3))?;
+        let _: Message = handler.write(&flush_frame(7, 4))?;
+        assert_eq!(
+            crate::worker::storage::write_watermark::read(&path),
+            None,
+            "an empty hflush must not republish the watermark sidecar"
+        );
+
+        let _: Message = handler.write(&data_frame(7, 5, "world"))?;
+        let _: Message = handler.write(&flush_frame(7, 6))?;
+        assert_eq!(
+            crate::worker::storage::write_watermark::read(&path),
+            Some(10),
+            "new durable bytes must republish the watermark sidecar"
+        );
+
+        let _ = crate::worker::storage::write_watermark::remove(&path);
         Ok(())
     }
 

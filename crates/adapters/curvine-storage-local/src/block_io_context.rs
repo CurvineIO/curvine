@@ -43,6 +43,13 @@ pub struct BlockWriteContext {
     block_size: i64,
     block_pos: i64,
     checksum: Option<IncrementalChecksum>,
+    /// Durable extent the last sync of this session covered; `None` until the
+    /// session syncs for the first time.
+    synced_len: Option<i64>,
+    /// The session wrote since that sync. A backward seek can keep the durable
+    /// extent unchanged while overwriting flushed bytes, so the extent alone
+    /// cannot tell whether a flush has anything left to make durable.
+    dirty_since_sync: bool,
 }
 
 impl BlockWriteContext {
@@ -73,6 +80,8 @@ impl BlockWriteContext {
             block_size,
             block_pos: initial_off,
             checksum: None,
+            synced_len: None,
+            dirty_since_sync: false,
         })
     }
 
@@ -157,6 +166,9 @@ impl BlockWriteContext {
                 self.block_size
             );
         }
+        // Recorded before the device call: a write that reports an error may
+        // still have touched the extent, so the session must not look durable.
+        self.dirty_since_sync = true;
         try_err!(self.device.write_region(region));
         self.block_pos = write_end;
         if let Some(state) = self.checksum.as_mut() {
@@ -192,6 +204,19 @@ impl BlockWriteContext {
             Some(file) => Ok(file.metadata()?.len() as i64 - self.device_base),
             None => Ok(self.block_pos),
         }
+    }
+
+    /// Whether a sync of the bytes up to `durable_len` would be redundant: the
+    /// previous sync of this session already covered that extent and nothing
+    /// was written since.
+    pub fn sync_is_redundant(&self, durable_len: i64) -> bool {
+        !self.dirty_since_sync && self.synced_len == Some(durable_len)
+    }
+
+    /// Record that the bytes up to `durable_len` reached stable storage.
+    pub fn mark_synced(&mut self, durable_len: i64) {
+        self.synced_len = Some(durable_len);
+        self.dirty_since_sync = false;
     }
 
     /// Whether the underlying device has an uncertain write/flush outcome.
@@ -998,6 +1023,47 @@ mod tests {
         drop(ctx);
         assert_eq!(std::fs::read(&path)?, b"XY23456789");
 
+        let _ = remove_file(&path);
+        Ok(())
+    }
+
+    /// A session knows which extent it already synced: repeating that extent is
+    /// redundant, while growing the block or rewriting flushed bytes inside the
+    /// extent (which keeps the durable length) is not.
+    #[test]
+    fn sync_is_redundant_until_the_session_writes_again() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let path = Utils::test_file();
+        ensure_parent(&path)?;
+
+        let device = shared_write_device(&path)?;
+        let mut ctx = BlockWriteContext::new(device, 0, 16, 0)?;
+        ctx.write_region(&DataSlice::Bytes(bytes::Bytes::from_static(b"0123456789")))?;
+
+        // Nothing is durable before the first sync.
+        assert!(!ctx.sync_is_redundant(ctx.durable_len()?));
+
+        let durable = ctx.durable_len()?;
+        ctx.sync_data()?;
+        ctx.mark_synced(durable);
+        assert!(ctx.sync_is_redundant(ctx.durable_len()?));
+
+        // Rewriting flushed bytes keeps the durable length but adds new bytes.
+        ctx.seek_to(0)?;
+        ctx.write_region(&DataSlice::Bytes(bytes::Bytes::from_static(b"XY")))?;
+        assert_eq!(ctx.durable_len()?, durable);
+        assert!(!ctx.sync_is_redundant(durable));
+
+        ctx.sync_data()?;
+        ctx.mark_synced(ctx.durable_len()?);
+        assert!(ctx.sync_is_redundant(ctx.durable_len()?));
+
+        // Growing the block is never redundant.
+        ctx.seek_to(10)?;
+        ctx.write_region(&DataSlice::Bytes(bytes::Bytes::from_static(b"ZZ")))?;
+        assert!(!ctx.sync_is_redundant(ctx.durable_len()?));
+
+        drop(ctx);
         let _ = remove_file(&path);
         Ok(())
     }
