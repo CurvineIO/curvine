@@ -327,9 +327,9 @@ impl MountManager {
             .update_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let path = Path::from_str(cv_path)?;
-        let Some(existing) = self.get_mount_info(&path)? else {
-            return err_box!("mount point {} not found for update", cv_path);
+        let mount_path = normalize_cv_path(cv_path).map_err(FsError::invalid_argument)?;
+        let Some(existing) = self.mount_table.get_mount_info_by_cv_path(&mount_path)? else {
+            return err_box!("mount point {} not found for update", mount_path);
         };
         let update = Self::canonicalize_update_options(&existing.ufs_path, mnt_opt)?;
         if existing.bind_of.is_some() {
@@ -350,7 +350,7 @@ impl MountManager {
         if merged.write_type != existing_write_type {
             return err_box!(
                 "mount {} cannot change write type on update; unmount and mount it again",
-                cv_path
+                mount_path
             );
         }
         // A view must not turn an fs_mode export into a TTL delete.
