@@ -35,6 +35,9 @@ const SPEC_SCHEMA_VERSION: u64 = 5;
 const TRANSFER_SCHEMA_VERSION: u64 = SPEC_SCHEMA_VERSION;
 const TRANSFER_SCHEMA_V3: u64 = 3;
 const TRANSFER_SCHEMA_V4: u64 = 4;
+/// Task ids per `IN (...)` batch when marking stale attempts. Keeps the
+/// placeholder list bounded while still using one query per batch.
+const STALE_TASK_ID_BATCH: usize = 256;
 
 type JobRow = (String, u32, Option<Vec<u8>>);
 type TaskRow = (String, Option<Vec<u8>>, Option<String>);
@@ -913,33 +916,35 @@ impl TransferStore for MysqlTransferStore {
             return Ok(Vec::new());
         }
         let mut stale = Vec::with_capacity(task_ids.len());
-        for task_id in task_ids {
-            let row: Option<TaskRow> = tx
-                .exec_first(
-                    "select record_json, spec_blob, result_json from transfer_tasks
-                     where job_id = :job_id and run_id = :run_id and task_id = :task_id
-                       and state = 2 and stale_deadline_at < :now_ms
-                     for update",
-                    params! {
-                        "job_id" => job_id,
-                        "run_id" => run_id,
-                        "task_id" => task_id.as_str(),
-                        "now_ms" => now_ms,
-                    },
-                )
+        for batch in task_ids.chunks(STALE_TASK_ID_BATCH) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let sql = format!(
+                "select record_json, spec_blob, result_json from transfer_tasks
+                 where job_id = ? and run_id = ? and state = 2
+                   and stale_deadline_at < ? and task_id in ({placeholders})
+                 for update"
+            );
+            let mut values = Vec::with_capacity(batch.len() + 3);
+            values.push(MysqlValue::from(job_id));
+            values.push(MysqlValue::from(run_id));
+            values.push(MysqlValue::from(now_ms));
+            for task_id in batch {
+                values.push(MysqlValue::from(task_id.as_str()));
+            }
+            let rows: Vec<TaskRow> = tx
+                .exec(sql.as_str(), Params::Positional(values))
                 .map_err(mysql_err)?;
-            let Some(row) = row else {
-                continue;
-            };
-            let mut task = decode_task(row)?;
-            task.result_json.clear();
-            task.state = TransferTaskState::Stale;
-            task.retry_count = task.retry_count.saturating_add(1);
-            task.progress.message = "task stale timeout".to_string();
-            task.progress.update_time = now_ms;
-            task.updated_at = now_ms;
-            exec_update_task(&mut tx, &task)?;
-            stale.push(StaleTaskAttempt { task });
+            for row in rows {
+                let mut task = decode_task(row)?;
+                task.result_json.clear();
+                task.state = TransferTaskState::Stale;
+                task.retry_count = task.retry_count.saturating_add(1);
+                task.progress.message = "task stale timeout".to_string();
+                task.progress.update_time = now_ms;
+                task.updated_at = now_ms;
+                exec_update_task(&mut tx, &task)?;
+                stale.push(StaleTaskAttempt { task });
+            }
         }
         tx.commit().map_err(mysql_err)?;
         Ok(stale)

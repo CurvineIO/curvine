@@ -665,15 +665,14 @@ where
     }
 
     /// Keep store calls off the runtime worker that also serves `/healthz`; on a
-    /// current-thread runtime (tests) there is no replacement worker, so call
-    /// directly. Each call is one short transaction.
+    /// current-thread runtime (tests) or outside a runtime there is no
+    /// replacement worker, so call directly. Each call is one short transaction.
     fn store_call<T>(&self, call: impl FnOnce() -> FsResult<T>) -> FsResult<T> {
-        if tokio::runtime::Handle::current().runtime_flavor()
-            == tokio::runtime::RuntimeFlavor::MultiThread
-        {
-            tokio::task::block_in_place(call)
-        } else {
-            call()
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(call)
+            }
+            _ => call(),
         }
     }
 
@@ -1363,8 +1362,10 @@ where
         .await;
         let mut confirmed_stale = Vec::new();
         for probe in probes {
-            if let Some(task_id) = probe? {
-                confirmed_stale.push(task_id);
+            match probe {
+                Ok(Some(task_id)) => confirmed_stale.push(task_id),
+                Ok(None) => {}
+                Err(err) => warn!("Ignoring stale task probe failure: {}", err),
             }
         }
         Ok(confirmed_stale)
@@ -1467,7 +1468,7 @@ where
             now_ms: now,
             stale_deadline_at: now.saturating_add(duration_ms(self.conf.task_stale_timeout)),
         };
-        let _ = self.store.update_task_report(report)?;
+        let _ = self.store_call(|| self.store.update_task_report(report))?;
         self.clear_probe_grace(&task);
         Ok(None)
     }
@@ -1482,24 +1483,19 @@ where
         reason: &str,
     ) -> FsResult<Option<String>> {
         let key = probe_grace_key(task);
-        let first = {
-            let mut grace = self.probe_grace.lock();
-            if grace.contains(&key) {
-                grace.remove(&key);
-                false
-            } else {
-                if grace.len() >= PROBE_GRACE_LIMIT {
-                    grace.clear();
-                }
-                grace.insert(key);
-                true
-            }
-        };
-        if first {
-            self.defer_stale_task_retry(task, now, reason, &reason)?;
-            return Ok(None);
+        if self.probe_grace.lock().remove(&key) {
+            return Ok(Some(task.task_id.clone()));
         }
-        Ok(Some(task.task_id.clone()))
+        // Record the one-shot grace only after the deferral write succeeds, so a
+        // transient store failure cannot consume it and confirm the attempt stale
+        // on the next probe.
+        self.defer_stale_task_retry(task, now, reason, &reason)?;
+        let mut grace = self.probe_grace.lock();
+        if grace.len() >= PROBE_GRACE_LIMIT {
+            grace.clear();
+        }
+        grace.insert(key);
+        Ok(None)
     }
 
     fn clear_probe_grace(&self, task: &TransferTaskRecord) {
@@ -1518,20 +1514,22 @@ where
             "worker status is temporarily unavailable; preserving the current attempt before retry"
                 .to_string();
         progress.update_time = now;
-        let deferred = self.store.update_task_report(TransferTaskReport {
-            job_id: task.job_id.clone(),
-            run_id: task.run_id,
-            task_id: task.task_id.clone(),
-            attempt_id: task.attempt_id,
-            worker_id: task.worker_id,
-            worker_session_id: task.worker_session_id.clone(),
-            state: TransferTaskState::Running,
-            progress,
-            result_inline: None,
-            result_ref: None,
-            result_size: None,
-            now_ms: now,
-            stale_deadline_at: now.saturating_add(duration_ms(self.conf.task_stale_timeout)),
+        let deferred = self.store_call(|| {
+            self.store.update_task_report(TransferTaskReport {
+                job_id: task.job_id.clone(),
+                run_id: task.run_id,
+                task_id: task.task_id.clone(),
+                attempt_id: task.attempt_id,
+                worker_id: task.worker_id,
+                worker_session_id: task.worker_session_id.clone(),
+                state: TransferTaskState::Running,
+                progress,
+                result_inline: None,
+                result_ref: None,
+                result_size: None,
+                now_ms: now,
+                stale_deadline_at: now.saturating_add(duration_ms(self.conf.task_stale_timeout)),
+            })
         })?;
         if deferred {
             debug!(
@@ -1584,7 +1582,7 @@ where
         Ok(())
     }
 
-    fn clear_failed_scan_watermark(&self, job_id: &str, run_id: u64) {
+    fn clear_job_scan_state(&self, job_id: &str, run_id: u64) {
         let key = (job_id.to_string(), run_id);
         self.failed_scan_watermarks.lock().remove(&key);
         self.failed_requeue_cursors.lock().remove(&key);
@@ -1871,7 +1869,7 @@ where
                 message
             );
             if to_state.is_terminal() {
-                self.clear_failed_scan_watermark(&lease.job_id, lease.run_id);
+                self.clear_job_scan_state(&lease.job_id, lease.run_id);
             }
         }
         Ok(updated)
@@ -2718,6 +2716,42 @@ mod tests {
                 .unwrap();
             assert_eq!(confirmed, vec!["stale-task".to_string()]);
         });
+    }
+
+    #[test]
+    fn failed_grace_deferral_keeps_the_one_shot_grace() {
+        let fixture = probe_fixture(true, false);
+        let task = stale_task("stale-task", 10);
+        fixture.store.insert_tasks(vec![task.clone()]).unwrap();
+        let now = LocalTime::mills() as i64;
+        fixture.store.fail_next_report_writes(1);
+        let err = fixture
+            .scheduler
+            .unconfirmed_stale_probe(&task, now, "test")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("injected transfer report write failure"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            fixture.scheduler.probe_grace.lock().is_empty(),
+            "a failed deferral write must not consume the grace marker"
+        );
+        // The next probe must still defer once instead of confirming stale.
+        assert!(fixture
+            .scheduler
+            .unconfirmed_stale_probe(&task, now, "test")
+            .unwrap()
+            .is_none());
+        assert_eq!(fixture.scheduler.probe_grace.lock().len(), 1);
+        assert_eq!(
+            fixture
+                .scheduler
+                .unconfirmed_stale_probe(&task, now, "test")
+                .unwrap(),
+            Some(task.task_id.clone())
+        );
     }
 
     #[test]

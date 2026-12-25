@@ -144,26 +144,49 @@ fn result_persisted_and_returned() {
 
 fn verify_stale_attempt_is_dropped(store: Arc<impl TransferStore>) {
     let lease = create_attempt(store.as_ref());
+    // A second expired Running attempt that is not in the confirmed task_ids
+    // must stay Running when only the confirmed attempt is marked stale.
+    let mut other = task(&job(TransferKind::Load));
+    other.task_id = "task-2".into();
+    store.insert_tasks(vec![other]).unwrap();
+    assert!(store
+        .start_task_attempt(TaskAttemptStart {
+            job_id: lease.job_id.clone(),
+            run_id: lease.run_id,
+            owner: lease.owner.clone(),
+            lease_epoch: lease.lease_epoch,
+            task_id: "task-2".into(),
+            attempt_id: 1,
+            worker_id: 7,
+            worker_session_id: "session".into(),
+            report_target_json: String::new(),
+            now_ms: 22,
+            stale_deadline_at: 100,
+        })
+        .unwrap());
     let handler = TransferHandler::new(TransferService::new(store.clone()));
     let mut old = report_request(&lease, TransferTaskStateProto::TransferTaskRunning);
     old.result_inline = Some(vec![1]);
     old.result_size = Some(1);
     assert!(report(&handler, old.clone()));
     // Expire the old attempt, then put the task back in the scheduler queue.
-    assert_eq!(
-        store
-            .mark_stale_attempts(
-                &lease.job_id,
-                lease.run_id,
-                &lease.owner,
-                lease.lease_epoch,
-                i64::MAX - 1,
-                &[old.task_id.clone()],
-            )
-            .unwrap()
-            .len(),
-        1
-    );
+    let marked = store
+        .mark_stale_attempts(
+            &lease.job_id,
+            lease.run_id,
+            &lease.owner,
+            lease.lease_epoch,
+            i64::MAX - 1,
+            &[old.task_id.clone()],
+        )
+        .unwrap();
+    assert_eq!(marked.len(), 1);
+    assert_eq!(marked[0].task.task_id, old.task_id);
+    let still_running = store
+        .list_tasks_by_state(&lease.job_id, lease.run_id, TransferTaskState::Running, 10)
+        .unwrap();
+    assert_eq!(still_running.len(), 1);
+    assert_eq!(still_running[0].task_id, "task-2");
     assert_eq!(status(&handler, &lease).tasks[0].result_inline, None);
     assert!(store
         .update_task_state(TransferTaskStateUpdate {

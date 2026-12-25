@@ -51,6 +51,10 @@ struct MemoryTransferState {
     /// the slow call started without racing the scheduler.
     #[cfg(all(test, feature = "transfer-web"))]
     gate_started: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Test-only: fail this many `update_task_report` calls so scheduler tests
+    /// can exercise transient store failures without a real database.
+    #[cfg(test)]
+    fail_next_report_writes: usize,
 }
 
 /// A copy of `t` without its result payload, as `list_task_progress` returns.
@@ -122,6 +126,11 @@ impl MemoryTransferStore {
     #[cfg(test)]
     pub(crate) fn job_count(&self) -> usize {
         self.inner.lock().jobs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_report_writes(&self, count: usize) {
+        self.inner.lock().fail_next_report_writes = count;
     }
 }
 
@@ -1005,6 +1014,13 @@ impl TransferStore for MemoryTransferStore {
 
     fn update_task_report(&self, report: TransferTaskReport) -> FsResult<bool> {
         let mut inner = self.inner.lock();
+        #[cfg(test)]
+        if inner.fail_next_report_writes > 0 {
+            inner.fail_next_report_writes -= 1;
+            return Err(FsError::transfer_store_unavailable(
+                "injected transfer report write failure",
+            ));
+        }
         if !inner
             .jobs
             .get(&report.job_id)

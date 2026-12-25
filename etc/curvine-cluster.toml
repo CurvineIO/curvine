@@ -356,10 +356,10 @@ log = { level = "info", log_dir = "logs", file_name = "worker.log" }
 # This does not disable terminal-report replay or Worker recovery fixes.
 enable_fair_scheduling = false
 # Task attempts marked stale are retried up to this many times before the task
-# is failed. Default: 3.
+# is failed. Must be greater than 0. Default: 3.
 # task_max_retries = 3
-# Job lease timeout. `task_stale_timeout` is derived as `lease_timeout / 2`
-# and `task_report_interval` as `min(task_stale_timeout / 6, 10s)`.
+# Job lease timeout. `task_stale_timeout` is derived as `lease_timeout / 2`.
+# The worker's queued-task heartbeat cadence is `[job] task_report_interval`.
 # Default: 120s.
 # lease_timeout = "120s"
 # Transfer always runs: embedded inside the master by default. Set

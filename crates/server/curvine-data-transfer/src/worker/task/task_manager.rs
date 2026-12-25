@@ -23,13 +23,14 @@ use crate::worker::task::{
     TaskEnvelope, TaskOutcome, TaskStore, TaskTerminalReport, TransferPlugin,
 };
 use curvine_client_core::file::{CurvineFileSystem, FsContext};
-use curvine_config::{ClusterConf, JobConf};
+use curvine_config::{ClusterConf, JobConf, TransferConf};
 use curvine_error::FsResult;
 use curvine_metrics::{Gauge, GaugeVec, Metrics};
 use curvine_model::{
     TransferKind, TransferTaskInfo, TransferTaskReportInfo, TransferTaskResult, WorkerTaskProgress,
     WorkerTaskState,
 };
+use curvine_runtime::common::DurationUnit;
 use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_transfer_client::TransferClient;
 use dashmap::mapref::entry::Entry;
@@ -305,7 +306,7 @@ impl TaskManager {
             retained_task_limit,
             report_interval: conf.job.task_report_interval,
             task_stale_timeout: if conf.transfer.task_stale_timeout.is_zero() {
-                Duration::from_secs(60)
+                default_task_stale_timeout()
             } else {
                 conf.transfer.task_stale_timeout
             },
@@ -496,17 +497,22 @@ impl TaskManager {
             .map(|metric| InFlightMetric::new(metric, kind));
 
         // `ClusterConf::default()` carries a zero duration because only
-        // `init()` parses the string form; fall back to the defaults so the
-        // queued heartbeat never spins without waiting.
+        // `init()` parses the string form; fall back to the configured default
+        // so the queued heartbeat never spins without waiting.
         let report_interval = if self.report_interval.is_zero() {
-            Duration::from_secs(10)
+            default_task_report_interval()
         } else {
             self.report_interval
         };
+        // Never sleep past half the stale window, otherwise the next heartbeat
+        // can arrive after the deadline renewed by the previous one.
+        let heartbeat_interval = report_interval
+            .min(self.task_stale_timeout / 2)
+            .max(Duration::from_millis(1));
         let initial_heartbeat_delay = queued_heartbeat_delay(
             &context.info.task_id,
             self.task_stale_timeout,
-            report_interval,
+            heartbeat_interval,
         );
         let heartbeat_reporter = reporter.clone();
         let heartbeat_rt = self.rt.clone();
@@ -547,7 +553,7 @@ impl TaskManager {
                                 job_id, task_id, err
                             );
                         }
-                        tokio::time::sleep(report_interval).await;
+                        tokio::time::sleep(heartbeat_interval).await;
                     }
                 }))
             } else {
@@ -1027,6 +1033,18 @@ fn priced_inflight_bytes(task: &TransferTaskInfo, declared: i64) -> i64 {
 
 fn probe_sample_interval(probe_window: Duration, report_interval: Duration) -> Duration {
     probe_window.max(report_interval)
+}
+
+fn default_task_report_interval() -> Duration {
+    DurationUnit::from_str(JobConf::DEFAULT_TASK_REPORT_INTERVAL)
+        .expect("default task report interval must be valid")
+        .as_duration()
+}
+
+fn default_task_stale_timeout() -> Duration {
+    DurationUnit::from_str(TransferConf::DEFAULT_TASK_STALE_TIMEOUT)
+        .expect("default transfer task stale timeout must be valid")
+        .as_duration()
 }
 
 /// Delay before a queued attempt's first heartbeat. Waiting half the stale

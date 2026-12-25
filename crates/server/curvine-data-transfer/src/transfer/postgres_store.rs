@@ -2235,20 +2235,17 @@ impl TransferStore for PostgresTransferStore {
             if !owner_valid {
                 return Ok(Vec::new());
             }
-            let mut stale = Vec::with_capacity(task_ids.len());
-            for task_id in task_ids {
-                let row = tx
-                    .query_opt(
-                        "select record_json, spec_blob from transfer_tasks
-                         where job_id = $1 and run_id = $2 and task_id = $3
-                           and state = 2 and stale_deadline_at < $4
-                         for update",
-                        &[&job_id, &run_id_value, &task_id.as_str(), &now_ms],
-                    )
-                    .map_err(postgres_err)?;
-                let Some(row) = row else {
-                    continue;
-                };
+            let rows = tx
+                .query(
+                    "select record_json, spec_blob from transfer_tasks
+                     where job_id = $1 and run_id = $2 and task_id = any($3)
+                       and state = 2 and stale_deadline_at < $4
+                     for update",
+                    &[&job_id, &run_id_value, &task_ids, &now_ms],
+                )
+                .map_err(postgres_err)?;
+            let mut stale = Vec::with_capacity(rows.len());
+            for row in rows {
                 let mut task = task_from_row(&row)?;
                 task.result_json.clear();
                 task.state = TransferTaskState::Stale;

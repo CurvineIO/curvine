@@ -298,6 +298,11 @@ impl TransferConf {
                 "transfer.max_tasks_per_transfer must be greater than 0",
             ));
         }
+        if self.task_max_retries == 0 {
+            return Err(FsError::common(
+                "transfer.task_max_retries must be greater than 0",
+            ));
+        }
         Ok(())
     }
 
@@ -561,6 +566,13 @@ mod tests {
         assert_eq!(conf.task_max_retries, 7);
         let defaulted: TransferConf = toml::from_str("").unwrap();
         assert_eq!(defaulted.task_max_retries, 3);
+    }
+
+    #[test]
+    fn task_max_retries_must_be_positive() {
+        let mut conf: TransferConf = toml::from_str("task_max_retries = 0").unwrap();
+        let err = conf.init().unwrap_err().to_string();
+        assert!(err.contains("task_max_retries"), "unexpected error: {err}");
     }
 
     #[test]
