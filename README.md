@@ -119,6 +119,7 @@ The [Quick Start guide](https://curvineio.github.io/docs/Deploy/quick-start/) co
 | **Model distribution** | Distributes model weights across regions through the cache instead of pulling from object storage on every node. |
 | **Multimodal data lakes** | Serves images, video, and Lance datasets over POSIX without copying them to local disk. |
 | **OLAP acceleration** | Caches hot data for compute-storage separated engines such as StarRocks. |
+| **Big data processing** | Provides remote shuffle storage for Spark jobs using Apache Celeborn. |
 | **Multi-cloud caching** | Puts one cache layer in front of object storage from different cloud providers. |
 
 <details>
