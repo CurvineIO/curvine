@@ -161,6 +161,15 @@ fn write_completion(shell: clap_complete::Shell, out: &mut dyn std::io::Write) {
     clap_complete::generate(shell, &mut cmd, COMPLETION_BIN_NAME, out);
 }
 
+fn prepare_cli_conf(mut conf: ClusterConf) -> ClusterConf {
+    // CLI invocations are one-shot processes that exit once their command
+    // finishes; disabling client session heartbeats prevents an immediate
+    // initial ClientHeartbeat RPC from racing with exit and logging resets on
+    // the master or registering transient client sessions.
+    conf.client.heartbeat_interval_ms = 0;
+    conf
+}
+
 fn run() -> CommonResult<()> {
     // Mutable so the offline subcommand can be taken out before any client is
     // built.
@@ -208,7 +217,7 @@ fn run() -> CommonResult<()> {
 
     let enable_default_discovery = matches!(args.command, Some(Commands::Bench(_)));
     let conf_load = args.get_conf_with_source(enable_default_discovery)?;
-    let conf = conf_load.conf;
+    let conf = prepare_cli_conf(conf_load.conf);
     let conf_source = conf_load.source;
     Logger::init(conf.cli.log.clone());
 
@@ -385,5 +394,13 @@ mod tests {
         .expect("mount config should use -c while cluster config uses --conf");
 
         assert!(matches!(args.command, Some(Commands::Mount(_))));
+    }
+
+    #[test]
+    fn cli_conf_disables_client_heartbeat() {
+        let mut conf = ClusterConf::default();
+        assert!(conf.client.heartbeat_interval_ms > 0);
+        conf = prepare_cli_conf(conf);
+        assert_eq!(conf.client.heartbeat_interval_ms, 0);
     }
 }
