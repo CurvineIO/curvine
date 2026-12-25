@@ -517,3 +517,48 @@ func TestUnaryInterceptorRecoversPanic(t *testing.T) {
 		t.Fatalf("error passthrough = (%v, %v), want (nil, %v)", resp, err, sentinel)
 	}
 }
+
+func TestNewDriverDefaultsToEmbeddedMode(t *testing.T) {
+	t.Setenv("MOUNT_MODE", "")
+	d := NewDriver("unix:///tmp/curvine-default-embedded.sock", "node-default")
+	if d.mountMode != mountModeEmbedded {
+		t.Fatalf("default mountMode = %q, want %q", d.mountMode, mountModeEmbedded)
+	}
+
+	called := false
+	d.mountMode = ""
+	d.nodeFactory = func(context.Context, string) (NodeServer, error) {
+		called = true
+		return nil, errors.New("factory probe")
+	}
+	if _, err := d.getNodeServer(context.Background()); status.Code(err) != codes.Unavailable {
+		t.Fatalf("empty driver mode fallback code=%v err=%v, want Unavailable", status.Code(err), err)
+	}
+	if !called {
+		t.Fatal("empty driver mode did not reach the embedded node factory")
+	}
+}
+
+func TestExplicitStandaloneModeStillSelectsStandalone(t *testing.T) {
+	t.Setenv("MOUNT_MODE", mountModeStandalone)
+	t.Setenv(EnvStandaloneServiceAccount, "curvine-csi-node-sa")
+	d := NewDriver("unix:///tmp/curvine-explicit-standalone.sock", "node-standalone")
+	if d.mountMode != mountModeStandalone {
+		t.Fatalf("mountMode = %q, want %q", d.mountMode, mountModeStandalone)
+	}
+
+	var modeSeen string
+	d.nodeFactory = func(_ context.Context, nodeID string) (NodeServer, error) {
+		if d.mountMode != mountModeStandalone {
+			t.Fatalf("factory saw mountMode %q, want %q", d.mountMode, mountModeStandalone)
+		}
+		modeSeen = d.mountMode
+		return &nodeServiceStandalone{nodeID: nodeID}, nil
+	}
+	if _, err := d.getNodeServer(context.Background()); err != nil {
+		t.Fatalf("getNodeServer: %v", err)
+	}
+	if modeSeen != mountModeStandalone {
+		t.Fatalf("factory mode = %q, want %q", modeSeen, mountModeStandalone)
+	}
+}

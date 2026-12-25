@@ -124,11 +124,11 @@ func NewDriver(endpoint string, nodeID string) *Driver {
 	klog.Infof("RequestID: %s, Initializing driver: %v version %v commit %v date %v",
 		requestID, DriverName, driverVersion, gitCommit, buildDate)
 
-	// Options: "embedded" (FUSE in CSI container), "standalone" (independent
-	// standalone pod), or "none" (controller-only, node RPCs are disabled)
+	// Options: "embedded" (default, FUSE in CSI container), "standalone"
+	// (independent standalone pod), or "none" (controller-only, node RPCs are disabled)
 	mountMode := os.Getenv("MOUNT_MODE")
 	if mountMode == "" {
-		mountMode = mountModeStandalone
+		mountMode = mountModeEmbedded
 	}
 	switch mountMode {
 	case mountModeStandalone:
@@ -175,7 +175,7 @@ func (d *Driver) getNodeServer(ctx context.Context) (NodeServer, error) {
 
 	mode := d.mountMode
 	if mode == "" {
-		mode = mountModeStandalone
+		mode = mountModeEmbedded
 	}
 	factory := d.nodeFactory
 	switch mode {
