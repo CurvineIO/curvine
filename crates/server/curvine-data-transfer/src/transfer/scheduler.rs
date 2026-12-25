@@ -17,9 +17,9 @@ use crate::common::UfsFactory;
 use crate::transfer::store::{failed_task_can_retry, RETRY_REQUEUE_SCAN_PAGE};
 use crate::transfer::{
     is_store_unavailable_error, transfer_failure_message, PlanningProgress, PlanningProgressSink,
-    TaskDispatchContext, TaskPayloadBuilder, TransferPlanBatch, TransferPlannedTasks,
-    TransferPlanner, TransferRequeueUpdate, TransferStore, TransferTaskOutcome,
-    TransferTaskStateUpdate,
+    StaleTaskDeferral, TaskDispatchContext, TaskPayloadBuilder, TransferPlanBatch,
+    TransferPlannedTasks, TransferPlanner, TransferRequeueUpdate, TransferStore,
+    TransferTaskOutcome, TransferTaskStateUpdate,
 };
 use crate::JobWorkerClient;
 use curvine_config::TransferConf;
@@ -44,11 +44,6 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const PLANNING_REQUEUE_DELAY_MS: i64 = 1_000;
-/// Upper bound on in-memory stale-probe grace markers. A scheduler that
-/// inserted a marker and then lost its job lease never runs that job's
-/// terminal cleanup, so the set is capped; dropping markers only costs one
-/// extra grace deferral.
-const PROBE_GRACE_LIMIT: usize = 10_000;
 /// Planned-task rows written per metadata-store transaction. A million-file
 /// plan is thousands of short transactions instead of one huge one.
 const PLAN_PERSIST_BATCH: usize = 5_000;
@@ -106,11 +101,6 @@ pub struct TransferScheduler<S> {
     /// cursor is what makes the next tick continue instead of walking the set
     /// from the start inside one 30s worker call.
     failed_requeue_cursors: Arc<Mutex<HashMap<(String, u64), String>>>,
-    /// One-shot grace for stale task probes, per `(job_id, run_id, task_id,
-    /// attempt_id)`. A stale task whose worker is missing from the live
-    /// snapshot or no longer knows the attempt is deferred once instead of
-    /// being marked stale on the first failed probe.
-    probe_grace: Arc<Mutex<HashSet<ProbeGraceKey>>>,
 }
 
 impl<S> Clone for TransferScheduler<S> {
@@ -129,7 +119,6 @@ impl<S> Clone for TransferScheduler<S> {
             last_cleanup_ms: self.last_cleanup_ms.clone(),
             failed_scan_watermarks: self.failed_scan_watermarks.clone(),
             failed_requeue_cursors: self.failed_requeue_cursors.clone(),
-            probe_grace: self.probe_grace.clone(),
         }
     }
 }
@@ -286,7 +275,6 @@ where
             last_cleanup_ms: Arc::new(AtomicU64::new(0)),
             failed_scan_watermarks: Arc::new(Mutex::new(HashMap::new())),
             failed_requeue_cursors: Arc::new(Mutex::new(HashMap::new())),
-            probe_grace: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -1263,9 +1251,6 @@ where
             self.conf.task_probe_concurrency(),
         )?;
         for task in stale_tasks {
-            // The attempt is being recovered: drop any one-shot grace marker
-            // left from an earlier probe so it cannot outlive the attempt.
-            self.clear_probe_grace(&task);
             if task.retry_count as usize > self.conf.task_max_retries {
                 if !self.store.update_task_state(TransferTaskStateUpdate {
                     job_id: task.job_id.clone(),
@@ -1384,9 +1369,9 @@ where
         Ok(confirmed_stale)
     }
 
-    /// Probe one stale attempt. Returns the task id when the worker confirmed
-    /// it no longer owns the attempt (after one grace deferral), `None` when
-    /// the attempt is alive or temporarily unprobeable.
+    /// Probe one stale attempt. Returns the task id once the deferral bound is
+    /// exhausted and the attempt is confirmed stale; `None` while it is alive or
+    /// still within its deferral window.
     async fn probe_stale_task(
         &self,
         task: TransferTaskRecord,
@@ -1402,13 +1387,12 @@ where
                 })
                 .cloned(),
             Err(err) => {
-                self.defer_stale_task_retry(
+                return self.defer_stale_task_retry(
                     &task,
                     now,
                     "cluster worker snapshot unavailable",
                     err,
-                )?;
-                return Ok(None);
+                );
             }
         };
         let Some(worker) = worker else {
@@ -1421,8 +1405,7 @@ where
         let client = match self.factory.get_worker_client(&worker.address).await {
             Ok(client) => client,
             Err(err) => {
-                self.defer_stale_task_retry(&task, now, "cannot connect to worker", &err)?;
-                return Ok(None);
+                return self.defer_stale_task_retry(&task, now, "cannot connect to worker", &err);
             }
         };
         let response = match client
@@ -1437,8 +1420,12 @@ where
         {
             Ok(response) => response,
             Err(err) => {
-                self.defer_stale_task_retry(&task, now, "worker did not answer task probe", &err)?;
-                return Ok(None);
+                return self.defer_stale_task_retry(
+                    &task,
+                    now,
+                    "worker did not answer task probe",
+                    &err,
+                );
             }
         };
         if !response.found {
@@ -1482,69 +1469,78 @@ where
             stale_deadline_at: now.saturating_add(duration_ms(self.conf.task_stale_timeout)),
         };
         let _ = self.store_call(|| self.store.update_task_report(report))?;
-        self.clear_probe_grace(&task);
         Ok(None)
     }
 
-    /// Grace the first probe that cannot confirm the attempt (the worker left
-    /// the live snapshot or no longer knows it) and confirm it stale on the
-    /// next one, so a transient snapshot gap cannot kill a healthy attempt.
     fn unconfirmed_stale_probe(
         &self,
         task: &TransferTaskRecord,
         now: i64,
         reason: &str,
     ) -> FsResult<Option<String>> {
-        let key = probe_grace_key(task);
-        if self.probe_grace.lock().remove(&key) {
-            return Ok(Some(task.task_id.clone()));
-        }
-        // Record the one-shot grace only after the deferral write succeeds, so a
-        // transient store failure cannot consume it and confirm the attempt stale
-        // on the next probe.
-        self.defer_stale_task_retry(task, now, reason, &reason)?;
-        let mut grace = self.probe_grace.lock();
-        if grace.len() >= PROBE_GRACE_LIMIT {
-            grace.clear();
-        }
-        grace.insert(key);
-        Ok(None)
+        self.defer_stale_task_retry(task, now, reason, &reason)
     }
 
-    fn clear_probe_grace(&self, task: &TransferTaskRecord) {
-        self.probe_grace.lock().remove(&probe_grace_key(task));
+    /// True once repeated probe failures have lasted through the configured
+    /// number of stale windows since the task's last accepted report or
+    /// successful probe.
+    fn probe_deferral_exhausted(&self, task: &TransferTaskRecord, now: i64) -> bool {
+        let stale_window_ms = duration_ms(self.conf.task_stale_timeout);
+        let max_defer_ms = stale_window_ms
+            .saturating_mul(i64::try_from(self.conf.task_probe_max_windows).unwrap_or(i64::MAX));
+        now.saturating_sub(task.last_report_at) >= max_defer_ms
     }
 
+    /// Extend the stale deadline while preserving `last_report_at`, so the
+    /// next probe still measures elapsed time from the last accepted report or
+    /// successful probe. Once the deferral bound is exhausted, return the task
+    /// id as confirmed stale so the caller marks only confirmed attempts stale.
     fn defer_stale_task_retry(
         &self,
         task: &TransferTaskRecord,
         now: i64,
         reason: &str,
         err: &impl std::fmt::Display,
-    ) -> FsResult<()> {
+    ) -> FsResult<Option<String>> {
         let mut progress = task.progress.clone();
         progress.message =
             "worker status is temporarily unavailable; preserving the current attempt before retry"
                 .to_string();
         progress.update_time = now;
+        if self.probe_deferral_exhausted(task, now) {
+            record_metric(|metrics| metrics.inc_probe_deferral("exhausted"));
+            warn!(
+                "confirming stale transfer task attempt after repeated probe failures: job={} run={} task={} attempt={} worker_id={} worker_session={} elapsed_ms={} threshold_ms={} reason={} err={}",
+                task.job_id,
+                task.run_id,
+                task.task_id,
+                task.attempt_id,
+                task.worker_id,
+                task.worker_session_id,
+                now.saturating_sub(task.last_report_at),
+                duration_ms(self.conf.task_stale_timeout).saturating_mul(
+                    i64::try_from(self.conf.task_probe_max_windows).unwrap_or(i64::MAX)
+                ),
+                reason,
+                err,
+            );
+            return Ok(Some(task.task_id.clone()));
+        }
         let deferred = self.store_call(|| {
-            self.store.update_task_report(TransferTaskReport {
+            self.store.defer_stale_task(StaleTaskDeferral {
                 job_id: task.job_id.clone(),
                 run_id: task.run_id,
                 task_id: task.task_id.clone(),
                 attempt_id: task.attempt_id,
                 worker_id: task.worker_id,
                 worker_session_id: task.worker_session_id.clone(),
-                state: TransferTaskState::Running,
                 progress,
-                result_inline: None,
-                result_ref: None,
-                result_size: None,
-                now_ms: now,
                 stale_deadline_at: now.saturating_add(duration_ms(self.conf.task_stale_timeout)),
+                now_ms: now,
             })
         })?;
         if deferred {
+            record_metric(|metrics| metrics.inc_probe_deferral("deferred"));
             debug!(
                 "defer stale transfer task retry because {}: job={} run={} task={} attempt={} worker_id={} worker_session={} err={}",
                 reason,
@@ -1557,7 +1553,7 @@ where
                 err,
             );
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn cancel_transfer(
@@ -1599,11 +1595,6 @@ where
         let key = (job_id.to_string(), run_id);
         self.failed_scan_watermarks.lock().remove(&key);
         self.failed_requeue_cursors.lock().remove(&key);
-        self.probe_grace
-            .lock()
-            .retain(|(grace_job_id, grace_run_id, _, _)| {
-                grace_job_id != job_id || *grace_run_id != run_id
-            });
     }
 
     fn requeue_failed_task(
@@ -2206,18 +2197,6 @@ fn duration_ms(duration: Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// Identifies one task attempt for the stale-probe grace set.
-type ProbeGraceKey = (String, u64, String, u64);
-
-fn probe_grace_key(task: &TransferTaskRecord) -> ProbeGraceKey {
-    (
-        task.job_id.clone(),
-        task.run_id,
-        task.task_id.clone(),
-        task.attempt_id,
-    )
-}
-
 fn transfer_task_state(state: i32) -> TransferTaskState {
     match state {
         1 => TransferTaskState::Pending,
@@ -2527,10 +2506,19 @@ mod tests {
         scheduler: TransferScheduler<MemoryTransferStore>,
         store: Arc<MemoryTransferStore>,
         job: TransferJobRecord,
-        _listener: curvine_rpc::server::ServerStateListener,
+        fail_probe: Arc<AtomicBool>,
+        _listener: Option<curvine_rpc::server::ServerStateListener>,
     }
 
     fn probe_fixture(found: bool, worker_live: bool) -> ProbeFixture {
+        probe_fixture_with_port(found, worker_live, None)
+    }
+
+    fn probe_fixture_with_port(
+        found: bool,
+        worker_live: bool,
+        worker_port: Option<u16>,
+    ) -> ProbeFixture {
         use crate::transfer::cluster_cache::ClusterSnapshot;
         use curvine_model::{
             MountInfo, TransferWorkerCapabilities, WorkerAddress, WorkerInfo, WorkerStatus,
@@ -2541,7 +2529,10 @@ mod tests {
         use curvine_rpc::server::{RpcServer, ServerConf};
 
         #[derive(Clone)]
-        struct ProbeWorker(bool);
+        struct ProbeWorker {
+            found: bool,
+            fail: Arc<AtomicBool>,
+        }
 
         impl HandlerService for ProbeWorker {
             type Item = Self;
@@ -2556,10 +2547,13 @@ mod tests {
 
             fn handle(&self, msg: &Message) -> FsResult<Message> {
                 let _: curvine_proto::QueryTransferTaskRequest = msg.parse_header()?;
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(FsError::common("injected worker probe failure"));
+                }
                 Ok(MessageBuilder::success_with_header(
                     msg,
                     curvine_proto::QueryTransferTaskResponse {
-                        found: self.0,
+                        found: self.found,
                         state: curvine_proto::TransferTaskStateProto::TransferTaskRunning.into(),
                         progress: curvine_proto::TransferProgressProto::default(),
                         result_inline: None,
@@ -2572,16 +2566,35 @@ mod tests {
         }
 
         let rt = Arc::new(AsyncRuntime::single());
-        let port = NetUtils::hold_available_port();
-        let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
-        server_conf.io_threads = 1;
-        server_conf.worker_threads = 1;
-        let mut listener = RpcServer::with_rt(rt.clone(), server_conf, ProbeWorker(found)).start();
-        rt.block_on(listener.wait_running()).unwrap();
+        let fail_probe = Arc::new(AtomicBool::new(false));
+        let (port, listener) = match worker_port {
+            Some(port) => (port, None),
+            None => {
+                let port = NetUtils::hold_available_port();
+                let mut server_conf = ServerConf::with_hostname("127.0.0.1", port);
+                server_conf.io_threads = 1;
+                server_conf.worker_threads = 1;
+                let mut listener = RpcServer::with_rt(
+                    rt.clone(),
+                    server_conf,
+                    ProbeWorker {
+                        found,
+                        fail: fail_probe.clone(),
+                    },
+                )
+                .start();
+                rt.block_on(listener.wait_running()).unwrap();
+                (port, Some(listener))
+            }
+        };
 
         let mut conf = ClusterConf::default();
         conf.transfer.lease_timeout = Duration::from_secs(120);
         conf.transfer.task_stale_timeout = Duration::from_secs(60);
+        // Bound connection/RPC failures so an unreachable-worker test does not
+        // wait for production timeouts.
+        conf.client.conn_timeout_ms = 1_000;
+        conf.client.rpc_timeout_ms = 1_000;
         let fs = CurvineFileSystem::with_rt(conf.clone(), rt.clone()).unwrap();
         let factory = Arc::new(UfsFactory::with_rt(&conf.client, rt.clone()));
         let cache = ClusterMetadataCache::new(fs.clone());
@@ -2610,7 +2623,8 @@ mod tests {
         });
 
         let store = Arc::new(MemoryTransferStore::new());
-        let job = running_job();
+        let mut job = running_job();
+        job.lease_expire_at = now_ms() + 3_600_000;
         store.create_or_get_by_request_id(job.clone()).unwrap();
         let planner = TransferPlanner::new(
             fs,
@@ -2635,6 +2649,7 @@ mod tests {
             scheduler,
             store,
             job,
+            fail_probe,
             _listener: listener,
         }
     }
@@ -2648,122 +2663,444 @@ mod tests {
         task
     }
 
-    #[test]
-    fn stale_probe_graces_a_missing_worker_once_before_confirming_stale() {
-        let fixture = probe_fixture(true, false);
-        fixture
+    fn running_task(fixture: &ProbeFixture) -> TransferTaskRecord {
+        let mut tasks = fixture
             .store
-            .insert_tasks(vec![stale_task("stale-task", 10)])
+            .list_tasks_by_state(
+                &fixture.job.job_id,
+                fixture.job.run_id,
+                TransferTaskState::Running,
+                10,
+            )
             .unwrap();
-        let now = LocalTime::mills() as i64;
-        fixture.rt.block_on(async {
-            let confirmed = fixture
-                .scheduler
-                .probe_stale_running_tasks(&fixture.job, now)
-                .await
-                .unwrap();
-            assert!(
-                confirmed.is_empty(),
-                "the first probe with a missing worker must only defer"
-            );
-            let running = fixture
-                .store
-                .list_tasks_by_state(
-                    &fixture.job.job_id,
-                    fixture.job.run_id,
-                    TransferTaskState::Running,
-                    10,
-                )
-                .unwrap();
-            assert_eq!(running.len(), 1);
-            assert!(
-                running[0].stale_deadline_at > now,
-                "the grace deferral must extend the stale deadline"
-            );
-            assert_eq!(running[0].retry_count, 0);
-
-            let confirmed = fixture
-                .scheduler
-                .probe_stale_running_tasks(&fixture.job, now + 61_000)
-                .await
-                .unwrap();
-            assert_eq!(confirmed, vec!["stale-task".to_string()]);
-        });
+        assert_eq!(tasks.len(), 1);
+        tasks.remove(0)
     }
 
-    #[test]
-    fn stale_probe_graces_an_unknown_attempt_once_before_confirming_stale() {
-        let fixture = probe_fixture(false, true);
+    fn mark_stale(
+        fixture: &ProbeFixture,
+        now: i64,
+        task_ids: &[String],
+    ) -> Vec<curvine_model::StaleTaskAttempt> {
         fixture
             .store
-            .insert_tasks(vec![stale_task("stale-task", 10)])
-            .unwrap();
-        let now = LocalTime::mills() as i64;
-        fixture.rt.block_on(async {
-            let confirmed = fixture
-                .scheduler
-                .probe_stale_running_tasks(&fixture.job, now)
-                .await
-                .unwrap();
-            assert!(
-                confirmed.is_empty(),
-                "the first probe answering found=false must only defer"
-            );
-            let running = fixture
-                .store
-                .list_tasks_by_state(
-                    &fixture.job.job_id,
-                    fixture.job.run_id,
-                    TransferTaskState::Running,
-                    10,
-                )
-                .unwrap();
-            assert_eq!(running.len(), 1);
-            assert!(running[0].stale_deadline_at > now);
-            assert_eq!(running[0].retry_count, 0);
-
-            let confirmed = fixture
-                .scheduler
-                .probe_stale_running_tasks(&fixture.job, now + 61_000)
-                .await
-                .unwrap();
-            assert_eq!(confirmed, vec!["stale-task".to_string()]);
-        });
-    }
-
-    #[test]
-    fn failed_grace_deferral_keeps_the_one_shot_grace() {
-        let fixture = probe_fixture(true, false);
-        let task = stale_task("stale-task", 10);
-        fixture.store.insert_tasks(vec![task.clone()]).unwrap();
-        let now = LocalTime::mills() as i64;
-        fixture.store.fail_next_report_writes(1);
-        let err = fixture
-            .scheduler
-            .unconfirmed_stale_probe(&task, now, "test")
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("injected transfer report write failure"),
-            "unexpected error: {err}"
-        );
-        assert!(
-            fixture.scheduler.probe_grace.lock().is_empty(),
-            "a failed deferral write must not consume the grace marker"
-        );
-        // The next probe must still defer once instead of confirming stale.
-        assert!(fixture
-            .scheduler
-            .unconfirmed_stale_probe(&task, now, "test")
+            .mark_stale_attempts(
+                &fixture.job.job_id,
+                fixture.job.run_id,
+                &fixture.job.owner,
+                fixture.job.lease_epoch,
+                now,
+                task_ids,
+            )
             .unwrap()
-            .is_none());
-        assert_eq!(fixture.scheduler.probe_grace.lock().len(), 1);
-        assert_eq!(
+    }
+
+    #[test]
+    fn stale_probe_bounds_transient_worker_probe_failures() {
+        let fixture = probe_fixture(true, true);
+        fixture.fail_probe.store(true, Ordering::Relaxed);
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            for probe_now in [now, now + 60_001] {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "transient probe failures must defer within the bound"
+                );
+                let running = running_task(&fixture);
+                assert_eq!(running.retry_count, 0);
+                assert!(
+                    running.stale_deadline_at > probe_now,
+                    "transient probe failures must keep deferring"
+                );
+                assert_eq!(
+                    running.last_report_at,
+                    now - 60_000,
+                    "a deferral must preserve the last accepted report time"
+                );
+            }
+
+            let probe_now = now + 120_002;
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            let running = running_task(&fixture);
+            assert!(
+                running.stale_deadline_at < probe_now,
+                "the exhausted deferral bound must leave the task expired for mark_stale_attempts"
+            );
+            assert_eq!(running.retry_count, 0);
+            let mut marked = mark_stale(&fixture, probe_now, &confirmed);
+            assert_eq!(marked.len(), 1);
+            let marked = marked.remove(0);
+            assert_eq!(marked.task.task_id, "stale-task");
+            assert_eq!(marked.task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn stale_probe_bounds_worker_connection_failures() {
+        // Reserve an ephemeral port and release it so connecting is refused.
+        let dead_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let fixture = probe_fixture_with_port(true, true, Some(dead_port));
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            for probe_now in [now, now + 60_001] {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "connect failures must defer within the bound"
+                );
+                assert!(
+                    running_task(&fixture).stale_deadline_at > probe_now,
+                    "connect failures must defer within the bound"
+                );
+            }
+            let probe_now = now + 120_002;
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            let running = running_task(&fixture);
+            assert!(running.stale_deadline_at < probe_now);
+            assert_eq!(running.retry_count, 0);
+            let marked = mark_stale(&fixture, probe_now, &confirmed);
+            assert_eq!(marked[0].task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn stale_probe_bounds_snapshot_unavailable_failures() {
+        use crate::transfer::cluster_cache::ClusterSnapshot;
+        use curvine_model::MountInfo;
+
+        // The snapshot is cleared below, so no worker RPC server is needed.
+        let fixture = probe_fixture_with_port(true, true, Some(0));
+        let now = LocalTime::mills() as i64;
+        fixture
+            .scheduler
+            .cache
+            .set_snapshot_for_test(ClusterSnapshot {
+                version: 1,
+                mounts: vec![MountInfo::default()],
+                workers: Vec::new(),
+                updated_at: now_ms(),
+            });
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            for probe_now in [now, now + 60_001] {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "snapshot failures must defer within the bound"
+                );
+                let running = running_task(&fixture);
+                assert!(
+                    running.stale_deadline_at > probe_now,
+                    "snapshot failures must defer within the bound"
+                );
+                assert_eq!(running.last_report_at, now - 60_000);
+            }
+            let probe_now = now + 120_002;
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            let running = running_task(&fixture);
+            assert!(running.stale_deadline_at < probe_now);
+            let marked = mark_stale(&fixture, probe_now, &confirmed);
+            assert_eq!(marked[0].task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn stale_probe_success_resets_the_deferral_window() {
+        let fixture = probe_fixture(true, true);
+        fixture.fail_probe.store(true, Ordering::Relaxed);
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            assert!(fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, now)
+                .await
+                .unwrap()
+                .is_empty());
+
+            fixture.fail_probe.store(false, Ordering::Relaxed);
+            let recovered_at = now + 60_001;
+            assert!(fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, recovered_at)
+                .await
+                .unwrap()
+                .is_empty());
+            let running = running_task(&fixture);
+            assert_eq!(
+                running.last_report_at, recovered_at,
+                "a successful probe must refresh the last report time"
+            );
+            assert!(running.stale_deadline_at > recovered_at);
+
+            fixture.fail_probe.store(true, Ordering::Relaxed);
+            for probe_now in [recovered_at + 60_001, recovered_at + 120_002] {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "a failure after a successful probe must start a fresh deferral window"
+                );
+                assert!(
+                    running_task(&fixture).stale_deadline_at > probe_now,
+                    "a failure after a successful probe must start a fresh deferral window"
+                );
+            }
+            let probe_now = recovered_at + 180_003;
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            assert!(running_task(&fixture).stale_deadline_at < probe_now);
+            let marked = mark_stale(&fixture, probe_now, &confirmed);
+            assert_eq!(marked[0].task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn stale_probe_bounds_missing_worker_failures() {
+        let fixture = probe_fixture(true, false);
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            for probe_now in [now, now + 60_001] {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "a missing worker must defer within the bound"
+                );
+                let running = running_task(&fixture);
+                assert!(running.stale_deadline_at > probe_now);
+                assert_eq!(running.last_report_at, now - 60_000);
+            }
+            let probe_now = now + 120_002;
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            let running = running_task(&fixture);
+            assert!(running.stale_deadline_at < probe_now);
+            let marked = mark_stale(&fixture, probe_now, &confirmed);
+            assert_eq!(marked[0].task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn stale_probe_bounds_unknown_attempt_failures() {
+        let fixture = probe_fixture(false, true);
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            for probe_now in [now, now + 60_001] {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "an unknown attempt must defer within the bound"
+                );
+                let running = running_task(&fixture);
+                assert!(running.stale_deadline_at > probe_now);
+                assert_eq!(running.last_report_at, now - 60_000);
+            }
+            let probe_now = now + 120_002;
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            let running = running_task(&fixture);
+            assert!(running.stale_deadline_at < probe_now);
+            let marked = mark_stale(&fixture, probe_now, &confirmed);
+            assert_eq!(marked[0].task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn task_probe_max_windows_one_confirms_on_the_first_failed_probe() {
+        let mut fixture = probe_fixture(true, true);
+        fixture.fail_probe.store(true, Ordering::Relaxed);
+        fixture.scheduler.conf.task_probe_max_windows = 1;
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+            let running = running_task(&fixture);
+            assert_eq!(running.stale_deadline_at, now - 1);
+            let marked = mark_stale(&fixture, now, &confirmed);
+            assert_eq!(marked[0].task.retry_count, 1);
+        });
+    }
+
+    #[test]
+    fn worker_report_resets_the_deferral_window() {
+        let fixture = probe_fixture(true, true);
+        fixture.fail_probe.store(true, Ordering::Relaxed);
+        let now = LocalTime::mills() as i64;
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 60_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        fixture.rt.block_on(async {
+            assert!(fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, now)
+                .await
+                .unwrap()
+                .is_empty());
+
+            let reported_at = now + 10_000;
+            assert!(fixture
+                .store
+                .update_task_report(TransferTaskReport {
+                    job_id: fixture.job.job_id.clone(),
+                    run_id: fixture.job.run_id,
+                    task_id: "stale-task".to_string(),
+                    attempt_id: 2,
+                    worker_id: 7,
+                    worker_session_id: "session".to_string(),
+                    state: TransferTaskState::Running,
+                    progress: TransferProgress {
+                        loaded_size: 1_024,
+                        total_size: 4_096,
+                        update_time: reported_at,
+                        message: "running".to_string(),
+                        ..Default::default()
+                    },
+                    result_inline: None,
+                    result_ref: None,
+                    result_size: None,
+                    now_ms: reported_at,
+                    stale_deadline_at: reported_at + 60_000,
+                })
+                .unwrap());
+            assert_eq!(running_task(&fixture).last_report_at, reported_at);
+
+            for probe_now in [reported_at + 60_001, reported_at + 120_002] {
+                let confirmed = fixture
+                    .scheduler
+                    .probe_stale_running_tasks(&fixture.job, probe_now)
+                    .await
+                    .unwrap();
+                assert!(
+                    confirmed.is_empty(),
+                    "a plain worker report must reset the deferral window"
+                );
+                assert_eq!(running_task(&fixture).last_report_at, reported_at);
+            }
+            let probe_now = reported_at + 180_003;
+            let confirmed = fixture
+                .scheduler
+                .probe_stale_running_tasks(&fixture.job, probe_now)
+                .await
+                .unwrap();
+            assert_eq!(confirmed, vec!["stale-task".to_string()]);
+        });
+    }
+
+    #[test]
+    fn check_running_transfer_finalizes_job_after_probe_deferrals_exhaust() {
+        let mut fixture = probe_fixture(true, true);
+        fixture.fail_probe.store(true, Ordering::Relaxed);
+        fixture.scheduler.conf.task_max_retries = 0;
+        let now = now_ms();
+        let mut task = stale_task("stale-task", now - 1);
+        task.last_report_at = now - 180_000;
+        fixture.store.insert_tasks(vec![task]).unwrap();
+        let lease_expire_at = fixture.job.lease_expire_at;
+        fixture.rt.block_on(async {
             fixture
                 .scheduler
-                .unconfirmed_stale_probe(&task, now, "test")
-                .unwrap(),
-            Some(task.task_id.clone())
+                .check_running_transfer(fixture.job.clone(), test_lease(&fixture.job))
+                .await
+                .unwrap();
+        });
+
+        let task = fixture
+            .store
+            .list_transfer_tasks(&fixture.job.job_id, fixture.job.run_id)
+            .unwrap()
+            .remove(0);
+        assert_eq!(task.state, TransferTaskState::Failed);
+        assert_eq!(task.retry_count, 1);
+        let job = fixture
+            .store
+            .get_transfer(&fixture.job.job_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            job.state.is_terminal(),
+            "an exhausted stale attempt must finalize the job, got {:?}",
+            job.state
+        );
+        assert_eq!(
+            job.lease_expire_at, lease_expire_at,
+            "the job lease must not be renewed after the attempt is confirmed stale"
         );
     }
 
@@ -2852,22 +3189,20 @@ mod tests {
     }
 
     #[test]
-    fn terminal_transition_clears_probe_grace_and_scan_state() {
+    fn terminal_transition_clears_scan_state() {
         let store = Arc::new(MemoryTransferStore::new());
         let job = running_job();
         store.create_or_get_by_request_id(job.clone()).unwrap();
         let scheduler = test_scheduler(store);
         let lease = test_lease(&job);
-        scheduler.probe_grace.lock().insert((
-            job.job_id.clone(),
-            job.run_id,
-            "task".to_string(),
-            2,
-        ));
         scheduler
             .failed_scan_watermarks
             .lock()
             .insert((job.job_id.clone(), job.run_id), 1);
+        scheduler
+            .failed_requeue_cursors
+            .lock()
+            .insert((job.job_id.clone(), job.run_id), "cursor".to_string());
 
         scheduler
             .transition(
@@ -2879,9 +3214,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            scheduler.probe_grace.lock().len(),
+            scheduler.failed_scan_watermarks.lock().len(),
             1,
-            "a non-terminal transition must keep the grace marker"
+            "a non-terminal transition must keep the scan state"
         );
 
         scheduler
@@ -2893,27 +3228,8 @@ mod tests {
                 "done",
             )
             .unwrap();
-        assert!(scheduler.probe_grace.lock().is_empty());
         assert!(scheduler.failed_scan_watermarks.lock().is_empty());
-    }
-
-    #[test]
-    fn probe_grace_markers_are_bounded() {
-        let store = Arc::new(MemoryTransferStore::new());
-        let scheduler = test_scheduler(store);
-        {
-            let mut grace = scheduler.probe_grace.lock();
-            for index in 0..PROBE_GRACE_LIMIT {
-                grace.insert(("job".to_string(), 1, format!("task-{index}"), 1));
-            }
-        }
-        let task = stale_task("stale-task", 10);
-        let now = LocalTime::mills() as i64;
-        let confirmed = scheduler
-            .unconfirmed_stale_probe(&task, now, "test")
-            .unwrap();
-        assert!(confirmed.is_none());
-        assert_eq!(scheduler.probe_grace.lock().len(), 1);
+        assert!(scheduler.failed_requeue_cursors.lock().is_empty());
     }
 
     #[test]

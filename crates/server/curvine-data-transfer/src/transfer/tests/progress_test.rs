@@ -388,6 +388,101 @@ fn sqlite_progress_report_replay() {
     report_contract(&super::SqliteTransferStore::open(":memory:").unwrap());
 }
 
+fn deferral_contract(store: &impl TransferStore) {
+    use curvine_model::TransferTaskReport;
+    let mut job = transfer_job("deferral", "/deferral");
+    job.state = TransferState::Running;
+    store.create_or_get_by_request_id(job.clone()).unwrap();
+    let mut task = transfer_task(&job);
+    task.state = TransferTaskState::Running;
+    task.attempt_id = 2;
+    task.worker_id = 7;
+    task.worker_session_id = "session".into();
+    task.last_report_at = 100;
+    task.stale_deadline_at = 200;
+    store.insert_tasks(vec![task.clone()]).unwrap();
+
+    let deferral = super::StaleTaskDeferral {
+        job_id: job.job_id.clone(),
+        run_id: job.run_id,
+        task_id: task.task_id.clone(),
+        attempt_id: task.attempt_id,
+        worker_id: task.worker_id,
+        worker_session_id: task.worker_session_id.clone(),
+        progress: TransferProgress {
+            loaded_size: 512,
+            total_size: 1024,
+            update_time: 250,
+            message: "worker status is temporarily unavailable".into(),
+            ..Default::default()
+        },
+        stale_deadline_at: 260,
+        now_ms: 250,
+    };
+    assert!(store.defer_stale_task(deferral.clone()).unwrap());
+    let deferred = store
+        .list_transfer_tasks(&job.job_id, job.run_id)
+        .unwrap()
+        .remove(0);
+    assert_eq!(
+        deferred.last_report_at, 100,
+        "a deferral must preserve the last accepted report time"
+    );
+    assert_eq!(deferred.state, TransferTaskState::Running);
+    assert_eq!(deferred.stale_deadline_at, 260);
+    assert_eq!(deferred.progress.loaded_size, 512);
+    assert_eq!(
+        deferred.progress.message,
+        "worker status is temporarily unavailable"
+    );
+    assert_eq!(deferred.updated_at, 250);
+
+    // The attempt identity is fenced: a deferral for another attempt changes nothing.
+    let mut stale_identity = deferral;
+    stale_identity.attempt_id += 1;
+    assert!(!store.defer_stale_task(stale_identity).unwrap());
+    // A worker report still refreshes last_report_at.
+    assert!(store
+        .update_task_report(TransferTaskReport {
+            job_id: job.job_id.clone(),
+            run_id: job.run_id,
+            task_id: task.task_id.clone(),
+            attempt_id: task.attempt_id,
+            worker_id: task.worker_id,
+            worker_session_id: task.worker_session_id.clone(),
+            state: TransferTaskState::Running,
+            progress: TransferProgress {
+                loaded_size: 1024,
+                total_size: 1024,
+                update_time: 300,
+                message: "running".into(),
+                ..Default::default()
+            },
+            result_inline: None,
+            result_ref: None,
+            result_size: None,
+            now_ms: 300,
+            stale_deadline_at: 360,
+        })
+        .unwrap());
+    let reported = store
+        .list_transfer_tasks(&job.job_id, job.run_id)
+        .unwrap()
+        .remove(0);
+    assert_eq!(reported.last_report_at, 300);
+}
+
+#[test]
+fn memory_stale_task_deferral_preserves_last_report_at() {
+    deferral_contract(&MemoryTransferStore::new());
+}
+
+#[cfg(feature = "transfer-store-sqlite")]
+#[test]
+fn sqlite_stale_task_deferral_preserves_last_report_at() {
+    deferral_contract(&super::SqliteTransferStore::open(":memory:").unwrap());
+}
+
 fn capacity_and_cancel_contract(
     store: impl TransferStore,
     priorities: &'static [SchedulingPriority],

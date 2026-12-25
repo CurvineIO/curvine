@@ -40,7 +40,7 @@ use url::Url;
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
     apply_task_report_progress, failed_task_can_retry, is_store_unavailable_error,
-    FailedRequeuePage, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
+    FailedRequeuePage, FailedTaskScan, StaleTaskDeferral, TransferPlanBatch, TransferPlannedTasks,
     TransferRequeueUpdate, TransferStore, TransferTaskOutcome, TransferTaskStateUpdate,
 };
 
@@ -2612,6 +2612,49 @@ impl TransferStore for PostgresTransferStore {
             }
         }
         results
+    }
+
+    fn defer_stale_task(&self, deferral: StaleTaskDeferral) -> FsResult<bool> {
+        self.transaction(|tx| {
+            let Some(mut job) = select_job_by_id_for_update(tx, &deferral.job_id)? else {
+                return Ok(false);
+            };
+            if job.run_id != deferral.run_id {
+                return Ok(false);
+            }
+            let Some(mut task) = select_task_for_update(
+                tx,
+                &deferral.job_id,
+                deferral.run_id,
+                &deferral.task_id,
+                true,
+            )?
+            else {
+                return Ok(false);
+            };
+            if task.attempt_id != deferral.attempt_id
+                || task.worker_id != deferral.worker_id
+                || task.worker_session_id != deferral.worker_session_id
+                || task.state != TransferTaskState::Running
+            {
+                return Ok(false);
+            }
+            let previous_progress =
+                std::mem::replace(&mut task.progress, deferral.progress.clone());
+            task.stale_deadline_at = deferral.stale_deadline_at;
+            task.updated_at = deferral.now_ms;
+            // A deferral keeps the attempt's `last_report_at` and result intact.
+            update_task(tx, &task, false)?;
+            apply_task_report_progress(
+                &mut job.summary,
+                &previous_progress,
+                &task.progress,
+                deferral.now_ms,
+            );
+            job.updated_at = deferral.now_ms;
+            update_job(tx, &job)?;
+            Ok(true)
+        })
     }
 
     fn report_batch_size(&self) -> usize {

@@ -31,8 +31,9 @@ use std::path::Path;
 
 use super::task_result::{task_report_write, TaskReportWrite};
 use crate::transfer::{
-    apply_task_report_progress, FailedTaskScan, TransferPlanBatch, TransferPlannedTasks,
-    TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate, STALE_TASK_ID_BATCH,
+    apply_task_report_progress, FailedTaskScan, StaleTaskDeferral, TransferPlanBatch,
+    TransferPlannedTasks, TransferRequeueUpdate, TransferStore, TransferTaskStateUpdate,
+    STALE_TASK_ID_BATCH,
 };
 
 const SPEC_SCHEMA_VERSION: u64 = 3;
@@ -1309,6 +1310,87 @@ impl TransferStore for SqliteTransferStore {
                 report.now_ms,
                 report.job_id,
                 report.run_id as i64,
+            ],
+        )
+        .map_err(sqlite_err)?;
+        tx.commit().map_err(sqlite_err)?;
+        Ok(true)
+    }
+
+    fn defer_stale_task(&self, deferral: StaleTaskDeferral) -> FsResult<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction().map_err(sqlite_err)?;
+        let current_run: Option<i64> = tx
+            .query_row(
+                "select run_id from transfer_jobs where job_id = ?1",
+                params![deferral.job_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        if current_run != Some(deferral.run_id as i64) {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(false);
+        }
+        let previous = tx
+            .query_row(
+                "select job_id, run_id, task_id, attempt_id, source_path, target_path,
+                        worker_id, worker_session_id, source_read_plan_json, report_target_json,
+                        state, progress_json, retry_count, attempt_started_at, last_report_at,
+                        stale_deadline_at, updated_at, spec_blob, result_json
+                 from transfer_tasks
+                 where job_id = ?1 and run_id = ?2 and task_id = ?3",
+                params![deferral.job_id, deferral.run_id as i64, deferral.task_id],
+                sqlite_task_row,
+            )
+            .optional()
+            .map_err(sqlite_err)?;
+        let Some(mut task) = previous else {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(false);
+        };
+        if task.attempt_id != deferral.attempt_id
+            || task.worker_id != deferral.worker_id
+            || task.worker_session_id != deferral.worker_session_id
+            || task.state != TransferTaskState::Running
+        {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(false);
+        }
+        let Some(mut job) = tx
+            .query_row(
+                job_select_sql("where job_id = ?1 and run_id = ?2").as_str(),
+                params![deferral.job_id, deferral.run_id as i64],
+                sqlite_job_row,
+            )
+            .optional()
+            .map_err(sqlite_err)?
+        else {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(false);
+        };
+        let previous_progress = task.progress.clone();
+        task.progress = deferral.progress.clone();
+        task.stale_deadline_at = deferral.stale_deadline_at;
+        task.updated_at = deferral.now_ms;
+        if !update_task_record(&tx, &task)? {
+            tx.commit().map_err(sqlite_err)?;
+            return Ok(false);
+        }
+        apply_task_report_progress(
+            &mut job.summary,
+            &previous_progress,
+            &task.progress,
+            deferral.now_ms,
+        );
+        tx.execute(
+            "update transfer_jobs set summary_json = ?1, updated_at = ?2
+             where job_id = ?3 and run_id = ?4",
+            params![
+                transfer_progress_json(&job.summary)?,
+                deferral.now_ms,
+                deferral.job_id,
+                deferral.run_id as i64,
             ],
         )
         .map_err(sqlite_err)?;
