@@ -40,10 +40,16 @@ public class NIOFileInputStream extends InputStream  {
 
     @Override
     public int read(byte[] b, int off, int len) throws IOException {
+        if (len == 0) {
+            return 0;
+        }
         if (!buffer.hasRemaining()) {
             buffer.clear();
-            channel.read(buffer);
+            int count = channel.read(buffer);
             buffer.flip();
+            if (count < 0) {
+                return -1;
+            }
         }
         int size = Math.min(buffer.remaining(), len);
         buffer.get(b, off, size);
