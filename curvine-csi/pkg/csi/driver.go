@@ -106,11 +106,12 @@ type Driver struct {
 	nodeID    string
 	mountMode string
 
-	nodeMu          sync.Mutex
-	nodeInit        *nodeInitCall
-	nodeInitTimeout time.Duration
-	nodeFactory     func(context.Context, string) (NodeServer, error)
-	stopped         bool
+	nodeMu                sync.Mutex
+	nodeInit              *nodeInitCall
+	nodeInitTimeout       time.Duration
+	embeddedNodeFactory   func(context.Context, string) (NodeServer, error)
+	standaloneNodeFactory func(context.Context, string) (NodeServer, error)
+	stopped               bool
 
 	controllerMu    sync.Mutex
 	pvClientFactory func() (*PVClient, error)
@@ -177,9 +178,10 @@ func (d *Driver) getNodeServer(ctx context.Context) (NodeServer, error) {
 	if mode == "" {
 		mode = mountModeEmbedded
 	}
-	factory := d.nodeFactory
+	var factory func(context.Context, string) (NodeServer, error)
 	switch mode {
 	case mountModeStandalone:
+		factory = d.standaloneNodeFactory
 		if factory == nil {
 			factory = func(ctx context.Context, nodeID string) (NodeServer, error) {
 				klog.Infof(
@@ -190,6 +192,7 @@ func (d *Driver) getNodeServer(ctx context.Context) (NodeServer, error) {
 			}
 		}
 	case mountModeEmbedded:
+		factory = d.embeddedNodeFactory
 		if factory == nil {
 			factory = func(ctx context.Context, nodeID string) (NodeServer, error) {
 				klog.Infof(

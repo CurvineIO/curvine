@@ -16,6 +16,8 @@ spec:
       tolerations:
         - operator: Exists
       priorityClassName: system-node-critical
+      # Match standalone mount pods so node-local master addresses stay reachable.
+      hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
 
       containers:
