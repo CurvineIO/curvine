@@ -95,7 +95,7 @@ type mountReconciler struct {
 	listFuseProcs      func() ([]fuseProcInfo, error)
 	stagingBase        func() string
 	emit               func(reconcileEvent)
-	stopZeroReference  func(context.Context, string, string) error
+	stopZeroReference  func(context.Context, string, string, string) error
 	cleanupOrphan      func(context.Context, string, string) error
 
 	interval  time.Duration
@@ -141,7 +141,7 @@ func newMountReconciler(mountState *MountState, fuseManager *FuseManager, tryLoc
 	}
 	r.readSecretSnapshot = mountState.readSecretSnapshot
 	if fuseManager != nil {
-		r.stopZeroReference = fuseManager.StopFuseProcess
+		r.stopZeroReference = fuseManager.StopFuseProcessFenced
 		r.cleanupOrphan = fuseManager.cleanupOrphanMount
 	}
 	r.emit = func(ev reconcileEvent) {
@@ -176,8 +176,9 @@ func (r *mountReconciler) resetObserved() {
 }
 
 // ReconcileOnce compares the in-memory, Secret, mountinfo and /proc views and
-// cleans a proven zero-reference or runtime-orphan mount only after it stayed
-// unchanged for the stability window and while its lifecycle lock is free.
+// cleans a proven pending-teardown, legacy zero-reference or runtime-orphan
+// mount only after it stayed unchanged for the stability window and while its
+// lifecycle lock is free.
 func (r *mountReconciler) ReconcileOnce(ctx context.Context) error {
 	r.runMu.Lock()
 	defer r.runMu.Unlock()
@@ -240,8 +241,9 @@ func (r *mountReconciler) ReconcileOnce(ctx context.Context) error {
 
 	seen := make(map[string]bool)
 	candidates := make([]reconcileCandidate, 0)
+	now := r.mountState.nowTime()
 	for _, mount := range memoryMounts {
-		if !isZeroReferenceMount(mount) || !isCSIFusePath(base, mount.MntPath) {
+		if !r.isReclaimableMount(mount, now) || !isCSIFusePath(base, mount.MntPath) {
 			continue
 		}
 		oldPID := mount.FusePID
@@ -448,7 +450,8 @@ func (r *mountReconciler) cleanupCandidate(ctx context.Context, requestID string
 	} else {
 		current, exists := r.mountState.GetMount(candidate.mntPath, candidate.clusterID)
 		fresh, freshExists := findSnapshotMount(freshMounts, candidate.mntPath, candidate.clusterID)
-		if !exists || !isZeroReferenceMount(current) || !freshExists || !isZeroReferenceMount(fresh) {
+		now := r.mountState.nowTime()
+		if !exists || !r.isReclaimableMount(current, now) || !freshExists || !r.isReclaimableMount(fresh, now) {
 			delete(r.observed, candidate.key)
 			r.emit(reconcileEvent{
 				RequestID: requestID,
@@ -468,12 +471,42 @@ func (r *mountReconciler) cleanupCandidate(ctx context.Context, requestID string
 		if r.stopZeroReference == nil {
 			err = errors.New("zero-reference mount cleanup is unavailable")
 		} else {
-			err = r.stopZeroReference(cleanupCtx, candidate.mntPath, candidate.clusterID)
+			claimID, pending, claimErr := r.mountState.ClaimPendingTeardown(candidate.mntPath, candidate.clusterID)
+			switch {
+			case claimErr != nil:
+				if errors.Is(claimErr, errMountTeardownActive) {
+					delete(r.observed, candidate.key)
+					r.emit(reconcileEvent{
+						RequestID: requestID,
+						MountKey:  candidate.mountKey,
+						OldPID:    oldPID,
+						Action:    candidate.action,
+						Result:    "skip_busy",
+						Detail:    "teardown claim is owned by another instance",
+					})
+					return nil
+				}
+				err = fmt.Errorf("claim pending teardown before cleanup: %w", claimErr)
+			case !pending:
+				delete(r.observed, candidate.key)
+				r.emit(reconcileEvent{
+					RequestID: requestID,
+					MountKey:  candidate.mountKey,
+					OldPID:    oldPID,
+					Action:    candidate.action,
+					Result:    "skip_changed",
+					Detail:    "mount teardown state changed before cleanup",
+				})
+				return nil
+			default:
+				err = r.stopZeroReference(cleanupCtx, candidate.mntPath, candidate.clusterID, claimID)
+			}
 		}
 	}
 	if err != nil {
-		// Keep the observation so the next pass retries immediately while
-		// ownership records remain intact for the retry.
+		// Keep the observation so a later pass can retry once the persisted
+		// teardown state is reclaimable again; ownership records stay intact
+		// for that retry.
 		klog.Errorf("Reconcile: requestID=%s mountKey=%s action=%s failed: %v",
 			requestID, candidate.mountKey, candidate.action, err)
 		r.emit(reconcileEvent{
@@ -521,11 +554,21 @@ func findSnapshotMount(mounts []*MountInfo, mntPath, clusterID string) (*MountIn
 	return nil, false
 }
 
-func isZeroReferenceMount(mount *MountInfo) bool {
+// isReclaimableMount matches legacy zero-reference entries, pending teardowns
+// whose claim lease has expired, and unexpired claims owned by this instance
+// so a failed local cleanup can retry after the stability window. Active
+// claims owned by another instance stay untouched.
+func (r *mountReconciler) isReclaimableMount(mount *MountInfo, now time.Time) bool {
 	if mount == nil {
 		return false
 	}
-	return mount.RefCount == 0 && len(mount.Volumes) == 0 && len(mount.StageVolumes) == 0
+	if mount.TeardownClaim != "" {
+		if mount.TeardownClaimOwner == r.mountState.claimOwnerID() {
+			return true
+		}
+		return !teardownClaimActive(mount, now)
+	}
+	return isZeroReferenceMount(mount)
 }
 
 func isCSIFusePath(base, path string) bool {

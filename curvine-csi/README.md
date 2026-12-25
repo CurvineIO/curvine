@@ -208,6 +208,7 @@ Volumes are configured through StorageClass `parameters` for dynamic provisionin
 - **No volume expansion.** `ControllerExpandVolume` in [`pkg/csi/controller.go`](pkg/csi/controller.go) and `NodeExpandVolume` in both node services return `Unimplemented`, and `deploy/` has no `csi-resizer` sidecar, so a PVC cannot be resized. [`examples/storage-class.yaml`](examples/storage-class.yaml) sets `allowVolumeExpansion: false` for this reason.
 - **No volume stats.** `NodeGetVolumeStats` returns `Unimplemented`, so kubelet reports no capacity or usage metrics for these volumes.
 - **No snapshots or capacity reporting.** The snapshot RPCs, `ListVolumes`, `GetCapacity` and `ControllerGetVolume` return `Unimplemented`.
+- **Daemon-less stateless mount cleanup.** The background reconciler skips a staging `fuse-mount` path that appears only in mountinfo with no live FUSE process and no persisted mount-state entry, because there is no cluster identity to derive a lifecycle lock key. Detach such a leftover mount manually.
 
 #### Ownership-state loss and host mount verification
 

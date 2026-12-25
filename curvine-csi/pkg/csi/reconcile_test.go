@@ -178,6 +178,184 @@ func TestReconcilerCleansStableZeroReferenceMountAndLogs(t *testing.T) {
 	}
 }
 
+func TestReconcilerRecoversFailedTeardown(t *testing.T) {
+	base, mnt := stagingMountForTest(t, "failed-teardown")
+	const cluster = "cluster-failed-teardown"
+	ms := newTestMountState(t)
+	now := time.Unix(1700000000, 0)
+	ms.nowFn = func() time.Time { return now }
+	if err := ms.AddMount(&MountInfo{
+		MntPath: mnt, ClusterID: cluster, FSPath: "/data", MasterAddrs: "m1:8995", FusePID: 42,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.AddVolume(mnt, cluster, "vol-1"); err != nil {
+		t.Fatal(err)
+	}
+	cleanup, claim, err := ms.ReleaseVolumeForTeardown(mnt, cluster, "vol-1")
+	if err != nil || !cleanup || claim == "" {
+		t.Fatalf("ReleaseVolumeForTeardown = (cleanup=%v claim=%q err=%v)", cleanup, claim, err)
+	}
+	released, ok := ms.GetMount(mnt, cluster)
+	if !ok || released.RefCount != 1 || len(released.Volumes) != 1 || released.Volumes[0] != "vol-1" ||
+		released.TeardownClaim != claim || !teardownClaimActive(released, now) {
+		t.Fatalf("released mount = %+v ok=%v, want persisted reference with active claim", released, ok)
+	}
+
+	fm := newSeamFuseManager(ms)
+	fm.mountIdentityFn = func(string) (string, error) { return "mount-42", nil }
+	fm.processes[getProcessKey(mnt, cluster)] = &FuseProcess{
+		MntPath: mnt, ClusterID: cluster, PID: 42, StartTime: "42",
+	}
+	unmountAttempts := 0
+	claimDuringRetry := ""
+	fm.lazyUnmount = func(string) error {
+		unmountAttempts++
+		if unmountAttempts == 1 {
+			return errors.New("temporary unmount failure")
+		}
+		if current, ok := ms.GetMount(mnt, cluster); ok {
+			claimDuringRetry = current.TeardownClaim
+		}
+		return nil
+	}
+	killed := 0
+	fm.killPIDFn = func(int) error {
+		killed++
+		return nil
+	}
+	if err := fm.StopFuseProcessFenced(context.Background(), mnt, cluster, claim); err == nil {
+		t.Fatal("StopFuseProcessFenced succeeded despite failing unmount")
+	}
+	if unmountAttempts != 1 {
+		t.Fatalf("unmount attempts after failed teardown = %d, want 1", unmountAttempts)
+	}
+	if _, ok := ms.GetMount(mnt, cluster); !ok {
+		t.Fatal("failed teardown removed persisted mount state")
+	}
+
+	r, events := newSeamReconciler(t, ms, fm, nil)
+	r.stagingBase = func() string { return base }
+	r.readMountInfo = func() ([]byte, error) { return mountInfoForPaths(mnt), nil }
+	r.listFuseProcs = func() ([]fuseProcInfo, error) { return nil, nil }
+	if err := r.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+	if unmountAttempts != 1 {
+		t.Fatal("failed teardown was cleaned without the stability window")
+	}
+	findReconcileEvent(t, *events, "stop_zero_reference_mount", "pending")
+	if err := r.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	if unmountAttempts != 2 {
+		t.Fatalf("unmount attempts after recovery = %d, want 2", unmountAttempts)
+	}
+	if killed != 1 {
+		t.Fatalf("kill attempts = %d, want 1 from the failed teardown", killed)
+	}
+	if claimDuringRetry == "" || claimDuringRetry == claim {
+		t.Fatalf("recovery claim = %q, want a fresh claim distinct from %q", claimDuringRetry, claim)
+	}
+	if _, ok := ms.GetMount(mnt, cluster); ok {
+		t.Fatal("failed teardown mount state was not removed by the reconciler")
+	}
+	findReconcileEvent(t, *events, "stop_zero_reference_mount", "ok")
+}
+
+func TestReconcilerSkipsUnexpiredClaimOwnedByAnotherInstance(t *testing.T) {
+	base, mnt := stagingMountForTest(t, "foreign-active-claim")
+	const cluster = "cluster-foreign-active-claim"
+	client := newTestK8sClient()
+	msA, err := NewMountState(client)
+	if err != nil {
+		t.Fatalf("NewMountState A: %v", err)
+	}
+	now := time.Unix(1700000000, 0)
+	msA.nowFn = func() time.Time { return now }
+	if err := msA.AddMount(&MountInfo{
+		MntPath: mnt, ClusterID: cluster, FSPath: "/data", MasterAddrs: "m1:8995", FusePID: 43,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := msA.AddVolume(mnt, cluster, "vol-1"); err != nil {
+		t.Fatal(err)
+	}
+	cleanup, claimA, err := msA.ReleaseVolumeForTeardown(mnt, cluster, "vol-1")
+	if err != nil || !cleanup || claimA == "" {
+		t.Fatalf("ReleaseVolumeForTeardown on A = (cleanup=%v claim=%q err=%v)", cleanup, claimA, err)
+	}
+
+	msB, err := NewMountState(client)
+	if err != nil {
+		t.Fatalf("NewMountState B: %v", err)
+	}
+	if msA.claimOwnerID() == msB.claimOwnerID() {
+		t.Fatal("test instances share a claim owner ID")
+	}
+	clockB := now.Add(time.Second)
+	msB.nowFn = func() time.Time { return clockB }
+	fm := newSeamFuseManager(msB)
+	fm.mountIdentityFn = func(string) (string, error) { return "mount-43", nil }
+	fm.processes[getProcessKey(mnt, cluster)] = &FuseProcess{
+		MntPath: mnt, ClusterID: cluster, PID: 43, StartTime: "43",
+	}
+	unmounted := 0
+	fm.lazyUnmount = func(string) error {
+		unmounted++
+		return nil
+	}
+	killed := 0
+	fm.killPIDFn = func(int) error {
+		killed++
+		return nil
+	}
+	r, events := newSeamReconciler(t, msB, fm, nil)
+	r.stagingBase = func() string { return base }
+	r.readMountInfo = func() ([]byte, error) { return mountInfoForPaths(mnt), nil }
+	r.listFuseProcs = func() ([]fuseProcInfo, error) {
+		return []fuseProcInfo{{PID: 43, StartTime: "43", MntPath: mnt, ClusterID: cluster}}, nil
+	}
+
+	for i := 0; i < 4; i++ {
+		if err := r.ReconcileOnce(context.Background()); err != nil {
+			t.Fatalf("reconcile with foreign active claim: %v", err)
+		}
+	}
+	if unmounted != 0 || killed != 0 {
+		t.Fatalf("foreign active claim had side effects: unmounted=%d killed=%d", unmounted, killed)
+	}
+	if len(*events) != 0 {
+		t.Fatalf("reconciler emitted events for foreign active claim: %+v", *events)
+	}
+	mount, ok := msB.GetMount(mnt, cluster)
+	if !ok || mount.TeardownClaim != claimA || mount.TeardownClaimOwner != msA.claimOwnerID() {
+		t.Fatalf("foreign active claim changed: %+v ok=%v", mount, ok)
+	}
+	if _, pending, err := msB.ClaimPendingTeardown(mnt, cluster); !errors.Is(err, errMountTeardownActive) || pending {
+		t.Fatalf("ClaimPendingTeardown on foreign active claim = (pending=%v err=%v), want errMountTeardownActive", pending, err)
+	}
+
+	clockB = now.Add(teardownClaimLease + time.Second)
+	if err := r.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("first reconcile after foreign claim expiry: %v", err)
+	}
+	if unmounted != 0 {
+		t.Fatal("foreign expired claim was cleaned without the stability window")
+	}
+	findReconcileEvent(t, *events, "stop_zero_reference_mount", "pending")
+	if err := r.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("second reconcile after foreign claim expiry: %v", err)
+	}
+	if unmounted != 1 || killed != 1 {
+		t.Fatalf("expired foreign claim cleanup = (unmounted=%d killed=%d), want 1/1", unmounted, killed)
+	}
+	if _, ok := msB.GetMount(mnt, cluster); ok {
+		t.Fatal("expired foreign claim mount state was not removed")
+	}
+	findReconcileEvent(t, *events, "stop_zero_reference_mount", "ok")
+}
+
 func TestReconcilerSkipsWhileMountOperationIsActive(t *testing.T) {
 	base, mnt := stagingMountForTest(t, "active-mount")
 	const cluster = "cluster-active"
@@ -811,6 +989,37 @@ func TestReconcilerSkipsRuntimeOrphanWithoutUniqueClusterIdentity(t *testing.T) 
 	findReconcileEvent(t, *events, "cleanup_orphan_mount", "skip_missing_identity")
 	if unmounted != 0 {
 		t.Fatalf("runtime orphan without unique identity was unmounted %d times", unmounted)
+	}
+}
+
+func TestReconcilerSkipsDaemonlessRuntimeOrphan(t *testing.T) {
+	base, mnt := stagingMountForTest(t, "runtime-no-daemon")
+	client := newTestK8sClient()
+	if err := client.CreateSecret(context.Background(), map[string]string{
+		SecretDataKeyMounts: `{"mounts":[]}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ms := newTestMountStateFrom(t, client)
+	fm := newSeamFuseManager(ms)
+	unmounted := 0
+	fm.lazyUnmount = func(string) error { unmounted++; return nil }
+	r, events := newSeamReconciler(t, ms, fm, nil)
+	r.stagingBase = func() string { return base }
+	r.readMountInfo = func() ([]byte, error) { return mountInfoForPaths(mnt), nil }
+	r.listFuseProcs = func() ([]fuseProcInfo, error) { return nil, nil }
+
+	for i := 0; i < 3; i++ {
+		if err := r.ReconcileOnce(context.Background()); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+	}
+	ev := findReconcileEvent(t, *events, "cleanup_orphan_mount", "skip_missing_identity")
+	if ev.MountKey != mnt {
+		t.Fatalf("event mountKey = %q, want %q", ev.MountKey, mnt)
+	}
+	if unmounted != 0 {
+		t.Fatalf("daemon-less runtime orphan was unmounted %d times", unmounted)
 	}
 }
 
