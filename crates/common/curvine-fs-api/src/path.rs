@@ -195,17 +195,24 @@ impl Path {
             return Ok(None);
         }
 
-        let path = self.full_path();
-        match path.rfind(Self::SEPARATOR).map(|v| &path[..v]) {
-            None => Ok(None),
+        let parent_path = match self.path.rfind(Self::SEPARATOR) {
+            None => return Ok(None),
+            Some(0) => Self::SEPARATOR,
+            Some(idx) => &self.path[..idx],
+        };
 
-            Some("") => Path::from_str(Self::SEPARATOR).map(Some),
+        let parent_str = match &self.scheme {
+            Some(scheme) => format!(
+                "{}{}{}{}",
+                scheme,
+                Self::SCHEME_DELIMITER,
+                self.authority.as_deref().unwrap_or(""),
+                parent_path
+            ),
+            None => parent_path.to_string(),
+        };
 
-            Some(v) => {
-                let res = Path::from_str(v)?;
-                Ok(Some(res))
-            }
-        }
+        Path::from_str(parent_str).map(Some)
     }
 
     pub fn get_possible_mounts(&self) -> Vec<String> {
@@ -836,6 +843,42 @@ mod tests {
         assert!(p5.path().contains("rel"));
         assert!(p5.path().contains("path"));
         assert_eq!(p5.full_path(), format!("file://{}", p5.path()));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_url_parent() -> CommonResult<()> {
+        // Multi-level absolute file URI walks back to root file:/// then None.
+        let p = Path::from_str("file:///a/b")?;
+        let parent = p.parent()?.expect("file:///a/b should have parent");
+        assert_eq!(parent.scheme(), Some("file"));
+        assert_eq!(parent.authority(), Some(""));
+        assert_eq!(parent.path(), "/a");
+        assert_eq!(parent.full_path(), "file:///a");
+
+        let root = parent.parent()?.expect("file:///a should have root parent");
+        assert_eq!(root.scheme(), Some("file"));
+        assert_eq!(root.authority(), Some(""));
+        assert_eq!(root.path(), "/");
+        assert_eq!(root.full_path(), "file:///");
+        assert!(root.is_root());
+        assert!(!root.is_cv());
+        assert!(root.parent()?.is_none());
+
+        // Relative file URIs stop at their top-level path instead of slicing into "file://".
+        let rel = Path::from_str("file://./a")?;
+        let rel_parent = rel.parent()?.expect("file://./a should have parent");
+        assert_eq!(rel_parent.scheme(), Some("file"));
+        assert_eq!(rel_parent.path(), ".");
+        assert_eq!(rel_parent.full_path(), "file://.");
+        assert!(rel_parent.parent()?.is_none());
+
+        let bare = Path::from_str("file://rel")?;
+        assert!(bare.parent()?.is_none());
+
+        let empty = Path::from_str("file://")?;
+        assert!(empty.parent()?.is_none());
 
         Ok(())
     }
