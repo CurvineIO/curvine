@@ -1,7 +1,9 @@
 use curvine_proto::{
     BlockReadRequest, BlockWriteRequest, BlocksBatchCommitRequest, BlocksBatchWriteRequest,
-    ComponentInfoProto, ExtendedBlockProto, FileTypeProto, FileWriteData, FilesBatchWriteRequest,
-    StorageTypeProto,
+    ComponentInfoProto, DataHeaderProto, ExtendedBlockProto, FileTypeProto, FileWriteData,
+    FilesBatchWriteRequest, QueryWriteProgressRequest, QueryWriteProgressResponse,
+    RdmaBootstrapRequest, RdmaBootstrapResponse, RdmaRailEndpointProto, RdmaRailRkeyProto,
+    RdmaRemoteTokenProto, StorageTypeProto,
 };
 use prost::Message;
 
@@ -425,4 +427,132 @@ fn test_dataplane_unknown_high_fields_are_skipped() {
     let decoded = BlockWriteRequest::decode(encoded.as_slice()).unwrap();
     assert_eq!(decoded.component_info, req.component_info);
     assert_eq!(decoded.client_name, "client-1");
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct LegacyDataHeaderProto {
+    #[prost(int64, required, tag = "1")]
+    offset: i64,
+    #[prost(bool, required, tag = "2")]
+    flush: bool,
+    #[prost(bool, required, tag = "3")]
+    is_last: bool,
+}
+
+#[test]
+fn test_data_header_rdma_incremental_compat_and_roundtrip() {
+    let legacy = LegacyDataHeaderProto {
+        offset: 4096,
+        flush: true,
+        is_last: false,
+    };
+    let encoded_legacy = legacy.encode_to_vec();
+    let decoded_new = DataHeaderProto::decode(encoded_legacy.as_slice()).unwrap();
+    assert_eq!(decoded_new.offset, 4096);
+    assert!(decoded_new.flush);
+    assert!(!decoded_new.is_last);
+    assert!(decoded_new.rdma_token.is_none());
+    assert!(decoded_new.rdma_actual_len.is_none());
+    assert!(decoded_new.chunk_crc32c.is_none());
+
+    let header = DataHeaderProto {
+        offset: 8192,
+        flush: false,
+        is_last: true,
+        rdma_token: Some(RdmaRemoteTokenProto {
+            addr: 0x1000_0000,
+            len: 4 * 1024 * 1024,
+            session_nonce: 0xdead_beef_cafe_babe,
+            seq_id: 7,
+            rail_rkeys: vec![RdmaRailRkeyProto {
+                rail_index: 0,
+                rkey: 0x0001_0000_1234_5678,
+            }],
+            preferred_rail: Some(0),
+        }),
+        rdma_actual_len: Some(123_456),
+        chunk_crc32c: Some(0x1122_3344),
+    };
+    let encoded = header.encode_to_vec();
+    assert_eq!(DataHeaderProto::decode(encoded.as_slice()).unwrap(), header);
+    let legacy_decoded = LegacyDataHeaderProto::decode(encoded.as_slice()).unwrap();
+    assert_eq!(legacy_decoded.offset, 8192);
+    assert!(!legacy_decoded.flush);
+    assert!(legacy_decoded.is_last);
+}
+
+#[test]
+fn test_rdma_bootstrap_and_progress_roundtrip() {
+    let boot_req = RdmaBootstrapRequest {
+        client_name: "curvine-client".to_string(),
+        backend: "tcp-rma".to_string(),
+        client_boot_epoch: 42,
+        client_rails: vec![RdmaRailEndpointProto {
+            rail_index: Some(0),
+            device_name: Some("mlx5_0".to_string()),
+            link_layer: Some(2),
+            numa_node: Some(0),
+            subnet_prefix: Some(vec![0u8; 16]),
+            handshake_blob: Some(vec![1u8; 36]),
+        }],
+        component_info: Some(sample_component_info()),
+    };
+    let encoded_req = boot_req.encode_to_vec();
+    assert_eq!(
+        RdmaBootstrapRequest::decode(encoded_req.as_slice()).unwrap(),
+        boot_req
+    );
+
+    let boot_resp = RdmaBootstrapResponse {
+        accepted: true,
+        fallback_reason: None,
+        worker_boot_epoch: 99,
+        max_chunk_size: 4 * 1024 * 1024,
+        max_inflight: 8,
+        worker_rails: boot_req.client_rails.clone(),
+    };
+    let encoded_resp = boot_resp.encode_to_vec();
+    assert_eq!(
+        RdmaBootstrapResponse::decode(encoded_resp.as_slice()).unwrap(),
+        boot_resp
+    );
+
+    let prog_req = QueryWriteProgressRequest {
+        block_id: 1001,
+        session_nonce: 0xabcd,
+        req_id: 55,
+    };
+    let prog_resp = QueryWriteProgressResponse {
+        found: true,
+        durable_pos: 12 * 1024 * 1024,
+        last_seq_id: 2,
+        aborted: false,
+    };
+    assert_eq!(
+        QueryWriteProgressRequest::decode(prog_req.encode_to_vec().as_slice()).unwrap(),
+        prog_req
+    );
+    assert_eq!(
+        QueryWriteProgressResponse::decode(prog_resp.encode_to_vec().as_slice()).unwrap(),
+        prog_resp
+    );
+}
+
+#[test]
+fn test_block_read_skips_reserved_tags_6_and_7() {
+    let req = BlockReadRequest {
+        id: 42,
+        off: 0,
+        len: 4096,
+        chunk_size: 1 << 20,
+        short_circuit: false,
+        enable_read_ahead: true,
+        read_ahead_len: 4 * 1024 * 1024,
+        drop_cache_len: 1 << 20,
+        component_info: None,
+    };
+    let mut encoded = req.encode_to_vec();
+    push_len_delimited(&mut encoded, 6, b"reserved-6");
+    push_len_delimited(&mut encoded, 7, b"reserved-7");
+    assert_eq!(BlockReadRequest::decode(encoded.as_slice()).unwrap(), req);
 }

@@ -123,6 +123,8 @@ impl TransferServer {
         {
             return Err(FsError::common("batch Load requires a PostgreSQL transfer store").into());
         }
+        conf.client.rdma.validate()?;
+        conf.client.rdma.ensure_tcp_fallback_allowed()?;
         let enabled_kinds = conf.transfer.parsed_enabled_kinds()?;
         Logger::init(conf.transfer.log.clone());
         let _ = TransferMetrics::get()?;
@@ -361,6 +363,33 @@ mod tests {
             .err()
             .expect("must fail before opening the store");
         assert!(err.to_string().contains("Unsupported transfer kind"));
+    }
+
+    #[test]
+    fn standalone_transfer_rdma_fail_preflight_runs_before_sqlite_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "curvine-transfer-rdma-preflight-{}",
+            curvine_runtime::common::Utils::uuid()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("transfer.db");
+
+        let mut conf = ClusterConf::default();
+        conf.transfer.mode = Some(TransferMode::Standalone);
+        conf.transfer.endpoints = vec!["transfer-01:9010".to_string()];
+        conf.transfer.store_url = format!("sqlite://{}", db_path.display());
+        conf.client.rdma.enabled = true;
+        conf.client.rdma.fallback = "fail".to_string();
+
+        let err = TransferServer::with_conf(conf)
+            .err()
+            .expect("must reject client.rdma.fallback=fail before opening sqlite store");
+        assert!(err.to_string().contains("client.rdma"));
+        assert!(
+            !db_path.exists(),
+            "sqlite store must not be created or migrated when RDMA preflight fails"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

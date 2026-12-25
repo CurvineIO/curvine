@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::state::{StorageType, TtlAction};
+use crate::RdmaClientConf;
 use curvine_common_macros::ClientCliArgs;
 use curvine_core_error::{err_box, CommonResult};
 use curvine_net::net::InetAddr;
@@ -349,6 +350,9 @@ pub struct ClientConf {
     #[serde(alias = "seek_absorb_window")]
     #[client_cli]
     pub seek_absorb_window_str: String,
+
+    #[client_cli(skip)]
+    pub rdma: RdmaClientConf,
 }
 
 impl ClientConf {
@@ -471,6 +475,7 @@ impl ClientConf {
 
         // Process smart prefetch configuration
         self.large_file_size = ByteUnit::from_str(&self.large_file_size_str)?.as_byte() as i64;
+        self.rdma.validate()?;
 
         // Keep 0 as the explicit "disabled" value instead of clamping it, but
         // refuse a cadence that can only hammer the master.
@@ -634,6 +639,7 @@ impl Default for ClientConf {
             sequential_read_threshold: 7,
             seek_absorb_window: 0,
             seek_absorb_window_str: "0".to_string(),
+            rdma: RdmaClientConf::default(),
         };
 
         conf.init().unwrap();

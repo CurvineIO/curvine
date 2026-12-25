@@ -69,6 +69,7 @@ impl WriteHandler {
                     return Ok(WriteChunkCmd::Append);
                 }
                 let header: DataHeaderProto = msg.parse_header()?;
+                super::worker_handler::reject_rdma_data_header_fields(&header)?;
                 Ok(if header.flush {
                     WriteChunkCmd::Flush
                 } else {
@@ -578,6 +579,7 @@ mod tests {
             offset: block_size,
             flush: true,
             is_last: false,
+            ..Default::default()
         };
 
         let msg = Builder::new()
@@ -640,6 +642,7 @@ mod tests {
             offset: block_size,
             flush: true,
             is_last: false,
+            ..Default::default()
         };
 
         let msg = Builder::new()
@@ -720,6 +723,7 @@ mod tests {
             offset: 0,
             flush: true,
             is_last: false,
+            ..Default::default()
         };
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -746,6 +750,7 @@ mod tests {
             offset: 0,
             flush: false,
             is_last: false,
+            ..Default::default()
         };
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -769,6 +774,7 @@ mod tests {
             offset: 0,
             flush: true,
             is_last: false,
+            ..Default::default()
         };
         let msg = Builder::new()
             .code(curvine_fs_api::RpcCode::WriteBlock)
@@ -1085,6 +1091,7 @@ mod tests {
                 offset: 0,
                 flush: false,
                 is_last: false,
+                ..Default::default()
             })
             .data(DataSlice::Buffer(prost::bytes::BytesMut::from(&b"x"[..])))
             .build()
@@ -3241,6 +3248,107 @@ mod tests {
         assert_eq!(store.uncertain_unquarantined_for_test(), vec![block.id]);
         store.retry_uncertain_unquarantined();
         assert!(store.uncertain_unquarantined_for_test().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn tcp_write_handler_rejects_unnegotiated_rdma_token_frames() -> FsResult<()> {
+        let store = create_test_store("reject-rdma-token")?;
+        let block = ExtendedBlock::new(69, 512, StorageType::Disk, FileType::File);
+        let mut handler = WriteHandler::new(store, "test".to_string())?;
+        let open = curvine_proto::BlockWriteRequest {
+            block: curvine_model::ProtoUtils::extend_block_to_pb(block),
+            off: 0,
+            block_size: 512,
+            short_circuit: false,
+            client_name: "test".to_string(),
+            chunk_size: 512,
+            pipeline_stream: Vec::new(),
+            component_info: None,
+        };
+        handler.open(
+            &Builder::new()
+                .code(curvine_fs_api::RpcCode::WriteBlock)
+                .request(RequestStatus::Open)
+                .req_id(1)
+                .seq_id(0)
+                .proto_header(open)
+                .build(),
+        )?;
+
+        let token = curvine_proto::RdmaRemoteTokenProto {
+            addr: 0x1000_0000,
+            len: 4096,
+            session_nonce: 1,
+            seq_id: 1,
+            rail_rkeys: vec![],
+            preferred_rail: None,
+        };
+
+        // Empty body + rdma_token must NOT be treated as a no-op seek success.
+        let empty_token_msg = Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(1)
+            .seq_id(1)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: false,
+                is_last: false,
+                rdma_token: Some(token.clone()),
+                rdma_actual_len: None,
+                chunk_crc32c: None,
+            })
+            .build();
+        assert!(handler
+            .write(&empty_token_msg)
+            .unwrap_err()
+            .to_string()
+            .contains("RDMA data header fields"));
+
+        // Non-empty body + rdma_token must also be rejected.
+        let payload_token_msg = Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(1)
+            .seq_id(2)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: false,
+                is_last: false,
+                rdma_token: Some(token),
+                rdma_actual_len: None,
+                chunk_crc32c: None,
+            })
+            .data(DataSlice::from_str("payload"))
+            .build();
+        assert!(handler
+            .write(&payload_token_msg)
+            .unwrap_err()
+            .to_string()
+            .contains("RDMA data header fields"));
+
+        // Unsupported chunk_crc32c without rdma_token must also be rejected.
+        let crc_only_msg = Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(1)
+            .seq_id(3)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: false,
+                is_last: false,
+                rdma_token: None,
+                rdma_actual_len: None,
+                chunk_crc32c: Some(0x1234_5678),
+            })
+            .data(DataSlice::from_str("payload"))
+            .build();
+        assert!(handler
+            .write(&crc_only_msg)
+            .unwrap_err()
+            .to_string()
+            .contains("RDMA data header fields"));
         Ok(())
     }
 }

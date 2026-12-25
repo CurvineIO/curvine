@@ -159,6 +159,7 @@ impl BlockReaderRemote {
             offset: pos,
             flush: false,
             is_last: false,
+            ..Default::default()
         });
         Ok(self.pos)
     }

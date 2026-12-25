@@ -307,6 +307,7 @@ impl BlockWriterRemote {
             offset: pos,
             flush: false,
             is_last: false,
+            ..Default::default()
         });
 
         Ok(())

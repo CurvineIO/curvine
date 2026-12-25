@@ -83,11 +83,21 @@ impl WorkerService {
         ))
     }
 
+    fn preflight_conf(conf: &ClusterConf) -> CommonResult<()> {
+        conf.worker.validate_follower_reports()?;
+        conf.worker.rdma.validate()?;
+        conf.worker.rdma.ensure_tcp_fallback_allowed()?;
+        conf.client.rdma.validate()?;
+        conf.client.rdma.ensure_tcp_fallback_allowed()?;
+        Ok(())
+    }
+
     pub fn with_conf(
         conf: &ClusterConf,
         rt: Arc<Runtime>,
         worker_session_id: String,
     ) -> CommonResult<Self> {
+        Self::preflight_conf(conf)?;
         let fault_http = FaultHttpControl::from_env(&conf.fault_injection)
             .map_err(|error| CommonError::from(error.to_string()))?;
         let store: BlockStore = BlockStore::new(&conf.cluster_id, conf)?;
@@ -180,7 +190,8 @@ pub struct Worker {
 impl Worker {
     #[cfg_attr(not(feature = "spdk"), allow(unused_mut))]
     pub fn with_conf(mut conf: ClusterConf) -> CommonResult<Self> {
-        conf.worker.validate_follower_reports()?;
+        conf.worker.init()?;
+        WorkerService::preflight_conf(&conf)?;
 
         Logger::init(conf.worker.log.clone());
 
@@ -464,5 +475,80 @@ mod transfer_runtime_tests {
             2,
             "blocking pool must honour transfer_blocking_threads"
         );
+    }
+
+    #[test]
+    fn worker_rejects_rdma_enabled_with_fail_fallback_until_transport_is_wired() {
+        let mut conf = ClusterConf::default();
+        conf.worker.rdma.enabled = true;
+        conf.worker.rdma.fallback = "fail".to_string();
+        let err = match Worker::with_conf(conf) {
+            Ok(_) => panic!("expected Worker::with_conf to reject worker.rdma.fallback=fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("worker.rdma"));
+        assert!(err.to_string().contains("fallback=\"fail\""));
+
+        // Strict RDMA on both worker and embedded client must also fail in both
+        // Worker::with_conf and WorkerService::with_conf before formatting the
+        // actual cluster data directory (<data_dir>/<cluster_id>).
+        let dir = std::env::temp_dir().join(format!(
+            "curvine-worker-rdma-preflight-{}",
+            curvine_runtime::common::Utils::uuid()
+        ));
+        let mut client_fail_conf = ClusterConf {
+            format_worker: true,
+            ..ClusterConf::default()
+        };
+        let storage_sub = curvine_config::WorkerDataDir::from_str(&dir.to_string_lossy())
+            .unwrap()
+            .storage_path(&client_fail_conf.cluster_id);
+        std::fs::create_dir_all(&storage_sub).unwrap();
+        let marker = std::path::Path::new(&storage_sub).join("keep.marker");
+        std::fs::write(&marker, b"keep").unwrap();
+
+        client_fail_conf.worker.data_dir = vec![dir.to_string_lossy().into_owned()];
+        client_fail_conf.client.rdma.enabled = true;
+        client_fail_conf.client.rdma.fallback = "fail".to_string();
+        let err = match Worker::with_conf(client_fail_conf.clone()) {
+            Ok(_) => panic!("expected Worker::with_conf to reject client.rdma.fallback=fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("client.rdma"));
+        assert!(
+            marker.exists(),
+            "Worker::with_conf must not format cluster storage when embedded client RDMA fails"
+        );
+
+        let rt = rpc_runtime(&client_fail_conf);
+        let err = match WorkerService::with_conf(&client_fail_conf, rt, "sess-1".to_string()) {
+            Ok(_) => {
+                panic!("expected WorkerService::with_conf to reject client.rdma.fallback=fail")
+            }
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("client.rdma"));
+        assert!(
+            marker.exists(),
+            "WorkerService::with_conf must not format cluster storage when RDMA preflight fails"
+        );
+
+        let mut worker_only_fail = ClusterConf {
+            format_worker: true,
+            ..ClusterConf::default()
+        };
+        worker_only_fail.worker.data_dir = vec![dir.to_string_lossy().into_owned()];
+        worker_only_fail.worker.rdma.enabled = true;
+        worker_only_fail.worker.rdma.fallback = "fail".to_string();
+        let rt = rpc_runtime(&worker_only_fail);
+        let err = match WorkerService::with_conf(&worker_only_fail, rt, "sess-2".to_string()) {
+            Ok(_) => {
+                panic!("expected WorkerService::with_conf to reject worker.rdma.fallback=fail")
+            }
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("worker.rdma"));
+        assert!(marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

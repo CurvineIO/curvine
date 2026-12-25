@@ -462,6 +462,7 @@ impl BatchWriteHandler {
 
     pub fn flush_batch(&mut self, msg: &Message) -> FsResult<Message> {
         let header: DataHeaderProto = msg.parse_header()?;
+        super::worker_handler::reject_rdma_data_header_fields(&header)?;
         if !header.flush {
             return err_box!("batch writer received non-flush WriteBlock running request");
         }
@@ -1063,6 +1064,7 @@ mod tests {
                 offset: 0,
                 flush: true,
                 is_last: false,
+                ..Default::default()
             })
             .build()
     }

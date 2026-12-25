@@ -15,7 +15,7 @@
 #![allow(clippy::should_implement_trait)]
 
 use crate::state::StorageType;
-use crate::{ClusterConf, CompatibilityConf};
+use crate::{ClusterConf, CompatibilityConf, RdmaWorkerConf};
 use curvine_core_error::{err_box, CommonResult};
 use curvine_io::SpdkConf;
 use curvine_runtime::common::{ByteUnit, DurationUnit, FileUtils, LogConf, Utils};
@@ -294,6 +294,8 @@ pub struct WorkerConf {
     /// configured byte budget.
     pub follower_report_retry_min_ms: u64,
     pub follower_report_retry_max_ms: u64,
+
+    pub rdma: RdmaWorkerConf,
 }
 
 impl WorkerConf {
@@ -312,6 +314,12 @@ impl WorkerConf {
     pub fn io_timeout_ms(&self) -> u64 {
         let dur = DurationUnit::from_str(&self.io_timeout).unwrap();
         dur.as_millis()
+    }
+
+    pub fn init(&mut self) -> CommonResult<()> {
+        self.validate_follower_reports()?;
+        self.rdma.validate()?;
+        Ok(())
     }
 
     /// Validate settings used by opt-in passive worker report fanout.
@@ -465,6 +473,7 @@ impl Default for WorkerConf {
             follower_report_retry_timeout_ms: 30_000,
             follower_report_retry_min_ms: 100,
             follower_report_retry_max_ms: 5_000,
+            rdma: RdmaWorkerConf::default(),
         }
     }
 }

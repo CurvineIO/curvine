@@ -96,6 +96,10 @@ impl MessageHandler for WorkerHandler {
         }
 
         let code = RpcCode::from(msg.code());
+        if matches!(code, RpcCode::RdmaBootstrap | RpcCode::QueryWriteProgress) {
+            return err_box!("{:?} is not supported on this worker build yet", code);
+        }
+
         // Record the client's component info on this connection (best-effort;
         // running data frames carry no version payload and legacy clients omit
         // the field entirely). In enforce mode an incompatible peer is
@@ -141,6 +145,16 @@ impl MessageHandler for WorkerHandler {
     }
 }
 
+pub(crate) fn reject_rdma_data_header_fields(header: &DataHeaderProto) -> FsResult<()> {
+    if header.rdma_token.is_some()
+        || header.rdma_actual_len.is_some()
+        || header.chunk_crc32c.is_some()
+    {
+        return err_box!("RDMA data header fields are not supported on the legacy TCP path");
+    }
+    Ok(())
+}
+
 impl WorkerHandler {
     /// Whether the RPC code belongs to the block data plane (the only codes
     /// whose open frames carry peer metadata). Transfer/task control RPCs are
@@ -148,8 +162,27 @@ impl WorkerHandler {
     fn is_data_plane_code(code: RpcCode) -> bool {
         matches!(
             code,
-            RpcCode::WriteBlock | RpcCode::ReadBlock | RpcCode::WriteBlocksBatch
+            RpcCode::WriteBlock
+                | RpcCode::ReadBlock
+                | RpcCode::WriteBlocksBatch
+                | RpcCode::RdmaBootstrap
         )
+    }
+
+    fn is_connection_peer_frame(msg: &Message) -> bool {
+        let code = RpcCode::from(msg.code());
+        if !Self::is_data_plane_code(code) {
+            return false;
+        }
+        match code {
+            RpcCode::RdmaBootstrap => {
+                matches!(
+                    msg.request_status(),
+                    RequestStatus::Open | RequestStatus::Rpc
+                )
+            }
+            _ => msg.request_status() == RequestStatus::Open,
+        }
     }
 
     /// Decide the connection peer state for a frame, without mutating
@@ -159,13 +192,12 @@ impl WorkerHandler {
     /// `Legacy` when it did not. Pure, so the one-time resolution behavior is
     /// unit-testable without a full `WorkerHandler`.
     fn resolve_connection_peer(msg: &Message) -> Option<ConnectionPeer> {
-        // Resolution happens on the data-plane open frame only: it is the
-        // first frame a data connection carries and the only one guaranteed to
-        // report peer metadata. Running frames carry payload data and commit
-        // frames repeat metadata already seen on open, so they never resolve.
-        if msg.request_status() != RequestStatus::Open
-            || !Self::is_data_plane_code(RpcCode::from(msg.code()))
-        {
+        // Resolution happens on the data-plane open frame (or initial
+        // RdmaBootstrap RPC) only: it is the first frame a data connection
+        // carries and the only one guaranteed to report peer metadata. Running
+        // frames carry payload data and commit frames repeat metadata already
+        // seen on open, so they never resolve.
+        if !Self::is_connection_peer_frame(msg) {
             return None;
         }
         match Self::extract_component_info(msg) {
@@ -200,6 +232,10 @@ impl WorkerHandler {
                 .and_then(|req| req.component_info),
             (RpcCode::WriteBlocksBatch, RequestStatus::Complete | RequestStatus::Cancel) => msg
                 .parse_header::<BlocksBatchCommitRequest>()
+                .ok()
+                .and_then(|req| req.component_info),
+            (RpcCode::RdmaBootstrap, RequestStatus::Open | RequestStatus::Rpc) => msg
+                .parse_header::<RdmaBootstrapRequest>()
                 .ok()
                 .and_then(|req| req.component_info),
             _ => None,
@@ -515,6 +551,7 @@ mod tests {
         DataHeaderProto, ExtendedBlockProto, FileTypeProto, FileWriteData, FilesBatchWriteRequest,
         QueryTransferTaskRequest, StorageTypeProto,
     };
+    use curvine_proto::{QueryWriteProgressRequest, RdmaBootstrapRequest};
     use curvine_rpc::message::{Builder, RequestStatus};
 
     #[test]
@@ -684,6 +721,7 @@ mod tests {
             offset: 0,
             flush: false,
             is_last: false,
+            ..Default::default()
         };
         let running = build_msg(RpcCode::WriteBlock, RequestStatus::Running, header);
         assert_eq!(WorkerHandler::extract_component_info(&running), None);
@@ -759,6 +797,36 @@ mod tests {
             WorkerHandler::resolve_connection_peer(&open),
             Some(ConnectionPeer::Known(sample_component_info()))
         );
+
+        // RdmaBootstrap carries component_info on initial handshake RPC too.
+        let bootstrap = RdmaBootstrapRequest {
+            client_name: "client-1".to_string(),
+            backend: "tcp-rma".to_string(),
+            client_boot_epoch: 1,
+            client_rails: vec![],
+            component_info: Some(sample_component_info()),
+        };
+        let bootstrap_rpc = build_msg(
+            RpcCode::RdmaBootstrap,
+            RequestStatus::Rpc,
+            bootstrap.clone(),
+        );
+        assert_eq!(
+            WorkerHandler::resolve_connection_peer(&bootstrap_rpc),
+            Some(ConnectionPeer::Known(sample_component_info()))
+        );
+        let bootstrap_legacy = build_msg(
+            RpcCode::RdmaBootstrap,
+            RequestStatus::Rpc,
+            RdmaBootstrapRequest {
+                component_info: None,
+                ..bootstrap
+            },
+        );
+        assert_eq!(
+            WorkerHandler::resolve_connection_peer(&bootstrap_legacy),
+            Some(ConnectionPeer::Legacy)
+        );
     }
 
     #[test]
@@ -794,6 +862,7 @@ mod tests {
                 offset: 0,
                 flush: false,
                 is_last: false,
+                ..Default::default()
             },
         );
         assert_eq!(WorkerHandler::resolve_connection_peer(&running), None);
@@ -1149,6 +1218,81 @@ mod tests {
             !has_handler(&worker),
             "mismatched non-Open frame must drop the active handler"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_rdma_control_rpcs_preserve_session_and_peer_state() -> FsResult<()> {
+        let worker = worker_handler("rdma-control-isolated")?;
+
+        // An unsupported RdmaBootstrap without component_info must fail
+        // without locking ConnectionPeer into Legacy.
+        let bootstrap = build_msg(
+            RpcCode::RdmaBootstrap,
+            RequestStatus::Rpc,
+            RdmaBootstrapRequest {
+                client_name: "client-1".to_string(),
+                backend: "tcp-rma".to_string(),
+                client_boot_epoch: 1,
+                client_rails: vec![],
+                component_info: None,
+            },
+        );
+        let err = send(&worker, &bootstrap).unwrap_err();
+        assert!(err.to_string().contains("not supported"));
+        assert_eq!(
+            *worker.connection_peer.lock(),
+            ConnectionPeer::Unknown,
+            "failed RdmaBootstrap must not freeze connection_peer as Legacy"
+        );
+
+        // Subsequent TCP Open on the same connection resolves component_info
+        // and keeps an active write session across an unsupported QueryWriteProgress.
+        let block = ExtendedBlock::new(74, 0, StorageType::Disk, FileType::File);
+        let open = build_msg(
+            RpcCode::WriteBlock,
+            RequestStatus::Open,
+            BlockWriteRequest {
+                block: curvine_model::ProtoUtils::extend_block_to_pb(block.clone()),
+                off: 0,
+                block_size: 0,
+                short_circuit: false,
+                client_name: "client-1".to_string(),
+                chunk_size: 1024,
+                pipeline_stream: vec![],
+                component_info: Some(sample_component_info()),
+            },
+        );
+        send(&worker, &open)?;
+        assert_eq!(
+            *worker.connection_peer.lock(),
+            ConnectionPeer::Known(sample_component_info())
+        );
+        assert!(has_handler(&worker));
+
+        let query = Builder::new()
+            .code(RpcCode::QueryWriteProgress)
+            .request(RequestStatus::Rpc)
+            .req_id(9999)
+            .seq_id(1)
+            .proto_header(QueryWriteProgressRequest {
+                block_id: block.id,
+                session_nonce: 42,
+                req_id: 1,
+            })
+            .build();
+        let qerr = send(&worker, &query).unwrap_err();
+        assert!(qerr.to_string().contains("not supported"));
+        assert!(
+            has_handler(&worker),
+            "QueryWriteProgress with different req_id must not drop active write session"
+        );
+
+        send(
+            &worker,
+            &write_frame_with_req(&block, RequestStatus::Complete, open.req_id(), 2),
+        )?;
+        assert!(!has_handler(&worker));
         Ok(())
     }
 }

@@ -79,17 +79,8 @@ impl CurvineArgs {
         let conf_path = self.resolve_conf_path(enable_default_discovery);
 
         let (mut conf, mut source) = if let Some((path, source)) = conf_path {
-            match ClusterConf::from(&path) {
-                Ok(c) => (c, format!("{} ({})", source, path)),
-                Err(e) => {
-                    eprintln!("Warning: Failed to load config file '{}': {}", path, e);
-                    eprintln!("Using default configuration");
-                    (
-                        Self::create_default_conf(),
-                        format!("default configuration (failed to load {})", path),
-                    )
-                }
-            }
+            let loaded = ClusterConf::from(&path)?;
+            (loaded, format!("{} ({})", source, path))
         } else {
             (
                 Self::create_default_conf(),
@@ -385,5 +376,27 @@ mod tests {
         .expect("mount config should use -c while cluster config uses --conf");
 
         assert!(matches!(args.command, Some(Commands::Mount(_))));
+    }
+
+    #[test]
+    fn explicit_invalid_conf_returns_error_without_fallback() {
+        let path = std::env::temp_dir().join(format!(
+            "curvine-cli-invalid-rdma-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "[client.rdma]\nenabled = true\nchunk_size = \"3KB\"\n",
+        )
+        .unwrap();
+        let args =
+            CurvineArgs::try_parse_from(["curvine", "--conf", path.to_str().unwrap(), "fs", "ls"])
+                .expect("args should parse");
+        let err = match args.get_conf_with_source(false) {
+            Ok(_) => panic!("expected invalid config to return error"),
+            Err(err) => err,
+        };
+        let _ = std::fs::remove_file(&path);
+        assert!(err.to_string().contains("client.rdma.chunk_size"));
     }
 }

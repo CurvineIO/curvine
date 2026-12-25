@@ -47,6 +47,7 @@ message BlockReadRequest {
     required int64 len = 3;
     required int32 chunk_size = 4;
     required bool short_circuit = 5 [default = false];
+    reserved 6, 7;
     required bool enable_read_ahead = 8 [default = true];
     required int64 read_ahead_len = 9 [default = 4194304];
     required int64 drop_cache_len = 10 [default = 1048576];
@@ -65,10 +66,66 @@ message BlockReadResponse {
     required StorageTypeProto storage_type = 4;
 }
 
+message RdmaRailEndpointProto {
+    optional uint32 rail_index     = 1;
+    optional string device_name    = 2;
+    optional uint32 link_layer     = 3; // 1=IB, 2=RoCEv2, 3=EFA
+    optional int32  numa_node      = 4;
+    optional bytes  subnet_prefix  = 5; // 16B subnet prefix for admission and rail routing
+    optional bytes  handshake_blob = 6; // Verbs: 36B fixed; Libfabric: endpoint address
+}
+
+message RdmaBootstrapRequest {
+    required string client_name                 = 1;
+    required string backend                     = 2; // "verbs" | "libfabric" | "tcp-rma"
+    required uint64 client_boot_epoch           = 3;
+    repeated RdmaRailEndpointProto client_rails = 4;
+    optional ComponentInfoProto component_info  = 1000;
+}
+
+message RdmaBootstrapResponse {
+    required bool   accepted                    = 1;
+    optional string fallback_reason             = 2;
+    required uint64 worker_boot_epoch           = 3;
+    required uint32 max_chunk_size              = 4;
+    required uint32 max_inflight                = 5;
+    repeated RdmaRailEndpointProto worker_rails = 6;
+}
+
+message RdmaRailRkeyProto {
+    required uint32 rail_index = 1;
+    required uint64 rkey       = 2; // MUST be uint64 for 32-bit Verbs and 64-bit EFA compatibility
+}
+
+message RdmaRemoteTokenProto {
+    required uint64 addr                  = 1; // 4096B-aligned virtual address
+    required uint32 len                   = 2; // Authorized byte length
+    required uint64 session_nonce         = 3; // 64-bit random salt bound to Open session
+    required uint32 seq_id                = 4; // Pipeline slice sequence id
+    repeated RdmaRailRkeyProto rail_rkeys = 5;
+    optional uint32 preferred_rail        = 6;
+}
+
+message QueryWriteProgressRequest {
+    required int64  block_id      = 1;
+    required uint64 session_nonce = 2;
+    required int64  req_id        = 3;
+}
+
+message QueryWriteProgressResponse {
+    required bool  found       = 1;
+    required int64 durable_pos = 2;
+    required int32 last_seq_id = 3;
+    required bool  aborted     = 4;
+}
+
 message DataHeaderProto {
     required int64 offset = 1;
     required bool flush = 2;
     required bool is_last = 3;
+    optional RdmaRemoteTokenProto rdma_token = 4; // When present, ORPC msg.data length MUST be 0
+    optional uint32 rdma_actual_len = 5;        // Actual valid payload length for block-tail short reads
+    optional uint32 chunk_crc32c = 6;           // Optional per-slice CRC32C checksum
 }
 
 message DeleteBlockCmdProto {

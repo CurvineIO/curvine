@@ -50,6 +50,7 @@ impl ReadHandler {
                 return Ok(None);
             }
             let header: DataHeaderProto = msg.parse_header()?;
+            super::worker_handler::reject_rdma_data_header_fields(&header)?;
             Ok(Some(header.offset))
         })?;
         Ok(msg.success_with_data(None, region))

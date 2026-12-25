@@ -136,6 +136,14 @@ impl FsContext {
                 "client.follower_write_sticky_ms must be greater than zero when follower reads are enabled"
             );
         }
+        conf.client
+            .rdma
+            .validate()
+            .map_err(|e| FsError::common(e.to_string()))?;
+        conf.client
+            .rdma
+            .ensure_tcp_fallback_allowed()
+            .map_err(|e| FsError::unsupported(e.to_string()))?;
 
         let client_name = client_name
             .map(|name| name.trim().to_string())
@@ -734,5 +742,35 @@ mod tests {
         let own = ctx.clone_client_name();
         ctx.set_session_active(true);
         assert!(!ctx.is_session_owner(&own));
+    }
+
+    #[test]
+    fn client_context_rejects_rdma_fail_fallback_until_transport_is_wired() {
+        let mut conf = ClusterConf::default();
+        conf.client.rdma.enabled = true;
+        conf.client.rdma.fallback = "tcp".to_string();
+        assert!(FsContext::new(conf.clone()).is_ok());
+
+        conf.client.rdma.fallback = "fail".to_string();
+        let err = match FsContext::new(conf) {
+            Ok(_) => panic!("expected FsContext::new to reject client.rdma.fallback=fail"),
+            Err(err) => err,
+        };
+        assert!(matches!(err.kind(), curvine_error::ErrorKind::Unsupported));
+        assert!(err.to_string().contains("client.rdma"));
+
+        // Structural validation errors (invalid backend, unaligned chunk_size,
+        // max_inflight = 0) are rejected on direct FsContext construction even
+        // when fallback = "tcp", with a non-Unsupported config error.
+        let mut invalid_conf = ClusterConf::default();
+        invalid_conf.client.rdma.enabled = true;
+        invalid_conf.client.rdma.fallback = "tcp".to_string();
+        invalid_conf.client.rdma.max_inflight = 0;
+        let err = match FsContext::new(invalid_conf) {
+            Ok(_) => panic!("expected FsContext::new to reject invalid rdma conf"),
+            Err(err) => err,
+        };
+        assert!(!matches!(err.kind(), curvine_error::ErrorKind::Unsupported));
+        assert!(err.to_string().contains("max_inflight"));
     }
 }

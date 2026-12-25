@@ -42,7 +42,9 @@
 //!    section is reported per inner leaf rather than at the section root.
 
 use crate::cluster_conf::ClusterConf;
-use crate::{ClientConf, FuseConf, JobConf, JournalConf, MasterConf, MdsConf, TransferConf};
+use crate::{
+    ClientConf, FuseConf, JobConf, JournalConf, MasterConf, MdsConf, TransferConf, WorkerConf,
+};
 use curvine_core_error::{err_box, try_err, CommonResult};
 
 /// Uniform validation hook over one configuration section.
@@ -68,6 +70,7 @@ impl ConfValidate for ClusterConf {
             self.mds.validate()?;
         }
         self.journal.validate()?;
+        self.worker.validate()?;
         if self.master.follower_reads_enabled || self.master.follower_worker_state_enabled {
             let contact_timeout = self.journal.follower_read_contact_timeout_ms()?;
             let election_timeout = self.journal.minimum_election_timeout_ms()?;
@@ -125,6 +128,12 @@ impl ConfValidate for ClientConf {
 }
 
 impl ConfValidate for FuseConf {
+    fn validate(&mut self) -> CommonResult<()> {
+        self.init()
+    }
+}
+
+impl ConfValidate for WorkerConf {
     fn validate(&mut self) -> CommonResult<()> {
         self.init()
     }
@@ -419,6 +428,55 @@ mod tests {
         assert!(
             unknown.is_empty(),
             "shipped etc/curvine-cluster.toml has unrecognized keys: {unknown:?}"
+        );
+    }
+
+    #[test]
+    fn rdma_sections_audit_clean_and_report_typos() {
+        let clean = r#"
+            [client.rdma]
+            enabled = true
+            backend = "auto"
+            chunk_size = "4MB"
+            mr_pool = "256MB"
+            hugepage = true
+            max_inflight = 8
+            small_io_read = "32KB"
+            small_io_write = "256KB"
+            poll_mode = "adaptive"
+            spin_grace_us = 50
+            fallback = "tcp"
+
+            [worker.rdma]
+            enabled = true
+            backend = "verbs"
+            chunk_size = "4MB"
+            mr_pool = "1GB"
+            hugepage = true
+            max_inflight = 8
+            poll_mode = "adaptive"
+            spin_grace_us = 50
+            fallback = "tcp"
+            allow_foreign_subnet = false
+        "#;
+        let unknown = audit_unknown_keys(clean).unwrap();
+        assert!(
+            unknown.is_empty(),
+            "unexpected rdma unknown keys: {unknown:?}"
+        );
+
+        let typoed = r#"
+            [client.rdma]
+            chunk_sizee = "4MB"
+            [worker.rdma]
+            allow_foreign_subnett = true
+        "#;
+        assert_eq!(
+            audit_unknown_keys(typoed).unwrap(),
+            vec![
+                "client.rdma.chunk_sizee",
+                "worker.rdma.allow_foreign_subnett",
+            ]
         );
     }
 

@@ -151,6 +151,7 @@ impl BlockClient {
         seq_id: i32,
         header: Option<DataHeaderProto>,
     ) -> FsResult<()> {
+        check_tcp_data_header(&header)?;
         let builder = Builder::new()
             .code(RpcCode::ReadBlock)
             .request(RequestStatus::Running)
@@ -169,6 +170,7 @@ impl BlockClient {
     }
 
     async fn send_running(&self, msg: Message) -> FsResult<()> {
+        check_tcp_data_message(&msg)?;
         let client = try_option_ref!(self.client);
         let msg = self.wrap_replication(msg);
         run_io(client, client.timeout_send(self.timeout, msg)).await
@@ -205,6 +207,7 @@ impl BlockClient {
     }
 
     pub async fn rpc(&self, msg: Message) -> FsResult<Message> {
+        check_tcp_data_message(&msg)?;
         let client = try_option_ref!(self.client);
         let msg = self.wrap_replication(msg);
         let response = run_io(client, client.timeout_rpc(self.timeout, msg)).await?;
@@ -286,6 +289,7 @@ impl BlockClient {
         seq_id: i32,
         header: Option<DataHeaderProto>,
     ) -> CommonResult<()> {
+        check_tcp_data_header(&header)?;
         self.rpc(Self::data_frame(buf, req_id, seq_id, header))
             .await?;
         Ok(())
@@ -299,6 +303,7 @@ impl BlockClient {
         seq_id: i32,
         header: Option<DataHeaderProto>,
     ) -> FsResult<()> {
+        check_tcp_data_header(&header)?;
         self.send_running(Self::data_frame(buf, req_id, seq_id, header))
             .await
     }
@@ -315,6 +320,7 @@ impl BlockClient {
         seq_id: i32,
         header: Option<DataHeaderProto>,
     ) -> FsResult<()> {
+        check_tcp_data_header(&header)?;
         // Cancellation or an error drops the socket with its outstanding reply.
         let client = self
             .client
@@ -333,6 +339,7 @@ impl BlockClient {
             offset: pos,
             flush: true,
             is_last: false,
+            ..Default::default()
         };
 
         let msg = Builder::new()
@@ -574,5 +581,154 @@ impl BlockClient {
 
         let _ = self.rpc(msg).await?;
         Ok(())
+    }
+}
+
+fn check_tcp_data_header_fields(h: &DataHeaderProto) -> FsResult<()> {
+    if h.rdma_token.is_some() || h.rdma_actual_len.is_some() || h.chunk_crc32c.is_some() {
+        return err_box!(
+            "RDMA data header fields cannot be sent on an unnegotiated TCP BlockClient"
+        );
+    }
+    Ok(())
+}
+
+fn check_tcp_data_header(header: &Option<DataHeaderProto>) -> FsResult<()> {
+    if let Some(h) = header.as_ref() {
+        check_tcp_data_header_fields(h)?;
+    }
+    Ok(())
+}
+
+fn check_tcp_data_message(msg: &Message) -> FsResult<()> {
+    if msg.request_status() != RequestStatus::Running || msg.header_len() == 0 {
+        return Ok(());
+    }
+    match RpcCode::from(msg.code()) {
+        RpcCode::WriteBlock | RpcCode::ReadBlock => {
+            let header: DataHeaderProto = msg.parse_header()?;
+            check_tcp_data_header_fields(&header)?;
+        }
+        RpcCode::WriteReplicationBlock => {
+            let env: curvine_proto::ReplicationWriteRequest = msg.parse_header()?;
+            if !env.header.is_empty() {
+                let header: DataHeaderProto = prost::Message::decode(env.header.as_slice())
+                    .map_err(|e| FsError::common(format!("invalid replication header: {e}")))?;
+                check_tcp_data_header_fields(&header)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file::FsContext;
+    use curvine_config::ClusterConf;
+    use curvine_proto::RdmaRemoteTokenProto;
+    use curvine_runtime::runtime::Runtime;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn tcp_block_client_rejects_unnegotiated_rdma_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ctx = FsContext::with_rt(
+            ClusterConf::default(),
+            Arc::new(Runtime::new("rdma-client-hdr", 1, 1)),
+        )
+        .unwrap();
+        let raw = ctx
+            .connector
+            .factory()
+            .create(
+                &curvine_net::net::InetAddr::new(addr.ip().to_string(), addr.port()),
+                false,
+            )
+            .await
+            .unwrap();
+        let client = BlockClient::new(
+            raw,
+            WorkerAddress {
+                worker_id: 1,
+                hostname: addr.ip().to_string(),
+                ip_addr: addr.ip().to_string(),
+                rpc_port: addr.port().into(),
+                ..Default::default()
+            },
+            &ctx,
+        );
+
+        let token_hdr = DataHeaderProto {
+            offset: 0,
+            flush: false,
+            is_last: false,
+            rdma_token: Some(RdmaRemoteTokenProto {
+                addr: 0x1000_0000,
+                len: 4096,
+                session_nonce: 1,
+                seq_id: 1,
+                rail_rkeys: vec![],
+                preferred_rail: None,
+            }),
+            rdma_actual_len: None,
+            chunk_crc32c: None,
+        };
+        let crc_hdr = DataHeaderProto {
+            offset: 0,
+            flush: false,
+            is_last: false,
+            rdma_token: None,
+            rdma_actual_len: None,
+            chunk_crc32c: Some(0xdead_beef),
+        };
+
+        for hdr in [token_hdr, crc_hdr] {
+            assert!(client
+                .write_data(DataSlice::Empty, 1, 1, Some(hdr.clone()))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unnegotiated TCP BlockClient"));
+            assert!(client
+                .send_read(1, 2, Some(hdr.clone()))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unnegotiated TCP BlockClient"));
+            let raw_msg = Builder::new()
+                .code(RpcCode::WriteBlock)
+                .request(RequestStatus::Running)
+                .req_id(1)
+                .seq_id(3)
+                .proto_header(hdr.clone())
+                .build();
+            assert!(client
+                .rpc(raw_msg)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unnegotiated TCP BlockClient"));
+
+            let wrapped_rep = Builder::new()
+                .code(RpcCode::WriteReplicationBlock)
+                .request(RequestStatus::Running)
+                .req_id(1)
+                .seq_id(4)
+                .proto_header(curvine_proto::ReplicationWriteRequest {
+                    block_id: 42,
+                    token: "tok".to_string(),
+                    header: prost::Message::encode_to_vec(&hdr),
+                })
+                .build();
+            assert!(client
+                .rpc(wrapped_rep)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unnegotiated TCP BlockClient"));
+        }
     }
 }

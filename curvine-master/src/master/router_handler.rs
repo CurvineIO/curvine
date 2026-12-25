@@ -135,6 +135,8 @@ impl MasterRouterHandler {
             client_conf.client.conn_retry_max_duration_ms.min(1_000);
         client_conf.client.rpc_timeout_ms = client_conf.client.rpc_timeout_ms.min(3_000);
         client_conf.client.conn_timeout_ms = client_conf.client.conn_timeout_ms.min(1_000);
+        // `standby_client` only queries metadata overview state, never block data I/O.
+        client_conf.client.rdma.enabled = false;
         let transfer: Option<Arc<dyn ResyncSubmitter>> =
             match master_transfer_client(&conf, rt.clone()) {
                 Ok(client) => Some(Arc::new(client)),
@@ -2615,5 +2617,35 @@ worker_num{tag=\"lost\"} 1
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(recorder.submissions().is_empty());
+    }
+
+    #[test]
+    fn standby_client_initializes_when_client_rdma_fallback_is_fail() {
+        use curvine_runtime::common::Utils;
+        Master::init_test_metrics();
+        let mut conf = ClusterConf::format();
+        conf.testing = true;
+        conf.journal.enable = false;
+        conf.client.rdma.enabled = true;
+        conf.client.rdma.fallback = "fail".to_string();
+        conf.master.meta_dir =
+            Utils::test_sub_dir(format!("router-standby-rdma/meta-{}", Utils::rand_str(6)));
+        conf.journal.journal_dir = Utils::test_sub_dir(format!(
+            "router-standby-rdma/journal-{}",
+            Utils::rand_str(6)
+        ));
+        let fs = JournalSystem::fs_only_for_test(&conf).unwrap();
+        let mount_manager = Arc::new(MountManager::new(fs.clone()));
+        let rt = Arc::new(conf.master_server_conf().create_runtime());
+        let handler = MasterRouterHandler::new(
+            conf.clone(),
+            fs,
+            mount_manager,
+            Master::get_metrics().unwrap(),
+            FaultHttpControl::default(),
+            RocksLogStorage::from_conf(&conf.journal, true),
+            rt,
+        );
+        assert!(handler.standby_client.is_some());
     }
 }

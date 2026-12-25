@@ -194,6 +194,11 @@ impl Master {
         info!("git version: {}", curvine_sys::version::git_info().commit);
         conf.print();
 
+        if conf.transfer.is_embedded() {
+            conf.client.rdma.validate()?;
+            conf.client.rdma.ensure_tcp_fallback_allowed()?;
+        }
+
         // step1: Create a journal system, the journal system determines how to create a fs dir.
         let journal_system = JournalSystem::from_conf(&conf)?;
         let fs = journal_system.fs();
@@ -471,5 +476,32 @@ mod tests {
         // server states are torn down; stopping must stay harmless.
         transfer.shutdown();
         transfer.shutdown();
+    }
+
+    #[test]
+    fn embedded_transfer_rdma_fail_preflight_runs_before_journal_format() {
+        let mut conf = test_conf("rdma-fail-preflight");
+        conf.format_master = true;
+        conf.client.rdma.enabled = true;
+        conf.client.rdma.fallback = "fail".to_string();
+
+        std::fs::create_dir_all(&conf.master.meta_dir).unwrap();
+        std::fs::create_dir_all(&conf.journal.journal_dir).unwrap();
+        let meta_marker = std::path::Path::new(&conf.master.meta_dir).join("keep.marker");
+        let journal_marker = std::path::Path::new(&conf.journal.journal_dir).join("keep.marker");
+        std::fs::write(&meta_marker, b"keep").unwrap();
+        std::fs::write(&journal_marker, b"keep").unwrap();
+
+        let err = match Master::with_conf(conf) {
+            Ok(_) => {
+                panic!("expected Master::with_conf to reject embedded client rdma.fallback=fail")
+            }
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("client.rdma"));
+        assert!(
+            meta_marker.exists() && journal_marker.exists(),
+            "format_master must not delete metadata or journal directories when embedded transfer RDMA preflight fails"
+        );
     }
 }

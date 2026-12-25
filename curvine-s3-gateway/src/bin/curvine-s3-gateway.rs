@@ -16,7 +16,7 @@
 // nest deep enough to exceed the default query depth limit.
 #![recursion_limit = "256"]
 
-use clap::{Parser, Subcommand};
+use clap::{parser::ValueSource, CommandFactory, FromArgMatches, Parser, Subcommand};
 use curvine_alloc as _;
 use curvine_client::version;
 use curvine_config::ClusterConf;
@@ -88,22 +88,25 @@ pub enum CredentialAction {
     Stats,
 }
 
-fn main() -> CommonResult<()> {
-    let args = ObjectArgs::parse();
+fn load_gateway_conf(conf_path: &str, conf_explicit: bool) -> CommonResult<ClusterConf> {
+    if conf_explicit || std::path::Path::new(conf_path).try_exists()? {
+        let conf = ClusterConf::from(conf_path)?;
+        tracing::info!("Loaded configuration from {}", conf_path);
+        return Ok(conf);
+    }
+    println!(
+        "Warning: Default config file '{}' not found. Using default configuration",
+        conf_path
+    );
+    Ok(ClusterConf::default())
+}
 
-    let conf = match ClusterConf::from(&args.conf) {
-        Ok(c) => {
-            tracing::info!("Loaded configuration from {}", args.conf);
-            c
-        }
-        Err(e) => {
-            println!(
-                "Warning: Failed to load config file '{}': {}. Using default configuration",
-                args.conf, e
-            );
-            ClusterConf::default()
-        }
-    };
+fn main() -> CommonResult<()> {
+    let matches = ObjectArgs::command().get_matches();
+    let conf_explicit = matches.value_source("conf") == Some(ValueSource::CommandLine);
+    let args = ObjectArgs::from_arg_matches(&matches)?;
+
+    let conf = load_gateway_conf(&args.conf, conf_explicit)?;
 
     // A standalone gateway owns its logging: prefer the dedicated
     // `[s3_gateway.log]` section and fall back to `[master.log]` so existing
@@ -459,4 +462,36 @@ fn generate_random_credentials() -> (String, String) {
         .collect();
 
     (access_key, secret_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_invalid_conf_does_not_fallback_to_default() {
+        let path = std::env::temp_dir().join(format!(
+            "curvine-s3-gw-invalid-rdma-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "[client.rdma]\nenabled = true\nchunk_size = \"3KB\"\n",
+        )
+        .unwrap();
+        let err = load_gateway_conf(path.to_str().unwrap(), true).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(err.to_string().contains("client.rdma.chunk_size"));
+    }
+
+    #[test]
+    fn missing_default_conf_falls_back_to_default() {
+        let missing = std::env::temp_dir().join(format!(
+            "curvine-s3-gw-missing-default-{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        assert!(load_gateway_conf(missing.to_str().unwrap(), false).is_ok());
+        assert!(load_gateway_conf(missing.to_str().unwrap(), true).is_err());
+    }
 }

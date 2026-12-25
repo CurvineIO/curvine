@@ -43,6 +43,11 @@ pub use self::discovery_conf::DiscoveryConf;
 mod worker_conf;
 pub use self::worker_conf::{WorkerConf, WorkerDataDir};
 
+mod rdma_conf;
+pub use self::rdma_conf::{
+    RdmaBackendKind, RdmaClientConf, RdmaFallbackPolicy, RdmaPollMode, RdmaWorkerConf,
+};
+
 mod cluster_conf;
 pub use self::cluster_conf::{ClusterConf, S3GatewayConf};
 

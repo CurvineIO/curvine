@@ -107,6 +107,8 @@ pub enum RpcCode {
     WriteBlocksBatch = 82,
     WriteCommitsBatch = 83,
     WriteReplicationBlock = 84,
+    RdmaBootstrap = 85,
+    QueryWriteProgress = 86,
 }
 
 impl fmt::Display for RpcCode {
@@ -214,5 +216,15 @@ mod tests {
         }
 
         assert!(!RpcCode::OpenFile.allows_follower_read(None));
+    }
+
+    #[test]
+    fn rdma_rpc_codes_keep_explicit_wire_numbers_and_are_not_follower_reads() {
+        assert_eq!(RpcCode::RdmaBootstrap as i8, 85);
+        assert_eq!(RpcCode::QueryWriteProgress as i8, 86);
+        assert_eq!(RpcCode::from(85), RpcCode::RdmaBootstrap);
+        assert_eq!(RpcCode::from(86), RpcCode::QueryWriteProgress);
+        assert!(!RpcCode::RdmaBootstrap.allows_follower_read(None));
+        assert!(!RpcCode::QueryWriteProgress.allows_follower_read(None));
     }
 }

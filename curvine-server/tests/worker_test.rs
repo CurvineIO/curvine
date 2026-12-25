@@ -368,6 +368,7 @@ fn test_worker_batch_remote_write_complete_and_read_back() -> CommonResult<()> {
         offset: 0,
         flush: false,
         is_last: false,
+        ..Default::default()
     };
     let non_flush_msg = Builder::new()
         .code(RpcCode::WriteBlock)
@@ -382,6 +383,7 @@ fn test_worker_batch_remote_write_complete_and_read_back() -> CommonResult<()> {
         offset: 0,
         flush: true,
         is_last: false,
+        ..Default::default()
     };
     let flush_msg = Builder::new()
         .code(RpcCode::WriteBlock)
@@ -475,6 +477,7 @@ fn test_worker_running_flush_only_no_complete() -> CommonResult<()> {
         offset: 0,
         flush: true,
         is_last: false,
+        ..Default::default()
     };
     let flush_msg = Builder::new()
         .code(RpcCode::WriteBlock)

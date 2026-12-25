@@ -1148,6 +1148,7 @@ mod tests {
                 offset: 0,
                 flush: false,
                 is_last: false,
+                ..Default::default()
             })
             .data(DataSlice::Buffer(prost::bytes::BytesMut::from(&b"x"[..])))
             .build();
