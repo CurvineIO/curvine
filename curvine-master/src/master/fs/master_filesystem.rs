@@ -8674,7 +8674,9 @@ mod tests {
 
     #[test]
     fn complete_file_by_id_keeps_request_path() {
-        let fs = test_fs("complete-by-id-stale-path");
+        let fs = test_fs_with_conf("complete-by-id-stale-path", |conf| {
+            conf.journal.enable = true;
+        });
         let created = fs.create("/b/old.log", true).unwrap();
         fs.rename("/b/old.log", "/b/new.log", RenameFlags::empty())
             .unwrap();
@@ -8695,6 +8697,17 @@ mod tests {
         assert_eq!(blocks.status.id, created.id);
         assert_eq!(blocks.status.path, "/b/old.log");
         assert_eq!(blocks.status.name, "new.log");
+
+        let entries = fs.fs_dir.read().take_entries();
+        let complete = entries
+            .iter()
+            .find_map(|e| match e {
+                crate::master::journal::JournalEntry::CompleteFile(c) => Some(c),
+                _ => None,
+            })
+            .expect("complete must be journaled");
+        assert_eq!(complete.path, "/b/old.log");
+        assert_eq!(complete.file.id, created.id);
     }
 
     fn worker_with_status(

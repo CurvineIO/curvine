@@ -1076,6 +1076,11 @@ fn new_ufs_loader_complete_env(
     ));
 
     let journal_system = JournalSystem::from_conf(&conf)?;
+    // Stand in for the raft election, as `master_fs_test` does (#2297); mounting
+    // creates the mount directory through the serving-gated namespace API.
+    journal_system
+        .master_monitor()
+        .set_role_for_test(RoleState::Leader);
     let fs = MasterFilesystem::with_js(&conf, &journal_system);
     fs.add_test_worker(WorkerInfo::default());
 
@@ -1182,6 +1187,58 @@ fn test_ufs_loader_complete_file_skips_non_mount() -> CommonResult<()> {
     assert!(
         collect_ufs_rel_files(&ufs_dir).is_empty(),
         "non-mount complete must not create UFS objects: {:?}",
+        collect_ufs_rel_files(&ufs_dir)
+    );
+    let _ = std::fs::remove_dir_all(&ufs_dir);
+    Ok(())
+}
+
+#[test]
+fn test_ufs_loader_complete_file_missing_inode_skips_request_path_replacement() -> CommonResult<()>
+{
+    let _serial = serialize_metrics_sensitive_test();
+    let (_conf, journal_system, fs, ufs_dir) = new_ufs_loader_complete_env("missing-inode")?;
+
+    let original = fs.create("/mnt/old.log", true)?;
+    fs.rename("/mnt/old.log", "/mnt/new.log", RenameFlags::empty())?;
+    journal_system.fs().fs_dir.read().take_entries();
+    fs.complete_file(
+        "/mnt/old.log",
+        Some(original.id),
+        0,
+        vec![],
+        "",
+        false,
+        None,
+    )?;
+    let entry = take_complete_file_entry(&journal_system)?;
+    let entry_debug = format!("{:?}", entry);
+    assert!(
+        entry_debug.contains("/mnt/old.log"),
+        "journal complete path should keep the request path: {}",
+        entry_debug
+    );
+    assert!(
+        entry_debug.contains(&format!("id: {}", original.id)),
+        "journal complete entry should carry inode {}: {}",
+        original.id,
+        entry_debug
+    );
+
+    // By replay time the original inode is gone and a replacement file sits at
+    // the recorded request path. This harness has no transfer service, so any
+    // export submission would fail; returning Ok proves the replay skipped it.
+    fs.delete("/mnt/new.log", false)?;
+    let replacement = fs.create("/mnt/old.log", true)?;
+    assert_ne!(replacement.id, original.id);
+
+    let loader = ufs_loader_of(&journal_system);
+    let rt = AsyncRuntime::single();
+    rt.block_on(async { loader.complete_file(&entry).await })?;
+
+    assert!(
+        collect_ufs_rel_files(&ufs_dir).is_empty(),
+        "missing inode must not export the replacement file: {:?}",
         collect_ufs_rel_files(&ufs_dir)
     );
     let _ = std::fs::remove_dir_all(&ufs_dir);
