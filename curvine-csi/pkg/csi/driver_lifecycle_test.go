@@ -279,6 +279,82 @@ func TestNodeInitializationTimeoutIsRetryable(t *testing.T) {
 	}
 }
 
+func TestDriverStopStopsNodeServer(t *testing.T) {
+	t.Setenv("MOUNT_MODE", mountModeEmbedded)
+	d := NewDriver("unix:///tmp/curvine-lifecycle-stop.sock", "node-stop")
+	stopCh := make(chan struct{})
+	server := &stoppableNodeServer{
+		NodeServer: &nodeService{nodeID: "node-stop"},
+		stopCh:     stopCh,
+	}
+	d.nodeFactory = func(context.Context, string) (NodeServer, error) {
+		return server, nil
+	}
+	if _, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{}); err != nil {
+		t.Fatalf("NodeGetInfo: %v", err)
+	}
+	d.Stop()
+	select {
+	case <-stopCh:
+	case <-time.After(time.Second):
+		t.Fatal("Driver.Stop did not stop node server")
+	}
+}
+
+func TestDriverStopStopsLateInitializedNodeServer(t *testing.T) {
+	t.Setenv("MOUNT_MODE", mountModeEmbedded)
+	d := NewDriver("unix:///tmp/curvine-lifecycle-stop-late.sock", "node-stop-late")
+
+	var attempts atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	stopCh := make(chan struct{})
+	server := &stoppableNodeServer{
+		NodeServer: &nodeService{nodeID: "node-stop-late"},
+		stopCh:     stopCh,
+	}
+	d.nodeFactory = func(context.Context, string) (NodeServer, error) {
+		attempts.Add(1)
+		startOnce.Do(func() { close(started) })
+		<-release
+		return server, nil
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{})
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("node factory was not invoked")
+	}
+
+	d.Stop()
+	close(release)
+	select {
+	case err := <-done:
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("late NodeGetInfo code = %v err=%v, want Unavailable", status.Code(err), err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("NodeGetInfo did not return after driver stop")
+	}
+	select {
+	case <-stopCh:
+	case <-time.After(time.Second):
+		t.Fatal("late node server was not stopped after driver stop")
+	}
+	if _, err := d.NodeGetInfo(context.Background(), &csipb.NodeGetInfoRequest{}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("NodeGetInfo after Stop code = %v err=%v, want Unavailable", status.Code(err), err)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("node factory calls after stop = %d, want 1", got)
+	}
+}
+
 func TestNodeInitializationWaiterHonorsCallerContext(t *testing.T) {
 	t.Setenv("MOUNT_MODE", mountModeEmbedded)
 	d := NewDriver("unix:///tmp/curvine-lifecycle-waiter-cancel.sock", "node-waiter")
