@@ -228,9 +228,11 @@ impl TransferStore for SqliteTransferStore {
              order by updated_at desc, created_at desc, job_id desc
              limit ? offset ?"
         ));
+        let limit = sqlite_limit(filter.limit)?;
+        let offset = sqlite_limit(filter.offset)?;
         let mut values = values;
-        values.push(SqliteValue::Integer(filter.limit as i64));
-        values.push(SqliteValue::Integer(filter.offset as i64));
+        values.push(SqliteValue::Integer(limit));
+        values.push(SqliteValue::Integer(offset));
         let mut stmt = conn.prepare(sql.as_str()).map_err(sqlite_err)?;
         let rows = stmt
             .query_map(params_from_iter(values), sqlite_job_row)
@@ -262,11 +264,10 @@ impl TransferStore for SqliteTransferStore {
                  limit ?1 offset ?2",
             )
             .map_err(sqlite_err)?;
+        let limit = sqlite_limit(limit)?;
+        let offset = sqlite_limit(offset)?;
         let rows = stmt
-            .query_map(
-                params![limit as i64, offset as i64],
-                sqlite_tenant_summary_row,
-            )
+            .query_map(params![limit, offset], sqlite_tenant_summary_row)
             .map_err(sqlite_err)?;
         collect_sqlite_rows(rows)
     }
@@ -275,6 +276,7 @@ impl TransferStore for SqliteTransferStore {
         if limit == 0 {
             return Ok(0);
         }
+        let limit = sqlite_limit(limit)?;
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(sqlite_err)?;
         let job_ids = {
@@ -287,9 +289,7 @@ impl TransferStore for SqliteTransferStore {
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![older_than_ms, limit as i64], |row| {
-                    row.get::<_, String>(0)
-                })
+                .query_map(params![older_than_ms, limit], |row| row.get::<_, String>(0))
                 .map_err(sqlite_err)?;
             collect_sqlite_rows(rows)?
         };
@@ -345,6 +345,8 @@ impl TransferStore for SqliteTransferStore {
         offset: usize,
         limit: usize,
     ) -> FsResult<Vec<TransferTaskRecord>> {
+        let limit = sqlite_limit(limit)?;
+        let offset = sqlite_limit(offset)?;
         let conn = self.conn.lock();
         let mut stmt = conn.prepare("select job_id, run_id, task_id, attempt_id, source_path, target_path,
             worker_id, worker_session_id, source_read_plan_json, report_target_json, state, progress_json,
@@ -352,7 +354,7 @@ impl TransferStore for SqliteTransferStore {
             from transfer_tasks where job_id = ?1 and run_id = ?2 order by task_id limit ?3 offset ?4").map_err(sqlite_err)?;
         let rows = stmt
             .query_map(
-                params![job_id, run_id as i64, limit as i64, offset as i64],
+                params![job_id, run_id as i64, limit, offset],
                 sqlite_task_row,
             )
             .map_err(sqlite_err)?;
@@ -1927,6 +1929,12 @@ fn state_list(states: &[TransferState]) -> String {
         .map(|state| (*state as i32).to_string())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+fn sqlite_limit(value: usize) -> FsResult<i64> {
+    i64::try_from(value).map_err(|_| {
+        FsError::invalid_argument("Transfer query limit/offset exceeds SQLite INTEGER range")
+    })
 }
 
 fn sqlite_err(err: rusqlite::Error) -> FsError {
