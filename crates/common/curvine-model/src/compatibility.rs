@@ -277,6 +277,15 @@ impl CompatibilityPolicy {
     }
 }
 
+/// Capability a master advertises when it honours `release_block_id` on
+/// `FileResizeRequest`.
+///
+/// A client that sends the release to a master without it would leave an
+/// untouched pre-allocated block to be extended in place, which becomes a
+/// hole no worker ever wrote, so such a client keeps paying the separate
+/// CompleteFile instead.
+pub const CAP_RESIZE_RELEASE_BLOCK: &str = "resize-release-block";
+
 /// A feature is enabled only when **both** the server and the peer declare the
 /// capability. Capabilities are finer-grained than versions and take priority
 /// for feature negotiation (short-circuit, batch-write, transfer, ...).
