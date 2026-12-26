@@ -532,16 +532,20 @@ impl MountTable {
         Self::check_conflict_locked(&inner, cv_path)?;
 
         let info = mnt_opt.clone().to_info(mount_id, cv_path, ufs_path);
+        let mut fs_dir = self.fs_dir.write();
+        if let Err(err) = fs_dir.store_mount(info.clone(), true) {
+            inner.keep_path_indexes();
+            return Err(err);
+        }
+
         inner
             .ufs2mountid
             .insert(info.ufs_path.to_string(), info.mount_id);
         inner
             .mountpath2id
             .insert(info.cv_path.to_string(), info.mount_id);
-        inner.mountid2entry.insert(info.mount_id, info.clone());
-
-        let mut fs_dir = self.fs_dir.write();
-        fs_dir.store_mount(info, true)?;
+        inner.mountid2entry.insert(info.mount_id, info);
+        drop(inner);
         Ok(())
     }
 
@@ -942,5 +946,88 @@ impl MountTable {
             format!("{}{}{}", view.source_path, Path::SEPARATOR, rest)
         };
         Ok((canonical, Some(view)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::master::journal::JournalWriter;
+    use crate::master::meta::inode::ttl::TtlBucketList;
+    use crate::master::meta::FsDir;
+    use crate::master::quota::eviction::evictor::{Evictor, LRUEvictor};
+    use crate::master::quota::eviction::EvictionConf;
+    use crate::master::Master;
+    use curvine_config::{ClusterConf, JournalConf};
+    use curvine_model::WriteType;
+    use curvine_raft::raft::RaftClient;
+    use curvine_runtime::common::{FileUtils, Utils};
+    use curvine_runtime::sync::ArcRwLock;
+
+    #[test]
+    fn add_mount_rolls_back_in_memory_state_when_store_mount_fails() -> FsResult<()> {
+        Master::init_test_metrics();
+
+        let mut conf = ClusterConf {
+            testing: true,
+            format_master: true,
+            journal: JournalConf {
+                enable: true,
+                snapshot_entries: 1,
+                writer_channel_size: 16,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        conf.change_test_meta_dir(format!("add_mount_rollback_{}", Utils::rand_str(6)));
+
+        let rt = conf.journal.create_runtime();
+        let client = RaftClient::from_conf(rt, &conf.journal);
+        let writer = Arc::new(JournalWriter::new(true, client, &conf.journal)?);
+
+        let ttl_bucket_list = Arc::new(TtlBucketList::new(
+            conf.master.ttl_bucket_interval_ms() as i64
+        )?);
+        let evictor: Arc<dyn Evictor> = Arc::new(LRUEvictor::new(EvictionConf::from_conf(&conf)));
+        let fs_dir = ArcRwLock::new(FsDir::new(&conf, writer, ttl_bucket_list, evictor)?);
+        let mount_table = MountTable::new(fs_dir);
+
+        // Blocking checkpoint_dir with a regular file forces journal_writer.log_mount
+        // -> maybe_emit_snapshot -> create_checkpoint to fail inside store_mount.
+        let checkpoint_dir = conf.db_conf().checkpoint_dir.clone();
+        FileUtils::create_parent_dir(&checkpoint_dir, true)?;
+        std::fs::write(&checkpoint_dir, b"not a directory")?;
+
+        let mnt_opt = MountOptions::builder()
+            .write_type(WriteType::FsMode)
+            .build();
+        let cv_path = "/mnt/fs";
+        let ufs_path = "file:///tmp/curvine-add-mount-rollback";
+
+        assert!(mount_table
+            .add_mount(42, cv_path, ufs_path, &mnt_opt)
+            .is_err());
+
+        // None of the in-memory maps or derived snapshot indexes may retain the failed mount.
+        assert!(!mount_table.has_mounted(42)?);
+        assert!(!mount_table.exists(ufs_path)?);
+        assert!(mount_table.get_mount_table()?.is_empty());
+        assert!(!mount_table.has_fs_mode_mount());
+        assert!(mount_table
+            .get_mount_info(&Path::from_str(cv_path)?)?
+            .is_none());
+        assert!(mount_table
+            .get_mount_info(&Path::from_str(ufs_path)?)?
+            .is_none());
+
+        // Removing the failure condition allows the same mount to be retried cleanly.
+        std::fs::remove_file(&checkpoint_dir)?;
+        mount_table.add_mount(42, cv_path, ufs_path, &mnt_opt)?;
+        assert!(mount_table.has_mounted(42)?);
+        assert!(mount_table.exists(ufs_path)?);
+        assert!(mount_table.has_fs_mode_mount());
+        assert_eq!(mount_table.get_mount_table()?.len(), 1);
+
+        Ok(())
     }
 }
