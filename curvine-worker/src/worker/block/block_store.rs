@@ -25,6 +25,7 @@ use curvine_model::{ExtendedBlock, StorageInfo, StorageType};
 use dashmap::{DashMap, DashSet};
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
@@ -133,6 +134,8 @@ pub struct BlockStore {
     /// `Writing`). Outlives the handler; retried on lease drop and every
     /// heartbeat until the meta reads `Quarantined`.
     uncertain_unquarantined: Arc<DashSet<i64>>,
+    /// Total worker RDMA MR pool pinned bytes accounted as `non_fs_used`.
+    rdma_mr_pool_bytes: Arc<AtomicU64>,
     /// Test-only: forces the next finalize prepare to fail (one-shot).
     #[cfg(test)]
     force_transient_finalize_failure: Arc<std::sync::atomic::AtomicBool>,
@@ -157,6 +160,7 @@ impl BlockStore {
             fenced_blocks: Arc::new(DashSet::new()),
             quarantined_blocks: Arc::new(DashSet::new()),
             uncertain_unquarantined: Arc::new(DashSet::new()),
+            rdma_mr_pool_bytes: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             force_transient_finalize_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -183,6 +187,7 @@ impl BlockStore {
             fenced_blocks: Arc::new(DashSet::new()),
             quarantined_blocks: Arc::new(DashSet::new()),
             uncertain_unquarantined: Arc::new(DashSet::new()),
+            rdma_mr_pool_bytes: Arc::new(AtomicU64::new(0)),
             force_transient_finalize_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             force_transient_abort_failure: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -1095,12 +1100,69 @@ impl BlockStore {
         Ok(false)
     }
 
+    pub fn set_rdma_mr_pool_bytes(&self, bytes: u64) {
+        self.rdma_mr_pool_bytes.store(bytes, Ordering::Release);
+    }
+
+    pub fn rdma_mr_pool_bytes(&self) -> u64 {
+        self.rdma_mr_pool_bytes.load(Ordering::Acquire)
+    }
+
+    fn apply_rdma_non_fs_used(storages: &mut [StorageInfo], mr_bytes: u64) {
+        let mr_i64 = i64::try_from(mr_bytes).unwrap_or(i64::MAX);
+        if mr_i64 <= 0 || storages.is_empty() {
+            return;
+        }
+        // Prefer memory-tier dir when present, else first healthy storage dir.
+        let primary_idx = storages
+            .iter()
+            .position(|s| !s.failed && s.storage_type == StorageType::Mem)
+            .or_else(|| storages.iter().position(|s| !s.failed))
+            .unwrap_or(0);
+        storages[primary_idx].non_fs_used =
+            storages[primary_idx].non_fs_used.saturating_add(mr_i64);
+
+        let mut remaining = mr_i64;
+        if !storages[primary_idx].failed && storages[primary_idx].available > 0 {
+            let deduct = storages[primary_idx].available.min(remaining);
+            storages[primary_idx].available -= deduct;
+            remaining -= deduct;
+        }
+        for (idx, dir) in storages.iter_mut().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            if idx == primary_idx || dir.failed || dir.storage_type != StorageType::Mem {
+                continue;
+            }
+            let deduct = dir.available.min(remaining).max(0);
+            dir.available -= deduct;
+            remaining -= deduct;
+        }
+        for (idx, dir) in storages.iter_mut().enumerate() {
+            if remaining == 0 {
+                break;
+            }
+            if idx == primary_idx || dir.failed || dir.storage_type == StorageType::Mem {
+                continue;
+            }
+            let deduct = dir.available.min(remaining).max(0);
+            dir.available -= deduct;
+            remaining -= deduct;
+        }
+    }
+
     // Get all storage information and check whether the storage directory is normal.
     // If the directory is not normal, the storage will be marked as failed.
     // This method is called by the heartbeat thread and returns all storage information, including failed storage.
     pub fn get_and_check_storages(&self) -> CommonResult<Vec<StorageInfo>> {
         let state = self.read()?;
-        Ok(state.get_and_check_storages())
+        let mut storages = state.get_and_check_storages();
+        let mr_bytes = self.rdma_mr_pool_bytes.load(Ordering::Acquire);
+        if mr_bytes > 0 {
+            Self::apply_rdma_non_fs_used(&mut storages, mr_bytes);
+        }
+        Ok(storages)
     }
 }
 
@@ -2315,6 +2377,84 @@ mod tests {
         // read before the stop is seen, but no healthy block can finish.
         assert_eq!(stats.verified, 0, "{stats:?}");
         assert!(stats.mismatched + stats.skipped >= 1, "{stats:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn rdma_mr_pool_bytes_accounted_in_non_fs_used_and_available() -> CommonResult<()> {
+        let mut storages = vec![
+            StorageInfo {
+                dir_id: 1,
+                storage_id: "mem-0".to_string(),
+                failed: false,
+                capacity: 10 * 1024 * 1024,
+                fs_used: 1024,
+                non_fs_used: 4096,
+                available: 5 * 1024 * 1024,
+                reserved_bytes: 0,
+                storage_type: StorageType::Mem,
+                block_num: 0,
+                dir_path: "mem".to_string(),
+            },
+            StorageInfo {
+                dir_id: 2,
+                storage_id: "disk-0".to_string(),
+                failed: false,
+                capacity: 10 * 1024 * 1024,
+                fs_used: 2048,
+                non_fs_used: 8192,
+                available: 1024 * 1024,
+                reserved_bytes: 0,
+                storage_type: StorageType::Disk,
+                block_num: 0,
+                dir_path: "disk".to_string(),
+            },
+        ];
+        let mr_bytes = 6 * 1024 * 1024u64;
+        BlockStore::apply_rdma_non_fs_used(&mut storages, mr_bytes);
+        assert_eq!(storages[0].non_fs_used, 4096 + mr_bytes as i64);
+        assert_eq!(storages[0].available, 0);
+        assert_eq!(storages[1].available, 0);
+
+        let mut disk_first = vec![
+            StorageInfo {
+                dir_id: 1,
+                storage_id: "disk-0".to_string(),
+                failed: false,
+                capacity: 10 * 1024 * 1024,
+                fs_used: 0,
+                non_fs_used: 0,
+                available: 10 * 1024 * 1024,
+                reserved_bytes: 0,
+                storage_type: StorageType::Disk,
+                block_num: 0,
+                dir_path: "disk".to_string(),
+            },
+            StorageInfo {
+                dir_id: 2,
+                storage_id: "mem-0".to_string(),
+                failed: false,
+                capacity: 10 * 1024 * 1024,
+                fs_used: 0,
+                non_fs_used: 1024,
+                available: 4 * 1024 * 1024,
+                reserved_bytes: 0,
+                storage_type: StorageType::Mem,
+                block_num: 0,
+                dir_path: "mem".to_string(),
+            },
+        ];
+        BlockStore::apply_rdma_non_fs_used(&mut disk_first, 2 * 1024 * 1024);
+        assert_eq!(disk_first[1].non_fs_used, 1024 + 2 * 1024 * 1024);
+        assert_eq!(disk_first[1].available, 2 * 1024 * 1024);
+        assert_eq!(disk_first[0].available, 10 * 1024 * 1024);
+
+        // Verify live BlockStore wires `rdma_mr_pool_bytes` cleanly into `get_and_check_storages`.
+        let store = create_store_with_capacity("rdma-non-fs-used", "10MB")?;
+        store.set_rdma_mr_pool_bytes(mr_bytes);
+        let live = store.get_and_check_storages()?;
+        let live_non_fs: i64 = live.iter().map(|s| s.non_fs_used).sum();
+        assert!(live_non_fs >= mr_bytes as i64);
         Ok(())
     }
 }

@@ -403,6 +403,91 @@ impl BlockWriteSession {
         }
     }
 
+    pub fn block_id_for_req(&self, req_id: i64) -> Option<i64> {
+        let context = self.context.as_ref()?;
+        (context.req_id == req_id).then_some(context.block.id)
+    }
+
+    pub fn block_id_and_pos(&self, req_id: i64) -> FsResult<(i64, i64)> {
+        let Some(context) = self.context.as_ref() else {
+            return err_box!("The request is not initialized");
+        };
+        Self::check_context(context, req_id)?;
+        if self.is_commit {
+            return if self.aborted {
+                err_box!("The block write was aborted and data cannot be written anymore.")
+            } else {
+                err_box!("The block has been committed and data cannot be written anymore.")
+            };
+        }
+        let pos = self
+            .file
+            .as_ref()
+            .map(|f| f.block_pos())
+            .unwrap_or(context.off);
+        Ok((context.block.id, pos))
+    }
+
+    pub fn write_rdma_chunk(
+        &mut self,
+        req_id: i64,
+        offset: i64,
+        flush: bool,
+        payload: &DataSlice,
+    ) -> FsResult<i64> {
+        let res = (|| {
+            let need_pre_seek = {
+                let file = try_option_mut!(self.file);
+                let context = try_option_mut!(self.context);
+                Self::check_context(context, req_id)?;
+                flush && file.block_pos() != offset
+            };
+            if need_pre_seek {
+                if let (Some(file), Some(context)) = (self.file.as_mut(), self.context.as_ref()) {
+                    Self::seek(file, context, offset)?;
+                }
+            }
+            self.write_chunk(
+                req_id,
+                || {
+                    Ok(if flush {
+                        WriteChunkCmd::Flush
+                    } else {
+                        WriteChunkCmd::Seek(offset)
+                    })
+                },
+                payload,
+            )?;
+            Ok(self.file.as_ref().map(|f| f.block_pos()).unwrap_or(0))
+        })();
+        if let Err(ref err) = res {
+            self.abort_rdma_write(req_id, "rdma write chunk failed", err);
+        }
+        res
+    }
+
+    pub fn abort_rdma_write(&mut self, req_id: i64, reason: &'static str, err: &FsError) {
+        if self.is_commit || self.pending_abort.is_some() {
+            return;
+        }
+        let Some(context) = self.context.as_ref() else {
+            return;
+        };
+        if context.req_id != req_id {
+            return;
+        }
+        let block = context.block.clone();
+        // Only treat storage extent as uncertain if storage I/O itself recorded uncertainty;
+        // pre-storage RDMA pull or CRC failures must abort normally without SPDK quarantine.
+        let uncertain = self.file.take().is_some_and(|f| f.has_uncertain_writes());
+        let safe_err = match err.kind() {
+            ErrorKind::IO => FsError::io(std::io::Error::other(err.to_string())),
+            _ => FsError::common(err.to_string()),
+        };
+        let pending = PendingAbort::new(&block, uncertain, reason, &safe_err);
+        let _ = self.abort_or_defer(pending);
+    }
+
     /// Check live state and request identity before decoding the optional command.
     pub fn write_chunk(
         &mut self,

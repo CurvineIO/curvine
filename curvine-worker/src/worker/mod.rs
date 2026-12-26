@@ -23,6 +23,7 @@ mod worker_metrics;
 pub use self::worker_metrics::WorkerMetrics;
 
 pub mod handler;
+pub mod rdma;
 mod replication;
 pub(crate) mod session;
 pub mod task;

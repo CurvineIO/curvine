@@ -14,12 +14,14 @@
 
 use crate::worker::block::BlockStore;
 use crate::worker::handler::BlockHandler;
+use crate::worker::rdma::{RdmaConnState, RdmaWorkerPlane};
 use crate::worker::replication::worker_replication_handler::WorkerReplicationHandler;
 use crate::worker::task::TaskManager;
 use curvine_core_error::err_box;
 use curvine_error::FsError;
 use curvine_error::FsResult;
 use curvine_fs_api::RpcCode;
+use curvine_io::DataSlice;
 use curvine_model::{
     CompatibilityPolicy, CompatibilityVerdict, TransferKind, TransferTaskInfo, TransferTaskResult,
 };
@@ -27,7 +29,7 @@ use curvine_proto::*;
 use curvine_rpc::handler::MessageHandler;
 use curvine_rpc::message::{Builder, Message, RequestStatus, ResponseStatus};
 use curvine_runtime::common::SerdeUtils;
-use curvine_runtime::runtime::Runtime;
+use curvine_runtime::runtime::{RpcRuntime, Runtime};
 use curvine_runtime::sync::FastMutex;
 use log::info;
 use std::sync::Arc;
@@ -58,7 +60,7 @@ impl ConnectionPeer {
 
 pub struct WorkerHandler {
     pub store: BlockStore,
-    pub handler: FastMutex<Option<(i64, BlockHandler)>>,
+    pub handler: Arc<FastMutex<Option<(i64, BlockHandler)>>>,
     pub task_manager: Arc<TaskManager>,
     pub rt: Arc<Runtime>,
     pub replication_handler: WorkerReplicationHandler,
@@ -70,17 +72,43 @@ pub struct WorkerHandler {
     /// protocol negotiation on top of it happens in the client-worker
     /// compatibility layer (T10).
     pub connection_peer: FastMutex<ConnectionPeer>,
-    /// Compatibility policy applied to client peers on this data connection.
+    /// Compatibility policy applied to client peers on data this connection.
     /// Built once per worker from `worker.compatibility` config and shared
     /// with every per-connection handler through an `Arc` (no per-connection
     /// deep copy); diagnose by default so old clients are never rejected
     /// without explicit configuration.
     pub compatibility_policy: Arc<CompatibilityPolicy>,
     pub client_addr: String,
+    pub rdma_plane: Option<Arc<RdmaWorkerPlane>>,
+    pub rdma_conn: Arc<FastMutex<Option<Arc<RdmaConnState>>>>,
 }
 
 impl MessageHandler for WorkerHandler {
     type Error = FsError;
+
+    fn is_sync(&self, msg: &Message) -> bool {
+        if self.rdma_plane.is_none() || msg.request_status() != RequestStatus::Running {
+            return true;
+        }
+        let code = RpcCode::from(msg.code());
+        if !matches!(code, RpcCode::WriteBlock | RpcCode::ReadBlock) {
+            return true;
+        }
+        if msg.header_len() == 0 || !msg.data.is_empty() {
+            return true;
+        }
+        !msg.parse_header::<DataHeaderProto>()
+            .is_ok_and(|h| h.rdma_token.is_some())
+    }
+
+    async fn async_handle(&self, msg: Message) -> FsResult<Message> {
+        let code = RpcCode::from(msg.code());
+        match code {
+            RpcCode::WriteBlock => self.async_handle_rdma_write(msg).await,
+            RpcCode::ReadBlock => self.async_handle_rdma_read(msg).await,
+            _ => err_box!("Unsupported async worker RPC: {:?}", code),
+        }
+    }
 
     fn handle(&self, msg: &Message) -> FsResult<Message> {
         crate::fault_point! {
@@ -96,9 +124,6 @@ impl MessageHandler for WorkerHandler {
         }
 
         let code = RpcCode::from(msg.code());
-        if matches!(code, RpcCode::RdmaBootstrap | RpcCode::QueryWriteProgress) {
-            return err_box!("{:?} is not supported on this worker build yet", code);
-        }
 
         // Record the client's component info on this connection (best-effort;
         // running data frames carry no version payload and legacy clients omit
@@ -107,6 +132,10 @@ impl MessageHandler for WorkerHandler {
         self.record_peer_component_info(msg)?;
 
         match code {
+            RpcCode::RdmaBootstrap => self.handle_rdma_bootstrap(msg),
+
+            RpcCode::QueryWriteProgress => self.handle_query_write_progress(msg),
+
             RpcCode::SubmitTask => self.task_submit(msg),
 
             RpcCode::QueryTransferTask => self.query_transfer_task(msg),
@@ -122,6 +151,14 @@ impl MessageHandler for WorkerHandler {
             _ => {
                 let mut handler = self.handler.lock();
                 let h = self.get_handler(msg, &mut handler)?;
+                let cancel_progress_key = if msg.request_status() == RequestStatus::Cancel {
+                    match h {
+                        BlockHandler::Writer(w) => w.rdma_progress_key(msg.req_id()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let res = h.handle(msg);
 
                 // Retire the handler only on a successful Cancel/Complete. An
@@ -136,6 +173,14 @@ impl MessageHandler for WorkerHandler {
                         RequestStatus::Cancel | RequestStatus::Complete
                     )
                 {
+                    if let Some((block_id, nonce, req_id, gate)) = cancel_progress_key {
+                        gate.abort("block write cancelled");
+                        if let Some(plane) = self.rdma_plane.as_ref() {
+                            plane
+                                .progress_ring()
+                                .mark_aborted((block_id, nonce, req_id));
+                        }
+                    }
                     let _ = handler.take();
                 };
 
@@ -423,6 +468,394 @@ impl WorkerHandler {
         )
     }
 
+    fn handle_rdma_bootstrap(&self, msg: &Message) -> FsResult<Message> {
+        let req: RdmaBootstrapRequest = msg.parse_header()?;
+        let Some(plane) = self.rdma_plane.as_ref() else {
+            let resp = RdmaBootstrapResponse {
+                accepted: false,
+                fallback_reason: Some("rdma is disabled or unavailable on worker".to_string()),
+                worker_boot_epoch: 0,
+                max_chunk_size: 0,
+                max_inflight: 0,
+                worker_rails: Vec::new(),
+            };
+            return Ok(Builder::success(msg).proto_header(resp).build());
+        };
+        let (resp, conn_opt) = self.rt.block_on(plane.bootstrap(&req));
+        *self.rdma_conn.lock() = conn_opt;
+        Ok(Builder::success(msg).proto_header(resp).build())
+    }
+
+    fn handle_query_write_progress(&self, msg: &Message) -> FsResult<Message> {
+        let req: QueryWriteProgressRequest = msg.parse_header()?;
+        let resp = match self.rdma_plane.as_ref() {
+            Some(plane) => plane.query_write_progress(&req),
+            None => QueryWriteProgressResponse {
+                found: false,
+                durable_pos: 0,
+                last_seq_id: -1,
+                aborted: false,
+            },
+        };
+        Ok(Builder::success(msg).proto_header(resp).build())
+    }
+
+    async fn async_handle_rdma_write(&self, msg: Message) -> FsResult<Message> {
+        if !msg.data.is_empty() {
+            return Ok(msg.error_ext(&FsError::invalid_argument(
+                "RDMA WriteBlock running frame must carry empty TCP data payload",
+            )));
+        }
+        let header: DataHeaderProto = match msg.parse_header() {
+            Ok(h) => h,
+            Err(e) => return Ok(msg.error_ext(&FsError::from(e))),
+        };
+        let Some(token) = header.rdma_token else {
+            return Ok(msg.error_ext(&FsError::invalid_argument(
+                "missing rdma_token in async WriteBlock frame",
+            )));
+        };
+        let Some(plane) = self.rdma_plane.as_ref().map(Arc::clone) else {
+            return Ok(msg.error_ext(&FsError::common("RDMA plane not available on worker")));
+        };
+        let conn = {
+            let guard = self.rdma_conn.lock();
+            match guard.as_ref() {
+                Some(c) => Arc::clone(c),
+                None => {
+                    return Ok(msg.error_ext(&FsError::common(
+                        "RDMA connection has not completed RdmaBootstrap",
+                    )));
+                }
+            }
+        };
+        let (endpoint, remote_rkey) = match conn.resolve_token(&token) {
+            Ok(pair) => pair,
+            Err(e) => return Ok(msg.error_ext(&e)),
+        };
+
+        // Acquire block_id + sequence gate BEFORE `.await` and immediately drop mutex.
+        let req_id = msg.req_id();
+        let (block_id, gate) = {
+            let mut guard = self.handler.lock();
+            let res = match guard.as_mut() {
+                Some((session_req_id, BlockHandler::Writer(w))) if *session_req_id == req_id => {
+                    w.prepare_rdma_write(req_id, token.session_nonce, plane.progress_ring())
+                }
+                Some((session_req_id, BlockHandler::Writer(_))) => err_box!(
+                    "Session req_id mismatch, expected {}, actual {}",
+                    *session_req_id,
+                    req_id
+                ),
+                Some(_) => err_box!("Invalid handler type for RDMA WriteBlock"),
+                None => err_box!("The request is not initialized"),
+            };
+            match res {
+                Ok(v) => v,
+                Err(e) => return Ok(msg.error_ext(&e)),
+            }
+        };
+
+        let lease = match plane.mr_pool().acquire().await {
+            Ok(l) => l,
+            Err(e) => {
+                return Ok(msg.error_ext(&FsError::common(format!(
+                    "worker mr_pool acquire failed: {e}"
+                ))));
+            }
+        };
+
+        let pulled_res = unsafe {
+            lease
+                .read_from_remote(Arc::clone(&endpoint), token.addr, remote_rkey, token.len)
+                .await
+        };
+        let pulled_lease = match pulled_res {
+            Ok(l) => l,
+            Err(e) => {
+                let fs_err = FsError::io(std::io::Error::other(format!(
+                    "rdma read_from_remote failed: {e}"
+                )));
+                if !e.is_pre_submission_quiescent() {
+                    plane
+                        .progress_ring()
+                        .mark_aborted((block_id, token.session_nonce, req_id));
+                    self.abort_rdma_write_session(req_id, "rdma transfer failure", &fs_err)
+                        .await;
+                    gate.abort(fs_err.to_string());
+                }
+                return Ok(msg.error_ext(&fs_err));
+            }
+        };
+
+        let len = token.len as usize;
+        if let Some(expected_crc) = header.chunk_crc32c {
+            let actual_crc = crc32c::crc32c(&pulled_lease.as_slice()[..len]);
+            if actual_crc != expected_crc {
+                let crc_err = FsError::common(format!(
+                    "RDMA write chunk CRC32C mismatch at seq {}: expected 0x{:08x}, got 0x{:08x}",
+                    token.seq_id, expected_crc, actual_crc
+                ));
+                drop(pulled_lease);
+                plane
+                    .progress_ring()
+                    .mark_aborted((block_id, token.session_nonce, req_id));
+                self.abort_rdma_write_session(req_id, "rdma crc32c mismatch", &crc_err)
+                    .await;
+                gate.abort(crc_err.to_string());
+                return Ok(msg.error_ext(&crc_err));
+            }
+        }
+
+        let turn_guard = match gate.acquire_turn(token.seq_id).await {
+            Ok(g) => g,
+            Err(e) => return Ok(msg.error_ext(&e)),
+        };
+
+        let bytes = match pulled_lease.into_bytes(len) {
+            Ok(b) => b,
+            Err(e) => {
+                let fs_err = FsError::common(format!("mr_pool into_bytes failed: {e}"));
+                plane
+                    .progress_ring()
+                    .mark_aborted((block_id, token.session_nonce, req_id));
+                self.abort_rdma_write_session(req_id, "mr_pool into_bytes failed", &fs_err)
+                    .await;
+                drop(turn_guard);
+                return Ok(msg.error_ext(&fs_err));
+            }
+        };
+
+        let handler_arc = Arc::clone(&self.handler);
+        let offset = header.offset;
+        let flush = header.flush;
+        let slice = DataSlice::Bytes(bytes);
+        let write_outcome = self
+            .rt
+            .spawn_blocking(move || {
+                let mut guard = handler_arc.lock();
+                match guard.as_mut() {
+                    Some((session_req_id, BlockHandler::Writer(w)))
+                        if *session_req_id == req_id =>
+                    {
+                        w.session.write_rdma_chunk(req_id, offset, flush, &slice)
+                    }
+                    Some((session_req_id, BlockHandler::Writer(_))) => err_box!(
+                        "Session req_id mismatch, expected {}, actual {}",
+                        *session_req_id,
+                        req_id
+                    ),
+                    Some(_) => err_box!("Invalid handler type for RDMA WriteBlock"),
+                    None => err_box!("The request is not initialized"),
+                }
+            })
+            .await;
+
+        match write_outcome {
+            Ok(Ok(durable_pos)) => {
+                turn_guard.complete();
+                plane.progress_ring().advance_durable(
+                    (block_id, token.session_nonce, req_id),
+                    durable_pos,
+                    token.seq_id as i32,
+                );
+                Ok(msg.success())
+            }
+            Ok(Err(e)) => {
+                drop(turn_guard);
+                plane
+                    .progress_ring()
+                    .mark_aborted((block_id, token.session_nonce, req_id));
+                Ok(msg.error_ext(&e))
+            }
+            Err(join_err) => {
+                drop(turn_guard);
+                plane
+                    .progress_ring()
+                    .mark_aborted((block_id, token.session_nonce, req_id));
+                let join_fs_err =
+                    FsError::common(format!("rdma blocking write join error: {join_err}"));
+                self.abort_rdma_write_session(
+                    req_id,
+                    "rdma blocking write join error",
+                    &join_fs_err,
+                )
+                .await;
+                Ok(msg.error_ext(&join_fs_err))
+            }
+        }
+    }
+
+    async fn abort_rdma_write_session(&self, req_id: i64, reason: &'static str, err: &FsError) {
+        let handler_arc = Arc::clone(&self.handler);
+        let err_copy = FsError::common(err.to_string());
+        let _ = self
+            .rt
+            .spawn_blocking(move || {
+                let mut guard = handler_arc.lock();
+                if let Some((session_req_id, BlockHandler::Writer(w))) = guard.as_mut() {
+                    if *session_req_id == req_id {
+                        w.session.abort_rdma_write(req_id, reason, &err_copy);
+                    }
+                }
+            })
+            .await;
+    }
+
+    async fn async_handle_rdma_read(&self, msg: Message) -> FsResult<Message> {
+        if !msg.data.is_empty() {
+            return Ok(msg.error_ext(&FsError::invalid_argument(
+                "RDMA ReadBlock running frame must carry empty TCP data payload",
+            )));
+        }
+        let header: DataHeaderProto = match msg.parse_header() {
+            Ok(h) => h,
+            Err(e) => return Ok(msg.error_ext(&FsError::from(e))),
+        };
+        let Some(token) = header.rdma_token else {
+            return Ok(msg.error_ext(&FsError::invalid_argument(
+                "missing rdma_token in async ReadBlock frame",
+            )));
+        };
+        let Some(plane) = self.rdma_plane.as_ref().map(Arc::clone) else {
+            return Ok(msg.error_ext(&FsError::common("RDMA plane not available on worker")));
+        };
+        let conn = {
+            let guard = self.rdma_conn.lock();
+            match guard.as_ref() {
+                Some(c) => Arc::clone(c),
+                None => {
+                    return Ok(msg.error_ext(&FsError::common(
+                        "RDMA connection has not completed RdmaBootstrap",
+                    )));
+                }
+            }
+        };
+        let (endpoint, remote_rkey) = match conn.resolve_token(&token) {
+            Ok(pair) => pair,
+            Err(e) => return Ok(msg.error_ext(&e)),
+        };
+
+        let req_id = msg.req_id();
+        {
+            let mut guard = self.handler.lock();
+            let check_res: FsResult<()> = match guard.as_mut() {
+                Some((session_req_id, BlockHandler::Reader(r))) if *session_req_id == req_id => {
+                    r.bind_rdma_nonce(req_id, token.session_nonce)
+                }
+                Some((session_req_id, BlockHandler::Reader(_))) => err_box!(
+                    "Session req_id mismatch, expected {}, actual {}",
+                    *session_req_id,
+                    req_id
+                ),
+                Some(_) => err_box!("Invalid handler type for RDMA ReadBlock"),
+                None => err_box!("The request is not initialized"),
+            };
+            if let Err(e) = check_res {
+                return Ok(msg.error_ext(&e));
+            }
+        }
+
+        let mut lease = match plane.mr_pool().acquire().await {
+            Ok(l) => l,
+            Err(e) => {
+                return Ok(msg.error_ext(&FsError::common(format!(
+                    "worker mr_pool acquire failed: {e}"
+                ))));
+            }
+        };
+
+        let handler_arc = Arc::clone(&self.handler);
+        let offset = header.offset;
+        let max_len = token.len as i32;
+        let read_outcome = self
+            .rt
+            .spawn_blocking(move || {
+                let mut guard = handler_arc.lock();
+                match guard.as_mut() {
+                    Some((session_req_id, BlockHandler::Reader(r)))
+                        if *session_req_id == req_id =>
+                    {
+                        r.session.read_rdma_chunk(req_id, offset, max_len)
+                    }
+                    Some((session_req_id, BlockHandler::Reader(_))) => err_box!(
+                        "Session req_id mismatch, expected {}, actual {}",
+                        *session_req_id,
+                        req_id
+                    ),
+                    Some(_) => err_box!("Invalid handler type for RDMA ReadBlock"),
+                    None => err_box!("The request is not initialized"),
+                }
+            })
+            .await;
+
+        let (slice, is_last) = match read_outcome {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Ok(msg.error_ext(&e)),
+            Err(join_err) => {
+                return Ok(msg.error_ext(&FsError::common(format!(
+                    "rdma blocking read join error: {join_err}"
+                ))));
+            }
+        };
+
+        let actual_len = slice.len();
+        if actual_len == 0 {
+            let reply_header = DataHeaderProto {
+                offset,
+                flush: false,
+                is_last: true,
+                rdma_token: Some(token),
+                rdma_actual_len: Some(0),
+                chunk_crc32c: None,
+            };
+            return Ok(Builder::success(&msg).proto_header(reply_header).build());
+        }
+        if actual_len > token.len as usize {
+            return Ok(msg.error_ext(&FsError::common(format!(
+                "read length {} exceeded client token capacity {}",
+                actual_len, token.len
+            ))));
+        }
+
+        let payload_bytes = slice.as_slice();
+        lease.as_mut_slice()[..actual_len].copy_from_slice(payload_bytes);
+        let crc = crc32c::crc32c(&lease.as_slice()[..actual_len]);
+
+        let (_frozen_bytes, remote_handle) = match lease.into_bytes_with_handle(actual_len) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(msg.error_ext(&FsError::common(format!("mr_pool freeze failed: {e}"))));
+            }
+        };
+        let post_res = unsafe {
+            remote_handle
+                .post_write(
+                    endpoint,
+                    token.addr,
+                    remote_rkey,
+                    actual_len as u32,
+                    Some(token.seq_id),
+                )
+                .await
+        };
+        if let Err(e) = post_res {
+            return Ok(msg.error_ext(&FsError::io(std::io::Error::other(format!(
+                "rdma post_write failed: {e}"
+            )))));
+        }
+
+        let reply_header = DataHeaderProto {
+            offset,
+            flush: false,
+            is_last,
+            rdma_token: Some(token),
+            rdma_actual_len: Some(actual_len as u32),
+            chunk_crc32c: Some(crc),
+        };
+        Ok(Builder::success(&msg).proto_header(reply_header).build())
+    }
+
     pub fn task_submit(&self, msg: &Message) -> FsResult<Message> {
         let req: SubmitTaskRequest = msg.parse_header()?;
         let task_kind =
@@ -551,8 +984,12 @@ mod tests {
         DataHeaderProto, ExtendedBlockProto, FileTypeProto, FileWriteData, FilesBatchWriteRequest,
         QueryTransferTaskRequest, StorageTypeProto,
     };
-    use curvine_proto::{QueryWriteProgressRequest, RdmaBootstrapRequest};
+    use curvine_proto::{
+        QueryWriteProgressRequest, QueryWriteProgressResponse, RdmaBootstrapRequest,
+        RdmaBootstrapResponse,
+    };
     use curvine_rpc::message::{Builder, RequestStatus};
+    use curvine_runtime::runtime::RpcRuntime;
 
     #[test]
     fn unsupported_submit_task_kinds_are_rejected_for_redispatch() {
@@ -1222,11 +1659,11 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_rdma_control_rpcs_preserve_session_and_peer_state() -> FsResult<()> {
+    fn disabled_rdma_control_rpcs_preserve_session_and_peer_state() -> FsResult<()> {
         let worker = worker_handler("rdma-control-isolated")?;
 
-        // An unsupported RdmaBootstrap without component_info must fail
-        // without locking ConnectionPeer into Legacy.
+        // An RdmaBootstrap without component_info when RDMA is disabled resolves
+        // ConnectionPeer as Legacy and replies accepted=false without failing RPC.
         let bootstrap = build_msg(
             RpcCode::RdmaBootstrap,
             RequestStatus::Rpc,
@@ -1238,17 +1675,33 @@ mod tests {
                 component_info: None,
             },
         );
-        let err = send(&worker, &bootstrap).unwrap_err();
-        assert!(err.to_string().contains("not supported"));
-        assert_eq!(
-            *worker.connection_peer.lock(),
-            ConnectionPeer::Unknown,
-            "failed RdmaBootstrap must not freeze connection_peer as Legacy"
-        );
+        let resp_msg = worker.handle(&bootstrap)?;
+        resp_msg.check_error_ext::<FsError>()?;
+        let boot_resp: RdmaBootstrapResponse = resp_msg.parse_header()?;
+        assert!(!boot_resp.accepted);
+        assert_eq!(*worker.connection_peer.lock(), ConnectionPeer::Legacy);
 
-        // Subsequent TCP Open on the same connection resolves component_info
-        // and keeps an active write session across an unsupported QueryWriteProgress.
+        // Subsequent Open on a connection with enforce+component_info still enforces compatibility.
+        let mut enforced = worker_handler("rdma-control-enforce")?;
+        enforced.compatibility_policy = Arc::new(CompatibilityPolicy {
+            mode: CompatibilityMode::Enforce,
+            min_client_version: Some(version("99.0.0")),
+            ..default_policy()
+        });
         let block = ExtendedBlock::new(74, 0, StorageType::Disk, FileType::File);
+        let boot_with_info = build_msg(
+            RpcCode::RdmaBootstrap,
+            RequestStatus::Rpc,
+            RdmaBootstrapRequest {
+                client_name: "client-1".to_string(),
+                backend: "tcp-rma".to_string(),
+                client_boot_epoch: 1,
+                client_rails: vec![],
+                component_info: Some(sample_component_info()),
+            },
+        );
+        assert!(enforced.handle(&boot_with_info).is_err());
+
         let open = build_msg(
             RpcCode::WriteBlock,
             RequestStatus::Open,
@@ -1264,10 +1717,6 @@ mod tests {
             },
         );
         send(&worker, &open)?;
-        assert_eq!(
-            *worker.connection_peer.lock(),
-            ConnectionPeer::Known(sample_component_info())
-        );
         assert!(has_handler(&worker));
 
         let query = Builder::new()
@@ -1281,8 +1730,13 @@ mod tests {
                 req_id: 1,
             })
             .build();
-        let qerr = send(&worker, &query).unwrap_err();
-        assert!(qerr.to_string().contains("not supported"));
+        let qreply = worker.handle(&query)?;
+        qreply.check_error_ext::<FsError>()?;
+        let qresp: QueryWriteProgressResponse = qreply.parse_header()?;
+        assert!(!qresp.found);
+        assert_eq!(qresp.durable_pos, 0);
+        assert_eq!(qresp.last_seq_id, -1);
+        assert!(!qresp.aborted);
         assert!(
             has_handler(&worker),
             "QueryWriteProgress with different req_id must not drop active write session"
@@ -1293,6 +1747,566 @@ mod tests {
             &write_frame_with_req(&block, RequestStatus::Complete, open.req_id(), 2),
         )?;
         assert!(!has_handler(&worker));
+        Ok(())
+    }
+
+    #[test]
+    fn rdma_data_plane_write_read_and_progress_reconcile_end_to_end() -> FsResult<()> {
+        use crate::worker::rdma::RdmaWorkerPlane;
+        use curvine_proto::{RdmaRailEndpointProto, RdmaRemoteTokenProto};
+        use curvine_rdma::{
+            BackendKind, EndpointSide, MrPool, MrPoolConfig, RdmaBackend, TcpRmaBackend,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let conf = ClusterConf {
+            format_worker: true,
+            worker: WorkerConf {
+                dir_reserved: "0".to_string(),
+                data_dir: vec!["[MEM:64MB]../testing/worker-handler-rdma-e2e".to_string()],
+                ..WorkerConf::default()
+            },
+            ..ClusterConf::default()
+        };
+        let _worker = Worker::with_conf(conf.clone())?;
+        let rt = Arc::new(AsyncRuntime::new("worker-rdma-e2e", 2, 2));
+        let service = WorkerService::with_conf(&conf, rt.clone(), "test-session".to_string())
+            .map_err(FsError::from)?;
+
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let worker_backend = Arc::new(TcpRmaBackend::new("w-e2e", lo, lo, 1));
+        let mut mr_cfg = MrPoolConfig::new(4 * 1024 * 1024, 1024 * 1024);
+        mr_cfg.hugepage = false;
+        let worker_pool = Arc::new(MrPool::new(worker_backend.as_ref(), mr_cfg.clone()).unwrap());
+        let plane = RdmaWorkerPlane::from_components(
+            BackendKind::TcpRma,
+            worker_backend,
+            worker_pool,
+            1024 * 1024,
+            4,
+            false,
+        )
+        .map_err(FsError::from)?;
+
+        let mut handler = service.get_message_handler(None);
+        handler
+            .store
+            .set_rdma_mr_pool_bytes(plane.mr_pool_total_bytes());
+        handler.rdma_plane = Some(Arc::clone(&plane));
+        let handler = Arc::new(handler);
+
+        // Client side backend & pool.
+        let client_backend = Arc::new(TcpRmaBackend::new("c-e2e", lo, lo, 1));
+        let client_pool = Arc::new(MrPool::new(client_backend.as_ref(), mr_cfg).unwrap());
+        let client_pending = client_backend
+            .prepare_endpoint(0, EndpointSide::Initiator)
+            .unwrap();
+        let c_rail = client_backend.rails()[0].clone();
+
+        let boot_msg = build_msg(
+            RpcCode::RdmaBootstrap,
+            RequestStatus::Rpc,
+            RdmaBootstrapRequest {
+                client_name: "client-rdma".to_string(),
+                backend: "tcp-rma".to_string(),
+                client_boot_epoch: 100,
+                client_rails: vec![RdmaRailEndpointProto {
+                    rail_index: Some(0),
+                    device_name: Some(c_rail.device_name),
+                    link_layer: Some(1),
+                    numa_node: c_rail.numa_node,
+                    subnet_prefix: Some(c_rail.gid.to_vec()),
+                    handshake_blob: Some(client_pending.local_handshake().to_vec()),
+                }],
+                component_info: Some(sample_component_info()),
+            },
+        );
+        assert!(handler.is_sync(&boot_msg));
+        let boot_reply = handler.handle(&boot_msg)?;
+        boot_reply.check_error_ext::<FsError>()?;
+        let boot_resp: RdmaBootstrapResponse = boot_reply.parse_header()?;
+        assert!(boot_resp.accepted);
+        let client_ep = rt
+            .block_on(
+                client_pending
+                    .activate(boot_resp.worker_rails[0].handshake_blob.as_deref().unwrap()),
+            )
+            .unwrap();
+
+        let block_len = 8192 + 1234i64;
+        let block = ExtendedBlock::new(88, 0, StorageType::Mem, FileType::File);
+        let write_req_id = 500i64;
+        let session_nonce = 0xfeed_face_cafe_beefu64;
+
+        let open_w = Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(RequestStatus::Open)
+            .req_id(write_req_id)
+            .seq_id(0)
+            .proto_header(BlockWriteRequest {
+                block: ProtoUtils::extend_block_to_pb(block.clone()),
+                off: 0,
+                block_size: 1024 * 1024,
+                short_circuit: false,
+                client_name: "client-rdma".to_string(),
+                chunk_size: 1024 * 1024,
+                pipeline_stream: Vec::new(),
+                component_info: Some(sample_component_info()),
+            })
+            .build();
+        assert!(handler.is_sync(&open_w));
+        send(&handler, &open_w)?;
+
+        // Prepare two client slices: slice 0 (8192B), slice 1 (1234B) and submit seq 1 out of order!
+        let payload0: Vec<u8> = (0..8192usize).map(|i| (i % 251) as u8).collect();
+        let payload1: Vec<u8> = (0..1234usize).map(|i| ((i * 3) % 251) as u8).collect();
+
+        let mut lease0 = rt.block_on(client_pool.acquire()).unwrap();
+        lease0.as_mut_slice()[..8192].copy_from_slice(&payload0);
+        let (_b0, h0) = lease0.into_bytes_with_handle(8192).unwrap();
+        let op0 = h0.begin_remote(Arc::clone(&client_ep)).unwrap();
+        let tok0 = unsafe { op0.remote_token_for_read(session_nonce, 0).unwrap() };
+
+        let mut lease1 = rt.block_on(client_pool.acquire()).unwrap();
+        lease1.as_mut_slice()[..1234].copy_from_slice(&payload1);
+        let (_b1, h1) = lease1.into_bytes_with_handle(1234).unwrap();
+        let op1 = h1.begin_remote(Arc::clone(&client_ep)).unwrap();
+        let tok1 = unsafe { op1.remote_token_for_read(session_nonce, 1).unwrap() };
+
+        let make_write_msg = |seq: i32, off: i64, tok: curvine_rdma::RemoteToken, crc: u32| {
+            Builder::new()
+                .code(RpcCode::WriteBlock)
+                .request(RequestStatus::Running)
+                .req_id(write_req_id)
+                .seq_id(seq)
+                .proto_header(DataHeaderProto {
+                    offset: off,
+                    flush: true,
+                    is_last: false,
+                    rdma_token: Some(RdmaRemoteTokenProto {
+                        addr: tok.addr,
+                        len: tok.len,
+                        session_nonce: tok.session_nonce,
+                        seq_id: tok.seq_id,
+                        rail_rkeys: tok
+                            .rail_rkeys
+                            .iter()
+                            .map(|r| curvine_proto::RdmaRailRkeyProto {
+                                rail_index: r.rail_index,
+                                rkey: r.rkey,
+                            })
+                            .collect(),
+                        preferred_rail: tok.preferred_rail,
+                    }),
+                    rdma_actual_len: None,
+                    chunk_crc32c: Some(crc),
+                })
+                .build()
+        };
+
+        let m1 = make_write_msg(1, 8192, tok1, crc32c::crc32c(&payload1));
+        let m0 = make_write_msg(0, 0, tok0, crc32c::crc32c(&payload0));
+        assert!(!handler.is_sync(&m0));
+        assert!(!handler.is_sync(&m1));
+
+        rt.block_on(async {
+            let h_a = Arc::clone(&handler);
+            let t1 = tokio::spawn(async move { h_a.async_handle(m1).await });
+            tokio::task::yield_now().await;
+            let r0 = handler.async_handle(m0).await.unwrap();
+            r0.check_error_ext::<FsError>().unwrap();
+            let r1 = t1.await.unwrap().unwrap();
+            r1.check_error_ext::<FsError>().unwrap();
+        });
+        op0.finish();
+        op1.finish();
+
+        // QueryWriteProgress reflects durable position & sequence id.
+        let qp_msg = Builder::new()
+            .code(RpcCode::QueryWriteProgress)
+            .request(RequestStatus::Rpc)
+            .req_id(write_req_id)
+            .seq_id(2)
+            .proto_header(QueryWriteProgressRequest {
+                block_id: block.id,
+                session_nonce,
+                req_id: write_req_id,
+            })
+            .build();
+        assert!(handler.is_sync(&qp_msg));
+        let qp_reply = handler.handle(&qp_msg)?;
+        qp_reply.check_error_ext::<FsError>()?;
+        let qp: QueryWriteProgressResponse = qp_reply.parse_header()?;
+        assert!(qp.found);
+        assert_eq!(qp.durable_pos, block_len);
+        assert_eq!(qp.last_seq_id, 1);
+        assert!(!qp.aborted);
+
+        // Commit written block.
+        let mut commit_block = block.clone();
+        commit_block.len = block_len;
+        let commit_w = Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(RequestStatus::Complete)
+            .req_id(write_req_id)
+            .seq_id(3)
+            .proto_header(BlockWriteRequest {
+                block: ProtoUtils::extend_block_to_pb(commit_block),
+                off: 0,
+                block_size: 1024 * 1024,
+                short_circuit: false,
+                client_name: "client-rdma".to_string(),
+                chunk_size: 1024 * 1024,
+                pipeline_stream: Vec::new(),
+                component_info: None,
+            })
+            .build();
+        send(&handler, &commit_w)?;
+
+        // Read back via RDMA push-write (`RDMA_WRITE` + `0B SEND_WITH_IMM`) with short tail!
+        let read_req_id = 600i64;
+        let open_r = Builder::new()
+            .code(RpcCode::ReadBlock)
+            .request(RequestStatus::Open)
+            .req_id(read_req_id)
+            .seq_id(0)
+            .proto_header(BlockReadRequest {
+                id: block.id,
+                off: 0,
+                len: block_len,
+                chunk_size: 1024 * 1024,
+                short_circuit: false,
+                enable_read_ahead: false,
+                read_ahead_len: 0,
+                drop_cache_len: 0,
+                component_info: None,
+            })
+            .build();
+        send(&handler, &open_r)?;
+
+        client_ep.post_recv_imm(2).unwrap();
+        let recv_lease = rt.block_on(client_pool.acquire()).unwrap();
+        let remote_write_lease = recv_lease
+            .expose_for_remote_write(Arc::clone(&client_ep), 1024 * 1024, session_nonce, 7)
+            .unwrap();
+        let rtok = unsafe { remote_write_lease.token() }.clone();
+        let read_run = Builder::new()
+            .code(RpcCode::ReadBlock)
+            .request(RequestStatus::Running)
+            .req_id(read_req_id)
+            .seq_id(7)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: false,
+                is_last: false,
+                rdma_token: Some(RdmaRemoteTokenProto {
+                    addr: rtok.addr,
+                    len: rtok.len,
+                    session_nonce: rtok.session_nonce,
+                    seq_id: rtok.seq_id,
+                    rail_rkeys: rtok
+                        .rail_rkeys
+                        .iter()
+                        .map(|r| curvine_proto::RdmaRailRkeyProto {
+                            rail_index: r.rail_index,
+                            rkey: r.rkey,
+                        })
+                        .collect(),
+                    preferred_rail: rtok.preferred_rail,
+                }),
+                rdma_actual_len: None,
+                chunk_crc32c: None,
+            })
+            .build();
+        assert!(!handler.is_sync(&read_run));
+
+        let read_reply = rt.block_on(handler.async_handle(read_run))?;
+        read_reply.check_error_ext::<FsError>()?;
+        let reply_hdr: DataHeaderProto = read_reply.parse_header()?;
+        assert_eq!(reply_hdr.rdma_actual_len, Some(block_len as u32));
+        assert!(reply_hdr.is_last);
+
+        let imm = rt.block_on(client_ep.recv_imm()).unwrap();
+        assert_eq!(imm.seq_id, 7);
+        let received_bytes = unsafe { remote_write_lease.assume_remote_write_finished() }
+            .into_bytes(block_len as usize)
+            .unwrap();
+        assert_eq!(&received_bytes[..8192], payload0.as_slice());
+        assert_eq!(&received_bytes[8192..], payload1.as_slice());
+        assert_eq!(
+            reply_hdr.chunk_crc32c,
+            Some(crc32c::crc32c(&received_bytes))
+        );
+
+        // Mismatched session_nonce within the same ReadBlock session must be rejected.
+        let bad_nonce_lease = rt.block_on(client_pool.acquire()).unwrap();
+        let bad_nonce_remote = bad_nonce_lease
+            .expose_for_remote_write(Arc::clone(&client_ep), 4096, session_nonce ^ 1, 9)
+            .unwrap();
+        let bad_rtok = unsafe { bad_nonce_remote.token() }.clone();
+        let bad_read_run = Builder::new()
+            .code(RpcCode::ReadBlock)
+            .request(RequestStatus::Running)
+            .req_id(read_req_id)
+            .seq_id(9)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: false,
+                is_last: false,
+                rdma_token: Some(RdmaRemoteTokenProto {
+                    addr: bad_rtok.addr,
+                    len: bad_rtok.len,
+                    session_nonce: bad_rtok.session_nonce,
+                    seq_id: bad_rtok.seq_id,
+                    rail_rkeys: bad_rtok
+                        .rail_rkeys
+                        .iter()
+                        .map(|r| curvine_proto::RdmaRailRkeyProto {
+                            rail_index: r.rail_index,
+                            rkey: r.rkey,
+                        })
+                        .collect(),
+                    preferred_rail: bad_rtok.preferred_rail,
+                }),
+                rdma_actual_len: None,
+                chunk_crc32c: None,
+            })
+            .build();
+        let bad_read_err = rt
+            .block_on(handler.async_handle(bad_read_run))?
+            .check_error_ext::<FsError>()
+            .unwrap_err();
+        assert!(bad_read_err.to_string().contains("session_nonce mismatch"));
+        // Server rejected before any RDMA_WRITE DMA; disarm remote lease without draining `client_ep`.
+        let untouched = unsafe { bad_nonce_remote.assume_remote_write_finished() };
+        drop(untouched);
+
+        let close_r = Builder::new()
+            .code(RpcCode::ReadBlock)
+            .request(RequestStatus::Complete)
+            .req_id(read_req_id)
+            .seq_id(8)
+            .build();
+        send(&handler, &close_r)?;
+        drop((_b0, _b1, received_bytes));
+
+        // Also test failing write_rdma_chunk + Cancel progress preservation:
+        let fail_block = ExtendedBlock::new(89, 0, StorageType::Mem, FileType::File);
+        let fail_req_id = 700i64;
+        let fail_nonce = 0x1234_5678_9abc_def0u64;
+        let open_f = Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(RequestStatus::Open)
+            .req_id(fail_req_id)
+            .seq_id(0)
+            .proto_header(BlockWriteRequest {
+                block: ProtoUtils::extend_block_to_pb(fail_block.clone()),
+                off: 0,
+                block_size: 8192,
+                short_circuit: false,
+                client_name: "client-rdma".to_string(),
+                chunk_size: 8192,
+                pipeline_stream: Vec::new(),
+                component_info: None,
+            })
+            .build();
+        send(&handler, &open_f)?;
+        let mut fl0 = rt.block_on(client_pool.acquire()).unwrap();
+        fl0.as_mut_slice()[..4096].fill(0xAB);
+        let (_fb0, fh0) = fl0.into_bytes_with_handle(4096).unwrap();
+        let fop0 = fh0.begin_remote(Arc::clone(&client_ep)).unwrap();
+        let ftok0 = unsafe { fop0.remote_token_for_read(fail_nonce, 0).unwrap() };
+        let fm0 = Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(fail_req_id)
+            .seq_id(0)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: false,
+                is_last: false,
+                rdma_token: Some(RdmaRemoteTokenProto {
+                    addr: ftok0.addr,
+                    len: ftok0.len,
+                    session_nonce: ftok0.session_nonce,
+                    seq_id: ftok0.seq_id,
+                    rail_rkeys: ftok0
+                        .rail_rkeys
+                        .iter()
+                        .map(|r| curvine_proto::RdmaRailRkeyProto {
+                            rail_index: r.rail_index,
+                            rkey: r.rkey,
+                        })
+                        .collect(),
+                    preferred_rail: ftok0.preferred_rail,
+                }),
+                rdma_actual_len: None,
+                chunk_crc32c: None,
+            })
+            .build();
+        rt.block_on(handler.async_handle(fm0))?
+            .check_error_ext::<FsError>()?;
+        fop0.finish();
+        drop(_fb0);
+
+        // Cancel must record aborted=true in ProgressRing even though session closes.
+        let cancel_f = Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(RequestStatus::Cancel)
+            .req_id(fail_req_id)
+            .seq_id(1)
+            .proto_header(BlockWriteRequest {
+                block: ProtoUtils::extend_block_to_pb(fail_block.clone()),
+                off: 0,
+                block_size: 8192,
+                short_circuit: false,
+                client_name: "client-rdma".to_string(),
+                chunk_size: 8192,
+                pipeline_stream: Vec::new(),
+                component_info: None,
+            })
+            .build();
+        send(&handler, &cancel_f)?;
+        let qf_msg = Builder::new()
+            .code(RpcCode::QueryWriteProgress)
+            .request(RequestStatus::Rpc)
+            .req_id(fail_req_id)
+            .seq_id(2)
+            .proto_header(QueryWriteProgressRequest {
+                block_id: fail_block.id,
+                session_nonce: fail_nonce,
+                req_id: fail_req_id,
+            })
+            .build();
+        let qf_reply = handler.handle(&qf_msg)?;
+        let qf: QueryWriteProgressResponse = qf_reply.parse_header()?;
+        assert!(qf.found);
+        assert!(qf.aborted);
+        assert_eq!(qf.durable_pos, 4096);
+
+        // Storage write failure inside write_rdma_chunk must also abort session so Complete fails.
+        let oob_block = ExtendedBlock::new(90, 0, StorageType::Mem, FileType::File);
+        let oob_req_id = 701i64;
+        let oob_nonce = 0x5566_7788u64;
+        let open_oob = Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(RequestStatus::Open)
+            .req_id(oob_req_id)
+            .seq_id(0)
+            .proto_header(BlockWriteRequest {
+                block: ProtoUtils::extend_block_to_pb(oob_block.clone()),
+                off: 0,
+                block_size: 4096,
+                short_circuit: false,
+                client_name: "client-rdma".to_string(),
+                chunk_size: 4096,
+                pipeline_stream: Vec::new(),
+                component_info: None,
+            })
+            .build();
+        send(&handler, &open_oob)?;
+        let mut ol0 = rt.block_on(client_pool.acquire()).unwrap();
+        ol0.as_mut_slice()[..4096].fill(0xCD);
+        let (_ob0, oh0) = ol0.into_bytes_with_handle(4096).unwrap();
+        let oop0 = oh0.begin_remote(Arc::clone(&client_ep)).unwrap();
+        let otok0 = unsafe { oop0.remote_token_for_read(oob_nonce, 0).unwrap() };
+        let bad_off_msg = Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(oob_req_id)
+            .seq_id(0)
+            .proto_header(DataHeaderProto {
+                offset: 8192,
+                flush: false,
+                is_last: false,
+                rdma_token: Some(RdmaRemoteTokenProto {
+                    addr: otok0.addr,
+                    len: otok0.len,
+                    session_nonce: otok0.session_nonce,
+                    seq_id: otok0.seq_id,
+                    rail_rkeys: otok0
+                        .rail_rkeys
+                        .iter()
+                        .map(|r| curvine_proto::RdmaRailRkeyProto {
+                            rail_index: r.rail_index,
+                            rkey: r.rkey,
+                        })
+                        .collect(),
+                    preferred_rail: otok0.preferred_rail,
+                }),
+                rdma_actual_len: None,
+                chunk_crc32c: None,
+            })
+            .build();
+        assert!(rt
+            .block_on(handler.async_handle(bad_off_msg))?
+            .check_error_ext::<FsError>()
+            .is_err());
+        oop0.finish();
+        drop(_ob0);
+        let oob_q = Builder::new()
+            .code(RpcCode::QueryWriteProgress)
+            .request(RequestStatus::Rpc)
+            .req_id(oob_req_id)
+            .seq_id(1)
+            .proto_header(QueryWriteProgressRequest {
+                block_id: oob_block.id,
+                session_nonce: oob_nonce,
+                req_id: oob_req_id,
+            })
+            .build();
+        let oob_q_resp: QueryWriteProgressResponse = handler.handle(&oob_q)?.parse_header()?;
+        assert!(oob_q_resp.found && oob_q_resp.aborted);
+        let commit_oob = Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(RequestStatus::Complete)
+            .req_id(oob_req_id)
+            .seq_id(2)
+            .proto_header(BlockWriteRequest {
+                block: ProtoUtils::extend_block_to_pb(ExtendedBlock {
+                    len: 0,
+                    ..oob_block.clone()
+                }),
+                off: 0,
+                block_size: 4096,
+                short_circuit: false,
+                client_name: "client-rdma".to_string(),
+                chunk_size: 4096,
+                pipeline_stream: Vec::new(),
+                component_info: None,
+            })
+            .build();
+        assert!(send(&handler, &commit_oob).is_err());
+        let _ = send(
+            &handler,
+            &Builder::new()
+                .code(RpcCode::WriteBlock)
+                .request(RequestStatus::Cancel)
+                .req_id(oob_req_id)
+                .seq_id(3)
+                .proto_header(BlockWriteRequest {
+                    block: ProtoUtils::extend_block_to_pb(ExtendedBlock {
+                        len: 0,
+                        ..oob_block
+                    }),
+                    off: 0,
+                    block_size: 4096,
+                    short_circuit: false,
+                    client_name: "client-rdma".to_string(),
+                    chunk_size: 4096,
+                    pipeline_stream: Vec::new(),
+                    component_info: None,
+                })
+                .build(),
+        );
+
+        rt.block_on(async {
+            client_ep.trigger_drain_and_close();
+            client_ep.wait_drained().await;
+            if let Some(c) = handler.rdma_conn.lock().take() {
+                c.close_all();
+            }
+        });
         Ok(())
     }
 }

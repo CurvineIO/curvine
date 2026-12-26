@@ -14,12 +14,14 @@
 
 use crate::worker::block::BlockStore;
 use crate::worker::handler::WriteContext;
+use crate::worker::rdma::{ProgressRing, RdmaWriteSeqGate};
 use crate::worker::session::{BlockWriteSession, WriteChunkCmd, WriteOpenResult};
 use crate::worker::storage::BlockWriteContext;
 use curvine_core_error::{err_box, CommonResult};
-use curvine_error::FsResult;
+use curvine_error::{FsError, FsResult};
 use curvine_proto::{BlockWriteResponse, DataHeaderProto};
 use curvine_rpc::message::{Builder, Message, RequestStatus};
+use std::sync::Arc;
 
 impl From<WriteOpenResult> for BlockWriteResponse {
     fn from(opened: WriteOpenResult) -> Self {
@@ -36,6 +38,7 @@ impl From<WriteOpenResult> for BlockWriteResponse {
 
 pub struct WriteHandler {
     pub(crate) session: BlockWriteSession,
+    pub(crate) rdma_gate: Option<(u64, Arc<RdmaWriteSeqGate>)>,
 }
 
 impl WriteHandler {
@@ -47,7 +50,48 @@ impl WriteHandler {
     }
 
     pub(crate) fn from_session(session: BlockWriteSession) -> Self {
-        Self { session }
+        Self {
+            session,
+            rdma_gate: None,
+        }
+    }
+
+    pub(crate) fn rdma_progress_key(
+        &self,
+        req_id: i64,
+    ) -> Option<(i64, u64, i64, Arc<RdmaWriteSeqGate>)> {
+        let (nonce, gate) = self.rdma_gate.as_ref()?;
+        let block_id = self.session.block_id_for_req(req_id)?;
+        Some((block_id, *nonce, req_id, Arc::clone(gate)))
+    }
+
+    pub(crate) fn prepare_rdma_write(
+        &mut self,
+        req_id: i64,
+        session_nonce: u64,
+        progress_ring: &ProgressRing,
+    ) -> FsResult<(i64, Arc<RdmaWriteSeqGate>)> {
+        let (block_id, pos) = self.session.block_id_and_pos(req_id)?;
+        match &self.rdma_gate {
+            Some((bound_nonce, gate)) if *bound_nonce == session_nonce => {
+                if gate.is_aborted() {
+                    return err_box!("rdma write sequence aborted for req_id {}", req_id);
+                }
+                Ok((block_id, Arc::clone(gate)))
+            }
+            Some((bound_nonce, _)) => err_box!(
+                "rdma session_nonce mismatch on req_id {}: expected {}, actual {}",
+                req_id,
+                bound_nonce,
+                session_nonce
+            ),
+            None => {
+                let gate = Arc::new(RdmaWriteSeqGate::default());
+                self.rdma_gate = Some((session_nonce, Arc::clone(&gate)));
+                progress_ring.record_open((block_id, session_nonce, req_id), pos);
+                Ok((block_id, gate))
+            }
+        }
     }
 
     pub fn resize(file: &mut BlockWriteContext, ctx: &WriteContext) -> FsResult<()> {
@@ -82,6 +126,18 @@ impl WriteHandler {
     }
 
     pub fn complete(&mut self, msg: &Message, commit: bool) -> FsResult<Message> {
+        if commit
+            && !self.session.is_commit
+            && self.session.pending_abort.is_none()
+            && self
+                .rdma_gate
+                .as_ref()
+                .is_some_and(|(_, gate)| gate.is_aborted())
+        {
+            let err = FsError::common("rdma write sequence aborted before complete");
+            self.session
+                .abort_rdma_write(msg.req_id(), "rdma write sequence aborted", &err);
+        }
         self.session
             .complete(commit, !msg.data.is_empty(), || WriteContext::from_req(msg))?;
         Ok(msg.success())

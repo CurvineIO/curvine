@@ -14,6 +14,7 @@
 
 use crate::worker::block::{BlockActor, BlockActorConfig, BlockStore};
 use crate::worker::handler::{ConnectionPeer, WorkerHandler, WorkerRouterHandler};
+use crate::worker::rdma::RdmaWorkerPlane;
 use crate::worker::replication::worker_replication_handler::WorkerReplicationHandler;
 use crate::worker::replication::worker_replication_manager::WorkerReplicationManager;
 use crate::worker::task::TaskManager;
@@ -57,6 +58,7 @@ pub struct WorkerService {
     /// shared by every per-connection `WorkerHandler` through an `Arc`, so
     /// handlers share the policy without deep-copying it per connection.
     compatibility_policy: Arc<CompatibilityPolicy>,
+    rdma_plane: Option<Arc<RdmaWorkerPlane>>,
 }
 
 impl WorkerService {
@@ -86,7 +88,6 @@ impl WorkerService {
     fn preflight_conf(conf: &ClusterConf) -> CommonResult<()> {
         conf.worker.validate_follower_reports()?;
         conf.worker.rdma.validate()?;
-        conf.worker.rdma.ensure_tcp_fallback_allowed()?;
         conf.client.rdma.validate()?;
         conf.client.rdma.ensure_tcp_fallback_allowed()?;
         Ok(())
@@ -98,9 +99,14 @@ impl WorkerService {
         worker_session_id: String,
     ) -> CommonResult<Self> {
         Self::preflight_conf(conf)?;
+        let rdma_plane =
+            RdmaWorkerPlane::from_worker_conf(&conf.worker.rdma, &conf.worker.hostname)?;
         let fault_http = FaultHttpControl::from_env(&conf.fault_injection)
             .map_err(|error| CommonError::from(error.to_string()))?;
         let store: BlockStore = BlockStore::new(&conf.cluster_id, conf)?;
+        if let Some(plane) = &rdma_plane {
+            store.set_rdma_mr_pool_bytes(plane.mr_pool_total_bytes());
+        }
         let report_blocks = Arc::new(DashMap::new());
 
         // Data-plane runtime. Load / export tasks do blocking block I/O
@@ -130,6 +136,7 @@ impl WorkerService {
             report_blocks,
             fault_http,
             compatibility_policy: Arc::new(conf.worker.compatibility.to_policy()),
+            rdma_plane,
         };
         Ok(ws)
     }
@@ -156,13 +163,15 @@ impl HandlerService for WorkerService {
             .unwrap_or_default();
         WorkerHandler {
             store: self.store.clone(),
-            handler: FastMutex::new(None),
+            handler: Arc::new(FastMutex::new(None)),
             connection_peer: FastMutex::new(ConnectionPeer::Unknown),
             task_manager: self.task_manager.clone(),
             rt: self.rt.clone(),
             replication_handler: WorkerReplicationHandler::new(&self.replication_manager),
             compatibility_policy: self.compatibility_policy.clone(),
             client_addr,
+            rdma_plane: self.rdma_plane.clone(),
+            rdma_conn: Arc::new(FastMutex::new(None)),
         }
     }
 }
@@ -478,12 +487,13 @@ mod transfer_runtime_tests {
     }
 
     #[test]
-    fn worker_rejects_rdma_enabled_with_fail_fallback_until_transport_is_wired() {
+    fn worker_rejects_unavailable_rdma_with_fail_fallback_before_formatting_storage() {
         let mut conf = ClusterConf::default();
         conf.worker.rdma.enabled = true;
+        conf.worker.rdma.backend = "libfabric".to_string();
         conf.worker.rdma.fallback = "fail".to_string();
         let err = match Worker::with_conf(conf) {
-            Ok(_) => panic!("expected Worker::with_conf to reject worker.rdma.fallback=fail"),
+            Ok(_) => panic!("expected Worker::with_conf to reject unavailable rdma fallback=fail"),
             Err(err) => err,
         };
         assert!(err.to_string().contains("worker.rdma"));
@@ -539,6 +549,7 @@ mod transfer_runtime_tests {
         };
         worker_only_fail.worker.data_dir = vec![dir.to_string_lossy().into_owned()];
         worker_only_fail.worker.rdma.enabled = true;
+        worker_only_fail.worker.rdma.backend = "libfabric".to_string();
         worker_only_fail.worker.rdma.fallback = "fail".to_string();
         let rt = rpc_runtime(&worker_only_fail);
         let err = match WorkerService::with_conf(&worker_only_fail, rt, "sess-2".to_string()) {

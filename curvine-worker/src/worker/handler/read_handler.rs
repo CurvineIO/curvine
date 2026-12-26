@@ -21,7 +21,8 @@ use curvine_proto::{BlockReadResponse, DataHeaderProto};
 use curvine_rpc::message::{Builder, Message, RequestStatus};
 
 pub struct ReadHandler {
-    session: BlockReadSession,
+    pub(crate) session: BlockReadSession,
+    pub(crate) rdma_nonce: Option<u64>,
 }
 
 impl ReadHandler {
@@ -30,10 +31,29 @@ impl ReadHandler {
     pub fn new(store: BlockStore) -> CommonResult<Self> {
         Ok(Self {
             session: BlockReadSession::new(store)?,
+            rdma_nonce: None,
         })
     }
 
+    pub(crate) fn bind_rdma_nonce(&mut self, req_id: i64, session_nonce: u64) -> FsResult<()> {
+        self.session.check_open_req_id(req_id)?;
+        match self.rdma_nonce {
+            Some(bound) if bound == session_nonce => Ok(()),
+            Some(bound) => err_box!(
+                "rdma read session_nonce mismatch on req_id {}: expected {}, actual {}",
+                req_id,
+                bound,
+                session_nonce
+            ),
+            None => {
+                self.rdma_nonce = Some(session_nonce);
+                Ok(())
+            }
+        }
+    }
+
     pub fn open(&mut self, msg: &Message) -> FsResult<Message> {
+        self.rdma_nonce = None;
         let opened = self.session.open(ReadContext::from_req(msg)?)?;
         let response = BlockReadResponse {
             id: opened.id,

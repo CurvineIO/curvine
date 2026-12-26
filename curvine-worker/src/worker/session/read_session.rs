@@ -197,6 +197,66 @@ impl BlockReadSession {
         Ok(())
     }
 
+    pub fn check_open_req_id(&self, req_id: i64) -> FsResult<()> {
+        let Some(context) = self.context.as_ref() else {
+            return err_box!("The request is not initialized");
+        };
+        Self::check_context(context, req_id)
+    }
+
+    /// Reads up to `max_len` bytes from `offset` for an RDMA push-read request
+    /// (with zero-copy sendfile disabled so payload can be placed in an RDMA MR slice).
+    pub fn read_rdma_chunk(
+        &mut self,
+        req_id: i64,
+        offset: i64,
+        max_len: i32,
+    ) -> FsResult<(DataSlice, bool)> {
+        let file = try_option_mut!(self.file);
+        let context = try_option_mut!(self.context);
+        Self::check_context(context, req_id)?;
+        if max_len <= 0 {
+            return err_box!("Invalid RDMA read length {}", max_len);
+        }
+
+        if offset != file.block_pos() {
+            file.seek_to(offset)?;
+        }
+
+        let read_len = context.chunk_size.min(max_len);
+        let spend = TimeSpent::new();
+        if let Some(local) = file.as_local_mut() {
+            self.last_task = local.read_ahead(&self.os_cache, self.last_task.take());
+        }
+
+        let region = match file.read_region(false, read_len) {
+            Ok(region) => region,
+            Err(e) => {
+                Self::record_read_error(self.metrics, context.dir_id, &e);
+                if file.checksum_mismatch() {
+                    self.store.report_corrupt(context.block_id, file.path());
+                }
+                return Err(e.into());
+            }
+        };
+
+        let used = spend.used_us();
+        if used >= self.io_slow_us {
+            warn!(
+                "Slow read data from disk cost: {}us (threshold={}us), path: {} ",
+                used,
+                self.io_slow_us,
+                file.path()
+            );
+        }
+        self.metrics.read_bytes.inc_by(region.len() as i64);
+        self.metrics.read_time_us.inc_by(used as i64);
+        self.metrics.read_count.inc();
+
+        let is_last = region.is_empty() || file.block_pos() >= context.len;
+        Ok((region, is_last))
+    }
+
     /// Resolve the optional seek only after checking for an open remote file.
     pub fn read_chunk(
         &mut self,

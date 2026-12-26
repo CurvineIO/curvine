@@ -38,7 +38,10 @@ curvine-model = { workspace = true }
 curvine-runtime = { workspace = true }
 curvine-error = { workspace = true, features = ["axum-response"] }
 curvine-metrics = { workspace = true }
+curvine-rdma = { workspace = true }
+curvine-rdma-verbs = { workspace = true }
 curvine-client-core = { workspace = true }
+crc32c = { workspace = true }
 curvine-data-transfer = { workspace = true, features = ["opendal-s3"] }
 async-trait = { workspace = true }
 prost = { workspace = true }
