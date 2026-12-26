@@ -20,6 +20,7 @@ pub mod completion;
 pub mod contract;
 pub mod error;
 pub mod handshake;
+pub mod mr_pool;
 pub mod tcp_rma;
 pub mod types;
 
@@ -32,6 +33,10 @@ pub use error::{RdmaError, RdmaResult};
 pub use handshake::{
     TcpRmaHandshake, VerbsHandshakeBlob, DEFAULT_MIN_RNR_TIMER, IBV_MTU_4096, VERBS_BLOB_VERSION,
     VERBS_HANDSHAKE_LEN,
+};
+pub use mr_pool::{
+    MrLease, MrPool, MrPoolConfig, MrPoolStats, MrRemoteHandle, MrRemoteLease, MrRemoteOp,
+    MrSliceOwner, DEFAULT_SLAB_BYTES, MAX_SLICE_BYTES, MR_SLAB_ALIGN,
 };
 pub use tcp_rma::{TcpRmaBackend, TcpRmaFaultHook};
 pub use types::{

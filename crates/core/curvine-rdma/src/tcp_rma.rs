@@ -1243,7 +1243,10 @@ impl TcpRmaEndpoint {
     }
 }
 
-impl RdmaEndpoint for TcpRmaEndpoint {
+// SAFETY: `TcpRmaEndpoint` resolves `post_read`/`post_write` `Ok(())` only after payload
+// memory copies finish, and resolves `poll_drained_waiter` `Poll::Ready(())` only after the
+// connection driver task has closed the socket and ceased touching any registered buffers.
+unsafe impl RdmaEndpoint for TcpRmaEndpoint {
     fn id(&self) -> u64 {
         self.inner.id
     }
@@ -1268,7 +1271,7 @@ impl RdmaEndpoint for TcpRmaEndpoint {
         &self.inner.local_handshake
     }
 
-    fn post_write(&self, req: RdmaWriteReq) -> CompletionFuture {
+    unsafe fn post_write(&self, req: RdmaWriteReq) -> CompletionFuture {
         if (req.len as usize) > MAX_TCP_RMA_WRITE_PAYLOAD {
             return CompletionFuture::ready(Err(RdmaError::InvalidToken(format!(
                 "write length {} exceeds tcp-rma frame limit {}",
@@ -1334,7 +1337,7 @@ impl RdmaEndpoint for TcpRmaEndpoint {
         CompletionFuture::pending(self.inner.waiters.clone(), wr_id, Some(trigger))
     }
 
-    fn post_read(&self, req: RdmaReadReq) -> CompletionFuture {
+    unsafe fn post_read(&self, req: RdmaReadReq) -> CompletionFuture {
         if (req.len as usize) > MAX_TCP_RMA_READ_PAYLOAD {
             return CompletionFuture::ready(Err(RdmaError::InvalidToken(format!(
                 "read length {} exceeds tcp-rma frame limit {}",

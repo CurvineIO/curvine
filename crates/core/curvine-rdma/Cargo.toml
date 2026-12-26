@@ -8,7 +8,9 @@ homepage.workspace = true
 description = "Transport-agnostic RDMA traits, completion primitives, TCP RMA simulator, and contract suite for Curvine."
 
 [dependencies]
+bytes = { workspace = true }
 crc32c = { workspace = true }
+libc = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

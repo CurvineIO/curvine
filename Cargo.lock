@@ -2721,7 +2721,9 @@ dependencies = [
 name = "curvine-rdma"
 version = "0.6.1-alpha"
 dependencies = [
+ "bytes",
  "crc32c",
+ "libc",
  "parking_lot",
  "thiserror 1.0.69",
  "tokio",

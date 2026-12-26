@@ -139,7 +139,24 @@ impl Drop for DrainFuture<'_> {
 ///
 /// Data-plane submission (`post_write`, `post_read`, `post_recv_imm`) is synchronous and
 /// non-blocking without `#[async_trait]`.
-pub trait RdmaEndpoint: AsDynEndpoint + Send + Sync {
+///
+/// # Safety
+/// Implementations uphold hardware DMA lifetime invariants required by `MrPool`:
+/// - `post_read` / `post_write` completions must not resolve `Ok(())` until all NIC or
+///   simulated memory reads and writes targeting both local and remote registered buffers for
+///   that request have ceased (and been flushed to destination visibility before resolving).
+/// - `post_read` / `post_write` failures where `err.is_pre_submission_quiescent()` guarantees zero
+///   local or remote DMA/simulated memory access was started or remains active when resolved.
+/// - `poll_drained_waiter` must not resolve `Poll::Ready(())` after `trigger_drain_and_close()`
+///   until every in-flight or aborted local DMA/simulated memory access executed by or through
+///   this endpoint (including outbound reads/writes on local buffers and inbound peer RMA
+///   operations targeting local buffers received before close) has stopped accessing MR memory.
+///   Remote peer buffers remain protected independently by peer-side ownership and peer endpoint
+///   drain.
+/// - Backends must enforce remote `rkey`/bounds validation (via NIC PD/rkey validation or
+///   transport registry bounds checks) and reject out-of-bounds or mismatched-key targets without
+///   reading or writing destination host memory.
+pub unsafe trait RdmaEndpoint: AsDynEndpoint + Send + Sync {
     fn id(&self) -> u64;
     fn endpoint_idx(&self) -> u32;
     fn rail_index(&self) -> u32;
@@ -147,11 +164,37 @@ pub trait RdmaEndpoint: AsDynEndpoint + Send + Sync {
     fn is_alive(&self) -> bool;
     fn local_handshake(&self) -> &[u8];
 
-    /// Submits a one-sided RDMA WRITE (chained with `0B SEND_WITH_IMM` when `imm_data` is set).
-    fn post_write(&self, req: RdmaWriteReq) -> CompletionFuture;
+    /// Submits a raw one-sided RDMA WRITE (chained with `0B SEND_WITH_IMM` when `imm_data` is set).
+    ///
+    /// # Safety
+    /// Caller must guarantee:
+    /// - `[req.local_addr .. req.local_addr + req.len)` remains valid, initialized for source
+    ///   reads, free of conflicting CPU/DMA aliases, and bound to active local checkout ownership
+    ///   until the returned `CompletionFuture` resolves (cleanly or with an error satisfying
+    ///   `err.is_pre_submission_quiescent()`) or **this** endpoint completes drain.
+    /// - Either `(req.remote_addr .. req.remote_addr + req.len, req.remote_rkey)` refers to a
+    ///   valid peer-registered MR slice free of conflicting aliases and kept bound to independent
+    ///   peer-side checkout ownership until the `CompletionFuture` resolves cleanly (or returns
+    ///   `err.is_pre_submission_quiescent()`) or the **peer** endpoint completes drain; OR (for
+    ///   explicit invalid-token/out-of-bounds negative tests) the target range must not alias any
+    ///   valid slice lacking peer access authorization, relying on backend remote validation.
+    unsafe fn post_write(&self, req: RdmaWriteReq) -> CompletionFuture;
 
-    /// Submits a one-sided RDMA READ.
-    fn post_read(&self, req: RdmaReadReq) -> CompletionFuture;
+    /// Submits a raw one-sided RDMA READ.
+    ///
+    /// # Safety
+    /// Caller must guarantee:
+    /// - `[req.local_addr .. req.local_addr + req.len)` remains valid, free of conflicting CPU/DMA
+    ///   aliases, and bound to active local checkout ownership until the returned `CompletionFuture`
+    ///   resolves (cleanly or with `err.is_pre_submission_quiescent()`) or **this** endpoint
+    ///   completes drain.
+    /// - Either `(req.remote_addr .. req.remote_addr + req.len, req.remote_rkey)` refers to an
+    ///   initialized peer-registered MR slice free of conflicting aliases and kept bound to
+    ///   independent peer-side checkout ownership until the `CompletionFuture` resolves cleanly (or
+    ///   returns `err.is_pre_submission_quiescent()`) or the **peer** endpoint completes drain; OR
+    ///   (for explicit invalid-token/out-of-bounds negative tests) the target range must not alias
+    ///   any valid slice lacking peer read authorization, relying on backend remote validation.
+    unsafe fn post_read(&self, req: RdmaReadReq) -> CompletionFuture;
 
     /// Pre-posts `count` receive slots/WQEs for incoming `0B SEND_WITH_IMM` completions.
     fn post_recv_imm(&self, count: usize) -> RdmaResult<()>;

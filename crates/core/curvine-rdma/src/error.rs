@@ -71,6 +71,22 @@ impl RdmaError {
         matches!(self, Self::QpFatal(_) | Self::Cancelled | Self::Io(_))
     }
 
+    /// Returns `true` when the error represents a definite pre-submission rejection with zero
+    /// outstanding local or remote DMA activity touching MR buffers.
+    ///
+    /// Note that [`Self::InvalidToken`] is intentionally excluded because remote bounds/key
+    /// rejection (for example `STATUS_INVALID_TOKEN` on `TcpRmaBackend`) can occur after local
+    /// payload reads or wire transmission have started.
+    pub fn is_pre_submission_quiescent(&self) -> bool {
+        matches!(
+            self,
+            Self::PoolExhausted
+                | Self::NoDevice(_)
+                | Self::MemlockInsufficient(_)
+                | Self::HandshakeRejected(_)
+        )
+    }
+
     /// Returns `true` if the error indicates the endpoint/QP must be quarantined and retired.
     pub fn is_qp_fatal(&self) -> bool {
         matches!(self, Self::QpFatal(_) | Self::Cancelled | Self::Io(_))

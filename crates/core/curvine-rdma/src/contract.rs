@@ -223,9 +223,12 @@ pub fn run_codec_and_token_contracts() -> RdmaResult<()> {
     // Error fallback vs mid-transfer progress reconciliation contract.
     assert!(RdmaError::NoDevice("none".into()).is_pre_transfer_fallback_eligible());
     assert!(!RdmaError::NoDevice("none".into()).requires_progress_reconciliation());
+    assert!(RdmaError::PoolExhausted.is_pre_submission_quiescent());
+    assert!(!RdmaError::InvalidToken("remote reject".into()).is_pre_submission_quiescent());
     let qp_fatal = RdmaError::QpFatal("rnr".into());
     assert!(!qp_fatal.is_pre_transfer_fallback_eligible());
     assert!(qp_fatal.requires_progress_reconciliation());
+    assert!(!qp_fatal.is_pre_submission_quiescent());
 
     // `wr_id` bitfield contract `[63..48] gen | [47..24] ep | [23..0] slot`.
     let wr_id = pack_wr_id(0xbeef, 0x12_3456, 0xab_cdef)?;
@@ -443,14 +446,16 @@ pub async fn run_backend_contract_suite(
     // Verify immediate fence visibility on Client *before* waiting on sender `post_write` completion.
     let short_tail_len = 4429u32;
     guard.buffers[c_buf_idx].fill_range(short_tail_len as usize..8192, 0xCC);
-    let sender_write = guard.endpoints[s_ep_idx].post_write(RdmaWriteReq {
-        local_addr: guard.mrs[s_mr_idx].addr(),
-        local_lkey: guard.mrs[s_mr_idx].lkey(),
-        remote_addr: guard.mrs[c_mr_idx].addr(),
-        remote_rkey: guard.mrs[c_mr_idx].rkey(),
-        len: short_tail_len,
-        imm_data: Some(42),
-    });
+    let sender_write = unsafe {
+        guard.endpoints[s_ep_idx].post_write(RdmaWriteReq {
+            local_addr: guard.mrs[s_mr_idx].addr(),
+            local_lkey: guard.mrs[s_mr_idx].lkey(),
+            remote_addr: guard.mrs[c_mr_idx].addr(),
+            remote_rkey: guard.mrs[c_mr_idx].rkey(),
+            len: short_tail_len,
+            imm_data: Some(42),
+        })
+    };
 
     let imm = await_bounded("recv_imm", guard.endpoints[c_ep_idx].recv_imm()).await??;
     assert_eq!(imm.seq_id, 42);
@@ -471,16 +476,15 @@ pub async fn run_backend_contract_suite(
         guard.buffers[c_buf_idx].write_byte(pos, ((idx * 7 + 3) % 251) as u8);
     }
     guard.buffers[s_buf_idx].fill_range(8192 + read_tail_len..16384, 0xDD);
-    await_bounded(
-        "short_tail post_read",
+    await_bounded("short_tail post_read", unsafe {
         guard.endpoints[s_ep_idx].post_read(RdmaReadReq {
             local_addr: guard.mrs[s_mr_idx].addr() + 8192,
             local_lkey: guard.mrs[s_mr_idx].lkey(),
             remote_addr: guard.mrs[c_mr_idx].addr() + 8192,
             remote_rkey: guard.mrs[c_mr_idx].rkey(),
             len: read_tail_len as u32,
-        }),
-    )
+        })
+    })
     .await??;
     assert_eq!(
         guard.buffers[s_buf_idx].read_range(8192..8192 + read_tail_len),
@@ -494,20 +498,34 @@ pub async fn run_backend_contract_suite(
     // 2. Out-of-bounds remote DMA rejection must execute remotely on the responder without
     // touching destination memory. Simulators may return `InvalidToken` (keeping the QP open)
     // while hardware Verbs endpoints may raise fatal `QpFatal` (`IBV_WC_REM_ACCESS_ERR`).
+    // Run on a dedicated pair and drain it afterward so subsequent mutations on `c_buf_idx`
+    // uphold the local-quiescence contract even when `InvalidToken` is returned.
+    let (oob_c, oob_s) = await_bounded(
+        "connect_pair(oob-write)",
+        connect_pair(client_backend, server_backend, rail_index),
+    )
+    .await??;
+    let oob_c_i = guard.push_ep(oob_c);
+    let oob_s_i = guard.push_ep(oob_s);
+
     guard.buffers[c_buf_idx].fill_range(0..8192, 0xAA);
     let server_tail = guard.buffers[s_buf_idx].len() - 4096;
     let s_buf_len = guard.buffers[s_buf_idx].len();
     guard.buffers[s_buf_idx].fill_range(server_tail..s_buf_len, 0x55);
     let err = tokio::time::timeout(
         Duration::from_secs(2),
-        guard.endpoints[c_ep_idx].post_write(RdmaWriteReq {
-            local_addr: guard.mrs[c_mr_idx].addr(),
-            local_lkey: guard.mrs[c_mr_idx].lkey(),
-            remote_addr: guard.mrs[s_mr_idx].addr() + (guard.mrs[s_mr_idx].len() as u64 - 4096),
-            remote_rkey: guard.mrs[s_mr_idx].rkey(),
-            len: 8192,
-            imm_data: None,
-        }),
+        // SAFETY: `c_mr` is owned and live; destination overflows `s_mr` into unmapped tail
+        // with `s_mr`'s rkey specifically to verify backend remote bounds enforcement.
+        unsafe {
+            guard.endpoints[oob_c_i].post_write(RdmaWriteReq {
+                local_addr: guard.mrs[c_mr_idx].addr(),
+                local_lkey: guard.mrs[c_mr_idx].lkey(),
+                remote_addr: guard.mrs[s_mr_idx].addr() + (guard.mrs[s_mr_idx].len() as u64 - 4096),
+                remote_rkey: guard.mrs[s_mr_idx].rkey(),
+                len: 8192,
+                imm_data: None,
+            })
+        },
     )
     .await
     .map_err(|_| RdmaError::Cancelled)?
@@ -516,15 +534,28 @@ pub async fn run_backend_contract_suite(
         err,
         RdmaError::InvalidToken(_) | RdmaError::QpFatal(_)
     ));
+    assert!(!err.is_pre_submission_quiescent());
     if matches!(err, RdmaError::QpFatal(_)) {
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            guard.endpoints[c_ep_idx].wait_drained(),
+        await_bounded(
+            "oob_c_i wait_drained on QpFatal",
+            guard.endpoints[oob_c_i].wait_drained(),
         )
-        .await
-        .map_err(|_| RdmaError::Cancelled)?;
-        assert!(!guard.endpoints[c_ep_idx].is_alive());
+        .await?;
+        assert!(!guard.endpoints[oob_c_i].is_alive());
+    } else {
+        guard.endpoints[oob_c_i].trigger_drain_and_close();
+        await_bounded(
+            "oob_c_i wait_drained",
+            guard.endpoints[oob_c_i].wait_drained(),
+        )
+        .await?;
     }
+    guard.endpoints[oob_s_i].trigger_drain_and_close();
+    await_bounded(
+        "oob_s_i wait_drained",
+        guard.endpoints[oob_s_i].wait_drained(),
+    )
+    .await?;
     assert!(guard.buffers[s_buf_idx]
         .read_range(server_tail..s_buf_len)
         .iter()
@@ -589,27 +620,33 @@ pub async fn run_backend_contract_suite(
 
     let (ra, rb, rc) = await_bounded("fanout post_read", async {
         tokio::join!(
-            guard.endpoints[srv_a_i].post_read(RdmaReadReq {
-                local_addr: guard.mrs[mr_a_i].addr(),
-                local_lkey: guard.mrs[mr_a_i].lkey(),
-                remote_addr: guard.mrs[c_mr_idx].addr(),
-                remote_rkey: guard.mrs[c_mr_idx].rkey(),
-                len: 4096,
-            }),
-            guard.endpoints[srv_b_i].post_read(RdmaReadReq {
-                local_addr: guard.mrs[mr_b_i].addr(),
-                local_lkey: guard.mrs[mr_b_i].lkey(),
-                remote_addr: guard.mrs[c_mr_idx].addr(),
-                remote_rkey: guard.mrs[c_mr_idx].rkey(),
-                len: 4096,
-            }),
-            guard.endpoints[srv_c_i].post_read(RdmaReadReq {
-                local_addr: guard.mrs[mr_c_i].addr(),
-                local_lkey: guard.mrs[mr_c_i].lkey(),
-                remote_addr: guard.mrs[c_mr_idx].addr(),
-                remote_rkey: guard.mrs[c_mr_idx].rkey(),
-                len: 4096,
-            }),
+            unsafe {
+                guard.endpoints[srv_a_i].post_read(RdmaReadReq {
+                    local_addr: guard.mrs[mr_a_i].addr(),
+                    local_lkey: guard.mrs[mr_a_i].lkey(),
+                    remote_addr: guard.mrs[c_mr_idx].addr(),
+                    remote_rkey: guard.mrs[c_mr_idx].rkey(),
+                    len: 4096,
+                })
+            },
+            unsafe {
+                guard.endpoints[srv_b_i].post_read(RdmaReadReq {
+                    local_addr: guard.mrs[mr_b_i].addr(),
+                    local_lkey: guard.mrs[mr_b_i].lkey(),
+                    remote_addr: guard.mrs[c_mr_idx].addr(),
+                    remote_rkey: guard.mrs[c_mr_idx].rkey(),
+                    len: 4096,
+                })
+            },
+            unsafe {
+                guard.endpoints[srv_c_i].post_read(RdmaReadReq {
+                    local_addr: guard.mrs[mr_c_i].addr(),
+                    local_lkey: guard.mrs[mr_c_i].lkey(),
+                    remote_addr: guard.mrs[c_mr_idx].addr(),
+                    remote_rkey: guard.mrs[c_mr_idx].rkey(),
+                    len: 4096,
+                })
+            },
         )
     })
     .await?;
@@ -643,8 +680,7 @@ pub async fn run_backend_contract_suite(
     .await??;
     let rnr_c_i = guard.push_ep(rnr_client);
     let rnr_s_i = guard.push_ep(rnr_server);
-    let rnr_err = tokio::time::timeout(
-        Duration::from_secs(2),
+    let rnr_err = tokio::time::timeout(Duration::from_secs(2), unsafe {
         guard.endpoints[rnr_s_i].post_write(RdmaWriteReq {
             local_addr: guard.mrs[s_mr_idx].addr(),
             local_lkey: guard.mrs[s_mr_idx].lkey(),
@@ -652,8 +688,8 @@ pub async fn run_backend_contract_suite(
             remote_rkey: guard.mrs[c_mr_idx].rkey(),
             len: 4096,
             imm_data: Some(99),
-        }),
-    )
+        })
+    })
     .await
     .map_err(|_| RdmaError::Cancelled)?
     .unwrap_err();
@@ -687,8 +723,7 @@ pub async fn run_backend_contract_suite(
     guard.endpoints[d_c_i].trigger_drain_and_close();
     await_bounded("d_c_i wait_drained", guard.endpoints[d_c_i].wait_drained()).await?;
     assert!(!guard.endpoints[d_c_i].is_alive());
-    let post_drain = await_bounded(
-        "post_write after drain",
+    let post_drain = await_bounded("post_write after drain", unsafe {
         guard.endpoints[d_c_i].post_write(RdmaWriteReq {
             local_addr: guard.mrs[c_mr_idx].addr(),
             local_lkey: guard.mrs[c_mr_idx].lkey(),
@@ -696,8 +731,8 @@ pub async fn run_backend_contract_suite(
             remote_rkey: guard.mrs[s_mr_idx].rkey(),
             len: 4096,
             imm_data: None,
-        }),
-    )
+        })
+    })
     .await?;
     assert!(post_drain.is_err());
     guard.endpoints[d_s_i].trigger_drain_and_close();
@@ -716,7 +751,7 @@ pub async fn run_backend_contract_suite(
     let canc_s_i = guard.push_ep(canc_server);
     let cancel_len = guard.mrs[c_mr_idx].len().min(guard.mrs[s_mr_idx].len()) as u32;
     let futs: Vec<_> = (0..4)
-        .map(|_| {
+        .map(|_| unsafe {
             guard.endpoints[canc_c_i].post_write(RdmaWriteReq {
                 local_addr: guard.mrs[c_mr_idx].addr(),
                 local_lkey: guard.mrs[c_mr_idx].lkey(),
@@ -796,14 +831,16 @@ mod tests {
 
         // Delay outbound socket write so the completion future is still Armed when dropped.
         client.fault_hook().set_send_delay_ms(200);
-        let fut = client_ep.post_write(RdmaWriteReq {
-            local_addr: c_mr.addr(),
-            local_lkey: c_mr.lkey(),
-            remote_addr: s_mr.addr(),
-            remote_rkey: s_mr.rkey(),
-            len: 4096,
-            imm_data: None,
-        });
+        let fut = unsafe {
+            client_ep.post_write(RdmaWriteReq {
+                local_addr: c_mr.addr(),
+                local_lkey: c_mr.lkey(),
+                remote_addr: s_mr.addr(),
+                remote_rkey: s_mr.rkey(),
+                len: 4096,
+                imm_data: None,
+            })
+        };
         tokio::task::yield_now().await;
         drop(fut);
 
@@ -836,8 +873,8 @@ mod tests {
         };
 
         client.fault_hook().inject_next_write_fatal();
-        let err = client_ep
-            .post_write(RdmaWriteReq {
+        let err = unsafe {
+            client_ep.post_write(RdmaWriteReq {
                 local_addr: c_mr.addr(),
                 local_lkey: c_mr.lkey(),
                 remote_addr: s_mr.addr(),
@@ -845,8 +882,9 @@ mod tests {
                 len: 4096,
                 imm_data: None,
             })
-            .await
-            .unwrap_err();
+        }
+        .await
+        .unwrap_err();
         assert!(matches!(err, RdmaError::QpFatal(_)));
         client_ep.wait_drained().await;
         assert!(!client_ep.is_alive());
@@ -924,8 +962,8 @@ mod tests {
         let receiver = tokio::spawn(async move { waiter_ep.recv_imm().await });
         tokio::task::yield_now().await;
 
-        server_ep
-            .post_write(RdmaWriteReq {
+        unsafe {
+            server_ep.post_write(RdmaWriteReq {
                 local_addr: s_mr.addr(),
                 local_lkey: s_mr.lkey(),
                 remote_addr: c_mr.addr(),
@@ -933,8 +971,9 @@ mod tests {
                 len: 4096,
                 imm_data: Some(7),
             })
-            .await
-            .unwrap();
+        }
+        .await
+        .unwrap();
 
         let ev = tokio::time::timeout(Duration::from_secs(2), receiver)
             .await
@@ -975,8 +1014,8 @@ mod tests {
         };
 
         // Cross-rail local MR use on rail-1 endpoint must fail with InvalidToken.
-        let err = ep1
-            .post_write(RdmaWriteReq {
+        let err = unsafe {
+            ep1.post_write(RdmaWriteReq {
                 local_addr: c_mr_rail0.addr(),
                 local_lkey: c_mr_rail0.lkey(),
                 remote_addr: s_mr_rail1.addr(),
@@ -984,8 +1023,9 @@ mod tests {
                 len: 4096,
                 imm_data: None,
             })
-            .await
-            .unwrap_err();
+        }
+        .await
+        .unwrap_err();
         assert!(matches!(err, RdmaError::InvalidToken(_)));
         assert!(ep1.is_alive());
 
@@ -996,8 +1036,8 @@ mod tests {
         };
 
         // Oversized transfer fails locally without killing endpoint, even with valid rail-1 MRs.
-        let oversized = ep1
-            .post_write(RdmaWriteReq {
+        let oversized = unsafe {
+            ep1.post_write(RdmaWriteReq {
                 local_addr: c_mr_rail1.addr(),
                 local_lkey: c_mr_rail1.lkey(),
                 remote_addr: s_mr_rail1.addr(),
@@ -1005,8 +1045,9 @@ mod tests {
                 len: (MAX_TCP_RMA_WRITE_PAYLOAD + 1) as u32,
                 imm_data: None,
             })
-            .await
-            .unwrap_err();
+        }
+        .await
+        .unwrap_err();
         assert!(matches!(oversized, RdmaError::InvalidToken(_)));
         assert!(oversized.to_string().contains("frame limit"));
         assert!(ep1.is_alive());
@@ -1052,22 +1093,26 @@ mod tests {
 
         let mut futs = Vec::new();
         for _ in 0..BATCH {
-            futs.push(ep_a.post_write(RdmaWriteReq {
-                local_addr: mr_src_a.addr(),
-                local_lkey: mr_src_a.lkey(),
-                remote_addr: mr_dst_b.addr(),
-                remote_rkey: mr_dst_b.rkey(),
-                len: CHUNK as u32,
-                imm_data: None,
-            }));
-            futs.push(ep_b.post_write(RdmaWriteReq {
-                local_addr: mr_src_b.addr(),
-                local_lkey: mr_src_b.lkey(),
-                remote_addr: mr_dst_a.addr(),
-                remote_rkey: mr_dst_a.rkey(),
-                len: CHUNK as u32,
-                imm_data: None,
-            }));
+            futs.push(unsafe {
+                ep_a.post_write(RdmaWriteReq {
+                    local_addr: mr_src_a.addr(),
+                    local_lkey: mr_src_a.lkey(),
+                    remote_addr: mr_dst_b.addr(),
+                    remote_rkey: mr_dst_b.rkey(),
+                    len: CHUNK as u32,
+                    imm_data: None,
+                })
+            });
+            futs.push(unsafe {
+                ep_b.post_write(RdmaWriteReq {
+                    local_addr: mr_src_b.addr(),
+                    local_lkey: mr_src_b.lkey(),
+                    remote_addr: mr_dst_a.addr(),
+                    remote_rkey: mr_dst_a.rkey(),
+                    len: CHUNK as u32,
+                    imm_data: None,
+                })
+            });
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             for fut in futs {
@@ -1259,14 +1304,16 @@ mod tests {
         let mut futs = Vec::new();
         for (ep, src, dst) in [(&ep_a, &mrs[0], &mrs[3]), (&ep_b, &mrs[2], &mrs[1])] {
             for len in [16u32, 131_072u32] {
-                futs.push(ep.post_write(RdmaWriteReq {
-                    local_addr: src.addr(),
-                    local_lkey: src.lkey(),
-                    remote_addr: dst.addr(),
-                    remote_rkey: dst.rkey(),
-                    len,
-                    imm_data: Some(1),
-                }));
+                futs.push(unsafe {
+                    ep.post_write(RdmaWriteReq {
+                        local_addr: src.addr(),
+                        local_lkey: src.lkey(),
+                        remote_addr: dst.addr(),
+                        remote_rkey: dst.rkey(),
+                        len,
+                        imm_data: Some(1),
+                    })
+                });
             }
         }
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1655,14 +1702,16 @@ mod tests {
         assert!(std::pin::Pin::new(&mut f_a).poll(&mut cx_a).is_pending());
         assert!(std::pin::Pin::new(&mut f_b).poll(&mut cx_b).is_pending());
 
-        ep_s.post_write(RdmaWriteReq {
-            local_addr: s_mr.addr(),
-            local_lkey: s_mr.lkey(),
-            remote_addr: c_mr.addr(),
-            remote_rkey: c_mr.rkey(),
-            len: 4096,
-            imm_data: Some(77),
-        })
+        unsafe {
+            ep_s.post_write(RdmaWriteReq {
+                local_addr: s_mr.addr(),
+                local_lkey: s_mr.lkey(),
+                remote_addr: c_mr.addr(),
+                remote_rkey: c_mr.rkey(),
+                len: 4096,
+                imm_data: Some(77),
+            })
+        }
         .await
         .unwrap();
 
@@ -1756,14 +1805,16 @@ mod tests {
         assert!(std::pin::Pin::new(&mut fut_b).poll(&mut cx_b).is_pending());
 
         for round in 0..10u32 {
-            ep_s.post_write(RdmaWriteReq {
-                local_addr: s_mr.addr(),
-                local_lkey: s_mr.lkey(),
-                remote_addr: c_mr.addr(),
-                remote_rkey: c_mr.rkey(),
-                len: 4096,
-                imm_data: Some(round),
-            })
+            unsafe {
+                ep_s.post_write(RdmaWriteReq {
+                    local_addr: s_mr.addr(),
+                    local_lkey: s_mr.lkey(),
+                    remote_addr: c_mr.addr(),
+                    remote_rkey: c_mr.rkey(),
+                    len: 4096,
+                    imm_data: Some(round),
+                })
+            }
             .await
             .unwrap();
             // Poll whichever task was woken and immediately rearm it on a fresh `recv_imm()`.
@@ -1811,38 +1862,46 @@ mod tests {
 
         let mut futs = Vec::with_capacity(OPS * 4);
         for _ in 0..OPS {
-            futs.push(ep_a.post_read(RdmaReadReq {
-                local_addr: mr_a.addr(),
-                local_lkey: mr_a.lkey(),
-                remote_addr: mr_b.addr(),
-                remote_rkey: mr_b.rkey(),
-                len: SZ as u32,
-            }));
-            futs.push(ep_b.post_read(RdmaReadReq {
-                local_addr: mr_b.addr(),
-                local_lkey: mr_b.lkey(),
-                remote_addr: mr_a.addr(),
-                remote_rkey: mr_a.rkey(),
-                len: SZ as u32,
-            }));
+            futs.push(unsafe {
+                ep_a.post_read(RdmaReadReq {
+                    local_addr: mr_a.addr(),
+                    local_lkey: mr_a.lkey(),
+                    remote_addr: mr_b.addr(),
+                    remote_rkey: mr_b.rkey(),
+                    len: SZ as u32,
+                })
+            });
+            futs.push(unsafe {
+                ep_b.post_read(RdmaReadReq {
+                    local_addr: mr_b.addr(),
+                    local_lkey: mr_b.lkey(),
+                    remote_addr: mr_a.addr(),
+                    remote_rkey: mr_a.rkey(),
+                    len: SZ as u32,
+                })
+            });
         }
         for _ in 0..OPS {
-            futs.push(ep_a.post_write(RdmaWriteReq {
-                local_addr: mr_a.addr(),
-                local_lkey: mr_a.lkey(),
-                remote_addr: mr_b.addr(),
-                remote_rkey: mr_b.rkey(),
-                len: SZ as u32,
-                imm_data: None,
-            }));
-            futs.push(ep_b.post_write(RdmaWriteReq {
-                local_addr: mr_b.addr(),
-                local_lkey: mr_b.lkey(),
-                remote_addr: mr_a.addr(),
-                remote_rkey: mr_a.rkey(),
-                len: SZ as u32,
-                imm_data: None,
-            }));
+            futs.push(unsafe {
+                ep_a.post_write(RdmaWriteReq {
+                    local_addr: mr_a.addr(),
+                    local_lkey: mr_a.lkey(),
+                    remote_addr: mr_b.addr(),
+                    remote_rkey: mr_b.rkey(),
+                    len: SZ as u32,
+                    imm_data: None,
+                })
+            });
+            futs.push(unsafe {
+                ep_b.post_write(RdmaWriteReq {
+                    local_addr: mr_b.addr(),
+                    local_lkey: mr_b.lkey(),
+                    remote_addr: mr_a.addr(),
+                    remote_rkey: mr_a.rkey(),
+                    len: SZ as u32,
+                    imm_data: None,
+                })
+            });
         }
         tokio::time::timeout(Duration::from_secs(10), async {
             for fut in futs {
@@ -1888,14 +1947,16 @@ mod tests {
 
         // Deliver two events while both waiters are parked: event 0 -> fut_a, event 1 -> fut_b.
         for seq in [10u32, 20u32] {
-            ep_s.post_write(RdmaWriteReq {
-                local_addr: s_mr.addr(),
-                local_lkey: s_mr.lkey(),
-                remote_addr: c_mr.addr(),
-                remote_rkey: c_mr.rkey(),
-                len: 4096,
-                imm_data: Some(seq),
-            })
+            unsafe {
+                ep_s.post_write(RdmaWriteReq {
+                    local_addr: s_mr.addr(),
+                    local_lkey: s_mr.lkey(),
+                    remote_addr: c_mr.addr(),
+                    remote_rkey: c_mr.rkey(),
+                    len: 4096,
+                    imm_data: Some(seq),
+                })
+            }
             .await
             .unwrap();
         }
@@ -1916,14 +1977,16 @@ mod tests {
         assert_eq!(ev_b.seq_id, 20);
 
         // Next arriving event goes to `fut_intruder`.
-        ep_s.post_write(RdmaWriteReq {
-            local_addr: s_mr.addr(),
-            local_lkey: s_mr.lkey(),
-            remote_addr: c_mr.addr(),
-            remote_rkey: c_mr.rkey(),
-            len: 4096,
-            imm_data: Some(30),
-        })
+        unsafe {
+            ep_s.post_write(RdmaWriteReq {
+                local_addr: s_mr.addr(),
+                local_lkey: s_mr.lkey(),
+                remote_addr: c_mr.addr(),
+                remote_rkey: c_mr.rkey(),
+                len: 4096,
+                imm_data: Some(30),
+            })
+        }
         .await
         .unwrap();
         let ev_intruder = tokio::time::timeout(Duration::from_secs(2), fut_intruder)
@@ -1939,14 +2002,16 @@ mod tests {
             .poll(&mut cx)
             .is_pending());
         for seq in [40u32, 50u32] {
-            ep_s.post_write(RdmaWriteReq {
-                local_addr: s_mr.addr(),
-                local_lkey: s_mr.lkey(),
-                remote_addr: c_mr.addr(),
-                remote_rkey: c_mr.rkey(),
-                len: 4096,
-                imm_data: Some(seq),
-            })
+            unsafe {
+                ep_s.post_write(RdmaWriteReq {
+                    local_addr: s_mr.addr(),
+                    local_lkey: s_mr.lkey(),
+                    remote_addr: c_mr.addr(),
+                    remote_rkey: c_mr.rkey(),
+                    len: 4096,
+                    imm_data: Some(seq),
+                })
+            }
             .await
             .unwrap();
         }
@@ -1959,27 +2024,31 @@ mod tests {
         tokio::pin!(h_b);
         assert!(std::pin::Pin::new(&mut h_a).poll(&mut cx).is_pending());
         assert!(h_b.as_mut().poll(&mut cx).is_pending());
-        ep_s.post_write(RdmaWriteReq {
-            local_addr: s_mr.addr(),
-            local_lkey: s_mr.lkey(),
-            remote_addr: c_mr.addr(),
-            remote_rkey: c_mr.rkey(),
-            len: 4096,
-            imm_data: Some(80),
-        })
+        unsafe {
+            ep_s.post_write(RdmaWriteReq {
+                local_addr: s_mr.addr(),
+                local_lkey: s_mr.lkey(),
+                remote_addr: c_mr.addr(),
+                remote_rkey: c_mr.rkey(),
+                len: 4096,
+                imm_data: Some(80),
+            })
+        }
         .await
         .unwrap();
         // Waiter A got 80 and cancelled while h_b was still parked -> h_b inherits 80 via handoff;
         // then arriving 90 enters `unpinned_events` as surplus beyond `handoff_waiters`.
         drop(h_a);
-        ep_s.post_write(RdmaWriteReq {
-            local_addr: s_mr.addr(),
-            local_lkey: s_mr.lkey(),
-            remote_addr: c_mr.addr(),
-            remote_rkey: c_mr.rkey(),
-            len: 4096,
-            imm_data: Some(90),
-        })
+        unsafe {
+            ep_s.post_write(RdmaWriteReq {
+                local_addr: s_mr.addr(),
+                local_lkey: s_mr.lkey(),
+                remote_addr: c_mr.addr(),
+                remote_rkey: c_mr.rkey(),
+                len: 4096,
+                imm_data: Some(90),
+            })
+        }
         .await
         .unwrap();
         assert_eq!(ep_c.recv_imm().await.unwrap().seq_id, 90);
@@ -1993,14 +2062,16 @@ mod tests {
         assert!(fut_first.as_mut().poll(&mut cx).is_pending());
         assert!(fut_second.as_mut().poll(&mut cx).is_pending());
         for seq in [60u32, 70u32] {
-            ep_s.post_write(RdmaWriteReq {
-                local_addr: s_mr.addr(),
-                local_lkey: s_mr.lkey(),
-                remote_addr: c_mr.addr(),
-                remote_rkey: c_mr.rkey(),
-                len: 4096,
-                imm_data: Some(seq),
-            })
+            unsafe {
+                ep_s.post_write(RdmaWriteReq {
+                    local_addr: s_mr.addr(),
+                    local_lkey: s_mr.lkey(),
+                    remote_addr: c_mr.addr(),
+                    remote_rkey: c_mr.rkey(),
+                    len: 4096,
+                    imm_data: Some(seq),
+                })
+            }
             .await
             .unwrap();
         }
@@ -2058,13 +2129,15 @@ mod tests {
         let feed_handle = tokio::spawn(async move {
             let mut pipeline = std::collections::VecDeque::with_capacity(16);
             for _ in 0..16 {
-                pipeline.push_back(ep_b_feed.post_read(RdmaReadReq {
-                    local_addr: owner_b_feed.mr.addr(),
-                    local_lkey: owner_b_feed.mr.lkey(),
-                    remote_addr: owner_a_feed.mr.addr(),
-                    remote_rkey: owner_a_feed.mr.rkey(),
-                    len: 4096,
-                }));
+                pipeline.push_back(unsafe {
+                    ep_b_feed.post_read(RdmaReadReq {
+                        local_addr: owner_b_feed.mr.addr(),
+                        local_lkey: owner_b_feed.mr.lkey(),
+                        remote_addr: owner_a_feed.mr.addr(),
+                        remote_rkey: owner_a_feed.mr.rkey(),
+                        len: 4096,
+                    })
+                });
             }
             let mut completed = 0usize;
             while !stop_clone.load(std::sync::atomic::Ordering::Acquire) {
@@ -2076,13 +2149,15 @@ mod tests {
                     if completed == 16 {
                         backlog_notify.notify_one();
                     }
-                    pipeline.push_back(ep_b_feed.post_read(RdmaReadReq {
-                        local_addr: owner_b_feed.mr.addr(),
-                        local_lkey: owner_b_feed.mr.lkey(),
-                        remote_addr: owner_a_feed.mr.addr(),
-                        remote_rkey: owner_a_feed.mr.rkey(),
-                        len: 4096,
-                    }));
+                    pipeline.push_back(unsafe {
+                        ep_b_feed.post_read(RdmaReadReq {
+                            local_addr: owner_b_feed.mr.addr(),
+                            local_lkey: owner_b_feed.mr.lkey(),
+                            remote_addr: owner_a_feed.mr.addr(),
+                            remote_rkey: owner_a_feed.mr.rkey(),
+                            len: 4096,
+                        })
+                    });
                 }
             }
             while let Some(fut) = pipeline.pop_front() {
@@ -2093,13 +2168,15 @@ mod tests {
         let warmup_res =
             tokio::time::timeout(Duration::from_secs(5), active_backlog.notified()).await;
         let rev_res = if warmup_res.is_ok() {
-            let rev = ep_a.post_read(RdmaReadReq {
-                local_addr: owner_a.mr.addr() + 4096,
-                local_lkey: owner_a.mr.lkey(),
-                remote_addr: owner_b.mr.addr() + 4096,
-                remote_rkey: owner_b.mr.rkey(),
-                len: 4096,
-            });
+            let rev = unsafe {
+                ep_a.post_read(RdmaReadReq {
+                    local_addr: owner_a.mr.addr() + 4096,
+                    local_lkey: owner_a.mr.lkey(),
+                    remote_addr: owner_b.mr.addr() + 4096,
+                    remote_rkey: owner_b.mr.rkey(),
+                    len: 4096,
+                })
+            };
             Some(tokio::time::timeout(Duration::from_secs(5), rev).await)
         } else {
             None
@@ -2156,14 +2233,16 @@ mod tests {
                 .unwrap()
         };
 
-        let mut send_fut = ep_s.post_write(RdmaWriteReq {
-            local_addr: s_mr.addr(),
-            local_lkey: s_mr.lkey(),
-            remote_addr: c_mr.addr(),
-            remote_rkey: c_mr.rkey(),
-            len: 4429,
-            imm_data: Some(88),
-        });
+        let mut send_fut = unsafe {
+            ep_s.post_write(RdmaWriteReq {
+                local_addr: s_mr.addr(),
+                local_lkey: s_mr.lkey(),
+                remote_addr: c_mr.addr(),
+                remote_rkey: c_mr.rkey(),
+                len: 4429,
+                imm_data: Some(88),
+            })
+        };
         let noop = futures_noop_waker();
         let mut cx = std::task::Context::from_waker(&noop);
         assert!(std::pin::Pin::new(&mut send_fut).poll(&mut cx).is_pending());
@@ -2214,14 +2293,16 @@ mod tests {
         let mut f1 = ep_c.recv_imm();
         assert!(std::pin::Pin::new(&mut f1).poll(&mut cx).is_pending());
         for seq in [10u32, 20u32] {
-            ep_s.post_write(RdmaWriteReq {
-                local_addr: s_mr.addr(),
-                local_lkey: s_mr.lkey(),
-                remote_addr: c_mr.addr(),
-                remote_rkey: c_mr.rkey(),
-                len: 4096,
-                imm_data: Some(seq),
-            })
+            unsafe {
+                ep_s.post_write(RdmaWriteReq {
+                    local_addr: s_mr.addr(),
+                    local_lkey: s_mr.lkey(),
+                    remote_addr: c_mr.addr(),
+                    remote_rkey: c_mr.rkey(),
+                    len: 4096,
+                    imm_data: Some(seq),
+                })
+            }
             .await
             .unwrap();
         }
@@ -2237,14 +2318,16 @@ mod tests {
         assert!(std::pin::Pin::new(&mut fb).poll(&mut cx).is_pending());
         assert!(std::pin::Pin::new(&mut fc).poll(&mut cx).is_pending());
         for seq in [100u32, 200u32, 300u32] {
-            ep_s.post_write(RdmaWriteReq {
-                local_addr: s_mr.addr(),
-                local_lkey: s_mr.lkey(),
-                remote_addr: c_mr.addr(),
-                remote_rkey: c_mr.rkey(),
-                len: 4096,
-                imm_data: Some(seq),
-            })
+            unsafe {
+                ep_s.post_write(RdmaWriteReq {
+                    local_addr: s_mr.addr(),
+                    local_lkey: s_mr.lkey(),
+                    remote_addr: c_mr.addr(),
+                    remote_rkey: c_mr.rkey(),
+                    len: 4096,
+                    imm_data: Some(seq),
+                })
+            }
             .await
             .unwrap();
         }
@@ -2268,14 +2351,16 @@ mod tests {
         assert!(wc.as_mut().poll(&mut cx).is_pending());
         assert!(wd.as_mut().poll(&mut cx).is_pending());
         for seq in [1000u32, 2000u32] {
-            ep_s.post_write(RdmaWriteReq {
-                local_addr: s_mr.addr(),
-                local_lkey: s_mr.lkey(),
-                remote_addr: c_mr.addr(),
-                remote_rkey: c_mr.rkey(),
-                len: 4096,
-                imm_data: Some(seq),
-            })
+            unsafe {
+                ep_s.post_write(RdmaWriteReq {
+                    local_addr: s_mr.addr(),
+                    local_lkey: s_mr.lkey(),
+                    remote_addr: c_mr.addr(),
+                    remote_rkey: c_mr.rkey(),
+                    len: 4096,
+                    imm_data: Some(seq),
+                })
+            }
             .await
             .unwrap();
         }
@@ -2302,14 +2387,16 @@ mod tests {
         assert!(p_b.as_mut().poll(&mut cx).is_pending());
         assert!(p_c.as_mut().poll(&mut cx).is_pending());
         for seq in [3000u32, 4000u32] {
-            ep_s.post_write(RdmaWriteReq {
-                local_addr: s_mr.addr(),
-                local_lkey: s_mr.lkey(),
-                remote_addr: c_mr.addr(),
-                remote_rkey: c_mr.rkey(),
-                len: 4096,
-                imm_data: Some(seq),
-            })
+            unsafe {
+                ep_s.post_write(RdmaWriteReq {
+                    local_addr: s_mr.addr(),
+                    local_lkey: s_mr.lkey(),
+                    remote_addr: c_mr.addr(),
+                    remote_rkey: c_mr.rkey(),
+                    len: 4096,
+                    imm_data: Some(seq),
+                })
+            }
             .await
             .unwrap();
         }
@@ -2327,14 +2414,16 @@ mod tests {
         assert!(std::pin::Pin::new(&mut q_b).poll(&mut cx).is_pending());
         assert!(q_c.as_mut().poll(&mut cx).is_pending());
         for seq in [5000u32, 6000u32] {
-            ep_s.post_write(RdmaWriteReq {
-                local_addr: s_mr.addr(),
-                local_lkey: s_mr.lkey(),
-                remote_addr: c_mr.addr(),
-                remote_rkey: c_mr.rkey(),
-                len: 4096,
-                imm_data: Some(seq),
-            })
+            unsafe {
+                ep_s.post_write(RdmaWriteReq {
+                    local_addr: s_mr.addr(),
+                    local_lkey: s_mr.lkey(),
+                    remote_addr: c_mr.addr(),
+                    remote_rkey: c_mr.rkey(),
+                    len: 4096,
+                    imm_data: Some(seq),
+                })
+            }
             .await
             .unwrap();
         }
