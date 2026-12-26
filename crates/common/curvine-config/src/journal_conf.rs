@@ -23,6 +23,20 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::vec;
 
+/// Engine that stores the Raft log in `journal_dir`.
+///
+/// `rocksdb` is the default and keeps existing deployments unchanged: one
+/// RocksDB holds the Raft log next to the metadata store. `raft-engine`
+/// stores the Raft log in a tikv/raft-engine append-only log instead (#2860);
+/// the metadata state machine stays in RocksDB either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LogBackend {
+    #[default]
+    Rocksdb,
+    RaftEngine,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum JournalBackend {
     #[default]
@@ -70,6 +84,10 @@ pub struct JournalConf {
 
     // raft log storage configuration
     pub journal_dir: String,
+
+    // Engine used for the Raft log in `journal_dir`: "rocksdb" (default) or
+    // "raft-engine". The metadata state machine always stays in RocksDB.
+    pub log_backend: LogBackend,
 
     // The buffer queue size when journal is written, default is 200_000
     // The queue size is high in concurrency, which has a great impact on metadata performance. It can be set to 0 and use an unbounded queue.
@@ -634,6 +652,7 @@ impl Default for JournalConf {
             message_size: 200,
             journal_addrs,
             journal_dir,
+            log_backend: LogBackend::default(),
             writer_channel_size: 0,
             writer_flush_batch_size: 1000,
             writer_flush_batch_ms: 10,

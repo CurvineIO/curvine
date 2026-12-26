@@ -15,7 +15,7 @@
 use crate::master::fs::WorkerManager;
 use crate::master::journal::JournalLoader;
 use crate::master::meta::FsDir;
-use curvine_raft::raft::storage::RocksLogStorage;
+use curvine_raft::raft::storage::LogStore;
 use curvine_raft::raft::RaftJournal;
 use curvine_runtime::sync::ArcRwLock;
 
@@ -54,7 +54,7 @@ pub mod mount;
 pub mod quota;
 pub use self::quota::*;
 
-pub type MetaRaftJournal = RaftJournal<RocksLogStorage, JournalLoader>;
+pub type MetaRaftJournal = RaftJournal<LogStore, JournalLoader>;
 pub type SyncFsDir = ArcRwLock<FsDir>;
 pub type SyncWorkerManager = ArcRwLock<WorkerManager>;
 pub type SyncSessionMap = ArcRwLock<fs::state::SessionMap>;

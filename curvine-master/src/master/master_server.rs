@@ -21,7 +21,7 @@ use curvine_core_error::{err_box, CommonError, CommonResult};
 use curvine_data_transfer::transfer::EmbeddedTransfer;
 use curvine_fault::FaultHttpControl;
 use curvine_net::net::ConnState;
-use curvine_raft::raft::storage::RocksLogStorage;
+use curvine_raft::raft::storage::LogStore;
 use curvine_rpc::handler::{HandlerService, LimitConf};
 use curvine_rpc::server::{RpcServer, ServerStateListener};
 use curvine_runtime::common::{LocalTime, Logger};
@@ -51,7 +51,7 @@ pub struct MasterService {
     limit: LimitConf,
     metrics: &'static MasterMetrics,
     fault_http: FaultHttpControl,
-    journal_store: RocksLogStorage,
+    journal_store: LogStore,
     embedded_transfer: Option<Arc<EmbeddedTransfer>>,
 }
 
@@ -66,7 +66,7 @@ impl MasterService {
         replication_manager: Arc<MasterReplicationManager>,
         metrics: &'static MasterMetrics,
         fault_http: FaultHttpControl,
-        journal_store: RocksLogStorage,
+        journal_store: LogStore,
         embedded_transfer: Option<Arc<EmbeddedTransfer>>,
     ) -> Self {
         let actor_rt = Arc::new(AsyncRuntime::new(

@@ -24,7 +24,7 @@ use curvine_metrics::{
 use curvine_model::{
     MetricType, MetricValue, ReadCacheReservationEvents, ReadCacheSkipReason, WorkerInfo,
 };
-use curvine_raft::raft::storage::RocksLogStorage;
+use curvine_raft::raft::storage::LogStore;
 use curvine_runtime::sync::FastDashMap;
 use curvine_sys::version::ReleaseVersion;
 use dashmap::DashMap;
@@ -622,7 +622,7 @@ impl MasterMetrics {
     pub fn text_output(
         &self,
         fs: MasterFilesystem,
-        journal_store: Option<&RocksLogStorage>,
+        journal_store: Option<&LogStore>,
     ) -> CommonResult<String> {
         let filesystem_info = fs.filesystem_info()?;
         self.refresh_client_verdicts();
@@ -652,7 +652,7 @@ impl MasterMetrics {
 
         // Read after releasing fs_dir: the journal DB has its own lock.
         if let Some(journal_store) = journal_store {
-            let journal_metrics = journal_store.get_rocksdb_metrics()?;
+            let journal_metrics = journal_store.get_store_metrics()?;
             Self::refresh_rocksdb_metrics(&self.rocksdb_metrics, "journal_", journal_metrics);
         }
 
@@ -795,6 +795,7 @@ mod tests {
     use super::*;
     use curvine_config::JournalConf;
     use curvine_model::WorkerAddress;
+    use curvine_raft::raft::storage::RocksLogStorage;
     use curvine_runtime::common::Utils;
 
     #[test]
