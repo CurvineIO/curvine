@@ -12,14 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Wire compatibility for `FileResizeRequest.release_block_id`.
+//! Wire compatibility for `FileResizeRequest.release_block_id` and
+//! `FileResizeResponse.release_applied`.
 //!
 //! The field is what lets a sparse extend release the pre-allocated block it
 //! never wrote on the resize request itself. Both directions have to decode:
 //! a new client talking to an old master must not lose the resize, and a new
-//! master must see "no release" when an old client omits the field.
+//! master must see "no release" when an old client omits the field. The reply
+//! travels the other way: a client that asked for a release has to be able to
+//! tell whether the master applied it, so an old master's reply must decode
+//! without the field instead of failing the resize.
 
-use curvine_proto::{FileAllocOptsProto, FileResizeRequest};
+use curvine_proto::{FileAllocOptsProto, FileResizeRequest, FileResizeResponse};
 use prost::Message;
 
 fn sample_opts() -> FileAllocOptsProto {
@@ -96,4 +100,49 @@ fn test_legacy_file_resize_request_ignores_the_release_field() {
     assert_eq!(decoded.path, "/a.log");
     assert_eq!(decoded.inode_id, Some(7));
     assert_eq!(decoded.opts.len, 4 * 1024 * 1024);
+}
+
+/// The reply an old master sends: the block list only, no release outcome.
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct LegacyFileResizeResponse {
+    #[prost(message, required, tag = "1")]
+    file_blocks: curvine_proto::FileBlocksProto,
+}
+
+#[test]
+fn test_file_resize_response_release_applied_round_trip() {
+    let rep = FileResizeResponse {
+        file_blocks: Default::default(),
+        release_applied: Some(true),
+    };
+
+    let decoded = FileResizeResponse::decode(rep.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.release_applied, Some(true));
+}
+
+#[test]
+fn test_legacy_file_resize_response_decodes_without_a_release_outcome() {
+    // New client + old master: the decode still succeeds (the resize itself
+    // must not be lost), and the absent outcome is what tells the client the
+    // release was ignored.
+    let legacy = LegacyFileResizeResponse {
+        file_blocks: Default::default(),
+    };
+
+    let decoded = FileResizeResponse::decode(legacy.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.release_applied, None);
+}
+
+#[test]
+fn test_legacy_file_resize_response_reader_ignores_the_release_outcome() {
+    // New master + old client: the encoder writes tag 2 and an old client's
+    // decoder drops it instead of failing.
+    let encoded = FileResizeResponse {
+        file_blocks: Default::default(),
+        release_applied: Some(false),
+    }
+    .encode_to_vec();
+
+    let decoded = LegacyFileResizeResponse::decode(encoded.as_slice()).unwrap();
+    assert_eq!(decoded.file_blocks, Default::default());
 }
