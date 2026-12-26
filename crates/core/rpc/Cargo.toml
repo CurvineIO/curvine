@@ -21,6 +21,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 prost = { workspace = true }
 num_enum = { workspace = true }
+serde = { workspace = true }
 log = { workspace = true }
 socket2 = { workspace = true }
 

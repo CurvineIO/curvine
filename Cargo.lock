@@ -2761,6 +2761,7 @@ dependencies = [
  "num_enum",
  "once_cell",
  "prost 0.11.9",
+ "serde",
  "socket2 0.6.7",
  "tokio",
  "tokio-util",

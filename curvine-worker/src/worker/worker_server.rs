@@ -181,6 +181,7 @@ impl Worker {
     #[cfg_attr(not(feature = "spdk"), allow(unused_mut))]
     pub fn with_conf(mut conf: ClusterConf) -> CommonResult<Self> {
         conf.worker.validate_follower_reports()?;
+        conf.validate_worker_network()?;
 
         Logger::init(conf.worker.log.clone());
 
@@ -464,5 +465,25 @@ mod transfer_runtime_tests {
             2,
             "blocking pool must honour transfer_blocking_threads"
         );
+    }
+}
+
+#[cfg(test)]
+mod network_backend_tests {
+    use super::*;
+    use curvine_rpc::NetworkBackend;
+
+    #[test]
+    fn worker_rejects_an_unavailable_backend_before_startup() {
+        assert!(!NetworkBackend::Compio.compiled());
+        let mut conf = ClusterConf::default();
+        conf.worker.network_backend = NetworkBackend::Compio;
+
+        let error = match Worker::with_conf(conf) {
+            Ok(_) => panic!("Worker must not start on an unavailable backend"),
+            Err(e) => e.to_string(),
+        };
+        assert!(error.contains("[worker]"), "{error}");
+        assert!(error.contains("compio"), "{error}");
     }
 }
