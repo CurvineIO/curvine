@@ -1,0 +1,164 @@
+diff --git a/crates/adapters/curvine-storage-local/src/file_io_backend.rs b/crates/adapters/curvine-storage-local/src/file_io_backend.rs
+index 7ae3d691..3255747d 100644
+--- a/crates/adapters/curvine-storage-local/src/file_io_backend.rs
++++ b/crates/adapters/curvine-storage-local/src/file_io_backend.rs
+@@ -60,7 +60,12 @@ impl FileIoBackend {
+         if self.staged_pwrite {
+             return true;
+         }
+-        self.is_uring()
++        self.is_uring() || Self::fair_local_enabled()
++    }
++
++    #[cfg(target_os = "linux")]
++    pub fn fair_local_enabled() -> bool {
++        std::env::var_os("CURVINE_BENCH_FAIR_LOCAL").is_some()
+     }
+ 
+     /// Register once for successful workload bytes (read, write), excluding
+@@ -101,6 +106,13 @@ impl FileIoBackend {
+ 
+     #[cfg(target_os = "linux")]
+     pub(crate) fn staged_write_at(&self) -> IOResult<Box<crate::staged_write::WriteAt>> {
++        if Self::fair_local_enabled() && !self.is_uring() {
++            use std::os::unix::fs::FileExt;
++            return Ok(Box::new(|file, offset, buf| {
++                file.as_ref().write_all_at(buf.as_ref(), offset)?;
++                Ok(crate::staged_write::WriteReceipt::default())
++            }));
++        }
+         #[cfg(feature = "test-util")]
+         if self.staged_pwrite {
+             use std::os::unix::fs::FileExt;
+@@ -120,6 +132,20 @@ impl FileIoBackend {
+     /// Queue shared appends without waiting for them, when a ring is active.
+     #[cfg(target_os = "linux")]
+     pub(crate) fn staged_write_behind(&self) -> Option<Box<crate::staged_write::SubmitAt>> {
++        if Self::fair_local_enabled() && !self.is_uring() {
++            return Some(Box::new(|file, offset, bytes, done| {
++                use std::os::unix::fs::FileExt;
++                let handle = tokio::runtime::Handle::try_current()
++                    .map_err(|error| io::Error::other(error.to_string()))?;
++                let file = file.clone();
++                let bytes = bytes.clone();
++                handle.spawn_blocking(move || {
++                    let result = file.write_all_at(&bytes, offset);
++                    done.finish(result);
++                });
++                Ok(())
++            }));
++        }
+         let uring = self.uring.clone()?;
+         Some(Box::new(move |file, offset, bytes, done| {
+             uring.write_behind(file, offset, bytes, done)
+@@ -127,6 +153,46 @@ impl FileIoBackend {
+     }
+ 
+     pub(crate) fn attach_reader(&self, _file: &mut LocalFile) -> IOResult<()> {
++        #[cfg(target_os = "linux")]
++        if Self::fair_local_enabled() && self.uring.is_none() {
++            _file.set_owned_positional_reader(|file| {
++                let file = std::sync::Arc::new(file);
++                move |offset, len| {
++                    let file = file.clone();
++                    async move {
++                        use std::os::fd::AsRawFd;
++                        use std::os::unix::fs::FileExt;
++                        let mut data = vec![0u8; len];
++                        let read = {
++                            let iov = libc::iovec {
++                                iov_base: data.as_mut_ptr().cast(),
++                                iov_len: len,
++                            };
++                            // SAFETY: the vector points to the allocated buffer for this call.
++                            unsafe {
++                                libc::preadv2(
++                                    file.as_raw_fd(),
++                                    &iov,
++                                    1,
++                                    offset as libc::off_t,
++                                    libc::RWF_NOWAIT,
++                                )
++                            }
++                        };
++                        if read == len as isize {
++                            return Ok(bytes::Bytes::from(data));
++                        }
++                        tokio::task::spawn_blocking(move || {
++                            file.read_exact_at(&mut data, offset)?;
++                            Ok(bytes::Bytes::from(data))
++                        })
++                        .await
++                        .map_err(|error| io::Error::other(error.to_string()))?
++                    }
++                }
++            })?;
++            return Ok(());
++        }
+         #[cfg(target_os = "linux")]
+         if let Some(uring) = &self.uring {
+             let uring = uring.clone();
+@@ -156,3 +222,41 @@ impl FileIoBackend {
+         })
+     }
+ }
++
++#[cfg(all(test, target_os = "linux"))]
++mod fair_control_tests {
++    use super::*;
++    use std::io::Write;
++    use std::sync::{mpsc, Arc};
++
++    #[tokio::test(flavor = "multi_thread")]
++    async fn fair_control_attaches_owned_reads_and_completes_queued_writes() -> IOResult<()> {
++        std::env::set_var("CURVINE_BENCH_FAIR_LOCAL", "1");
++        let backend = FileIoBackend::default();
++        assert!(!backend.is_uring());
++        assert!(backend.supports_staged_writes());
++        let mut tempfile = tempfile::NamedTempFile::new()?;
++        tempfile.write_all(b"abcdef")?;
++        let mut file = LocalFile::from_file("fair-control-test", tempfile.reopen()?)?;
++        backend.attach_reader(&mut file)?;
++        assert!(file.has_owned_positional_reader());
++        assert_eq!(&file.read_owned_region(3).await?[..], b"abc");
++
++        let target = tempfile::tempfile()?;
++        let target = Arc::new(target);
++        let bytes = bytes::Bytes::from_static(b"payload");
++        let (tx, rx) = mpsc::channel();
++        let done = crate::uring::WriteCallback::new(move |result| {
++            tx.send(result).unwrap();
++        });
++        backend.staged_write_behind().unwrap()(&target, 0, &bytes, done)?;
++        rx.recv_timeout(std::time::Duration::from_secs(5))
++            .unwrap()?;
++        use std::os::unix::fs::FileExt;
++        let mut actual = [0; 7];
++        target.read_exact_at(&mut actual, 0)?;
++        assert_eq!(&actual, b"payload");
++        std::env::remove_var("CURVINE_BENCH_FAIR_LOCAL");
++        Ok(())
++    }
++}
+diff --git a/curvine-worker/src/worker/block/block_store.rs b/curvine-worker/src/worker/block/block_store.rs
+index d1675a47..9e970b29 100644
+--- a/curvine-worker/src/worker/block/block_store.rs
++++ b/curvine-worker/src/worker/block/block_store.rs
+@@ -984,7 +984,7 @@ impl BlockStore {
+ 
+     pub fn open_writer(&self, meta: &BlockMeta, off: i64) -> CommonResult<BlockWriteContext> {
+         #[cfg(target_os = "linux")]
+-        let _staging_fence = if self.file_io_backend.is_uring() {
++        let _staging_fence = if self.file_io_backend.supports_staged_writes() {
+             let guard = self.block_lock(meta.id(), "open_writer");
+             if self.staged_owner(meta.id()).is_some() {
+                 return curvine_core_error::err_box!(
+@@ -1047,7 +1047,7 @@ impl BlockStore {
+ 
+     #[cfg(target_os = "linux")]
+     pub(crate) fn has_file_io_ring(&self) -> bool {
+-        self.file_io_backend.is_uring()
++        self.file_io_backend.is_uring() || FileIoBackend::fair_local_enabled()
+     }
+ 
+     /// Opens a remote session that may use owned reads. The layout checks
