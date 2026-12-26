@@ -16,9 +16,28 @@ The `MOUNT_MODE` environment variable chooses where `curvine-fuse` runs:
 
 | `MOUNT_MODE` | Where `curvine-fuse` runs | Code |
 | --- | --- | --- |
-| `standalone` (default) | In a separate mount pod per FUSE mount, created by the node plugin in its own namespace from `STANDALONE_IMAGE` with `STANDALONE_SERVICE_ACCOUNT`. Mount state is kept in a ConfigMap, and the pod restarts if its FUSE mount becomes unhealthy. | [`pkg/csi/node_standalone.go`](pkg/csi/node_standalone.go), [`pkg/csi/standalone_manager.go`](pkg/csi/standalone_manager.go) |
-| `embedded` | Inside the CSI node container (legacy) | [`pkg/csi/node.go`](pkg/csi/node.go) |
+| `embedded` (default) | Inside the CSI node container (mainline). | [`pkg/csi/node.go`](pkg/csi/node.go) |
+| `standalone` | In a separate mount pod per FUSE mount, created by the node plugin in its own namespace from `STANDALONE_IMAGE` with `STANDALONE_SERVICE_ACCOUNT`. Mount state is kept in a ConfigMap, and the pod restarts if its FUSE mount becomes unhealthy. Legacy mode retained for migration only. | [`pkg/csi/node_standalone.go`](pkg/csi/node_standalone.go), [`pkg/csi/standalone_manager.go`](pkg/csi/standalone_manager.go) |
 | `none` | Nowhere; controller-only. Node mount state is not initialized, so the controller ServiceAccount needs no Secret access. Used by `deployment.yaml`. | [`pkg/csi/driver.go`](pkg/csi/driver.go) |
+
+#### Migrating from standalone to embedded
+
+Embedded and standalone persist node mount state in different objects: embedded
+uses the `curvine-csi-mount-<node>` Secret, while standalone mount Pods and their
+ownership state use `curvine-standalone-state-<node>` ConfigMaps. Embedded node
+initialization does not adopt standalone state, and `NodeUnstageVolume` treats a
+volume absent from the Secret as already clean. Reapplying `daemonset.yaml` on a
+node that still has standalone volumes can therefore acknowledge unstage without
+removing mount Pods or host FUSE mounts.
+
+Before changing `MOUNT_MODE` from `standalone` to `embedded` (including by
+applying the default DaemonSet), on each node:
+
+1. Keep `MOUNT_MODE=standalone` while draining the node, then unpublish and
+   unstage every Curvine volume.
+2. Confirm no Curvine standalone mount Pods remain and no host `curvinefs` /
+   `fuse.curvinefs` mounts remain under the standalone mount base directory.
+3. Only then switch the node plugin to `MOUNT_MODE=embedded`.
 
 ### Abandoned staging in standalone mode
 
@@ -156,6 +175,7 @@ kubectl -n curvine get pods
 What to edit before you apply, if your cluster differs:
 
 - **Namespace.** Everything uses `curvine`. Change the `namespace` fields and the ClusterRoleBinding subjects in `clusterrolebinding.yaml` and `daemonset.yaml` together.
+- **Node networking.** The node DaemonSet runs with `hostNetwork: true`, matching standalone mount Pods, so node-local `master-addrs` such as `127.0.0.1:8995` remain reachable. If you disable host networking, every `master-addrs` endpoint must be reachable from the Pod network.
 - **Kubelet directory.** The manifests assume `/var/lib/kubelet`, in the node plugin's `hostPath` volumes and in `DRIVER_REG_SOCK_PATH`. Two driver paths default to the same root and can be overridden by environment variable, for distributions that keep the kubelet root elsewhere (k0s uses `/var/lib/k0s/kubelet`):
 
   | Variable | Default | Used by |
@@ -193,7 +213,7 @@ What to edit before you apply, if your cluster differs:
   unpublish operations fail closed when the lock directory cannot be created or
   locked.
 - **Images.** `deployment.yaml` and `daemonset.yaml` use `ghcr.io/curvineio/curvine-csi:latest`. `STANDALONE_IMAGE` sets the mount pod image; when it is empty, the node plugin uses its own image. Mount pods run on the node that needs the mount and use `imagePullPolicy: Never`, so their image must already be on every node. The node plugin's own image is, because the DaemonSet pulled it; load any other image onto every node first.
-- **Mount mode.** Set `MOUNT_MODE` in `daemonset.yaml`. `STANDALONE_SERVICE_ACCOUNT` must stay equal to the node plugin's ServiceAccount, `curvine-csi-node-sa`.
+- **Mount mode.** `MOUNT_MODE` defaults to `embedded` in code and `daemonset.yaml`. Set it explicitly to `standalone` only when running the legacy mount-pod mode; `STANDALONE_SERVICE_ACCOUNT` must stay equal to the node plugin's ServiceAccount, `curvine-csi-node-sa`. Do not switch a node that still has standalone volumes directly to `embedded`: follow [Migrating from standalone to embedded](#migrating-from-standalone-to-embedded) so unstage is still handled by the mode that owns the mount state.
 
 ## Use
 
@@ -209,6 +229,7 @@ Volumes are configured through StorageClass `parameters` for dynamic provisionin
 - **No volume stats.** `NodeGetVolumeStats` returns `Unimplemented`, so kubelet reports no capacity or usage metrics for these volumes.
 - **No snapshots or capacity reporting.** The snapshot RPCs, `ListVolumes`, `GetCapacity` and `ControllerGetVolume` return `Unimplemented`.
 - **Daemon-less stateless mount cleanup.** The background reconciler skips a staging `fuse-mount` path that appears only in mountinfo with no live FUSE process and no persisted mount-state entry, because there is no cluster identity to derive a lifecycle lock key. Detach such a leftover mount manually.
+- **Embedded FUSE stops when the node-plugin container restarts.** `curvine-fuse` runs inside the CSI node container, so a container restart or DaemonSet rollout terminates all embedded FUSE daemons on the node. Startup invalidates persisted PIDs and starts with an empty process table; existing Pod bind mounts still point at the old FUSE connection and can fail with `ENOTCONN` until the volume is republished and restaged (for example after the affected Pod is recreated). Drain nodes before rolling upgrades, and restart affected workloads after an unplanned node-plugin restart; use `standalone` mode where active mounts must survive node-plugin restarts.
 
 #### Ownership-state loss and host mount verification
 
