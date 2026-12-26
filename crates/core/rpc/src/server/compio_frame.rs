@@ -675,15 +675,18 @@ mod tests {
     }
 
     /// `None` where the kernel or a seccomp profile does not allow io_uring,
-    /// as in many containers.
+    /// as in many containers. Jobs that must exercise io_uring set
+    /// `CURVINE_REQUIRE_IO_URING=1`, which turns that case into a failure.
     fn ring_runtime() -> Option<compio::runtime::Runtime> {
+        let required = std::env::var("CURVINE_REQUIRE_IO_URING").as_deref() == Ok("1");
         match compio::runtime::Runtime::new() {
             Ok(runtime) => Some(runtime),
             Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::PermissionDenied | ErrorKind::Unsupported
-                ) =>
+                if !required
+                    && matches!(
+                        error.kind(),
+                        ErrorKind::PermissionDenied | ErrorKind::Unsupported
+                    ) =>
             {
                 eprintln!("skipped: io_uring is unavailable: {error}");
                 None
