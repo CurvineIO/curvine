@@ -15,6 +15,10 @@
 use crate::message::{MAX_FRAME_SIZE, PROTOCOL_USIZE};
 use curvine_io::IOResult;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+/// Largest submission queue the kernel accepts (`IORING_MAX_ENTRIES`).
+const MAX_RING_CAPACITY: u32 = 32768;
 
 /// Settings of the Compio (io_uring) transport.
 ///
@@ -66,6 +70,10 @@ impl CompioConf {
         if self.shard_count() == 0 {
             return err_box!("compio.shards must be greater than zero when compio.cpus is empty");
         }
+        let mut seen = HashSet::new();
+        if let Some(cpu) = self.cpus.iter().find(|cpu| !seen.insert(**cpu)) {
+            return err_box!("compio.cpus lists CPU {} more than once", cpu);
+        }
         for (name, value) in [
             ("compio.command_capacity", self.command_capacity),
             ("compio.ring_capacity", self.ring_capacity as usize),
@@ -78,6 +86,10 @@ impl CompioConf {
             if value == 0 {
                 return err_box!("{} must be greater than zero", name);
             }
+        }
+        // The ring is not clamped, so a larger value would fail at shard start.
+        if self.ring_capacity > MAX_RING_CAPACITY {
+            return err_box!("compio.ring_capacity must be at most {}", MAX_RING_CAPACITY);
         }
         if !(PROTOCOL_USIZE..=MAX_FRAME_SIZE as usize).contains(&self.max_frame_size) {
             return err_box!(
@@ -92,7 +104,7 @@ impl CompioConf {
 
 #[cfg(test)]
 mod tests {
-    use super::CompioConf;
+    use super::{CompioConf, MAX_RING_CAPACITY};
     use crate::message::{MAX_FRAME_SIZE, PROTOCOL_USIZE};
 
     fn error(conf: &CompioConf) -> String {
@@ -116,6 +128,27 @@ mod tests {
         conf.cpus = vec![2, 4];
         assert_eq!(conf.shard_count(), 2);
         conf.validate().unwrap();
+    }
+
+    #[test]
+    fn a_cpu_owns_at_most_one_shard() {
+        let conf = CompioConf {
+            cpus: vec![2, 4, 2],
+            ..Default::default()
+        };
+        assert!(error(&conf).contains("CPU 2 more than once"));
+    }
+
+    #[test]
+    fn ring_capacity_stays_within_the_kernel_limit() {
+        let mut conf = CompioConf {
+            ring_capacity: MAX_RING_CAPACITY,
+            ..Default::default()
+        };
+        conf.validate().unwrap();
+
+        conf.ring_capacity = MAX_RING_CAPACITY + 1;
+        assert!(error(&conf).contains("compio.ring_capacity"));
     }
 
     #[test]
