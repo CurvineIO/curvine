@@ -115,6 +115,44 @@ impl BlockWriterRemote {
         })
     }
 
+    /// Adopts an already-opened `WriteBlock` session on `client` (e.g., when
+    /// handing off from RDMA pre-transfer fallback or INV-07 TCP resume).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_opened(
+        client: BlockClient,
+        block: ExtendedBlock,
+        worker_address: WorkerAddress,
+        pos: i64,
+        seq_id: i32,
+        req_id: i64,
+        block_size: i64,
+        actual_storage_type: StorageType,
+        depth: usize,
+        pending_seek: Option<i64>,
+    ) -> Self {
+        let pos = pending_seek.unwrap_or(pos);
+        let pending_header = pending_seek.map(|offset| DataHeaderProto {
+            offset,
+            flush: false,
+            is_last: false,
+            ..Default::default()
+        });
+        Self {
+            block,
+            worker_address,
+            client: Some(client),
+            pos,
+            seq_id,
+            req_id,
+            pending_header,
+            block_size,
+            actual_storage_type,
+            depth: depth.max(1),
+            in_flight: VecDeque::new(),
+            failed: false,
+        }
+    }
+
     fn next_seq_id(&mut self) -> i32 {
         self.seq_id += 1;
         self.seq_id

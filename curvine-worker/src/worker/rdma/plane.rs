@@ -25,8 +25,8 @@ use curvine_proto::{
 };
 use curvine_rdma::{
     BackendKind, EndpointSide, MrPool, MrPoolConfig, PollMode, RailInfo, RailSelectionQuery,
-    RdmaBackend, RdmaEndpoint, RdmaError, TcpRmaBackend, TopologyConfig, TopologyMatrix,
-    REMOTE_TOKEN_ADDR_ALIGN,
+    RdmaBackend, RdmaEndpoint, RdmaError, TcpRmaBackend, TcpRmaFaultHook, TopologyConfig,
+    TopologyMatrix, REMOTE_TOKEN_ADDR_ALIGN,
 };
 use curvine_rdma_verbs::{VerbsBackend, VerbsConfig};
 use log::{info, warn};
@@ -334,6 +334,7 @@ pub struct RdmaWorkerPlane {
     max_inflight: usize,
     allow_foreign_subnet: bool,
     progress_ring: Arc<ProgressRing>,
+    tcp_rma_fault_hook: Option<Arc<TcpRmaFaultHook>>,
 }
 
 impl RdmaWorkerPlane {
@@ -352,18 +353,21 @@ impl RdmaWorkerPlane {
         let fallback = conf.fallback_policy()?;
         let preferred_ip = parse_preferred_ip(worker_hostname);
 
-        let (backend_kind, backend): (BackendKind, Arc<dyn RdmaBackend>) = match kind {
+        let (backend_kind, backend, tcp_rma_fault_hook): (
+            BackendKind,
+            Arc<dyn RdmaBackend>,
+            Option<Arc<TcpRmaFaultHook>>,
+        ) = match kind {
             RdmaBackendKind::TcpRma => {
                 let (bind_ip, advertise_ip) = resolve_tcp_rma_bind_and_advertise(worker_hostname);
-                (
-                    BackendKind::TcpRma,
-                    Arc::new(TcpRmaBackend::new(
-                        "curvine-worker",
-                        bind_ip,
-                        advertise_ip,
-                        1,
-                    )),
-                )
+                let tcp = Arc::new(TcpRmaBackend::new(
+                    "curvine-worker",
+                    bind_ip,
+                    advertise_ip,
+                    1,
+                ));
+                let hook = tcp.fault_hook();
+                (BackendKind::TcpRma, tcp, Some(hook))
             }
             RdmaBackendKind::Auto | RdmaBackendKind::Verbs => {
                 let wr_depth = (conf.max_inflight as u32 * 4).max(64);
@@ -377,7 +381,7 @@ impl RdmaWorkerPlane {
                     ..VerbsConfig::default()
                 };
                 match VerbsBackend::new(vcfg) {
-                    Ok(v) => (BackendKind::Verbs, Arc::new(v)),
+                    Ok(v) => (BackendKind::Verbs, Arc::new(v), None),
                     Err(e @ (RdmaError::NoDevice(_) | RdmaError::MemlockInsufficient(_))) => {
                         if fallback == RdmaFallbackPolicy::Tcp {
                             warn!(
@@ -424,13 +428,14 @@ impl RdmaWorkerPlane {
             Err(e) => return err_box!("worker RDMA MrPool registration failed: {}", e),
         };
 
-        Self::from_components(
+        Self::from_components_with_hook(
             backend_kind,
             backend,
             mr_pool,
             chunk_size,
             conf.max_inflight,
             conf.allow_foreign_subnet,
+            tcp_rma_fault_hook,
         )
         .map(Some)
     }
@@ -443,6 +448,26 @@ impl RdmaWorkerPlane {
         max_chunk_size: usize,
         max_inflight: usize,
         allow_foreign_subnet: bool,
+    ) -> CommonResult<Arc<Self>> {
+        Self::from_components_with_hook(
+            backend_kind,
+            backend,
+            mr_pool,
+            max_chunk_size,
+            max_inflight,
+            allow_foreign_subnet,
+            None,
+        )
+    }
+
+    fn from_components_with_hook(
+        backend_kind: BackendKind,
+        backend: Arc<dyn RdmaBackend>,
+        mr_pool: Arc<MrPool>,
+        max_chunk_size: usize,
+        max_inflight: usize,
+        allow_foreign_subnet: bool,
+        tcp_rma_fault_hook: Option<Arc<TcpRmaFaultHook>>,
     ) -> CommonResult<Arc<Self>> {
         let topology = TopologyMatrix::new(
             backend.rails().to_vec(),
@@ -471,7 +496,12 @@ impl RdmaWorkerPlane {
             max_inflight,
             allow_foreign_subnet,
             progress_ring: Arc::new(ProgressRing::default()),
+            tcp_rma_fault_hook,
         }))
+    }
+
+    pub fn tcp_rma_fault_hook(&self) -> Option<&Arc<TcpRmaFaultHook>> {
+        self.tcp_rma_fault_hook.as_ref()
     }
 
     pub fn backend_kind(&self) -> BackendKind {

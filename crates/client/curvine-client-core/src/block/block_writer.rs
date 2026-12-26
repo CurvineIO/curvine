@@ -14,8 +14,8 @@
 
 #![allow(unused)]
 
-use crate::block::block_writer::WriterAdapter::{Local, Remote};
-use crate::block::{BlockWriterLocal, BlockWriterRemote};
+use crate::block::block_writer::WriterAdapter::{Local, Rdma, Remote};
+use crate::block::{BlockWriterLocal, BlockWriterRdma, BlockWriterRemote, RdmaWriteOpen};
 use crate::file::FsContext;
 use curvine_core_error::err_box;
 use curvine_core_error::ErrorExt;
@@ -230,6 +230,7 @@ where
 enum WriterAdapter {
     Local(BlockWriterLocal),
     Remote(BlockWriterRemote),
+    Rdma(BlockWriterRdma),
 }
 
 impl WriterAdapter {
@@ -237,6 +238,7 @@ impl WriterAdapter {
         match self {
             Local(f) => f.worker_address(),
             Remote(f) => f.worker_address(),
+            Rdma(f) => f.worker_address(),
         }
     }
 
@@ -244,6 +246,7 @@ impl WriterAdapter {
         match self {
             Local(f) => f.actual_storage_type(),
             Remote(f) => f.actual_storage_type(),
+            Rdma(f) => f.actual_storage_type(),
         }
     }
 
@@ -251,6 +254,7 @@ impl WriterAdapter {
         match self {
             Local(f) => f.write(buf).await,
             Remote(f) => f.write(buf).await,
+            Rdma(f) => f.write(buf).await,
         }
     }
 
@@ -258,6 +262,7 @@ impl WriterAdapter {
         match self {
             Local(f) => f.blocking_write(buf.clone()),
             Remote(f) => rt.block_on(f.write(buf.clone())),
+            Rdma(f) => rt.block_on(f.write(buf.clone())),
         }
     }
 
@@ -265,6 +270,7 @@ impl WriterAdapter {
         match self {
             Local(f) => f.flush().await,
             Remote(f) => f.flush().await,
+            Rdma(f) => f.flush().await,
         }
     }
 
@@ -272,6 +278,7 @@ impl WriterAdapter {
         match self {
             Local(f) => f.complete().await,
             Remote(f) => f.complete().await,
+            Rdma(f) => f.complete().await,
         }
     }
 
@@ -279,6 +286,7 @@ impl WriterAdapter {
         match self {
             Local(f) => f.cancel().await,
             Remote(f) => f.cancel().await,
+            Rdma(f) => f.cancel().await,
         }
     }
 
@@ -286,6 +294,7 @@ impl WriterAdapter {
         match self {
             Local(f) => f.remaining(),
             Remote(f) => f.remaining(),
+            Rdma(f) => f.remaining(),
         }
     }
 
@@ -293,6 +302,7 @@ impl WriterAdapter {
         match self {
             Local(f) => f.pos(),
             Remote(f) => f.pos(),
+            Rdma(f) => f.pos(),
         }
     }
 
@@ -301,6 +311,7 @@ impl WriterAdapter {
         match self {
             Local(f) => f.seek(pos).await,
             Remote(f) => f.seek(pos).await,
+            Rdma(f) => f.seek(pos).await,
         }
     }
 
@@ -308,7 +319,37 @@ impl WriterAdapter {
         match self {
             Local(f) => f.len(),
             Remote(f) => f.len(),
+            Rdma(f) => f.len(),
         }
+    }
+
+    async fn open_remote(
+        fs_context: &FsContext,
+        block: ExtendedBlock,
+        worker_addr: WorkerAddress,
+        pos: i64,
+        block_size: i64,
+    ) -> FsResult<Self> {
+        if let Some(env) = fs_context.rdma_env().cloned() {
+            if env.should_use_rdma_write(block_size, pos) {
+                return match BlockWriterRdma::open(
+                    fs_context,
+                    block,
+                    worker_addr,
+                    pos,
+                    block_size,
+                    env,
+                )
+                .await?
+                {
+                    RdmaWriteOpen::Rdma(writer) => Ok(Rdma(writer)),
+                    RdmaWriteOpen::Remote(writer) => Ok(Remote(*writer)),
+                };
+            }
+        }
+        let writer =
+            BlockWriterRemote::new(fs_context, block, worker_addr, pos, block_size).await?;
+        Ok(Remote(writer))
     }
 
     // Create new WriterAdapter
@@ -339,29 +380,27 @@ impl WriterAdapter {
                 Ok(writer) => Local(writer),
                 Err(FsError::NoLocalPath(_)) => {
                     // Server has no local path for this block (e.g. SPDK bdev).
-                    // BlockWriterLocal already aborted the open; retry via remote.
-                    let writer = BlockWriterRemote::new(
+                    // BlockWriterLocal already aborted the open; retry via remote/RDMA.
+                    Self::open_remote(
                         &fs_context,
                         located_block.block.clone(),
                         worker_addr.clone(),
                         pos,
                         block_size,
                     )
-                    .await?;
-                    Remote(writer)
+                    .await?
                 }
                 Err(e) => return Err(e),
             }
         } else {
-            let writer = BlockWriterRemote::new(
+            Self::open_remote(
                 &fs_context,
                 located_block.block.clone(),
                 worker_addr.clone(),
                 pos,
                 block_size,
             )
-            .await?;
-            Remote(writer)
+            .await?
         };
 
         Ok(adapter)
@@ -615,6 +654,12 @@ impl BlockWriter {
                         e.ctx(format!(
                             "failed to drain writes on {}",
                             remote.worker_address()
+                        ))
+                    }),
+                    Rdma(rdma) => rdma.drain_writes().await.map_err(|e| {
+                        e.ctx(format!(
+                            "failed to drain writes on {}",
+                            rdma.worker_address()
                         ))
                     }),
                     Local(_) => Ok(()),

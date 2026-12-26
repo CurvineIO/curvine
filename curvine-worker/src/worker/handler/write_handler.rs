@@ -106,6 +106,9 @@ impl WriteHandler {
     }
 
     pub fn write(&mut self, msg: &Message) -> FsResult<Message> {
+        // Switching an open RDMA session to TCP fallback resumes cleanly from durable_pos
+        // on the same WriteHandler, so clear the RDMA sequence gate once TCP data arrives.
+        self.rdma_gate = None;
         self.session.write_chunk(
             msg.req_id(),
             || {

@@ -124,7 +124,6 @@ impl TransferServer {
             return Err(FsError::common("batch Load requires a PostgreSQL transfer store").into());
         }
         conf.client.rdma.validate()?;
-        conf.client.rdma.ensure_tcp_fallback_allowed()?;
         let enabled_kinds = conf.transfer.parsed_enabled_kinds()?;
         Logger::init(conf.transfer.log.clone());
         let _ = TransferMetrics::get()?;

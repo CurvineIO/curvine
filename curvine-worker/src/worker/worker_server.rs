@@ -89,7 +89,11 @@ impl WorkerService {
         conf.worker.validate_follower_reports()?;
         conf.worker.rdma.validate()?;
         conf.client.rdma.validate()?;
-        conf.client.rdma.ensure_tcp_fallback_allowed()?;
+        let _ = curvine_client_core::block::RdmaClientEnv::from_client_conf(
+            &conf.client.rdma,
+            &conf.client.hostname,
+            "worker-preflight",
+        )?;
         Ok(())
     }
 
@@ -519,6 +523,7 @@ mod transfer_runtime_tests {
 
         client_fail_conf.worker.data_dir = vec![dir.to_string_lossy().into_owned()];
         client_fail_conf.client.rdma.enabled = true;
+        client_fail_conf.client.rdma.backend = "libfabric".to_string();
         client_fail_conf.client.rdma.fallback = "fail".to_string();
         let err = match Worker::with_conf(client_fail_conf.clone()) {
             Ok(_) => panic!("expected Worker::with_conf to reject client.rdma.fallback=fail"),

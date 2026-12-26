@@ -21,6 +21,9 @@ pub use self::block_writer_remote::BlockWriterRemote;
 mod block_writer_local;
 pub use self::block_writer_local::BlockWriterLocal;
 
+mod block_writer_rdma;
+pub(crate) use self::block_writer_rdma::{BlockWriterRdma, RdmaWriteOpen};
+
 mod batch_block_writer_remote;
 pub use self::batch_block_writer_remote::BatchBlockWriterRemote;
 
@@ -45,6 +48,9 @@ pub use self::block_reader_local::BlockReaderLocal;
 mod block_reader_remote;
 pub use self::block_reader_remote::BlockReaderRemote;
 
+mod block_reader_rdma;
+pub(crate) use self::block_reader_rdma::{BlockReaderRdma, RdmaReadOpen};
+
 mod block_reader_hole;
 pub use self::block_reader_hole::BlockReaderHole;
 
@@ -53,3 +59,6 @@ pub use self::batch_block_writer_local::BatchBlockWriterLocal;
 
 mod block_client_pool;
 pub use self::block_client_pool::BlockClientPool;
+
+mod rdma_env;
+pub use self::rdma_env::{RdmaClientConn, RdmaClientEnv};

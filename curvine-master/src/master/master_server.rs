@@ -196,7 +196,6 @@ impl Master {
 
         if conf.transfer.is_embedded() {
             conf.client.rdma.validate()?;
-            conf.client.rdma.ensure_tcp_fallback_allowed()?;
         }
 
         // step1: Create a journal system, the journal system determines how to create a fs dir.

@@ -316,3 +316,270 @@ fn successful_complete_releases_worker_write_lease_while_connection_stays_open()
         assert_lease_released(&store).await;
     });
 }
+
+#[test]
+fn rdma_inv07_mid_write_fault_resumes_over_tcp_and_read_falls_back() {
+    use curvine_client_core::block::{BlockReader, BlockWriter};
+    use curvine_client_core::file::FsContext;
+    use curvine_model::{LocatedBlock, WorkerAddress};
+
+    let mut conf = ClusterConf {
+        format_worker: true,
+        worker: WorkerConf {
+            io_threads: 1,
+            worker_threads: 1,
+            scheduler_threads: 1,
+            executor_threads: 1,
+            dir_reserved: "0".to_string(),
+            data_dir: vec![format!(
+                "[MEM:8MB]../testing/worker-rdma-inv07-{}",
+                Utils::uuid()
+            )],
+            ..WorkerConf::default()
+        },
+        ..ClusterConf::default()
+    };
+    conf.worker.rdma.enabled = true;
+    conf.worker.rdma.backend = "tcp-rma".to_string();
+    conf.worker.rdma.chunk_size = "256KB".to_string();
+    conf.worker.rdma.mr_pool = "4MB".to_string();
+    conf.worker.rdma.hugepage = false;
+    conf.worker.rdma.fallback = "fail".to_string();
+
+    let _worker = Worker::with_conf(conf.clone()).unwrap();
+    let rt = Arc::new(AsyncRuntime::new("worker-rdma-inv07", 2, 2));
+    let service =
+        WorkerService::with_conf(&conf, rt.clone(), "rdma-inv07-sess".to_string()).unwrap();
+    let handler_view = service.get_message_handler(None);
+    let plane = handler_view.rdma_plane.clone().unwrap();
+    let fault_hook = plane.tcp_rma_fault_hook().unwrap().clone();
+    let port = NetUtils::hold_available_port();
+    let server = RpcServer::with_rt(
+        rt.clone(),
+        ServerConf {
+            timeout_ms: 5000,
+            close_idle: false,
+            enable_splice: false,
+            ..ServerConf::with_hostname("127.0.0.1", port)
+        },
+        service,
+    );
+    let mut listener = server.new_state_listener();
+    let rt_handle = rt.clone();
+    rt.block_on(async move {
+        let _task = ServerTask(rt_handle.spawn(async move {
+            server.run().await.unwrap();
+        }));
+        timeout(WATCHDOG, listener.wait_running())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let mut client_conf = ClusterConf::default();
+        client_conf.client.short_circuit = false;
+        client_conf.client.enable_block_conn_pool = true;
+        client_conf.client.block_size = 2 * 1024 * 1024;
+        client_conf.client.write_chunk_size = 128 * 1024;
+        client_conf.client.read_chunk_size = 128 * 1024;
+        client_conf.client.write_pipeline_depth = 2;
+        client_conf.client.read_pipeline_depth = 2;
+        client_conf.client.rdma.enabled = true;
+        client_conf.client.rdma.backend = "tcp-rma".to_string();
+        client_conf.client.rdma.chunk_size = "256KB".to_string();
+        client_conf.client.rdma.mr_pool = "4MB".to_string();
+        client_conf.client.rdma.hugepage = false;
+        client_conf.client.rdma.fallback = "tcp".to_string();
+        client_conf.client.rdma.small_io_write = "64KB".to_string();
+        client_conf.client.rdma.small_io_read = "32KB".to_string();
+
+        let fs_ctx = Arc::new(FsContext::with_rt(client_conf, rt_handle.clone()).unwrap());
+        let worker_addr = WorkerAddress {
+            worker_id: 1,
+            hostname: "127.0.0.1".to_string(),
+            ip_addr: "127.0.0.1".to_string(),
+            rpc_port: port.into(),
+            web_port: 8998,
+        };
+
+        // Case A: Mid-write worker RDMA_READ fault -> QueryWriteProgress -> TCP resume -> clean Commit!
+        let blk1 = ExtendedBlock::new(991001, 0, StorageType::Mem, FileType::File);
+        let locate1 = LocatedBlock::new(blk1.clone(), vec![worker_addr.clone()]);
+        let chunk_size = 128 * 1024usize;
+        let num_chunks = 5usize;
+        let payload1: Vec<u8> = (0..(chunk_size * num_chunks))
+            .map(|i| ((i * 13 + 7) % 251) as u8)
+            .collect();
+
+        let mut writer = BlockWriter::new(fs_ctx.clone(), locate1, 0, 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        // Write first chunk and flush so Worker ProgressRing advances `durable_pos` to chunk_size.
+        writer
+            .write(DataSlice::mem_slice(&payload1[..chunk_size]))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        // Inject QP fatal error on Worker's next RDMA_READ pull from client MR!
+        fault_hook.inject_next_read_fatal();
+        for c in 1..num_chunks {
+            let start = c * chunk_size;
+            let end = start + chunk_size;
+            writer
+                .write(DataSlice::mem_slice(&payload1[start..end]))
+                .await
+                .unwrap();
+        }
+        let commit = writer.complete().await.unwrap();
+        assert_eq!(commit.block_len, payload1.len() as i64);
+
+        // Wait past circuit cooldown? No — test circuit breaker open reads cleanly via TCP first,
+        // and verify zero corruption on readback.
+        let mut read_blk1 = blk1.clone();
+        read_blk1.len = payload1.len() as i64;
+        let mut reader = BlockReader::new(
+            fs_ctx.clone(),
+            LocatedBlock::new(read_blk1, vec![worker_addr.clone()]),
+            0,
+        )
+        .await
+        .unwrap();
+        let mut got1 = Vec::with_capacity(payload1.len());
+        while reader.has_remaining() {
+            let s = reader.read().await.unwrap();
+            if s.is_empty() {
+                break;
+            }
+            got1.extend_from_slice(s.as_slice());
+        }
+        reader.complete().await.unwrap();
+        assert_eq!(got1, payload1);
+
+        // Case B: Mid-read worker RDMA_WRITE_WITH_IMM fault -> Client BlockReaderRdma TCP fallback!
+        // Open a fresh FsContext (untripped circuit) using same server.
+        let fs_ctx2 =
+            Arc::new(FsContext::with_rt(fs_ctx.cluster_conf(), rt_handle.clone()).unwrap());
+        let blk2 = ExtendedBlock::new(991002, 0, StorageType::Mem, FileType::File);
+        let payload2: Vec<u8> = (0..(chunk_size * 4))
+            .map(|i| ((i * 29 + 3) % 251) as u8)
+            .collect();
+        let mut writer2 = BlockWriter::new(
+            fs_ctx2.clone(),
+            LocatedBlock::new(blk2.clone(), vec![worker_addr.clone()]),
+            0,
+            2 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        for chunk in payload2.chunks(chunk_size) {
+            writer2.write(DataSlice::mem_slice(chunk)).await.unwrap();
+        }
+        writer2.complete().await.unwrap();
+
+        let mut read_blk2 = blk2;
+        read_blk2.len = payload2.len() as i64;
+        let mut reader2 = BlockReader::new(
+            fs_ctx2.clone(),
+            LocatedBlock::new(read_blk2, vec![worker_addr.clone()]),
+            0,
+        )
+        .await
+        .unwrap();
+        // Inject fault on Worker's RDMA_WRITE_WITH_IMM for a read chunk.
+        fault_hook.inject_next_write_fatal();
+        let mut got2 = Vec::with_capacity(payload2.len());
+        while reader2.has_remaining() {
+            let s = reader2.read().await.unwrap();
+            if s.is_empty() {
+                break;
+            }
+            got2.extend_from_slice(s.as_slice());
+        }
+        reader2.complete().await.unwrap();
+        assert_eq!(got2, payload2);
+
+        // Case C (P0 #1 & #2): Write [0..256KB], seek(0), pipeline [seq 0, seq 1] with
+        // fault on second chunk -> no StreamHandler deadlock, ProgressRing tracks post-seek
+        // cursor (128KB), TCP resume finishes cleanly with zero stale pre-seek bytes.
+        let fs_ctx3 =
+            Arc::new(FsContext::with_rt(fs_ctx.cluster_conf(), rt_handle.clone()).unwrap());
+        let blk3 = ExtendedBlock::new(991003, 0, StorageType::Mem, FileType::File);
+        let pre_seek: Vec<u8> = vec![0xAA; chunk_size * 2];
+        let post_seek: Vec<u8> = (0..(chunk_size * 2))
+            .map(|i| ((i * 7 + 19) % 251) as u8)
+            .collect();
+        let mut writer3 = BlockWriter::new(
+            fs_ctx3.clone(),
+            LocatedBlock::new(blk3.clone(), vec![worker_addr.clone()]),
+            0,
+            2 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        for c in pre_seek.chunks(chunk_size) {
+            writer3.write(DataSlice::mem_slice(c)).await.unwrap();
+        }
+        writer3.seek(0).await.unwrap();
+        // Chunk 0 after seek: allow to succeed; Chunk 1 after seek: inject fault!
+        writer3
+            .write(DataSlice::mem_slice(&post_seek[..chunk_size]))
+            .await
+            .unwrap();
+        writer3.flush().await.unwrap();
+        fault_hook.inject_next_read_fatal();
+        writer3
+            .write(DataSlice::mem_slice(&post_seek[chunk_size..]))
+            .await
+            .unwrap();
+        writer3.complete().await.unwrap();
+
+        let mut read_blk3 = blk3;
+        read_blk3.len = post_seek.len() as i64;
+        let mut reader3 = BlockReader::new(
+            fs_ctx3,
+            LocatedBlock::new(read_blk3, vec![worker_addr.clone()]),
+            0,
+        )
+        .await
+        .unwrap();
+        let mut got3 = Vec::with_capacity(post_seek.len());
+        while reader3.has_remaining() {
+            let s = reader3.read().await.unwrap();
+            if s.is_empty() {
+                break;
+            }
+            got3.extend_from_slice(s.as_slice());
+        }
+        reader3.complete().await.unwrap();
+        assert_eq!(got3, post_seek);
+
+        // Case D (P0 #1 + P1 #3): fallback="fail" pipelined pre-turn failure rejects blind Complete!
+        let mut fail_conf = fs_ctx.cluster_conf();
+        fail_conf.client.rdma.fallback = "fail".to_string();
+        fail_conf.client.write_pipeline_depth = 4;
+        let fs_ctx_fail = Arc::new(FsContext::with_rt(fail_conf, rt_handle).unwrap());
+        let blk4 = ExtendedBlock::new(991004, 0, StorageType::Mem, FileType::File);
+        let mut writer4 = BlockWriter::new(
+            fs_ctx_fail,
+            LocatedBlock::new(blk4, vec![worker_addr]),
+            0,
+            2 * 1024 * 1024,
+        )
+        .await
+        .unwrap();
+        fault_hook.inject_next_read_fatal();
+        writer4
+            .write(DataSlice::mem_slice(&post_seek[..chunk_size]))
+            .await
+            .unwrap();
+        writer4
+            .write(DataSlice::mem_slice(&post_seek[chunk_size..]))
+            .await
+            .unwrap();
+        // Pipelined drain inside complete() must return error cleanly (no deadlock, no blind commit).
+        assert!(writer4.complete().await.is_err());
+        assert!(writer4.seek(0).await.is_err());
+        assert!(writer4.flush().await.is_err());
+        writer4.cancel().await.unwrap();
+    });
+}

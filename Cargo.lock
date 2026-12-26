@@ -2208,6 +2208,7 @@ version = "0.6.1-alpha"
 dependencies = [
  "async-stream",
  "bytes",
+ "crc32c",
  "curvine-config",
  "curvine-core-error",
  "curvine-error",
@@ -2217,6 +2218,8 @@ dependencies = [
  "curvine-model",
  "curvine-net",
  "curvine-proto",
+ "curvine-rdma",
+ "curvine-rdma-verbs",
  "curvine-rpc",
  "curvine-runtime",
  "curvine-sys",

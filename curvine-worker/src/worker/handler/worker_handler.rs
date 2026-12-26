@@ -529,12 +529,9 @@ impl WorkerHandler {
                 }
             }
         };
-        let (endpoint, remote_rkey) = match conn.resolve_token(&token) {
-            Ok(pair) => pair,
-            Err(e) => return Ok(msg.error_ext(&e)),
-        };
-
-        // Acquire block_id + sequence gate BEFORE `.await` and immediately drop mutex.
+        // Acquire block_id + sequence gate BEFORE `.await` and immediately drop mutex
+        // so any subsequent resolve/MR/pull failure can abort `gate` cleanly without
+        // deadlocking pipelined `StreamHandler` turns or allowing a blind `Complete`.
         let req_id = msg.req_id();
         let (block_id, gate) = {
             let mut guard = self.handler.lock();
@@ -556,12 +553,20 @@ impl WorkerHandler {
             }
         };
 
+        let (endpoint, remote_rkey) = match conn.resolve_token(&token) {
+            Ok(pair) => pair,
+            Err(e) => {
+                gate.abort(e.to_string());
+                return Ok(msg.error_ext(&e));
+            }
+        };
+
         let lease = match plane.mr_pool().acquire().await {
             Ok(l) => l,
             Err(e) => {
-                return Ok(msg.error_ext(&FsError::common(format!(
-                    "worker mr_pool acquire failed: {e}"
-                ))));
+                let fs_err = FsError::common(format!("worker mr_pool acquire failed: {e}"));
+                gate.abort(fs_err.to_string());
+                return Ok(msg.error_ext(&fs_err));
             }
         };
 
@@ -576,14 +581,11 @@ impl WorkerHandler {
                 let fs_err = FsError::io(std::io::Error::other(format!(
                     "rdma read_from_remote failed: {e}"
                 )));
-                if !e.is_pre_submission_quiescent() {
-                    plane
-                        .progress_ring()
-                        .mark_aborted((block_id, token.session_nonce, req_id));
-                    self.abort_rdma_write_session(req_id, "rdma transfer failure", &fs_err)
-                        .await;
-                    gate.abort(fs_err.to_string());
-                }
+                // Storage has not been touched for this slice: always abort the RDMA
+                // sequence gate (unblocking pipelined `N+1` turns and rejecting a blind
+                // `Complete`) while keeping `BlockWriteSession` open at `durable_pos`
+                // and `ProgressRing.aborted = false` for QueryWriteProgress TCP resume.
+                gate.abort(fs_err.to_string());
                 return Ok(msg.error_ext(&fs_err));
             }
         };
@@ -653,12 +655,12 @@ impl WorkerHandler {
 
         match write_outcome {
             Ok(Ok(durable_pos)) => {
-                turn_guard.complete();
                 plane.progress_ring().advance_durable(
                     (block_id, token.session_nonce, req_id),
                     durable_pos,
                     token.seq_id as i32,
                 );
+                turn_guard.complete();
                 Ok(msg.success())
             }
             Ok(Err(e)) => {

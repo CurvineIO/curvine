@@ -15,7 +15,8 @@
 #![allow(clippy::too_many_arguments)]
 
 use crate::block::{
-    BlockClientPool, BlockReadContext, CreateBatchBlockContext, CreateBlockContext,
+    BlockClientPool, BlockReadContext, CreateBatchBlockContext, CreateBlockContext, RdmaClientConn,
+    RdmaClientEnv,
 };
 use crate::file::FsContext;
 use curvine_config::ClientConf;
@@ -30,6 +31,8 @@ use curvine_proto::{
     BlockReadRequest, BlockReadResponse, BlockWriteRequest, BlockWriteResponse,
     BlocksBatchCommitRequest, BlocksBatchWriteRequest, BlocksBatchWriteResponse,
     ComponentInfoProto, DataHeaderProto, FileWriteData, FilesBatchWriteRequest,
+    QueryWriteProgressRequest, QueryWriteProgressResponse, RdmaBootstrapRequest,
+    RdmaBootstrapResponse,
 };
 use curvine_rpc::client::RpcClient;
 use curvine_rpc::message::{Builder, Message, RequestStatus};
@@ -73,6 +76,8 @@ pub struct BlockClient {
     /// per connection. Constant for the process, built once per client and
     /// cloned into each request. Legacy workers ignore the unknown field.
     component_info: ComponentInfoProto,
+    /// Negotiated connection-level RDMA RC QPs bound to this TCP socket.
+    rdma_conn: Option<Arc<RdmaClientConn>>,
 }
 
 impl Drop for BlockClient {
@@ -96,7 +101,210 @@ impl BlockClient {
             component_info: ProtoUtils::component_version_to_pb(
                 &curvine_sys::version::component_version("client"),
             ),
+            rdma_conn: None,
         }
+    }
+
+    pub(crate) fn invalidate_rdma_conn(&mut self) {
+        if let Some(conn) = self.rdma_conn.take() {
+            conn.close_all();
+        }
+    }
+
+    /// Negotiates connection-level RC QP endpoints over this TCP `BlockClient`.
+    /// Returns `Ok(None)` only when `[client.rdma].fallback == "tcp"` and RDMA is
+    /// unavailable/rejected while the TCP socket remains usable; returns
+    /// `Err(FsError::unsupported(..))` when `fallback == "fail"`.
+    pub(crate) async fn ensure_rdma_bootstrapped(
+        &mut self,
+        env: &RdmaClientEnv,
+    ) -> FsResult<Option<Arc<RdmaClientConn>>> {
+        if let Some(reason) = env.is_worker_tripped(&self.worker_addr) {
+            self.invalidate_rdma_conn();
+            if env.allows_tcp_fallback() {
+                return Ok(None);
+            }
+            return Err(FsError::unsupported(format!(
+                "RDMA circuit open for {}: {reason}",
+                self.worker_addr
+            )));
+        }
+
+        if let Some(conn) = self.rdma_conn.as_ref() {
+            let epoch_stale = env
+                .expected_worker_epoch(&self.worker_addr)
+                .is_some_and(|e| e != conn.worker_boot_epoch);
+            let endpoint_alive = conn.select_endpoint(None).is_some_and(|ep| ep.is_alive());
+            if !epoch_stale && endpoint_alive {
+                return Ok(Some(Arc::clone(conn)));
+            }
+            self.invalidate_rdma_conn();
+        }
+
+        let (pendings, client_rails) = match env.prepare_bootstrap_endpoints() {
+            Ok(v) => v,
+            Err(e) => {
+                let reason = e.to_string();
+                env.trip_worker(&self.worker_addr, &reason);
+                if env.allows_tcp_fallback() {
+                    return Ok(None);
+                }
+                return Err(FsError::unsupported(format!(
+                    "RDMA client rail preparation failed for {}: {reason}",
+                    self.worker_addr
+                )));
+            }
+        };
+
+        let req = RdmaBootstrapRequest {
+            client_name: self.client_name.clone(),
+            backend: env.backend_kind().as_str().to_string(),
+            client_boot_epoch: env.client_boot_epoch(),
+            client_rails,
+            component_info: Some(self.component_info.clone()),
+        };
+        let req_id = curvine_runtime::common::Utils::req_id();
+        let msg = Builder::new()
+            .code(RpcCode::RdmaBootstrap)
+            .request(RequestStatus::Rpc)
+            .req_id(req_id)
+            .seq_id(0)
+            .proto_header(req)
+            .build();
+
+        let reply = match self.rpc(msg).await {
+            Ok(r) => r,
+            Err(e) => {
+                if !self.is_active() {
+                    return Err(e);
+                }
+                let reason = format!("RdmaBootstrap RPC failed: {e}");
+                env.trip_worker(&self.worker_addr, &reason);
+                if env.allows_tcp_fallback() {
+                    return Ok(None);
+                }
+                return Err(FsError::unsupported(reason));
+            }
+        };
+
+        let resp: RdmaBootstrapResponse = reply.parse_header()?;
+        if !resp.accepted {
+            let reason = resp
+                .fallback_reason
+                .unwrap_or_else(|| "worker declined RDMA bootstrap".to_string());
+            env.trip_worker(&self.worker_addr, &reason);
+            if env.allows_tcp_fallback() {
+                return Ok(None);
+            }
+            return Err(FsError::unsupported(format!(
+                "worker {} rejected RDMA bootstrap: {reason}",
+                self.worker_addr
+            )));
+        }
+
+        let _ = env.observe_worker_epoch(&self.worker_addr, resp.worker_boot_epoch);
+        let mut pairs = Vec::with_capacity(pendings.len());
+        let mut last_err = None;
+        for ((client_rail_idx, pending), worker_rail) in
+            pendings.into_iter().zip(resp.worker_rails.iter())
+        {
+            let Some(blob) = worker_rail.handshake_blob.as_deref() else {
+                continue;
+            };
+            match pending.activate(blob).await {
+                Ok(ep) => pairs.push((client_rail_idx, ep)),
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                }
+            }
+        }
+        if pairs.is_empty() {
+            let reason = last_err
+                .unwrap_or_else(|| "worker returned no usable RDMA rail handshakes".to_string());
+            env.trip_worker(&self.worker_addr, &reason);
+            if env.allows_tcp_fallback() {
+                return Ok(None);
+            }
+            return Err(FsError::unsupported(format!(
+                "RDMA endpoint activation failed for {}: {reason}",
+                self.worker_addr
+            )));
+        }
+
+        let max_chunk_size = (resp.max_chunk_size as usize)
+            .min(env.max_chunk_size())
+            .max(1);
+        let max_inflight = (resp.max_inflight as usize).min(env.max_inflight()).max(1);
+        let conn =
+            RdmaClientConn::new(resp.worker_boot_epoch, max_chunk_size, max_inflight, pairs)?;
+        self.rdma_conn = Some(Arc::clone(&conn));
+        Ok(Some(conn))
+    }
+
+    pub(crate) async fn send_rdma_write(
+        &self,
+        req_id: i64,
+        seq_id: i32,
+        header: DataHeaderProto,
+    ) -> FsResult<()> {
+        let msg = Builder::new()
+            .code(RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(req_id)
+            .seq_id(seq_id)
+            .proto_header(header)
+            .build();
+        let client = try_option_ref!(self.client);
+        let msg = self.wrap_replication(msg);
+        run_io(client, client.timeout_send(self.timeout, msg)).await
+    }
+
+    pub(crate) async fn send_rdma_read(
+        &self,
+        req_id: i64,
+        seq_id: i32,
+        header: DataHeaderProto,
+    ) -> FsResult<()> {
+        let msg = Builder::new()
+            .code(RpcCode::ReadBlock)
+            .request(RequestStatus::Running)
+            .req_id(req_id)
+            .seq_id(seq_id)
+            .proto_header(header)
+            .build();
+        let client = try_option_ref!(self.client);
+        run_io(client, client.timeout_send(self.timeout, msg)).await
+    }
+
+    pub(crate) async fn receive_rdma_read_header(
+        &self,
+        req_id: i64,
+        seq_id: i32,
+    ) -> FsResult<DataHeaderProto> {
+        let msg = self.receive_running(req_id, seq_id).await?;
+        Ok(msg.parse_header()?)
+    }
+
+    pub(crate) async fn query_write_progress(
+        &self,
+        block_id: i64,
+        session_nonce: u64,
+        write_req_id: i64,
+    ) -> FsResult<QueryWriteProgressResponse> {
+        let req = QueryWriteProgressRequest {
+            block_id,
+            session_nonce,
+            req_id: write_req_id,
+        };
+        let msg = Builder::new()
+            .code(RpcCode::QueryWriteProgress)
+            .request(RequestStatus::Rpc)
+            .req_id(curvine_runtime::common::Utils::req_id())
+            .seq_id(0)
+            .proto_header(req)
+            .build();
+        let rep = self.rpc(msg).await?;
+        Ok(rep.parse_header()?)
     }
 
     pub fn set_pool(&mut self, pool: Arc<BlockClientPool>) {
@@ -730,5 +938,76 @@ mod tests {
                 .to_string()
                 .contains("unnegotiated TCP BlockClient"));
         }
+    }
+
+    #[tokio::test]
+    async fn rdma_bootstrap_rejection_circuit_breaker_and_epoch_rotation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker_addr = WorkerAddress {
+            worker_id: 9,
+            hostname: addr.ip().to_string(),
+            ip_addr: addr.ip().to_string(),
+            rpc_port: addr.port().into(),
+            ..Default::default()
+        };
+
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut hdr_buf = [0u8; 28];
+            if sock.read_exact(&mut hdr_buf).await.is_err() {
+                return;
+            }
+            let _ = &sock;
+            let _ = sock.shutdown().await;
+        });
+
+        let mut conf = ClusterConf::default();
+        conf.client.rdma.enabled = true;
+        conf.client.rdma.backend = "tcp-rma".to_string();
+        conf.client.rdma.chunk_size = "64KB".to_string();
+        conf.client.rdma.mr_pool = "2MB".to_string();
+        conf.client.rdma.hugepage = false;
+        conf.client.rdma.fallback = "tcp".to_string();
+
+        let rt = Arc::new(Runtime::new("rdma-boot-unit", 1, 1));
+        let ctx_tcp = FsContext::with_rt(conf.clone(), rt.clone()).unwrap();
+        let env_tcp = ctx_tcp.rdma_env().unwrap();
+
+        let raw = ctx_tcp
+            .connector
+            .factory()
+            .create(
+                &curvine_net::net::InetAddr::new(addr.ip().to_string(), addr.port()),
+                false,
+            )
+            .await
+            .unwrap();
+        let mut client = BlockClient::new(raw, worker_addr.clone(), &ctx_tcp);
+
+        env_tcp.trip_worker(&worker_addr, "simulated worker offline");
+        // Circuit open + fallback="tcp" returns Ok(None) cleanly without RPC.
+        assert!(client
+            .ensure_rdma_bootstrapped(env_tcp)
+            .await
+            .unwrap()
+            .is_none());
+
+        conf.client.rdma.fallback = "fail".to_string();
+        let ctx_fail = FsContext::with_rt(conf, rt).unwrap();
+        let env_fail = ctx_fail.rdma_env().unwrap();
+        env_fail.trip_worker(&worker_addr, "strict fail check");
+        let err = client
+            .ensure_rdma_bootstrapped(env_fail)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("RDMA circuit open"));
+
+        assert!(!env_tcp.observe_worker_epoch(&worker_addr, 11));
+        assert!(env_tcp.observe_worker_epoch(&worker_addr, 12));
+        drop(client);
+        server_task.abort();
     }
 }

@@ -20,6 +20,9 @@ curvine-model = { workspace = true }
 curvine-fs-api = { workspace = true }
 curvine-config = { workspace = true }
 curvine-metrics = { workspace = true }
+curvine-rdma = { workspace = true }
+curvine-rdma-verbs = { workspace = true }
+crc32c = { workspace = true }
 once_cell = { workspace = true }
 hyper = { workspace = true }
 prost = { workspace = true }

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::block::{BlockClient, BlockClientPool, WriteLimiter};
+use crate::block::{BlockClient, BlockClientPool, RdmaClientEnv, WriteLimiter};
 use crate::file::WriteBudget;
 use crate::file::{FsClient, MasterHandshake, SessionPathTracker, WorkerPrecheck};
 use crate::ClientMetrics;
@@ -96,13 +96,15 @@ pub struct FsContext {
     // false and is cleared on any failure, so a lock is only stamped
     // session-owned while a lease is actually confirmed (#1878).
     session_active: AtomicBool,
-    // Local mount path this session serves, carried on every `ClientHeartbeat`
+    /// Local mount path this session serves, carried on every `ClientHeartbeat`
     // so the master can attribute a session to a mount and `/api/sessions` can
     // name the mount behind a zombie row (#2930). Only the FUSE mount knows it;
     // SDK/CLI/data-transfer sessions never set it and keep reporting `None`.
     // Interior mutability because the context is shared behind an `Arc` and the
     // mount path is recorded after construction.
     session_mount_point: FastRwLock<Option<String>>,
+    /// Client-side RDMA environment (None when `[client.rdma].enabled = false` or degraded to TCP).
+    pub(crate) rdma_env: Option<Arc<RdmaClientEnv>>,
 }
 
 impl FsContext {
@@ -140,10 +142,6 @@ impl FsContext {
             .rdma
             .validate()
             .map_err(|e| FsError::common(e.to_string()))?;
-        conf.client
-            .rdma
-            .ensure_tcp_fallback_allowed()
-            .map_err(|e| FsError::unsupported(e.to_string()))?;
 
         let client_name = client_name
             .map(|name| name.trim().to_string())
@@ -157,6 +155,11 @@ impl FsContext {
             ip_addr: ip,
             port: 0,
         };
+        let rdma_env = RdmaClientEnv::from_client_conf(
+            &conf.client.rdma,
+            &client_addr.hostname,
+            &client_addr.client_name,
+        )?;
 
         CLIENT_METRICS
             .get_or_init(|| ClientMetrics::new(&conf.client.metadata_operation_buckets).unwrap());
@@ -209,6 +212,7 @@ impl FsContext {
             handshake_started: AtomicBool::new(false),
             session_active: AtomicBool::new(false),
             session_mount_point: FastRwLock::new(None),
+            rdma_env,
         };
         Ok(context)
     }
@@ -409,6 +413,10 @@ impl FsContext {
 
     pub fn write_limiter(&self) -> &Arc<WriteLimiter> {
         &self.write_limiter
+    }
+
+    pub fn rdma_env(&self) -> Option<&Arc<RdmaClientEnv>> {
+        self.rdma_env.as_ref()
     }
 
     pub fn get_metrics<'a>() -> &'a ClientMetrics {
@@ -745,19 +753,30 @@ mod tests {
     }
 
     #[test]
-    fn client_context_rejects_rdma_fail_fallback_until_transport_is_wired() {
+    fn client_context_wires_rdma_env_and_rejects_unavailable_fail_fallback() {
         let mut conf = ClusterConf::default();
         conf.client.rdma.enabled = true;
+        conf.client.rdma.backend = "libfabric".to_string();
         conf.client.rdma.fallback = "tcp".to_string();
-        assert!(FsContext::new(conf.clone()).is_ok());
+        let tcp_ctx = FsContext::new(conf.clone()).unwrap();
+        assert!(tcp_ctx.rdma_env().is_none());
 
         conf.client.rdma.fallback = "fail".to_string();
-        let err = match FsContext::new(conf) {
-            Ok(_) => panic!("expected FsContext::new to reject client.rdma.fallback=fail"),
+        let err = match FsContext::new(conf.clone()) {
+            Ok(_) => {
+                panic!("expected FsContext::new to reject unavailable backend with fallback=fail")
+            }
             Err(err) => err,
         };
         assert!(matches!(err.kind(), curvine_error::ErrorKind::Unsupported));
         assert!(err.to_string().contains("client.rdma"));
+
+        conf.client.rdma.backend = "tcp-rma".to_string();
+        conf.client.rdma.chunk_size = "64KB".to_string();
+        conf.client.rdma.mr_pool = "2MB".to_string();
+        conf.client.rdma.hugepage = false;
+        let rdma_ctx = FsContext::new(conf).unwrap();
+        assert!(rdma_ctx.rdma_env().is_some());
 
         // Structural validation errors (invalid backend, unaligned chunk_size,
         // max_inflight = 0) are rejected on direct FsContext construction even

@@ -103,7 +103,9 @@ impl ProgressRing {
     pub fn advance_durable(&self, key: ProgressKey, durable_pos: i64, seq_id: i32) {
         let mut inner = self.inner.lock();
         if let Some(entry) = inner.entries.get_mut(&key) {
-            entry.durable_pos = entry.durable_pos.max(durable_pos);
+            // Strictly ordered by `RdmaWriteSeqGate`, so post-seek overwrites
+            // legitimately move the active cursor to a smaller offset.
+            entry.durable_pos = durable_pos.max(0);
             entry.last_seq_id = entry.last_seq_id.max(seq_id);
             return;
         }

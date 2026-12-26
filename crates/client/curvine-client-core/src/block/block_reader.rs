@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::block::block_reader::ReaderAdapter::{Hole, Local, Remote};
+use crate::block::block_reader::ReaderAdapter::{Hole, Local, Rdma, Remote};
 use crate::block::block_reader_local::LocalReaderOpen;
-use crate::block::{BlockReaderHole, BlockReaderLocal, BlockReaderRemote};
+use crate::block::{
+    BlockReaderHole, BlockReaderLocal, BlockReaderRdma, BlockReaderRemote, RdmaReadOpen,
+};
 use crate::file::FsContext;
 use curvine_core_error::ErrorExt;
 use curvine_error::FsError;
@@ -29,14 +31,36 @@ use std::sync::Arc;
 enum ReaderAdapter {
     Local(BlockReaderLocal),
     Remote(BlockReaderRemote),
+    Rdma(BlockReaderRdma),
     Hole(BlockReaderHole),
 }
 
 impl ReaderAdapter {
+    async fn open_remote(
+        fs_context: Arc<FsContext>,
+        block: ExtendedBlock,
+        loc: WorkerAddress,
+        off: i64,
+        len: i64,
+    ) -> FsResult<Self> {
+        if let Some(env) = fs_context.rdma_env().cloned() {
+            if env.should_use_rdma_read(len - off) {
+                return match BlockReaderRdma::open(fs_context, block, loc, off, len, env).await? {
+                    RdmaReadOpen::Rdma(reader) => Ok(Rdma(reader)),
+                    RdmaReadOpen::Remote(reader) => Ok(Remote(*reader)),
+                };
+            }
+        }
+        BlockReaderRemote::new(&fs_context, block, loc, off, len)
+            .await
+            .map(Remote)
+    }
+
     async fn read(&mut self) -> FsResult<DataSlice> {
         match self {
             Local(r) => r.read().await,
             Remote(r) => r.read().await,
+            Rdma(r) => r.read().await,
             Hole(r) => r.read(),
         }
     }
@@ -46,6 +70,7 @@ impl ReaderAdapter {
         match self {
             Local(r) => r.blocking_read(),
             Remote(r) => rt.block_on(r.read()),
+            Rdma(r) => rt.block_on(r.read()),
             Hole(r) => r.read(),
         }
     }
@@ -54,6 +79,7 @@ impl ReaderAdapter {
         match self {
             Local(r) => r.complete().await,
             Remote(r) => r.complete().await,
+            Rdma(r) => r.complete().await,
             Hole(r) => r.complete(),
         }
     }
@@ -62,6 +88,7 @@ impl ReaderAdapter {
         match self {
             Local(r) => r.remaining(),
             Remote(r) => r.remaining(),
+            Rdma(r) => r.remaining(),
             Hole(r) => r.remaining(),
         }
     }
@@ -70,13 +97,16 @@ impl ReaderAdapter {
         match self {
             Local(r) => r.seek(pos),
             Remote(r) => r.seek(pos),
+            Rdma(r) => r.seek(pos),
             Hole(r) => r.seek(pos),
         }
     }
 
     fn set_prefetch_end(&mut self, end: i64) {
-        if let Remote(r) = self {
-            r.set_prefetch_end(end)
+        match self {
+            Remote(r) => r.set_prefetch_end(end),
+            Rdma(r) => r.set_prefetch_end(end),
+            _ => {}
         }
     }
 
@@ -84,6 +114,7 @@ impl ReaderAdapter {
         match self {
             Local(r) => r.pos(),
             Remote(r) => r.pos(),
+            Rdma(r) => r.pos(),
             Hole(r) => r.pos(),
         }
     }
@@ -92,6 +123,7 @@ impl ReaderAdapter {
         match self {
             Local(r) => r.len(),
             Remote(r) => r.len(),
+            Rdma(r) => r.len(),
             Hole(r) => r.len(),
         }
     }
@@ -100,6 +132,7 @@ impl ReaderAdapter {
         match self {
             Local(r) => r.block_id(),
             Remote(r) => r.block_id(),
+            Rdma(r) => r.block_id(),
             Hole(r) => r.block_id(),
         }
     }
@@ -108,6 +141,7 @@ impl ReaderAdapter {
         match self {
             Local(r) => r.worker_address(),
             Remote(r) => r.worker_address(),
+            Rdma(r) => r.worker_address(),
             Hole(r) => r.worker_address(),
         }
     }
@@ -213,21 +247,25 @@ impl BlockReader {
                                 "fail to create local block reader for {}, falling back to remote: {}",
                                 loc, e
                             );
-                            BlockReaderRemote::new(
-                                &fs_context,
+                            ReaderAdapter::open_remote(
+                                fs_context.clone(),
                                 block.clone(),
                                 loc.clone(),
                                 off,
                                 len,
                             )
                             .await
-                            .map(Remote)
                         }
                     }
                 } else {
-                    BlockReaderRemote::new(&fs_context, block.clone(), loc.clone(), off, len)
-                        .await
-                        .map(Remote)
+                    ReaderAdapter::open_remote(
+                        fs_context.clone(),
+                        block.clone(),
+                        loc.clone(),
+                        off,
+                        len,
+                    )
+                    .await
                 }
             };
             match res {
