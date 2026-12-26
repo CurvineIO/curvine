@@ -10663,6 +10663,80 @@ mod tests {
         assert_eq!(scheduled_bytes(&fs), 0, "reservation must be returned");
     }
 
+    // A block handed off with AddBlock belongs to another writer, so a stale
+    // release on a later resize must not drop it: the ownership registry no
+    // longer lists the block for its original creator.
+    #[test]
+    fn resize_release_after_add_block_hand_off_keeps_the_block() {
+        let fs = first_block_fs("first-block-resize-hand-off");
+        let status = fs.create("/a.log", true).unwrap();
+        let client = ClientAddress::default();
+        let first = fs
+            .alloc_first_block("/a.log", status.id, client.clone())
+            .unwrap();
+        fs.add_block("/a.log", Some(status.id), client, vec![], vec![], 0, None)
+            .unwrap();
+        assert!(
+            !fs.has_pre_alloc(first.block.id),
+            "the hand-off ends the creator's ownership"
+        );
+
+        let blocks = fs
+            .resize_by_id_release(
+                "/a.log",
+                Some(status.id),
+                FileAllocOpts::with_truncate(status.block_size),
+                Some(first.block.id),
+            )
+            .unwrap();
+
+        // The resize still extends the block the other writer now holds.
+        assert_eq!(blocks.status.len, status.block_size);
+        assert_eq!(blocks.block_locs[0].block.id, first.block.id);
+        let fs_dir = fs.fs_dir.read();
+        let inode = MasterFilesystem::resolve_file_inode(&fs_dir, "/a.log", None).unwrap();
+        assert_eq!(
+            inode.as_file_ref().unwrap().block_ids(),
+            vec![first.block.id]
+        );
+    }
+
+    // A rejected resize must leave the releasable block in place, so a retry can
+    // still release it instead of extending an untouched block into a hole.
+    #[test]
+    fn rejected_resize_keeps_the_first_block_releasable() {
+        let fs = first_block_fs("first-block-resize-rejected");
+        let status = fs.create("/a.log", true).unwrap();
+        let block = fs
+            .alloc_first_block("/a.log", status.id, ClientAddress::default())
+            .unwrap();
+
+        let rejected = fs.resize_by_id_release(
+            "/a.log",
+            Some(status.id),
+            FileAllocOpts::with_truncate(i64::MAX / 2),
+            Some(block.block.id),
+        );
+        assert!(rejected.is_err(), "the inode cannot store that length");
+        assert!(
+            fs.has_pre_alloc(block.block.id),
+            "the rejected resize must not consume the ownership entry"
+        );
+        assert_eq!(scheduled_bytes(&fs), status.block_size);
+
+        let blocks = fs
+            .resize_by_id_release(
+                "/a.log",
+                Some(status.id),
+                FileAllocOpts::with_truncate(status.block_size),
+                Some(block.block.id),
+            )
+            .unwrap();
+        assert_eq!(blocks.block_locs.len(), 1);
+        assert_ne!(blocks.block_locs[0].block.id, block.block.id);
+        assert_eq!(scheduled_bytes(&fs), 0, "reservation must be returned");
+    }
+
     #[test]
     fn written_first_block_survives_a_release_request() {
         let fs = first_block_fs("first-block-written");
