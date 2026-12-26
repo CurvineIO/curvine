@@ -414,16 +414,25 @@ impl InodeFile {
     /// writer has already committed data to is never touched and no file
     /// offset shifts.
     pub fn release_unwritten_block(&mut self, block_id: i64) -> Option<BlockMeta> {
-        let block = self.blocks.last()?;
-        if block.id == block_id
-            && block.is_empty()
-            && block.locs.is_some()
-            && block.alloc_opts.is_none()
-        {
+        if self.is_releasable_tail(block_id) {
             self.blocks.pop()
         } else {
             None
         }
+    }
+
+    /// Whether `block_id` is this file's last block and still empty and
+    /// uncommitted, i.e. exactly what [`Self::release_unwritten_block`] drops.
+    ///
+    /// Read-only so a caller can size up the file it gets after the release
+    /// before mutating anything.
+    pub fn is_releasable_tail(&self, block_id: i64) -> bool {
+        self.blocks.last().is_some_and(|block| {
+            block.id == block_id
+                && block.is_empty()
+                && block.locs.is_some()
+                && block.alloc_opts.is_none()
+        })
     }
 
     pub fn complete(
@@ -533,10 +542,18 @@ impl InodeFile {
     }
 
     pub fn last_block_start_off(&self) -> i64 {
-        if self.blocks.is_empty() {
+        self.tail_start_off(self.blocks.len())
+    }
+
+    /// Offset where the tail of a file that keeps `keep` blocks begins.
+    ///
+    /// Also used for the file left behind by releasing a pre-allocated tail,
+    /// which moves the tail offset back one block.
+    fn tail_start_off(&self, keep: usize) -> i64 {
+        if keep == 0 {
             return 0;
         }
-        self.blocks[..self.blocks.len() - 1]
+        self.blocks[..keep - 1]
             .iter()
             .map(|block| block.len as i64)
             .sum()
@@ -555,39 +572,66 @@ impl InodeFile {
     /// # Returns
     /// * `Vec<BlockMeta>` - Blocks that were removed during truncation (empty if extended or unchanged)
     pub fn resize(&mut self, opts: FileAllocOpts) -> FsResult<Vec<BlockMeta>> {
+        self.resize_keeping(opts, self.blocks.len(), None)
+    }
+
+    /// Drop `release_block_id` and resize in one step.
+    ///
+    /// The release is only applied when the resize it enables can actually be
+    /// applied: a request the inode rejects must leave the block list untouched
+    /// and keep the block releasable for the client's retry. The extension is
+    /// validated against the post-release file, so the tail offset it needs is
+    /// computed once and handed to [`Self::extend`] instead of walking the
+    /// block list again under the namespace write lock.
+    pub(crate) fn resize_releasing(
+        &mut self,
+        opts: FileAllocOpts,
+        release_block_id: i64,
+    ) -> FsResult<(Vec<BlockMeta>, Option<BlockMeta>)> {
+        opts.validate()?;
+        let keep = self.blocks.len() - usize::from(self.is_releasable_tail(release_block_id));
+        let start = (opts.len > self.len)
+            .then(|| self.checked_extend(opts.len, keep))
+            .transpose()?;
+
+        let released = self.release_unwritten_block(release_block_id);
+        let del_blocks = self.resize_keeping(opts, self.blocks.len(), start)?;
+        Ok((del_blocks, released))
+    }
+
+    /// Resize a file that will hold `keep` blocks, with the extension start
+    /// offset already validated when the caller has it.
+    fn resize_keeping(
+        &mut self,
+        opts: FileAllocOpts,
+        keep: usize,
+        extend_start: Option<i64>,
+    ) -> FsResult<Vec<BlockMeta>> {
         opts.validate()?;
 
         if self.len == opts.len {
-            Ok(vec![])
-        } else if opts.len < self.len {
-            let del_blocks = self.truncate(opts);
-            self.storage_policy.detach_ufs();
-            Ok(del_blocks)
+            return Ok(vec![]);
+        }
+
+        let del_blocks = if opts.len < self.len {
+            self.truncate(opts)
         } else {
-            self.extend(opts)?;
-            self.storage_policy.detach_ufs();
-            Ok(vec![])
-        }
+            let start = match extend_start {
+                Some(start) => start,
+                None => self.checked_extend(opts.len, keep)?,
+            };
+            self.extend(opts, start)?;
+            vec![]
+        };
+        self.storage_policy.detach_ufs();
+        Ok(del_blocks)
     }
 
-    /// Reject a resize this inode cannot apply, without changing it.
+    /// Reject an extension a file of `keep` blocks cannot apply, and return the
+    /// tail offset the extension starts from.
     ///
-    /// The resize path may drop a releasable block first, and that mutation is
-    /// only journaled once the resize succeeds. Validating up front keeps a
-    /// rejected request from leaving the inode mutated but unjournaled, and
-    /// keeps the release available for the client's retry.
-    pub(crate) fn check_resize(&self, opts: &FileAllocOpts) -> FsResult<()> {
-        opts.validate()?;
-        if opts.len <= self.len {
-            return Ok(());
-        }
-
-        self.check_extendable(opts.len)
-    }
-
-    /// Reject an extension whose live block count or length this inode cannot
-    /// store, before anything is allocated or mutated.
-    fn check_extendable(&self, expect_len: i64) -> FsResult<()> {
+    /// One scan of the block lengths; every later step reuses the offset.
+    fn checked_extend(&self, expect_len: i64, keep: usize) -> FsResult<i64> {
         let block_size = self.block_size as i64;
         if block_size <= 0 {
             return err_ext!(FsError::invalid_argument(
@@ -599,37 +643,47 @@ impl InodeFile {
         // overflow the replication frame before allocating anything: a
         // `truncate(1e15)` used to build ~7.4M blocks (a ~536 MiB frame) that no
         // follower could accept, and the leader wedged retrying it forever.
-        let start = self.last_block_start_off();
-        if expect_len > MAX_FILE_SIZE
-            || self.extended_block_count(expect_len, block_size, start) > MAX_FILE_BLOCKS
-        {
+        let start = self.tail_start_off(keep);
+        let appended = self.appended_block_count(expect_len, block_size, start, keep);
+        if expect_len > MAX_FILE_SIZE || keep as i64 + appended > MAX_FILE_BLOCKS {
+            return err_ext!(FsError::file_too_large(expect_len));
+        }
+        // `next_block_id` names each new block with `next_seq` and refuses ids
+        // past `InodeId::SEQ_MASK`, so an extension may only append what that
+        // sequence can still name. Checked here because a release applied
+        // before a failing extension would be journaled with a block list the
+        // failed resize never produced.
+        let available_ids = InodeId::SEQ_MASK - self.next_seq as i64 + 1;
+        if appended > available_ids {
             return err_ext!(FsError::file_too_large(expect_len));
         }
 
-        Ok(())
+        Ok(start)
     }
 
-    /// Number of live `BlockMeta` records the file would hold after extending to
-    /// `expect_len`, without allocating anything.
-    ///
-    /// `ceil(expect_len / block_size)` is not enough: earlier blocks may be
-    /// partially filled, so the logical length is not `blocks.len() * block_size`
-    /// and the appended tail can add more records than that division predicts.
-    fn extended_block_count(&self, expect_len: i64, block_size: i64, start: i64) -> i64 {
+    /// Blocks an extension to `expect_len` appends to a file that keeps `keep`
+    /// blocks whose tail starts at `start`.
+    fn appended_block_count(
+        &self,
+        expect_len: i64,
+        block_size: i64,
+        start: i64,
+        keep: usize,
+    ) -> i64 {
         if block_size <= 0 {
             return i64::MAX;
         }
-        let mut count = self.blocks.len() as i64;
         let mut start = start;
-        if self.blocks.last().is_some() {
+        if keep > 0 {
             // The existing tail is resized in place; the cursor then advances a
             // full block regardless of how short that tail was before.
             start += block_size;
         }
         if start < expect_len {
-            count += (expect_len - start + block_size - 1) / block_size;
+            (expect_len - start + block_size - 1) / block_size
+        } else {
+            0
         }
-        count
     }
 
     /// Extend the file to the specified length by allocating new blocks or extending existing ones.
@@ -641,11 +695,10 @@ impl InodeFile {
     ///
     /// # Arguments
     /// * `opts` - File allocation options containing the target length
-    fn extend(&mut self, opts: FileAllocOpts) -> FsResult<()> {
+    fn extend(&mut self, opts: FileAllocOpts, start: i64) -> FsResult<()> {
         let expect_len = opts.len;
         let block_size = self.block_size as i64;
-        self.check_extendable(expect_len)?;
-        let mut start = self.last_block_start_off();
+        let mut start = start;
 
         // Only the existing tail block can overlap the extension boundary.
         if let Some(last_block) = self.blocks.last_mut() {
@@ -990,7 +1043,13 @@ mod tests {
         }
         let target = MAX_FILE_BLOCKS * block_size;
         assert_eq!(
-            file.extended_block_count(target, block_size, file.last_block_start_off()),
+            file.blocks.len() as i64
+                + file.appended_block_count(
+                    target,
+                    block_size,
+                    file.last_block_start_off(),
+                    file.blocks.len()
+                ),
             MAX_FILE_BLOCKS + 1
         );
 
@@ -1218,6 +1277,71 @@ mod tests {
         file.complete(8, &commits, "client", false).unwrap();
         assert_eq!(file.len, 8);
         assert_eq!(file.blocks[0].len, 8);
+    }
+
+    /// A release must only be applied when the resize it enables can be
+    /// applied: a rejected request leaves the block list and the length
+    /// untouched, so the block stays releasable for the client's retry.
+    #[test]
+    fn resize_releasing_keeps_the_tail_when_the_resize_is_rejected() {
+        let worker = WorkerAddress {
+            worker_id: 1,
+            ..Default::default()
+        };
+        let block_size = 1 << 20;
+        let mut file = test_file(block_size);
+        file.blocks
+            .push(BlockMeta::with_pre(10, std::slice::from_ref(&worker)));
+
+        // One block above the live block cap: cheap to reject because the
+        // extension is validated before anything is allocated.
+        let target = (MAX_FILE_BLOCKS + 1) * block_size;
+        let err = file
+            .resize_releasing(FileAllocOpts::with_truncate(target), 10)
+            .unwrap_err();
+        assert!(matches!(err, FsError::InvalidFileSize(_)), "{err:?}");
+        assert_eq!(file.blocks.len(), 1, "the release must not be applied");
+        assert!(file.is_releasable_tail(10));
+        assert_eq!(file.len, 0);
+    }
+
+    /// The extension may only append block ids the u32 sequence can still
+    /// name: a release applied before such an extension would be journaled
+    /// with a block list the failed resize never produced.
+    #[test]
+    fn resize_releasing_keeps_the_tail_when_the_block_id_sequence_is_exhausted() {
+        let worker = WorkerAddress {
+            worker_id: 1,
+            ..Default::default()
+        };
+        let mut file = test_file(1 << 20);
+        file.blocks
+            .push(BlockMeta::with_pre(10, std::slice::from_ref(&worker)));
+        // The sequence already handed out its last block id.
+        file.next_seq = InodeId::SEQ_MASK as u32 + 1;
+
+        let err = file
+            .resize_releasing(FileAllocOpts::with_truncate(1 << 20), 10)
+            .unwrap_err();
+        assert!(matches!(err, FsError::InvalidFileSize(_)), "{err:?}");
+        assert_eq!(file.blocks.len(), 1, "the release must not be applied");
+        assert!(file.is_releasable_tail(10));
+        assert_eq!(file.len, 0);
+
+        // The last id the sequence can name is still usable: the same request
+        // then applies both steps.
+        file.next_seq = InodeId::SEQ_MASK as u32;
+        let (del_blocks, released) = file
+            .resize_releasing(FileAllocOpts::with_truncate(1 << 20), 10)
+            .unwrap();
+        assert!(del_blocks.is_empty());
+        assert_eq!(released.map(|b| b.id), Some(10));
+        assert_eq!(file.len, 1 << 20);
+        assert_eq!(
+            InodeId::get_seq(file.blocks[0].id),
+            InodeId::SEQ_MASK,
+            "the fresh block takes the last usable sequence"
+        );
     }
 
     #[test]

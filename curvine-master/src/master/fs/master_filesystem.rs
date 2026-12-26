@@ -4660,6 +4660,23 @@ impl MasterFilesystem {
         opts: FileAllocOpts,
         release_block_id: Option<i64>,
     ) -> FsResult<FileBlocks> {
+        self.resize_by_id_release_outcome(path, inode_id, opts, release_block_id)
+            .map(|(blocks, _release_applied)| blocks)
+    }
+
+    /// [`Self::resize_by_id_release`] that also reports what happened to
+    /// `release_block_id`: `None` when the request carried no release, and
+    /// otherwise whether the master dropped the block.
+    ///
+    /// The caller echoes this back to the client, which otherwise cannot tell
+    /// an applied release from one a master that ignores the field skipped.
+    pub fn resize_by_id_release_outcome<T: AsRef<str>>(
+        &self,
+        path: T,
+        inode_id: Option<i64>,
+        opts: FileAllocOpts,
+        release_block_id: Option<i64>,
+    ) -> FsResult<(FileBlocks, Option<bool>)> {
         opts.validate()?;
 
         let path = path.as_ref();
@@ -4674,7 +4691,7 @@ impl MasterFilesystem {
             self.worker_manager.read().available_bytes()
         };
 
-        let (del_res, inode_id, released_entry) = {
+        let (del_res, inode_id, released_entry, release_applied) = {
             let mut fs_dir = self.fs_dir.write();
             self.check_mount_write(path)?;
             let mut inode = self.resolve_file_inode_at(&fs_dir, path, inode_id)?;
@@ -4697,13 +4714,14 @@ impl MasterFilesystem {
             let release = release_block_id.filter(|id| self.pre_alloc.lock().contains_key(id));
             let (del_res, released) =
                 fs_dir.resize_inode(&canonical_path, &mut inode, opts, release)?;
+            let release_applied = release_block_id.map(|_| released.is_some());
             let released_entry = released.and_then(|block| {
                 self.pre_alloc
                     .lock()
                     .remove(&block.id)
                     .map(|entry| (block.id, entry))
             });
-            (del_res, inode_id, released_entry)
+            (del_res, inode_id, released_entry, release_applied)
         };
 
         if !del_res.blocks.is_empty() {
@@ -4731,7 +4749,7 @@ impl MasterFilesystem {
             FileBlocks::new(inode.to_file_status(path)?, locs)
         };
 
-        Ok(blocks)
+        Ok((blocks, release_applied))
     }
 
     pub fn assign_worker<T: AsRef<str>>(
@@ -10705,23 +10723,53 @@ mod tests {
     // still release it instead of extending an untouched block into a hole.
     #[test]
     fn rejected_resize_keeps_the_first_block_releasable() {
+        // 1 MiB blocks so the live block cap (256 GiB), not MAX_FILE_SIZE
+        // (32 TiB), is what the request violates: a length above MAX_FILE_SIZE
+        // would be refused by `FileAllocOpts::validate` before the inode is
+        // consulted and would never exercise the release ordering.
         let fs = first_block_fs("first-block-resize-rejected");
-        let status = fs.create("/a.log", true).unwrap();
+        let mut create_opts = CreateFileOpts::with_create(true);
+        create_opts.block_size = 1 << 20;
+        let status = fs
+            .create_with_opts(
+                "/a.log",
+                create_opts,
+                OpenFlags::new_create().set_overwrite(true),
+            )
+            .unwrap();
         let block = fs
             .alloc_first_block("/a.log", status.id, ClientAddress::default())
             .unwrap();
 
+        let too_many_blocks = (MAX_FILE_BLOCKS + 1) * (1 << 20);
         let rejected = fs.resize_by_id_release(
             "/a.log",
             Some(status.id),
-            FileAllocOpts::with_truncate(i64::MAX / 2),
+            FileAllocOpts::with_truncate(too_many_blocks),
             Some(block.block.id),
         );
-        assert!(rejected.is_err(), "the inode cannot store that length");
+        assert!(
+            rejected.is_err(),
+            "the inode cannot hold that many blocks: {:?}",
+            rejected.map(|b| b.status.len)
+        );
+        assert!(
+            matches!(rejected.err(), Some(FsError::InvalidFileSize(_))),
+            "the length is valid, only the live block count is not"
+        );
         assert!(
             fs.has_pre_alloc(block.block.id),
             "the rejected resize must not consume the ownership entry"
         );
+        {
+            let fs_dir = fs.fs_dir.read();
+            let inode = MasterFilesystem::resolve_file_inode(&fs_dir, "/a.log", None).unwrap();
+            assert_eq!(
+                inode.as_file_ref().unwrap().block_ids(),
+                vec![block.block.id],
+                "the rejected resize must not mutate the inode it never journals"
+            );
+        }
         assert_eq!(scheduled_bytes(&fs), status.block_size);
 
         let blocks = fs

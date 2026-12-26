@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::file::{FsContext, MasterHandshake, SessionMutationGuard};
+use crate::file::{FsContext, MasterContract, MasterHandshake, SessionMutationGuard};
 use bytes::BytesMut;
 use curvine_config::{ClientConf, ClusterConf, UfsConf, UfsConfBuilder};
 use curvine_core_error::err_box;
@@ -932,16 +932,21 @@ impl FsClient {
         // cached on every call. Legacy masters skip the unknown field and
         // legacy clients omit it entirely.
         let (header, mut guard) = self.get_filesystem_info_request();
-        let rep: GetFilesystemInfoResponse =
-            self.raw_rpc(RpcCode::GetFilesystemInfo, header).await?;
+        let (rep, responder): (GetFilesystemInfoResponse, u64) = self
+            .raw_rpc_with_peer(RpcCode::GetFilesystemInfo, header)
+            .await?;
         // The report reached the master: keep the one-time claim. On error or
         // cancellation the guard's drop resets it so a later call can report.
         guard.commit();
-        // Cache the master's advertised version / protocol / capabilities; a
-        // master without a compatibility contract is recorded as legacy and
-        // never rejected.
-        self.context
-            .set_master_handshake(MasterHandshake::from_response(&rep));
+        // Cache the master's advertised version / protocol / capabilities
+        // against the peer that answered, not the mutable leader hint: a
+        // delayed reply from a previous leader must not be attributed to the
+        // one the client is about to talk to. A master without a compatibility
+        // contract is recorded as legacy and never rejected.
+        self.context.set_master_contract(MasterContract::new(
+            Some(responder),
+            MasterHandshake::from_response(&rep),
+        ));
         let info = ProtoUtils::filesystem_info_from_pb(rep);
         // Cache the live-worker versions for the T10 client-side worker
         // pre-check before data connections are opened.
@@ -998,8 +1003,8 @@ impl FsClient {
 
     pub async fn get_filesystem_info_bytes(&self) -> FsResult<BytesMut> {
         let (header, mut guard) = self.get_filesystem_info_request();
-        let bytes = self
-            .raw_rpc_bytes(RpcCode::GetFilesystemInfo, header)
+        let (bytes, responder) = self
+            .raw_rpc_bytes_with_peer(RpcCode::GetFilesystemInfo, header)
             .await?;
         guard.commit();
         // Decode the response so bytes-only callers (e.g. SDK paths) also
@@ -1007,8 +1012,10 @@ impl FsClient {
         // default legacy handshake. Best-effort: the raw bytes are returned
         // regardless.
         if let Ok(rep) = GetFilesystemInfoResponse::decode(bytes.as_ref()) {
-            self.context
-                .set_master_handshake(MasterHandshake::from_response(&rep));
+            self.context.set_master_contract(MasterContract::new(
+                Some(responder),
+                MasterHandshake::from_response(&rep),
+            ));
             // Cache the live-worker versions for the T10 client-side worker
             // pre-check before data connections are opened.
             let info = ProtoUtils::filesystem_info_from_pb(rep);
@@ -1292,17 +1299,21 @@ impl FsClient {
             {
                 Ok(msg) => {
                     let rep: FileResizeResponse = msg.parse_header()?;
+                    Self::check_release_report(rep.release_applied, release_block_id)?;
                     return Ok(Some(ProtoUtils::file_blocks_from_pb(rep.file_blocks)));
                 }
                 // A leader refusal or transport failure is not retried on an
                 // unconfirmed peer: the capability above belongs to `leader`.
                 Err((false, error)) => return Err(error),
                 Err((true, error)) => {
-                    if self.context.connector.leader_id() == Some(leader) {
-                        return Err(error);
-                    }
-                    // Leadership moved; the next round re-confirms the
-                    // capability for whoever leads now.
+                    // The peer may have been demoted without telling the
+                    // client: a hint that still points here would fail every
+                    // later sparse write without ever discovering the
+                    // replacement. Drop it so the next round probes and
+                    // confirms the capability of whoever leads now.
+                    self.context
+                        .connector
+                        .change_leader(ClusterConnector::DEFAULT_LEADER_ID);
                     debug!("resize with release to leader {leader} failed: {error}");
                     last_error = Some(error);
                 }
@@ -1321,6 +1332,25 @@ impl FsClient {
         }
     }
 
+    /// Reject a release-carrying resize whose response does not report what
+    /// happened to the released block.
+    ///
+    /// A leader that ignores `release_block_id` extends the untouched block
+    /// into a hole no worker ever wrote, so an unanswered release must never be
+    /// treated as applied: the caller keeps it pending and the write fails
+    /// instead of leaving silent zeros in the file. A leader that did apply, or
+    /// deliberately kept, the block reports it either way.
+    fn check_release_report(applied: Option<bool>, release_block_id: i64) -> FsResult<()> {
+        match applied {
+            Some(_) => Ok(()),
+            None => Err(FsError::common(format!(
+                "the master did not report the release of block {release_block_id} on the \
+                 resize request; it may run a version that ignores the field, so the file \
+                 may hold a block no worker ever wrote"
+            ))),
+        }
+    }
+
     /// The current leader, when it confirmed [`CAP_RESIZE_RELEASE_BLOCK`] for
     /// itself. Re-reads the contract after a leader change, because a
     /// capability cached from the previous leader says nothing about this one;
@@ -1328,22 +1358,35 @@ impl FsClient {
     /// session instead of re-asking on every resize.
     async fn release_capable_leader(&self, deadline: Instant) -> Option<u64> {
         let leader = self.ensure_leader_until(deadline).await.ok()?;
-        if self.context.handshake_leader() == Some(leader) {
-            return Self::release_on_resize_confirmed(&self.master_handshake()).then_some(leader);
+        if self.context.master_contract().responder() == Some(leader) {
+            // This leader already reported its contract, so do not re-ask on
+            // every resize; a leader that lacks the capability stays on the
+            // legacy path for the session.
+            return self.release_on_resize_confirmed().then_some(leader);
         }
         // Leadership moved since the handshake: ask the new leader for its
         // contract before assuming it drops the block on the resize.
         self.handshake().await.ok()?;
-        (self.context.handshake_leader() == Some(leader)
-            && Self::release_on_resize_confirmed(&self.master_handshake()))
-        .then_some(leader)
+        self.release_on_resize_confirmed().then_some(leader)
     }
 
-    fn release_on_resize_confirmed(handshake: &MasterHandshake) -> bool {
-        handshake
-            .capabilities()
-            .iter()
-            .any(|cap| cap == CAP_RESIZE_RELEASE_BLOCK)
+    /// Whether the leader confirmed the release capability against *itself*.
+    fn release_on_resize_confirmed(&self) -> bool {
+        Self::release_confirmed_for(
+            &self.context.master_contract(),
+            self.context.connector.leader_id(),
+        )
+    }
+
+    /// Whether `leader` confirmed [`CAP_RESIZE_RELEASE_BLOCK`] in `contract`.
+    ///
+    /// The capability is only trusted together with the peer that reported it:
+    /// a contract learned from a previous leader, or a delayed reply from one,
+    /// says nothing about the leader the request is about to reach.
+    fn release_confirmed_for(contract: &MasterContract, leader: Option<u64>) -> bool {
+        leader.is_some()
+            && contract.responder() == leader
+            && contract.has_capability(CAP_RESIZE_RELEASE_BLOCK)
     }
 
     async fn resize0(
@@ -1484,16 +1527,33 @@ impl FsClient {
             .await
     }
 
-    /// Raw bytes master RPC without the lazy handshake guard; see
-    /// [`Self::raw_rpc`].
-    async fn raw_rpc_bytes(&self, code: RpcCode, header: impl PMessage) -> FsResult<BytesMut> {
+    /// [`Self::raw_rpc`] that also reports which peer answered, so callers can
+    /// cache what they learned against the peer that actually reported it.
+    async fn raw_rpc_with_peer<T, R>(&self, code: RpcCode, header: T) -> FsResult<(R, u64)>
+    where
+        T: PMessage + Default,
+        R: PMessage + Default,
+    {
         let msg = MessageBuilder::new_rpc(code).proto_header(header).build();
+        let (msg, peer) = self.connector.rpc_with_peer::<FsError>(msg).await?;
+        let rep = msg.parse_header().map_err(FsError::from)?;
+        Ok((rep, peer))
+    }
 
-        let msg = self.connector.rpc::<FsError>(msg).await?;
-        match msg.header {
-            None => Ok(BytesMut::new()),
-            Some(v) => Ok(v),
-        }
+    /// Raw bytes master RPC that also reports which peer answered; see
+    /// [`Self::raw_rpc_with_peer`].
+    async fn raw_rpc_bytes_with_peer(
+        &self,
+        code: RpcCode,
+        header: impl PMessage,
+    ) -> FsResult<(BytesMut, u64)> {
+        let msg = MessageBuilder::new_rpc(code).proto_header(header).build();
+        let (msg, peer) = self.connector.rpc_with_peer::<FsError>(msg).await?;
+        let bytes = match msg.header {
+            None => BytesMut::new(),
+            Some(v) => v,
+        };
+        Ok((bytes, peer))
     }
 
     /// Route requests through a follower only when the session opted in and
@@ -2024,6 +2084,66 @@ mod tests {
 
         let legacy = LegacyGetFilesystemInfoRequest::decode(encoded.as_slice()).unwrap();
         assert_eq!(legacy, LegacyGetFilesystemInfoRequest {});
+    }
+
+    fn capable_handshake() -> MasterHandshake {
+        MasterHandshake::from_response(&GetFilesystemInfoResponse {
+            compatibility: Some(curvine_proto::ServerCompatibilityInfoProto {
+                server: curvine_proto::ComponentInfoProto {
+                    component: Some("master".to_string()),
+                    capabilities: vec![CAP_RESIZE_RELEASE_BLOCK.to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn a_confirmed_release_capability_only_counts_for_the_peer_that_reported_it() {
+        let capable = capable_handshake();
+        assert!(!capable.is_legacy());
+
+        // The leader that answered confirmed the capability for itself.
+        let confirmed = MasterContract::new(Some(1), capable.clone());
+        assert!(FsClient::release_confirmed_for(&confirmed, Some(1)));
+
+        // A contract cached from another peer (a delayed reply from a previous
+        // leader, or a leader that moved) must not be credited to the peer the
+        // next resize reaches.
+        let stale = MasterContract::new(Some(2), capable.clone());
+        assert!(!FsClient::release_confirmed_for(&stale, Some(1)));
+
+        // A peer without the capability, or one that never answered, confirms
+        // nothing.
+        let legacy = MasterContract::new(Some(1), MasterHandshake::legacy());
+        assert!(!FsClient::release_confirmed_for(&legacy, Some(1)));
+        let unanswered = MasterContract::new(None, capable);
+        assert!(!FsClient::release_confirmed_for(&unanswered, Some(1)));
+        assert!(!FsClient::release_confirmed_for(
+            &MasterContract::default(),
+            None
+        ));
+    }
+
+    #[test]
+    fn the_handshake_contract_is_published_against_its_responder() {
+        let context = mutation_test_context(false);
+        assert_eq!(context.master_contract().responder(), None);
+        assert!(context.master_contract().handshake().is_legacy());
+
+        context.set_master_contract(MasterContract::new(Some(7), capable_handshake()));
+        let snapshot = context.master_contract();
+        assert_eq!(snapshot.responder(), Some(7));
+        assert!(snapshot.has_capability(CAP_RESIZE_RELEASE_BLOCK));
+
+        // The pairing is one value: a later contract replaces both halves, so a
+        // reader never sees one peer's identity with another's capability.
+        context.set_master_contract(MasterContract::new(Some(8), MasterHandshake::legacy()));
+        let snapshot = context.master_contract();
+        assert_eq!(snapshot.responder(), Some(8));
+        assert!(!snapshot.has_capability(CAP_RESIZE_RELEASE_BLOCK));
     }
 
     #[test]

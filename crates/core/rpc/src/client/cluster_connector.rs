@@ -454,6 +454,19 @@ impl ClusterConnector {
     where
         E: ErrorExt + From<IOError> + From<CommonError>,
     {
+        self.rpc_with_peer(msg).await.map(|(rep, _peer)| rep)
+    }
+
+    /// [`Self::rpc`] that also reports which peer answered.
+    ///
+    /// Callers that cache what a peer told them (for example the client-master
+    /// compatibility contract) need the answering peer rather than the mutable
+    /// leader hint, because the hint may already point elsewhere by the time
+    /// the response arrives.
+    pub async fn rpc_with_peer<E>(&self, msg: Message) -> Result<(Message, u64), E>
+    where
+        E: ErrorExt + From<IOError> + From<CommonError>,
+    {
         let mut last_error: Option<E> = None;
         let msg = msg.into_arc();
 
@@ -493,7 +506,7 @@ impl ClusterConnector {
                     .timeout_rpc_to_peer_with_timeout::<E>(&peer, msg.clone(), leader_timeout)
                     .await
                 {
-                    Ok(v) => return Ok(v),
+                    Ok(v) => return Ok((v, peer.id)),
 
                     Err((false, e)) => {
                         return Err(e);
@@ -568,7 +581,7 @@ impl ClusterConnector {
                 match res {
                     Ok(v) => {
                         self.change_leader_if_current(&peer);
-                        return Ok(v);
+                        return Ok((v, peer.id));
                     }
 
                     Err((false, e)) => {

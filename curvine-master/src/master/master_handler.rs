@@ -1627,7 +1627,7 @@ impl MasterHandler {
         let header: FileResizeRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let file_blocks = self.fs.resize_by_id_release(
+        let (file_blocks, release_applied) = self.fs.resize_by_id_release_outcome(
             &header.path,
             header.inode_id,
             ProtoUtils::file_alloc_opts_from_pb(header.opts),
@@ -1635,6 +1635,7 @@ impl MasterHandler {
         )?;
         let rep_header = FileResizeResponse {
             file_blocks: ProtoUtils::file_blocks_to_pb(file_blocks),
+            release_applied,
         };
         ctx.response(rep_header)
     }

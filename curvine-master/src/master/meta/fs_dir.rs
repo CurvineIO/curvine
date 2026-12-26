@@ -1844,18 +1844,18 @@ impl FsDir {
     ) -> FsResult<(DeleteResult, Option<BlockMeta>)> {
         let file = inode.as_file_mut()?;
 
-        // A rejected resize must not leave the inode mutated: the release below
-        // only reaches the journal once the resize succeeds, so validate first.
-        file.check_resize(&opts)?;
-        let released = release_block_id.and_then(|id| file.release_unwritten_block(id));
         let len_changed = file.len != opts.len;
-        let del_blocks = if len_changed {
-            let del_blocks = file.resize(opts.clone())?;
-            debug!("resize file {} success, opts: {:?}", audit_path, opts);
-            del_blocks
-        } else {
-            vec![]
+        // Releasing the pre-allocated tail moves where the extension starts, so
+        // both steps are one inode operation: it validates against the file the
+        // release leaves behind and only then drops the block, which keeps a
+        // rejected request from mutating an inode it never journals.
+        let (del_blocks, released) = match release_block_id {
+            Some(release_block_id) => file.resize_releasing(opts.clone(), release_block_id)?,
+            None => (file.resize(opts.clone())?, None),
         };
+        if len_changed {
+            debug!("resize file {} success, opts: {:?}", audit_path, opts);
+        }
 
         // A release alone still changes the block list, so it has to be
         // applied and journaled even when the length stays the same.
