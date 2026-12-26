@@ -1468,7 +1468,7 @@ mod tests {
                 };
                 let op = Write {
                     header: &header,
-                    arg: &arg,
+                    arg,
                     data: vec![3u8; 2048].into(),
                 };
                 fuse_writer

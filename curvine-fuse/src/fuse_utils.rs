@@ -1417,14 +1417,16 @@ mod tests {
         let iov_size = std::mem::size_of::<fuse_ioctl_iovec>();
         assert_eq!(buf.len(), out_size + iov_size);
 
-        let out: fuse_ioctl_out = unsafe { std::ptr::read(buf.as_ptr() as *const fuse_ioctl_out) };
+        let out: fuse_ioctl_out =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const fuse_ioctl_out) };
         assert_eq!(out.result, 0);
         assert_eq!(out.flags, FUSE_IOCTL_RETRY);
         assert_eq!(out.in_iovs, 0);
         assert_eq!(out.out_iovs, 1);
 
-        let iov: fuse_ioctl_iovec =
-            unsafe { std::ptr::read(buf[out_size..].as_ptr() as *const fuse_ioctl_iovec) };
+        let iov: fuse_ioctl_iovec = unsafe {
+            std::ptr::read_unaligned(buf[out_size..].as_ptr() as *const fuse_ioctl_iovec)
+        };
         assert_eq!(iov.base, arg_ptr);
         assert_eq!(iov.len, nbytes);
     }
@@ -1435,12 +1437,14 @@ mod tests {
         let nbytes = FuseUtils::ioctl_flag_bytes() as u64;
         let buf = FuseUtils::build_ioctl_retry(arg_ptr, nbytes, 0);
         let out_size = std::mem::size_of::<fuse_ioctl_out>();
-        let out: fuse_ioctl_out = unsafe { std::ptr::read(buf.as_ptr() as *const fuse_ioctl_out) };
+        let out: fuse_ioctl_out =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const fuse_ioctl_out) };
         assert_eq!(out.flags, FUSE_IOCTL_RETRY);
         assert_eq!(out.in_iovs, 1);
         assert_eq!(out.out_iovs, 0);
-        let iov: fuse_ioctl_iovec =
-            unsafe { std::ptr::read(buf[out_size..].as_ptr() as *const fuse_ioctl_iovec) };
+        let iov: fuse_ioctl_iovec = unsafe {
+            std::ptr::read_unaligned(buf[out_size..].as_ptr() as *const fuse_ioctl_iovec)
+        };
         assert_eq!(iov.base, arg_ptr);
         assert_eq!(iov.len, nbytes);
     }

@@ -132,7 +132,7 @@ async fn read_test_file(
             state,
             Read {
                 header: &fuse_in_header::default(),
-                arg: &arg,
+                arg,
             },
             FuseResponse::new_reply(1, tx, false, None),
         )

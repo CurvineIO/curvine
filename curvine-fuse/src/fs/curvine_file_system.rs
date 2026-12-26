@@ -1626,7 +1626,7 @@ impl fs::FileSystem for CurvineFileSystem {
         }
 
         // Convert setattr to opts with UID/GID numeric fallback
-        let mut opts = FuseUtils::fuse_setattr_to_opts(op.arg)?;
+        let mut opts = FuseUtils::fuse_setattr_to_opts(&op.arg)?;
 
         if (op.arg.valid & FATTR_MODE) != 0 {
             if let Some(mode) = opts.mode {
@@ -1807,11 +1807,11 @@ impl fs::FileSystem for CurvineFileSystem {
     }
 
     async fn read_dir(&self, op: ReadDir<'_>) -> FuseResult<FuseDirentList> {
-        self.read_dir_common(op.header, op.arg, false).await
+        self.read_dir_common(op.header, &op.arg, false).await
     }
 
     async fn read_dir_plus(&self, op: ReadDirPlus<'_>) -> FuseResult<FuseDirentList> {
-        self.read_dir_common(op.header, op.arg, true).await
+        self.read_dir_common(op.header, &op.arg, true).await
     }
 
     async fn read(&self, op: Read<'_>, reply: FuseResponse) -> FuseResult<()> {
@@ -2378,7 +2378,7 @@ impl fs::FileSystem for CurvineFileSystem {
             };
             let op = Create {
                 header: op.header,
-                arg: &create_in,
+                arg: create_in,
                 name: op.name,
             };
             let res = self.create(op).await?;
@@ -2401,7 +2401,7 @@ impl fs::FileSystem for CurvineFileSystem {
             };
             let op = MkDir {
                 header: op.header,
-                arg: &mkdir_in,
+                arg: mkdir_in,
                 name: op.name,
             };
             self.mkdir(op).await
@@ -2424,7 +2424,7 @@ impl fs::FileSystem for CurvineFileSystem {
 
     async fn get_lk(&self, op: GetLk<'_>) -> FuseResult<fuse_lk_out> {
         let path = self.state.get_path(op.header.nodeid)?;
-        let lock = self.to_file_lock(op.arg, op.header.pid);
+        let lock = self.to_file_lock(&op.arg, op.header.pid);
 
         self.state.fs_fsync(op.header.nodeid, None).await?;
 
@@ -2453,7 +2453,7 @@ impl fs::FileSystem for CurvineFileSystem {
 
         self.state.fs_fsync(op.header.nodeid, None).await?;
 
-        let mut lock = self.to_file_lock(op.arg, op.header.pid);
+        let mut lock = self.to_file_lock(&op.arg, op.header.pid);
         let (flag, owner_id) = (lock.lock_flags, lock.owner_id);
         let is_unlock = lock.lock_type == LockType::UnLock;
         let full_range_unlock = Self::is_full_range_unlock(&lock);
@@ -2498,7 +2498,7 @@ impl fs::FileSystem for CurvineFileSystem {
         // Linux reports OFD locks with lk.pid == 0 or -1 and does not perform
         // deadlock detection for F_OFD_SETLKW; keep them out of the POSIX wait graph.
         let detect_deadlock = !Self::is_ofd_lock_pid(op.arg.lk.pid);
-        let mut lock = self.to_file_lock(op.arg, op.header.pid);
+        let mut lock = self.to_file_lock(&op.arg, op.header.pid);
         let is_unlock = lock.lock_type == LockType::UnLock;
         let full_range_unlock = Self::is_full_range_unlock(&lock);
         if full_range_unlock {
@@ -2794,7 +2794,7 @@ mod tests {
             };
             let op = Create {
                 header: &caller,
-                arg: &arg,
+                arg,
                 name: OsStr::new("job.0.0"),
             };
             let opts = FuseUtils::create_opts(&op, &fs.fs, mode);
@@ -4385,7 +4385,7 @@ mod tests {
             };
             let op = Release {
                 header: &header,
-                arg: &arg,
+                arg,
             };
             let result = fs.release(op, reply).await;
             // Drain the reply task so the response channel never blocks.
@@ -4512,7 +4512,7 @@ mod tests {
                 };
                 let op = Release {
                     header: &header,
-                    arg: &arg,
+                    arg,
                 };
                 let result = fs.release(op, reply).await;
 
@@ -4615,7 +4615,7 @@ mod tests {
                 };
                 let op = Release {
                     header: &header,
-                    arg: &arg,
+                    arg,
                 };
                 let result = fs.release(op, reply).await;
                 assert!(!fs.state.has_open_handles(a_ino), "handle must be freed");
@@ -4837,7 +4837,7 @@ mod tests {
                 };
                 let op = Release {
                     header: &header,
-                    arg: &arg,
+                    arg,
                 };
                 fs.release(op, reply).await.unwrap();
 
