@@ -16,6 +16,7 @@ use crate::worker::block::BlockStore;
 use crate::worker::handler::ReadContext;
 use crate::worker::storage::BlockReadContext;
 use crate::worker::{Worker, WorkerMetrics};
+use curvine_config::ClientConf;
 use curvine_core_error::ErrorExt;
 use curvine_core_error::{err_box, ternary, try_option_mut, CommonResult};
 use curvine_error::FsError;
@@ -39,7 +40,7 @@ pub struct ReadHandler {
 }
 
 impl ReadHandler {
-    pub const MAX_READ_AHEAD: i64 = 16 * 1024 * 1024;
+    pub const MAX_READ_AHEAD: i64 = ClientConf::MAX_READ_AHEAD;
 
     fn can_short_circuit(logical_len: i64, physical_len: i64) -> bool {
         physical_len >= logical_len
