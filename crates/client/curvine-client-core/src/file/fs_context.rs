@@ -419,6 +419,12 @@ impl FsContext {
         self.rdma_env.as_ref()
     }
 
+    #[doc(hidden)]
+    pub fn with_rdma_env(mut self, env: Option<Arc<RdmaClientEnv>>) -> Self {
+        self.rdma_env = env;
+        self
+    }
+
     pub fn get_metrics<'a>() -> &'a ClientMetrics {
         CLIENT_METRICS.get().expect("client get metrics error!")
     }

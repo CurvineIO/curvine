@@ -106,9 +106,6 @@ impl WriteHandler {
     }
 
     pub fn write(&mut self, msg: &Message) -> FsResult<Message> {
-        // Switching an open RDMA session to TCP fallback resumes cleanly from durable_pos
-        // on the same WriteHandler, so clear the RDMA sequence gate once TCP data arrives.
-        self.rdma_gate = None;
         self.session.write_chunk(
             msg.req_id(),
             || {
@@ -125,6 +122,15 @@ impl WriteHandler {
             },
             &msg.data,
         )?;
+        // Switching an open RDMA session to TCP fallback resumes cleanly from durable_pos
+        // on the same WriteHandler, so abort and clear the RDMA sequence gate once TCP
+        // payload arrives, while preserving `next_seq` across empty `BlockWriterRdma::flush()`
+        // barriers.
+        if !msg.data.is_empty() {
+            if let Some((_, gate)) = self.rdma_gate.take() {
+                gate.abort("switched to tcp fallback");
+            }
+        }
         Ok(msg.success())
     }
 
@@ -3408,6 +3414,191 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("RDMA data header fields"));
+        Ok(())
+    }
+
+    #[test]
+    fn rdma_flush_preserves_gate_and_tcp_fallback_aborts_and_clears_gate() -> FsResult<()> {
+        let store = create_test_store("rdma-flush-preserves-gate")?;
+        let block = ExtendedBlock::new(70, 512, StorageType::Disk, FileType::File);
+        let mut handler = WriteHandler::new(store, "test".to_string())?;
+        let open = curvine_proto::BlockWriteRequest {
+            block: curvine_model::ProtoUtils::extend_block_to_pb(block),
+            off: 0,
+            block_size: 512,
+            short_circuit: false,
+            client_name: "test".to_string(),
+            chunk_size: 512,
+            pipeline_stream: Vec::new(),
+            component_info: None,
+        };
+        handler.open(
+            &Builder::new()
+                .code(curvine_fs_api::RpcCode::WriteBlock)
+                .request(RequestStatus::Open)
+                .req_id(1)
+                .seq_id(0)
+                .proto_header(open)
+                .build(),
+        )?;
+
+        let ring = crate::worker::rdma::ProgressRing::default();
+        let (_blk_id, gate0) = handler.prepare_rdma_write(1, 777, &ring)?;
+
+        // Empty flush barrier sent by `BlockWriterRdma::flush()` must preserve `rdma_gate`.
+        let flush_msg = Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(1)
+            .seq_id(1)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: true,
+                is_last: false,
+                rdma_token: None,
+                rdma_actual_len: None,
+                chunk_crc32c: None,
+            })
+            .data(DataSlice::Empty)
+            .build();
+        handler.write(&flush_msg)?;
+
+        let (_blk_id, gate1) = handler.prepare_rdma_write(1, 777, &ring)?;
+        assert!(Arc::ptr_eq(&gate0, &gate1));
+        assert!(!gate1.is_aborted());
+
+        // Non-empty TCP fallback frame must abort and clear the RDMA sequence gate.
+        let tcp_msg = Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(1)
+            .seq_id(2)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: false,
+                is_last: false,
+                rdma_token: None,
+                rdma_actual_len: None,
+                chunk_crc32c: None,
+            })
+            .data(DataSlice::from_str("abc"))
+            .build();
+        handler.write(&tcp_msg)?;
+        assert!(gate0.is_aborted());
+        assert!(handler.rdma_gate.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn aborted_rdma_gate_blocks_blind_complete_while_tcp_fallback_allows_complete() -> FsResult<()>
+    {
+        let ring = crate::worker::rdma::ProgressRing::default();
+
+        // Case 1: aborted gate with only an empty flush must still fail `complete(commit=true)`.
+        let store1 = create_test_store("aborted-gate-blind-complete")?;
+        let block1 = ExtendedBlock::new(71, 512, StorageType::Disk, FileType::File);
+        let mut handler1 = WriteHandler::new(store1, "test".to_string())?;
+        let open1 = curvine_proto::BlockWriteRequest {
+            block: curvine_model::ProtoUtils::extend_block_to_pb(block1.clone()),
+            off: 0,
+            block_size: 512,
+            short_circuit: false,
+            client_name: "test".to_string(),
+            chunk_size: 512,
+            pipeline_stream: Vec::new(),
+            component_info: None,
+        };
+        handler1.open(
+            &Builder::new()
+                .code(curvine_fs_api::RpcCode::WriteBlock)
+                .request(RequestStatus::Open)
+                .req_id(10)
+                .seq_id(0)
+                .proto_header(open1.clone())
+                .build(),
+        )?;
+        let (_blk1, gate1) = handler1.prepare_rdma_write(10, 888, &ring)?;
+        gate1.abort("simulated rdma pull failure");
+        let empty_flush = Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(10)
+            .seq_id(1)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: true,
+                is_last: false,
+                rdma_token: None,
+                rdma_actual_len: None,
+                chunk_crc32c: None,
+            })
+            .data(DataSlice::Empty)
+            .build();
+        handler1.write(&empty_flush)?;
+        let complete1 = Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Complete)
+            .req_id(10)
+            .seq_id(2)
+            .proto_header(open1)
+            .data(DataSlice::Empty)
+            .build();
+        let err = handler1.complete(&complete1, true).unwrap_err();
+        assert!(
+            err.to_string().contains("The block write was aborted"),
+            "unexpected error: {err}"
+        );
+
+        // Case 2: aborted gate replaced by non-empty TCP fallback write commits cleanly.
+        let store2 = create_test_store("aborted-gate-tcp-fallback")?;
+        let block2 = ExtendedBlock::new(72, 9, StorageType::Disk, FileType::File);
+        let mut handler2 = WriteHandler::new(store2, "test".to_string())?;
+        let open2 = curvine_proto::BlockWriteRequest {
+            block: curvine_model::ProtoUtils::extend_block_to_pb(block2),
+            off: 0,
+            block_size: 512,
+            short_circuit: false,
+            client_name: "test".to_string(),
+            chunk_size: 512,
+            pipeline_stream: Vec::new(),
+            component_info: None,
+        };
+        handler2.open(
+            &Builder::new()
+                .code(curvine_fs_api::RpcCode::WriteBlock)
+                .request(RequestStatus::Open)
+                .req_id(20)
+                .seq_id(0)
+                .proto_header(open2.clone())
+                .build(),
+        )?;
+        let (_blk2, gate2) = handler2.prepare_rdma_write(20, 889, &ring)?;
+        gate2.abort("simulated rdma pull failure");
+        let tcp_write = Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Running)
+            .req_id(20)
+            .seq_id(1)
+            .proto_header(DataHeaderProto {
+                offset: 0,
+                flush: false,
+                is_last: false,
+                rdma_token: None,
+                rdma_actual_len: None,
+                chunk_crc32c: None,
+            })
+            .data(DataSlice::from_str("recovered"))
+            .build();
+        handler2.write(&tcp_write)?;
+        let complete2 = Builder::new()
+            .code(curvine_fs_api::RpcCode::WriteBlock)
+            .request(RequestStatus::Complete)
+            .req_id(20)
+            .seq_id(2)
+            .proto_header(open2)
+            .data(DataSlice::Empty)
+            .build();
+        handler2.complete(&complete2, true)?;
         Ok(())
     }
 }

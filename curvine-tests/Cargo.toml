@@ -59,6 +59,11 @@ curvine-config = { workspace = true }
 curvine-alloc = { workspace = true }
 curvine-server = { workspace = true, default-features = false }
 curvine-client = { workspace = true, features = ["job-client", "unified", "opendal-s3"] }
+curvine-client-core = { workspace = true }
+curvine-worker = { workspace = true }
+curvine-rdma = { workspace = true }
+curvine-proto = { workspace = true }
+crc32c = { workspace = true }
 curvine-cli = { path = "../curvine-cli" }
 curvine-bench = { workspace = true }
 curvine-metrics = { workspace = true }
