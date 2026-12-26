@@ -97,6 +97,8 @@ pub enum RpcCode {
     RestoreTrash = 62,
     EmptyTrash = 63,
     SubmitLoadHints = 65,
+    // 66-68 are reserved by the transfer concurrency budget (#2810).
+    GetFilesystemCapacity = 69,
 
     CreateLeaderSnapshot = 70,
     BindMount = 71,
