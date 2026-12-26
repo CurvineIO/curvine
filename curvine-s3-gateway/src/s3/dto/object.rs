@@ -236,6 +236,9 @@ impl Default for ListObjectResult {
 pub struct ListObjectContent {
     pub key: String,
     pub last_modified: Option<String>,
+    /// S3 names this member `ETag`; PascalCase alone emits `<Etag>`, which
+    /// SDK rest-xml parsers drop as an unknown element.
+    #[serde(rename = "ETag")]
     pub etag: Option<String>,
     pub size: u64,
     pub storage_class: Option<String>,
@@ -315,6 +318,9 @@ pub struct ObjectVersion {
     pub version_id: String,
     pub is_latest: bool,
     pub last_modified: String,
+    /// S3 names this member `ETag`; PascalCase alone emits `<Etag>`, which
+    /// SDK rest-xml parsers drop as an unknown element.
+    #[serde(rename = "ETag")]
     pub etag: String,
     pub size: u64,
     pub storage_class: Option<String>,
@@ -491,5 +497,41 @@ mod list_versions_tests {
         assert!(!xml.contains("next_key_marker"), "{xml}");
         assert!(!xml.contains("is_truncated"), "{xml}");
         assert!(!xml.contains("<xmlns>"), "{xml}");
+    }
+
+    #[test]
+    fn versions_entry_serialises_etag_with_s3_casing() {
+        let result = ListObjectVersionsResult {
+            xmlns: "http://s3.amazonaws.com/doc/2006-03-01/".to_string(),
+            name: "bucket".to_string(),
+            prefix: None,
+            key_marker: None,
+            version_id_marker: None,
+            next_key_marker: None,
+            next_version_id_marker: None,
+            max_keys: Some(1000),
+            delimiter: None,
+            encoding_type: None,
+            is_truncated: false,
+            versions: vec![ObjectVersion {
+                key: "dir/file.txt".to_string(),
+                version_id: "null".to_string(),
+                is_latest: true,
+                last_modified: "2026-01-01T00:00:00.000Z".to_string(),
+                etag: "\"d41d8cd98f00b204e9800998ecf8427e\"".to_string(),
+                size: 0,
+                storage_class: Some("STANDARD".to_string()),
+                owner: None,
+            }],
+            delete_markers: Vec::new(),
+            common_prefixes: Vec::new(),
+        };
+
+        let xml = quick_xml::se::to_string(&result).expect("serialize versions listing");
+        assert!(
+            xml.contains("<ETag>&quot;d41d8cd98f00b204e9800998ecf8427e&quot;</ETag>"),
+            "{xml}"
+        );
+        assert!(!xml.contains("<Etag>"), "{xml}");
     }
 }
