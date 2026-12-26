@@ -462,9 +462,9 @@ impl BlockWriter {
                     WriterAdapter::new(fs_context, locate, addr, pos, block_size).await
                 }
             },
-            |idx, _| {
+            |idx, e| {
                 let addr = &locate.locs[idx];
-                fs_context.add_failed_worker(addr);
+                fs_context.record_worker_failure(addr, e);
                 if allow_degrade {
                     failed_addrs.push(addr.clone());
                 }
@@ -533,8 +533,11 @@ impl BlockWriter {
             results,
             self.allow_degrade,
             op_name,
-            |addr, _| {
-                fs_context.add_failed_worker(addr);
+            |addr, e| {
+                // The replica leaves this block's pipeline on any error, but
+                // whether the worker is excluded from later allocations
+                // depends on the error class (#2967).
+                fs_context.record_worker_failure(addr, e);
                 evicted.push(addr.clone());
             },
         );
@@ -609,6 +612,12 @@ impl BlockWriter {
         let results = join_all(self.inners.iter_mut().map(WriterAdapter::complete)).await;
         cancel_latch.disarm();
         self.reconcile_op(results, "complete")?;
+        // Every surviving replica committed the block: clear its transient
+        // error count, or close its breaker if this was a half-open probe.
+        for writer in &self.inners {
+            self.fs_context
+                .record_worker_success(writer.worker_address());
+        }
         Ok(self.to_commit_block())
     }
 
