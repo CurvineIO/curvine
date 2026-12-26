@@ -231,6 +231,75 @@ impl FsDir {
         }
     }
 
+    /// Whether `name` under `parent_id` is a recorded extra link of `inode_id`
+    /// rather than its canonical name.
+    fn is_link_alias(&self, inode_id: i64, parent_id: i64, name: &str) -> bool {
+        self.link_aliases
+            .get(&inode_id)
+            .is_some_and(|aliases| aliases.iter().any(|(p, n)| *p == parent_id && n == name))
+    }
+
+    /// The canonical `(parent, name)` the store records for `inode_id`.
+    fn canonical_name(&self, inode_id: i64) -> CommonResult<Option<(i64, String)>> {
+        let Some(inode) = self.store.get_inode(inode_id, None)? else {
+            return Ok(None);
+        };
+        let parent_id = match &inode {
+            Dir(dir) => dir.parent_id(),
+            File(file) => file.parent_id(),
+            FileEntry(_) => return Ok(None),
+        };
+        Ok(Some((parent_id, inode.name().to_string())))
+    }
+
+    /// The canonical name of `inode_id` when `name` under `parent_id` is one of
+    /// its extra links, read before a rename or exchange moves that link.
+    ///
+    /// Moving a link rewrites the inode record under the link's new name, so the
+    /// new name becomes canonical and the old canonical name becomes an extra
+    /// link. The tree cannot tell: a resolved path never ends at a `FileEntry`.
+    /// `None` when `name` is not a recorded alias.
+    fn canonical_name_before_link_move(
+        &self,
+        inode_id: i64,
+        parent_id: i64,
+        name: &str,
+    ) -> CommonResult<Option<(i64, String)>> {
+        if self.is_link_alias(inode_id, parent_id, name) {
+            self.canonical_name(inode_id)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Keep the alias map honest after a rename or exchange moved the extra link
+    /// `name` under `parent_id` and made it the canonical name of `inode_id`.
+    /// The moved name stops being an alias, and the former canonical name
+    /// becomes one if it still names the inode.
+    fn retire_moved_link_alias(
+        &mut self,
+        inode_id: i64,
+        parent_id: i64,
+        name: &str,
+        former_canonical: (i64, String),
+    ) -> CommonResult<()> {
+        self.forget_link_alias(inode_id, parent_id, name);
+        let (former_parent, former_name) = former_canonical;
+        if self.store.get_child_id(former_parent, &former_name)? == Some(inode_id) {
+            self.record_link_alias(inode_id, former_parent, &former_name);
+        }
+        Ok(())
+    }
+
+    /// The aliases recorded for `inode_id`, in recording order.
+    #[cfg(test)]
+    pub(crate) fn link_aliases_of(&self, inode_id: i64) -> Vec<(i64, String)> {
+        self.link_aliases
+            .get(&inode_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// The first recorded alias whose edge still names `inode_id`.
     ///
     /// The edge is read from the parent that records it, so the answer is a
@@ -557,13 +626,15 @@ impl FsDir {
         let child_name = inp.name();
 
         // Read before the deletion: the pointer into `inp`'s inodes is dead
-        // afterwards. A removed link entry stops naming its inode; the canonical
-        // edge of a still-linked inode is deliberately kept, because losing it is
-        // what leaves the surviving alias worth resolving.
-        let removed_alias = match child {
-            FileEntry(e) => Some((e.id, parent.as_ref().id(), child_name.to_string())),
-            _ => None,
-        };
+        // afterwards. A removed extra link stops naming its inode. Ask the alias
+        // map rather than the node: a resolved path never ends at a `FileEntry`,
+        // so the node is the linked inode itself. The canonical edge of a
+        // still-linked inode is deliberately kept, because losing it is what
+        // leaves the surviving alias worth resolving.
+        let parent_id = parent.as_ref().id();
+        let removed_alias = self
+            .is_link_alias(child.id(), parent_id, child_name)
+            .then(|| (child.id(), parent_id, child_name.to_string()));
 
         // Handle different types of nodes.
         // An already-expired parent TTL must keep its mtime: the checker can
@@ -877,7 +948,6 @@ impl FsDir {
         // delete and the add below move those nodes. The alias update runs after
         // them, so read what it needs while the pointers are still live.
         let src_id = src_inode.id();
-        let src_is_file_entry = src_inode.is_file_entry();
         if flags.exchange_mode() {
             self.unprotected_exchange(src_inp, dst_inp, mtime, exchange_pre_swap_ids)?;
             return Ok(None);
@@ -888,6 +958,9 @@ impl FsDir {
             Some(v) => v,
         };
         let src_parent_id = src_parent.as_ref().id();
+        // Read before the rename rewrites the inode record under the new name.
+        let src_former_canonical =
+            self.canonical_name_before_link_move(src_id, src_parent_id, src_inp.name())?;
 
         let del_res = if let Some(dst_inode) = dst_inp.get_last_inode() {
             let src_is_file = src_inode.is_file();
@@ -924,7 +997,6 @@ impl FsDir {
             Some(v) => v,
             None => return err_box!("Parent {} does not exist", dst_inp.get_parent_path()),
         };
-        let dst_parent_id = dst_parent.as_ref().id();
 
         // Modify the time and name of the rename node.
         let mut new_inode = src_inode.as_ref().clone_metadata();
@@ -996,12 +1068,12 @@ impl FsDir {
         new_inode.adopt_directory_children(detached);
         let _ = dst_parent.add_child(new_inode)?;
 
-        // A moved link entry is a moved alias: the resolver proves the names it
-        // recorded, so a rename that kept the old one would answer `Expired` for
-        // a live file the next time a handle needed the alias.
-        if src_is_file_entry {
-            self.forget_link_alias(src_id, src_parent_id, src_inp.name());
-            self.record_link_alias(src_id, dst_parent_id, dst_inp.name());
+        // A renamed extra link is canonical now; see
+        // `canonical_name_before_link_move`. Without this the map keeps the moved
+        // name and misses the former canonical one, so once the new name is gone
+        // the resolver answers `Expired` for a file that is still linked.
+        if let Some(former) = src_former_canonical {
+            self.retire_moved_link_alias(src_id, src_parent_id, src_inp.name(), former)?;
         }
 
         Ok(del_res)
@@ -1025,10 +1097,6 @@ impl FsDir {
 
         let src_id = src_inode.id();
         let dst_id = dst_inode.id();
-        // The swap below moves both nodes, so the alias update reads what it
-        // needs while the pointers are still live.
-        let src_is_file_entry = src_inode.is_file_entry();
-        let dst_is_file_entry = dst_inode.is_file_entry();
 
         if src_id == dst_id {
             return Ok(());
@@ -1067,6 +1135,12 @@ impl FsDir {
         let dst_name = dst_inp.name().to_string();
         let src_parent_id = src_parent.id();
         let dst_parent_id = dst_parent.id();
+        // An exchange rewrites both inode records under the names they trade, so
+        // read each side's former canonical name first.
+        let src_former_canonical =
+            self.canonical_name_before_link_move(src_id, src_parent_id, &src_name)?;
+        let dst_former_canonical =
+            self.canonical_name_before_link_move(dst_id, dst_parent_id, &dst_name)?;
 
         let mut at_src = dst_inode.as_ref().clone_metadata();
         at_src.change_name(src_name.clone());
@@ -1110,16 +1184,13 @@ impl FsDir {
         let _ = src_parent.add_child(at_src)?;
         let _ = dst_parent.add_child(at_dst)?;
 
-        // An exchange moves both names, so both alias records move with them. A
-        // record left on the name the file no longer occupies proves nothing and
-        // would report a live inode as `Expired`.
-        if src_is_file_entry {
-            self.forget_link_alias(src_id, src_parent_id, &src_name);
-            self.record_link_alias(src_id, dst_parent_id, &dst_name);
+        // Each side that was an extra link is canonical at the name it took, as
+        // for a rename.
+        if let Some(former) = src_former_canonical {
+            self.retire_moved_link_alias(src_id, src_parent_id, &src_name, former)?;
         }
-        if dst_is_file_entry {
-            self.forget_link_alias(dst_id, dst_parent_id, &dst_name);
-            self.record_link_alias(dst_id, src_parent_id, &src_name);
+        if let Some(former) = dst_former_canonical {
+            self.retire_moved_link_alias(dst_id, dst_parent_id, &dst_name, former)?;
         }
 
         Ok(())

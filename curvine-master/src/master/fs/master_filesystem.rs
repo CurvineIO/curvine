@@ -8919,6 +8919,89 @@ mod tests {
         );
     }
 
+    /// The aliases recorded for `inode_id`, by name.
+    fn link_alias_names(fs: &MasterFilesystem, inode_id: i64) -> Vec<String> {
+        fs.fs_dir
+            .read()
+            .link_aliases_of(inode_id)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect()
+    }
+
+    /// Unlinking an extra link drops its alias. The resolver proves every alias
+    /// against the live edge, so a leftover record never misleads it, but the
+    /// map would otherwise grow with every link and unlink until a restart.
+    #[test]
+    fn deleting_an_extra_link_forgets_its_alias() {
+        let fs = test_fs("export-forget-deleted-link");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let file = fs.create("/data/a.log", true).unwrap();
+        fs.link("/data/a.log", "/data/b.log").unwrap();
+        assert_eq!(link_alias_names(&fs, file.id), vec!["b.log"]);
+
+        fs.delete("/data/b.log", false).unwrap();
+        assert!(link_alias_names(&fs, file.id).is_empty());
+        let chain = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap();
+        assert_eq!(export_chain_paths(&chain), vec!["/data", "/data/a.log"]);
+    }
+
+    #[test]
+    fn resolve_export_inode_follows_the_former_canonical_name_of_a_renamed_link() {
+        // Renaming an extra link rewrites the inode record under the new name,
+        // so the name that was canonical becomes the extra link. Once the new
+        // name is removed, the handle must resolve through that one.
+        let fs = test_fs("export-resolve-renamed-link-then-removed");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let file = fs.create("/data/a.log", true).unwrap();
+        fs.link("/data/a.log", "/data/b.log").unwrap();
+
+        fs.rename("/data/b.log", "/data/c.log", RenameFlags::empty())
+            .unwrap();
+        assert_eq!(link_alias_names(&fs, file.id), vec!["a.log"]);
+        fs.delete("/data/c.log", false).unwrap();
+
+        let chain = fs
+            .resolve_export_inode(file.id, Some(scope.id), Some("/data"))
+            .unwrap();
+        assert_eq!(export_chain_paths(&chain), vec!["/data", "/data/a.log"]);
+    }
+
+    #[test]
+    fn resolve_export_inode_follows_the_former_canonical_name_of_an_exchanged_link() {
+        // The exchange moves the link `b.log` of the first file onto `x.log`, so
+        // `x.log` becomes its canonical name and `a.log` its extra link. The
+        // second file is canonical at `b.log` and has no alias.
+        let fs = test_fs("export-resolve-exchanged-link-then-removed");
+        let scope = fs.mkdir("/data", true).unwrap();
+        let first = fs.create("/data/a.log", true).unwrap();
+        fs.link("/data/a.log", "/data/b.log").unwrap();
+        let second = fs.create("/data/x.log", true).unwrap();
+
+        fs.rename("/data/b.log", "/data/x.log", RenameFlags::EXCHANGE)
+            .unwrap();
+        assert_eq!(link_alias_names(&fs, first.id), vec!["a.log"]);
+        assert!(link_alias_names(&fs, second.id).is_empty());
+        fs.delete("/data/x.log", false).unwrap();
+
+        let first_chain = fs
+            .resolve_export_inode(first.id, Some(scope.id), Some("/data"))
+            .unwrap();
+        assert_eq!(
+            export_chain_paths(&first_chain),
+            vec!["/data", "/data/a.log"]
+        );
+        let second_chain = fs
+            .resolve_export_inode(second.id, Some(scope.id), Some("/data"))
+            .unwrap();
+        assert_eq!(
+            export_chain_paths(&second_chain),
+            vec!["/data", "/data/b.log"]
+        );
+    }
+
     #[test]
     fn resolve_export_inode_names_a_hard_link_in_another_directory() {
         let fs = test_fs("export-resolve-hardlink-cross-dir");
