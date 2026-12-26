@@ -1085,7 +1085,7 @@ fn snapshot_reaper_loop(rx: std::sync::mpsc::Receiver<SnapshotSlotPtr>, ctrl: Ar
     }
 }
 
-fn drop_panic_payload_safely(mut payload: Box<dyn std::any::Any + Send>) {
+pub fn drop_panic_payload_safely(mut payload: Box<dyn std::any::Any + Send>) {
     for _ in 0..8 {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             drop(payload);
@@ -1095,6 +1095,16 @@ fn drop_panic_payload_safely(mut payload: Box<dyn std::any::Any + Send>) {
         }
     }
     std::mem::forget(payload);
+}
+
+/// Invokes `waker.wake()` inside a panic firewall and safely disposes of panicking payloads
+/// (even payloads whose `Drop` implementation also panics) so callers never unwind.
+pub fn wake_waker_isolated(waker: std::task::Waker) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        waker.wake();
+    })) {
+        drop_panic_payload_safely(payload);
+    }
 }
 
 fn record_or_drop_panic(

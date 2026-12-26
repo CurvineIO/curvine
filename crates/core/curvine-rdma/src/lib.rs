@@ -34,11 +34,12 @@ pub use completion::{pack_wr_id, unpack_wr_id, CompletionFuture, DrainTrigger, W
 #[cfg(unix)]
 pub use cq_reactor::unix_fd::{AsyncChannelFd, ChannelDrainState};
 pub use cq_reactor::{
-    BatchSeal, BatchSealConfig, BatchSealOutcome, BatchSealStats, CqDispatcher, CqEvent,
-    CqNotifyFuture, CqReactor, CqReactorConfig, CqReactorHandle, CqReactorStats, CqSource,
-    FenceRendezvous, ImmDispatchFn, ImmRegistration, PollMode, ReactorPhase, RendezvousKey,
-    RendezvousSessionToken, RendezvousState, DEFAULT_CQ_BATCH_SIZE, DEFAULT_SPIN_GRACE_US,
-    MAX_BATCH_SEAL_SIZE, MAX_CQ_BATCH_SIZE, MAX_SESSION_PENDING_ENTRIES,
+    drop_panic_payload_safely, wake_waker_isolated, BatchSeal, BatchSealConfig, BatchSealOutcome,
+    BatchSealStats, CqDispatcher, CqEvent, CqNotifyFuture, CqReactor, CqReactorConfig,
+    CqReactorHandle, CqReactorStats, CqSource, FenceRendezvous, ImmDispatchFn, ImmRegistration,
+    PollMode, ReactorPhase, RendezvousKey, RendezvousSessionToken, RendezvousState,
+    DEFAULT_CQ_BATCH_SIZE, DEFAULT_SPIN_GRACE_US, MAX_BATCH_SEAL_SIZE, MAX_CQ_BATCH_SIZE,
+    MAX_SESSION_PENDING_ENTRIES,
 };
 pub use error::{RdmaError, RdmaResult};
 pub use handshake::{

@@ -463,9 +463,9 @@ jobs:
       # `clippy --all-targets` compiles the RDMA tests, so without this step a
       # handshake, completion, cancellation, or TCP simulator failure would stay
       # green on PRs until the daily coverage workflow.
-      - name: Run curvine-rdma unit and contract tests
+      - name: Run curvine-rdma and curvine-rdma-verbs unit and contract tests
         run: |
-          cargo test --locked -p curvine-rdma --jobs ${{ env.CARGO_BUILD_JOBS }}
+          cargo test --locked -p curvine-rdma -p curvine-rdma-verbs --jobs ${{ env.CARGO_BUILD_JOBS }}
 
       # `clippy --all-targets` only compiles these tests, so without this step
       # a dropped build-info provider registration, a version format change or

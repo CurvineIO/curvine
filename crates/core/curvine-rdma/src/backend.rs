@@ -154,8 +154,10 @@ impl Drop for DrainFuture<'_> {
 ///   Remote peer buffers remain protected independently by peer-side ownership and peer endpoint
 ///   drain.
 /// - Backends must enforce remote `rkey`/bounds validation (via NIC PD/rkey validation or
-///   transport registry bounds checks) and reject out-of-bounds or mismatched-key targets without
-///   reading or writing destination host memory.
+///   transport registry bounds checks). Out-of-bounds or mismatched-key requests must never
+///   succeed and must never read/write memory outside authorized registered ranges (note:
+///   packetized hardware RNICs validate each MTU packet individually and may commit leading
+///   in-bounds packets before rejecting an overflowing trailing packet with `QpFatal`).
 pub unsafe trait RdmaEndpoint: AsDynEndpoint + Send + Sync {
     fn id(&self) -> u64;
     fn endpoint_idx(&self) -> u32;
@@ -260,8 +262,10 @@ pub trait RdmaBackend: Send + Sync {
     ///
     /// # Safety
     /// - Caller must guarantee `[addr, addr + len)` remains valid, allocated, and unfreed until
-    ///   the returned `RegisteredMr` handle is dropped and all active DMA or host-simulated
-    ///   accesses targeting this MR have completed.
+    ///   checked deregistration succeeds (`RegisteredMr::try_deregister() -> Ok(())` or handle drop
+    ///   where hardware teardown confirmed cleanly) and all active DMA or host-simulated accesses
+    ///   targeting this MR have completed; if `try_deregister()` returns `Err`, the caller must
+    ///   retain the backing allocation fail-closed rather than unmapping/freeing it.
     /// - Caller must ensure every subrange read by RDMA or host-simulated transfers (including
     ///   local source slices passed to `post_write` and remote slices exposed to a peer's
     ///   `post_read`) is initialized prior to starting or exposing those reads, so host-side

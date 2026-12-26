@@ -1,0 +1,22 @@
+[package]
+name = "curvine-rdma-verbs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Dynamic libibverbs RDMA data-plane backend for Curvine using dlopen without compile-time C library linkage."
+
+[features]
+default = []
+verbs = []
+
+[dependencies]
+curvine-rdma = { workspace = true }
+libc = { workspace = true }
+
+[target.'cfg(all(target_os = "linux", target_pointer_width = "64"))'.dependencies]
+fastrand = { workspace = true }
+parking_lot = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

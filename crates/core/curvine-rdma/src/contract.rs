@@ -315,8 +315,12 @@ impl ContractResourceGuard {
         idx
     }
 
-    fn disarm(&mut self) {
+    fn try_deregister_and_disarm(&mut self) -> RdmaResult<()> {
+        for mr in &self.mrs {
+            mr.try_deregister()?;
+        }
         self.armed = false;
+        Ok(())
     }
 }
 
@@ -334,10 +338,18 @@ impl ArmedCleanup {
 
 impl Drop for ArmedCleanup {
     fn drop(&mut self) {
-        if !self.drained {
-            // Drain could not be confirmed (no active Tokio runtime or runtime shut down before
-            // `wait_drained()` finished). Leak MRs and backing memory rather than violating DMA
-            // lifetime safety on early abort/timeout.
+        let mut all_deregistered = self.drained;
+        if all_deregistered {
+            for mr in &self.mrs {
+                if mr.try_deregister().is_err() {
+                    all_deregistered = false;
+                    break;
+                }
+            }
+        }
+        if !all_deregistered {
+            // Drain or checked deregistration could not be confirmed: fail-closed by leaking MRs
+            // and backing buffers rather than freeing allocations while DMA may remain pinned.
             let mrs = std::mem::take(&mut self.mrs);
             let buffers = std::mem::take(&mut self.buffers);
             std::mem::forget(mrs);
@@ -417,10 +429,13 @@ pub async fn run_backend_contract_suite(
     guard.endpoints[c_ep_idx].post_recv_imm(8)?;
 
     let c_buf_idx = guard.push_buf(AlignedTestBuf::new(65_536));
-    let mut server_buf = AlignedTestBuf::new(65_536);
-    for idx in 0..server_buf.len() {
+    let s_mr_len = 65_536usize;
+    let s_guard_len = 4096usize;
+    let mut server_buf = AlignedTestBuf::new(s_mr_len + s_guard_len);
+    for idx in 0..s_mr_len {
         server_buf.write_byte(idx, (idx % 251) as u8);
     }
+    server_buf.fill_range(s_mr_len..s_mr_len + s_guard_len, 0x5A);
     let s_buf_idx = guard.push_buf(server_buf);
 
     let client_mr = unsafe {
@@ -431,15 +446,15 @@ pub async fn run_backend_contract_suite(
             MemKind::HostPinned,
         )?
     };
+    let c_mr_idx = guard.push_mr(client_mr);
     let server_mr = unsafe {
         server_backend.register_mr(
             rail_index,
             guard.buffers[s_buf_idx].as_mut_ptr(),
-            guard.buffers[s_buf_idx].len(),
+            s_mr_len,
             MemKind::HostPinned,
         )?
     };
-    let c_mr_idx = guard.push_mr(client_mr);
     let s_mr_idx = guard.push_mr(server_mr);
 
     // Simulate Worker pushing a 4096B + 333B tail chunk into Client's registered MR with `imm_data`.
@@ -495,11 +510,13 @@ pub async fn run_backend_contract_suite(
         .iter()
         .all(|&b| b == 0xDD));
 
-    // 2. Out-of-bounds remote DMA rejection must execute remotely on the responder without
-    // touching destination memory. Simulators may return `InvalidToken` (keeping the QP open)
-    // while hardware Verbs endpoints may raise fatal `QpFatal` (`IBV_WC_REM_ACCESS_ERR`).
-    // Run on a dedicated pair and drain it afterward so subsequent mutations on `c_buf_idx`
-    // uphold the local-quiescence contract even when `InvalidToken` is returned.
+    // 2. Remote bounds and `rkey` enforcement:
+    //    2a) Single-packet OOB straddling `s_mr` end (256B) and mismatched-rkey multi-packet
+    //        (8192B) must reject (`InvalidToken | QpFatal`) without modifying destination `0x55`.
+    //    2b) Multi-packet OOB whose leading packet fits inside `s_mr` (`8192B` starting at
+    //        `len - 4096`) must also reject (`InvalidToken | QpFatal`) cleanly and drain without
+    //        hanging (software simulators reject the entire request atomically; hardware RNICs may
+    //        commit leading in-bounds packets before raising `IBV_WC_REM_ACCESS_ERR`).
     let (oob_c, oob_s) = await_bounded(
         "connect_pair(oob-write)",
         connect_pair(client_backend, server_backend, rail_index),
@@ -509,20 +526,22 @@ pub async fn run_backend_contract_suite(
     let oob_s_i = guard.push_ep(oob_s);
 
     guard.buffers[c_buf_idx].fill_range(0..8192, 0xAA);
-    let server_tail = guard.buffers[s_buf_idx].len() - 4096;
-    let s_buf_len = guard.buffers[s_buf_idx].len();
+    let server_tail = s_mr_len - 4096;
+    let s_buf_len = s_mr_len;
     guard.buffers[s_buf_idx].fill_range(server_tail..s_buf_len, 0x55);
+    guard.buffers[s_buf_idx].fill_range(s_mr_len..s_mr_len + s_guard_len, 0x5A);
     let err = tokio::time::timeout(
         Duration::from_secs(2),
-        // SAFETY: `c_mr` is owned and live; destination overflows `s_mr` into unmapped tail
-        // with `s_mr`'s rkey specifically to verify backend remote bounds enforcement.
+        // SAFETY: `c_mr` is owned and live; destination overflows `s_mr` within a single MTU
+        // packet (256B <= minimum InfiniBand MTU) to verify remote bounds enforcement without
+        // committing partial payload bytes.
         unsafe {
             guard.endpoints[oob_c_i].post_write(RdmaWriteReq {
                 local_addr: guard.mrs[c_mr_idx].addr(),
                 local_lkey: guard.mrs[c_mr_idx].lkey(),
-                remote_addr: guard.mrs[s_mr_idx].addr() + (guard.mrs[s_mr_idx].len() as u64 - 4096),
+                remote_addr: guard.mrs[s_mr_idx].addr() + (guard.mrs[s_mr_idx].len() as u64 - 128),
                 remote_rkey: guard.mrs[s_mr_idx].rkey(),
-                len: 8192,
+                len: 256,
                 imm_data: None,
             })
         },
@@ -560,6 +579,139 @@ pub async fn run_backend_contract_suite(
         .read_range(server_tail..s_buf_len)
         .iter()
         .all(|&b| b == 0x55));
+    assert!(guard.buffers[s_buf_idx]
+        .read_range(s_mr_len..s_mr_len + s_guard_len)
+        .iter()
+        .all(|&b| b == 0x5A));
+
+    // 2b) Multi-packet OOB write (8192B starting 4096B before MR end) on a dedicated pair.
+    let (mp_oob_c, mp_oob_s) = await_bounded(
+        "connect_pair(oob-multipkt)",
+        connect_pair(client_backend, server_backend, rail_index),
+    )
+    .await??;
+    let mp_c_i = guard.push_ep(mp_oob_c);
+    let mp_s_i = guard.push_ep(mp_oob_s);
+    let mp_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        // SAFETY: `c_mr` is owned and live; destination overflows `s_mr` in packet 2.
+        unsafe {
+            guard.endpoints[mp_c_i].post_write(RdmaWriteReq {
+                local_addr: guard.mrs[c_mr_idx].addr(),
+                local_lkey: guard.mrs[c_mr_idx].lkey(),
+                remote_addr: guard.mrs[s_mr_idx].addr() + (guard.mrs[s_mr_idx].len() as u64 - 4096),
+                remote_rkey: guard.mrs[s_mr_idx].rkey(),
+                len: 8192,
+                imm_data: None,
+            })
+        },
+    )
+    .await
+    .map_err(|_| RdmaError::Cancelled)?
+    .unwrap_err();
+    assert!(matches!(
+        mp_err,
+        RdmaError::InvalidToken(_) | RdmaError::QpFatal(_)
+    ));
+    assert!(!mp_err.is_pre_submission_quiescent());
+    if matches!(mp_err, RdmaError::QpFatal(_)) {
+        await_bounded(
+            "mp_c_i wait_drained on QpFatal",
+            guard.endpoints[mp_c_i].wait_drained(),
+        )
+        .await?;
+        assert!(!guard.endpoints[mp_c_i].is_alive());
+    } else {
+        guard.endpoints[mp_c_i].trigger_drain_and_close();
+        await_bounded(
+            "mp_c_i wait_drained",
+            guard.endpoints[mp_c_i].wait_drained(),
+        )
+        .await?;
+    }
+    guard.endpoints[mp_s_i].trigger_drain_and_close();
+    await_bounded(
+        "mp_s_i wait_drained",
+        guard.endpoints[mp_s_i].wait_drained(),
+    )
+    .await?;
+    if !matches!(mp_err, RdmaError::QpFatal(_)) {
+        assert!(guard.buffers[s_buf_idx]
+            .read_range(server_tail..s_buf_len)
+            .iter()
+            .all(|&b| b == 0x55));
+    }
+    // In BOTH InvalidToken and QpFatal outcomes, bytes outside the registered MR end MUST stay untouched.
+    assert!(guard.buffers[s_buf_idx]
+        .read_range(s_mr_len..s_mr_len + s_guard_len)
+        .iter()
+        .all(|&b| b == 0x5A));
+
+    // 2c) Mismatched `rkey` across multiple MTU packets (8192B wholly inside `s_mr`) on a
+    //     dedicated endpoint pair must reject before mutating destination sentinel bytes (`0x55`).
+    let (rk_oob_c, rk_oob_s) = await_bounded(
+        "connect_pair(oob-mismatched-rkey)",
+        connect_pair(client_backend, server_backend, rail_index),
+    )
+    .await??;
+    let rk_c_i = guard.push_ep(rk_oob_c);
+    let rk_s_i = guard.push_ep(rk_oob_s);
+    let server_tail_8k = s_buf_len - 8192;
+    guard.buffers[s_buf_idx].fill_range(server_tail_8k..s_buf_len, 0x55);
+    let invalid_rkey = guard.mrs[s_mr_idx].rkey() ^ 0x00ff_00ff;
+    let rk_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        // SAFETY: `c_mr` is owned and live; `remote_addr` and the full 8192B span stay wholly
+        // inside `s_mr`, while `remote_rkey` is deliberately invalid to verify remote protection
+        // key enforcement across multi-packet transfers (`IBV_MTU_4096` -> 2 packets).
+        unsafe {
+            guard.endpoints[rk_c_i].post_write(RdmaWriteReq {
+                local_addr: guard.mrs[c_mr_idx].addr(),
+                local_lkey: guard.mrs[c_mr_idx].lkey(),
+                remote_addr: guard.mrs[s_mr_idx].addr() + server_tail_8k as u64,
+                remote_rkey: invalid_rkey,
+                len: 8192,
+                imm_data: None,
+            })
+        },
+    )
+    .await
+    .map_err(|_| RdmaError::Cancelled)?
+    .unwrap_err();
+    assert!(matches!(
+        rk_err,
+        RdmaError::InvalidToken(_) | RdmaError::QpFatal(_)
+    ));
+    assert!(!rk_err.is_pre_submission_quiescent());
+    if matches!(rk_err, RdmaError::QpFatal(_)) {
+        await_bounded(
+            "rk_c_i wait_drained on QpFatal",
+            guard.endpoints[rk_c_i].wait_drained(),
+        )
+        .await?;
+        assert!(!guard.endpoints[rk_c_i].is_alive());
+    } else {
+        guard.endpoints[rk_c_i].trigger_drain_and_close();
+        await_bounded(
+            "rk_c_i wait_drained",
+            guard.endpoints[rk_c_i].wait_drained(),
+        )
+        .await?;
+    }
+    guard.endpoints[rk_s_i].trigger_drain_and_close();
+    await_bounded(
+        "rk_s_i wait_drained",
+        guard.endpoints[rk_s_i].wait_drained(),
+    )
+    .await?;
+    assert!(guard.buffers[s_buf_idx]
+        .read_range(server_tail_8k..s_buf_len)
+        .iter()
+        .all(|&b| b == 0x55));
+    assert!(guard.buffers[s_buf_idx]
+        .read_range(s_mr_len..s_mr_len + s_guard_len)
+        .iter()
+        .all(|&b| b == 0x5A));
 
     // 3. Multi-endpoint fanout reading simultaneously from one shared client MR (3-replica pattern).
     let (ep_a, srv_a) = await_bounded(
@@ -598,6 +750,7 @@ pub async fn run_backend_contract_suite(
             MemKind::HostPinned,
         )?
     };
+    let mr_a_i = guard.push_mr(mr_a);
     let mr_b = unsafe {
         server_backend.register_mr(
             rail_index,
@@ -606,6 +759,7 @@ pub async fn run_backend_contract_suite(
             MemKind::HostPinned,
         )?
     };
+    let mr_b_i = guard.push_mr(mr_b);
     let mr_c = unsafe {
         server_backend.register_mr(
             rail_index,
@@ -614,8 +768,6 @@ pub async fn run_backend_contract_suite(
             MemKind::HostPinned,
         )?
     };
-    let mr_a_i = guard.push_mr(mr_a);
-    let mr_b_i = guard.push_mr(mr_b);
     let mr_c_i = guard.push_mr(mr_c);
 
     let (ra, rb, rc) = await_bounded("fanout post_read", async {
@@ -789,7 +941,7 @@ pub async fn run_backend_contract_suite(
         guard.endpoints[s_ep_idx].wait_drained(),
     )
     .await?;
-    guard.disarm();
+    guard.try_deregister_and_disarm()?;
 
     Ok(())
 }

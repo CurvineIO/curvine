@@ -294,11 +294,35 @@ unsafe fn allocate_aligned_slab(len: usize, _hugepage_hint: bool) -> RdmaResult<
 struct MrSlab {
     // Dropped FIRST so `ibv_dereg_mr` executes while `_allocation` is still mapped.
     _registered_mrs: Vec<Arc<dyn RegisteredMr>>,
-    _allocation: SlabAllocation,
+    _allocation: std::mem::ManuallyDrop<SlabAllocation>,
     used_hugetlb: bool,
     sub_mr_count: usize,
     base_addr: u64,
     len: usize,
+}
+
+impl Drop for MrSlab {
+    fn drop(&mut self) {
+        let mut all_deregistered = true;
+        for mr in &self._registered_mrs {
+            if mr.try_deregister().is_err() {
+                all_deregistered = false;
+            }
+        }
+        if all_deregistered {
+            self._registered_mrs.clear();
+            // SAFETY: every MR covering `_allocation` has been deregistered cleanly.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut self._allocation);
+            }
+        } else {
+            // Fail-closed: leak both MR handles and backing allocation rather than unmapping
+            // virtual pages that hardware may still keep pinned on a live PD.
+            for mr in self._registered_mrs.drain(..) {
+                std::mem::forget(mr);
+            }
+        }
+    }
 }
 
 /// Separate backing owner retained by [`MrPoolInner`] and by any active quarantine drain until
@@ -1174,8 +1198,17 @@ impl MrPool {
 
             let num_slices_in_slab = this_slab_bytes / config.slice_bytes;
             let usable_bytes = num_slices_in_slab * config.slice_bytes;
-            let mut registered_mrs = Vec::new();
-            let mut slab_sub_mr_count = 0usize;
+            // Construct the `MrSlab` guard immediately after mapping `allocation` so a partial
+            // `register_mr` failure on a later chunk/rail still executes checked deregistration
+            // and fail-closed backing retention via `MrSlab::drop`.
+            let mut slab = MrSlab {
+                _registered_mrs: Vec::new(),
+                _allocation: std::mem::ManuallyDrop::new(allocation),
+                used_hugetlb,
+                sub_mr_count: 0,
+                base_addr,
+                len: this_slab_bytes,
+            };
             let mut slice_offset = 0usize;
 
             while slice_offset < usable_bytes {
@@ -1193,9 +1226,9 @@ impl MrPool {
                         rail_index: mr.rail_index(),
                         rkey: mr.rkey(),
                     });
-                    registered_mrs.push(mr);
+                    slab._registered_mrs.push(mr);
                 }
-                slab_sub_mr_count += 1;
+                slab.sub_mr_count += 1;
 
                 let lkeys_box: Box<[(u32, u32)]> = rail_lkeys.into_boxed_slice();
                 let rkeys_box: Box<[RailRkey]> = rail_rkeys.into_boxed_slice();
@@ -1211,15 +1244,8 @@ impl MrPool {
                 slice_offset += reg_len;
             }
 
-            sub_mr_count += slab_sub_mr_count;
-            slabs.push(MrSlab {
-                _registered_mrs: registered_mrs,
-                _allocation: allocation,
-                used_hugetlb,
-                sub_mr_count: slab_sub_mr_count,
-                base_addr,
-                len: this_slab_bytes,
-            });
+            sub_mr_count += slab.sub_mr_count;
+            slabs.push(slab);
         }
 
         let capacity_slots = slot_specs.len();
@@ -2032,6 +2058,9 @@ mod tests {
         }
         fn mem_kind(&self) -> MemKind {
             self.inner.mem_kind()
+        }
+        fn try_deregister(&self) -> RdmaResult<()> {
+            self.inner.try_deregister()
         }
     }
 

@@ -307,7 +307,7 @@ impl WaiterTable {
                 free.retired += 1;
             }
         } else if let Some(w) = wake {
-            w.wake();
+            crate::cq_reactor::wake_waker_isolated(w);
         }
     }
 
@@ -609,5 +609,41 @@ impl Drop for CompletionFuture {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complete_isolates_panicking_waker_with_panicking_payload_drop() {
+        struct PanicPayloadDrop;
+        impl Drop for PanicPayloadDrop {
+            fn drop(&mut self) {
+                panic!("secondary drop panic");
+            }
+        }
+        struct OuterPanicWaker;
+        impl std::task::Wake for OuterPanicWaker {
+            fn wake(self: Arc<Self>) {
+                std::panic::panic_any(PanicPayloadDrop);
+            }
+        }
+        let table = Arc::new(WaiterTable::new(4));
+        let mut fut =
+            CompletionFuture::pending(Arc::clone(&table), table.allocate(0).unwrap(), None);
+        let waker = Waker::from(Arc::new(OuterPanicWaker));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        let wr_id = match fut.state {
+            CompletionState::Pending { wr_id, .. } => wr_id,
+            CompletionState::Ready(_) => unreachable!(),
+        };
+        table.complete(wr_id, Ok(()));
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
     }
 }

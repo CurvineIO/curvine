@@ -196,4 +196,7 @@ pub trait RegisteredMr: Send + Sync {
     fn lkey(&self) -> u32;
     fn rkey(&self) -> u64;
     fn mem_kind(&self) -> MemKind;
+
+    /// Attempts checked deregistration of this MR before backing memory is unmapped or freed.
+    fn try_deregister(&self) -> RdmaResult<()>;
 }

@@ -258,6 +258,7 @@ impl MrRegistry {
             registry: self.clone(),
             slot,
             backing,
+            deregistered: parking_lot::Mutex::new(false),
         }))
     }
 
@@ -435,6 +436,7 @@ struct TcpRmaRegisteredMr {
     registry: Arc<MrRegistry>,
     slot: Arc<MrSlotGuard>,
     backing: MrBacking,
+    deregistered: parking_lot::Mutex<bool>,
 }
 
 impl RegisteredMr for TcpRmaRegisteredMr {
@@ -461,12 +463,21 @@ impl RegisteredMr for TcpRmaRegisteredMr {
     fn mem_kind(&self) -> MemKind {
         self.backing.mem_kind
     }
+
+    fn try_deregister(&self) -> RdmaResult<()> {
+        let mut done = self.deregistered.lock();
+        if !*done {
+            self.registry
+                .deregister(self.backing.lkey, self.backing.rkey, &self.slot);
+            *done = true;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for TcpRmaRegisteredMr {
     fn drop(&mut self) {
-        self.registry
-            .deregister(self.backing.lkey, self.backing.rkey, &self.slot);
+        let _ = self.try_deregister();
     }
 }
 

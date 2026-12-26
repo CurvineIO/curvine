@@ -44,6 +44,7 @@ A crate depends only on crates in its own row or in rows above it: `core` uses o
 | `common/curvine-config` | `curvine-config` | Cluster, client and service configuration | Yes |
 | `common/curvine-macros` | `curvine-common-macros` | Proc macros for configuration types such as `ClientConf` and `ClusterConf` | Yes |
 | `adapters/curvine-rocksdb` | `curvine-rocksdb` | RocksDB metadata store | No |
+| `adapters/curvine-rdma-verbs` | `curvine-rdma-verbs` | Dynamic `libibverbs.so.1` RDMA data-plane backend (`dlopen`, GIDv2 selection, chained WR + async events) | Yes |
 | `adapters/curvine-service-discovery` | `curvine-service-discovery` | Service discovery abstractions and providers; etcd behind the `etcd` feature | Yes |
 | `adapters/curvine-storage-local` | `curvine-storage-local` | Local worker storage; SPDK behind the `spdk` feature | Yes |
 | `adapters/curvine-storage-spdk` | `curvine-storage-spdk` | SPDK worker storage | No |
