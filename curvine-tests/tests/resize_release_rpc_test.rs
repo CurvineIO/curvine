@@ -21,7 +21,7 @@
 //! apart by what actually reached the master, not by final file state — both
 //! paths end with the same block list.
 
-use curvine_client::file::{CurvineFileSystem, FsContext, MasterHandshake};
+use curvine_client::file::{CurvineFileSystem, FsContext, MasterContract, MasterHandshake};
 use curvine_core_error::CommonResult;
 use curvine_fs_api::{Path, Reader, Writer};
 use curvine_model::CAP_RESIZE_RELEASE_BLOCK;
@@ -124,9 +124,13 @@ fn sparse_extend_releases_the_first_block_on_the_resize() -> CommonResult<()> {
 
         // Legacy leader (a master that predates the capability never confirms
         // it): the resize keeps its own flush to release the block, which every
-        // master version understands.
+        // master version understands. The contract is recorded against the
+        // leader that answered, exactly as a real legacy handshake would be, so
+        // the client treats the confirmed leader as lacking the capability
+        // instead of re-asking on every resize.
         let context = fs.fs_client().context().clone();
-        context.set_master_handshake(MasterHandshake::legacy());
+        let leader = context.leader_id();
+        context.set_master_contract(MasterContract::new(leader, MasterHandshake::legacy()));
         let path = Path::from_str("/resize_release/legacy.data")?;
         let flushes = sparse_extend_flush_count(&fs, &master, &path).await?;
         assert_eq!(
