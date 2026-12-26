@@ -223,6 +223,25 @@ impl MasterHandler {
         }
     }
 
+    /// Hold a successful mutation's response until its journal records are
+    /// committed by a raft majority (#1814). A timeout or a failed propose
+    /// turns the success into an explicit `NotLeaderMaster` error: the client
+    /// retries (the connector fans out to the cluster) instead of trusting an
+    /// acknowledgement the next leader could lose.
+    fn wait_journal_commit(&self, code: RpcCode, res: Message) -> FsResult<Message> {
+        if let Err(e) = self.fs.journal_writer().wait_pending_committed() {
+            self.metrics.journal_commit_wait_timeout.inc();
+            log::warn!(
+                "commit wait for {:?} from {} failed: {}",
+                code,
+                self.client_ip(),
+                e
+            );
+            return Err(e);
+        }
+        Ok(res)
+    }
+
     fn passive_worker_rpc_allowed(
         worker_state_enabled: bool,
         follower_reads_enabled: bool,
@@ -350,8 +369,16 @@ impl MasterHandler {
         let header: MkdirRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let opts = ProtoUtils::mkdir_opts_from_pb(header.opts);
-        let status = self.fs.mkdir_with_opts(&header.path, opts)?;
+        let req_id = ctx.msg.req_id();
+        let status = if self.check_is_retry(req_id)? {
+            // The first attempt already applied the mkdir before its commit
+            // wait failed; replaying the mkdir would return EEXIST.
+            self.fs.file_status(&header.path)?
+        } else {
+            let opts = ProtoUtils::mkdir_opts_from_pb(header.opts);
+            let res = self.fs.mkdir_with_opts(&header.path, opts);
+            self.set_req_cache(req_id, res)?
+        };
         let rep_header = MkdirResponse {
             status: ProtoUtils::file_status_to_pb(status),
             ..Default::default()
@@ -1466,15 +1493,17 @@ impl MasterHandler {
     }
 
     fn set_attr_retry_check(&self, ctx: &mut RpcContext<'_>) -> FsResult<Message> {
-        if self.check_is_retry(ctx.msg.req_id())? {
-            return ctx.response(SetAttrResponse::default());
-        }
-
         let header: SetAttrRequest = ctx.parse_header()?;
         ctx.set_audit(Some(header.path.to_string()), None);
 
-        let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
-        let status = self.fs.set_attr(header.path, opts)?;
+        let req_id = ctx.msg.req_id();
+        let status = if self.check_is_retry(req_id)? {
+            self.fs.file_status(&header.path)?
+        } else {
+            let opts = ProtoUtils::set_attr_opts_from_pb(header.opts);
+            let res = self.fs.set_attr(header.path, opts);
+            self.set_req_cache(req_id, res)?
+        };
 
         ctx.response(SetAttrResponse {
             status: ProtoUtils::file_status_to_pb(status),
@@ -1488,18 +1517,20 @@ impl MasterHandler {
             Some(header.link.to_string()),
         );
 
-        if self.check_is_retry(ctx.msg.req_id())? {
+        let req_id = ctx.msg.req_id();
+        if self.check_is_retry(req_id)? {
             return ctx.response(SymlinkResponse::default());
         }
 
-        self.fs.symlink_with_owner_group(
+        let res = self.fs.symlink_with_owner_group(
             &header.target,
             &header.link,
             header.force,
             header.mode,
             header.owner,
             header.group,
-        )?;
+        );
+        self.set_req_cache(req_id, res)?;
 
         ctx.response(SymlinkResponse::default())
     }
@@ -1613,11 +1644,13 @@ impl MasterHandler {
             Some(header.dst_path.to_string()),
         );
 
-        if self.check_is_retry(ctx.msg.req_id())? {
+        let req_id = ctx.msg.req_id();
+        if self.check_is_retry(req_id)? {
             return ctx.response(LinkResponse::default());
         }
 
-        self.fs.link(&header.src_path, &header.dst_path)?;
+        let res = self.fs.link(&header.src_path, &header.dst_path);
+        self.set_req_cache(req_id, res)?;
 
         ctx.response(LinkResponse::default())
     }
@@ -1845,6 +1878,9 @@ impl MessageHandler for MasterHandler {
         // observability + error_ext conversion path as async_handle).
         let mut follower_read_snapshot = None;
         let active = self.fs.master_monitor.is_active();
+        // Computed once: the serving write gate and the commit wait (#1814)
+        // both need to know whether this RPC can mutate durable metadata.
+        let is_mutation = Self::is_metadata_mutation(ctx, code);
         let mut response = if Self::active_worker_mirror_rpc_rejected(active, msg, code) {
             Err(FsError::not_leader(
                 "Worker mirror RPCs are not authoritative on an active master",
@@ -1898,7 +1934,7 @@ impl MessageHandler for MasterHandler {
                     self.follower_read(ctx, code)
                 }
             }
-        } else if !self.fs.master_monitor.is_serving() && Self::is_metadata_mutation(ctx, code) {
+        } else if !self.fs.master_monitor.is_serving() && is_mutation {
             log::debug!(
                 "write gate: reject {:?}, term={}, applied_term={}",
                 code,
@@ -1993,6 +2029,17 @@ impl MessageHandler for MasterHandler {
             }
         }
 
+        // A mutating RPC may only answer once a raft majority committed its
+        // journal records (#1814): without this wait a leader that lost its
+        // quorum acknowledges writes the next majority never sees. Only the
+        // leader dispatch waits: the passive follower mirror path above is
+        // documented as local and non-journaled, so it has no sequence of
+        // its own to confirm.
+        let response = match response {
+            Ok(v) if is_mutation && active => self.wait_journal_commit(code, v),
+            other => other,
+        };
+
         self.record_rpc_observability(ctx, &response);
 
         match response {
@@ -2078,7 +2125,9 @@ mod tests {
     use crate::master::journal::JournalSystem;
     use bytes::BytesMut;
     use curvine_metrics::Metrics;
-    use curvine_model::{MetricType, MetricValue, TrashEntry, WorkerAddress};
+    use curvine_model::{
+        MetricType, MetricValue, MkdirOptsBuilder, SetAttrOptsBuilder, TrashEntry, WorkerAddress,
+    };
     use curvine_rpc::message::{Builder, WORKER_MIRROR_SEQ_ID};
     use curvine_runtime::common::Utils;
     use std::collections::HashMap;
@@ -3035,6 +3084,109 @@ mod tests {
             Metrics::get(gauge).is_none(),
             "the reported gauge family must not be registered"
         );
+    }
+
+    #[test]
+    fn retried_mutations_after_a_commit_timeout_are_idempotent() {
+        let (_master, handler) = test_rpc_handler(&Utils::rand_str(6));
+        assert!(handler.retry_cache.is_some());
+        handler
+            .fs
+            .master_monitor
+            .set_role_for_test(curvine_raft::raft::RoleState::Leader);
+        handler.fs.master_monitor.set_term_for_test(1);
+        handler.fs.master_monitor.set_applied_term_for_test(1);
+
+        // The first mkdir applied before its commit wait timed out; the client
+        // retries the same request id. Replaying the mkdir would return EEXIST
+        // (LTP renameat201).
+        let dir = "/retry-mkdir";
+        let msg = Builder::new_rpc(RpcCode::Mkdir as i8)
+            .proto_header(MkdirRequest {
+                path: dir.to_string(),
+                opts: ProtoUtils::mkdir_opts_to_pb(MkdirOptsBuilder::new().build()),
+            })
+            .build();
+        let mut ctx = RpcContext::new(&msg);
+        handler.mkdir(&mut ctx).expect("first mkdir");
+        let mut retry_ctx = RpcContext::new(&msg);
+        let response = handler
+            .mkdir(&mut retry_ctx)
+            .expect("retried mkdir must not replay as EEXIST");
+        let response: MkdirResponse = response.parse_header().expect("mkdir response");
+        let status = ProtoUtils::file_status_from_pb(response.status);
+        assert_eq!(status.path, dir);
+        assert!(status.is_dir);
+
+        let file = "/retry-setattr";
+        handler
+            .fs
+            .create_with_opts(
+                file,
+                CreateFileOpts::with_create(false),
+                OpenFlags::new_create(),
+            )
+            .expect("create retry file");
+
+        // SetAttr first applied before timing out; the retry must return the
+        // applied status instead of InProgress (FUSE EBUSY: utime06/utimes01).
+        let mtime = 1_700_000_000_000;
+        let msg = Builder::new_rpc(RpcCode::SetAttr as i8)
+            .proto_header(SetAttrRequest {
+                path: file.to_string(),
+                opts: ProtoUtils::set_attr_opts_to_pb(
+                    SetAttrOptsBuilder::new().mtime(mtime).build(),
+                ),
+            })
+            .build();
+        let mut ctx = RpcContext::new(&msg);
+        handler
+            .set_attr_retry_check(&mut ctx)
+            .expect("first set_attr");
+        let mut retry_ctx = RpcContext::new(&msg);
+        let response = handler
+            .set_attr_retry_check(&mut retry_ctx)
+            .expect("retried set_attr must not return InProgress");
+        let response: SetAttrResponse = response.parse_header().expect("set_attr response");
+        let status = ProtoUtils::file_status_from_pb(response.status);
+        assert_eq!(status.mtime, mtime);
+
+        // Symlink first applied before timing out; the retry must not return
+        // InProgress (FUSE EBUSY: utime07).
+        let symlink = "/retry-symlink";
+        let msg = Builder::new_rpc(RpcCode::Symlink as i8)
+            .proto_header(SymlinkRequest {
+                target: file.to_string(),
+                link: symlink.to_string(),
+                force: false,
+                mode: curvine_config::ClientConf::DEFAULT_FILE_SYSTEM_MODE,
+                owner: None,
+                group: None,
+            })
+            .build();
+        let mut ctx = RpcContext::new(&msg);
+        handler
+            .symlink_retry_check(&mut ctx)
+            .expect("first symlink");
+        let mut retry_ctx = RpcContext::new(&msg);
+        handler
+            .symlink_retry_check(&mut retry_ctx)
+            .expect("retried symlink must not return InProgress");
+
+        // Hard link shares the same retry-cache contract.
+        let hardlink = "/retry-hardlink";
+        let msg = Builder::new_rpc(RpcCode::Link as i8)
+            .proto_header(LinkRequest {
+                src_path: file.to_string(),
+                dst_path: hardlink.to_string(),
+            })
+            .build();
+        let mut ctx = RpcContext::new(&msg);
+        handler.link_retry_check(&mut ctx).expect("first link");
+        let mut retry_ctx = RpcContext::new(&msg);
+        handler
+            .link_retry_check(&mut retry_ctx)
+            .expect("retried link must not return InProgress");
     }
 
     fn trash_entry(path: &str, delete_ms: i64) -> TrashEntry {
