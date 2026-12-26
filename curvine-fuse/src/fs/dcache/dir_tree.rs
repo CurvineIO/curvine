@@ -271,6 +271,7 @@ impl DirTree {
                     self.repoint_to_surviving_link(occupant);
                 }
             }
+            self.drop_moved_from_dentry(parent, name, &status);
         }
 
         let ino = match self.get_inode_mut(parent, Some(name)) {
@@ -339,6 +340,40 @@ impl DirTree {
         dir.add_child(name.to_owned(), ino);
 
         self.get_inode_mut_check(ino, None)
+    }
+
+    /// Export mode: the master placed `status` at `(parent, name)`, and the
+    /// node may still be cached under the name it had before another client
+    /// moved it. A directory or a file with one link has no other name, so
+    /// that dentry is stale: drop it and make `(parent, name)` the canonical
+    /// name. Kept, the dentry would outlive the node and name nothing once the
+    /// node is evicted. A file with several links keeps it, since that name
+    /// may still be live.
+    fn drop_moved_from_dentry(&mut self, parent: u64, name: &str, status: &FileStatus) {
+        if status.id <= FUSE_ROOT_ID as i64 || (!status.is_dir && status.nlink > 1) {
+            return;
+        }
+        let ino = status.id as u64;
+        let Some((old_parent, old_name)) = self
+            .inodes
+            .get(&ino)
+            .map(|inode| (inode.parent, inode.name.clone()))
+        else {
+            return;
+        };
+        if (old_parent == parent && old_name == name)
+            || self.get_ino(old_parent, Some(&old_name)) != Some(ino)
+        {
+            return;
+        }
+        if let Some(dir) = self.inodes.get_mut(&old_parent) {
+            dir.remove_child(&old_name);
+        }
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.sub_ref(1);
+            inode.parent = parent;
+            inode.name = name.to_owned();
+        }
     }
 
     /// Point `ino`'s canonical `(parent, name)` at another surviving dentry.
@@ -2390,6 +2425,53 @@ mod preview_tests {
         assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("dst")), Some(101));
         assert_eq!(tree.get_inode(101, None).unwrap().name, "dst");
         assert_replaced_occupant_released(&tree);
+        assert_moved_file_named_once(&tree);
+    }
+
+    /// The moved file has one link, so `src` no longer names it: its dentry
+    /// goes with the move, and `dst` is the only one left. Each kernel LOOKUP
+    /// is still a ref the kernel repays with FORGET.
+    fn assert_moved_file_named_once(tree: &DirTree) {
+        let b = tree.get_inode(101, None).unwrap();
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("src")), None);
+        assert_eq!(b.ref_ctr, 1, "one cached dentry: dst");
+        assert_eq!(b.n_lookup(), 2, "the kernel looked it up as src and as dst");
+    }
+
+    /// A file with several links may still be live under its other name, so
+    /// that dentry stays.
+    #[test]
+    fn export_lookup_keeps_the_other_names_of_a_hard_linked_replacement() {
+        let mut tree = warm_dst_and_src();
+        let mut moved = FileStatus::with_name(101, "dst".to_string(), false);
+        moved.nlink = 2;
+        tree.lookup(FUSE_ROOT_ID, "dst", moved, true).unwrap();
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("src")), Some(101));
+        assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("dst")), Some(101));
+        assert_eq!(tree.get_inode(101, None).unwrap().ref_ctr, 2);
+    }
+
+    /// The moved-from dentry used to outlive the node: once 101 was evicted,
+    /// `src` named an inode the tree no longer held, and every later lookup or
+    /// listing of a new `src` failed with ENOENT.
+    #[test]
+    fn export_rename_over_leaves_no_dentry_behind_after_eviction() {
+        let mut tree = warm_dst_and_src();
+        let moved = FileStatus::with_name(101, "dst".to_string(), false);
+        tree.lookup(FUSE_ROOT_ID, "dst", moved, true).unwrap();
+        tree.forget(101, 2).unwrap();
+        tree.forget(100, 1).unwrap();
+        tree.get_inode_mut(101, None).unwrap().last_access = 0;
+        assert_eq!(tree.evict(&[101], |_| false), 1);
+
+        let fresh = FileStatus::with_name(102, "src".to_string(), false);
+        tree.preview_lookup_status(FUSE_ROOT_ID, "src", &fresh)
+            .expect("a new src previews");
+        let ino = tree
+            .lookup(FUSE_ROOT_ID, "src", fresh, true)
+            .map(|inode| inode.ino)
+            .expect("a new src looks up");
+        assert_eq!(ino, 102);
     }
 
     /// The same rename-over seen first by a READDIRPLUS of the directory, which
@@ -2406,6 +2488,7 @@ mod preview_tests {
         assert_eq!(inos, vec![101]);
         assert_eq!(tree.get_ino(FUSE_ROOT_ID, Some("dst")), Some(101));
         assert_replaced_occupant_released(&tree);
+        assert_moved_file_named_once(&tree);
     }
 
     /// Both names warmed, as one `ls` leaves them: `dst` -> 100, `src` -> 101.
